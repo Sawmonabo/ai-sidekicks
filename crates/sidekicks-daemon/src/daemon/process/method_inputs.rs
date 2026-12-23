@@ -553,6 +553,18 @@ pub(crate) async fn register_method_inputs(
         providers,
         data_folder,
     );
+    crate::ipc::handlers::plan::register(
+        builder,
+        Arc::new(crate::plan_verdict::resolve::PlanResolution::new(
+            Arc::clone(&session.plan_verdicts),
+            Arc::clone(&reads),
+            Arc::clone(&registry),
+            Arc::clone(&read_damaged_from_sequence),
+        )),
+        Arc::clone(&session.provider_sessions),
+        Arc::clone(&session.queue),
+        Arc::clone(&plan_hand_off),
+    )?;
     let clones = start_clone_service(CloneServiceStart {
         repo,
         projects: &projects,

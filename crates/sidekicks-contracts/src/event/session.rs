@@ -42,8 +42,8 @@ use crate::git::local::GitSettledPayload;
 use crate::mcp::governance::McpServerSignInCompletedPayload;
 use crate::orchestration::AgentRunRejectedPayload;
 use crate::plan::{
-    PlanAcceptedPayload, PlanHandOffFailedPayload, PlanHandedOffPayload, PlanHoldEndedPayload,
-    PlanKeptPayload, PlanProposedPayload,
+    PlanAcceptedPayload, PlanHandOffCompletedPayload, PlanHandOffFailedPayload,
+    PlanHandedOffPayload, PlanHoldEndedPayload, PlanKeptPayload, PlanProposedPayload,
 };
 use crate::question::{
     QuestionAskedPayload, QuestionCanceledPayload, QuestionOpenedPayload,
@@ -361,6 +361,8 @@ session_events! {
     PlanHoldEnded(PlanHoldEndedPayload) = "plan.hold.ended",
     /// Emitted when a step of a plan's hand-off did not finish.
     PlanHandOffFailed(PlanHandOffFailedPayload) = "plan.handOff.failed",
+    /// Emitted when the fresh session accepted the plan as its first message.
+    PlanHandOffCompleted(PlanHandOffCompletedPayload) = "plan.handOff.completed",
     /// Emitted when an agent, tool server or workflow step asks the person a question.
     QuestionAsked(#[garde(dive)] QuestionAskedPayload) = "question.asked"
         => read(question_asked_run),

@@ -113,6 +113,9 @@ pub struct ProviderLeadReadResponse {
     )]
     #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
     pub provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    /// Whether it is Windows, rather than this account, that rules out Sandboxed.
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    pub sandbox_unavailable_on_windows: bool,
     /// The provider's reason where Sandboxed is temporarily unavailable.
     #[serde(
         default,

@@ -168,6 +168,8 @@ impl ClaudeDriver {
             modes,
             provider_warning: None,
             waiting_changes: None,
+            sandbox_unavailable_on_windows: rules == sidekicks_platforms::PathRules::Windows
+                && !offered.sandbox_enabled,
             sandbox_unavailable_reason: offered.sandbox_unavailable_reason,
             compaction: bound,
             additional_writable_folders,

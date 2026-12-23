@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, Row, named_params};
+use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::{
     PlanHoldEndedPayload, PlanHoldEndedReason, PlanId, PlanProposedPayload, PlanState,
@@ -28,8 +28,10 @@ use sidekicks_store::events::session::appender::SessionEventDraft;
 static INSERT_PLAN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO plans
-  (id, session_id, run_id, artifact_id, title, holds_request, state, created_at)
-  VALUES (@id, @sessionId, @runId, @artifactId, @title, @holdsRequest, '{waiting}', @createdAt)",
+  (id, session_id, run_id, artifact_id, title, step_count, file_count,
+   holds_request, state, created_at)
+  VALUES (@id, @sessionId, @runId, @artifactId, @title, @steps, @files,
+          @holdsRequest, '{waiting}', @createdAt)",
         waiting = <&'static str>::from(PlanState::Waiting)
     )
 });
@@ -54,19 +56,46 @@ static SUPERSEDE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Puts a handed-off plan whose fresh session went before its first turn back up to wait, holding
-// no request, its verdict cleared; where a newer plan of its session already waits, that one
-// stands and this one reopens as a superseded plan does, so one card stands at a time.
-static WAIT_AGAIN_SQL: LazyLock<String> = LazyLock::new(|| {
+// A newer card takes precedence both in the plan table and in the attention log.
+static NEWER_CARD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE plans
-  SET state = CASE WHEN EXISTS (
+        "EXISTS (
         SELECT 1 FROM plans AS newer
         WHERE newer.session_id = plans.session_id AND newer.state = '{waiting}'
           AND (newer.created_at, newer.id) > (plans.created_at, plans.id)
-      ) THEN '{open}' ELSE '{waiting}' END,
-      holds_request = 0, fresh_session_id = NULL, resolved_by = NULL, resolved_at = NULL
+      )",
+        waiting = <&'static str>::from(PlanState::Waiting),
+    )
+});
+
+/// The run to name on the restored wait, absent if a newer card stands. Read under the session
+/// append lock before ending a hand-off. Fails on a database error or an unreadable run id.
+pub(crate) fn restored_plan_run(
+    connection: &Connection,
+    plan_id: PlanId,
+) -> rusqlite::Result<Option<RunId>> {
+    let sql = format!(
+        "SELECT run_id FROM plans WHERE id = @planId AND NOT {}",
+        *NEWER_CARD_SQL
+    );
+    connection
+        .query_row(
+            &sql,
+            named_params! { "@planId": plan_id.text().as_str() },
+            |row| text_column(row, 0, |text| RunId::new(&text)),
+        )
+        .optional()
+}
+
+// A hand-off that ended before admission releases the provider's hold and clears its verdict.
+static WAIT_AGAIN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE plans
+  SET state = CASE WHEN {newer} THEN '{open}' ELSE '{waiting}' END,
+      holds_request = 0, fresh_session_id = NULL, hand_off_failure = NULL,
+      resolved_by = NULL, resolved_at = NULL
   WHERE id = @planId AND state = '{handed_off}'",
+        newer = *NEWER_CARD_SQL,
         open = <&'static str>::from(PlanState::Open),
         waiting = <&'static str>::from(PlanState::Waiting),
         handed_off = <&'static str>::from(PlanState::HandedOff)
@@ -146,6 +175,14 @@ pub(crate) fn insert_plan_statement(
             text_binding("@artifactId", proposed.artifact_id.text().as_str()),
             text_binding("@title", &proposed.title),
             (
+                Cow::Borrowed("@steps"),
+                Value::Integer(i64::try_from(proposed.step_count.get()).expect("safe integer")),
+            ),
+            (
+                Cow::Borrowed("@files"),
+                Value::Integer(i64::try_from(proposed.file_count.get()).expect("safe integer")),
+            ),
+            (
                 Cow::Borrowed("@holdsRequest"),
                 Value::Integer(i64::from(proposed.holds_request)),
             ),
@@ -214,6 +251,7 @@ pub(crate) fn hold_end_write(
     session_id: SessionId,
     plan_id: PlanId,
     reason: PlanHoldEndedReason,
+    restored_run_id: Option<RunId>,
 ) -> (Vec<WriteStatement>, SessionEventDraft) {
     let event = SessionEventDraft::of_session(
         session_id,
@@ -221,6 +259,7 @@ pub(crate) fn hold_end_write(
             session_id,
             plan_id,
             reason,
+            restored_run_id,
         }),
     )
     .expect("a plan.hold.ended payload names only checked ids");
@@ -271,7 +310,7 @@ impl PlanHolds for StoredPlanHolds {
         held: HeldPlan,
         reason: PlanHoldEndedReason,
     ) -> (Vec<WriteStatement>, SessionEventDraft) {
-        hold_end_write(held.session_id, held.plan_id, reason)
+        hold_end_write(held.session_id, held.plan_id, reason, None)
     }
 
     // An indexed lookup of the session's plans.

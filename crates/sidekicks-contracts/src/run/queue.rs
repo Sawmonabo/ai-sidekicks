@@ -20,6 +20,7 @@ use self::summary::{
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::AttachmentReferenceList;
+use crate::artifacts::id::ArtifactId;
 use crate::cloud::CloudTaskLink;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
@@ -387,6 +388,14 @@ pub struct PlanMessage {
     pub plan_id: PlanId,
     /// What the message is for.
     pub kind: PlanMessageKind,
+    /// The fresh session's copy of the plan, before rewriting it for the provider.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ArtifactId")]
+    pub seed_artifact_id: Option<ArtifactId>,
     /// The planning session, on a seed.
     #[serde(
         default,

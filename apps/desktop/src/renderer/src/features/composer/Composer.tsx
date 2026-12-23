@@ -26,7 +26,8 @@ import { CloudMessageOptions } from "./cloud/CloudMessageOptions.js";
 import { useCloudMessage } from "./cloud/hooks/useCloudMessage.js";
 import { ComposerAttachmentStrip } from "./attachments/components/ComposerAttachmentStrip.js";
 import { useComposerStaging } from "./attachments/hooks/useComposerStaging.js";
-import { SessionLeadChips } from "./chips/components/SessionLeadChips.js";
+import { PlanCard } from "./plan/PlanCard.js";
+import { SessionLeadChips, SessionLeadProvider } from "./chips/components/SessionLeadChips.js";
 import { ToolServersChip } from "./chips/components/ToolServersChip.js";
 import { readComposerCommands } from "./command-list/registry-view.js";
 import { ComposerStrip } from "./strip/components/ComposerStrip.js";
@@ -210,14 +211,30 @@ function ComposerBody({
   });
   const cloud = useCloudMessage(props);
   const sendController = cloud.options === undefined ? ordinary : { ...ordinary, send: cloud.send };
-  return (
+  const working = (
+    <LeadWorkingLine
+      {...props}
+      dispatchState={leadRunControls.dispatchState}
+      sessionContext={sessionContext}
+    />
+  );
+  const composer = (
     <ComposerControlsContext value={controls}>
       <WorktreeSetupCard {...props} />
-      <LeadWorkingLine
-        {...props}
-        dispatchState={leadRunControls.dispatchState}
-        sessionContext={sessionContext}
-      />
+      {wireSessionId === undefined ? (
+        working
+      ) : (
+        <PlanCard
+          key={wireSessionId}
+          sessionId={wireSessionId}
+          bridge={props.bridge}
+          session={props.sessionStore}
+          openSession={(sessionId) => props.frameStore.navigate({ kind: "session", sessionId })}
+          caret={lineCaret}
+        >
+          {working}
+        </PlanCard>
+      )}
       <SessionPrompts />
       {editor === undefined && cloud.options === undefined ? <QueuedAnswer /> : null}
       <section
@@ -378,6 +395,17 @@ function ComposerBody({
         )}
       </section>
     </ComposerControlsContext>
+  );
+  return wireSessionId === undefined ? (
+    composer
+  ) : (
+    <SessionLeadProvider
+      sessionId={wireSessionId}
+      bridge={props.bridge}
+      sessionStore={props.sessionStore}
+    >
+      {composer}
+    </SessionLeadProvider>
   );
 }
 

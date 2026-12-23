@@ -10,6 +10,8 @@
 import type { FindStepDirection } from "#renderer/lib/find.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
+import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
+import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
 import { sessionToolReading } from "../rows/session-tool.js";
 import { userMessageTextOf } from "../rows/user-message.js";
@@ -283,6 +285,10 @@ function drawnTextOf(
     return systemMessageLinesOf(systemMessage, openedSummaryRowIds.has(row.id)).join("\n");
   }
   switch (classifyTranscriptRow(row)?.kind) {
+    case "plan": {
+      const { text } = projectedPayload(row) as unknown as PlanProposedPayload;
+      return text;
+    }
     case "question":
       return questionText(row);
     case "user-message":

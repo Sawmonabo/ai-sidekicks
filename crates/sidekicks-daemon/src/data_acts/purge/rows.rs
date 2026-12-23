@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_artifact::payload_store::{ContentHash, NotAContentHash};
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::plan::{PlanHandOffFailedPayload, PlanHandOffStep};
 use sidekicks_contracts::run::queue::PlanMessageKind;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -23,6 +24,7 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeState;
 use sidekicks_session::checkpoints::store::shadows::{
     VolumeFolder, insert_owed_folder_statement, volume_folders,
 };
+use sidekicks_session::create::hand_off::seed_not_admitted_sql;
 use sidekicks_session::directory::lookups::never_activated_sql;
 use sidekicks_session::groups::store::remove_empty_groups_of_session_project_statement;
 use sidekicks_session::messaging::exchanges::DELETE_SESSION_EXCHANGES_SQL;
@@ -38,7 +40,9 @@ use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, json_list_value, text_binding,
 };
-use sidekicks_store::database::stored_column::{place_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::events::projection::SessionProjection as _;
 use sidekicks_workflow::runs::deletion::workflow_run_deletion_statements;
 use sidekicks_workspace::folder::canonical_path::folder_key;
@@ -68,18 +72,28 @@ pub(super) const UPPER_BOUND_GUARD_INDEX: usize = 1;
 
 /// The position of the first held folder's guard in the delete's write, one guard per folder in
 /// the order the files stage read them.
-pub(super) const FOLDER_GUARDS_START_INDEX: usize = 2;
+pub(super) const FOLDER_GUARDS_START_INDEX: usize = 3;
+
+/// The deletion guard that requires a pending seed withdrawal to have finished.
+pub(super) const SEED_GUARD_INDEX: usize = 2;
+static SEED_GUARD: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 WHERE NOT EXISTS (
+      SELECT 1 FROM session_hand_offs AS hand_off JOIN plans ON plans.id = hand_off.plan_id
+       WHERE hand_off.session_id = @sessionId AND {})",
+        seed_not_admitted_sql("hand_off")
+    )
+});
 
 // No hand-off names the session as its planning session while the fresh session's seed has no
 // queue item, so the planning session stands until the seed's transcript and manifest are written.
-static HAND_OFF_GUARD_SQL: LazyLock<String> = LazyLock::new(|| {
+static UNFINISHED_HAND_OFF: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT 1 WHERE NOT EXISTS (
-     SELECT 1 FROM session_hand_offs AS hand_off
+        "FROM session_hand_offs AS hand_off
       WHERE hand_off.planning_session_id = @sessionId
         AND NOT EXISTS (
           SELECT 1 FROM queue_items AS item
-           WHERE item.session_id = hand_off.session_id AND {}))",
+           WHERE item.session_id = hand_off.session_id AND {})",
         plan_message_item_sql(
             "item",
             "hand_off.plan_id",
@@ -87,6 +101,51 @@ static HAND_OFF_GUARD_SQL: LazyLock<String> = LazyLock::new(|| {
         )
     )
 });
+
+static HAND_OFF_GUARD_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 {})",
+        *UNFINISHED_HAND_OFF
+    )
+});
+
+static UNFINISHED_DETAILS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT hand_off.session_id,
+        (SELECT hand_off_failure FROM plans WHERE id = hand_off.plan_id),
+        (SELECT state FROM sessions WHERE id = hand_off.session_id)
+     {} ORDER BY hand_off.session_id LIMIT 1",
+        *UNFINISHED_HAND_OFF
+    )
+});
+
+/// The hand-off that refused the mark. A concurrent seed or withdrawal can clear it.
+pub(super) fn unfinished_hand_off(
+    reader: &Connection,
+    planning: SessionId,
+) -> Result<Option<(SessionId, PlanHandOffStep)>, PurgeReadError> {
+    Ok(reader
+        .prepare_cached(&UNFINISHED_DETAILS)?
+        .query_row(
+            named_params! {"@sessionId": planning.text().as_str()},
+            |row| {
+                let fresh = text_column(row, 0, |id| SessionId::new(&id))?;
+                let failure: Option<PlanHandOffFailedPayload> =
+                    optional_text_column(row, 1, |text| serde_json::from_str(&text))?;
+                let state: Option<SessionState> = optional_text_column(row, 2, closed_word)?;
+                let step = failure.map_or_else(
+                    || match state {
+                        None => PlanHandOffStep::Birth,
+                        Some(SessionState::Active) => PlanHandOffStep::SeedMessage,
+                        Some(_) => PlanHandOffStep::Bind,
+                    },
+                    |failure| failure.step,
+                );
+                Ok((fresh, step))
+            },
+        )
+        .optional()?)
+}
 
 static MARK_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -604,6 +663,11 @@ pub(super) fn session_deletion_statements(
                 ),
             ]),
             expected_row_count: Some(0),
+        },
+        WriteStatement {
+            sql: Cow::Borrowed(SEED_GUARD.as_str()),
+            bindings: StatementBindings::Named(vec![session_binding()]),
+            expected_row_count: Some(1),
         },
     ];
     statements.extend(

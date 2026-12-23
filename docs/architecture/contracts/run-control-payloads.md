@@ -221,6 +221,7 @@ interface PlanMessage {
   planId: PlanId;
   kind: "build" | "seed";
   sourceSessionId?: SessionId;
+  seedArtifactId?: ArtifactId; // the fresh session's copy of the original Markdown
 }
 
 // What a review covers: the working tree, the staged set, or the branch against its base.

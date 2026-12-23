@@ -1,10 +1,10 @@
 //! The person's verdict on a plan, resolved: every verdict passes one entry, which answers a plan
 //! already settled at once, then takes the plan's lock and reads it again, and refuses a planning
-//! session that is gone or closed before any driver hears of it. Keep then answers the planning
+//! session that is gone. A closed session may still hand off a plan. Keep answers the planning
 //! session's driver and settles the plan `open` in one guarded write; a settle the guard refuses
 //! answers the state the plan now holds. Build answers the driver and settles the plan `accepted`
 //! through the build arm, which stores mode Build and, for a plan holding no request, queues the
-//! build message before the settle.
+//! build message with the settle. Fresh records the hand-off before starting its steps.
 
 use std::sync::Arc;
 
@@ -14,7 +14,11 @@ use sidekicks_artifact::plans::verdict::{
     PlanSettleOutcome, PlanSettleVerdict, PlanVerdicts, StoredPlan,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::plan::{PlanId, PlanResolveResponse, PlanState};
+use sidekicks_contracts::plan::{
+    PlanHandOffStep, PlanHandOffUnfinishedDetails, PlanId, PlanPendingResponse,
+    PlanResolveResponse, PlanState,
+};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::text::TextError;
@@ -29,6 +33,7 @@ use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::changes::refuse_unchangeable_session;
+use sidekicks_session::create::SessionCreateError;
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -40,15 +45,10 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
 use crate::plan_verdict::build::PlanBuild;
 
+mod fresh;
+
 /// Resolves the person's verdicts on plans through the planning session's driver and the plan's
 /// guarded settle.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler resolves each person's verdict through it"
-    )
-)]
 pub(crate) struct PlanResolution {
     verdicts: Arc<PlanVerdicts>,
     reads: Arc<DatabaseReadPool>,
@@ -59,13 +59,6 @@ pub(crate) struct PlanResolution {
 /// Why a verdict was not resolved: a refusal with its code, or a fault of the store, the driver or
 /// a stored row.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler resolves each person's verdict through it"
-    )
-)]
 pub(crate) enum PlanResolveError {
     /// A refusal with its code.
     #[error(transparent)]
@@ -76,41 +69,23 @@ pub(crate) enum PlanResolveError {
     /// The planning session's driver did not take the verdict; nothing was written.
     #[error("the provider's driver did not take the plan's verdict")]
     Driver(#[from] DriverError),
+    /// A fresh session was refused before the plan changed hands.
+    #[error(transparent)]
+    Creation(#[from] SessionCreateError),
     /// A build's store of the session's mode failed, or refused a session closed meanwhile.
     #[error(transparent)]
     ProviderSession(#[from] ProviderSessionError),
     /// The run queue failed a build message's send with a fault; a refusal reads `Refused`.
     #[error(transparent)]
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "the plan.resolve handler builds each person's plan through it"
-        )
-    )]
     Queue(QueueError),
     /// The driver answered a build of a plan holding no request with no message to send.
     #[error("the provider's driver gave plan {plan_id}'s build no message")]
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "the plan.resolve handler builds each person's plan through it"
-        )
-    )]
     FollowUpMissing {
         /// The plan.
         plan_id: PlanId,
     },
     /// The driver's message for a build is one a message refuses.
     #[error("the provider's driver gave a build a message that cannot be sent")]
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "the plan.resolve handler builds each person's plan through it"
-        )
-    )]
     FollowUpInvalid(#[source] TextError),
     /// A read of the session did not reach a connection.
     #[error(transparent)]
@@ -129,13 +104,6 @@ pub(crate) enum PlanResolveError {
 
 // A plan the entry let through: settled already, so answered as it stands, or waiting under its
 // lock.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler resolves each person's verdict through it"
-    )
-)]
 enum HeldPlan<'lock> {
     Settled(PlanResolveResponse),
     Waiting {
@@ -144,13 +112,6 @@ enum HeldPlan<'lock> {
     },
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler resolves each person's verdict through it"
-    )
-)]
 impl PlanResolution {
     /// Resolution settling through `verdicts`, reading sessions through `reads` up to where
     /// `read_damaged_from_sequence` says each log stops being readable, and reaching each planning
@@ -169,18 +130,28 @@ impl PlanResolution {
         }
     }
 
-    /// Keeps planning on `plan_id` from `device_id`: the planning session's driver hears the keep,
-    /// then the plan settles `open` with `plan.kept`. A plan already settled answers its state, and
-    /// so does one another verdict settled while the driver answered. Refused `plan.notFound` for
-    /// a plan no row holds or a planning session gone or being purged, and `session.alreadyClosed`
-    /// for a closed one, each with nothing sent and nothing written. Fails as the driver fails,
-    /// nothing written, and as a read or the write fails.
+    /// Reads the waiting plan and the failures the person can retry, including older log pages.
+    pub(crate) async fn pending(
+        &self,
+        session_id: SessionId,
+    ) -> Result<PlanPendingResponse, PlanResolveError> {
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                PlanVerdicts::pending(reader, &session_id)?.ok_or_else(|| {
+                    sidekicks_ipc::not_found::session::session_not_found(&session_id).into()
+                })
+            })
+            .await
+    }
+
+    /// Answers a held request and settles open. A lost race returns the recorded verdict.
     pub(crate) async fn keep(
         &self,
+        session_id: SessionId,
         plan_id: PlanId,
         device_id: DeviceId,
     ) -> Result<PlanResolveResponse, PlanResolveError> {
-        let (hold, plan) = match self.hold_waiting(plan_id).await? {
+        let (hold, plan) = match self.hold_waiting(session_id, plan_id, false).await? {
             HeldPlan::Settled(answer) => return Ok(answer),
             HeldPlan::Waiting { hold, plan } => (hold, plan),
         };
@@ -217,27 +188,16 @@ impl PlanResolution {
         answer_settle(plan_id, outcome, PlanResolveResponse::Open { plan_id })
     }
 
-    /// Builds `plan_id` in its planning session from `device_id`, at the level the session runs
-    /// at, storing the mode through `sessions` and queuing the build message through `queue`. A
-    /// held request is answered, then the plan settles `accepted`, then mode Build is stored; a
-    /// plan holding no request moves to Build and stores it, then queues the driver's follow-up
-    /// under the plan's id, then settles `accepted`. A plan already settled answers its state, and
-    /// so does one another verdict or a newer plan settled before the build's settle. Refused as
-    /// keep is refused, with nothing sent and nothing written, and as the send is refused, with no
-    /// settle and the session moved back to Plan. Fails as the driver, a read, the mode's store,
-    /// the send or the settle fails.
-    #[expect(
-        dead_code,
-        reason = "the plan.resolve handler builds each person's plan through it"
-    )]
+    /// Builds here at the planning session's level. A refused follow-up restores Plan mode.
     pub(crate) async fn build(
         &self,
+        session_id: SessionId,
         plan_id: PlanId,
         device_id: DeviceId,
         sessions: &ProviderSessions,
         queue: &RunQueue,
     ) -> Result<PlanResolveResponse, PlanResolveError> {
-        let (hold, plan) = match self.hold_waiting(plan_id).await? {
+        let (hold, plan) = match self.hold_waiting(session_id, plan_id, false).await? {
             HeldPlan::Settled(answer) => return Ok(answer),
             HeldPlan::Waiting { hold, plan } => (hold, plan),
         };
@@ -248,7 +208,6 @@ impl PlanResolution {
             plan.session_id,
         )
         .await?;
-        let session_id = plan.session_id;
         let level = self
             .reads
             .read(ReadLength::Short, move |reader| {
@@ -274,11 +233,17 @@ impl PlanResolution {
 
     // The entry: a settled plan answers at once, with no wait for its lock; a waiting one is read
     // again under the lock, then its planning session must still take a change.
-    async fn hold_waiting(&self, plan_id: PlanId) -> Result<HeldPlan<'_>, PlanResolveError> {
+    async fn hold_waiting(
+        &self,
+        session_id: SessionId,
+        plan_id: PlanId,
+        is_fresh: bool,
+    ) -> Result<HeldPlan<'_>, PlanResolveError> {
         let before_lock = self
             .verdicts
             .read_plan(plan_id)
             .await?
+            .filter(|plan| plan.session_id == session_id)
             .ok_or_else(|| plan_not_found(plan_id))?;
         if let Some(answer) = settled_answer(plan_id, &before_lock)? {
             return Ok(HeldPlan::Settled(answer));
@@ -288,6 +253,7 @@ impl PlanResolution {
             .verdicts
             .read_plan(plan_id)
             .await?
+            .filter(|plan| plan.session_id == session_id)
             .ok_or_else(|| plan_not_found(plan_id))?;
         if let Some(answer) = settled_answer(plan_id, &plan)? {
             return Ok(HeldPlan::Settled(answer));
@@ -299,20 +265,17 @@ impl PlanResolution {
                 | SessionState::Active
                 | SessionState::Archived
                 | SessionState::Closed),
-            ) => refuse_unchangeable_session(&plan.session_id, state)?,
+            ) => {
+                if !is_fresh {
+                    refuse_unchangeable_session(&plan.session_id, state)?;
+                }
+            }
         }
         Ok(HeldPlan::Waiting { hold, plan })
     }
 }
 
 // What a verdict's settle answers: `settled` once written, else the state the plan now holds.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler resolves each person's verdict through it"
-    )
-)]
 fn answer_settle(
     plan_id: PlanId,
     outcome: PlanSettleOutcome,
@@ -328,13 +291,6 @@ fn answer_settle(
 
 // The answer a settled plan gives, `None` while it waits. Fails for a handed-off row that names
 // no fresh session.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler resolves each person's verdict through it"
-    )
-)]
 fn settled_answer(
     plan_id: PlanId,
     stored: &StoredPlan,
@@ -352,14 +308,22 @@ fn settled_answer(
     })
 }
 
-// `plan.notFound` for a plan no row holds, or whose planning session is gone or being purged.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler resolves each person's verdict through it"
+/// Refuses an operation that needs a hand-off to finish first.
+pub(crate) fn hand_off_unfinished(
+    fresh_session_id: SessionId,
+    step: PlanHandOffStep,
+) -> DomainError {
+    DomainError::new(
+        "The plan hand-off did not finish.",
+        RefusalCode::PlanHandOffUnfinished,
     )
-)]
+    .with_detail(PlanHandOffUnfinishedDetails {
+        fresh_session_id,
+        step,
+    })
+}
+
+// `plan.notFound` for a plan no row holds, or whose planning session is gone or being purged.
 fn plan_not_found(plan_id: PlanId) -> DomainError {
     DomainError::new("This daemon holds no such plan", RefusalCode::PlanNotFound)
         .with_detail(json!({ "planId": plan_id }))

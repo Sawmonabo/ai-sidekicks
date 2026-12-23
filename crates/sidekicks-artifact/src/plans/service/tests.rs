@@ -27,7 +27,9 @@ use tempfile::TempDir;
 use super::test_fixture::Fixture;
 use crate::list::list_artifacts;
 use crate::plans::projection::PlansProjection;
-use crate::plans::store::{StoredPlanHolds, hold_end_write, settle_verdict_statement};
+use crate::plans::store::{
+    StoredPlanHolds, hold_end_write, restored_plan_run, settle_verdict_statement,
+};
 use crate::test_store::ArtifactTestStore;
 
 /// What ends a plan's held request with no verdict.
@@ -277,8 +279,14 @@ async fn a_hand_off_whose_fresh_session_went_puts_its_plan_back_up(#[case] newer
             .expect("the hand-off is written");
     };
     let fresh_session_goes = async |plan_id| {
-        let (statements, ended) =
-            hold_end_write(session_id, plan_id, PlanHoldEndedReason::FreshSessionGone);
+        let run = restored_plan_run(&fixture.store.database.reader(), plan_id)
+            .expect("the planning run reads");
+        let (statements, ended) = hold_end_write(
+            session_id,
+            plan_id,
+            PlanHoldEndedReason::FreshSessionGone,
+            run,
+        );
         append(ended, statements)
             .await
             .expect("the hold's end is written");

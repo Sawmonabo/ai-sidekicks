@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, params};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
@@ -103,7 +104,7 @@ async fn a_planning_sessions_purge_waits_for_the_seed_and_takes_only_its_own_row
     assert!(
         matches!(
             refused,
-            SessionPurgeOutcome::Refused(SessionPurgeError::HandOffUnfinished)
+            SessionPurgeOutcome::Refused(SessionPurgeError::HandOffUnfinished(_))
         ),
         "the mark waits for the seed, got {refused:?}"
     );
@@ -185,6 +186,9 @@ fn seed_item(plan_id: PlanId, planning: SessionId, fresh: SessionId) -> NewQueue
             plan_message: PlanMessage {
                 plan_id,
                 kind: PlanMessageKind::Seed,
+                seed_artifact_id: Some(
+                    ArtifactId::try_from(mint_uuid_v7()).expect("a minted UUID is an artifact id"),
+                ),
                 source_session_id: Some(planning),
             },
             text: MessageContent::new("Implement the plan.".to_owned())
@@ -223,7 +227,7 @@ fn store_plan(connection: &Connection, session_id: SessionId, plan_id: PlanId) {
     connection
         .execute(
             "INSERT INTO plans (id, session_id, run_id, artifact_id, title, holds_request, \
-             created_at) VALUES (?1, ?2, ?3, ?4, 'Add the export button', 0, ?5)",
+             created_at, step_count, file_count) VALUES (?1, ?2, ?3, ?4, 'Export', 0, ?5, 1, 1)",
             params![
                 plan_id.text().as_str(),
                 session_id.text().as_str(),

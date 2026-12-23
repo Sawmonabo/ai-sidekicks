@@ -9,8 +9,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
-use sidekicks_provider::driver::default_model::read_default_model;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::runs::store::WorkflowFix;
@@ -46,7 +44,7 @@ impl SessionCreation {
                 let agent_id =
                     AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
                 let name = self.providers.descriptor(&lead.provider_name)?.name;
-                let mut agent = super::default_lead(agent_id, name, &lead);
+                let mut agent = super::lead::default_lead(agent_id, name, &lead);
                 agent.binding.provider_account_id = Some(pin);
                 Some(agent)
             } else {
@@ -98,24 +96,9 @@ impl SessionCreation {
             )
         })?;
         let account = self.resolve_account(&provider).await?;
-        let models = self
-            .providers
-            .lookup(&provider)?
-            .list_models(ListModelsParams {
-                session_id: None,
-                provider_account_id: Some(account.provider_account_id),
-            })
-            .await?;
-        let model = read_default_model(&provider, &models)?;
         Ok((
-            SessionLead {
-                provider_name: provider,
-                model_id: model.id.clone(),
-                effort: None,
-                output_speed: None,
-                options: None,
-                larger_window: None,
-            },
+            self.default_session_lead(provider, account.provider_account_id)
+                .await?,
             None,
         ))
     }

@@ -43,6 +43,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::plan_verdict::resolve::hand_off_unfinished;
 use futures::future::BoxFuture;
 use sidekicks_approval::rules::{ApprovalRuleError, ApprovalRules};
 use sidekicks_artifact::payload_store::PayloadStore;
@@ -60,6 +61,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_provider::run::posture::ExecutionPostureService;
@@ -128,7 +130,13 @@ pub(crate) enum SessionPurgeError {
     /// The session's plan is still being handed to a fresh session whose first message is not
     /// queued.
     #[error("the session's plan is still being handed to a fresh session")]
-    HandOffUnfinished,
+    HandOffUnfinished(#[source] DomainError),
+    /// A pending seed could not be withdrawn after the purge mark.
+    #[error("the session's plan hand-off could not be ended")]
+    Withdrawal(#[source] SessionChangeError),
+    /// A seed is still outstanding after the withdrawal, so the session must keep its rows.
+    #[error("the session still has a plan seed pending")]
+    SeedPending,
     /// The mark was taken off before the rows were deleted, or a session deleted with no row came
     /// to have one.
     #[error("the session's row changed before its rows were deleted")]
@@ -263,6 +271,7 @@ pub(crate) struct SessionPurgeDeps {
 /// Deletes whole sessions.
 pub(crate) struct SessionPurge {
     deps: SessionPurgeDeps,
+    purges: KeyedLock<SessionId>,
     /// Holds a session's purge before it takes the session's append lock.
     #[cfg(test)]
     pub(crate) rows_lock_pause: sidekicks_std::pause_point::PausePoint,
@@ -276,6 +285,7 @@ impl SessionPurge {
     pub(crate) fn new(deps: SessionPurgeDeps) -> Self {
         Self {
             deps,
+            purges: KeyedLock::new(),
             #[cfg(test)]
             rows_lock_pause: sidekicks_std::pause_point::PausePoint::default(),
             #[cfg(test)]
@@ -323,17 +333,26 @@ impl SessionPurge {
         operation_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
     ) -> Result<Vec<SessionId>, SessionPurgeError> {
         let deps = &self.deps;
+        let _purge = self.purges.acquire(session_id).await;
         let messages = deps.messages.upgrade();
         let deliveries = match &messages {
             Some(service) => Some(service.deliveries.acquire(session_id).await),
             None => None,
         };
-        let _transition = deps.transition_lock.acquire(session_id).await;
+        let transition = deps.transition_lock.acquire(session_id).await;
         let row = self.mark(session_id, caller).await?;
         if let Some(service) = &messages {
             service.discard_for_purge(session_id).await?;
         }
         drop(deliveries);
+        // A starting seed can hold the queue lock while waiting on the transition lock.
+        // Its purge mark prevents another opening while the withdrawal takes both in order.
+        drop(transition);
+        deps.changes
+            .end_hand_off(session_id)
+            .await
+            .map_err(SessionPurgeError::Withdrawal)?;
+        let _transition = deps.transition_lock.acquire(session_id).await;
         deps.list_feed.refresh([session_id]);
         deps.project_list_feed.refresh_sessions(&[session_id]);
         let targets = deps
@@ -449,32 +468,48 @@ impl SessionPurge {
         session_id: SessionId,
         caller: PurgeCaller,
     ) -> Result<PurgedRow, SessionPurgeError> {
-        match self
-            .deps
-            .writer
-            .write(mark_statements(session_id, caller))
-            .await
-        {
-            Ok(_) => Ok(PurgedRow::Marked),
-            Err(error) if error.refused_statement_index() == Some(HAND_OFF_GUARD_INDEX) => {
-                Err(SessionPurgeError::HandOffUnfinished)
-            }
-            Err(error) if error.refused_statement_index() == Some(MARK_INDEX) => {
-                let state = self
-                    .deps
-                    .reads
-                    .read(ReadLength::Short, move |connection| {
-                        read_session_state(connection, &session_id).map_err(|error| {
-                            SessionPurgeError::Read(PurgeReadError::Database(error))
+        loop {
+            return match self
+                .deps
+                .writer
+                .write(mark_statements(session_id, caller))
+                .await
+            {
+                Ok(_) => Ok(PurgedRow::Marked),
+                Err(error) if error.refused_statement_index() == Some(HAND_OFF_GUARD_INDEX) => {
+                    let Some((fresh, step)) = self
+                        .deps
+                        .reads
+                        .read(ReadLength::Short, move |reader| {
+                            rows::unfinished_hand_off(reader, session_id)
+                                .map_err(SessionPurgeError::from)
                         })
-                    })
-                    .await?;
-                match state {
-                    None if caller == PurgeCaller::DamagedHistory => Ok(PurgedRow::Absent),
-                    state => Err(SessionPurgeError::NotMarkable { state }),
+                        .await?
+                    else {
+                        // The guarding row disappeared in between. Decide again on the committed state.
+                        continue;
+                    };
+                    Err(SessionPurgeError::HandOffUnfinished(hand_off_unfinished(
+                        fresh, step,
+                    )))
                 }
-            }
-            Err(error) => Err(SessionPurgeError::Write(error)),
+                Err(error) if error.refused_statement_index() == Some(MARK_INDEX) => {
+                    let state = self
+                        .deps
+                        .reads
+                        .read(ReadLength::Short, move |connection| {
+                            read_session_state(connection, &session_id).map_err(|error| {
+                                SessionPurgeError::Read(PurgeReadError::Database(error))
+                            })
+                        })
+                        .await?;
+                    match state {
+                        None if caller == PurgeCaller::DamagedHistory => Ok(PurgedRow::Absent),
+                        state => Err(SessionPurgeError::NotMarkable { state }),
+                    }
+                }
+                Err(error) => Err(SessionPurgeError::Write(error)),
+            };
         }
     }
 
@@ -555,6 +590,7 @@ impl SessionPurge {
                 FOLDER_GUARDS_START_INDEX..FOLDER_GUARDS_START_INDEX + held_folders.len();
             match refused_at {
                 MARKED_GUARD_INDEX => return Err(SessionPurgeError::MarkLost),
+                rows::SEED_GUARD_INDEX => return Err(SessionPurgeError::SeedPending),
                 UPPER_BOUND_GUARD_INDEX if !has_read_again => has_read_again = true,
                 index if folder_guards.contains(&index) => {
                     return Err(SessionPurgeError::FolderHoldersMoved);
@@ -614,6 +650,9 @@ impl SessionDeletePurge for SessionPurge {
                 .expect("a purge answers one outcome for each session id it was given");
             match outcome {
                 SessionPurgeOutcome::Removed => Ok(()),
+                SessionPurgeOutcome::Refused(SessionPurgeError::HandOffUnfinished(refusal)) => {
+                    Err(SessionDeletePurgeError::Refused(refusal))
+                }
                 SessionPurgeOutcome::Refused(SessionPurgeError::NotMarkable { .. }) => {
                     Err(SessionDeletePurgeError::NotDeletable)
                 }

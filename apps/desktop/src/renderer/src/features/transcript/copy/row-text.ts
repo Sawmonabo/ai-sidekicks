@@ -27,6 +27,7 @@ import { describeRowKind, classifyTranscriptRow, isFoldableCall } from "../rows/
 import { type TranscriptRowDensity } from "../rows/renderer.js";
 import { reasoningTailOf } from "../rows/thinking/reasoning-reading.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
+import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { runGroupHeadingOf, runGroupHeadingText } from "../runs/heading.js";
@@ -162,6 +163,10 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
     ]);
   }
   switch (classifyTranscriptRow(row)?.kind) {
+    case "plan": {
+      const { text } = projectedPayload(row) as unknown as PlanProposedPayload;
+      return { flavor: "markdown", text };
+    }
     case "question":
       return { flavor: "text", text: questionText(row) };
     case "user-message": {

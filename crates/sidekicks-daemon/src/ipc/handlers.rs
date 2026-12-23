@@ -11,6 +11,7 @@ pub(crate) mod driver;
 pub(crate) mod highlight;
 pub(crate) mod machine;
 pub(crate) mod mcp;
+pub(crate) mod plan;
 pub(crate) mod plugin;
 pub(crate) mod presence;
 pub(crate) mod preview;

@@ -12,7 +12,7 @@ use sidekicks_provider::driver::ports::MessageTakenListener as _;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use tokio::time::timeout;
 
-use super::sends::{PLAN_MESSAGE_TEXT, new_plan_id, queue_item_id_of};
+use super::sends::{new_plan_id, queue_item_id_of};
 use super::{DriverCalls, Fixture, WAIT, client_key, fixture, recording_driver, start_failed};
 use crate::service::withdrawal::CancelOutcome;
 
@@ -78,7 +78,7 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
         .replace_item_carrying(first_id, |request| {
             request.client_idempotency_key = retry_key.clone();
             request.content =
-                MessageText::new(PLAN_MESSAGE_TEXT.to_owned()).expect("a test message");
+                MessageText::new("Build this plan.".to_owned()).expect("a test message");
         })
         .await
         .expect("the retry is queued");

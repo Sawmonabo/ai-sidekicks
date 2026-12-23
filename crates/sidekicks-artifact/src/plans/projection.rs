@@ -19,16 +19,18 @@ use sidekicks_store::events::projection::{
 };
 
 use crate::plans::store::{hold_end_statements, insert_plan_statement, settle_verdict_statement};
+use crate::plans::verdict::pending::hand_off_progress;
 
 const CLEAR_PLANS_SQL: &str = "DELETE FROM plans WHERE session_id = ?";
 
-// Every type the fold reads: a plan, its three verdicts and its hold's end.
-const PLAN_EVENT_TYPES: [SessionEventType; 5] = [
+const PLAN_EVENT_TYPES: [SessionEventType; 7] = [
     SessionEventType::PlanProposed,
     SessionEventType::PlanAccepted,
     SessionEventType::PlanKept,
     SessionEventType::PlanHandedOff,
     SessionEventType::PlanHoldEnded,
+    SessionEventType::PlanHandOffFailed,
+    SessionEventType::PlanHandOffCompleted,
 ];
 
 /// The `plans` rows as a rebuild replaces them. Its fold keeps no state, so the projection is its
@@ -96,6 +98,18 @@ impl SessionProjectionFold for PlansProjection {
                 Some(&handed_off.fresh_session_id),
                 &handed_off.device_id,
                 &occurred_at,
+            ));
+        } else if let SessionEvent::PlanHandOffFailed(failure) = event {
+            statements.push(hand_off_progress(
+                failure.plan_id,
+                failure.fresh_session_id,
+                Some(failure),
+            ));
+        } else if let SessionEvent::PlanHandOffCompleted(completed) = event {
+            statements.push(hand_off_progress(
+                completed.plan_id,
+                completed.fresh_session_id,
+                None,
             ));
         } else if let SessionEvent::PlanHoldEnded(hold_ended) = event {
             statements.extend(hold_end_statements(&hold_ended.plan_id, hold_ended.reason));

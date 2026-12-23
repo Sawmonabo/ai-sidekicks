@@ -11,7 +11,7 @@
  */
 .meridian-markdown__paragraph {
   margin: 0 0 var(--meridian-space-2);
-  max-width: 68ch;
+  max-width: var(--meridian-markdown-measure, 68ch);
   overflow-wrap: anywhere;
 }
 
@@ -32,7 +32,7 @@
  */
 .meridian-markdown__heading {
   margin: var(--meridian-space-3) 0 var(--meridian-space-2);
-  max-width: 68ch;
+  max-width: var(--meridian-markdown-measure, 68ch);
   font-weight: 600;
   line-height: 1.35;
 }
@@ -63,7 +63,7 @@
 .meridian-markdown__list {
   margin: 0 0 var(--meridian-space-2);
   padding-left: var(--meridian-space-5);
-  max-width: 68ch;
+  max-width: var(--meridian-markdown-measure, 68ch);
 }
 
 .meridian-markdown__list-item {

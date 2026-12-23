@@ -1,4 +1,4 @@
-import { LEVEL_WORDS, PERMISSION_ORDER } from "./levels.js";
+import { availableLevels, LEVEL_WORDS, PERMISSION_ORDER } from "./levels.js";
 import {
   useBindComposerControls,
   type ControlChoice,
@@ -109,11 +109,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           },
           level: {
             choices: () =>
-              PERMISSION_ORDER.filter(
-                (level) =>
-                  resolved?.modes.includes(level) &&
-                  !(level === "sandboxed" && resolved.sandboxUnavailableReason !== undefined),
-              ).map((level) => ({
+              availableLevels(resolved).map((level) => ({
                 name: LEVEL_WORDS[level],
                 aliases: [level],
                 choose: () => props.onPermission(level),

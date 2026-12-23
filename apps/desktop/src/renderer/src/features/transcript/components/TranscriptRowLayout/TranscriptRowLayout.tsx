@@ -19,6 +19,8 @@ import { type AgentHueAssignment } from "#renderer/styles/agent-hue.js";
 export interface TranscriptRowLayoutProps {
   /** Wheel step, 0 to 11 — drives the 2 px leading edge. */
   readonly agentHueStep: number;
+  /** A document with its own edge uses the whole reading width. */
+  readonly isFullWidth?: boolean;
   readonly occurredAtIso: string;
   /** Who wrote the row; absent on a system message, which names the act and never the actor. */
   readonly authorLabel?: string;
@@ -61,6 +63,7 @@ export function TranscriptRowLayout(props: TranscriptRowLayoutProps): React.JSX.
 
   const className = [
     "meridian-transcript-row-layout",
+    props.isFullWidth ? "meridian-transcript-row-layout--full" : "",
     isAttributed ? "" : "meridian-transcript-row-layout--unattributed",
   ]
     .filter((part) => part !== "")

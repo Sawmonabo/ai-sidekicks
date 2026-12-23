@@ -35,6 +35,17 @@ pub(super) struct PendingBinding {
 }
 
 impl WorkspaceService {
+    /// Verifies that an existing working folder can be reused by a new session on this mount.
+    pub async fn check_binding(
+        &self,
+        repo_mount_id: RepoMountId,
+        directory: &Path,
+    ) -> Result<(), WorkspaceServiceError> {
+        let mount = self.require_attached_mount(repo_mount_id).await?;
+        self.admit_on_healthy_mount(&mount, directory, None).await?;
+        Ok(())
+    }
+
     /// Admit an imported project's working folder before the session exists. The ordinary bind
     /// guard checks that the session and mount exist inside the write that creates both rows.
     pub async fn bind_import(

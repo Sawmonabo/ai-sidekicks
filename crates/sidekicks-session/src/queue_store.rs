@@ -19,8 +19,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackReason;
 use sidekicks_contracts::run::queue::{
-    MessageContent, MessageText, PlanMessage, QueueItemId, QueueItemNotDeliveredReason,
-    QueueItemState, QueuedSkillPick,
+    MessageContent, MessageText, PlanMessage, PlanMessageKind, QueueItemId,
+    QueueItemNotDeliveredReason, QueueItemState, QueuedSkillPick,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -148,10 +148,24 @@ static RUN_LIVE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Matches the session while it takes messages: neither closed nor being purged.
+// A fresh session must open with its seed. The recorder inserts a candidate before checking
+// this guard, so the seed itself passes and any earlier send rolls back.
 static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
+    let seed = plan_message::plan_message_item_sql(
+        "item",
+        "hand_off.plan_id",
+        &format!("'{}'", <&'static str>::from(PlanMessageKind::Seed)),
+    );
     format!(
-        "SELECT 1 FROM sessions WHERE id = @session_id AND state NOT IN ({})",
+        "SELECT 1 FROM sessions WHERE id = @session_id AND state NOT IN ({})
+           AND NOT EXISTS (
+             SELECT 1 FROM session_hand_offs AS hand_off
+              WHERE hand_off.session_id = @session_id AND hand_off.seed_queued = 0
+                AND NOT EXISTS (
+                  SELECT 1 FROM queue_items AS item
+                   WHERE item.session_id = @session_id
+                     AND item.client_idempotency_key = hand_off.client_idempotency_key
+                     AND {seed}))",
         *ENDED_SESSION_STATES_SQL
     )
 });
@@ -648,7 +662,7 @@ pub fn session_takes_messages(
         .exists(named_params! { "@session_id": session_id.text().as_str() })
 }
 
-/// Holds only while the session takes messages: it is neither closed nor being purged.
+/// Holds only while the session takes messages and no earlier seed is outstanding.
 pub fn session_takes_messages_statement(session_id: &SessionId) -> WriteStatement {
     session_statement(&SESSION_TAKES_MESSAGES_SQL, session_id, 1)
 }

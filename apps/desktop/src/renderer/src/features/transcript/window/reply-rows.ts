@@ -26,7 +26,7 @@ export class ReplyIndex {
   /** Fold one row in, after every row admitted before it. */
   public admit(row: ProjectedTranscriptRow): void {
     const kind = classifyTranscriptRow(row)?.kind;
-    if (kind === "user-message") {
+    if (kind === "user-message" || kind === "plan") {
       // The person's message starts the next turn for every agent it may reach. A grown reply
       // stays in the grown set, published at the next read.
       this.#openReplyByTurn.clear();

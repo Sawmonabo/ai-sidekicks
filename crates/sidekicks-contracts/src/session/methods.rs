@@ -834,7 +834,7 @@ methods! {
             mutating: true,
             params: SessionTargetRequest,
             result: EmptyPayload,
-            refusals: [SessionNotFound, SessionRecoveryRefused],
+            refusals: [SessionNotFound, SessionRecoveryRefused, PlanHandOffUnfinished],
         },
         /// Searches every session.
         SessionSearch = query "session.search" {

@@ -17,8 +17,10 @@ use std::time::Duration;
 
 use rstest::rstest;
 use serde_json::json;
+use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::plan::{PlanAcceptedPayload, PlanHandOffCompletedPayload, PlanId};
 use sidekicks_contracts::provider::driver::compaction::SessionContextCompactResponse;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCancelRequest, AgentQueueItemCreateRequest, AgentQueueItemCreateResponse,
@@ -37,6 +39,7 @@ use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, RecordedQueueItemState};
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use tokio::time::{sleep, timeout};
 
 use super::{
@@ -47,7 +50,7 @@ use crate::error::QueueError;
 use crate::provider_session::test_opening::record_first_provider_capabilities;
 
 /// The words of the plan messages the tests send.
-pub(super) const PLAN_MESSAGE_TEXT: &str = "Implement the plan.";
+const PLAN_MESSAGE_TEXT: &str = "Implement the plan.";
 
 /// The device whose verdict the tests' plan messages carry out.
 const VERDICT_DEVICE: &str = "device-verdict";
@@ -306,7 +309,7 @@ async fn a_plan_message_at_rest_opens_a_run_of_its_own_recorded_with_its_plan() 
     let sent = fixture.sent_message_payload(item_id);
     assert_eq!(sent["actor"], json!(VERDICT_DEVICE));
     assert_eq!(sent["deviceId"], json!(VERDICT_DEVICE));
-    assert_eq!(sent["message"], json!(PLAN_MESSAGE_TEXT));
+    assert_eq!(sent["message"], json!("Build it"));
     assert_eq!(
         sent["planMessage"],
         json!({ "planId": plan_id, "kind": "build" })
@@ -731,11 +734,38 @@ impl Fixture {
                 PlanMessage {
                     plan_id,
                     kind,
+                    seed_artifact_id: (kind == PlanMessageKind::Seed).then(|| {
+                        ArtifactId::try_from(mint_uuid_v7())
+                            .expect("a minted UUID is an artifact id")
+                    }),
                     source_session_id: None,
                 },
                 FreeFormText::new(PLAN_MESSAGE_TEXT.to_owned()).expect("a test message"),
                 key,
                 DeviceId::new(VERDICT_DEVICE.to_owned()).expect("a test device id"),
+                (
+                    SessionEventDraft::of_session(
+                        self.session_id,
+                        &match kind {
+                            PlanMessageKind::Build => {
+                                SessionEvent::PlanAccepted(PlanAcceptedPayload {
+                                    plan_id,
+                                    session_id: self.session_id,
+                                    device_id: DeviceId::new(VERDICT_DEVICE.to_owned())
+                                        .expect("a device"),
+                                })
+                            }
+                            PlanMessageKind::Seed => {
+                                SessionEvent::PlanHandOffCompleted(PlanHandOffCompletedPayload {
+                                    plan_id,
+                                    fresh_session_id: self.session_id,
+                                })
+                            }
+                        },
+                    )
+                    .expect("the verdict is valid"),
+                    SessionEventLinkage::default(),
+                ),
             ),
         )
         .await

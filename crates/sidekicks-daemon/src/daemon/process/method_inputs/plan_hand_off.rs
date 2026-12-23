@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use sidekicks_session::create::SessionCreation;
-use sidekicks_session::create::hand_off::HandOffSeeding;
+use sidekicks_session::create::hand_off::{HandOffEnding, HandOffSeeding};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
@@ -44,6 +44,11 @@ pub(super) fn build_plan_hand_off(
         providers: Arc::clone(&providers.registry),
         read_damaged_from_sequence: Arc::clone(read_damaged_from_sequence),
     }));
+    session
+        .changes
+        .hand_offs()
+        .register(Arc::downgrade(&plan_hand_off) as Weak<dyn HandOffEnding>)
+        .expect("the start sets the plan withdrawal port once");
     creation
         .set_hand_off_seeding(Arc::downgrade(&plan_hand_off) as Weak<dyn HandOffSeeding>)
         .expect("the start sets the create's seeding port once");

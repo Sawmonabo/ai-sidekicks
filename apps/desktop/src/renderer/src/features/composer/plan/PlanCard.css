@@ -1,0 +1,48 @@
+.meridian-composer-plan,
+.meridian-composer-plan__failure {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+  padding: var(--meridian-space-3);
+  overflow-wrap: anywhere;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-composer-plan {
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+}
+
+.meridian-composer-plan__eyebrow {
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-composer-plan__summary,
+.meridian-composer-plan__cause {
+  color: var(--meridian-text-muted);
+}
+
+.meridian-composer-plan__actions,
+.meridian-composer-plan__cause {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+  align-items: baseline;
+}
+
+.meridian-composer-plan__actions {
+  justify-content: flex-end;
+}
+
+.meridian-composer-plan__cause {
+  justify-content: space-between;
+}
+
+.meridian-composer-plan__actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

@@ -86,6 +86,9 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             </span>
           </button>
         )}
+        {systemMessage.freshSessionId !== undefined && (
+          <OpenFreshSession sessionId={systemMessage.freshSessionId} />
+        )}
         {systemMessage.sweptFrom === undefined ? null : (
           <SweptWorktree worktreeId={systemMessage.sweptFrom} />
         )}
@@ -119,6 +122,19 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         <SystemMessageSummary id={summaryId} labelId={labelId} summary={openSummary} />
       )}
     </TranscriptRowLayout>
+  );
+}
+
+function OpenFreshSession({ sessionId }: { readonly sessionId: string }): React.JSX.Element {
+  const destinations = useSessionDestinations();
+  return (
+    <button
+      type="button"
+      className="meridian-clickable-word"
+      onClick={() => destinations.openSession(sessionId)}
+    >
+      Open
+    </button>
   );
 }
 

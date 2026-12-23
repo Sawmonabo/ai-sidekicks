@@ -5,7 +5,7 @@
 //! nothing; a closed session, or one being purged, takes no change.
 
 use std::error::Error;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -52,12 +52,15 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::project::service::ForgottenProjectSessions;
 use tokio_util::task::TaskTracker;
 
+use crate::create::hand_off::HandOffEnding;
 use crate::directory::lookups::never_activated_sql;
 use crate::run::ids::read_session_run_ids;
 
+mod hand_off;
+
 /// The statements the session changes prepare on a read connection: the session's facts, whether
-/// it was never activated, its runs, and the providers their bindings name.
-pub const SESSION_CHANGES_STATEMENT_CAPACITY: usize = 4;
+/// it was never activated, its runs, the providers their bindings name and a pending withdrawal.
+pub const SESSION_CHANGES_STATEMENT_CAPACITY: usize = 5;
 
 // The latest rename through the session's type index. Guard the origin too, since a person
 // can change a name and put the original spelling back while a provider change is in flight.
@@ -99,6 +102,9 @@ pub enum SessionChangeError {
     /// provider no registered driver answers (`provider.notFound`) and ended nothing.
     #[error(transparent)]
     Refused(#[from] DomainError),
+    /// An unarchive could not finish withdrawing a pending hand-off.
+    #[error("ending the session's hand-off failed")]
+    HandOff(#[source] Box<dyn Error + Send + Sync>),
     /// SQLite refused a read of the session, or a stored fact did not read.
     #[error("reading the session failed")]
     Read(#[from] rusqlite::Error),
@@ -128,6 +134,7 @@ impl From<SessionChangeError> for HandlerError {
             SessionChangeError::Driver(driver) => driver.into(),
             fault @ (SessionChangeError::Read(_)
             | SessionChangeError::ReadPool(_)
+            | SessionChangeError::HandOff(_)
             | SessionChangeError::Name(_)
             | SessionChangeError::Draft(_)
             | SessionChangeError::Append(_)) => Self::Internal(Box::new(fault)),
@@ -184,7 +191,9 @@ pub struct SessionChanges {
     name_pushes: TaskTracker,
     /// Finishes the create of a session the person unarchived back to `provisioning`.
     unarchived_creates: PortRegistration<Arc<dyn UnarchivedCreateListener>>,
-    /// Every finish of an unarchived session's create, so the stop waits for each.
+    /// Ends a fresh session's hand-off before a run has taken its seed.
+    hand_offs: PortRegistration<Weak<dyn HandOffEnding>>,
+    /// Every create finish and hand-off withdrawal, so the stop waits for each.
     create_finishes: TaskTracker,
 }
 
@@ -205,6 +214,7 @@ impl SessionChanges {
             voice: Arc::default(),
             name_pushes: TaskTracker::new(),
             unarchived_creates: PortRegistration::new("unarchived creates"),
+            hand_offs: PortRegistration::new("plan hand-off ending"),
             create_finishes: TaskTracker::new(),
         }
     }
@@ -336,6 +346,7 @@ impl SessionChanges {
     /// finish that fails is logged and leaves it `provisioning`. Refused as
     /// [`SessionChangeError::Refused`] says.
     pub async fn reactivate(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
+        self.end_archived_hand_off(session_id).await?;
         let is_create_unfinished = {
             let _hold = self.lock.acquire(session_id).await;
             // No finish activates an archived session, so the answer holds while the lock is held.
@@ -530,13 +541,26 @@ impl SessionChanges {
                 return Ok(false);
             };
             let draft = SessionEventDraft::of_session(session_id, &event)?;
+            let ends_hand_off = matches!(
+                event,
+                SessionEvent::SessionArchived(_) | SessionEvent::SessionClosed(_)
+            );
+            let mut transactional_prelude = vec![facts_unchanged_statement(&session_id, &facts)];
+            if ends_hand_off {
+                transactional_prelude.push(hand_off::request_end(session_id));
+            }
             let linkage = SessionEventLinkage {
                 occurred_at: occurred_at.clone(),
-                transactional_prelude: vec![facts_unchanged_statement(&session_id, &facts)],
+                transactional_prelude,
                 ..SessionEventLinkage::default()
             };
             match self.appender.append(draft, linkage).await {
-                Ok(_receipt) => return Ok(true),
+                Ok(_receipt) => {
+                    if ends_hand_off {
+                        self.withdraw_seed(session_id);
+                    }
+                    return Ok(true);
+                }
                 Err(error) if error.refused_statement_index() == Some(FACTS_GUARD_INDEX) => {}
                 Err(error) => return Err(error.into()),
             }

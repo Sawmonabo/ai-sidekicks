@@ -21,8 +21,8 @@ use sidekicks_contracts::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemAdmittedState, AgentQueueItemCanceledPayload,
     AgentQueueItemCanceledState, AgentQueueItemCreatedPayload, AgentQueueItemNotDeliveredPayload,
     AgentQueueItemNotDeliveredState, AgentQueueItemSupersededPayload,
-    AgentQueueItemSupersededState, MessageContent, MessageText, PlanMessage, QueueItemId,
-    QueueItemQueuedState, SessionMention, UserMessageSentPayload,
+    AgentQueueItemSupersededState, MessageContent, MessageText, PlanMessage, PlanMessageKind,
+    QueueItemId, QueueItemQueuedState, SessionMention, UserMessageSentPayload,
 };
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, RunQueuedSessionAgentPayload,
@@ -100,11 +100,16 @@ pub(crate) enum SendRoute {
     },
 }
 
+/// The planning session's event and guarded write committed with a plan message.
+pub type PlanVerdictWrite = (SessionEventDraft, SessionEventLinkage);
+
 /// One send as it is recorded: the new row, where it goes, for a retry the not-delivered message
 /// it sends again, which then reads superseded, and for a message of files alone what its files
 /// are. A message's row names the device that sent it, and a plan message's the device whose
 /// verdict it carries out, the message's actor.
 pub(crate) struct RecordedSend {
+    /// The plan verdict to commit only if this send lands.
+    pub(crate) verdict: Option<Box<PlanVerdictWrite>>,
     /// The sessions the person named in the message.
     pub(crate) mentions: Vec<SessionMention>,
     /// The row to insert.
@@ -250,6 +255,7 @@ impl QueueRecorder {
         send: RecordedSend,
     ) -> Result<QueueItemRecord, RecordSendError> {
         let RecordedSend {
+            verdict,
             mentions,
             spend_limit,
             item,
@@ -354,15 +360,14 @@ impl QueueRecorder {
                     mentions,
                 )?
             }
-            // A plan message is recorded as the message it opens its run with, carrying its plan.
-            QueueItemBody::PlanMessage {
-                plan_message, text, ..
-            } => {
+            // Only the queued opening carries provider instructions and the local transcript path.
+            QueueItemBody::PlanMessage { plan_message, .. } => {
                 preceding_events.extend(item_events);
+                let words = plan_message_label(plan_message.kind);
                 sent_message_draft(
                     &item,
-                    text.clone().into(),
-                    message_first_words(text.as_str(), &[]),
+                    MessageText::new(words.to_owned()).expect("the plan label contains no NUL"),
+                    message_first_words(words, &[]),
                     None,
                     Some(plan_message.clone()),
                     Vec::new(),
@@ -386,6 +391,9 @@ impl QueueRecorder {
             ..SessionEventLinkage::default()
         };
         let mut appends = vec![(draft, linkage)];
+        if let Some(verdict) = verdict {
+            appends.push(*verdict);
+        }
         if let Some(spend_limit_usd_micros) = spend_limit {
             let reached = SessionEventDraft::new(
                 sidekicks_contracts::session::controls::events::SessionSpendLimitReachedPayload {
@@ -748,6 +756,14 @@ fn admitted_event(item: &QueueItemRecord, run_id: RunId) -> SessionEvent {
         state: AgentQueueItemAdmittedState::Value,
         run_id,
     })
+}
+
+/// The person's words on a plan send, also the only words a retry may repeat.
+pub(crate) fn plan_message_label(kind: PlanMessageKind) -> &'static str {
+    match kind {
+        PlanMessageKind::Build => "Build it",
+        PlanMessageKind::Seed => "Build this plan.",
+    }
 }
 
 // The `user.message.sent` of the words `message` that `item` sends, read as `first_words`, under

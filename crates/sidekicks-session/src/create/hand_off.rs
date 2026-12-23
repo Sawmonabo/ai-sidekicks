@@ -16,13 +16,14 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Weak};
 
+use crate::run::agent::read_session_lead;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::plan::{PlanHandOffStep, PlanId};
+use sidekicks_contracts::plan::{PlanFreshSession, PlanHandOffStep, PlanId};
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::repo::mount::ExecutionMode;
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
 use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemState};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::directory::SessionLead;
@@ -31,6 +32,9 @@ use sidekicks_contracts::session::methods::{SessionShape, SessionState};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
+use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
@@ -44,7 +48,6 @@ use crate::changes::session_name_of;
 use crate::create::provisioning::{SessionFinishFailure, failed_at, finish_failure};
 use crate::create::{CreateTarget, SessionCreateError, SessionCreation};
 use crate::queue_store::plan_message::plan_message_item_sql;
-use crate::queue_store::{QueueItemReader, RecordedQueueItemState};
 
 const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
   (session_id, client_idempotency_key, plan_id, planning_session_id, lead, permission_level,
@@ -52,18 +55,24 @@ const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
   VALUES (@sessionId, @key, @planId, @planningSessionId, @lead, @permissionLevel, @title,
           @deviceId)";
 
-// Deletes a fresh session's hand-off row while no run has admitted its seed.
-static DELETE_UNSEEDED_HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
+/// SQL matching a hand-off whose seed has not been admitted, including one handed back.
+pub fn seed_not_admitted_sql(hand_off: &str) -> String {
     let seed_kind = format!("'{}'", <&'static str>::from(PlanMessageKind::Seed));
     format!(
-        "DELETE FROM session_hand_offs
-  WHERE session_id = @sessionId AND NOT EXISTS (
-    SELECT 1 FROM queue_items AS item
-    WHERE item.session_id = session_hand_offs.session_id AND item.state = '{admitted}'
-      AND {seed}
-  )",
+        "NOT EXISTS (
+            SELECT 1 FROM queue_items AS item
+            WHERE item.session_id = {hand_off}.session_id AND item.state = '{admitted}'
+              AND {seed}
+        )",
         admitted = <&'static str>::from(QueueItemState::Admitted),
-        seed = plan_message_item_sql("item", "session_hand_offs.plan_id", &seed_kind),
+        seed = plan_message_item_sql("item", &format!("{hand_off}.plan_id"), &seed_kind),
+    )
+}
+
+static DELETE_UNSEEDED_HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "DELETE FROM session_hand_offs WHERE session_id = @sessionId AND {}",
+        seed_not_admitted_sql("session_hand_offs")
     )
 });
 
@@ -75,6 +84,9 @@ const SELECT_HAND_OFFS_SQL: &str = "SELECT session_id, client_idempotency_key, p
         planning_session_id, lead, permission_level, title, device_id
    FROM session_hand_offs";
 
+static SELECT_BY_SESSION_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("{SELECT_HAND_OFFS_SQL} WHERE session_id = ?1"));
+
 static SELECT_HAND_OFF_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{SELECT_HAND_OFFS_SQL}\n  WHERE client_idempotency_key = @key"));
 
@@ -83,10 +95,13 @@ static SELECT_HAND_OFF_SQL: LazyLock<String> =
 static SELECT_HAND_OFFS_IN_ORDER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{SELECT_HAND_OFFS_SQL}
-  WHERE @projectId IS NULL
+  WHERE (@projectId IS NULL
      OR session_id IN (SELECT session_id FROM session_create_requests
-                        WHERE project_id = @projectId)
-  ORDER BY session_id"
+                        WHERE project_id = @projectId))
+    AND (seed_queued = 0 OR end_requested = 1
+         OR session_id IN (SELECT id FROM sessions WHERE state IN ('archived', 'closed', 'purgeRequested')))
+    AND {}
+  ORDER BY session_id", seed_not_admitted_sql("session_hand_offs")
     )
 });
 
@@ -243,7 +258,76 @@ pub fn read_hand_off(
         .optional()
 }
 
+/// The hand-off to a fresh session, including one whose birth has not committed yet.
+pub fn read_hand_off_by_session(
+    reader: &Connection,
+    fresh_session_id: SessionId,
+) -> rusqlite::Result<Option<SessionHandOff>> {
+    reader
+        .prepare_cached(&SELECT_BY_SESSION_SQL)?
+        .query_row([fresh_session_id.text().as_str()], hand_off_of_row)
+        .optional()
+}
+
 impl SessionCreation {
+    /// Checks the destination against the current account before any part of a hand-off is
+    /// written. A chat also needs a hold on the existing managed folder.
+    pub async fn prepare_hand_off(
+        &self,
+        session_id: SessionId,
+        read_bound: i64,
+        fresh: &PlanFreshSession,
+    ) -> Result<(SessionLead, Option<RepoMountId>), SessionCreateError> {
+        let (planning, folder) = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let planning = read_session_lead(&snapshot, &session_id, read_bound)?
+                    .ok_or_else(|| session_not_found(&session_id))?;
+                Ok::<_, SessionCreateError>((planning, planning_folder(&snapshot, session_id)?))
+            })
+            .await?;
+        let driver = self.lead_driver(planning.agent_id, &fresh.provider_name)?;
+        let account = self
+            .resolve_account(&fresh.provider_name)
+            .await?
+            .provider_account_id;
+        let lead = if planning.binding.provider_name == fresh.provider_name {
+            super::session_lead(&planning.binding)
+        } else {
+            self.default_session_lead(fresh.provider_name.clone(), account.clone())
+                .await?
+        };
+        self.check_lead(planning.agent_id, &lead, driver.as_ref())
+            .await?;
+        let modes = driver
+            .list_modes(ListModesParams {
+                session_id: None,
+                provider_account_id: Some(account),
+                model: Some(lead.model_id.clone()),
+            })
+            .await?;
+        let level = <&'static str>::from(fresh.level);
+        if !modes.iter().any(|mode| mode.id.as_str() == level) {
+            return Err(permission_level_not_offered(fresh.level).into());
+        }
+        let (Some(repository), Some(root)) = (folder.repository, folder.working_folder) else {
+            return Err(DomainError::new(
+                "The planning session's folder is no longer attached.",
+                RefusalCode::RepoMountNotFound,
+            )
+            .with_detail(json!({ "sessionId": session_id }))
+            .into());
+        };
+        self.workspaces
+            .check_binding(repository.repo_mount_id, &root)
+            .await?;
+        Ok((
+            lead,
+            (folder.shape == SessionShape::Chat).then_some(repository.repo_mount_id),
+        ))
+    }
+
     /// Hands the creation the daemon's seeding port, once, while the daemon wires its services and
     /// before its start pass. Fails with the handle when one was handed already.
     pub fn set_hand_off_seeding(
@@ -460,31 +544,16 @@ impl SessionCreation {
     }
 }
 
-// Every hand-off whose seed no run has taken, those whose fresh session was made in `project_id`
-// when it names one: no seed in the fresh session's queue, or one still waiting or never
-// delivered.
+// A stopped birth or seed needs another attempt. A stopped withdrawal must finish first.
 fn query_unseeded_hand_offs(
     reader: &Connection,
     project_id: Option<ProjectId>,
 ) -> rusqlite::Result<Vec<SessionHandOff>> {
     let project = project_id.map(|project_id| project_id.text().as_str().to_owned());
-    let hand_offs = reader
+    reader
         .prepare_cached(&SELECT_HAND_OFFS_IN_ORDER_SQL)?
         .query_map(named_params! { "@projectId": project }, hand_off_of_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let queue = QueueItemReader::new(reader);
-    let mut unseeded = Vec::new();
-    for hand_off in hand_offs {
-        let seed = queue.get_plan_message(
-            &hand_off.session_id,
-            &hand_off.plan_id,
-            PlanMessageKind::Seed,
-        )?;
-        if seed.is_none_or(|seed| seed.state != RecordedQueueItemState::Admitted) {
-            unseeded.push(hand_off);
-        }
-    }
-    Ok(unseeded)
+        .collect()
 }
 
 fn hand_off_of_row(row: &Row<'_>) -> rusqlite::Result<SessionHandOff> {
@@ -500,6 +569,16 @@ fn hand_off_of_row(row: &Row<'_>) -> rusqlite::Result<SessionHandOff> {
     })
 }
 
+fn planning_folder(
+    reader: &Connection,
+    planning_session_id: SessionId,
+) -> Result<SessionWorkingFolder, SessionCreateError> {
+    read_working_folder(reader, &planning_session_id).map_err(|error| match error {
+        WorkingFolderReadError::Refused(refusal) => SessionCreateError::Refused(refusal),
+        WorkingFolderReadError::Database(database) => SessionCreateError::Row(database),
+    })
+}
+
 // The hand-off `key` holds, its planning session's working folder and the project the fresh
 // session is made in, read in one snapshot.
 fn read_hand_off_birth(
@@ -511,11 +590,7 @@ fn read_hand_off_birth(
         return Err(hand_off_session_not_found(key).into());
     };
     let planning_session_id = hand_off.planning_session_id;
-    let planning_folder =
-        read_working_folder(&snapshot, &planning_session_id).map_err(|error| match error {
-            WorkingFolderReadError::Refused(refusal) => SessionCreateError::Refused(refusal),
-            WorkingFolderReadError::Database(database) => SessionCreateError::Row(database),
-        })?;
+    let planning_folder = planning_folder(&snapshot, planning_session_id)?;
     let (live_project, recorded_project) = snapshot
         .prepare_cached(&SELECT_PLANNING_PROJECT_SQL)?
         .query_row(

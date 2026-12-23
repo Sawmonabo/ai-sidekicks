@@ -77,6 +77,7 @@ impl Form {
                 plan_message: PlanMessage {
                     plan_id: PlanId::try_from(mint_uuid_v7()).expect("a minted UUID is a plan id"),
                     kind: PlanMessageKind::Build,
+                    seed_artifact_id: None,
                     source_session_id: None,
                 },
                 text: FreeFormText::new("Implement the plan.".to_owned()).expect("a plan message"),

@@ -127,6 +127,11 @@ import {
   type ProviderMethodTypes,
 } from "@ai-sidekicks/contracts/provider/settings";
 import {
+  PLAN_METHOD_DESCRIPTORS,
+  type PlanMethodDescriptors,
+  type PlanMethodTypes,
+} from "@ai-sidekicks/contracts/plan";
+import {
   QUESTION_METHOD_DESCRIPTORS,
   type QuestionMethodDescriptors,
   type QuestionMethodTypes,
@@ -302,6 +307,7 @@ type WindowMethodTables = DaemonBackupMethodDescriptors &
   McpEventMethodDescriptors &
   McpMethodDescriptors &
   OrchestrationMethodDescriptors &
+  PlanMethodDescriptors &
   PluginMethodDescriptors &
   Omit<PresenceMethodDescriptors, "presence.heartbeat.send"> &
   ProviderAccountMethodDescriptors &
@@ -358,6 +364,7 @@ export type WindowMethodTypes = DaemonBackupMethodTypes &
   McpEventMethodTypes &
   McpMethodTypes &
   OrchestrationMethodTypes &
+  PlanMethodTypes &
   PluginMethodTypes &
   Omit<PresenceMethodTypes, "presence.heartbeat.send"> &
   ProviderAccountMethodTypes &
@@ -477,6 +484,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...MCP_EVENT_METHOD_DESCRIPTORS,
     ...MCP_METHOD_DESCRIPTORS,
     ...ORCHESTRATION_METHOD_DESCRIPTORS,
+    ...PLAN_METHOD_DESCRIPTORS,
     ...PLUGIN_METHOD_DESCRIPTORS,
     "presence.read": PRESENCE_METHOD_DESCRIPTORS["presence.read"],
     "presence.subscribe": PRESENCE_METHOD_DESCRIPTORS["presence.subscribe"],

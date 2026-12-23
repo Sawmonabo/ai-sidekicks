@@ -286,7 +286,9 @@ CREATE TABLE session_hand_offs (
   lead                    TEXT NOT NULL,
   permission_level        TEXT NOT NULL CHECK(permission_level IN ({permission_levels})),
   title                   TEXT NOT NULL,
-  device_id               TEXT NOT NULL
+  device_id               TEXT NOT NULL,
+  seed_queued             INTEGER NOT NULL DEFAULT 0 CHECK(seed_queued IN (0, 1)),
+  end_requested           INTEGER NOT NULL DEFAULT 0 CHECK(end_requested IN (0, 1))
 ) STRICT;
 
 -- The purge mark's refusal finds a planning session's hand-offs by it.

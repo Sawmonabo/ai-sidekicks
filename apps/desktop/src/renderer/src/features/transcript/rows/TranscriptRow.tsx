@@ -19,6 +19,9 @@ import { MessageRow, type MessageRowProps } from "./MessageRow.js";
 import { classifyTranscriptRow } from "./kind.js";
 import { ThinkingRowWithRead } from "./thinking/ThinkingRowWithRead.js";
 import { reasoningRunIdOf } from "./thinking/reasoning-reading.js";
+import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
+import type { PlanMessage } from "@ai-sidekicks/contracts/run/queue";
+import { PlanRow, SeedPlan } from "./PlanRow.js";
 import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
 import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
 import { WorkflowRow } from "./WorkflowRow.js";
@@ -85,6 +88,19 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
     throw new Error(`TranscriptRow has no card for a ${props.row.type} row.`);
   }
   switch (rowKind.kind) {
+    case "plan": {
+      const source = projectedPayload(props.row) as unknown as PlanProposedPayload;
+      const session = waitingRowsChannel?.sessionStore;
+      if (!session) throw new Error("A plan needs its session.");
+      return (
+        <PlanRow
+          session={session}
+          timestamp={props.row.timestamp}
+          source={source}
+          text={source.text}
+        />
+      );
+    }
     case "question": {
       const Options = findComposerRenderers()?.questionOptions;
       if (Options === undefined) throw new Error("No composer is registered for this question");
@@ -115,11 +131,12 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
     case "agent-message":
     case "thinking": {
       const sessionStore = waitingRowsChannel?.sessionStore;
+      const plan = projectedPayload(props.row)["planMessage"] as PlanMessage | undefined;
       const delivered =
         rowKind.kind === "user-message" &&
         waitingRow === undefined &&
         !props.isSuperseded &&
-        projectedPayload(props.row)["planMessage"] === undefined &&
+        plan === undefined &&
         sessionStore !== undefined;
       const card: MessageRowProps = {
         row: props.row,
@@ -172,6 +189,18 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
             />
           ) : undefined,
       };
+      if (plan?.seedArtifactId && sessionStore) {
+        return (
+          <>
+            <MessageRow {...card} />
+            <SeedPlan
+              artifactId={plan.seedArtifactId}
+              session={sessionStore}
+              timestamp={props.row.timestamp}
+            />
+          </>
+        );
+      }
       return delivered ? (
         <DeliveredMessage {...card} session={sessionStore} />
       ) : (

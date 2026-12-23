@@ -151,7 +151,7 @@ async fn a_seed_plan_survives_removal_of_its_planning_row() {
     );
     for session_id in [fresh, fresh, second] {
         verdicts
-            .write_seed_manifest(session_id, plan_id, text.clone())
+            .write_seed_manifest(session_id, fixture.store.session_id, plan_id, text.clone())
             .await
             .expect("the seed copy is written or already there");
     }

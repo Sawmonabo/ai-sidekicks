@@ -119,7 +119,7 @@ pub struct SessionEventAppender {
 }
 
 /// The envelope linkage and the atomic table write one append carries.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SessionEventLinkage {
     /// The instant the main event records, for a producer whose rows in the same write carry it
     /// too; its draft's when `None`, else the clock's. A preceding event records its own draft's.

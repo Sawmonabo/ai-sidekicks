@@ -20,14 +20,16 @@ fn plan_schema_sql() -> String {
     let handed_off = <&'static str>::from(PlanState::HandedOff);
     format!(
         "
--- One row per plan, rebuilt from plan.proposed, plan.accepted, plan.handedOff, plan.kept and
--- plan.hold.ended.
+-- One row per plan, including its card and its latest hand-off failure.
 CREATE TABLE plans (
   id                TEXT PRIMARY KEY,
   session_id        TEXT NOT NULL,             -- the planning session
   run_id            TEXT NOT NULL,
   artifact_id       TEXT NOT NULL REFERENCES artifact_manifests(id),
   title             TEXT NOT NULL,             -- the plan's first heading
+  step_count        INTEGER NOT NULL,
+  file_count        INTEGER NOT NULL,
+  hand_off_failure  TEXT,                      -- latest failure, cleared on delivery or withdrawal
   -- Whether a held provider request waits on the verdict.
   holds_request     INTEGER NOT NULL CHECK(holds_request IN (0, 1)),
   state             TEXT NOT NULL DEFAULT '{waiting}' CHECK(state IN ({states})),
@@ -39,7 +41,7 @@ CREATE TABLE plans (
   CHECK((state = '{handed_off}') = (fresh_session_id IS NOT NULL))
 ) STRICT;
 
-CREATE INDEX idx_plans_session ON plans(session_id);
+CREATE INDEX idx_plans_session ON plans(session_id, state);
 CREATE INDEX idx_plans_fresh_session ON plans(fresh_session_id) WHERE fresh_session_id IS NOT NULL;
 -- A run's end reads the plans it still holds.
 CREATE INDEX idx_plans_waiting_run ON plans(run_id) WHERE state = '{waiting}';

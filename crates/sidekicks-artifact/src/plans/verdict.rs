@@ -11,6 +11,7 @@
 //! same lock, its row deleted and the plan waiting again, in one write on the planning log.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
@@ -24,13 +25,16 @@ use sidekicks_contracts::plan::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_session::create::hand_off::{delete_unseeded_hand_off_statement, has_hand_off};
+use sidekicks_session::plan_holds::HeldPlan;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
@@ -41,9 +45,11 @@ use crate::manifest_write::{
 };
 use crate::payload_store::ContentHash;
 use crate::plans::service::{PLAN_MEDIA_TYPE, PlanError};
-use crate::plans::store::{hold_end_write, settle_verdict_statement};
+use crate::plans::store::{hold_end_write, restored_plan_run, settle_verdict_statement};
 use crate::publish::{ArtifactPublishService, DaemonPayload};
 use crate::refusals::ArtifactError;
+
+pub(crate) mod pending;
 
 /// The index of a settle's write at which the caller's own statements begin, after the settle's
 /// guarded update; a refusal at or past it is the caller's statement's.
@@ -208,6 +214,28 @@ impl PlanVerdicts {
         Ok(Some(text))
     }
 
+    /// Resolves a lost provider request even when its withdrawal notification is still in flight.
+    pub async fn request_withdrawn(
+        &self,
+        hold: &KeyHold<'_, PlanId>,
+        session_id: SessionId,
+    ) -> Result<PlanSettleOutcome, PlanError> {
+        let plan_id = *hold.key();
+        crate::plans::service::end_hold(
+            &self.appender,
+            HeldPlan {
+                plan_id,
+                session_id,
+            },
+            PlanHoldEndedReason::Withdrawn,
+        )
+        .await?;
+        Ok(match self.read_plan(plan_id).await? {
+            Some(stored) => PlanSettleOutcome::Unchanged(stored),
+            None => PlanSettleOutcome::Gone,
+        })
+    }
+
     /// Settles the plan `hold` holds, of the planning session `session_id`, with `verdict` from
     /// `device_id`, in one write: the guarded settle at index 0, then `caller_statements`, then the
     /// verdict's event, which records the instant the settle stores. A plan no longer waiting
@@ -222,6 +250,32 @@ impl PlanVerdicts {
         device_id: DeviceId,
         caller_statements: Vec<WriteStatement>,
     ) -> Result<PlanSettleOutcome, PlanError> {
+        let plan_id = *hold.key();
+        let (event, linkage) =
+            Self::verdict_write(hold, session_id, verdict, device_id, caller_statements);
+        let appended = self.appender.append(event, linkage).await;
+        match appended {
+            Ok(_receipt) => Ok(PlanSettleOutcome::Settled),
+            // Under the hold nothing puts a plan back to waiting, so the row read is final.
+            Err(failure) if failure.refused_statement_index() == Some(0) => {
+                Ok(match self.read_plan(plan_id).await? {
+                    Some(stored) => PlanSettleOutcome::Unchanged(stored),
+                    None => PlanSettleOutcome::Gone,
+                })
+            }
+            Err(failure) => Err(failure.into()),
+        }
+    }
+
+    /// Builds the guarded verdict write for the planning log. A build with a follow-up commits
+    /// this with the queue item, so a restart can never leave a sent build awaiting a verdict.
+    pub fn verdict_write(
+        hold: &KeyHold<'_, PlanId>,
+        session_id: SessionId,
+        verdict: PlanSettleVerdict,
+        device_id: DeviceId,
+        caller_statements: Vec<WriteStatement>,
+    ) -> (SessionEventDraft, SessionEventLinkage) {
         let plan_id = *hold.key();
         let (state, fresh_session_id, event) = match verdict {
             PlanSettleVerdict::Keep => (
@@ -265,28 +319,14 @@ impl PlanVerdicts {
             &resolved_at,
         ));
         transactional_prelude.extend(caller_statements);
-        let appended = self
-            .appender
-            .append(
-                event,
-                SessionEventLinkage {
-                    occurred_at: Some(resolved_at),
-                    transactional_prelude,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await;
-        match appended {
-            Ok(_receipt) => Ok(PlanSettleOutcome::Settled),
-            // Under the hold nothing puts a plan back to waiting, so the row read is final.
-            Err(failure) if failure.refused_statement_index() == Some(0) => {
-                Ok(match self.read_plan(plan_id).await? {
-                    Some(stored) => PlanSettleOutcome::Unchanged(stored),
-                    None => PlanSettleOutcome::Gone,
-                })
-            }
-            Err(failure) => Err(failure.into()),
-        }
+        (
+            event,
+            SessionEventLinkage {
+                occurred_at: Some(resolved_at),
+                transactional_prelude,
+                ..SessionEventLinkage::default()
+            },
+        )
     }
 
     /// Ends the hand-off of the plan `hold` holds to `fresh_session_id`, in one write on the
@@ -307,24 +347,61 @@ impl PlanVerdicts {
         {
             return Ok(HandOffEnd::NotHandedOff);
         }
-        let (plan_statements, event) = hold_end_write(
-            stored.session_id,
-            plan_id,
-            PlanHoldEndedReason::FreshSessionGone,
-        );
-        let mut transactional_prelude = Vec::with_capacity(1 + plan_statements.len());
-        transactional_prelude.push(delete_unseeded_hand_off_statement(&fresh_session_id));
-        transactional_prelude.extend(plan_statements);
-        let appended = self
-            .appender
-            .append(
-                event,
-                SessionEventLinkage {
-                    transactional_prelude,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await;
+        let session = SESSION_APPEND_LOCK.acquire(stored.session_id).await;
+        let mut is_read_again = false;
+        let appended = loop {
+            let restored = self
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, PlanError>(restored_plan_run(reader, plan_id)?)
+                })
+                .await?;
+            let (plan_statements, event) = hold_end_write(
+                stored.session_id,
+                plan_id,
+                PlanHoldEndedReason::FreshSessionGone,
+                restored,
+            );
+            let mut transactional_prelude = Vec::with_capacity(2 + plan_statements.len());
+            transactional_prelude.push(delete_unseeded_hand_off_statement(&fresh_session_id));
+            transactional_prelude.extend(plan_statements);
+            // A verdict queued before the append lock can settle the newer card after our read.
+            // Refuse that stale attention event and read the committed order once more.
+            let guard = transactional_prelude.len();
+            let state = if restored.is_some() {
+                PlanState::Waiting
+            } else {
+                PlanState::Open
+            };
+            transactional_prelude.push(WriteStatement {
+                sql: Cow::Borrowed("SELECT 1 FROM plans WHERE id = @planId AND state = @state"),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@planId", plan_id.text().as_str()),
+                    text_binding("@state", state.into()),
+                ]),
+                expected_row_count: Some(1),
+            });
+            let appended = self
+                .appender
+                .append_held(
+                    &session,
+                    event,
+                    SessionEventLinkage {
+                        transactional_prelude,
+                        ..SessionEventLinkage::default()
+                    },
+                )
+                .await;
+            match appended {
+                Err(failure)
+                    if !is_read_again && failure.refused_statement_index() == Some(guard) =>
+                {
+                    is_read_again = true;
+                }
+                result => break result,
+            }
+        };
+        drop(session);
         match appended {
             Ok(_receipt) => Ok(HandOffEnd::Ended),
             // Best effort: a purge of the fresh session takes no plan lock, so the row can go
@@ -354,6 +431,7 @@ impl PlanVerdicts {
     pub async fn write_seed_manifest(
         &self,
         fresh_session_id: SessionId,
+        planning_session_id: SessionId,
         plan_id: PlanId,
         text: String,
     ) -> Result<(), PlanError> {
@@ -364,7 +442,11 @@ impl PlanVerdicts {
             artifact_type: ArtifactType::Summary,
             payload: ByteBuffer::from(text.into_bytes()),
             media_type: PLAN_MEDIA_TYPE.to_owned(),
-            metadata: JsonRecord::default(),
+            metadata: JsonRecord::new(BTreeMap::from([(
+                "sourceSessionId".to_owned(),
+                AnyValue(serde_json::Value::String(planning_session_id.to_string())),
+            )]))
+            .expect("the source session key is a valid metadata name"),
         };
         let appender = Arc::clone(&self.appender);
         self.publisher

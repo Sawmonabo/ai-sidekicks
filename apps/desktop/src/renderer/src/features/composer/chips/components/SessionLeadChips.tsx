@@ -25,6 +25,7 @@ import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionSto
 import { selectStandingEvents } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { ComposerLeadContext, useComposerLead } from "../hooks/useComposerLead.js";
 import { leadChangeFor } from "../lead-change.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 
@@ -41,15 +42,21 @@ interface SessionLeadChipsProps {
 }
 
 const LEVEL_EVENTS: ReadonlySet<string> = new Set([
+  "plan.accepted",
+  "plan.proposed",
   "session.notice.posted",
   "session.waitingChanges.changed",
   "session.addedFolders.changed",
   "session.pendingWorkingFolder.changed",
 ]);
 
-/** Show only the live binding, including the provider's observed effort and speed after a change. */
-export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Element {
-  const { bridge, sessionId, heldDraft } = props;
+/** The chips and the plan picker share one live lead, level and model catalog. */
+export function SessionLeadProvider(
+  props: Pick<SessionLeadChipsProps, "bridge" | "sessionId" | "sessionStore"> & {
+    readonly children: ReactNode;
+  },
+): React.JSX.Element {
+  const { bridge, sessionId } = props;
   const clock = useClock();
   const sections = useProviderSections();
   const feed = agentListFeedFor(bridge);
@@ -57,7 +64,6 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
   const lead = findSessionLead(agents);
   const binding = lead?.binding;
   const provider = binding?.providerName;
-  const held = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
   // A switch following the current account can leave both binding records unpinned.
   const standing = useSessionStore(props.sessionStore, selectStandingEvents);
   const switched = standing.findLast((event) => {
@@ -100,6 +106,20 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
     modelId: binding?.modelId,
     largerWindow: binding?.largerWindow,
   });
+  return (
+    <ComposerLeadContext value={{ agents, controls, feed, lead }}>
+      {props.children}
+    </ComposerLeadContext>
+  );
+}
+
+/** Show only the live binding, including the provider's observed effort and speed after a change. */
+export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Element {
+  const { bridge, sessionId, heldDraft } = props;
+  const held = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
+  const { lead, controls, agents, feed } = useComposerLead();
+  const binding = lead?.binding;
+  const provider = binding?.providerName;
   const changes = leadChangeFor(props.sessionStore);
   const change = useSyncExternalStore(changes.subscribe, changes.snapshot);
   const configure = (act: string, request: Omit<AgentConfigUpdateRequest, "agentId">): void => {

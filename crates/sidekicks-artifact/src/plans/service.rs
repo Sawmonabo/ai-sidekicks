@@ -43,9 +43,9 @@ use crate::validation::file_name_metadata;
 pub mod test_fixture;
 
 /// The statements the plans' services prepare on a read connection: the plans of a session still
-/// waiting on a held request (`HELD_PLANS_SQL`), those still waiting on a held request or on none
-/// (`WAITING_PLANS_OF_SESSION_SQL`), and the verdicts' read of one plan (`PLAN_BY_ID_SQL`).
-pub const PLANS_STATEMENT_CAPACITY: usize = 3;
+/// waiting with and without a held request, a verdict's row and text, the seed manifest,
+/// and the outstanding proposal and failed hand-offs.
+pub const PLANS_STATEMENT_CAPACITY: usize = 7;
 
 /// The media type a plan's artifact, and its seed copy in a fresh session, is kept under.
 pub(crate) const PLAN_MEDIA_TYPE: &str = "text/markdown";
@@ -148,8 +148,12 @@ impl PlansService {
                     let mut transactional_prelude = statements.clone();
                     let mut preceding_events = Vec::with_capacity(older.len() + 1);
                     for &plan_id in &older {
-                        let (statements, ended) =
-                            hold_end_write(session_id, plan_id, PlanHoldEndedReason::Superseded);
+                        let (statements, ended) = hold_end_write(
+                            session_id,
+                            plan_id,
+                            PlanHoldEndedReason::Superseded,
+                            None,
+                        );
                         transactional_prelude.extend(statements);
                         preceding_events.push(ended);
                     }
@@ -190,7 +194,8 @@ impl PlansService {
     /// still waits on the request its driver held; a plan that holds none, or that is settled,
     /// is left as it is. Fails as the write fails.
     pub async fn end_plan_hold(&self, hold_end: ProviderPlanHoldEnd) -> Result<(), PlanError> {
-        self.end_hold(
+        end_hold(
+            &self.appender,
             HeldPlan {
                 plan_id: hold_end.plan_id,
                 session_id: hold_end.session_id,
@@ -212,7 +217,7 @@ impl PlansService {
             .await?;
         let mut outcomes = Vec::with_capacity(held.len());
         for plan in held {
-            outcomes.push(self.end_hold(plan, PlanHoldEndedReason::RunEnded).await);
+            outcomes.push(end_hold(&self.appender, plan, PlanHoldEndedReason::RunEnded).await);
         }
         settle_all(
             outcomes,
@@ -224,25 +229,28 @@ impl PlansService {
             many @ SettleFailures::Many { .. } => PlanError::Several(Box::new(many)),
         })
     }
+}
 
-    // The hold's end in one write, nothing written when the guard finds the plan holding none.
-    async fn end_hold(&self, held: HeldPlan, reason: PlanHoldEndedReason) -> Result<(), PlanError> {
-        let (statements, event) = hold_end_write(held.session_id, held.plan_id, reason);
-        let appended = self
-            .appender
-            .append(
-                event,
-                SessionEventLinkage {
-                    transactional_prelude: statements,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await;
-        match appended {
-            Ok(_receipt) => Ok(()),
-            Err(failure) if failure.refused_statement_index() == Some(0) => Ok(()),
-            Err(failure) => Err(failure.into()),
-        }
+/// Ends a held request once. A concurrent driver notification can have settled it already.
+pub(super) async fn end_hold(
+    appender: &SessionEventAppender,
+    held: HeldPlan,
+    reason: PlanHoldEndedReason,
+) -> Result<(), PlanError> {
+    let (statements, event) = hold_end_write(held.session_id, held.plan_id, reason, None);
+    let appended = appender
+        .append(
+            event,
+            SessionEventLinkage {
+                transactional_prelude: statements,
+                ..SessionEventLinkage::default()
+            },
+        )
+        .await;
+    match appended {
+        Ok(_receipt) => Ok(()),
+        Err(failure) if failure.refused_statement_index() == Some(0) => Ok(()),
+        Err(failure) => Err(failure.into()),
     }
 }
 

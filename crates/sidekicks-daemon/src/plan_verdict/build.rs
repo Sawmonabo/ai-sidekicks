@@ -3,15 +3,14 @@
 //! A plan whose provider holds a request open has the driver answer it, then settles `accepted`,
 //! then stores mode Build. A plan holding no request has the driver move the session to Build,
 //! stores the mode before the build message is queued, since a resting process opens in the stored
-//! mode, and settles `accepted` only once the queue takes the message; a send that fails settles
-//! nothing and moves the session back to Plan.
+//! mode, and settles `accepted` in the same write as the message. A refusal restores Plan.
 
 use std::error::Error;
 
 use sidekicks_artifact::plans::verdict::{
     PlanSettleOutcome, PlanSettleVerdict, PlanVerdicts, StoredPlan,
 };
-use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::plan::{PlanId, PlanState};
 use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -31,13 +30,6 @@ use crate::plan_verdict::resolve::PlanResolveError;
 
 /// A waiting plan being built in its planning session: what the build reads and writes through,
 /// with the plan's lock held for the whole build.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler builds each person's plan through it"
-    )
-)]
 pub(super) struct PlanBuild<'build, 'lock> {
     /// The plans' verdicts, which settle the plan.
     pub(super) verdicts: &'build PlanVerdicts,
@@ -55,29 +47,19 @@ pub(super) struct PlanBuild<'build, 'lock> {
     pub(super) device_id: DeviceId,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the plan.resolve handler builds each person's plan through it"
-    )
-)]
 impl PlanBuild<'_, '_> {
     /// Builds a plan whose provider holds a request open: the driver answers it with the build,
     /// whose answer moves the provider's own mode; then the plan settles `accepted` with
     /// `plan.accepted`; then the session's mode is stored Build, a store already reading Build
-    /// taking no write. A request answered or withdrawn meanwhile writes nothing and answers the
-    /// plan as it now reads, and a settle the guard refuses stores nothing and answers what the
-    /// plan holds. Fails as the driver fails, nothing written, as the settle or a read fails, and
-    /// as the mode's store fails after the plan settled.
+    /// taking no write. A request withdrawn meanwhile closes the card without accepting it.
     pub(super) async fn build_held(&self) -> Result<PlanSettleOutcome, PlanResolveError> {
         match self.answer_driver().await? {
             PlanVerdictAnswer::Answered { .. } => {}
             PlanVerdictAnswer::NotHeld {} => {
-                return Ok(match self.verdicts.read_plan(*self.hold.key()).await? {
-                    Some(stored) => PlanSettleOutcome::Unchanged(stored),
-                    None => PlanSettleOutcome::Gone,
-                });
+                return Ok(self
+                    .verdicts
+                    .request_withdrawn(self.hold, self.plan.session_id)
+                    .await?);
             }
         }
         let settled = self.settle().await?;
@@ -97,10 +79,6 @@ impl PlanBuild<'_, '_> {
     /// nothing written; with `FollowUpMissing` or `FollowUpInvalid` when the driver answers no
     /// message or one a message refuses, and as the mode's store fails, each with the process
     /// returned to Plan and nothing written; and as the settle fails.
-    #[expect(
-        dead_code,
-        reason = "the plan.resolve handler builds each person's plan through it"
-    )]
     pub(super) async fn build_holding_no_request(
         &self,
         queue: &RunQueue,
@@ -142,22 +120,45 @@ impl PlanBuild<'_, '_> {
                 PlanMessage {
                     plan_id,
                     kind: PlanMessageKind::Build,
+                    seed_artifact_id: None,
                     source_session_id: None,
                 },
                 content,
                 ClientUuid::new(plan_id.text().as_str().to_owned())
                     .expect("a plan's id is a client UUID"),
                 self.device_id.clone(),
+                PlanVerdicts::verdict_write(
+                    self.hold,
+                    session_id,
+                    PlanSettleVerdict::Build,
+                    self.device_id.clone(),
+                    Vec::new(),
+                ),
             )
             .await;
         if let Err(failure) = sent {
+            // A read-back or continuation can fail after the queue and verdict committed.
+            let Some(stored) = self.verdicts.read_plan(plan_id).await? else {
+                return Ok(PlanSettleOutcome::Gone);
+            };
+            if stored.state == PlanState::Accepted {
+                tracing::warn!(
+                    %plan_id,
+                    error = &failure as &(dyn Error + 'static),
+                    "the build was queued but its delivery did not finish"
+                );
+                return Ok(PlanSettleOutcome::Settled);
+            }
             self.move_back_to_plan().await;
+            if stored.state != PlanState::Waiting {
+                return Ok(PlanSettleOutcome::Unchanged(stored));
+            }
             if let QueueError::Refused(refusal) = failure {
                 return Err(PlanResolveError::Refused(refusal));
             }
             return Err(PlanResolveError::Queue(failure));
         }
-        self.settle().await
+        Ok(PlanSettleOutcome::Settled)
     }
 
     // Hands the build to the planning session's driver.
@@ -189,10 +190,6 @@ impl PlanBuild<'_, '_> {
 
     // Moves the session back to Plan after a failed send; a move that fails is logged with the
     // plan, since the send's own failure is what the verdict answers.
-    #[expect(
-        dead_code,
-        reason = "the plan.resolve handler builds each person's plan through it"
-    )]
     async fn move_back_to_plan(&self) {
         if let Err(error) = self
             .sessions
@@ -210,10 +207,6 @@ impl PlanBuild<'_, '_> {
     // Returns a running process the driver moved to Build back to Plan through the driver's own
     // update, for a build that stops before its mode is stored; a failed move is logged with the
     // plan, since the build's own failure is what the verdict answers.
-    #[expect(
-        dead_code,
-        reason = "the plan.resolve handler builds each person's plan through it"
-    )]
     async fn return_process_to_plan(&self) {
         let session_id = self.plan.session_id;
         match self.driver.session_process_state(&session_id) {

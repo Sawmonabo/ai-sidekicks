@@ -107,3 +107,17 @@
 .meridian-transcript-row-layout:focus-within .meridian-transcript-row-layout__revealed {
   opacity: 1;
 }
+
+.meridian-transcript-row-layout--full {
+  grid-template-areas: "body" "footer";
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.meridian-transcript-row-layout--full .meridian-transcript-row-layout__edge,
+.meridian-transcript-row-layout--full .meridian-transcript-row-layout__gutter {
+  display: none;
+}
+
+.meridian-transcript-row-layout--full .meridian-transcript-row-layout__body {
+  max-inline-size: none;
+}

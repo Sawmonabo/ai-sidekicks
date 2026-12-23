@@ -22,12 +22,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, named_params};
 use serde_json::json;
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::{ProjectId, ProjectState};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -47,11 +45,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::account::resolver::{current_account_guard, select_current_account};
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::LeadBindingCheckParams;
-use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{HeldWorkEnd, KeyedLock};
@@ -92,6 +86,7 @@ pub mod fork;
 pub mod hand_off;
 pub mod import;
 pub use definition::session_lead;
+mod lead;
 mod provisioning;
 mod record;
 mod repair;
@@ -102,9 +97,10 @@ mod workflow;
 /// whether a project clones, the unborn chats, whether one chat is unborn, a session's state, a
 /// session's state with whether a hand-off names it, the key a session's create was recorded
 /// under, for a hand-off's birth its record, the planning session's working folder and its
-/// project, and for the start pass every hand-off and its seed's queue item. Forks also read
+/// project, and for the start pass each unfinished hand-off by destination and its progress.
+/// Forks also read
 /// their saved result, the parent's source and its name. Unattended runs look up a workflow session.
-pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 20;
+pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 21;
 
 // Each statement's position in `session.created`'s write: the request's record, then the account
 // guard; a project session's project and folder guards and its group guard follow.
@@ -489,87 +485,6 @@ impl SessionCreation {
         self.read_create_response(session, false).await
     }
 
-    // What a session's birth reads and checks before its `session.created`, for `target` under
-    // `session_id`: the lead's driver, whether its provider takes new sessions, the driver's check
-    // of the lead's binding, the agent's name, the provider's current account and the advisor the
-    // app picked, with no place and no name. Refuses as `create` says for the lead, its provider
-    // turned off for new sessions and its account.
-    async fn prepare_birth<'request>(
-        &self,
-        target: CreateTarget<'request>,
-        session_id: SessionId,
-        resolved: Option<AgentSubscribeEntry>,
-    ) -> Result<(NewSession<'request>, ResolvedAccount), SessionCreateError> {
-        let lead = target.lead;
-        let agent_id = resolved.as_ref().map_or_else(
-            || AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id"),
-            |agent| agent.agent_id,
-        );
-        let driver = self.lead_driver(agent_id, &lead.provider_name)?;
-        let settings = self
-            .settings
-            .read_machine_settings()
-            .await
-            .map_err(SessionCreateError::Settings)?;
-        if !settings
-            .provider_knobs
-            .knobs_of(&lead.provider_name)
-            .is_available_for_new_sessions()
-        {
-            return Err(provider_turned_off(&lead.provider_name).into());
-        }
-        driver.check_lead_binding(LeadBindingCheckParams {
-            agent_id,
-            options: lead.options.clone(),
-        })?;
-        let agent = match resolved {
-            Some(agent) => agent,
-            None => default_lead(
-                agent_id,
-                self.providers.descriptor(&lead.provider_name)?.name,
-                lead,
-            ),
-        };
-        let account = self.lead_account(&agent).await?;
-        let app_values = settings
-            .provider_settings
-            .as_map()
-            .get(&lead.provider_name)
-            .cloned()
-            .unwrap_or_else(ProviderRowValues::default);
-        let advisor_pick = driver.session_advisor_pick(&app_values);
-        let new_session = NewSession {
-            session_id,
-            target,
-            repair: None,
-            agent,
-            scratch_for: None,
-            place: None,
-            advisor_pick,
-            name: None,
-        };
-        Ok((new_session, account))
-    }
-
-    // The lead's driver; a provider no driver answers is refused `agent.providerAxisInvalid` on
-    // the lead's provider axis, for the lead `agent_id`.
-    fn lead_driver(
-        &self,
-        agent_id: AgentId,
-        provider: &ProviderId,
-    ) -> Result<Arc<dyn ProviderDriver>, SessionCreateError> {
-        // The registry's one refusal is a provider no driver answers.
-        let Ok(driver) = self.providers.lookup(provider) else {
-            return Err(
-                DriverError::from(ProviderAxisInvalid::provider_not_registered(
-                    agent_id, provider,
-                ))
-                .into(),
-            );
-        };
-        Ok(driver)
-    }
-
     /// Chooses the lead's installed place once for a new chat, preferring native installations.
     pub async fn chat_place(
         &self,
@@ -691,28 +606,6 @@ impl SessionCreation {
         }
     }
 
-    // The lead's provider's current account with its guard. Refuses
-    // `provider.account.notRegistered` where the provider has no account.
-    async fn resolve_account(
-        &self,
-        provider: &ProviderId,
-    ) -> Result<ResolvedAccount, SessionCreateError> {
-        let provider = provider.clone();
-        self.reads
-            .read(
-                ReadLength::Short,
-                move |connection| -> Result<_, SessionCreateError> {
-                    let provider_account_id =
-                        select_current_account(connection, &provider)?.into_required()?;
-                    Ok(ResolvedAccount {
-                        guard: current_account_guard(&provider_account_id, &provider),
-                        provider_account_id,
-                    })
-                },
-            )
-            .await
-    }
-
     // Where a project session runs. Refuses `project.notFound`, and `repoMount.notFound` for a
     // project neither cloning nor with an attached folder.
     async fn read_project_place(
@@ -784,29 +677,6 @@ impl<'a> CreateTarget<'a> {
             group_id: None,
             directory: None,
         }
-    }
-}
-
-fn default_lead(agent_id: AgentId, name: &str, lead: &SessionLead) -> AgentSubscribeEntry {
-    AgentSubscribeEntry {
-        agent_id,
-        name: FreeFormText::new(name.to_owned()).expect("a provider's name is short visible text"),
-        binding: AgentProviderBinding {
-            provider_name: lead.provider_name.clone(),
-            model_id: lead.model_id.clone(),
-            provider_account_id: None,
-            effort: lead.effort.clone(),
-            output_speed: lead.output_speed.clone(),
-            options: lead.options.clone(),
-            larger_window: lead.larger_window,
-        },
-        observed_effort: None,
-        observed_output_speed: None,
-        observed_options: None,
-        pending_switch: None,
-        resolved_configuration: None,
-        ancestry: Vec::new(),
-        created_at: WireInstant::now(),
     }
 }
 
@@ -958,15 +828,6 @@ pub(crate) fn project_folder_not_attached(project_id: ProjectId) -> DomainError 
         RefusalCode::RepoMountNotFound,
     )
     .with_detail(json!({ "projectId": project_id }))
-}
-
-// `provider.unavailable` for a lead whose provider is turned off for new sessions.
-fn provider_turned_off(provider: &ProviderId) -> DomainError {
-    DomainError::new(
-        "The provider is turned off for new sessions.",
-        RefusalCode::ProviderUnavailable,
-    )
-    .with_detail(json!({ "providerId": provider }))
 }
 
 #[cfg(test)]

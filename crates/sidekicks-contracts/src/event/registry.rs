@@ -229,6 +229,7 @@ session_event_types! {
         PlanKept = "plan.kept",
         PlanHoldEnded = "plan.hold.ended",
         PlanHandOffFailed = "plan.handOff.failed",
+        PlanHandOffCompleted = "plan.handOff.completed",
     ]
     /// The event types of the `usageTelemetry` category.
     USAGE_TELEMETRY_EVENT_TYPES = UsageTelemetry [

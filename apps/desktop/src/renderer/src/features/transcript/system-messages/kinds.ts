@@ -1,3 +1,4 @@
+import type { PlanHandOffCompletedPayload } from "@ai-sidekicks/contracts/plan";
 import type { WorktreeId } from "@ai-sidekicks/contracts/worktree/lifecycle";
 import type { SessionSweptToCheckoutPayload } from "@ai-sidekicks/contracts/worktree/events";
 import type { SessionExchangeEndedPayload } from "@ai-sidekicks/contracts/session/messaging";
@@ -75,6 +76,7 @@ export interface SystemMessageContent {
   readonly label: string;
   readonly command?: ProviderPlaceRequest;
   readonly parent?: string;
+  readonly freshSessionId?: string;
   readonly limit?:
     | { readonly kind: "steps"; readonly event: AgentRunStepLimitReachedPayload }
     | { readonly kind: "spend" | "tokens"; readonly sessionId: string };
@@ -92,6 +94,8 @@ export interface SystemMessageContent {
 
 /** The types of system messages a transcript can show. */
 export type SystemMessageKind =
+  | "plan-accepted"
+  | "plan-handed-off"
   | "workflow-command"
   | "forked-from"
   | "provider-switch"
@@ -149,6 +153,17 @@ interface SystemMessageBinding {
 
 /** Every event or notice the transcript presents as a system message. */
 export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemMessageBinding>> = {
+  "plan-accepted": {
+    wireType: "plan.accepted",
+    read: () => ({ label: "Plan accepted" }),
+  },
+  "plan-handed-off": {
+    wireType: "plan.handOff.completed",
+    read: (row) => ({
+      label: "Plan handed to a fresh session",
+      freshSessionId: (row.payload as unknown as PlanHandOffCompletedPayload).freshSessionId,
+    }),
+  },
   "forked-from": {
     wireType: "session.created",
     read: (row) => {

@@ -477,6 +477,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::PlanHandedOff
         | SessionEventType::PlanKept
         | SessionEventType::PlanHoldEnded
+        | SessionEventType::PlanHandOffCompleted
         | SessionEventType::PlanHandOffFailed => Ok(vec![envelope.session_id()]),
         // A purge's receipt comes after its sessions' rows are deleted, so only the held map
         // still knows their projects.

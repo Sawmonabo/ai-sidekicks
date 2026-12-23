@@ -85,6 +85,9 @@ pub enum SessionDeletion {
 /// Why a [`SessionDeletePurge`] did not delete the session.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionDeletePurgeError {
+    /// The planning session is still needed to deliver a seed to another session.
+    #[error(transparent)]
+    Refused(DomainError),
     /// The session had left the states its deletion takes by the purge's mark, as a create that
     /// finished meanwhile leaves them.
     #[error("the session is no longer in a state its deletion takes")]
@@ -146,6 +149,9 @@ pub struct DamagedHistory {
 /// refusal.
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryActionError {
+    /// The purge refused an unfinished hand-off, keeping its destination and step.
+    #[error(transparent)]
+    DeleteRefused(DomainError),
     /// No session of that id is held.
     #[error("no session {0} is held")]
     NotFound(SessionId),
@@ -305,6 +311,9 @@ impl DamagedHistory {
             .await
         {
             Ok(()) => Ok(()),
+            Err(SessionDeletePurgeError::Refused(refusal)) => {
+                Err(RecoveryActionError::DeleteRefused(refusal))
+            }
             Err(SessionDeletePurgeError::NotDeletable) => {
                 Err(self.refusal_of_undamaged(session_id).await)
             }
@@ -529,6 +538,7 @@ impl From<RecoveryActionError> for HandlerError {
     /// a fault in the daemon.
     fn from(error: RecoveryActionError) -> Self {
         match error {
+            RecoveryActionError::DeleteRefused(refusal) => Self::Refused(refusal),
             RecoveryActionError::NotFound(session_id) => {
                 Self::Refused(DomainError::session_not_found(
                     format!("No session {session_id} is held"),

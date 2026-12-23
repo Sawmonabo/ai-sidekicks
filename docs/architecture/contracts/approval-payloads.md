@@ -456,7 +456,7 @@ interface ApprovalDenialOverrideResponse {
 
 **The providers keep the card's rules.** The session's permission level decides whether anything asks at all: only the careful levels raise a card, and at `sandboxed` and `yolo` no card exists and no rule can be made, but for a removal a provider's own check flags, which that provider asks for at `yolo` too and refuses itself at `sandboxed`, and, at `yolo`, a call one of the person's own ask rules names or a tool the person set to `prompt`; a removal's card carries a standing allow only where the provider offers one, Codex's command rule for a forced `rm`, and none on Claude Code, which withholds it for the removals its check flags. At `reviewed` the provider's own reviewer answers every ask it sees and the daemon answers none in the reviewer's place, so a card shows there only for an ask no reviewer answered, a call one of the person's own ask rules names among them; a Claude Code session there runs in `auto` with no ask rule of the daemon's, so Claude Code decides a plain `rm` like any other command and refuses a removal its check flags itself; where its permission check refuses it, the call's row reads `Blocked · <Claude Code's reason>` with no `Allow once`. A level move never answers an open card: the card stays for the person and the new level applies from the next ask, on every provider ([Spec-010 §Required Behavior](../../specs/010-approvals-permissions-and-trust-boundaries.md#required-behavior)). A rule the card makes is handed to the provider, which answers by it at every level that asks; the daemon keeps no rule store, and each rule is one provider's. On Claude Code a session rule is the session's flag settings, set by `apply_flag_settings {permissions}` with the whole allow and deny lists and no ask list on each call, since the call replaces the whole `permissions` object, the same lists carried at launch by `--settings`, and a project allow rides the answer's `destination: "localSettings"` into `.claude/settings.local.json`, where the daemon writes a project block itself, since a decline drops any rule it carries. On Codex a session allow is `acceptForSession`; the daemon writes a project rule as a `prefix_rule` or `network_rule` into the project's `.codex/rules/sidekicks.rules`, adds that one path to the repository's `.git/info/exclude`, and answers the ask `acceptForSession`; where Codex has no verb — a session allow taken back, a session block, a session allow after a restart — the daemon's own tool hook and its answers to Codex's asks carry it from the session's own answers. The inspector's `Rules` lists and revokes the rules in force on one session through `approval.rule.list` and `approval.rule.revoke`; Settings › Providers lists and revokes every standing rule on the machine through `provider.standingRule.list` and `provider.standingRule.revoke`, from the same files.
 
-**The plan verdict.** A plan turn ends with a held provider request on Claude Code and a plan item on Codex; the daemon turns either into ONE plan record the screen renders and ONE call answers. The record is `plan.proposed`; the call is `plan.resolve`; the verdict is recorded by `plan.accepted`, `plan.handedOff` and `plan.kept`, and a hand-off step that did not finish by `plan.handOff.failed`, so the system messages that tell it and a kept plan's `open` survive a reload, and `plan.hold.ended` records a Claude Code plan whose held request ended with no verdict, which settles it `open`. A plan is not an approval: it raises no approval card and appends no `approval.*` event. Each rides the `approvalFlow` category ([Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md), which owns the names and the census), because a plan card is an attention entry on exactly the terms an approval is, which is why the verdict lives beside the approval surface rather than in a namespace of its own.
+**The plan verdict.** The daemon turns a held provider request or a plan item into a `plan.proposed` record. The card reads `plan.pending` and answers through `plan.resolve`. The log records `plan.accepted`, `plan.handedOff` or `plan.kept` and keeps each failed or completed hand-off. A hold ending without an answer records `plan.hold.ended`. These records share the `approvalFlow` category with approval requests because both can require the person's attention ([Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)). A plan raises its own card and produces no approval event.
 
 ```ts
 // A daemon-minted identifier for one plan record. The record is minted when a plan turn ends and is
@@ -512,6 +512,7 @@ interface PlanHoldEndedPayload {
   planId: PlanId;
   sessionId: SessionId;
   reason: "interrupted" | "withdrawn" | "runEnded" | "superseded" | "freshSessionGone";
+  restoredRunId?: RunId; // the proposing run if this card returned and displaced any older wait
 }
 // The steps a `fresh` hand-off runs, in order.
 type PlanHandOffStep =
@@ -531,6 +532,21 @@ interface PlanHandOffFailedPayload {
   cause: string; // why the step did not finish, in the words of its failure
 }
 
+// The planning session records delivery once the seed enters the fresh session's queue.
+interface PlanHandOffCompletedPayload {
+  planId: PlanId;
+  freshSessionId: SessionId;
+}
+
+// The card reads outstanding decisions across the entire session, including older pages.
+interface PlanPendingRequest {
+  sessionId: SessionId;
+}
+interface PlanPendingResponse {
+  waiting?: Pick<PlanProposedPayload, "planId" | "title" | "stepCount" | "fileCount">;
+  failures: { failure: PlanHandOffFailedPayload; fresh: PlanFreshSession }[];
+}
+
 // plan.resolve — the one call that answers a plan record. Three verdicts:
 //   `keep` — keep planning. `plan.kept` is appended and draws no row, plan mode stays on, and the
 //             person's next message is the feedback; the daemon answers a held provider request
@@ -545,25 +561,15 @@ interface PlanHandOffFailedPayload {
 //             worktree, named after the plan's first heading, seeded with the plan and a pointer to
 //             the planning conversation's whole transcript, one plain file the daemon writes into
 //             the fresh session's own storage; the planning session keeps its whole transcript.
-// Written as one shape rather than a union because only one verdict carries members: the arm is
-// presence-discriminated on `fresh`, which is REQUIRED on that verdict and forbidden on the other
-// two (schema-refined), so a `build` request cannot smuggle a session to mint.
-interface PlanResolveRequest {
-  planId: PlanId;
-  verdict: "keep" | "build" | "fresh";
-  // The session to mint, present exactly on `fresh`: the provider it runs and the level it starts
-  // at. The account is not one and no client names one — a minted session runs on its provider's
-  // current account, the way every session does (provider-account-payloads.md §Plan-023 — Provider
-  // Accounts And Credential Homes). Everything else is the planning session's — same project, same
-  // worktree, and the plan as the seed.
-  fresh?: {
-    providerName: ProviderId;
-    // The planning session's level, or the level the person picked in the `Fresh session with` list
-    // where that provider cannot give it. A level that provider, its account or the model cannot
-    // run is refused with `session.permissionLevel.notOffered`, naming the level, and no session is
-    // minted.
-    level: PermissionLevel;
-  };
+// The planning session must own the plan. Only a fresh verdict names a destination.
+type PlanResolveRequest = { sessionId: SessionId; planId: PlanId } & (
+  | { verdict: "keep" | "build" }
+  | { verdict: "fresh"; fresh: PlanFreshSession }
+);
+interface PlanFreshSession {
+  providerName: ProviderId;
+  // Keep the planning session's level or use the person's explicit choice when it is unavailable.
+  level: PermissionLevel;
 }
 interface PlanResolveResponse {
   planId: PlanId;
@@ -588,8 +594,11 @@ Plan-009's approval surface is exposed as the `approval.*` methods below (D-009-
 | `approval.rule.list` | `query` | `ApprovalRuleListRequest` | `ApprovalRuleListResponse` | `session.notFound` |
 | `approval.rule.revoke` | `mutation` | `ApprovalRuleRevokeRequest` | `ApprovalRuleRevokeResponse` | `approval.rule.notFound`, `approval.rule.alreadyRevoked`, `approval.rule.notKept` |
 | `approval.denial.override` | `mutation` | `ApprovalDenialOverrideRequest` | `ApprovalDenialOverrideResponse` | `session.notFound`, `approval.denial.notFound`, `approval.denial.notOverridable`, `session.alreadyClosed`, `session.changeRefused`, `provider.notFound`, `provider.unavailable`, `provider.timeout` |
-| `plan.resolve` | `mutation` | `PlanResolveRequest` | `PlanResolveResponse` | `plan.notFound`, `plan.handOffUnfinished`, `session.permissionLevel.notOffered`, `session.alreadyClosed`, `session.changeRefused`, `provider.account.notRegistered`, `agent.providerAxisInvalid`, `agent.queueItem.persistenceUnavailable`, `agent.queueItem.runChanged` |
+| `plan.pending` | `query` | `PlanPendingRequest` | `PlanPendingResponse` | `session.notFound` |
+| `plan.resolve` | `mutation` | `PlanResolveRequest` | `PlanResolveResponse` | `plan.notFound`, `plan.handOffUnfinished`, `session.permissionLevel.notOffered`, `provider.capability.unsupported` and the session creation and queue submission refusals in `PLAN_METHOD_DESCRIPTORS` |
 
-`plan` is a registered namespace root of its own, and this is the only verb in it: the plan verdict is one call, and a plan record is READ from the session's artifact list rather than through a namespace of its own, so no `plan.list` or `plan.read` exists to register. It rides the **daemon JSON-RPC transport only**, for the reason its siblings do — the held provider request the verdict answers is held by this daemon and by nothing else, so a control-plane sibling would place the mutation on a party that cannot answer it. A verdict against a record that is no longer waiting applies nothing and reads back the record's state, as `question.resolve` does, because the first answer settles the plan everywhere and the record is the receipt.
+Both `plan` calls run on the daemon that holds the provider request. The first verdict settles the plan. A later call reads back the settled state, except that repeating `fresh` on an unfinished hand-off resumes delivery to the same session. Each `plan.handOff.failed` leaves a retry in `plan.pending` until delivery completes or the hand-off ends. The full plan stays in the artifact list and the proposal event.
+
+The plan contracts live in `crates/sidekicks-contracts/src/plan.rs`.
 
 The Rust types live in `crates/sidekicks-contracts/src/approval.rs`; the generated TypeScript keeps `crates/sidekicks-contracts/js/src/generated/approval.ts`, per the api-payload-contracts.md §Source-of-Truth Policy.

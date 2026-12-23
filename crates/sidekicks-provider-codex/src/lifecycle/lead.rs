@@ -164,6 +164,7 @@ impl CodexDriver {
                         modes,
                         compaction: compaction.map(|bound| bound.reading),
                         additional_writable_folders,
+                        sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some(),
                         sandbox_unavailable_reason,
                         waiting_changes: None,
                     })

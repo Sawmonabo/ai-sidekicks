@@ -1,9 +1,10 @@
 // Which kind of card a row is, decided once. Icon and label both come from this one table, so
-// they cannot drift apart. The classifier reads only the row's `type`, never the tool name: the
+// they cannot drift apart. The classifier reads event types and their declared payloads, never the tool name: the
 // wire declares no tool kind, and inferring one would assert a fact the daemon never sent.
 // Inline cards (diff, attachment, artifact) are not row kinds; `MessageRow` renders them.
 
 import { CONTENT_LENGTH_PAYLOAD_KEY } from "@ai-sidekicks/contracts/event/declared-variants";
+import type { PlanMessage } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
@@ -27,6 +28,7 @@ export const TRANSCRIPT_ROW_KINDS = [
   "tool-call",
   "workflow",
   "question",
+  "plan",
 ] as const;
 
 /** One row kind. Derived from the enumeration, never restated. */
@@ -64,6 +66,7 @@ const DESCRIPTORS_BY_ROW_KIND: { readonly [TKind in TranscriptRowKind]: Descript
     glyph: "dot",
     label: "Reasoning",
   },
+  plan: { kind: "plan", glyph: "agent", label: "Plan" },
   question: { kind: "question", glyph: "agent", label: "Question" },
   workflow: { kind: "workflow", glyph: "workflow", label: "Workflow" },
   "tool-call": {
@@ -84,6 +87,7 @@ const TOOL_CALL_FAILED_EVENT_TYPE = "agent.toolCall.failed" satisfies SessionEve
 
 const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
   [USER_MESSAGE_EVENT_TYPE, "user-message"],
+  ["plan.proposed", "plan"],
   ["agent.message.sent", "agent-message"],
   ["agent.thinking.updated", "thinking"],
   [TOOL_CALL_OPENING_EVENT_TYPE, "tool-call"],
@@ -98,6 +102,10 @@ const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
  * Events with no card are left to the rest of the feed.
  */
 export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescriptor | undefined {
+  if (row.type === USER_MESSAGE_EVENT_TYPE) {
+    const message = projectedPayload(row)["planMessage"] as PlanMessage | undefined;
+    if (message?.kind === "build") return undefined;
+  }
   if (row.type === "question.asked" && projectedPayload(row)["isAgentWaiting"] === false)
     return DESCRIPTORS_BY_ROW_KIND.question;
   if (row.hasSessionOpening || row.hasCommandOutput) return undefined;

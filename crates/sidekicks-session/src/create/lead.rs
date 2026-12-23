@@ -1,0 +1,199 @@
+//! Resolving the lead, account and provider settings for a new session.
+
+use std::sync::Arc;
+
+use super::{CreateTarget, NewSession, ResolvedAccount, SessionCreateError, SessionCreation};
+use serde_json::json;
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::settings::ProviderRowValues;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::directory::SessionLead;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::account::resolver::{current_account_guard, select_current_account};
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::LeadBindingCheckParams;
+use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
+use sidekicks_provider::driver::default_model::read_default_model;
+use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+
+impl SessionCreation {
+    /// Resolves the lead, account and advisor before the session has a name or place.
+    pub(super) async fn prepare_birth<'request>(
+        &self,
+        target: CreateTarget<'request>,
+        session_id: SessionId,
+        resolved: Option<AgentSubscribeEntry>,
+    ) -> Result<(NewSession<'request>, ResolvedAccount), SessionCreateError> {
+        let lead = target.lead;
+        let agent_id = resolved.as_ref().map_or_else(
+            || AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id"),
+            |agent| agent.agent_id,
+        );
+        let driver = self.lead_driver(agent_id, &lead.provider_name)?;
+        let app_values = self.check_lead(agent_id, lead, driver.as_ref()).await?;
+        let agent = match resolved {
+            Some(agent) => agent,
+            None => default_lead(
+                agent_id,
+                self.providers.descriptor(&lead.provider_name)?.name,
+                lead,
+            ),
+        };
+        let account = self.lead_account(&agent).await?;
+        let advisor_pick = driver.session_advisor_pick(&app_values);
+        let new_session = NewSession {
+            session_id,
+            target,
+            repair: None,
+            agent,
+            scratch_for: None,
+            place: None,
+            advisor_pick,
+            name: None,
+        };
+        Ok((new_session, account))
+    }
+
+    /// Resolves the lead's provider, reporting a missing driver on its provider axis.
+    pub(super) fn lead_driver(
+        &self,
+        agent_id: AgentId,
+        provider: &ProviderId,
+    ) -> Result<Arc<dyn ProviderDriver>, SessionCreateError> {
+        // The registry's one refusal is a provider no driver answers.
+        let Ok(driver) = self.providers.lookup(provider) else {
+            return Err(
+                DriverError::from(ProviderAxisInvalid::provider_not_registered(
+                    agent_id, provider,
+                ))
+                .into(),
+            );
+        };
+        Ok(driver)
+    }
+
+    /// Resolves the current account and the statement guarding it against a concurrent change.
+    pub(super) async fn resolve_account(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<ResolvedAccount, SessionCreateError> {
+        let provider = provider.clone();
+        self.reads
+            .read(
+                ReadLength::Short,
+                move |connection| -> Result<_, SessionCreateError> {
+                    let provider_account_id =
+                        select_current_account(connection, &provider)?.into_required()?;
+                    Ok(ResolvedAccount {
+                        guard: current_account_guard(&provider_account_id, &provider),
+                        provider_account_id,
+                    })
+                },
+            )
+            .await
+    }
+
+    /// Checks a new lead before committing a create or a hand-off.
+    pub(super) async fn check_lead(
+        &self,
+        agent_id: AgentId,
+        lead: &SessionLead,
+        driver: &dyn ProviderDriver,
+    ) -> Result<ProviderRowValues, SessionCreateError> {
+        let settings = self
+            .settings
+            .read_machine_settings()
+            .await
+            .map_err(SessionCreateError::Settings)?;
+        if !settings
+            .provider_knobs
+            .knobs_of(&lead.provider_name)
+            .is_available_for_new_sessions()
+        {
+            return Err(provider_turned_off(&lead.provider_name).into());
+        }
+        driver.check_lead_binding(LeadBindingCheckParams {
+            agent_id,
+            options: lead.options.clone(),
+        })?;
+        let app_values = settings
+            .provider_settings
+            .as_map()
+            .get(&lead.provider_name)
+            .cloned()
+            .unwrap_or_else(ProviderRowValues::default);
+        Ok(app_values)
+    }
+
+    /// The default model the provider reports for this account. Fails for a catalog with none.
+    pub(super) async fn default_session_lead(
+        &self,
+        provider: ProviderId,
+        account: ProviderAccountId,
+    ) -> Result<SessionLead, SessionCreateError> {
+        let models = self
+            .providers
+            .lookup(&provider)?
+            .list_models(ListModelsParams {
+                session_id: None,
+                provider_account_id: Some(account),
+            })
+            .await?;
+        let model = read_default_model(&provider, &models)?;
+        Ok(SessionLead {
+            provider_name: provider,
+            model_id: model.id.clone(),
+            effort: None,
+            output_speed: None,
+            options: None,
+            larger_window: None,
+        })
+    }
+}
+
+/// The provider's own lead, following its current account.
+pub(super) fn default_lead(
+    agent_id: AgentId,
+    name: &str,
+    lead: &SessionLead,
+) -> AgentSubscribeEntry {
+    AgentSubscribeEntry {
+        agent_id,
+        name: FreeFormText::new(name.to_owned()).expect("a provider's name is short visible text"),
+        binding: AgentProviderBinding {
+            provider_name: lead.provider_name.clone(),
+            model_id: lead.model_id.clone(),
+            provider_account_id: None,
+            effort: lead.effort.clone(),
+            output_speed: lead.output_speed.clone(),
+            options: lead.options.clone(),
+            larger_window: lead.larger_window,
+        },
+        observed_effort: None,
+        observed_output_speed: None,
+        observed_options: None,
+        pending_switch: None,
+        resolved_configuration: None,
+        ancestry: Vec::new(),
+        created_at: WireInstant::now(),
+    }
+}
+
+// `provider.unavailable` for a lead whose provider is turned off for new sessions.
+fn provider_turned_off(provider: &ProviderId) -> DomainError {
+    DomainError::new(
+        "The provider is turned off for new sessions.",
+        RefusalCode::ProviderUnavailable,
+    )
+    .with_detail(json!({ "providerId": provider }))
+}

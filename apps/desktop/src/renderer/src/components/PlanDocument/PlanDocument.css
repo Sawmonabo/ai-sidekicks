@@ -1,0 +1,38 @@
+.meridian-plan-document {
+  --meridian-markdown-measure: none;
+
+  min-width: 0;
+  padding-left: var(--meridian-space-4);
+  border-left: 2px solid var(--meridian-accent);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.meridian-plan-document__paper {
+  position: relative;
+}
+
+.meridian-plan-document__quote {
+  position: absolute;
+  z-index: 1;
+  margin-top: var(--meridian-space-1);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-surface-raised);
+  box-shadow: var(--meridian-shadow-float);
+  color: var(--meridian-accent);
+  font-size: var(--meridian-text-sm);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.meridian-plan-document__source {
+  white-space: pre-wrap;
+}
+
+.meridian-plan-document__footer {
+  margin-top: var(--meridian-space-3);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}

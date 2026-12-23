@@ -68,19 +68,25 @@ async fn two_keeps_at_once_settle_the_plan_once_for_the_first_caller() {
     let resolution = resolution(&fixture, driver);
     let lock = resolution.verdicts.plan_lock();
 
-    let (first, second) = tokio::join!(resolution.keep(plan_id, device("device-a")), async {
-        driver_entered
-            .await
-            .expect("the first keep reaches its driver");
-        let handles = lock.queue_handle_count(plan_id);
-        let (second, ()) = tokio::join!(resolution.keep(plan_id, device("device-b")), async {
-            lock.wait_for_queue_past(plan_id, handles).await;
-            release
-                .send(())
-                .expect("the first keep waits on its driver");
-        });
-        second
-    });
+    let (first, second) = tokio::join!(
+        resolution.keep(fixture.store.session_id, plan_id, device("device-a")),
+        async {
+            driver_entered
+                .await
+                .expect("the first keep reaches its driver");
+            let handles = lock.queue_handle_count(plan_id);
+            let (second, ()) = tokio::join!(
+                resolution.keep(fixture.store.session_id, plan_id, device("device-b")),
+                async {
+                    lock.wait_for_queue_past(plan_id, handles).await;
+                    release
+                        .send(())
+                        .expect("the first keep waits on its driver");
+                }
+            );
+            second
+        }
+    );
 
     assert_eq!(
         first.expect("the first keep settles"),
@@ -134,7 +140,9 @@ async fn a_refused_keep_sends_nothing_and_writes_nothing(
     let events_before = plan_event_count(&fixture);
     let resolution = resolution(&fixture, MockProviderDriver::new());
 
-    let answer = resolution.keep(kept_id, device("device-a")).await;
+    let answer = resolution
+        .keep(fixture.store.session_id, kept_id, device("device-a"))
+        .await;
 
     let Err(PlanResolveError::Refused(refusal)) = answer else {
         panic!("the keep is refused, got {answer:?}");
@@ -169,7 +177,7 @@ async fn a_handed_off_plan_answers_without_waiting_for_its_lock() {
 
     let answer = tokio::time::timeout(
         Duration::from_secs(10),
-        resolution.keep(plan_id, device("device-b")),
+        resolution.keep(fixture.store.session_id, plan_id, device("device-b")),
     )
     .await
     .expect("the keep answers while the lock is held")
@@ -228,7 +236,7 @@ async fn keep_answers_the_plan_its_driver_left(
     let resolution = resolution(&fixture, driver);
 
     let answer = resolution
-        .keep(plan_id, device("device-a"))
+        .keep(fixture.store.session_id, plan_id, device("device-a"))
         .await
         .expect("the keep answers the plan's state");
 

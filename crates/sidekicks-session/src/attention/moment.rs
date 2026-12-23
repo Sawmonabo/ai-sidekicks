@@ -124,6 +124,8 @@ pub(crate) enum AttentionOpenEntries {
     Run(RunId),
     /// A plan's wait on its card.
     Plan(PlanId),
+    /// Every card displaced when a handed-off plan becomes the newest waiting plan again.
+    SessionPlans,
     /// Every waiting step of a workflow run.
     WorkflowRun(WorkflowRunId),
     /// One workflow step's wait.
@@ -233,7 +235,7 @@ pub(crate) enum AttentionChange {
 
 /// Every event type whose change is not [`AttentionChange::Nothing`]: the live statements read no
 /// event of another type, and a rebuild folds only these.
-pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 30] = [
+pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 31] = [
     SessionEventType::AgentRunWaitingForApproval,
     SessionEventType::AgentRunWaitingForInput,
     SessionEventType::AgentRunQueued,
@@ -249,6 +251,7 @@ pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 30] = [
     SessionEventType::PlanAccepted,
     SessionEventType::PlanKept,
     SessionEventType::PlanHandedOff,
+    SessionEventType::PlanHoldEnded,
     SessionEventType::WorkflowPhaseSuspended,
     SessionEventType::WorkflowPhaseResumed,
     SessionEventType::WorkflowStepCompleted,
@@ -390,6 +393,16 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
             }
         }
         SessionEvent::PlanAccepted(payload) => resolve(AttentionOpenEntries::Plan(payload.plan_id)),
+        SessionEvent::PlanHoldEnded(payload) => match payload.restored_run_id {
+            Some(run_id) => AttentionChange::Resolve {
+                entries: AttentionOpenEntries::SessionPlans,
+                then: Some(AttentionRaise::Wait {
+                    wait: AttentionWait::Plan { plan_id: payload.plan_id, run_id },
+                    trigger: AttentionMomentTrigger::PendingInput,
+                }),
+            },
+            None => resolve(AttentionOpenEntries::Plan(payload.plan_id)),
+        },
         SessionEvent::PlanKept(payload) => resolve(AttentionOpenEntries::Plan(payload.plan_id)),
         SessionEvent::PlanHandedOff(payload) => {
             resolve(AttentionOpenEntries::Plan(payload.plan_id))
@@ -545,7 +558,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::ApprovalRuleRemembered(_)
         | SessionEvent::ApprovalRuleRevoked(_)
         | SessionEvent::ApprovalReviewerFlagged(_)
-        | SessionEvent::PlanHoldEnded(_)
+        | SessionEvent::PlanHandOffCompleted(_)
         | SessionEvent::PlanHandOffFailed(_)
         | SessionEvent::QuestionAsked(_)
         | SessionEvent::QuestionOpened(_)

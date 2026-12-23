@@ -98,6 +98,9 @@ impl ResolveSql {
 
 static MOMENT_RESOLVE_SQL: LazyLock<ResolveSql> =
     LazyLock::new(|| ResolveSql::of(OPEN_MOMENT_ENTRIES));
+static PLAN_WAITS_RESOLVE_SQL: LazyLock<ResolveSql> = LazyLock::new(|| {
+    ResolveSql::of("session_id = @session_id AND plan_id IS NOT NULL AND resolved_at IS NULL")
+});
 static STEP_RESOLVE_SQL: LazyLock<ResolveSql> = LazyLock::new(|| ResolveSql::of(OPEN_STEP_ENTRIES));
 
 /// The bump of the machine's and `@session_id`'s change counts, unguarded.
@@ -296,6 +299,10 @@ pub(crate) fn change_statements(
                 AttentionOpenEntries::Run(run_id) => (
                     &*MOMENT_RESOLVE_SQL,
                     moment_bindings(&AttentionMoment::Run(*run_id)),
+                ),
+                AttentionOpenEntries::SessionPlans => (
+                    &*PLAN_WAITS_RESOLVE_SQL,
+                    vec![session_binding(source.session_id)],
                 ),
                 AttentionOpenEntries::Plan(plan_id) => (
                     &*MOMENT_RESOLVE_SQL,

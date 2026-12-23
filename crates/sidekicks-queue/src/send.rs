@@ -26,7 +26,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::is_blank;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -45,6 +44,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 
+use self::item::{admitted_with, new_item};
 use crate::admission::QueueAdmission;
 use crate::delivery::{QueueDelivery, QueueWithdrawal};
 use crate::error::QueueError;
@@ -78,6 +78,8 @@ pub(crate) struct QueueSendMessage {
     /// The send's own key.
     pub(crate) client_idempotency_key: ClientUuid,
 }
+
+mod item;
 
 /// What a send writes: a person's message from their device, a review of the session's changes
 /// the daemon queues as the session's next item, the person's compaction held behind a running
@@ -119,6 +121,8 @@ pub(crate) enum QueueSendItem {
     PlanMessage {
         /// The new item.
         item_id: QueueItemId,
+        /// The verdict committed with the first send. Retries only replace the queue item.
+        verdict: Option<Box<crate::recorder::PlanVerdictWrite>>,
         /// The plan it carries out and what it is for.
         plan_message: PlanMessage,
         /// The words it opens its run with.
@@ -234,6 +238,11 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
+                verdict: if let QueueSendItem::PlanMessage { verdict, .. } = &item {
+                    verdict.clone()
+                } else {
+                    None
+                },
                 mentions: if let QueueSendItem::Message { message, .. } = &item {
                     message.mentions.clone()
                 } else {
@@ -413,7 +422,9 @@ impl QueueSends {
                 },
                 RecordedQueueItemState::NotDelivered { .. },
             ) => {
-                if message.body.content.as_str() != text.as_str() {
+                if message.body.content.as_str()
+                    != crate::recorder::plan_message_label(plan_message.kind)
+                {
                     return Err(not_own_words_refusal(replaces.id).into());
                 }
                 let members = message_extras(&message.body);
@@ -426,6 +437,7 @@ impl QueueSends {
                     .into());
                 }
                 let item = QueueSendItem::PlanMessage {
+                    verdict: None,
                     item_id: message.item_id,
                     plan_message: plan_message.clone(),
                     text: text.clone(),
@@ -546,6 +558,7 @@ impl QueueSends {
             None
         };
         let send = RecordedSend {
+            verdict: None,
             mentions: Vec::new(),
             spend_limit: if item.device_id.is_some() {
                 self.deps.admission.reached_limit(session_id).await?
@@ -597,6 +610,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
+            verdict: None,
             mentions,
             spend_limit: self.deps.admission.reached_limit(*hold.key()).await?,
             item,
@@ -745,107 +759,6 @@ impl QueueSends {
                 Ok::<_, QueueError>(QueueItemReader::new(reader).public_waiting_for_run(&run_id)?)
             })
             .await
-    }
-}
-
-// The account and limits the run `item` opens is admitted against and with.
-fn admitted_with(item: &QueueSendItem) -> (&ProviderAccountId, &Option<OrchestrationRunConfig>) {
-    match item {
-        QueueSendItem::Message { message, .. } => {
-            (&message.provider_account_id, &message.run_config)
-        }
-        QueueSendItem::Review {
-            provider_account_id,
-            run_config,
-            ..
-        }
-        | QueueSendItem::Compaction {
-            provider_account_id,
-            run_config,
-            ..
-        }
-        | QueueSendItem::PlanMessage {
-            provider_account_id,
-            run_config,
-            ..
-        } => (provider_account_id, run_config),
-    }
-}
-
-// The row `item` writes for `run_id`: a message or a plan message under its device and key, a
-// review or a compaction under its key.
-fn new_item(
-    session_id: SessionId,
-    item: &QueueSendItem,
-    run_id: RunId,
-    replaces_queue_item_id: Option<QueueItemId>,
-    is_retry: bool,
-) -> NewQueueItem {
-    let (id, body, device_id, client_idempotency_key) = match item {
-        QueueSendItem::Message { message, device_id } => (
-            message.item_id,
-            QueueItemBody::Message(message.body.clone()),
-            Some(device_id.clone()),
-            Some(message.client_idempotency_key.clone()),
-        ),
-        QueueSendItem::Review {
-            item_id,
-            target,
-            client_idempotency_key,
-            ..
-        } => (
-            *item_id,
-            QueueItemBody::Review { target: *target },
-            None,
-            Some(client_idempotency_key.clone()),
-        ),
-        QueueSendItem::Compaction {
-            item_id,
-            client_idempotency_key,
-            ..
-        } => (
-            *item_id,
-            QueueItemBody::Compaction {},
-            None,
-            Some(client_idempotency_key.clone()),
-        ),
-        QueueSendItem::PlanMessage {
-            item_id,
-            plan_message,
-            text,
-            device_id,
-            client_idempotency_key,
-            ..
-        } => (
-            *item_id,
-            QueueItemBody::PlanMessage {
-                plan_message: plan_message.clone(),
-                text: text.clone(),
-                is_retry,
-            },
-            Some(device_id.clone()),
-            Some(client_idempotency_key.clone()),
-        ),
-    };
-    NewQueueItem {
-        id,
-        session_id,
-        body,
-        child_handle: match item {
-            QueueSendItem::Message { message, .. } => message
-                .body
-                .followup
-                .as_ref()
-                .map(|followup| followup.child_handle.clone()),
-            QueueSendItem::Review { .. }
-            | QueueSendItem::Compaction { .. }
-            | QueueSendItem::PlanMessage { .. } => None,
-        },
-        target_run_id: run_id,
-        device_id,
-        client_idempotency_key,
-        replaces_queue_item_id,
-        now: WireInstant::now(),
     }
 }
 

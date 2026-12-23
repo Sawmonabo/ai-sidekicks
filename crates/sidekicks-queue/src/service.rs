@@ -82,6 +82,8 @@ use crate::run_token_limit::RunTokenLimitReader;
 use crate::send::{QueueSendItem, QueueSendMessage, QueueSends, QueueSendsDeps};
 use crate::session_lock::{QueueSessionLock, UnreleasedInterrupts};
 
+pub use crate::recorder::PlanVerdictWrite;
+
 pub mod answer_continue;
 mod cancel;
 mod child;
@@ -543,7 +545,8 @@ impl RunQueue {
     /// or the messages waiting to continue the interrupted one, else at once, waking a session
     /// with no live process, and opens a run of its own with its words; it is recorded as
     /// `user.message.sent` naming that device and carrying the plan. A send again under the same
-    /// key answers the item the first queued. Refuses as `queue_review` refuses, writing nothing.
+    /// key answers the original item. The first send commits the verdict's event and state
+    /// in the same write as the message.
     pub async fn send_plan_message(
         &self,
         session_id: SessionId,
@@ -551,20 +554,22 @@ impl RunQueue {
         text: MessageContent,
         client_idempotency_key: ClientUuid,
         device_id: DeviceId,
+        verdict: PlanVerdictWrite,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
         let key = client_idempotency_key;
         // A repeated send answers what the first one saved, whatever its account or limit is now.
         if let Some(saved) = self.read_saved(session_id, &key).await? {
-            return Ok(created_response_of(saved));
+            return saved_plan_message(saved, &plan_message);
         }
         self.refuse_unchangeable(session_id).await?;
         let (_, provider_account_id, _) = self.admission.admit_session_account(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
         let hold = self.session_lock.hold_session(session_id).await;
         if let Some(saved) = self.read_saved(session_id, &key).await? {
-            return Ok(created_response_of(saved));
+            return saved_plan_message(saved, &plan_message);
         }
         let item = QueueSendItem::PlanMessage {
+            verdict: Some(Box::new(verdict)),
             item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
             plan_message,
             text,
@@ -803,6 +808,25 @@ impl RunQueue {
             })
             .await
     }
+}
+
+// A client key is visible to the caller. An unrelated send under it cannot settle a plan.
+fn saved_plan_message(
+    saved: QueueItemRecord,
+    expected: &PlanMessage,
+) -> Result<AgentQueueItemCreateResponse, QueueError> {
+    if matches!(
+        &saved.body,
+        sidekicks_session::queue_store::QueueItemBody::PlanMessage { plan_message, .. }
+            if plan_message == expected
+    ) {
+        return Ok(created_response_of(saved));
+    }
+    Err(sidekicks_ipc::domain_error::DomainError::new(
+        "The key belongs to another message.",
+        sidekicks_contracts::jsonrpc::refusal::RefusalCode::AgentQueueItemPersistenceUnavailable,
+    )
+    .into())
 }
 
 // The answer to a send: the item as saved, with the reason of one never delivered or handed back.

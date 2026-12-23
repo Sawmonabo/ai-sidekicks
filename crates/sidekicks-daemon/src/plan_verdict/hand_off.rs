@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
-use sidekicks_contracts::plan::{PlanHandOffStep, PlanId};
+use sidekicks_contracts::plan::{PlanHandOffStep, PlanId, PlanState};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
@@ -29,10 +29,8 @@ use sidekicks_provider::driver::contract::plan_verdict::{
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::create::SessionCreation;
-use sidekicks_session::create::hand_off::{HandOffSeeding, SessionHandOff, read_hand_off};
+use sidekicks_session::create::hand_off::{HandOffSeeding, SessionHandOff};
 use sidekicks_session::driver_resolution::read_session_driver;
-use sidekicks_session::queue_store::QueueItemReader;
-use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -43,6 +41,8 @@ use tokio::time::Instant;
 use crate::hand_over::TranscriptFileWriter;
 use crate::plan_verdict::seed::compose_seed;
 use crate::plan_verdict::seed::writer_vocabulary::WriterVocabularyReader;
+
+mod resume;
 
 /// How long a hand-off's steps may hold the plan's lock, from the first step to the seed.
 const HAND_OFF_STEPS_BOUND: Duration = Duration::from_secs(60);
@@ -70,7 +70,8 @@ pub(crate) struct PlanHandOffDeps {
 /// Runs a handed-off plan's steps under the plan's lock and is the create's seeding port.
 pub(crate) struct PlanHandOff {
     verdicts: Arc<PlanVerdicts>,
-    creation: Arc<SessionCreation>,
+    /// Creates sessions and validates new hand-off destinations.
+    pub(super) creation: Arc<SessionCreation>,
     queue: Arc<RunQueue>,
     transcripts: TranscriptFileWriter,
     names: WriterVocabularyReader,
@@ -161,27 +162,6 @@ impl PlanHandOff {
         }
     }
 
-    /// Runs `hand_off`'s steps after its pivot, holding the plan's lock `_hold` proves, within 60
-    /// seconds: the planning driver's answer to its held request, the birth, the finish, then the
-    /// seed. A record gone under the lock means its end ran, and a fresh session that does not
-    /// read `active` after the finish ends the steps; both with nothing more done. Fails with the
-    /// step under way and its cause: a failure before the birth as the birth's, a finish's own
-    /// failure at its own step, and the bound passing at the step under way then.
-    pub(crate) async fn run_steps(
-        &self,
-        _hold: &KeyHold<'_, PlanId>,
-        hand_off: &SessionHandOff,
-    ) -> Result<(), HandOffStepFailed> {
-        let plan_id = hand_off.plan_id;
-        let deadline = Instant::now() + HAND_OFF_STEPS_BOUND;
-        lock(&self.steps_under_way).insert(plan_id, PlanHandOffStep::Birth);
-        let _entry = StepsUnderWayEntry {
-            steps_under_way: &self.steps_under_way,
-            plan_id,
-        };
-        self.run_steps_within(deadline, hand_off).await
-    }
-
     // The steps `run_steps` describes, each bounded by `deadline`.
     async fn run_steps_within(
         &self,
@@ -190,15 +170,12 @@ impl PlanHandOff {
     ) -> Result<(), HandOffStepFailed> {
         let plan_id = hand_off.plan_id;
         let step_under_way = || self.step_under_way(plan_id);
-        let Some(planning) = within_bound(
+        let planning = within_bound(
             deadline,
             step_under_way,
             self.answer_planning_driver(hand_off),
         )
-        .await?
-        else {
-            return Ok(());
-        };
+        .await?;
         let key = &hand_off.client_idempotency_key;
         within_bound(
             deadline,
@@ -228,28 +205,20 @@ impl PlanHandOff {
         .await
     }
 
-    // Reads `hand_off`'s record and plan again under the lock and has the planning driver answer
-    // the plan's held request as handed off; `None` once the record is gone. A request no longer
-    // held is no failure.
+    // A planning request no longer held needs no second answer.
     async fn answer_planning_driver(
         &self,
         hand_off: &SessionHandOff,
-    ) -> Result<Option<PlanningDriver>, Box<dyn Error + Send + Sync>> {
-        let key = hand_off.client_idempotency_key.clone();
-        let recorded = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, HandOffReadError>(read_hand_off(reader, &key)?)
-            })
-            .await?;
-        if recorded.is_none() {
-            return Ok(None);
-        }
+    ) -> Result<PlanningDriver, Box<dyn Error + Send + Sync>> {
         let plan = self
             .verdicts
             .read_plan(hand_off.plan_id)
             .await?
-            .filter(|plan| plan.fresh_session_id == Some(hand_off.session_id))
+            .filter(|plan| {
+                plan.state == PlanState::HandedOff
+                    && plan.session_id == hand_off.planning_session_id
+                    && plan.fresh_session_id == Some(hand_off.session_id)
+            })
             .ok_or(PlanNotHandedOff)?;
         let planning_session_id = hand_off.planning_session_id;
         let (provider, bound_account, driver) = read_session_driver::<HandOffReadError>(
@@ -270,11 +239,11 @@ impl PlanHandOff {
         match answer {
             PlanVerdictAnswer::Answered { .. } | PlanVerdictAnswer::NotHeld {} => {}
         }
-        Ok(Some(PlanningDriver {
+        Ok(PlanningDriver {
             provider,
             bound_account,
             driver,
-        }))
+        })
     }
 
     // Sends `hand_off`'s seed into its fresh session under the hand-off's key, unless an item is
@@ -287,19 +256,10 @@ impl PlanHandOff {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let fresh_session_id = hand_off.session_id;
         let key = hand_off.client_idempotency_key.clone();
-        let read_key = key.clone();
-        let queued = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, HandOffReadError>(
-                    QueueItemReader::new(reader)
-                        .get_by_idempotency_key(&fresh_session_id, &read_key)?,
-                )
-            })
+        let seed_artifact_id = self
+            .verdicts
+            .seed_artifact_id(fresh_session_id, hand_off.plan_id)
             .await?;
-        if queued.is_some() {
-            return Ok(());
-        }
         let text = self
             .verdicts
             .read_plan_text(hand_off.plan_id)
@@ -330,12 +290,14 @@ impl PlanHandOff {
                 PlanMessage {
                     plan_id: hand_off.plan_id,
                     kind: PlanMessageKind::Seed,
+                    seed_artifact_id: Some(seed_artifact_id),
                     source_session_id: Some(hand_off.planning_session_id),
                 },
                 // The plan's own bytes may hold what a message refuses, a NUL among them.
                 MessageContent::new(seed)?,
                 key,
                 hand_off.device_id.clone(),
+                PlanVerdicts::hand_off_completion(hand_off),
             )
             .await?;
         Ok(())
@@ -397,7 +359,12 @@ impl HandOffSeeding for PlanHandOff {
                 .await?
                 .ok_or(PlanTextGone)?;
             self.verdicts
-                .write_seed_manifest(hand_off.session_id, plan_id, text)
+                .write_seed_manifest(
+                    hand_off.session_id,
+                    hand_off.planning_session_id,
+                    plan_id,
+                    text,
+                )
                 .await?;
             self.record_step(plan_id, PlanHandOffStep::Activation);
             Ok(())
@@ -413,7 +380,8 @@ impl HandOffSeeding for PlanHandOff {
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
             let hold = self.verdicts.plan_lock().acquire(hand_off.plan_id).await;
-            self.run_steps(&hold, &hand_off).await?;
+            self.run_steps(&hold, hand_off.planning_session_id, hand_off.session_id)
+                .await?;
             Ok(())
         }
         .boxed()
