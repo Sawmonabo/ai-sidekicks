@@ -697,9 +697,6 @@ refusal_codes! {
     SystemInternalError = "system.internalError" (Internal, 500; InternalError);
     /// System is undergoing maintenance.
     SystemMaintenance = "system.maintenance" (Unavailable, 503);
-    /// The PTY a shell needs cannot be opened: `sidekicks-terminal` in the daemon could not create
-    /// it (`ConPTY` on Windows, `alacritty_terminal`'s tty elsewhere).
-    TerminalBackendUnavailable = "terminal.backendUnavailable" (Unavailable, 503);
     /// `terminal.open` on a chat session, which is bound to a managed workspace and no repository
     /// and has no shell.
     TerminalChatUnsupported = "terminal.chatUnsupported" (FailedPrecondition, 409);

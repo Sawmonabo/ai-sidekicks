@@ -192,13 +192,6 @@ async fn writes_from_two_connections_and_the_screen_s_answers_reach_the_program_
     let mut spawned = terminals
         .spawn(
             SpawnRequest {
-                fallback: ShellCommand {
-                    program: sidekicks_platforms::default_shell()
-                        .to_string_lossy()
-                        .into_owned(),
-                    arguments: Vec::new(),
-                    ..shell.clone()
-                },
                 shell,
                 working_directory: folder.path().to_owned(),
                 rows: 24,

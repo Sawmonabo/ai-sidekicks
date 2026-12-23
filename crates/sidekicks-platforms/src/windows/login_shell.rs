@@ -43,11 +43,12 @@ pub(crate) fn account_environment() -> io::Result<Vec<(String, String)>> {
         // SAFETY: the next entry starts immediately after this string and its terminator.
         cursor = unsafe { cursor.add(entry.encode_wide().count() + 1) };
         let text = entry.to_string_lossy();
-        // A per-drive working directory has a leading equals sign as part of its name.
-        let start = usize::from(text.starts_with('='));
-        if let Some(offset) = text[start..].find('=') {
-            let at = start + offset;
-            pairs.push((text[..at].to_owned(), text[at + 1..].to_owned()));
+        // A leading equals sign records the parent's per-drive working folder. Such entries
+        // have no variable name a child can set and belong to the parent's working directory.
+        if let Some((name, value)) = text.split_once('=')
+            && !name.is_empty()
+        {
+            pairs.push((name.to_owned(), value.to_owned()));
         }
     }
     // SAFETY: this is the block returned by CreateEnvironmentBlock. All entries were copied.

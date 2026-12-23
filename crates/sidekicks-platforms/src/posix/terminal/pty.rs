@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::signal::Signal;
+use nix::sys::stat::fstat;
 use nix::sys::termios::{InputFlags, SetArg, tcgetattr, tcsetattr};
 use rustix_openpty::openpty;
 use rustix_openpty::rustix::termios::Winsize;
@@ -24,7 +25,8 @@ use crate::posix::spawn::{
     spawn_session_leader,
 };
 use crate::posix::terminal::send_signal;
-use crate::terminal::{TerminalSignal, TerminalStart};
+use crate::shell_start::ShellLaunchFailure;
+use crate::terminal::{TerminalDevice, TerminalSignal, TerminalStart};
 
 /// The signals a program started in a terminal begins with at their default action, as a shell
 /// expects them whatever the daemon ignores.
@@ -42,6 +44,8 @@ const TERMINAL_DEFAULT_SIGNALS: &[Signal] = &[
 /// its program is unreaped, it sends the program a hangup and waits for its exit, so a program
 /// that ignores the hangup holds the drop: its owner ends the program first.
 pub struct Pty {
+    /// The device number of the program's side, captured before the daemon lets that side go.
+    pub(crate) device: TerminalDevice,
     /// The PTY's master, non-blocking.
     master: File,
     /// The program's process id, its session's and its group's.
@@ -78,7 +82,7 @@ pub(crate) struct TerminalProgram<'a> {
 /// `start`'s folder, with the daemon's own environment, the confirmation's entry set over it, and
 /// the confirmation's end inherited. Blocking; runs on the daemon's spawner thread, which starts no
 /// other child before the confirmation is written. Fails with the system's error when the terminal
-/// cannot be opened, and as the spawn fails, the error naming the program, a folder that cannot be
+/// cannot be opened, and as the spawn fails, including a folder that cannot be
 /// entered among them.
 pub fn start_terminal(start: &TerminalStart<'_>) -> io::Result<Pty> {
     let terminal = open_terminal(Winsize {
@@ -157,7 +161,15 @@ impl Pty {
 pub(crate) fn open_terminal(size: Winsize) -> io::Result<OpenedTerminal> {
     // Both close-on-exec from the open (atomically on Linux), so a child another thread starts
     // meanwhile inherits neither and cannot hold the terminal open past its program's end.
-    let rustix_openpty::Pty { controller, user } = openpty(None, Some(&size))?;
+    let rustix_openpty::Pty { controller, user } = openpty(None, Some(&size)).map_err(|error| {
+        let error = io::Error::from(error);
+        // The PTY allocation limit can also appear as a storage limit on the virtual device.
+        if error.raw_os_error() == Some(libc::ENOSPC) {
+            io::Error::other(ShellLaunchFailure::terminal_limit(&error))
+        } else {
+            error
+        }
+    })?;
     let mut settings = tcgetattr(&controller).map_err(io::Error::from)?;
     settings.input_flags.insert(InputFlags::IUTF8);
     tcsetattr(&controller, SetArg::TCSANOW, &settings).map_err(io::Error::from)?;
@@ -174,12 +186,13 @@ pub(crate) fn open_terminal(size: Winsize) -> io::Result<OpenedTerminal> {
 /// on its three standard streams, the signals a shell expects at their default, by `posix_spawn`,
 /// which runs no fork handler; the program takes the terminal as its controlling one itself. Closes
 /// this process's follower, so the master reads the end once the program's side all closes.
-/// Blocking. Fails as the spawn fails, the error naming the program.
+/// Blocking. Preserves the spawn error so a limit can be identified.
 pub(crate) fn spawn_in_terminal(
     terminal: OpenedTerminal,
     program: &TerminalProgram<'_>,
 ) -> io::Result<Pty> {
     let follower = terminal.follower.as_fd();
+    let device = terminal_device(fstat(follower).map_err(io::Error::from)?.st_rdev)?;
     let process_id = spawn_session_leader(&SessionLeaderSpawn {
         program: program.program,
         argument_zero: program.argument_zero,
@@ -194,21 +207,26 @@ pub(crate) fn spawn_in_terminal(
         inherited: program.inherited,
         placed: &[],
         default_signals: TERMINAL_DEFAULT_SIGNALS,
-    })
-    .map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "the program {} could not be started: {error}",
-                program.program.display()
-            ),
-        )
     })?;
     Ok(Pty {
+        device,
         master: File::from(terminal.controller),
         process_id,
         is_reaped: AtomicBool::new(false),
     })
+}
+
+/// The device number `rdev` as the terminal device every platform's reading compares.
+pub(super) fn terminal_device(rdev: libc::dev_t) -> io::Result<TerminalDevice> {
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::useless_conversion,
+            reason = "Linux's device number is already unsigned and 64 bits; macOS's is signed"
+        )
+    )]
+    let device = u64::try_from(rdev).map_err(io::Error::other)?;
+    Ok(TerminalDevice(device))
 }
 
 impl Drop for Pty {
@@ -266,7 +284,7 @@ mod tests {
     use super::start_terminal;
     use crate::posix::shell_start::run_shell_start_stand_in;
     use crate::posix::shell_start_confirmation::ShellStartConfirmation;
-    use crate::shell_start::{ShellLaunch, ShellStart};
+    use crate::shell_start::ShellStart;
     use crate::terminal::TerminalStart;
     use crate::test_program::{harness_test_name, pass_through_start};
 
@@ -313,12 +331,7 @@ mod tests {
         confirmation
             .confirm(process_id)
             .expect("the start is confirmed");
-        let frame = ShellLaunch {
-            shell: sleep_launch(&folder),
-            fallback: sleep_launch(&folder),
-        }
-        .encode()
-        .expect("the launch encodes");
+        let frame = sleep_launch(&folder).encode().expect("the launch encodes");
         confirmation
             .daemon_end
             .write_all(&frame)

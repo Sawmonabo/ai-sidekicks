@@ -99,6 +99,11 @@ impl<L: ScreenListener> TerminalScreen<L> {
         &self.term
     }
 
+    /// The cursor after the latest output, without copying the scrollback window.
+    pub fn output_offset(&self) -> u64 {
+        self.output_offset
+    }
+
     /// The scrollback window's bytes and the output offset its last byte ends at.
     pub fn scrollback(&self) -> ScrollbackRead {
         ScrollbackRead {

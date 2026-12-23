@@ -286,6 +286,7 @@ async fn start_service_with_shell() -> ServiceWithShell {
             session_id,
             terminal_id: terminal_id.clone(),
             after_offset: None,
+            send_only: None,
         })
         .await
         .expect("the shell's output is followed");
@@ -373,8 +374,7 @@ fn stop_ignoring_shell(folder: &Path) -> SpawnRequest {
         raw_command_tail: None,
     };
     SpawnRequest {
-        shell: command.clone(),
-        fallback: command,
+        shell: command,
         working_directory: folder.to_path_buf(),
         rows: 24,
         columns: 80,

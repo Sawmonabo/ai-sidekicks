@@ -12,7 +12,8 @@ use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{
-    PathRules, RunningProgramPath, Spawner, daemon_run_folder, read_running_program_path,
+    PathRules, RunningProgramPath, ShellLaunchFailure, Spawner, daemon_run_folder,
+    read_running_program_path,
 };
 use sidekicks_provider::spawn_environment::{
     ReservedEnvironmentNames, SessionEnvironment, build_project_command_environment,
@@ -25,7 +26,7 @@ use crate::integration::injection::{
     SHELL_STARTUP_FOLDER_NAME, ShellStartupFolders, discard_mark_nonce_file, mint_mark_nonce,
     prepare_shell_startup_folders,
 };
-use crate::start::{ShellStartInput, plan_shell_start};
+use crate::start::{ShellInspection, ShellStartInput, inspect_shell, plan_shell_start};
 use crate::table::end::distribution;
 use crate::table::{ShellSettings, ShellTableDeps};
 
@@ -37,8 +38,8 @@ static STARTUP: OnceCell<ShellStartupFolders> = OnceCell::const_new();
 /// A terminal service operation on the distribution's own file system and PTY.
 #[derive(Serialize, Deserialize)]
 pub enum Request {
-    /// Check that the working directory is still present before opening a terminal.
-    Directory(PathBuf),
+    /// Read this account's shell and check the folder before opening the terminal.
+    Inspect(Option<PathBuf>),
     /// End processes in this distribution's folder before it moves.
     CloseFolder(PathBuf),
     /// Start the user's login shell with the session's environment overrides.
@@ -47,6 +48,8 @@ pub enum Request {
         terminal_id: TerminalId,
         /// The session's Linux working directory.
         folder: PathBuf,
+        /// The distribution's own login shell, read for this open.
+        program: String,
         /// Only the rows the user may set.
         overrides: Vec<(String, String)>,
         /// The shell environment names controlled by the screen reader setting.
@@ -62,19 +65,13 @@ impl Operation for Request {
     const SERVICE: &'static str = "terminal";
 }
 
-#[derive(Serialize, Deserialize)]
-struct Started {
-    program: String,
-    nonce: String,
-}
-
-/// Ask the owner of the working directory before admitting a terminal.
-pub(crate) async fn is_directory(
+/// Reads the shell program and directory on the distribution, preserving its failure cause.
+pub(crate) async fn inspect(
     spawner: &Spawner,
     place: &WslPlace,
-    folder: &Path,
-) -> io::Result<bool> {
-    wsl::request(spawner, place, &Request::Directory(folder.to_owned())).await
+    folder: Option<PathBuf>,
+) -> io::Result<ShellInspection> {
+    wsl::request(spawner, place, &Request::Inspect(folder)).await
 }
 
 /// Ends descendants inside a canonical distribution folder and returns the shells to close.
@@ -98,7 +95,8 @@ pub(crate) async fn open(
     place: &WslPlace,
     folder: &Path,
     terminal_id: TerminalId,
-) -> io::Result<(String, String, WslStream)> {
+    program: &str,
+) -> io::Result<(String, WslStream)> {
     let overrides = build_project_command_environment(&SessionEnvironment {
         base: &[],
         every_project_rows: &settings.every_project_rows,
@@ -108,6 +106,7 @@ pub(crate) async fn open(
     });
     let request = Request::Open {
         terminal_id,
+        program: program.to_owned(),
         folder: folder.to_owned(),
         overrides,
         version: deps.release_version.clone(),
@@ -119,8 +118,8 @@ pub(crate) async fn open(
             .collect(),
     };
     let mut stream = wsl::open(deps.terminals.spawner(), place, &request).await?;
-    let started: Started = stream.read_reply().await?;
-    Ok((started.program, started.nonce, stream))
+    let nonce: Result<String, ShellLaunchFailure> = stream.read_reply().await?;
+    Ok((nonce.map_err(io::Error::other)?, stream))
 }
 
 fn runtime_program() -> io::Result<String> {
@@ -156,15 +155,10 @@ pub async fn serve(
     arguments: serde_json::Value,
     mut stream: WslStream,
 ) -> io::Result<()> {
-    let (terminal_id, folder, overrides, reader_names, screen_reader, version) =
+    let (terminal_id, folder, login, overrides, reader_names, screen_reader, version) =
         match serde_json::from_value(arguments)? {
-            Request::Directory(folder) => {
-                let present = match tokio::fs::metadata(folder).await {
-                    Ok(facts) => facts.is_dir(),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(error),
-                };
-                return stream.reply(&present).await;
+            Request::Inspect(folder) => {
+                return stream.reply(&inspect_shell(folder.as_deref()).await).await;
             }
             Request::CloseFolder(folder) => {
                 return stream
@@ -174,6 +168,7 @@ pub async fn serve(
             Request::Open {
                 terminal_id,
                 folder,
+                program,
                 overrides,
                 reader_names,
                 screen_reader,
@@ -181,31 +176,34 @@ pub async fn serve(
             } => (
                 terminal_id,
                 folder,
+                program,
                 overrides,
                 reader_names,
                 screen_reader,
                 version,
             ),
         };
-    let mut base = wsl::guest_environment(spawner)?.snapshot().to_vec();
-    base.extend(overrides);
-    let program = runtime_program()?;
-    let startup = STARTUP
-        .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(|| {
-                let folder = daemon_run_folder()?
-                    .folder_path
-                    .join(SHELL_STARTUP_FOLDER_NAME);
-                prepare_shell_startup_folders(&folder).map_err(io::Error::other)
+    let mut marks = None;
+    let started = async {
+        let mut base = wsl::guest_environment(spawner)?.snapshot().to_vec();
+        base.extend(overrides);
+        let program = runtime_program()?;
+        let startup = STARTUP
+            .get_or_try_init(|| async {
+                tokio::task::spawn_blocking(|| {
+                    let folder = daemon_run_folder()?
+                        .folder_path
+                        .join(SHELL_STARTUP_FOLDER_NAME);
+                    prepare_shell_startup_folders(&folder).map_err(io::Error::other)
+                })
+                .await?
             })
-            .await?
-        })
-        .await?;
-    let marks = mint_mark_nonce(startup).await.map_err(io::Error::other)?;
-    let result = async {
+            .await?;
+        let mark_nonce = marks.insert(mint_mark_nonce(startup).await.map_err(io::Error::other)?);
         let reader_names = reader_names.iter().map(String::as_str).collect::<Vec<_>>();
         let spawn_nonce = mint_uuid_v7().to_string();
         let input = ShellStartInput {
+            program: &login,
             folder: &folder,
             environment: SessionEnvironment {
                 base: &base,
@@ -218,7 +216,7 @@ pub async fn serve(
             screen_reader_environment_names: &reader_names,
             startup_folders: startup,
             spawn_nonce: &spawn_nonce,
-            mark_nonce: &marks,
+            mark_nonce,
             shell_mode: crate::mode::command(program.clone()),
             release_version: &version,
         };
@@ -228,35 +226,56 @@ pub async fn serve(
             crate::console::command(program),
         ));
         let terminal = terminals
-            .spawn(start.request, |_| NoListener, KeepAllOutput)
+            .spawn(start, |_| NoListener, KeepAllOutput)
             .await
             .map_err(io::Error::other)?;
-        distribution::register(
-            terminal_id.clone(),
-            &terminals,
-            terminal.handle,
-            spawn_nonce.clone(),
-        );
-        let result = match stream
-            .reply(&Started {
-                program: start.program_name,
-                nonce: marks.nonce.clone(),
-            })
-            .await
-        {
-            Ok(()) => sidekicks_terminal::wsl::serve(&terminals, terminal, stream).await,
-            Err(error) => {
-                terminals
-                    .close(terminal.handle)
-                    .await
-                    .map_err(io::Error::other)?;
-                Err(error)
-            }
-        };
-        distribution::retire(&terminal_id, spawn_nonce).await?;
-        result
+        Ok::<_, io::Error>((terminals, terminal, spawn_nonce, mark_nonce.nonce.clone()))
     }
     .await;
-    discard_mark_nonce_file(&marks).await?;
+    let result = match started {
+        Ok((terminals, terminal, spawn_nonce, nonce)) => {
+            distribution::register(
+                terminal_id.clone(),
+                &terminals,
+                terminal.handle,
+                spawn_nonce.clone(),
+            );
+            let result = match stream.reply(&Ok::<_, ShellLaunchFailure>(nonce)).await {
+                Ok(()) => sidekicks_terminal::wsl::serve(&terminals, terminal, stream).await,
+                Err(error) => finish_request(
+                    Err(error),
+                    terminals
+                        .close(terminal.handle)
+                        .await
+                        .map_err(io::Error::other),
+                ),
+            };
+            finish_request(
+                result,
+                distribution::retire(&terminal_id, spawn_nonce).await,
+            )
+        }
+        Err(error) => {
+            let failure = ShellLaunchFailure::from_error(&error);
+            stream.reply(&Err::<String, _>(failure)).await
+        }
+    };
+    if let Some(marks) = marks {
+        return finish_request(result, discard_mark_nonce_file(&marks).await);
+    }
     result
+}
+
+// Preserve a failed operation when its cleanup also fails, including a disconnected client.
+fn finish_request(result: io::Result<()>, cleanup: io::Result<()>) -> io::Result<()> {
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => {
+            tracing::warn!(
+                error = &cleanup as &(dyn std::error::Error + 'static),
+                "a distribution terminal could not finish cleaning up"
+            );
+            Err(error)
+        }
+        (result, Ok(())) | (Ok(()), result) => result,
+    }
 }

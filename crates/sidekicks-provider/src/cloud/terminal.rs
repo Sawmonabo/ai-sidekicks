@@ -99,9 +99,8 @@ impl CloudTerminal {
         self.terminals
             .spawn(
                 SpawnRequest {
-                    working_directory: command.folder.clone(),
-                    shell: command.clone(),
-                    fallback: command,
+                    working_directory: sidekicks_platforms::stable_working_folder(),
+                    shell: command,
                     rows: ROWS,
                     columns: COLUMNS,
                     shell_start: self.shell_start.clone(),

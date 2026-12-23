@@ -18,12 +18,11 @@ use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::control::TerminalControlChangedPayload;
 use sidekicks_contracts::terminal::{
-    TerminalColors, TerminalCommandEnd, TerminalId, TerminalShellStatus,
+    TerminalColors, TerminalCommandEnd, TerminalId, TerminalShellStatus, TerminalStartFailure,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::TransportId;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{
@@ -119,9 +118,15 @@ struct ShellRecordState {
     /// The nonce the orphan registry knows the shell's process by, until it is retired.
     spawn_nonce: Option<String>,
     /// Each open output subscription and its connection.
-    streams: HashMap<SubscriptionId, TransportId>,
+    streams: HashMap<SubscriptionId, StreamBinding>,
     /// Set once the shell left its session.
     is_removed: bool,
+}
+
+// Only subscriptions drawing the output contribute to the shell's flow control.
+struct StreamBinding {
+    transport_id: TransportId,
+    receives_output: bool,
 }
 
 /// One shell of a session, as the shell table holds it.
@@ -243,11 +248,7 @@ impl ShellRecord {
     }
 
     /// Records that the shell could not start, for `cause`.
-    pub(crate) fn record_did_not_start(&self, cause: String) {
-        let cause = NonEmptyText::new(cause).unwrap_or_else(|| {
-            NonEmptyText::new("the shell could not be started".to_owned())
-                .expect("the fixed cause is not empty")
-        });
+    pub(crate) fn record_did_not_start(&self, cause: TerminalStartFailure) {
         self.lock_state().status = TerminalShellStatus::DidNotStart { cause };
         self.progress.send_replace(ShellOutputEnd::DidNotStart);
     }
@@ -309,12 +310,27 @@ impl ShellRecord {
         ended
     }
 
-    /// Counts `transport_id` as a watcher of the shell for `subscription_id`.
-    pub(crate) fn add_stream(&self, subscription_id: SubscriptionId, transport_id: TransportId) {
-        self.lock_state()
-            .streams
-            .insert(subscription_id, transport_id);
-        let change = self.lock_flow_control().add_watcher(transport_id);
+    /// Binds the stream to its connection until it ends, counting only readers as watchers.
+    pub(crate) fn add_stream(
+        &self,
+        subscription_id: SubscriptionId,
+        transport_id: TransportId,
+        receives_output: bool,
+    ) {
+        let change = {
+            let mut state = self.lock_state();
+            state.streams.insert(
+                subscription_id,
+                StreamBinding {
+                    transport_id,
+                    receives_output,
+                },
+            );
+            if !receives_output {
+                return;
+            }
+            self.lock_flow_control().add_watcher(transport_id)
+        };
         self.apply_read_change(change);
     }
 
@@ -346,7 +362,7 @@ impl ShellRecord {
         self.lock_state()
             .streams
             .iter()
-            .map(|(subscription_id, transport_id)| (*subscription_id, *transport_id))
+            .map(|(subscription_id, binding)| (*subscription_id, binding.transport_id))
             .collect()
     }
 
@@ -365,7 +381,7 @@ impl ShellRecord {
     /// The output offset the shell's output has reached, its exit's cursor.
     pub(crate) fn output_offset(&self) -> u64 {
         let screen = self.lock_state().screen.clone();
-        screen.map_or(0, |screen| lock_screen(&screen).scrollback().output_offset)
+        screen.map_or(0, |screen| lock_screen(&screen).output_offset())
     }
 
     // Takes out the open output subscriptions of `transport_id` that `is_ended` picks, under the
@@ -379,38 +395,40 @@ impl ShellRecord {
         transport_id: TransportId,
         is_ended: impl Fn(SubscriptionId) -> bool,
     ) -> Vec<SubscriptionId> {
-        let is_picked = |subscription_id: SubscriptionId, bound: TransportId| {
-            bound == transport_id && is_ended(subscription_id)
+        let is_picked = |subscription_id: SubscriptionId, bound: &StreamBinding| {
+            bound.transport_id == transport_id && is_ended(subscription_id)
         };
         if !self
             .lock_state()
             .streams
             .iter()
-            .any(|(subscription_id, bound)| is_picked(*subscription_id, *bound))
+            .any(|(subscription_id, bound)| is_picked(*subscription_id, bound))
         {
             return Vec::new();
         }
-        let (ended, is_last_of_connection) = self.lease.run_between_writes(|| {
+        let (ended, change) = self.lease.run_between_writes(|| {
             let mut state = self.lock_state();
             let ended: Vec<SubscriptionId> = state
                 .streams
                 .iter()
-                .filter(|&(subscription_id, bound)| is_picked(*subscription_id, *bound))
+                .filter(|&(subscription_id, bound)| is_picked(*subscription_id, bound))
                 .map(|(subscription_id, _)| *subscription_id)
                 .collect();
             for subscription_id in &ended {
                 state.streams.remove(subscription_id);
             }
-            let is_last_of_connection = !state.streams.values().any(|other| *other == transport_id);
-            (ended, is_last_of_connection)
+            let still_watching = state
+                .streams
+                .values()
+                .any(|binding| binding.transport_id == transport_id && binding.receives_output);
+            let change = if still_watching {
+                None
+            } else {
+                self.lock_flow_control().remove_watcher(transport_id)
+            };
+            (ended, change)
         });
-        if ended.is_empty() {
-            return ended;
-        }
-        if is_last_of_connection {
-            let change = self.lock_flow_control().remove_watcher(transport_id);
-            self.apply_read_change(change);
-        }
+        self.apply_read_change(change);
         ended
     }
 
@@ -676,8 +694,11 @@ fn refuse_ended_caller(record: Weak<ShellRecord>, terminal_id: TerminalId) -> En
         if state.is_removed {
             return Err(terminal_not_found(&terminal_id));
         }
-        if state.streams.get(&caller.output_subscription_id)
-            != Some(&caller.connection.transport_id)
+        if state
+            .streams
+            .get(&caller.output_subscription_id)
+            .map(|binding| binding.transport_id)
+            != Some(caller.connection.transport_id)
         {
             return Err(output_subscription_not_found(
                 &terminal_id,

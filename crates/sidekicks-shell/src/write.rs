@@ -417,9 +417,12 @@ impl ShellInput {
             });
             shell.lease.run_between_writes(|| {
                 let mut pastes = shell.lock_pastes();
-                let (closing, released) = pastes.finish_cut(cut);
+                let (closing, released, next_key) = pastes.finish_cut(cut);
                 shell.queue_unawaited(closing, "a paste an interrupt key cut");
                 shell.queue_released(released);
+                if let Some(key) = next_key {
+                    shell.check_paste_cut(key);
+                }
             });
         });
     }

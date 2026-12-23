@@ -6,18 +6,18 @@
 //! name first, the pipe takes one client, only this user may open it, and no remote client is let
 //! in.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsRawHandle as _;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::FALSE;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 
-use crate::shell_start::{SHELL_START_CONFIRMATION, ShellLaunch};
+use crate::shell_start::{SHELL_START_CONFIRMATION, ShellStart, read_launch_result};
 use crate::windows::private_pipe::create_private_pipe;
 
 // The start of every shell start's pipe name; the daemon's process id and random bytes follow.
@@ -73,7 +73,7 @@ impl ShellStartConfirmation {
 
     /// The writer of the shell's launch, holding the pipe and the process confirmed to connect to
     /// it. Fails with `InvalidInput` before a confirmation or once a writer took the pipe.
-    pub fn launch_writer(&mut self) -> io::Result<ShellLaunchWriter> {
+    pub fn launch_writer(mut self) -> io::Result<ShellLaunchWriter> {
         match (self.pipe.take(), self.shell_process_id) {
             (Some(pipe), Some(shell_process_id)) => Ok(ShellLaunchWriter {
                 pipe,
@@ -92,8 +92,12 @@ impl ShellLaunchWriter {
     /// started, writes the launch frame `frame`, then waits until the mode closes its end, so the
     /// frame is read before the pipe goes. Fails with `PermissionDenied` for another client, and
     /// with the system's error otherwise.
-    pub async fn write(mut self, frame: &[u8]) -> io::Result<()> {
-        self.pipe.connect().await?;
+    pub async fn write(mut self, frame: &[u8], exited: impl Future<Output = ()>) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            connected = self.pipe.connect() => connected?,
+            () = exited => return Err(io::ErrorKind::UnexpectedEof.into()),
+        }
         let mut client_id = 0_u32;
         // SAFETY: the handle is the connected pipe's server end, and the call writes the client's
         // id into the local.
@@ -112,12 +116,7 @@ impl ShellLaunchWriter {
             ));
         }
         self.pipe.write_all(frame).await?;
-        let mut closed = [0_u8; 1];
-        match self.pipe.read(&mut closed).await {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-            Err(error) => Err(error),
-        }
+        read_launch_result(self.pipe).await
     }
 }
 
@@ -126,11 +125,12 @@ impl ShellLaunchWriter {
 /// with `NotFound` when no pipe is named, `PermissionDenied` when another process serves it,
 /// `InvalidData` for a malformed frame, `UnexpectedEof` when the pipe closed early, and the
 /// system's error otherwise.
-pub(crate) fn receive_launch(daemon_pid: u32) -> io::Result<ShellLaunch> {
+pub(crate) fn receive_launch(daemon_pid: u32) -> io::Result<(ShellStart, File)> {
     let name = std::env::var(SHELL_START_CONFIRMATION)
         .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
     let mut pipe = OpenOptions::new()
         .read(true)
+        .write(true)
         .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(&name)?;
     let mut server_id = 0_u32;
@@ -145,5 +145,5 @@ pub(crate) fn receive_launch(daemon_pid: u32) -> io::Result<ShellLaunch> {
             format!("process {server_id}, not the daemon {daemon_pid}, serves the start's pipe"),
         ));
     }
-    ShellLaunch::read_from(&mut pipe)
+    Ok((ShellStart::read_from(&mut pipe)?, pipe))
 }

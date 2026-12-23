@@ -409,15 +409,25 @@ impl TerminalWatch {
     /// the terminal's settings have `ISIG` on and `key` is their interrupt, quit or suspend
     /// character, answering whether it did, so the key reaches a program that reads none of its
     /// input. Fails with the system's error when the settings cannot be read or the signal cannot
-    /// be sent.
+    /// be sent. On Linux a signal sent around a blocked write flushes unread input as the
+    /// terminal's own signal character would unless the program turned flushing off.
     pub fn send_signal_key(&self, key: u8) -> io::Result<bool> {
-        let Some(signal) = self.bound_signal(key)? else {
+        let Some(binding) = self.bound_signal(key)? else {
             return Ok(false);
         };
+        #[cfg(target_os = "linux")]
+        if !binding.1.contains(LocalFlags::NOFLSH) {
+            use nix::sys::termios::{FlushArg, tcflush};
+
+            // The master reads output. Flush the program's input on the other side before
+            // waking the shell, so an interrupted paste cannot run at its next prompt.
+            let program = crate::linux::input_wait::open_program_side(self.master.as_fd())?;
+            tcflush(program, FlushArg::TCIFLUSH).map_err(io::Error::from)?;
+        }
         let descriptor = self.master.as_raw_fd();
         // SAFETY: the descriptor is the watch's open duplicate of the master, and `TIOCSIG` takes
         // the signal number itself as its argument.
-        if unsafe { libc::ioctl(descriptor, libc::c_ulong::from(libc::TIOCSIG), signal) } != 0 {
+        if unsafe { libc::ioctl(descriptor, libc::c_ulong::from(libc::TIOCSIG), binding.0) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(true)
@@ -431,7 +441,7 @@ impl TerminalWatch {
     }
 
     /// The signal the terminal's settings bind `key` to, none with `ISIG` off or `key` unbound.
-    fn bound_signal(&self, key: u8) -> io::Result<Option<libc::c_int>> {
+    fn bound_signal(&self, key: u8) -> io::Result<Option<(libc::c_int, LocalFlags)>> {
         let settings = tcgetattr(self.master.as_fd()).map_err(io::Error::from)?;
         if !settings.local_flags.contains(LocalFlags::ISIG) {
             return Ok(None);
@@ -446,7 +456,7 @@ impl TerminalWatch {
             let bound_key = settings.control_chars[*character as usize];
             bound_key != libc::_POSIX_VDISABLE && bound_key == key
         })
-        .map(|(_character, signal)| signal))
+        .map(|(_character, signal)| (signal, settings.local_flags)))
     }
 
     /// Reaps the program once its exit event came, answering its status, which is absent when the

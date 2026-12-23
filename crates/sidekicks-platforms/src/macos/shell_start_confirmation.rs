@@ -119,7 +119,7 @@ mod tests {
     use crate::posix::shell_start_confirmation::{
         ShellStartConfirmation, WriterCheck, receive_launch,
     };
-    use crate::shell_start::{ShellLaunch, ShellStart};
+    use crate::shell_start::ShellStart;
     use crate::test_program::this_test_program;
 
     /// The `shell` mode stand-in's test.
@@ -175,7 +175,7 @@ mod tests {
                 .write_all(&frame)
                 .expect("the launch is written");
         }
-        // Kept open until the stand-in ends, as the daemon keeps it for the shell's life.
+        // Keep the pair open for the stand-in's writer check.
         let output = child.wait_with_output().expect("the stand-in ends");
         drop(confirmation);
         output
@@ -183,16 +183,12 @@ mod tests {
 
     /// A launch frame for a shell the stand-in never starts.
     fn launch_frame() -> Vec<u8> {
-        let start = || ShellStart {
+        ShellStart {
             program: "/bin/sh".to_owned(),
             arguments: Vec::new(),
             raw_command_tail: None,
             folder: "/".into(),
             environment: Vec::new(),
-        };
-        ShellLaunch {
-            shell: start(),
-            fallback: start(),
         }
         .encode()
         .expect("the launch encodes")

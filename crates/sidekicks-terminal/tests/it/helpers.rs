@@ -29,7 +29,7 @@ pub(crate) fn terminals() -> Terminals {
 }
 
 /// A 24 by 80 terminal running `program` in the test's folder, through the `shell` mode's
-/// stand-in, the platform's default shell its fallback.
+/// stand-in.
 pub(crate) fn request(program: TestProgram) -> SpawnRequest {
     let start = sidekicks_platforms::pass_through_start(SHELL_MODE_STAND_IN);
     let folder = std::env::current_dir().expect("the test runs in a folder");
@@ -38,15 +38,6 @@ pub(crate) fn request(program: TestProgram) -> SpawnRequest {
         shell: ShellCommand {
             program: program.program,
             arguments: program.arguments,
-            environment: environment.clone(),
-            folder: folder.clone(),
-            raw_command_tail: None,
-        },
-        fallback: ShellCommand {
-            program: sidekicks_platforms::default_shell()
-                .to_string_lossy()
-                .into_owned(),
-            arguments: Vec::new(),
             environment,
             folder: folder.clone(),
             raw_command_tail: None,

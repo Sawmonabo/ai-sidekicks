@@ -8,7 +8,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::control::TerminalControlChangedPayload;
-use sidekicks_contracts::terminal::{TerminalId, TerminalOpenRequest};
+use sidekicks_contracts::terminal::{
+    TerminalId, TerminalOpenRequest, TerminalShellStatus, TerminalStartFailure,
+};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
@@ -82,12 +84,27 @@ async fn a_retry_with_the_same_key_at_once_or_later_answers_the_first_open_s_she
         fixture.table.open(open_request(1)),
     );
     let later = fixture.table.open(open_request(1)).await;
+    tokio::fs::remove_dir(&fixture.working_folder)
+        .await
+        .expect("the working folder is removed");
     let other_key = fixture.table.open(open_request(2)).await;
 
     let first = first.expect("the first open answers").terminal_id;
     assert_eq!(retry.expect("the retry answers").terminal_id, first);
     assert_eq!(later.expect("the later retry answers").terminal_id, first);
     let other_key = other_key.expect("another key opens").terminal_id;
+    let ended = fixture
+        .table
+        .shared
+        .held_shell(&session(), &other_key)
+        .expect("the failed open keeps its tab");
+    assert_eq!(
+        ended.status(),
+        TerminalShellStatus::DidNotStart {
+            cause: TerminalStartFailure::WorkingFolderGone {},
+        }
+    );
+    assert!(ended.handle().is_none());
     // A terminal id from this session never resolves to input through another session.
     let lookup = fixture.table.input_lookup();
     let other_session = SessionId::new(OTHER_SESSION).expect("a session id");
@@ -178,7 +195,11 @@ async fn a_connection_s_end_releases_a_hold_as_a_disconnect_once_no_other_bindin
     let second = pane_caller("device", 2, 2);
     let other = pane_caller("device-other", 3, 3);
     for pane in [&first, &second, &other] {
-        record.add_stream(pane.output_subscription_id, pane.connection.transport_id);
+        record.add_stream(
+            pane.output_subscription_id,
+            pane.connection.transport_id,
+            true,
+        );
     }
     for pane in [&first, &second] {
         record
@@ -271,7 +292,7 @@ async fn a_paste_part_admitted_before_its_pane_s_end_is_handed_over_first_and_le
         .expect("the shell is held");
     let pane = pane_caller("device", 1, 1);
     let subscription_id = pane.output_subscription_id;
-    record.add_stream(subscription_id, pane.connection.transport_id);
+    record.add_stream(subscription_id, pane.connection.transport_id, true);
     record
         .lease
         .take(&pane, false)

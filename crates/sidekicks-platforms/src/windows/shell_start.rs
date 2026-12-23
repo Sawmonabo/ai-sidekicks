@@ -1,17 +1,19 @@
 //! The Windows pieces of the `shell` mode: the default shell, the launch the daemon sends it over
 //! the start's pipe, the middle process that starts the shell with exactly its environment and
-//! relays its exit, and the plain words a failed start reads as.
+//! relays its exit, and failure reporting.
 
 use std::env;
 use std::io;
 use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
 
+use sidekicks_contracts::terminal::TerminalStartFailure;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_CRC, ERROR_EXE_MACHINE_TYPE_MISMATCH,
-    ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT,
-    FALSE, TRUE,
+    ERROR_COMMITMENT_LIMIT, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED, ERROR_HANDLE_DISK_FULL,
+    ERROR_MAX_THRDS_REACHED, ERROR_NO_MORE_USER_HANDLES, ERROR_NO_SYSTEM_RESOURCES,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_QUOTA, ERROR_OUTOFMEMORY, ERROR_PAGEFILE_QUOTA,
+    ERROR_PAGEFILE_QUOTA_EXCEEDED, ERROR_TOO_MANY_OPEN_FILES, ERROR_WORKING_SET_QUOTA, FALSE, TRUE,
 };
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
@@ -19,7 +21,7 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::core::BOOL;
 
-use crate::shell_start::{ShellLaunch, ShellStart, ShellStartError};
+use crate::shell_start::{ShellStart, ShellStartError};
 use crate::windows::child_command::exit_with_child_status;
 use crate::windows::shell_start_confirmation::receive_launch;
 
@@ -30,7 +32,9 @@ pub const LOGIN_SHELL_ARGUMENTS: &[&str] = &[];
 /// The platform's default shell: the command interpreter `ComSpec` names, read at each call, else
 /// `cmd.exe`.
 pub fn default_shell() -> PathBuf {
-    env::var_os("ComSpec").map_or_else(|| PathBuf::from("cmd.exe"), PathBuf::from)
+    env::var_os("ComSpec")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| PathBuf::from("cmd.exe"), PathBuf::from)
 }
 
 /// Whether a shell's end with the daemon follows the thread that started it: never on Windows,
@@ -46,16 +50,19 @@ pub const POSIX_SHELL: &str = "sh";
 #[cfg(any(test, feature = "test-support"))]
 pub const DOES_POSIX_SHELL_LACK_BUILTIN: bool = false;
 
-/// Prepares the `shell` mode's own process for the shell's start and answers the launch the daemon
-/// sent over the start's pipe, served by the daemon `daemon_pid`; the mode keeps the folder it was
-/// spawned in, and [`start_program`] starts the shell in the launch's folder. Fails with
-/// [`ShellStartError::Unconfirmed`] when the launch does not come from the daemon.
-pub fn prepare_shell_start(daemon_pid: u32) -> Result<ShellLaunch, ShellStartError> {
-    receive_launch(daemon_pid).map_err(ShellStartError::Unconfirmed)
+/// Starts the program, closes the confirmation and relays its exit. Returns only on failure,
+/// with an error when it could not report that failure to the daemon.
+pub fn run_shell_start(daemon_pid: u32) -> Result<(), ShellStartError> {
+    let (launch, pipe) = receive_launch(daemon_pid).map_err(ShellStartError::Unconfirmed)?;
+    let mut child = match start_program(&launch) {
+        Ok(child) => child,
+        Err(error) => return error.report(&launch.program, pipe),
+    };
+    drop(pipe);
+    exit_with_child_status(child.wait().map_err(ShellStartError::ProgramRefused)?)
 }
 
-/// The `shell` mode's stand-in tests start shells through: reads the launch its parent serves, as
-/// the mode does, and starts the shell. Returns only on failure, with the error that stopped it.
+/// The shell mode for a test parent. Returns only on failure.
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_shell_start_stand_in() -> io::Error {
     let own_id = sysinfo::Pid::from_u32(std::process::id());
@@ -67,50 +74,40 @@ pub fn run_shell_start_stand_in() -> io::Error {
             "the stand-in's parent could not be read",
         );
     };
-    match receive_launch(parent.as_u32()) {
-        Ok(launch) => start_program(&launch.shell),
-        Err(error) => error,
+    match run_shell_start(parent.as_u32()) {
+        Ok(()) => io::Error::other("the shell's failure was reported to its parent"),
+        Err(error) => io::Error::other(error),
     }
 }
 
-// The plain words a failed start's error reads as, where the system's own text is not shown: a
-// missing file or folder, a refusal, a file this computer cannot run, a path past the system's
-// limit and a disk that failed to read.
-const START_FAILURE_WORDS: &[(u32, &str)] = &[
-    (ERROR_FILE_NOT_FOUND, "no such file"),
-    (ERROR_PATH_NOT_FOUND, "no such file"),
-    (ERROR_ACCESS_DENIED, "not allowed to run"),
-    (ERROR_BAD_EXE_FORMAT, "not a program for this computer"),
-    (
-        ERROR_EXE_MACHINE_TYPE_MISMATCH,
-        "not a program for this computer",
-    ),
-    (ERROR_FILENAME_EXCED_RANGE, "its path is too long"),
-    (ERROR_READ_FAULT, "the disk could not be read"),
-    (ERROR_CRC, "the disk could not be read"),
-];
-
-/// The plain words a failed start's error `code` reads as; `None` for an error shown in the
-/// system's own text.
-pub(crate) fn start_failure_words(code: i32) -> Option<&'static str> {
-    START_FAILURE_WORDS
-        .iter()
-        .find_map(|&(listed, words)| (listed.cast_signed() == code).then_some(words))
+/// Reads process, console and storage limits from the system's refusal.
+pub(crate) fn resource_failure(error: &io::Error) -> Option<TerminalStartFailure> {
+    match error.raw_os_error()?.cast_unsigned() {
+        ERROR_NOT_ENOUGH_MEMORY
+        | ERROR_OUTOFMEMORY
+        | ERROR_NOT_ENOUGH_QUOTA
+        | ERROR_COMMITMENT_LIMIT
+        | ERROR_NO_SYSTEM_RESOURCES
+        | ERROR_MAX_THRDS_REACHED
+        | ERROR_PAGEFILE_QUOTA
+        | ERROR_PAGEFILE_QUOTA_EXCEEDED
+        | ERROR_WORKING_SET_QUOTA
+        | ERROR_TOO_MANY_OPEN_FILES
+        | ERROR_NO_MORE_USER_HANDLES => Some(TerminalStartFailure::SystemLimitReached {}),
+        ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL | ERROR_DISK_QUOTA_EXCEEDED => {
+            Some(TerminalStartFailure::DiskFull {})
+        }
+        _ => None,
+    }
 }
 
-/// Starts `start`'s program in its folder with exactly its arguments, its raw tail written after
-/// them as given, and its environment, waits for it and ends this process with the program's exit
-/// code, returning only when the handler routine cannot be registered or the program cannot be
-/// started or waited for. This process keeps the folder it was spawned in, so it never holds the
-/// shell's. It ends through `std::process::exit`, since `ExitCode` holds only a `u8` and setting a
-/// raw 32-bit code on it is not stable; the exit hands the code to `ExitProcess` as the same 32
-/// bits.
-pub fn start_program(start: &ShellStart) -> io::Error {
+// The mode keeps its own stable folder while the shell starts in the requested one.
+fn start_program(start: &ShellStart) -> Result<Child, ShellStartError> {
     // Registered before the shell starts; a routine is never inherited, so the shell keeps the
     // console's default handling.
     // SAFETY: the routine is a plain function that lives as long as the program and reads nothing.
     if unsafe { SetConsoleCtrlHandler(Some(outlast_console_control), TRUE) } == 0 {
-        return io::Error::last_os_error();
+        return Err(ShellStartError::ProgramRefused(io::Error::last_os_error()));
     }
     // std sorts the block and replaces repeated names case-insensitively, and looks a bare name
     // up on the block's own `PATH`; the console is inherited.
@@ -123,11 +120,17 @@ pub fn start_program(start: &ShellStart) -> io::Error {
     if let Some(tail) = &start.raw_command_tail {
         command.raw_arg(tail);
     }
-    let status = match command.status() {
-        Ok(status) => status,
-        Err(error) => return error,
-    };
-    exit_with_child_status(status)
+    command.spawn().map_err(|error| {
+        // CreateProcess can fail for either path. Check the folder on failure so a missing
+        // directory is never reported as a missing program.
+        match std::fs::metadata(&start.folder) {
+            Err(folder) => ShellStartError::FolderRefused(folder),
+            Ok(facts) if !facts.is_dir() => {
+                ShellStartError::FolderRefused(io::ErrorKind::NotADirectory.into())
+            }
+            Ok(_) => ShellStartError::ProgramRefused(error),
+        }
+    })
 }
 
 /// Keeps this process alive through the console's control events, so its wait relays the shell's

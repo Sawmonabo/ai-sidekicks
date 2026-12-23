@@ -1,12 +1,9 @@
-//! The fields two refusals carry in `data.fields`: `daemon.limitExceeded` and
-//! `terminal.backendUnavailable`.
+//! The fields a `daemon.limitExceeded` refusal carries.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
-use crate::wire;
-use crate::wire::AnyValue;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::FreeFormText;
 
@@ -31,30 +28,11 @@ pub struct DaemonLimitExceededFields {
     pub current: SafeInt<0>,
 }
 
-/// A `terminal.backendUnavailable` refusal's fields: why the daemon could not open the PTY a shell
-/// needs, rendered opaquely and never branched on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TerminalBackendUnavailableFields {
-    /// What the platform's PTY reported.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "wire::present"
-    )]
-    #[schemars(with = "AnyValue")]
-    pub cause: Option<AnyValue>,
-}
-
 /// The TypeScript module of the refusals' fields.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "error",
-    doc: "The fields two refusals carry in `data.fields`: `daemon.limitExceeded` and \
-          `terminal.backendUnavailable`.",
-    definitions: &[
-        Definition::read::<DaemonLimitExceededFields>(),
-        Definition::read::<TerminalBackendUnavailableFields>(),
-    ],
+    doc: "The fields a `daemon.limitExceeded` refusal carries.",
+    definitions: &[Definition::read::<DaemonLimitExceededFields>()],
     constants: TS_CONSTANTS,
     method_tables: &[],
 };

@@ -97,6 +97,17 @@ pub(crate) struct HeldWrite {
     pub(crate) taken: HeldWriteTake,
 }
 
+impl HeldWrite {
+    fn lone_key(&self) -> Option<u8> {
+        if let ShellWriteInput::Keys(text) = &self.input
+            && let [key] = text.as_bytes()
+        {
+            return Some(*key);
+        }
+        None
+    }
+}
+
 /// Who holds a shell once its holder has changed, as an open paste reads it.
 pub(crate) enum HolderAfterChange<'a> {
     /// Nobody: the holding pane closed, its connection ended or a run let go.
@@ -126,16 +137,16 @@ struct OpenPaste {
 #[derive(Default)]
 pub(crate) struct ShellPastes {
     open: Option<OpenPaste>,
-    /// The writes that came while a paste was open, oldest first; empty whenever none is open.
+    /// The writes that came while a paste or a signal check was open, oldest first.
     held: VecDeque<HeldWrite>,
     /// The newest paste ended without its last part by a change of holder or a refused part,
     /// whose later parts are refused as ended.
     ended_paste: Option<ClientUuid>,
     /// The newest paste an interrupt key cut, whose later parts are refused as cut.
     cut_paste: Option<ClientUuid>,
-    /// Set while the terminal checks an interrupt key typed during the open paste, when every
-    /// write, that paste's own parts included, waits.
-    is_cut_pending: bool,
+    /// The held key the terminal is checking. Until it answers, even a change of holder
+    /// cannot open another paste for that check to cut.
+    checking_key: Option<usize>,
     /// Set once the shell takes no more input, after which no paste is kept open.
     is_shell_ended: bool,
 }
@@ -144,11 +155,12 @@ impl ShellPastes {
     /// Whether `input` goes in now: no paste is open, or it is the open paste's next part. Any
     /// other write waits behind the open paste through [`Self::hold`].
     pub(crate) fn goes_now(&self, input: &ShellWriteInput) -> bool {
+        if self.checking_key.is_some() && !self.is_shell_ended {
+            return false;
+        }
         match (&self.open, input) {
             (None, _) => true,
-            (Some(open), ShellWriteInput::Paste(part)) => {
-                !self.is_cut_pending && open.paste_id == part.paste_id
-            }
+            (Some(open), ShellWriteInput::Paste(part)) => open.paste_id == part.paste_id,
             (Some(_), ShellWriteInput::Keys(_)) => false,
         }
     }
@@ -157,14 +169,10 @@ impl ShellPastes {
     /// key the terminal is to check when `write` is a lone key and no check is under way, after
     /// which every write waits until [`Self::finish_cut`].
     pub(crate) fn hold(&mut self, write: HeldWrite) -> Option<u8> {
-        let key = match &write.input {
-            ShellWriteInput::Keys(text) if !self.is_cut_pending => match text.as_bytes() {
-                [key] => Some(*key),
-                _ => None,
-            },
-            ShellWriteInput::Keys(_) | ShellWriteInput::Paste(_) => None,
-        };
-        self.is_cut_pending |= key.is_some();
+        let key = write.lone_key().filter(|_| self.checking_key.is_none());
+        if key.is_some() {
+            self.checking_key = Some(self.held.len());
+        }
         self.held.push_back(write);
         key
     }
@@ -173,16 +181,34 @@ impl ShellPastes {
     /// in now: a kept paste goes on, its held parts first; a cut one closes with its end mark when
     /// any of it reached the program, its held parts are answered as cut, and the key goes in
     /// after the mark with the writes held beside it.
-    pub(crate) fn finish_cut(&mut self, cut: PasteCut) -> (Option<PasteInput>, Vec<ReleasedWrite>) {
-        self.is_cut_pending = false;
+    /// A kept paste also asks for the next lone key typed while this check ran.
+    pub(crate) fn finish_cut(
+        &mut self,
+        cut: PasteCut,
+    ) -> (Option<PasteInput>, Vec<ReleasedWrite>, Option<u8>) {
+        let checked = self
+            .checking_key
+            .take()
+            .expect("only a held key starts a check");
         let PasteCut::Cut { is_begun } = cut else {
-            return (None, self.release_held());
+            if self.open.is_some()
+                && let Some((at, key)) = self
+                    .held
+                    .iter()
+                    .enumerate()
+                    .skip(checked + 1)
+                    .find_map(|(at, held)| held.lone_key().map(|key| (at, key)))
+            {
+                self.checking_key = Some(at);
+                return (None, Vec::new(), Some(key));
+            }
+            return (None, self.release_held(), None);
         };
         let Some(open) = self.open.take() else {
-            return (None, self.release_held());
+            return (None, self.release_held(), None);
         };
         self.cut_paste = Some(open.paste_id);
-        (open.paste.cut(is_begun), self.release_held())
+        (open.paste.cut(is_begun), self.release_held(), None)
     }
 
     /// What one write that goes now puts on the shell's input. `is_bracketed`, whether the program
@@ -442,7 +468,10 @@ impl ShellPaste {
         Some(PasteInput {
             bytes: Bytes::from(closing),
             held_answers: self.take_held_answers(),
-            paste_part: None,
+            paste_part: Some(PastePart {
+                is_first: false,
+                is_bracketed: true,
+            }),
         })
     }
 
@@ -457,9 +486,14 @@ impl ShellPaste {
         };
         let held_answers = self.take_held_answers();
         (!bytes.is_empty() || !held_answers.is_empty()).then_some(PasteInput {
+            // The mark belongs to the interrupted paste. A signal sent around a blocked PTY
+            // must discard it with the unwritten text.
+            paste_part: (!bytes.is_empty()).then_some(PastePart {
+                is_first: false,
+                is_bracketed: true,
+            }),
             bytes,
             held_answers,
-            paste_part: None,
         })
     }
 

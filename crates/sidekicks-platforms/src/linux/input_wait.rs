@@ -172,12 +172,16 @@ nix::ioctl_write_int_bad!(open_terminal_peer, libc::TIOCGPTPEER);
 /// keeps the terminal open past its program. Fails with the system's error when that side cannot be
 /// opened, as on a terminal set exclusive, or counted.
 pub(crate) fn read_queued_input_bytes(master: BorrowedFd<'_>) -> io::Result<u32> {
+    read_queued_bytes(open_program_side(master)?.as_fd())
+}
+
+/// Opens the program's side for a single input operation. Fails for an exclusive terminal.
+pub(crate) fn open_program_side(master: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     let flags = libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC;
     // SAFETY: the descriptor is the terminal's open master, and the flags are passed by value.
     let peer = unsafe { open_terminal_peer(master.as_raw_fd(), flags) }.map_err(io::Error::from)?;
     // SAFETY: the call returned a new descriptor that nothing else owns.
-    let peer = unsafe { OwnedFd::from_raw_fd(peer) };
-    read_queued_bytes(peer.as_fd())
+    Ok(unsafe { OwnedFd::from_raw_fd(peer) })
 }
 
 /// Whether the terminal's foreground group may wait on `terminal`'s input, which on Linux is the

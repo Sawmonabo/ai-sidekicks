@@ -121,6 +121,25 @@ pub struct Terminals {
     drain_result: OnceCell<DrainResult>,
 }
 
+// The shell mode needs a live read loop and a place in the drain before the launch is sent.
+// Canceling that wait must end the process even if the mode already started its program.
+struct PendingLaunch<'a> {
+    live: &'a LiveTerminals,
+    runtime: Handle,
+    handle: Option<TerminalHandle>,
+}
+
+impl Drop for PendingLaunch<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle {
+            let entry = lock_live(self.live).remove(&handle);
+            if let Some(entry) = entry {
+                entry.end_unclaimed(&self.runtime, handle);
+            }
+        }
+    }
+}
+
 /// How one terminal's drain ended.
 enum DrainOutcome {
     /// It ended on the graceful stop.
@@ -163,8 +182,8 @@ impl Terminals {
         &self.spawner
     }
 
-    /// Starts a shell's `shell` mode on the spawner thread, writes it the shell's launch from a
-    /// task on the current runtime and starts its read loop there. `listen` makes, from the
+    /// Starts the shell mode on the spawner thread and waits for the program to start while
+    /// its read loop drains the PTY. `listen` makes, from the
     /// shell's answers, the listener that hears the screen copy under its lock and must not block;
     /// `filter` takes each chunk of output first. Refused while draining; fails with
     /// `InvalidInput` for a size the terminal cannot take or a launch the frame cannot carry, and
@@ -187,19 +206,12 @@ impl Terminals {
         let frame = request.launch_frame().map_err(TerminalError::Spawn)?;
         let runtime = Handle::current();
         let spawn_runtime = runtime.clone();
-        let mut opened = self
+        let (writer, opened) = self
             .spawner
             .run(move || pty::open_pty(&request, &spawn_runtime))
             .await
             .and_then(|opened| opened)
             .map_err(TerminalError::Spawn)?;
-        if let Err(error) = opened.hold.write_launch(&runtime, frame) {
-            read_loop::release_off_runtime(
-                "unlaunched shell",
-                Box::new(move || opened.release(|| {})),
-            );
-            return Err(TerminalError::Spawn(error));
-        }
         let handle = TerminalHandle::mint();
         let console_read = sidekicks_platforms::child_process_id(&opened.pty)
             .filter(|_| sidekicks_platforms::DOES_CONSOLE_COUNT_WAITING_INPUT)
@@ -213,7 +225,20 @@ impl Terminals {
             filter,
         )
         .map_err(TerminalError::Spawn)?;
-        self.track(handle, started)
+        let control = Arc::clone(&started.control);
+        let terminal = self.track(handle, started)?;
+        let mut pending = PendingLaunch {
+            live: &self.live,
+            runtime,
+            handle: Some(handle),
+        };
+        let confirmed = writer.write(&frame, control.child_exited()).await;
+        if self.is_draining.load(Ordering::SeqCst) {
+            return Err(TerminalError::Draining);
+        }
+        confirmed.map_err(TerminalError::Spawn)?;
+        pending.handle = None;
+        Ok(terminal)
     }
 
     fn track<L: ScreenListener>(
@@ -243,16 +268,7 @@ impl Terminals {
                 });
             }
         }
-        entry.control.begin_close();
-        tokio::spawn(async move {
-            if let Err(error) = entry.signal(TerminalSignal::Kill).await {
-                tracing::warn!(
-                    %handle,
-                    error = &error as &(dyn Error + 'static),
-                    "a shell started as the drain began could not be killed"
-                );
-            }
-        });
+        entry.end_unclaimed(&Handle::current(), handle);
         Err(TerminalError::Draining)
     }
 
@@ -488,6 +504,19 @@ impl fmt::Display for TerminalHandle {
 }
 
 impl TerminalEntry {
+    fn end_unclaimed(self: Arc<Self>, runtime: &Handle, handle: TerminalHandle) {
+        self.control.begin_close();
+        runtime.spawn(async move {
+            if let Err(error) = self.signal(TerminalSignal::Kill).await {
+                tracing::warn!(
+                    %handle,
+                    error = &error as &(dyn Error + 'static),
+                    "a terminal that could not finish starting could not be ended"
+                );
+            }
+        });
+    }
+
     async fn signal(self: &Arc<Self>, signal: TerminalSignal) -> Result<(), KillError> {
         if let Some(remote) = &self.control.remote {
             if self.control.has_child_exited() {

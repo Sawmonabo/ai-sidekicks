@@ -468,9 +468,7 @@ pub use posix::shell_start::{
     run_shell_start_stand_in,
 };
 #[cfg(unix)]
-pub use posix::shell_start::{
-    LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, prepare_shell_start, start_program,
-};
+pub use posix::shell_start::{LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, run_shell_start};
 #[cfg(unix)]
 pub use posix::shell_start_confirmation::{ShellLaunchWriter, ShellStartConfirmation};
 #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -577,7 +575,7 @@ pub use shell_line_command::{
     command_from_argv, command_shell, shell_line_argv, shell_line_command,
 };
 pub use shell_start::{DOES_SHELL_MODE_KEEP_ITS_FOLDER, SHELL_START_CONFIRMATION};
-pub use shell_start::{ShellLaunch, ShellStart, ShellStartError, describe_start_failure};
+pub use shell_start::{ShellLaunchFailure, ShellStart, ShellStartError};
 pub use sign_in_move::{CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignInMoveError};
 #[cfg(not(target_os = "macos"))]
 pub use sign_in_move::{SignInMove, sign_in_move};
@@ -775,7 +773,7 @@ pub use windows::shell_start::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::shell_start::{
-    LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, prepare_shell_start, start_program,
+    LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, run_shell_start,
 };
 #[cfg(target_os = "windows")]
 pub use windows::shell_start_confirmation::{ShellLaunchWriter, ShellStartConfirmation};

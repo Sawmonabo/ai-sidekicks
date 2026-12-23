@@ -113,8 +113,7 @@ pub fn prepare_shell_startup_folders(
 }
 
 /// Mints a shell's mark nonce and writes it to a new file of its own in the nonce folder, readable
-/// by this account alone; both of an open's launches read the one file. Fails when the system
-/// gives no random bytes or the file cannot be made.
+/// by this account alone. Fails when the system gives no random bytes or the file cannot be made.
 pub(crate) async fn mint_mark_nonce(
     folders: &ShellStartupFolders,
 ) -> Result<ShellMarkNonce, ShellStartupError> {
@@ -129,7 +128,18 @@ pub(crate) async fn mint_mark_nonce(
     let file_path = nonce_file.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::Write as _;
-        create_new_file(&file_path, RUN_FOLDER_FILE_MODE)?.write_all(contents.as_bytes())
+        let mut file = create_new_file(&file_path, RUN_FOLDER_FILE_MODE)?;
+        let written = file.write_all(contents.as_bytes());
+        drop(file);
+        if written.is_err()
+            && let Err(error) = std::fs::remove_file(file_path)
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the incomplete shell nonce could not be removed"
+            );
+        }
+        written
     })
     .await
     .map_err(ShellStartupError::Interrupted)?

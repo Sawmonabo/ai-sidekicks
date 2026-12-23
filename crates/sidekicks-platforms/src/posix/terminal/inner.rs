@@ -6,12 +6,11 @@ use std::io;
 use std::path::Path;
 
 use alacritty_terminal::event::WindowSize;
-use nix::sys::stat::fstat;
 use rustix_openpty::rustix::termios::Winsize;
 
 use crate::posix::spawn::inherited_environment;
 use crate::posix::terminal::pty::{TerminalProgram, open_terminal, spawn_in_terminal};
-use crate::terminal::{InnerTerminal, TerminalDevice};
+use crate::terminal::InnerTerminal;
 
 /// Whether [`start_inner_terminal`] starts a command: yes on macOS and Linux.
 #[cfg(any(test, feature = "test-support"))]
@@ -21,8 +20,7 @@ pub const CAN_START_AN_INNER_TERMINAL: bool = true;
 /// `arguments` and this process's environment, as the leader of a session of its own; the program
 /// takes the terminal as its controlling one itself, as the command wrapper's inner form does. The
 /// terminal keeps a handle of its own on the program side. Blocking; fails with the system's error
-/// when the terminal cannot be opened or read, and as the spawn fails, the error naming the
-/// program.
+/// when the terminal cannot be opened or read, or the program cannot be started.
 pub fn start_inner_terminal(
     program: &Path,
     argument_zero: &OsStr,
@@ -37,7 +35,6 @@ pub fn start_inner_terminal(
             .num_lines
             .saturating_mul(window_size.cell_height),
     })?;
-    let device = terminal_device(fstat(&terminal.follower).map_err(io::Error::from)?.st_rdev)?;
     // Close-on-exec, so the program inherits only the follower the spawn puts on its streams.
     let program_side = terminal.follower.try_clone()?;
     let pty = spawn_in_terminal(
@@ -54,22 +51,9 @@ pub fn start_inner_terminal(
     Ok(InnerTerminal {
         _program_side: program_side,
         process_id: pty.process_id(),
+        device: pty.device,
         pty,
-        device,
     })
-}
-
-// The device number `rdev` as the terminal device every platform's reading compares.
-fn terminal_device(rdev: libc::dev_t) -> io::Result<TerminalDevice> {
-    #[cfg_attr(
-        target_os = "linux",
-        expect(
-            clippy::useless_conversion,
-            reason = "Linux's device number is already unsigned and 64 bits; macOS's is signed"
-        )
-    )]
-    let device = u64::try_from(rdev).map_err(io::Error::other)?;
-    Ok(TerminalDevice(device))
 }
 
 /// The 80 by 24 window the tests' terminals open at.
@@ -182,8 +166,8 @@ mod tests {
 
     use nix::sys::stat::stat;
 
-    use super::{end_inner_terminal, read_until_marker, start_test_terminal, terminal_device};
-    use crate::posix::terminal::pty::run_terminal_taking_stand_in;
+    use super::{end_inner_terminal, read_until_marker, start_test_terminal};
+    use crate::posix::terminal::pty::{run_terminal_taking_stand_in, terminal_device};
     use crate::posix::terminal::read_terminal_master;
     use crate::posix::terminal::test_programs::shell_script;
     use crate::test_program::harness_test_name;

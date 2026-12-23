@@ -1,7 +1,7 @@
 //! The macOS and Linux pieces of the `shell` mode: the default shell, the parent check that
 //! keeps a shell from outliving the daemon, the launch the daemon confirms it started the mode
 //! with, the terminal the mode takes as its controlling one, the exec on the program's resolved
-//! path, on macOS as its own responsible process, and the plain words a failed exec reads as.
+//! path, on macOS as its own responsible process, and failure reporting.
 
 use std::convert::Infallible;
 use std::ffi::{CString, OsStr};
@@ -15,6 +15,7 @@ use nix::sys::signal::{SigHandler, Signal, signal};
 #[cfg(target_os = "linux")]
 use nix::unistd::execve;
 use nix::unistd::{Pid, chdir, getppid};
+use sidekicks_contracts::terminal::TerminalStartFailure;
 
 #[cfg(target_os = "macos")]
 use crate::macos::responsibility::OwnRootStart;
@@ -22,7 +23,7 @@ use crate::posix::c_string::c_string;
 use crate::posix::executable_file::is_executable_file;
 use crate::posix::process::id::system_process_id;
 use crate::posix::shell_start_confirmation::{WriterCheck, receive_launch};
-use crate::shell_start::{ShellLaunch, ShellStart, ShellStartError};
+use crate::shell_start::{ShellStart, ShellStartError};
 
 // zsh, the system's own shell on macOS.
 #[cfg(target_os = "macos")]
@@ -64,7 +65,7 @@ enum ArmingFailure {
     Refused(Errno),
 }
 
-/// The platform's default shell, started where the account's login shell cannot be.
+/// The platform's default shell, used when the account names no login shell.
 pub fn default_shell() -> PathBuf {
     PathBuf::from(DEFAULT_SHELL)
 }
@@ -82,44 +83,43 @@ pub(crate) fn arm_parent_death(daemon_pid: u32) -> io::Result<()> {
     })
 }
 
-/// Prepares the `shell` mode's own process for its exec and answers the launch the daemon sent:
-/// arms it to end with the daemon and checks the daemon is still its parent (on macOS, which has no
-/// parent-death signal, the check alone); reads the daemon's confirmation that it started this
-/// process and the shell's launch after it, written by the daemon `daemon_pid` (on macOS also its
-/// own responsible process, without which no program starts as its own responsible process);
-/// takes its terminal as its controlling one, so the shell's jobs and signal keys reach it; enters
-/// the shell's folder, which the shell inherits across the exec; then sets `SIGPIPE` back to its
-/// default, since an ignored signal survives `execve`. Fails with [`ShellStartError::DaemonGone`]
-/// when the daemon is no longer the parent, [`ShellStartError::Unconfirmed`] when the confirmation
-/// or the launch does not come from it, [`ShellStartError::FolderRefused`] when the folder cannot
-/// be entered, and with the variant naming the call the system refused.
-pub fn prepare_shell_start(daemon_pid: u32) -> Result<ShellLaunch, ShellStartError> {
+/// Replaces this process with the shell confirmed by its parent. Returns only on failure,
+/// with an error when it could not report that failure to the daemon.
+pub fn run_shell_start(daemon_pid: u32) -> Result<(), ShellStartError> {
     arm(daemon_pid).map_err(|failure| match failure {
         ArmingFailure::DaemonGone => ShellStartError::DaemonGone,
         #[cfg(target_os = "linux")]
         ArmingFailure::Refused(errno) => ShellStartError::ArmingRefused(io::Error::from(errno)),
     })?;
-    let launch =
+    let (launch, socket) =
         receive_launch(daemon_pid, WriterCheck::Daemon).map_err(ShellStartError::Unconfirmed)?;
-    prepare_exec(&launch.shell.folder)?;
-    Ok(launch)
+    let failure = launch_program(&launch);
+    failure.report(&launch.program, socket)
 }
 
-/// The `shell` mode's stand-in tests start shells through: reads the launch its parent wrote, as
-/// the mode does but with no parent-death signal and no responsible-process check, takes its
-/// terminal, enters the shell's folder and starts the shell. Returns only on failure, with the
-/// error that stopped it.
+/// Runs the shell for a test parent without the daemon's parent-death and responsibility checks.
+/// Returns only on failure.
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_shell_start_stand_in() -> io::Error {
     let parent = std::os::unix::process::parent_id();
-    let launch = match receive_launch(parent, WriterCheck::Parent) {
-        Ok(launch) => launch,
-        Err(error) => return error,
-    };
-    if let Err(error) = prepare_exec(&launch.shell.folder) {
-        return io::Error::other(error);
+    match receive_launch(parent, WriterCheck::Parent) {
+        Ok((launch, socket)) => {
+            let failure = launch_program(&launch);
+            match failure.report(&launch.program, socket) {
+                Ok(()) => io::Error::other(failure),
+                Err(error) => io::Error::other(error),
+            }
+        }
+        Err(error) => error,
     }
-    start_program(&launch.shell)
+}
+
+fn launch_program(launch: &ShellStart) -> ShellStartError {
+    if let Err(error) = prepare_exec(&launch.folder) {
+        return error;
+    }
+    let Err(error) = exec_program(launch);
+    ShellStartError::ProgramRefused(error)
 }
 
 // `TIOCSCTTY`, which makes a terminal the calling session leader's controlling terminal; through
@@ -149,19 +149,7 @@ fn prepare_exec(folder: &Path) -> Result<(), ShellStartError> {
         .map_err(|errno| ShellStartError::SignalResetRefused(io::Error::from(errno)))
 }
 
-/// Replaces the process with `start`'s program, with exactly its arguments, its raw tail as one
-/// last argument, and its environment, in the folder [`prepare_shell_start`] entered, and
-/// returns only on failure: `InvalidInput` for a NUL in the program, an argument or the
-/// environment, `ENOENT` for a bare name no `PATH` folder holds as a program, and otherwise the
-/// error the exec answers. A bare name is looked up on the environment's own `PATH`, and the exec
-/// runs the resolved path, never through `execvp`, which runs a file the kernel refuses through
-/// `/bin/sh`. On macOS the program starts as its own responsible process, so nothing it starts
-/// reads as the daemon's; Linux execs with `execve`.
-pub fn start_program(start: &ShellStart) -> io::Error {
-    let Err(error) = exec_program(start);
-    error
-}
-
+// Resolve the executable on its own PATH. An execvp would run a refused file through /bin/sh.
 fn exec_program(start: &ShellStart) -> io::Result<Infallible> {
     let program = start.program.as_bytes();
     let mut argv = Vec::with_capacity(start.arguments.len() + 2);
@@ -186,35 +174,15 @@ fn exec_program(start: &ShellStart) -> io::Result<Infallible> {
     return Err(OwnRootStart::new(path, argv, envp)?.exec());
 }
 
-// The plain words a failed exec's error reads as, where the system's own text is not shown: a
-// missing file or interpreter, a refusal, a file the system cannot run, a path past the system's
-// limit and a disk that failed to read.
-const START_FAILURE_WORDS: &[(i32, &str)] = &[
-    (libc::ENOENT, "no such file"),
-    (libc::EACCES, "not allowed to run"),
-    (libc::EPERM, "not allowed to run"),
-    (libc::EISDIR, "not allowed to run"),
-    (libc::ENOEXEC, "not a program for this computer"),
-    #[cfg(target_os = "macos")]
-    (libc::EBADARCH, "not a program for this computer"),
-    #[cfg(target_os = "macos")]
-    (libc::EBADEXEC, "not a program for this computer"),
-    #[cfg(target_os = "macos")]
-    (libc::EBADMACHO, "not a program for this computer"),
-    #[cfg(target_os = "macos")]
-    (libc::ESHLIBVERS, "not a program for this computer"),
-    #[cfg(target_os = "linux")]
-    (libc::ELIBBAD, "not a program for this computer"),
-    (libc::ENAMETOOLONG, "its path is too long"),
-    (libc::EIO, "the disk could not be read"),
-];
-
-/// The plain words a failed exec's error `code` reads as; `None` for an error shown in the
-/// system's own text.
-pub(crate) fn start_failure_words(code: i32) -> Option<&'static str> {
-    START_FAILURE_WORDS
-        .iter()
-        .find_map(|&(listed, words)| (listed == code).then_some(words))
+/// Reads process, terminal and storage limits from the system's refusal.
+pub(crate) fn resource_failure(error: &io::Error) -> Option<TerminalStartFailure> {
+    match error.raw_os_error()? {
+        libc::EAGAIN | libc::EMFILE | libc::ENFILE | libc::ENOMEM => {
+            Some(TerminalStartFailure::SystemLimitReached {})
+        }
+        libc::ENOSPC | libc::EDQUOT => Some(TerminalStartFailure::DiskFull {}),
+        _ => None,
+    }
 }
 
 fn search_path(start: &ShellStart) -> &str {
@@ -228,11 +196,17 @@ fn search_path(start: &ShellStart) -> &str {
 // The first folder holding `name` as a regular file the user may run; an empty entry is the
 // current folder, as `execvp` reads it.
 fn find_program(name: &OsStr, search_path: &str) -> io::Result<PathBuf> {
-    search_path
-        .split(':')
-        .map(|folder| Path::new(if folder.is_empty() { "." } else { folder }).join(name))
-        .find(|candidate| is_executable_file(candidate))
-        .ok_or_else(|| io::Error::from(Errno::ENOENT))
+    let mut failure = Errno::ENOENT;
+    for folder in search_path.split(':') {
+        let candidate = Path::new(if folder.is_empty() { "." } else { folder }).join(name);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        if !matches!(candidate.try_exists(), Ok(false)) {
+            failure = Errno::EACCES;
+        }
+    }
+    Err(io::Error::from(failure))
 }
 
 #[cfg(target_os = "linux")]

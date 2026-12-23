@@ -85,9 +85,30 @@ pub struct TerminalSubscribeRequest {
     pub session_id: SessionId,
 }
 
-/// Where one shell's process stands. A shell that ends keeps its entry with its exit code until it
-/// is closed; a shell that could not start keeps its entry with the daemon's words for why, and
-/// takes no input.
+/// Why a terminal could not start. Only a missing program carries its path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum TerminalStartFailure {
+    /// The system cannot allocate another terminal or process.
+    SystemLimitReached {},
+    /// The session's working folder is missing or no longer a directory.
+    WorkingFolderGone {},
+    /// The background service is draining its terminals.
+    ServiceStopping {},
+    /// The file system or its quota has no room for the shell's startup files.
+    DiskFull {},
+    /// The system refused access to the working folder.
+    WorkingFolderAccessDenied {},
+    /// The requested terminal program was not found.
+    ProgramNotFound {
+        /// The name or path the shell would have started with.
+        program: NonEmptyText,
+    },
+    /// The background service logged a different failure.
+    Other {},
+}
+
+/// A shell that exits or cannot start keeps its entry until the tab is closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "state",
@@ -105,8 +126,8 @@ pub enum TerminalShellStatus {
     },
     /// It could not start.
     DidNotStart {
-        /// The daemon's words for why.
-        cause: NonEmptyText,
+        /// What prevented the shell from starting.
+        cause: TerminalStartFailure,
     },
 }
 
@@ -242,6 +263,15 @@ pub struct TerminalOutputSubscribeRequest {
     )]
     #[schemars(with = "OutputOffset")]
     pub after_offset: Option<OutputOffset>,
+    /// Opens only the input binding while pending writes finish without a pane. No output or
+    /// scrollback is sent and the stream ends with the shell.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "bool")]
+    pub send_only: Option<bool>,
 }
 
 /// One change on a shell's output stream; `cursor` is the shell's output offset once the change is
@@ -485,12 +515,7 @@ methods! {
             mutating: true,
             params: TerminalOpenRequest,
             result: TerminalOpenResponse,
-            refusals: [
-                SessionNotFound,
-                TerminalChatUnsupported,
-                TerminalBackendUnavailable,
-                SessionWorkingFolderMissing,
-            ],
+            refusals: [SessionNotFound, TerminalChatUnsupported],
         },
         /// Closes one shell.
         TerminalClose = mutation "terminal.close" {
@@ -567,6 +592,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<TerminalId>(),
         Definition::read::<TerminalControlHolder>(),
         Definition::read::<TerminalSubscribeRequest>(),
+        Definition::read::<TerminalStartFailure>(),
         Definition::read::<TerminalShellStatus>(),
         Definition::read::<TerminalCommandEnd>(),
         Definition::read::<TerminalListEntry>(),

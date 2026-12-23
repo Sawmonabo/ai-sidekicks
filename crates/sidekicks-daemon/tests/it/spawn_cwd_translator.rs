@@ -6,9 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
-use sidekicks_platforms::{
-    SHELL_FOLDER_PROBES, ShellFolderProbe, default_shell, real_path, run_test_as_own_root,
-};
+use sidekicks_platforms::{SHELL_FOLDER_PROBES, ShellFolderProbe, real_path, run_test_as_own_root};
 use sidekicks_shell::spawn_cwd_translator::{SpawnCwdStrategy, translate_spawn_cwd};
 use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{
@@ -83,13 +81,6 @@ async fn open_and_remove_worktree(probe: &ShellFolderProbe) -> Result<(), String
         shell: ShellCommand {
             program: program.to_owned(),
             arguments,
-            environment: environment.clone(),
-            folder: worktree.clone(),
-            raw_command_tail: None,
-        },
-        fallback: ShellCommand {
-            program: default_shell().to_string_lossy().into_owned(),
-            arguments: Vec::new(),
             environment,
             folder: worktree.clone(),
             raw_command_tail: None,

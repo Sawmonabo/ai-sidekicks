@@ -1,15 +1,19 @@
-//! What the daemon's `shell` mode starts a shell from, the one frame that carries it from the
-//! daemon to the mode over the start confirmation, why the start can fail, and the plain words a
-//! failed exec is shown in, in the shapes every platform shares; each platform's module holds the
-//! calls behind them.
+//! The launch the daemon sends to its shell mode on a private connection. The mode closes
+//! the connection when it starts the program, or reports a startup failure on the way back.
 
+use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::terminal::TerminalStartFailure;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+
 #[cfg(unix)]
-use crate::posix::shell_start::start_failure_words;
+use crate::posix::shell_start::resource_failure;
 #[cfg(target_os = "windows")]
-use crate::windows::shell_start::start_failure_words;
+use crate::windows::shell_start::resource_failure;
 
 /// The environment variable that names the `shell` mode's end of the daemon's start confirmation:
 /// the inherited descriptor's number on macOS and Linux, the named pipe's name on Windows. It is
@@ -21,8 +25,8 @@ pub const SHELL_START_CONFIRMATION: &str = "SIDEKICKS_SHELL_START_CONFIRMATION";
 /// the shell's folder and becomes the shell.
 pub const DOES_SHELL_MODE_KEEP_ITS_FOLDER: bool = cfg!(target_os = "windows");
 
-/// The most bytes one shell launch frame holds, so a reader never allocates past it: far above two
-/// launches with the largest environment a system lets a program start with.
+/// The most bytes one shell launch frame holds, so a reader never allocates past it: far above one
+/// launch with the largest environment a system lets a program start with.
 pub(crate) const SHELL_LAUNCH_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// One shell the `shell` mode starts: the program, its arguments, the folder it starts in and
@@ -43,14 +47,13 @@ pub struct ShellStart {
     pub environment: Vec<(String, String)>,
 }
 
-/// What the `shell` mode reads in its one frame: the shell it starts, and the platform's default
-/// shell it starts instead when the first cannot be started. Nothing of it rides the mode's
-/// command line, which any account can read, or the mode's own environment.
-pub struct ShellLaunch {
-    /// The shell the person's terminal runs.
-    pub shell: ShellStart,
-    /// The shell started in its place, in the same folder, when the first one's start fails.
-    pub fallback: ShellStart,
+/// A failed launch reported to the daemon. Only the cause reaches the terminal tab.
+#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
+#[error("{detail}")]
+pub struct ShellLaunchFailure {
+    /// The cause for the terminal tab.
+    pub cause: TerminalStartFailure,
+    detail: String,
 }
 
 /// Why the `shell` mode could not prepare its own process to start a shell.
@@ -70,6 +73,9 @@ pub enum ShellStartError {
     /// the user.
     #[error("the system refused to enter the shell's folder")]
     FolderRefused(#[source] io::Error),
+    /// The shell program could not be started.
+    #[error("the system refused to start the shell program")]
+    ProgramRefused(#[source] io::Error),
     /// The system refused to set `SIGPIPE` back to its default.
     #[error("the system refused to set SIGPIPE back to its default")]
     SignalResetRefused(#[source] io::Error),
@@ -80,36 +86,34 @@ pub enum ShellStartError {
     Unconfirmed(#[source] io::Error),
 }
 
-impl ShellLaunch {
+impl ShellStart {
     /// The frame the daemon writes after the start's confirmation: its body's length as four
-    /// little-endian bytes, then each launch's texts, each text's length before it. Fails with
+    /// little-endian bytes, then the launch's length-prefixed texts. Fails with
     /// `InvalidInput` for a folder that is not text, an environment entry with an empty name, an
     /// `=` in its name or a NUL, and a frame past its bound.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut frame = vec![0; size_of::<u32>()];
-        for start in [&self.shell, &self.fallback] {
-            check_environment(&start.environment)?;
-            let folder = start.folder.to_str().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("the shell folder {} is not text", start.folder.display()),
-                )
-            })?;
-            put_text(&mut frame, &start.program)?;
-            put_count(&mut frame, start.arguments.len())?;
-            for argument in &start.arguments {
-                put_text(&mut frame, argument)?;
-            }
-            frame.push(u8::from(start.raw_command_tail.is_some()));
-            if let Some(tail) = &start.raw_command_tail {
-                put_text(&mut frame, tail)?;
-            }
-            put_text(&mut frame, folder)?;
-            put_count(&mut frame, start.environment.len())?;
-            for (name, value) in &start.environment {
-                put_text(&mut frame, name)?;
-                put_text(&mut frame, value)?;
-            }
+        check_environment(&self.environment)?;
+        let folder = self.folder.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the shell folder {} is not text", self.folder.display()),
+            )
+        })?;
+        put_text(&mut frame, &self.program)?;
+        put_count(&mut frame, self.arguments.len())?;
+        for argument in &self.arguments {
+            put_text(&mut frame, argument)?;
+        }
+        frame.push(u8::from(self.raw_command_tail.is_some()));
+        if let Some(tail) = &self.raw_command_tail {
+            put_text(&mut frame, tail)?;
+        }
+        put_text(&mut frame, folder)?;
+        put_count(&mut frame, self.environment.len())?;
+        for (name, value) in &self.environment {
+            put_text(&mut frame, name)?;
+            put_text(&mut frame, value)?;
         }
         let body_length = frame.len() - size_of::<u32>();
         if body_length > SHELL_LAUNCH_MAX_BYTES {
@@ -138,22 +142,120 @@ impl ShellLaunch {
         reader.read_exact(&mut body)?;
         let mut cursor = body.as_slice();
         let shell = take_start(&mut cursor)?;
-        let fallback = take_start(&mut cursor)?;
         if !cursor.is_empty() {
-            return Err(invalid_frame("bytes follow the second launch"));
+            return Err(invalid_frame("bytes follow the launch"));
         }
-        Ok(Self { shell, fallback })
+        Ok(shell)
     }
 }
 
-/// The words a failed shell start is shown in: `no such file`, `not allowed to run`, `not a
-/// program for this computer`, `its path is too long` or `the disk could not be read` for the
-/// errors the platform reads that way, and otherwise the system's own text for the error.
-pub fn describe_start_failure(error: &io::Error) -> String {
-    error
-        .raw_os_error()
-        .and_then(start_failure_words)
-        .map_or_else(|| crate::system_error_text(error), str::to_owned)
+impl ShellLaunchFailure {
+    /// A failure while allocating the terminal itself at the system's PTY limit.
+    #[cfg(unix)]
+    pub(crate) fn terminal_limit(error: &io::Error) -> Self {
+        Self {
+            cause: TerminalStartFailure::SystemLimitReached {},
+            detail: format!("the system could not allocate another terminal: {error}"),
+        }
+    }
+
+    /// Classifies a failure while preserving the diagnostic for the daemon's log.
+    pub fn from_error(error: &(dyn Error + 'static)) -> Self {
+        let mut cause = TerminalStartFailure::Other {};
+        let mut detail = error.to_string();
+        let mut source = Some(error);
+        while let Some(current) = source {
+            if let Some(failure) = current.downcast_ref::<Self>() {
+                cause = failure.cause.clone();
+                break;
+            }
+            if let Some(system) = current.downcast_ref::<io::Error>() {
+                cause = match system.kind() {
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                        TerminalStartFailure::DiskFull {}
+                    }
+                    io::ErrorKind::OutOfMemory => TerminalStartFailure::SystemLimitReached {},
+                    _ => resource_failure(system).unwrap_or(cause),
+                };
+                if let Some(inner) = system.get_ref() {
+                    source = Some(inner);
+                    continue;
+                }
+            }
+            source = current.source();
+            if let Some(next) = source {
+                detail.push_str(": ");
+                detail.push_str(&next.to_string());
+            }
+        }
+        Self { cause, detail }
+    }
+
+    /// Classifies an error reading or entering the session's own working folder.
+    pub fn folder(error: &io::Error) -> Self {
+        let cause = match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                TerminalStartFailure::WorkingFolderGone {}
+            }
+            io::ErrorKind::PermissionDenied => TerminalStartFailure::WorkingFolderAccessDenied {},
+            _ => return Self::from_error(error),
+        };
+        Self {
+            cause,
+            detail: format!("the shell could not enter its working folder: {error}"),
+        }
+    }
+}
+
+impl ShellStartError {
+    /// Reports a failure to the daemon before closing the confirmation. Never writes to the PTY.
+    pub(crate) fn report(&self, program: &str, mut writer: impl io::Write) -> Result<(), Self> {
+        let failure = match self {
+            Self::FolderRefused(error) => ShellLaunchFailure::folder(error),
+            Self::ProgramRefused(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                ShellLaunchFailure {
+                    cause: NonEmptyText::new(program.to_owned())
+                        .map_or(TerminalStartFailure::Other {}, |program| {
+                            TerminalStartFailure::ProgramNotFound { program }
+                        }),
+                    detail: format!("the shell program {program} could not be started: {error}"),
+                }
+            }
+            Self::DaemonGone
+            | Self::ArmingRefused(_)
+            | Self::TerminalRefused(_)
+            | Self::SignalResetRefused(_)
+            | Self::ProgramRefused(_)
+            | Self::Unconfirmed(_) => ShellLaunchFailure::from_error(self),
+        };
+        let reply = serde_json::to_vec(&failure)
+            .map_err(|error| Self::Unconfirmed(io::Error::other(error)))?;
+        writer.write_all(&reply).map_err(Self::Unconfirmed)
+    }
+}
+
+/// The mode closes its private end when the shell starts. Only a failed launch sends a reply.
+pub(crate) async fn read_launch_result(reader: impl AsyncRead + Unpin) -> io::Result<()> {
+    let mut report = Vec::new();
+    match reader
+        .take(SHELL_LAUNCH_MAX_BYTES as u64)
+        .read_to_end(&mut report)
+        .await
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(error) => return Err(error),
+    }
+    if report.is_empty() {
+        return Ok(());
+    }
+    let failure: ShellLaunchFailure = serde_json::from_slice(&report)?;
+    Err(io::Error::other(failure))
 }
 
 /// Refuses an environment the `shell` mode could not hand on as given: an empty name, an `=` in a
@@ -254,7 +356,7 @@ mod tests {
     use std::io;
     use std::path::PathBuf;
 
-    use super::{ShellLaunch, ShellStart};
+    use super::ShellStart;
 
     fn start(program: &str, environment: &[(&str, &str)]) -> ShellStart {
         ShellStart {
@@ -269,32 +371,20 @@ mod tests {
         }
     }
 
-    // The frame carries both launches exactly, a value holding `=`, a line break or nothing among
-    // them; a frame cut short, one past its bound and an entry the mode could not hand on are
-    // refused before any shell starts.
+    // A shell receives each value exactly, including newlines and empty values.
     #[test]
-    fn the_frame_carries_both_launches_exactly_and_refuses_a_broken_one() {
-        let launch = ShellLaunch {
-            shell: start("zsh", &[("EQUATION", "a=b\nc"), ("EMPTY", "")]),
-            fallback: fallback(),
-        };
+    fn the_frame_carries_the_launch_exactly_and_refuses_a_broken_one() {
+        let launch = start("zsh", &[("EQUATION", "a=b\nc"), ("EMPTY", "")]);
         let frame = launch.encode().expect("the launch encodes");
-
-        let read = ShellLaunch::read_from(&mut frame.as_slice()).expect("the frame reads");
-
-        for (written, read) in [
-            (&launch.shell, &read.shell),
-            (&launch.fallback, &read.fallback),
-        ] {
-            assert_eq!(read.program, written.program);
-            assert_eq!(read.arguments, written.arguments);
-            assert_eq!(read.raw_command_tail, written.raw_command_tail);
-            assert_eq!(read.folder, written.folder);
-            assert_eq!(read.environment, written.environment);
-        }
+        let read = ShellStart::read_from(&mut frame.as_slice()).expect("the frame reads");
+        assert_eq!(read.program, launch.program);
+        assert_eq!(read.arguments, launch.arguments);
+        assert_eq!(read.raw_command_tail, launch.raw_command_tail);
+        assert_eq!(read.folder, launch.folder);
+        assert_eq!(read.environment, launch.environment);
         let cut = &frame[..frame.len() - 1];
         assert_eq!(
-            ShellLaunch::read_from(&mut &cut[..])
+            ShellStart::read_from(&mut &cut[..])
                 .map(drop)
                 .map_err(|error| error.kind()),
             Err(io::ErrorKind::UnexpectedEof)
@@ -302,30 +392,17 @@ mod tests {
         let mut past_bound = frame.clone();
         past_bound[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
-            ShellLaunch::read_from(&mut past_bound.as_slice())
+            ShellStart::read_from(&mut past_bound.as_slice())
                 .map(drop)
                 .map_err(|error| error.kind()),
             Err(io::ErrorKind::InvalidData)
         );
         for (name, value) in [("", "x"), ("A=B", "x"), ("A\0", "x"), ("A", "x\0")] {
-            let refused = ShellLaunch {
-                shell: start("zsh", &[(name, value)]),
-                fallback: fallback(),
-            };
+            let refused = start("zsh", &[(name, value)]);
             assert_eq!(
                 refused.encode().map(drop).map_err(|error| error.kind()),
                 Err(io::ErrorKind::InvalidInput)
             );
-        }
-    }
-
-    fn fallback() -> ShellStart {
-        ShellStart {
-            program: "/bin/sh".to_owned(),
-            arguments: Vec::new(),
-            raw_command_tail: None,
-            folder: PathBuf::from("/a folder"),
-            environment: vec![("PATH".to_owned(), "/bin".to_owned())],
         }
     }
 }

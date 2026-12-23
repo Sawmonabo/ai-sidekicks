@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use sidekicks_platforms::{TerminalInputRefusal, TerminalWake, TerminalWatch};
+use sidekicks_platforms::{ShellContainment, TerminalInputRefusal, TerminalWake, TerminalWatch};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use vte::ansi::Processor;
 
 use crate::exit::TerminalExit;
 use crate::input::queue::{PasteCut, QueuedWrite, WriteQueue};
 use crate::osc_limit::OscPayloadLimit;
-use crate::pty::{OpenedPty, ShellHold};
+use crate::pty::OpenedPty;
 use crate::read_loop::control::{PasteCutCommand, ResizeCommand, SignalKey, TerminalControl};
 use crate::read_loop::output::{OutputChunk, OutputFilter};
 use crate::read_loop::pause::PausedRead;
@@ -78,7 +78,7 @@ pub(super) struct ReadLoop<L: ScreenListener, F> {
 /// included.
 struct HeldWatch {
     watch: Option<TerminalWatch>,
-    hold: Option<ShellHold>,
+    hold: Option<ShellContainment>,
     name: String,
     control: Arc<TerminalControl>,
 }

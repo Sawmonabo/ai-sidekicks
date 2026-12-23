@@ -20,7 +20,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    DOES_SHELL_MODE_KEEP_ITS_FOLDER, end_processes, process_table, tree_under,
+    DOES_SHELL_MODE_KEEP_ITS_FOLDER, ShellLaunchFailure, end_processes, process_table, tree_under,
 };
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_workspace::folder::canonical_path::{canonical_folder_path, folder_key_with_spawner};
@@ -249,9 +249,6 @@ impl TableShared {
         place: Option<&Place>,
         open_sequence: u64,
     ) -> Result<bool, HandlerError> {
-        let folder_key = folder_key_with_spawner(self.deps.terminals.spawner(), place, folder)
-            .await
-            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         let mut close_begun = {
             let mut sessions = self.lock_sessions();
             let session = self.session_of(&mut sessions, session_id);
@@ -260,6 +257,20 @@ impl TableShared {
             }
             session.close_begun.subscribe()
         };
+        // Every earlier hold was registered under the same lock as this open. A later one
+        // waits for us, so the common path needs no extra trip to the distribution.
+        if !self
+            .lock_folder_holds()
+            .iter()
+            .any(|hold| hold.sequence < open_sequence)
+        {
+            return Ok(false);
+        }
+        let folder_key = folder_key_with_spawner(self.deps.terminals.spawner(), place, folder)
+            .await
+            .map_err(|error| {
+                HandlerError::Internal(Box::new(ShellLaunchFailure::folder(&error)))
+            })?;
         let released = self
             .lock_folder_holds()
             .iter()

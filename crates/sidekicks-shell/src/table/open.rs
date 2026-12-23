@@ -2,45 +2,53 @@
 //! the terminal's start, and the shell's record whether or not its terminal started.
 
 use std::error::Error;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::terminal::{TerminalId, TerminalOpenRequest, TerminalOpenResponse};
+use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::terminal::{
+    TerminalId, TerminalOpenRequest, TerminalOpenResponse, TerminalStartFailure,
+};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, ShellLaunchFailure};
 use sidekicks_provider::driver::child_records::DaemonChildRecords as _;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
-use sidekicks_std::error_description::describe_error;
 use sidekicks_terminal::TerminalError;
 use tokio::sync::watch;
 
 use crate::integration::injection::{ShellMarkNonce, discard_mark_nonce_file, mint_mark_nonce};
+use crate::list::ShellListFollowers;
 use crate::output::stream::ShellOutputEnd;
 use crate::record::ShellRecord;
-use crate::refusals::backend_unavailable;
-use crate::start::{INITIAL_SHELL_SIZE, ShellStartInput, check_working_folder, plan_shell_start};
+use crate::refusals::chat_unsupported;
+use crate::start::{
+    INITIAL_SHELL_SIZE, ShellInspection, ShellStartInput, inspect_shell, plan_shell_start,
+    read_program,
+};
 use crate::table::end::{close_terminal, let_shell_go};
 use crate::table::output::drain_output;
 use crate::table::{ShellTable, TableShared, log_failure};
 
 enum Launch {
-    Local(Box<sidekicks_terminal::SpawnRequest>),
-    Distribution(sidekicks_platforms::wsl::WslStream),
+    Local {
+        request: Box<sidekicks_terminal::SpawnRequest>,
+        marks: ShellMarkNonce,
+        spawn_nonce: String,
+    },
+    Distribution {
+        nonce: String,
+        stream: sidekicks_platforms::wsl::WslStream,
+    },
 }
 
 impl ShellTable {
-    /// Starts a shell for the session, or answers the shell a retry with the same key already
-    /// started, waiting for an open of that key under way. Refuses a chat session
-    /// `terminal.chatUnsupported`, a session whose working folder is not in place
-    /// `session.workingFolder.missing`, one being deleted `session.notFound`, and any while the
-    /// daemon's terminals drain at its stop `terminal.backendUnavailable`. An open of a session
-    /// working in a folder whose shells were closed for its move waits until the move lands. A
-    /// login shell the system will not start gives way to the platform's default shell inside the
-    /// `shell` mode, and a shell whose terminal fails to start keeps its record as `didNotStart`
-    /// with the daemon's words for why. Fails as a fault when the start cannot be prepared.
+    /// Starts one shell per key. Only a chat or missing session refuses the open. A failure
+    /// starting the shell leaves an ended tab with its cause.
     pub async fn open(
         &self,
         request: TerminalOpenRequest,
@@ -71,16 +79,25 @@ impl ShellTable {
             // The open under way never sends; its sender drops once it settles.
             while waiting.changed().await.is_ok() {}
         };
-        let started = self.shared.start_shell(&request, open_sequence).await;
-        {
-            let mut sessions = self.shared.lock_sessions();
-            if let Some(session) = sessions.get_mut(&session_id) {
-                session.opening.remove(&key);
-            }
-        }
-        drop(opening);
-        self.shared.forget_if_idle(&session_id);
-        started
+        // Once admitted the open owns its key and cleanup, even if the connection disappears.
+        let table = Arc::clone(&self.shared);
+        self.shared
+            .deps
+            .runtime
+            .spawn(async move {
+                let started = table.start_shell(&request, open_sequence).await;
+                {
+                    let mut sessions = table.lock_sessions();
+                    if let Some(session) = sessions.get_mut(&session_id) {
+                        session.opening.remove(&key);
+                    }
+                }
+                drop(opening);
+                table.forget_if_idle(&session_id);
+                started
+            })
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?
     }
 }
 
@@ -92,139 +109,56 @@ impl TableShared {
     ) -> Result<TerminalOpenResponse, HandlerError> {
         let session_id = &request.session_id;
         self.refuse_if_closing(session_id)?;
-        // A move of the folder begun before this open holds it back, and the folder is read
-        // again once the move lands.
-        let (folder, place) = loop {
-            let working_folder = (self.deps.read_working_folder)(*session_id).await?;
-            let place = working_folder.place.clone();
-            let folder =
-                check_working_folder(session_id, working_folder, self.deps.terminals.spawner())
-                    .await?;
-            if !self
-                .wait_for_folder_hold(session_id, &folder, place.as_ref(), open_sequence)
-                .await?
-            {
-                break (folder, place);
-            }
-        };
         let terminal_id =
             TerminalId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a terminal id");
-        let settings = (self.deps.read_shell_settings)(*session_id).await?;
-        let (program, nonce, launch, mark_nonce, spawn_nonce) =
-            if let Some(Place::Wsl(place)) = place {
-                let (program, nonce, stream) =
-                    crate::wsl::open(&self.deps, &settings, &place, &folder, terminal_id.clone())
-                        .await
-                        .map_err(|error| backend_unavailable(&describe_error(&error)))?;
-                (program, nonce, Launch::Distribution(stream), None, None)
-            } else {
-                let spawn_nonce = self
-                    .deps
-                    .orphan_guard
-                    .prepare_spawn()
-                    .await
-                    .map_err(HandlerError::Internal)?;
-                let prepared = async {
-                    let mark_nonce = mint_mark_nonce(&self.deps.startup_folders).await?;
-                    let start = plan_shell_start(ShellStartInput {
-                        environment: SessionEnvironment {
-                            base: &self.deps.base_environment.snapshot(),
-                            every_project_rows: &settings.every_project_rows,
-                            project_rows: &settings.project_rows,
-                            reserved_names: &self.deps.reserved_names,
-                            rules: PathRules::NATIVE,
-                        },
-                        is_screen_reader_mode_on: settings.is_screen_reader_mode_on,
-                        screen_reader_environment_names: &self.deps.screen_reader_environment_names,
-                        startup_folders: &self.deps.startup_folders,
-                        folder: &folder,
-                        spawn_nonce: &spawn_nonce,
-                        mark_nonce: &mark_nonce,
-                        shell_mode: self.deps.shell_mode.clone(),
-                        release_version: &self.deps.release_version,
-                    })
-                    .await;
-                    match start {
-                        Ok(start) => Ok((mark_nonce, start)),
-                        Err(error) => {
-                            discard_unread_nonce(&mark_nonce).await;
-                            Err(error)
-                        }
-                    }
-                }
-                .await;
-                let (mark_nonce, start) = match prepared {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.deps.orphan_guard.retire(&spawn_nonce).await;
-                        return Err(HandlerError::Internal(Box::new(error)));
-                    }
-                };
-
-                (
-                    start.program_name,
-                    mark_nonce.nonce.clone(),
-                    Launch::Local(Box::new(start.request)),
-                    Some(mark_nonce),
-                    Some(spawn_nonce),
-                )
-            };
-        let (record, list) = {
-            let mut sessions = self.lock_sessions();
-            let list = self.session_of(&mut sessions, session_id).list.clone();
-            let record = ShellRecord::new(
-                *session_id,
-                terminal_id.clone(),
-                request.client_idempotency_key.clone(),
-                program,
-                folder,
-                Arc::clone(&self.record_deps),
-                list.clone(),
-            );
-            (record, list)
-        };
-        let listening = Arc::clone(&record);
-        let listen = move |answers| listening.listen(answers);
-        let filter = record.marks.mark_filter(&nonce, list);
-        let spawned = match launch {
-            Launch::Local(request) => self.deps.terminals.spawn(*request, listen, filter).await,
-            Launch::Distribution(stream) => self.deps.terminals.attach(
-                stream,
-                INITIAL_SHELL_SIZE.rows,
-                INITIAL_SHELL_SIZE.columns,
-                listen,
-                filter,
-            ),
-        };
-        match spawned {
-            Ok(spawned) => {
-                record.record_started(
-                    spawned.handle,
-                    spawned.screen,
-                    mark_nonce,
-                    spawn_nonce.clone(),
-                );
-                self.deps.runtime.spawn(drain_output(
-                    Arc::downgrade(self),
-                    Arc::clone(&record),
-                    spawned.output,
-                ));
-                if let (Some(process_id), Some(spawn_nonce)) = (spawned.process_id, spawn_nonce) {
-                    self.record_child(&record, &spawn_nonce, process_id).await;
-                }
+        let mut program = None;
+        let mut folder = PathBuf::new();
+        let launch = match self
+            .prepare_launch(
+                session_id,
+                &terminal_id,
+                open_sequence,
+                &mut program,
+                &mut folder,
+            )
+            .await
+        {
+            Err(HandlerError::Refused(refusal))
+                if matches!(
+                    refusal.code,
+                    RefusalCode::SessionNotFound | RefusalCode::TerminalChatUnsupported
+                ) =>
+            {
+                return Err(HandlerError::Refused(refusal));
             }
-            Err(error) => {
-                if let Some(mark_nonce) = mark_nonce {
-                    discard_unread_nonce(&mark_nonce).await;
-                }
-                if let Some(spawn_nonce) = spawn_nonce {
-                    self.deps.orphan_guard.retire(&spawn_nonce).await;
-                }
-                // The terminals drain as the daemon stops, so no shell can start at all.
-                if matches!(error, TerminalError::Draining) {
-                    return Err(backend_unavailable(&describe_error(&error)).into());
-                }
-                record.record_did_not_start(describe_error(&error));
+            result => result,
+        };
+        let program = match program {
+            Some(program) => program,
+            None => read_program().await.program,
+        };
+        let title = Path::new(&program).file_name().map_or_else(
+            || program.clone(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let list = self
+            .session_of(&mut self.lock_sessions(), session_id)
+            .list
+            .clone();
+        let record = ShellRecord::new(
+            *session_id,
+            terminal_id.clone(),
+            request.client_idempotency_key.clone(),
+            title,
+            folder,
+            Arc::clone(&self.record_deps),
+            list.clone(),
+        );
+        match launch {
+            Ok(launch) => self.launch_shell(&record, list, launch).await,
+            Err(HandlerError::Internal(error)) => record_failure(&record, error.as_ref()),
+            Err(error @ (HandlerError::Canceled | HandlerError::Refused(_))) => {
+                record_failure(&record, &error)
             }
         }
         let is_closing = {
@@ -243,6 +177,174 @@ impl TableShared {
             return Err(session_not_found(session_id).into());
         }
         Ok(TerminalOpenResponse { terminal_id })
+    }
+
+    // A move may have changed the session's folder or its place. Read both again after the hold.
+    async fn prepare_launch(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        terminal_id: &TerminalId,
+        open_sequence: u64,
+        program: &mut Option<String>,
+        folder: &mut PathBuf,
+    ) -> Result<Launch, HandlerError> {
+        let place = loop {
+            let working = (self.deps.read_working_folder)(*session_id).await?;
+            if working.shape == SessionShape::Chat {
+                return Err(chat_unsupported(session_id).into());
+            }
+            let inspection = match &working.place {
+                Some(Place::Wsl(place)) => crate::wsl::inspect(
+                    self.deps.terminals.spawner(),
+                    place,
+                    working.working_folder.clone(),
+                )
+                .await
+                .map_err(internal)?,
+                Some(Place::Windows(_)) | None => {
+                    inspect_shell(working.working_folder.as_deref()).await
+                }
+            };
+            let ShellInspection {
+                program: path,
+                failure,
+            } = inspection;
+            *program = Some(path);
+            // A folder may appear missing between the move and the session's new path.
+            // Wait for that move before deciding whether the failed read ends this tab.
+            if let Some(path) = &working.working_folder
+                && self
+                    .wait_for_folder_hold(session_id, path, working.place.as_ref(), open_sequence)
+                    .await?
+            {
+                continue;
+            }
+            if let Some(error) = failure {
+                return Err(internal(error));
+            }
+            *folder = working.working_folder.expect("the inspected folder exists");
+            break working.place;
+        };
+        let program = program.as_deref().expect("the account's program was read");
+        let settings = (self.deps.read_shell_settings)(*session_id).await?;
+        if let Some(Place::Wsl(place)) = place {
+            let (nonce, stream) = crate::wsl::open(
+                &self.deps,
+                &settings,
+                &place,
+                folder,
+                terminal_id.clone(),
+                program,
+            )
+            .await
+            .map_err(internal)?;
+            return Ok(Launch::Distribution { nonce, stream });
+        }
+        let spawn_nonce = self
+            .deps
+            .orphan_guard
+            .prepare_spawn()
+            .await
+            .map_err(HandlerError::Internal)?;
+        let marks = match mint_mark_nonce(&self.deps.startup_folders).await {
+            Ok(marks) => marks,
+            Err(error) => {
+                self.deps.orphan_guard.retire(&spawn_nonce).await;
+                return Err(internal(error));
+            }
+        };
+        let request = plan_shell_start(ShellStartInput {
+            program,
+            environment: SessionEnvironment {
+                base: &self.deps.base_environment.snapshot(),
+                every_project_rows: &settings.every_project_rows,
+                project_rows: &settings.project_rows,
+                reserved_names: &self.deps.reserved_names,
+                rules: PathRules::NATIVE,
+            },
+            is_screen_reader_mode_on: settings.is_screen_reader_mode_on,
+            screen_reader_environment_names: &self.deps.screen_reader_environment_names,
+            startup_folders: &self.deps.startup_folders,
+            folder,
+            spawn_nonce: &spawn_nonce,
+            mark_nonce: &marks,
+            shell_mode: self.deps.shell_mode.clone(),
+            release_version: &self.deps.release_version,
+        })
+        .await;
+        match request {
+            Ok(request) => Ok(Launch::Local {
+                request: Box::new(request),
+                marks,
+                spawn_nonce,
+            }),
+            Err(error) => {
+                discard_unread_nonce(&marks).await;
+                self.deps.orphan_guard.retire(&spawn_nonce).await;
+                Err(internal(error))
+            }
+        }
+    }
+
+    async fn launch_shell(
+        self: &Arc<Self>,
+        record: &Arc<ShellRecord>,
+        list: ShellListFollowers,
+        launch: Launch,
+    ) {
+        let listening = Arc::clone(record);
+        let listen = move |answers| listening.listen(answers);
+        let (spawned, mark_nonce, spawn_nonce) = match launch {
+            Launch::Local {
+                request,
+                marks,
+                spawn_nonce,
+            } => {
+                let filter = record.marks.mark_filter(&marks.nonce, list);
+                let started = self.deps.terminals.spawn(*request, listen, filter).await;
+                (started, Some(marks), Some(spawn_nonce))
+            }
+            Launch::Distribution { nonce, stream } => {
+                let filter = record.marks.mark_filter(&nonce, list);
+                let started = self.deps.terminals.attach(
+                    stream,
+                    INITIAL_SHELL_SIZE.rows,
+                    INITIAL_SHELL_SIZE.columns,
+                    listen,
+                    filter,
+                );
+                (started, None, None)
+            }
+        };
+        match spawned {
+            Ok(spawned) => {
+                record.record_started(
+                    spawned.handle,
+                    spawned.screen,
+                    mark_nonce,
+                    spawn_nonce.clone(),
+                );
+                if let (Some(process_id), Some(spawn_nonce)) = (spawned.process_id, spawn_nonce) {
+                    self.record_child(record, &spawn_nonce, process_id).await;
+                }
+                if record.handle().is_some() {
+                    self.deps.runtime.spawn(drain_output(
+                        Arc::downgrade(self),
+                        Arc::clone(record),
+                        spawned.output,
+                    ));
+                }
+            }
+            Err(error) => {
+                if let Some(mark_nonce) = mark_nonce {
+                    discard_unread_nonce(&mark_nonce).await;
+                }
+                if let Some(spawn_nonce) = spawn_nonce {
+                    self.deps.orphan_guard.retire(&spawn_nonce).await;
+                }
+                record_failure(record, &error);
+            }
+        }
     }
 
     // Refuses an open while the session is being deleted.
@@ -268,7 +370,7 @@ impl TableShared {
         else {
             return;
         };
-        record.record_did_not_start(describe_error(&*error));
+        record_failure(record, error.as_ref());
         let (handle, mark_nonce, spawn_nonce) =
             self.record_shell_end(record, ShellOutputEnd::DidNotStart, false);
         let closing = close_terminal(&self.deps.terminals, handle);
@@ -284,6 +386,29 @@ impl TableShared {
         }
         self.forget_uncarried_nonce(spawn_nonce).await;
     }
+}
+
+fn internal(error: impl Error + Send + Sync + 'static) -> HandlerError {
+    HandlerError::Internal(Box::new(error))
+}
+
+fn record_failure(record: &ShellRecord, error: &(dyn Error + 'static)) {
+    let cause = if matches!(
+        error.downcast_ref::<TerminalError>(),
+        Some(TerminalError::Draining)
+    ) {
+        TerminalStartFailure::ServiceStopping {}
+    } else {
+        ShellLaunchFailure::from_error(error).cause
+    };
+    tracing::warn!(
+        session_id = %record.session_id,
+        terminal = record.terminal_id.as_str(),
+        ?cause,
+        error,
+        "a terminal could not start"
+    );
+    record.record_did_not_start(cause);
 }
 
 /// Removes a nonce file a shell has read or never will, logging a failure.

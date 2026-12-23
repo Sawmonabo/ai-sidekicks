@@ -121,9 +121,6 @@ struct PendingWrite {
     answer_bytes: Option<AnswerBytes>,
     signal_key: Option<Arc<SignalKeyClaim>>,
     paste_part: Option<PastePart>,
-    /// For the end mark a cut paste owes, the key that cut it: dropped unwritten when that key
-    /// goes as its signal first, so no stray mark reaches the program after it.
-    cut_by: Option<Arc<SignalKeyClaim>>,
 }
 
 /// Why a queue takes no more writes.
@@ -213,7 +210,6 @@ impl WriteQueue {
             answer_bytes,
             signal_key,
             paste_part,
-            cut_by: None,
         });
     }
 
@@ -248,24 +244,31 @@ impl WriteQueue {
         }
     }
 
-    /// Drops the keys that went as their signals while they waited, unwritten, in the queue, and
-    /// the end marks those keys owed and that are not begun.
+    /// A key sent directly as a signal overtook the writes before it. Drop it and all
+    /// remaining paste bytes ahead of it, including an in-flight part or its end mark.
     pub(crate) fn drop_signaled_keys(&mut self) {
-        let mut dropped = 0;
-        self.pending.retain(|write| {
-            let is_signaled = write
+        let signaled = |write: &PendingWrite| {
+            write
                 .signal_key
                 .as_ref()
                 .is_some_and(|claim| claim.is_signaled())
-                || (write.written == 0
-                    && write
-                        .cut_by
-                        .as_ref()
-                        .is_some_and(|claim| claim.is_signaled()));
-            if is_signaled {
-                dropped += write.bytes.len() - write.written;
+        };
+        let Some(last) = self.pending.iter().rposition(signaled) else {
+            return;
+        };
+        let mut at = 0;
+        let mut dropped = 0;
+        self.pending.retain_mut(|write| {
+            let is_cut = at < last && write.paste_part.is_some();
+            at += 1;
+            if !is_cut && !signaled(write) {
+                return true;
             }
-            !is_signaled
+            dropped += write.bytes.len() - write.written;
+            if let Some(answer) = write.answer.take() {
+                answer_write(answer, Err(TerminalWriteError::PasteCut));
+            }
+            false
         });
         self.pending_byte_count -= dropped;
     }
@@ -346,48 +349,34 @@ impl WriteQueue {
 
     /// Cuts the paste writes not yet begun ahead of the key `claim` answers, a key the terminal
     /// turns into a signal, answering each one still waiting [`TerminalWriteError::PasteCut`], and
-    /// puts the end mark the oldest of them owes just before the key, so nothing pasted and no
-    /// open paste is left after it. A write partly written stays whole.
+    /// replaces the first one with its owed mark in place, ahead of any held answers. A partly
+    /// written part finishes in order unless the key is sent directly as a signal.
     pub(crate) fn cut_paste_before(&mut self, claim: &Arc<SignalKeyClaim>) {
         let Some(key_at) = self.position_of(claim) else {
             return;
         };
-        let mut oldest_dropped: Option<PastePart> = None;
-        let mut dropped = 0;
+        let mut is_first_cut = true;
         let mut at = 0;
         self.pending.retain_mut(|write| {
-            let is_cut =
-                at < key_at && !(at == 0 && write.written > 0) && write.paste_part.is_some();
+            let before_key = at < key_at;
             at += 1;
-            if !is_cut {
+            let Some(part) = write
+                .paste_part
+                .filter(|_| before_key && write.written == 0)
+            else {
                 return true;
-            }
-            oldest_dropped = oldest_dropped.or(write.paste_part);
-            dropped += write.bytes.len() - write.written;
+            };
+            self.pending_byte_count -= write.bytes.len();
             if let Some(answer) = write.answer.take() {
                 answer_write(answer, Err(TerminalWriteError::PasteCut));
             }
+            if mem::take(&mut is_first_cut) && !part.is_first && part.is_bracketed {
+                write.bytes = Bytes::from_static(PASTE_END_MARK);
+                self.pending_byte_count += write.bytes.len();
+                return true;
+            }
             false
         });
-        self.pending_byte_count -= dropped;
-        if oldest_dropped.is_some_and(|part| !part.is_first && part.is_bracketed) {
-            let key_at = self
-                .position_of(claim)
-                .expect("the key stays in line through its cut");
-            self.pending_byte_count += PASTE_END_MARK.len();
-            self.pending.insert(
-                key_at,
-                PendingWrite {
-                    bytes: Bytes::from_static(PASTE_END_MARK),
-                    written: 0,
-                    answer: None,
-                    answer_bytes: None,
-                    signal_key: None,
-                    paste_part: None,
-                    cut_by: Some(Arc::clone(claim)),
-                },
-            );
-        }
     }
 
     fn position_of(&self, claim: &Arc<SignalKeyClaim>) -> Option<usize> {

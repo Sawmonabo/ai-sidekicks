@@ -289,8 +289,7 @@ pub fn restrict_library_search() -> io::Result<()> {
 /// `start`'s folder, with the confirmation's entry added to the daemon's own environment and each
 /// argument quoted by the C runtime's rules; the mode's output is not drained once it exits.
 /// Blocking; runs on the daemon's spawner thread. Fails with `InvalidInput` for a program path that
-/// is not Unicode, and as the console or the program cannot be started, the error naming the
-/// program.
+/// is not Unicode and with the system's error when the console or the program cannot start.
 pub fn start_terminal(start: &TerminalStart<'_>) -> io::Result<Pty> {
     let program = start.program.to_str().ok_or_else(|| {
         io::Error::new(
@@ -318,15 +317,7 @@ pub fn start_terminal(start: &TerminalStart<'_>) -> io::Result<Pty> {
         cell_width: 0,
         cell_height: 0,
     };
-    tty::new(&options, window_size, 0).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "the program {} could not be started: {error}",
-                start.program.display()
-            ),
-        )
-    })
+    tty::new(&options, window_size, 0)
 }
 
 /// The process id of the program running in `pty`, when Windows reported one.

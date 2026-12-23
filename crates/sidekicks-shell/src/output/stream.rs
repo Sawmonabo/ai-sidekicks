@@ -53,6 +53,8 @@ pub(crate) enum ShellOutputEnd {
 
 /// Where one stream stands.
 enum StreamPlace {
+    /// Keeps the pane's input binding alive while its last writes drain.
+    SendOnly,
     /// The scrollback goes next: on a first open past an `afterOffset` the window still holds,
     /// the output after it instead; `is_dropped` marks a reseed after output passed the watcher.
     Opening {
@@ -111,15 +113,20 @@ impl ShellOutputStream {
         transport_id: TransportId,
         progress: watch::Receiver<ShellOutputEnd>,
         after_offset: Option<u64>,
+        send_only: bool,
     ) -> Self {
         Self {
             source,
             subscription_id,
             transport_id,
             progress,
-            place: StreamPlace::Opening {
-                after_offset,
-                is_dropped: false,
+            place: if send_only {
+                StreamPlace::SendOnly
+            } else {
+                StreamPlace::Opening {
+                    after_offset,
+                    is_dropped: false,
+                }
             },
         }
     }
@@ -133,6 +140,15 @@ impl ShellOutputStream {
             let end = *self.progress.borrow_and_update();
             match &mut self.place {
                 StreamPlace::Finished => return None,
+                StreamPlace::SendOnly => {
+                    self.progress
+                        .wait_for(|end| *end != ShellOutputEnd::Running)
+                        .await
+                        .map(drop)
+                        .ok()?;
+                    self.place = StreamPlace::Finished;
+                    return None;
+                }
                 _ if end == ShellOutputEnd::Closed => {
                     self.place = StreamPlace::Finished;
                     return None;
@@ -190,14 +206,19 @@ impl ShellOutputStream {
                 }
                 StreamPlace::Live { cursor, has_missed } => {
                     let cursor = *cursor;
-                    let read = self
-                        .source
-                        .read_output_after(cursor, MAX_ONE_ATTACHMENT_BYTES);
+                    let is_behind = self.source.is_connection_behind(self.transport_id);
+                    // A slow pane only needs to know whether it missed any bytes.
+                    let limit = if is_behind {
+                        1
+                    } else {
+                        MAX_ONE_ATTACHMENT_BYTES
+                    };
+                    let read = self.source.read_output_after(cursor, limit);
                     let Some(output) = read else {
                         self.reseed();
                         continue;
                     };
-                    if self.source.is_connection_behind(self.transport_id) {
+                    if is_behind {
                         if !output.is_empty() {
                             *has_missed = true;
                         }
@@ -477,6 +498,7 @@ mod tests {
             TransportId(1),
             progress.subscribe(),
             after_offset,
+            false,
         )
     }
 

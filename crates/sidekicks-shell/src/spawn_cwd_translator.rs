@@ -39,11 +39,8 @@ pub enum SpawnCwdError {
     },
 }
 
-/// `request`, whose shell's and fallback's folder is the worktree, each started per `strategy`,
-/// `stable_parent` the folder a start that is told its worktree another way spawns in; each
-/// launch's program, arguments, environment, folder and raw tail are its start's answer, applied
-/// whole, and the `shell` mode spawns where the shell's start says. Fails with [`SpawnCwdError`]
-/// on an empty `stable_parent` or a worktree path that is not UTF-8.
+/// Starts the shell in its worktree and the mode in a stable folder according to `strategy`.
+/// Fails for an empty stable folder or a worktree path that is not UTF-8.
 pub fn translate_spawn_cwd(
     request: SpawnRequest,
     strategy: SpawnCwdStrategy,
@@ -53,10 +50,8 @@ pub fn translate_spawn_cwd(
         return Err(SpawnCwdError::EmptyStableParent);
     }
     let (shell, spawn_folder) = translate_command(request.shell, strategy, stable_parent)?;
-    let (fallback, _) = translate_command(request.fallback, strategy, stable_parent)?;
     Ok(SpawnRequest {
         shell,
-        fallback,
         working_directory: spawn_folder,
         ..request
     })
@@ -113,7 +108,6 @@ fn translate_command(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use sidekicks_platforms::POSIX_SHELL;
     use sidekicks_terminal::{CommandLine, ShellCommand, SpawnRequest};
 
     use super::{SpawnCwdStrategy, translate_spawn_cwd};
@@ -136,7 +130,6 @@ mod tests {
     fn request(program: &str, arguments: &[String], environment: &[(&str, &str)]) -> SpawnRequest {
         SpawnRequest {
             shell: command(program, arguments, environment),
-            fallback: command(POSIX_SHELL, &[], environment),
             working_directory: PathBuf::from(WORKTREE),
             rows: 24,
             columns: 80,
@@ -148,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_program_and_its_fallback_receive_the_worktree_in_the_environment() {
+    fn an_agent_program_receives_the_worktree_in_the_environment() {
         let arguments = vec!["-Login".to_owned()];
         let stable = Path::new("/stable");
         let agent = translate_spawn_cwd(
@@ -162,8 +155,5 @@ mod tests {
         expected_agent.folder = stable.to_path_buf();
         assert_eq!(agent.shell, expected_agent);
         assert_eq!(agent.working_directory, stable);
-        // The fallback is told its worktree the same way as the shell.
-        assert_eq!(agent.fallback.folder, stable);
-        assert_eq!(agent.fallback.environment, agent.shell.environment);
     }
 }

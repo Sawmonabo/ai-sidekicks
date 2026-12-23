@@ -21,7 +21,7 @@ impl ShellTable {
     /// The feed of a shell's output for `subscription_id` on `transport_id`: its scrollback, then
     /// its output, or only the output after the request's `afterOffset` while the window holds
     /// it. A shell that no longer runs is sent as its scrollback and how it ended. The
-    /// subscription counts its connection as a watcher of the shell until it ends. Refuses a
+    /// subscription counts its connection as a watcher unless it only sends input. Refuses a
     /// session this daemon does not hold `session.notFound` and a shell the session does not have
     /// `terminal.notFound`.
     pub async fn subscribe_output(
@@ -35,8 +35,9 @@ impl ShellTable {
             .requested_shell(&request.session_id, &request.terminal_id)
             .await?;
         let progress = shell.progress.subscribe();
+        let send_only = request.send_only.unwrap_or(false);
         if shell.handle().is_some() {
-            shell.add_stream(subscription_id, transport_id);
+            shell.add_stream(subscription_id, transport_id, !send_only);
         }
         Ok(ShellOutputStream::new(
             shell as Arc<dyn ShellOutputSource>,
@@ -44,6 +45,7 @@ impl ShellTable {
             transport_id,
             progress,
             request.after_offset.map(SafeInt::get),
+            send_only,
         ))
     }
 }
