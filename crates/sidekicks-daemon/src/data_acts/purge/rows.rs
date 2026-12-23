@@ -24,7 +24,7 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeState;
 use sidekicks_session::checkpoints::store::shadows::{
     VolumeFolder, insert_owed_folder_statement, volume_folders,
 };
-use sidekicks_session::create::hand_off::seed_not_admitted_sql;
+use sidekicks_session::create::hand_off::{request_hand_off_end_statement, seed_not_admitted_sql};
 use sidekicks_session::directory::lookups::never_activated_sql;
 use sidekicks_session::groups::store::remove_empty_groups_of_session_project_statement;
 use sidekicks_session::messaging::exchanges::DELETE_SESSION_EXCHANGES_SQL;
@@ -481,6 +481,7 @@ pub(super) fn mark_statements(session_id: SessionId, caller: PurgeCaller) -> Vec
             ]),
             expected_row_count: Some(1),
         },
+        request_hand_off_end_statement(session_id),
     ]
 }
 

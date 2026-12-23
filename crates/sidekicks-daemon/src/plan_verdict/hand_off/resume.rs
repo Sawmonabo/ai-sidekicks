@@ -5,6 +5,7 @@ use std::error::Error;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_artifact::plans::verdict::HandOffEnd;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plan::{PlanHandOffFailedPayload, PlanHandOffStep, PlanId};
@@ -27,6 +28,9 @@ use super::{
     HAND_OFF_STEPS_BOUND, HandOffStepFailed, PlanHandOff, StepsUnderWayEntry, within_bound,
 };
 use crate::plan_verdict::resolve::{PlanResolveError, hand_off_unfinished};
+
+const PROGRESS: &str = "SELECT seed_queued, end_requested FROM session_hand_offs
+    WHERE session_id = ?1";
 
 impl PlanHandOff {
     /// Runs the steps within a single bound and records the same failure for every caller.
@@ -54,9 +58,11 @@ impl PlanHandOff {
                 }) else {
                     return Ok::<_, PlanResolveError>(None);
                 };
-                let (queued, ending): (bool, bool) = snapshot.prepare_cached(
-                "SELECT seed_queued, end_requested FROM session_hand_offs WHERE session_id = ?1"
-            )?.query_row([fresh.text().as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let (queued, ending): (bool, bool) = snapshot
+                    .prepare_cached(PROGRESS)?
+                    .query_row([fresh.text().as_str()], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
                 let gone = match read_session_state(&snapshot, &fresh)? {
                     Some(
                         SessionState::Archived
@@ -121,7 +127,13 @@ impl PlanHandOff {
             step,
             cause,
         };
-        tracing::error!(%plan_id, %fresh_session_id, step = <&'static str>::from(step), error = failure.cause.as_ref() as &(dyn Error + 'static), "a plan hand-off did not finish");
+        tracing::error!(
+            %plan_id,
+            %fresh_session_id,
+            step = <&'static str>::from(step),
+            error = failure.cause.as_ref() as &(dyn Error + 'static),
+            "a plan hand-off did not finish"
+        );
         if self
             .verdicts
             .record_hand_off_failure(hold, planning, event)
@@ -145,8 +157,10 @@ impl PlanHandOff {
             .withdraw_plan_message(fresh, *hold.key(), PlanMessageKind::Seed)
             .await
             .map_err(PlanResolveError::Queue)?;
-        if !matches!(withdrawn, Some(CancelOutcome::Taken)) {
-            self.verdicts.end_hand_off(hold, fresh).await?;
+        if !matches!(withdrawn, Some(CancelOutcome::Taken))
+            && self.verdicts.end_hand_off(hold, fresh).await? == HandOffEnd::NotHandedOff
+        {
+            self.creation.forget_orphaned_hand_off(fresh).await?;
         }
         Ok(())
     }

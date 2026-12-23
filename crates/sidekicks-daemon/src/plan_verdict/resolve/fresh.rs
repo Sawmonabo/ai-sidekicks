@@ -6,6 +6,7 @@ use sidekicks_artifact::plans::service::PlanError;
 use sidekicks_artifact::plans::verdict::{PlanSettleOutcome, PlanSettleVerdict};
 use sidekicks_contracts::plan::{PlanFreshSession, PlanId, PlanResolveResponse};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_session::create::hand_off::{SessionHandOff, record_hand_off_statement};
@@ -64,12 +65,12 @@ impl PlanResolution {
             record_hand_off_statement(&record),
             WriteStatement {
                 sql: Cow::Borrowed(
-                    "SELECT 1 FROM sessions WHERE id = @sessionId AND state <> 'purgeRequested'",
+                    "SELECT 1 FROM sessions WHERE id = @sessionId AND state <> @purging",
                 ),
-                bindings: StatementBindings::Named(vec![text_binding(
-                    "@sessionId",
-                    session_id.text().as_str(),
-                )]),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@sessionId", session_id.text().as_str()),
+                    text_binding("@purging", SessionState::PurgeRequested.into()),
+                ]),
                 expected_row_count: Some(1),
             },
         ];

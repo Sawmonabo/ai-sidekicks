@@ -571,7 +571,7 @@ impl RunQueue {
         let item = QueueSendItem::PlanMessage {
             verdict: Some(Box::new(verdict)),
             item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
-            plan_message,
+            plan_message: plan_message.clone(),
             text,
             device_id,
             client_idempotency_key: key,
@@ -579,7 +579,7 @@ impl RunQueue {
             run_config,
         };
         let written = self.sends.send(&hold, item, None).await?;
-        Ok(created_response_of(written.item))
+        saved_plan_message(written.item, &plan_message)
     }
 
     // Refuses a send to a session that takes no change before admission reads its provider, so a

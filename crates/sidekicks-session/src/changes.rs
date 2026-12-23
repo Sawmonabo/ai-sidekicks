@@ -52,7 +52,7 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::project::service::ForgottenProjectSessions;
 use tokio_util::task::TaskTracker;
 
-use crate::create::hand_off::HandOffEnding;
+use crate::create::hand_off::{HandOffEnding, request_hand_off_end_statement};
 use crate::directory::lookups::never_activated_sql;
 use crate::run::ids::read_session_run_ids;
 
@@ -346,9 +346,8 @@ impl SessionChanges {
     /// finish that fails is logged and leaves it `provisioning`. Refused as
     /// [`SessionChangeError::Refused`] says.
     pub async fn reactivate(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
-        self.end_archived_hand_off(session_id).await?;
         let is_create_unfinished = {
-            let _hold = self.lock.acquire(session_id).await;
+            let _hold = self.hold_after_withdrawal(session_id).await?;
             // No finish activates an archived session, so the answer holds while the lock is held.
             let is_never_activated = self.is_never_activated(session_id).await?;
             let state = if is_never_activated {
@@ -547,7 +546,7 @@ impl SessionChanges {
             );
             let mut transactional_prelude = vec![facts_unchanged_statement(&session_id, &facts)];
             if ends_hand_off {
-                transactional_prelude.push(hand_off::request_end(session_id));
+                transactional_prelude.push(request_hand_off_end_statement(session_id));
             }
             let linkage = SessionEventLinkage {
                 occurred_at: occurred_at.clone(),
@@ -555,8 +554,9 @@ impl SessionChanges {
                 ..SessionEventLinkage::default()
             };
             match self.appender.append(draft, linkage).await {
-                Ok(_receipt) => {
-                    if ends_hand_off {
+                Ok(receipt) => {
+                    if ends_hand_off && receipt.prelude_results[FACTS_GUARD_INDEX + 1].row_count > 0
+                    {
                         self.withdraw_seed(session_id);
                     }
                     return Ok(true);

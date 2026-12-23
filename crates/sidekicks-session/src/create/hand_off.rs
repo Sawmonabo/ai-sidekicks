@@ -69,6 +69,25 @@ pub fn seed_not_admitted_sql(hand_off: &str) -> String {
     )
 }
 
+static REQUEST_END: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE session_hand_offs SET end_requested = 1 WHERE session_id = @sessionId AND {}",
+        seed_not_admitted_sql("session_hand_offs"),
+    )
+});
+
+/// Makes withdrawal durable alongside an archive, close or purge mark.
+pub fn request_hand_off_end_statement(session_id: SessionId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(&REQUEST_END),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@sessionId",
+            session_id.text().as_str(),
+        )]),
+        expected_row_count: None,
+    }
+}
+
 static DELETE_UNSEEDED_HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "DELETE FROM session_hand_offs WHERE session_id = @sessionId AND {}",
@@ -98,10 +117,10 @@ static SELECT_HAND_OFFS_IN_ORDER_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE (@projectId IS NULL
      OR session_id IN (SELECT session_id FROM session_create_requests
                         WHERE project_id = @projectId))
-    AND (seed_queued = 0 OR end_requested = 1
-         OR session_id IN (SELECT id FROM sessions WHERE state IN ('archived', 'closed', 'purgeRequested')))
+    AND (seed_queued = 0 OR end_requested = 1)
     AND {}
-  ORDER BY session_id", seed_not_admitted_sql("session_hand_offs")
+  ORDER BY session_id",
+        seed_not_admitted_sql("session_hand_offs")
     )
 });
 
@@ -270,6 +289,21 @@ pub fn read_hand_off_by_session(
 }
 
 impl SessionCreation {
+    /// Forgets a withdrawn seed when the planning session is already gone and has no log to
+    /// append to. A late admission or an already-removed hand-off needs no change.
+    pub async fn forget_orphaned_hand_off(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), SessionCreateError> {
+        let mut statement = delete_unseeded_hand_off_statement(&session_id);
+        statement.sql.to_mut().push_str(
+            " AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = session_hand_offs.planning_session_id)"
+        );
+        statement.expected_row_count = None;
+        self.writer.write(vec![statement]).await?;
+        Ok(())
+    }
+
     /// Checks the destination against the current account before any part of a hand-off is
     /// written. A chat also needs a hold on the existing managed folder.
     pub async fn prepare_hand_off(
@@ -504,7 +538,10 @@ impl SessionCreation {
 
     // The birth `create_handed_off` describes, run while its key is held.
     async fn create_handed_off_held(&self, key: &ClientUuid) -> Result<(), SessionCreateError> {
-        if self.read_recorded(key.clone()).await?.is_some() {
+        if let Some(recorded) = self.read_recorded(key.clone()).await? {
+            if recorded.session.session_id.text().as_str() != key.as_str() {
+                return Err(hand_off_session_not_found(key).into());
+            }
             return Ok(());
         }
         let read_key = key.clone();

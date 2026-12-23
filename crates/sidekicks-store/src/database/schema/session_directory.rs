@@ -293,6 +293,8 @@ CREATE TABLE session_hand_offs (
 
 -- The purge mark's refusal finds a planning session's hand-offs by it.
 CREATE INDEX idx_session_hand_offs_planning ON session_hand_offs(planning_session_id);
+CREATE INDEX idx_session_hand_offs_pending ON session_hand_offs(session_id)
+ WHERE seed_queued = 0 OR end_requested = 1;
 
 -- A chat's conversion: the session.convert key it runs under, the project mount it attached and
 -- the working tree it copies into, written as soon as the mount is, so a retry resumes there. One

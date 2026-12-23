@@ -59,6 +59,8 @@ use crate::refusals::{
 use crate::run_lifecycle::ContinueCause;
 use crate::run_lifecycle::QueueRunLifecycle;
 
+mod item;
+
 /// Reads and writes of a send before a lead run that keeps moving under it is refused.
 const SEND_ATTEMPTS: usize = 3;
 
@@ -78,8 +80,6 @@ pub(crate) struct QueueSendMessage {
     /// The send's own key.
     pub(crate) client_idempotency_key: ClientUuid,
 }
-
-mod item;
 
 /// What a send writes: a person's message from their device, a review of the session's changes
 /// the daemon queues as the session's next item, the person's compaction held behind a running
