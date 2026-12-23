@@ -30,6 +30,9 @@ export function NewSessionChoices(
   const { destinations, recentProjects } = props;
   const clock = useClock();
   const isStart = recentProjects === undefined;
+  const projectActionClass = isStart
+    ? "meridian-new-session__row meridian-action-button meridian-action-button--raised"
+    : "meridian-new-session__row";
   const [isCloning, setCloning] = useState(false);
   const cloneButton = useRef<HTMLButtonElement>(null);
   const [refusal, setRefusal] = useState<ExtendedRefusal>();
@@ -108,7 +111,7 @@ export function NewSessionChoices(
       <button
         ref={folder.buttonRef}
         type="button"
-        className="meridian-new-session__row"
+        className={projectActionClass}
         aria-disabled={isHeld}
         onClick={isCloning ? undefined : folder.openFolder}
       >
@@ -138,7 +141,7 @@ export function NewSessionChoices(
       ) : null}
       <button
         type="button"
-        className="meridian-new-session__row"
+        className={projectActionClass}
         ref={cloneButton}
         hidden={isCloning && !isStart}
         disabled={isHeld}

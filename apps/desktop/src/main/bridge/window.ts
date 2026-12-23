@@ -1,20 +1,18 @@
-// The bridge's `window` members main answers: the appearance the renderer chose, the appearance
-// painted now that a subscription starts from, a window's minimum size, held within the work area
-// of the display the window is on as it moves (`../windows/floor.ts`), a window brought forward, a
-// paste into a window, the widths a window with no kept place opens at, the end of a safe start,
-// and the navigation request main held. Only the console document asks, and it names the window by
-// the id its frame name carries. The pushes that follow a subscription's first delivery, and main's
-// ask to reopen a window, come from main's registry of windows (`../windows/registry.ts`), which
-// owns every window and the console document.
+// Only the console document can act on a window, naming it by the id its frame name carries.
+// Main's window registry owns those windows and the pushes that follow the first delivery.
 
-import { screen, type IpcMainInvokeEvent } from "electron";
+import { Menu, screen, type IpcMainInvokeEvent } from "electron";
 import * as z from "zod/mini";
 
 import { isConsoleWindowId } from "#shared/window/frame-name.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
 import { BRIDGE_CHANNELS } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
-import type { WindowDefaultSizes, WindowSize } from "#shared/window/size.js";
+import {
+  WINDOW_CAPTION_HEIGHT,
+  type WindowDefaultSizes,
+  type WindowSize,
+} from "#shared/window/size.js";
 
 import type { KeptAppearance } from "../appearance/kept-record.js";
 import type { MainOperatingSystem } from "../operating-system/contract.js";
@@ -49,6 +47,7 @@ type WindowChannel =
   | typeof BRIDGE_CHANNELS.setMinimumSize
   | typeof BRIDGE_CHANNELS.trackViewDrag
   | typeof BRIDGE_CHANNELS.bringWindowForward
+  | typeof BRIDGE_CHANNELS.showApplicationMenu
   | typeof BRIDGE_CHANNELS.pasteInWindow
   | typeof BRIDGE_CHANNELS.setDefaultSizes
   | typeof BRIDGE_CHANNELS.endSafeStart;
@@ -150,6 +149,15 @@ export function windowAnswers(
       if (baseWindow !== undefined) {
         bringWindowForward(baseWindow, operatingSystem);
       }
+    },
+    [BRIDGE_CHANNELS.showApplicationMenu]: (event, request) => {
+      requireConsoleDocument(event);
+      const window = context.openWindows.windowWithId(windowIdSchema.parse(request));
+      if (window === undefined) return;
+      // A scheme change replaces the menu, so read the installed one at each press.
+      const menu = Menu.getApplicationMenu();
+      if (menu === null) throw new Error("The application menu is unavailable.");
+      menu.popup({ window, x: 0, y: window.isFullScreen() ? 0 : WINDOW_CAPTION_HEIGHT });
     },
     // The console document holds the bridge, so a paste a page held goes to the window it was in.
     [BRIDGE_CHANNELS.pasteInWindow]: (event, request) => {

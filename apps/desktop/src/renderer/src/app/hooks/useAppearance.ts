@@ -13,7 +13,8 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 import type { AppearanceRecord, PaintedAppearance } from "#shared/appearance.js";
-import { applyAppearance, DARK_SCHEME_QUERY } from "../token-installation.js";
+import { DARK_SCHEME_QUERY } from "#renderer/lib/appearance.js";
+import { applyAppearance } from "../token-installation.js";
 
 /** The record main paints kept on every document root the app draws; the client for the acts. */
 export function useAppearance(bridge: PlatformBridge, openWindows: OpenWindows): AppearanceClient {

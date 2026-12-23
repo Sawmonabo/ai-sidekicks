@@ -7,7 +7,6 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { appFactsSwitches } from "#shared/app-facts.js";
-import { DEFAULT_APPEARANCE_RECORD, THEME_GROUNDS } from "#shared/appearance.js";
 import { REOPEN_WINDOW_CHANNEL } from "#shared/bridge-channels.js";
 import { createElectronMock } from "#test/helpers/electron/mock/module.js";
 import type { MockBaseWindow } from "#test/helpers/electron/mock/window.js";
@@ -16,6 +15,7 @@ import {
   INDEX_URL,
   loggedMessages,
   testWindowFrame,
+  TEST_WINDOW_APPEARANCE,
   windowOpenHandlerOf,
 } from "#test/helpers/electron/mock/readers.js";
 
@@ -75,11 +75,7 @@ async function createRegistry(platform: NodeJS.Platform) {
       hostOwnerOnlyFileOperatingSystem(),
     ),
     screen,
-    appearance: {
-      ground: THEME_GROUNDS.meridian.light,
-      painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
-      subscribe: () => () => undefined,
-    },
+    appearance: TEST_WINDOW_APPEARANCE,
     log,
     appDiagnosticRelay: { reportRendererGone: vi.fn() },
     operatingSystem,

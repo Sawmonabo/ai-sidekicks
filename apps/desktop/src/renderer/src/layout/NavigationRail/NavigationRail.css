@@ -1,11 +1,12 @@
 /* The rail is a drag region of the window and its buttons are cut out of it. On macOS its top
  * holds the traffic lights: the platform reports their area as `env(titlebar-area-height)`, an
- * inset that is undefined in fullscreen and on every other platform, where the padding stays. */
+ * inset that vanishes in fullscreen. A separate caption leaves the rail below the buttons. */
 .meridian-rail {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding-block: env(titlebar-area-height, var(--meridian-space-3)) var(--meridian-space-3);
+  padding-block: var(--meridian-rail-inset, env(titlebar-area-height, var(--meridian-space-3)))
+    var(--meridian-space-3);
   border-right: 1px solid var(--meridian-edge);
   background: var(--meridian-surface-sunken);
   app-region: drag;

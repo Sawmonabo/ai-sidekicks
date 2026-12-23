@@ -24,14 +24,25 @@ import type {
   PaintedAppearance,
   SchemeSaveFailure,
 } from "#shared/appearance.js";
-import type { ColorScheme, SchemePreference } from "#shared/color-scheme.js";
+import {
+  SYSTEM_SCHEME_PREFERENCE,
+  type ColorScheme,
+  type SchemePreference,
+} from "#shared/color-scheme.js";
+import { describeFailure } from "#shared/failure-message.js";
 
+import type { MainOperatingSystem } from "../operating-system/contract.js";
+import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppearanceRecordFile } from "./record-file.js";
 
 /** What the kept appearance is built over. */
 export interface KeptAppearanceOptions {
   readonly file: Pick<AppearanceRecordFile, "readSync" | "write">;
   readonly nativeTheme: Pick<NativeTheme, "themeSource" | "shouldUseDarkColors" | "on">;
+  readonly host?: {
+    readonly read: NonNullable<MainOperatingSystem["readHostColorScheme"]>;
+    readonly log: Pick<MainDiagnosticLog, "write">;
+  };
 }
 
 /** A caller waiting on a choice's write: its own, or that of a later choice that replaced it. */
@@ -56,6 +67,9 @@ const NO_PERMISSION_ERROR_CODES: readonly string[] = ["EACCES", "EPERM"];
 export class KeptAppearance {
   readonly #file: KeptAppearanceOptions["file"];
   readonly #nativeTheme: KeptAppearanceOptions["nativeTheme"];
+  readonly #host: KeptAppearanceOptions["host"];
+  #hostScheme: ColorScheme | undefined;
+  #isReadingHost = false;
   readonly #listeners = new Set<() => void>();
   /** The record in force: the scheme as last picked, every other member as last written. */
   #record: AppearanceRecord;
@@ -78,12 +92,13 @@ export class KeptAppearance {
   public constructor(options: KeptAppearanceOptions) {
     this.#file = options.file;
     this.#nativeTheme = options.nativeTheme;
+    this.#host = options.host;
     const reading = this.#file.readSync();
     this.#record = reading.record;
     this.#repair = reading.repair;
     this.#savedScheme = this.#record.scheme;
-    this.#painted = { record: this.#record, schemeSaveFailure: null, repair: this.#repair };
-    this.#nativeTheme.themeSource = this.#record.scheme;
+    this.#painted = this.#snapshot();
+    this.#applyScheme();
     // The operating system's own scheme moving changes which ground `system` paints.
     this.#nativeTheme.on("updated", () => {
       this.#notify();
@@ -116,6 +131,32 @@ export class KeptAppearance {
   /** The ground a window's first frame is painted in, for the scheme in force now. */
   public get ground(): string {
     return this.#record.grounds[this.resolvedScheme];
+  }
+
+  /** Recheck the host on focus or wake without changing the person's saved preference. */
+  public refreshSystemScheme(): void {
+    const host = this.#host;
+    if (!host || this.scheme !== SYSTEM_SCHEME_PREFERENCE || this.#isReadingHost) return;
+    this.#isReadingHost = true;
+    void host.read().then(
+      (scheme) => {
+        this.#isReadingHost = false;
+        this.#hostScheme = scheme;
+        // A choice made while the host answered takes precedence.
+        if (this.scheme === SYSTEM_SCHEME_PREFERENCE) {
+          const source = scheme ?? SYSTEM_SCHEME_PREFERENCE;
+          if (this.#nativeTheme.themeSource !== source) this.#nativeTheme.themeSource = source;
+        }
+      },
+      (failure: unknown) => {
+        this.#isReadingHost = false;
+        host.log.write({
+          level: "warning",
+          source: "main/appearance",
+          message: `Could not read the host's app color scheme: ${describeFailure(failure)}`,
+        });
+      },
+    );
   }
 
   /**
@@ -155,8 +196,14 @@ export class KeptAppearance {
     if (scheme === this.#savedScheme) {
       this.#heldFailure = null;
     }
-    this.#nativeTheme.themeSource = scheme;
+    this.#applyScheme();
     this.#publish();
+  }
+
+  #applyScheme(): void {
+    this.#nativeTheme.themeSource =
+      this.scheme === SYSTEM_SCHEME_PREFERENCE ? (this.#hostScheme ?? this.scheme) : this.scheme;
+    this.refreshSystemScheme();
   }
 
   #keep(record: AppearanceRecord | undefined): Promise<void> {
@@ -214,13 +261,17 @@ export class KeptAppearance {
       this.#painted.schemeSaveFailure !== this.#heldFailure ||
       this.#painted.repair !== this.#repair
     ) {
-      this.#painted = {
-        record: this.#record,
-        schemeSaveFailure: this.#heldFailure,
-        repair: this.#repair,
-      };
+      this.#painted = this.#snapshot();
     }
     this.#notify();
+  }
+
+  #snapshot(): PaintedAppearance {
+    return {
+      record: this.#record,
+      schemeSaveFailure: this.#heldFailure,
+      ...(this.#repair === undefined ? {} : { repair: this.#repair }),
+    };
   }
 
   #notify(): void {

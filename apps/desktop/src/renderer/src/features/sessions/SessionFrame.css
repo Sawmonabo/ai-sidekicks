@@ -63,6 +63,7 @@
 
 /* A column, so the composer inside gives way to the row's height on a short window. */
 .meridian-session-screen__composer {
+  position: relative;
   display: flex;
   flex-direction: column;
   justify-self: center;
@@ -87,7 +88,22 @@
 }
 
 .meridian-session-screen__composer:focus-within {
-  border-color: var(--meridian-edge-strong);
+  border-color: var(--meridian-focus);
+}
+
+/* Paint the hairline over the border so it takes no room from the draft. */
+.meridian-session-screen__composer::before {
+  content: "";
+  position: absolute;
+  inset-block-start: -1px;
+  inset-inline: var(--meridian-radius-lg);
+  block-size: 1px;
+  background: linear-gradient(to right, transparent, var(--meridian-accent), transparent);
+  pointer-events: none;
+}
+
+.meridian-session-screen__composer:has([data-stopped])::before {
+  background: var(--meridian-edge-strong);
 }
 
 .meridian-session-screen__composer > :first-child {
@@ -104,5 +120,12 @@
   box-shadow: none;
   backdrop-filter: none;
   background: transparent;
+}
+
+:root[data-screen-reader-mode] .meridian-session-screen__composer:not(:focus-within) {
   border-color: transparent;
+}
+
+:root[data-screen-reader-mode] .meridian-session-screen__composer::before {
+  content: none;
 }

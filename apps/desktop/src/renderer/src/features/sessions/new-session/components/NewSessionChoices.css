@@ -30,18 +30,22 @@
 
 .meridian-new-session__row:not(.meridian-accent-fill) {
   --meridian-glyph-color: var(--meridian-text-muted);
+}
+
+.meridian-new-session__picker:not([data-start]) > .meridian-new-session__row {
   border: none;
-  border-radius: var(--meridian-radius-sm);
+  border-radius: var(--meridian-radius-md);
   background: none;
   color: var(--meridian-text);
-  cursor: default;
+  cursor: pointer;
 }
 
 .meridian-new-session__row[hidden] {
   display: none;
 }
 
-.meridian-new-session__row:hover:not(.meridian-accent-fill, :disabled, [aria-disabled="true"]) {
+.meridian-new-session__picker:not([data-start])
+  > .meridian-new-session__row:hover:not(:disabled, [aria-disabled="true"]) {
   background: var(--meridian-hover);
 }
 
@@ -54,8 +58,9 @@
   white-space: nowrap;
 }
 
-.meridian-new-session__row:is(:disabled, [aria-disabled="true"]) {
+.meridian-new-session__picker .meridian-new-session__row:is(:disabled, [aria-disabled="true"]) {
   color: var(--meridian-text-muted);
+  cursor: default;
 }
 
 .meridian-new-session__row-detail {
@@ -75,17 +80,26 @@
   justify-content: center;
   align-items: center;
   inline-size: min(100%, 60ch);
-  gap: var(--meridian-space-2);
+  gap: var(--meridian-space-3);
   padding: 0;
   background: transparent;
   border: 0;
-  font-size: var(--meridian-text-sm);
+  font-size: var(--meridian-text-md);
 }
 
 .meridian-new-session__picker[data-start] > .meridian-new-session__row {
-  padding: var(--meridian-space-2) var(--meridian-space-3);
+  justify-content: center;
+  min-block-size: calc(var(--meridian-space-6) + var(--meridian-space-2));
+  padding: var(--meridian-space-2) var(--meridian-space-4);
   border-radius: var(--meridian-radius-md);
   font-weight: 500;
+}
+
+/* Stack the choices together when the picker cannot take its full width. */
+@container (inline-size < 60ch) {
+  .meridian-new-session__picker[data-start] > .meridian-new-session__row {
+    flex-basis: 100%;
+  }
 }
 
 .meridian-new-session__row.meridian-accent-fill:disabled {

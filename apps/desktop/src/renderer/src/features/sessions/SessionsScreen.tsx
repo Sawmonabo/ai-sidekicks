@@ -2,6 +2,7 @@ import "./SessionsScreen.css";
 
 import { LogoMark } from "#renderer/components/LogoMark/LogoMark.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
+import { NEW_SESSION_COMMAND } from "#renderer/registries/commands/groups.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
@@ -26,11 +27,14 @@ export function SessionsScreen(
       {raise !== undefined ? (
         <MissingTargetLine target={raise.target} raisedKey={raise.raisedKey} />
       ) : !pickerOpen && directory.status === "served" && directory.sessions.length === 0 ? (
-        <NewSessionChoices
-          frameStore={props.frameStore}
-          bridge={props.bridge}
-          destinations={destinations}
-        />
+        <>
+          <h1 className="meridian-sessions__title">{NEW_SESSION_COMMAND.title}</h1>
+          <NewSessionChoices
+            frameStore={props.frameStore}
+            bridge={props.bridge}
+            destinations={destinations}
+          />
+        </>
       ) : null}
     </section>
   );

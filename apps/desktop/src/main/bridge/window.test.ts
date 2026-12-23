@@ -25,11 +25,16 @@ import {
   REOPEN_WINDOW_CHANNEL,
 } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
+import { WINDOW_CAPTION_HEIGHT } from "#shared/window/size.js";
 import { createElectronMock } from "#test/helpers/electron/mock/module.js";
 
 const electronMock = createElectronMock();
+const popup = vi.fn();
 
-vi.mock("electron", () => electronMock.moduleExports);
+vi.mock("electron", () => ({
+  ...electronMock.moduleExports,
+  Menu: { getApplicationMenu: () => ({ popup }) },
+}));
 
 const CHOICE = { theme: "meridian", scheme: "light", textSize: 18, transcriptWidth: 42 } as const;
 const GROUNDS = { light: "#fbfaf7", dark: "#141516" } as const;
@@ -124,6 +129,7 @@ async function connectWindowBridge() {
       main.openWindowEvents.emit("move");
     },
     getBounds: () => main.openWindowBounds,
+    isFullScreen: () => false,
     isMinimized: () => true,
     restore: () => main.revealCalls.push("restore"),
     show: () => main.revealCalls.push("show"),
@@ -177,6 +183,7 @@ async function connectWindowBridge() {
 
 beforeEach(() => {
   electronMock.reset();
+  popup.mockClear();
   electronMock.setDisplayWorkAreas([WORK_AREA]);
 });
 
@@ -256,6 +263,18 @@ describe("the window members", () => {
     ]);
   });
 
+  it("open the installed menu on the named window only while it is open", async () => {
+    const { windowBridge, main } = await connectWindowBridge();
+    await windowBridge.showApplicationMenu("window/w-9");
+    await windowBridge.showApplicationMenu(OPEN_WINDOW_ID);
+
+    expect(popup).toHaveBeenCalledExactlyOnceWith({
+      window: main.openWindowEvents,
+      x: 0,
+      y: WINDOW_CAPTION_HEIGHT,
+    });
+  });
+
   it("paste into a named window's document, and nothing for a closed one or a destroyed document", async () => {
     const { windowBridge, main } = await connectWindowBridge();
 
@@ -323,6 +342,7 @@ describe("the window members", () => {
     await expect(windowBridge.setDefaultSizes({ paneWidths: {} })).rejects.toThrow(refusal);
     await expect(windowBridge.endSafeStart()).rejects.toThrow(refusal);
     await expect(windowBridge.bringForward(OPEN_WINDOW_ID)).rejects.toThrow(refusal);
+    await expect(windowBridge.showApplicationMenu(OPEN_WINDOW_ID)).rejects.toThrow(refusal);
     await expect(windowBridge.paste(OPEN_WINDOW_ID)).rejects.toThrow(refusal);
     const { ipcRenderer } = (await import("electron")) as unknown as {
       ipcRenderer: { invoke(channel: string): Promise<unknown> };

@@ -19,24 +19,25 @@ export function useWindowTitle(
   appTitle: string,
   bridge: PlatformBridge,
   pane: BlockPaneKind | undefined,
-): void {
+): string {
   const { directory } = useAttention();
   const projects = useProjectList(projectListFeedFor(bridge));
-  useEffect(() => {
-    const destination = railDestinationFor(route);
-    let title = destination === undefined ? appTitle : RAIL_ENTRY_TEMPLATES[destination].label;
-    if (route.kind === "session") {
-      const entry = listedSessionOf(directory, route.sessionId);
-      const session = listedSessionName(directory, route.sessionId);
-      if (entry && session) {
-        const subject = entry.shape === "chat" ? "Chat" : projectOfSession(projects, entry)?.name;
-        title = pane
-          ? `${TITLE_BY_PANE_KIND[pane]} — ${session}`
-          : subject
-            ? `${session} — ${subject}`
-            : session;
-      }
+  const destination = railDestinationFor(route);
+  let title = destination === undefined ? appTitle : RAIL_ENTRY_TEMPLATES[destination].label;
+  if (route.kind === "session") {
+    const entry = listedSessionOf(directory, route.sessionId);
+    const session = listedSessionName(directory, route.sessionId);
+    if (entry && session) {
+      const subject = entry.shape === "chat" ? "Chat" : projectOfSession(projects, entry)?.name;
+      title = pane
+        ? `${TITLE_BY_PANE_KIND[pane]} — ${session}`
+        : subject
+          ? `${session} — ${subject}`
+          : session;
     }
+  }
+  useEffect(() => {
     ownerWindow.document.title = title;
-  }, [ownerWindow, route, appTitle, directory, projects, pane]);
+  }, [ownerWindow, title]);
+  return title;
 }

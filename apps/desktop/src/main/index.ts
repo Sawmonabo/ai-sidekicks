@@ -76,7 +76,11 @@ import { PresenceHeartbeat } from "./services/presence-heartbeat.js";
 import { logRefusedRemoteDebugging, refuseRemoteDebugging } from "./services/remote-debugging.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { installRendererProtocol, registerRendererScheme } from "./services/renderer/protocol.js";
-import { resolveResourceFile, type InstallLocation } from "./services/resource-file.js";
+import {
+  currentInstallLocation,
+  resolveResourceFile,
+  type InstallLocation,
+} from "./services/resource-file.js";
 import { AppDiagnosticRelay } from "./services/app-diagnostic/relay.js";
 import { OpenWindows } from "./windows/registry.js";
 import { WINDOW_PLACES_FILE_NAME, WindowPlaceFile } from "./windows/places/file.js";
@@ -263,6 +267,7 @@ function startApplication(): void {
     const { log, eraseState } = mainLogOpening;
     const operatingSystem = selectMainOperatingSystem(process.platform);
     operatingSystem.configureNotifications?.(app);
+    const { readHostColorScheme } = operatingSystem;
     const appearance = new KeptAppearance({
       file: new AppearanceRecordFile({
         filePath: path.join(app.getPath("userData"), APPEARANCE_FILE_NAME),
@@ -271,6 +276,7 @@ function startApplication(): void {
         now: () => new Date(),
       }),
       nativeTheme,
+      ...(readHostColorScheme && { host: { read: readHostColorScheme, log } }),
     });
     const openWindows = new OpenWindows({
       placeFile: new WindowPlaceFile(
@@ -291,13 +297,12 @@ function startApplication(): void {
   });
   Promise.all([windowsReading, app.whenReady()])
     .then(async ([{ log, eraseState, operatingSystem, appearance, openWindows }]) => {
-      const installLocation: InstallLocation = {
-        isPackaged: app.isPackaged,
-        mainBundleFolder: import.meta.dirname,
-        resourcesPath: process.resourcesPath,
-      };
+      const installLocation = currentInstallLocation();
       // First, so a launch this build cannot play stops before anything is installed.
       const fixtureLaunch = await resolveFixtureLaunch();
+      if (operatingSystem.readHostColorScheme) {
+        powerMonitor.on("resume", () => appearance.refreshSystemScheme());
+      }
 
       // One table of the file tokens handed to the pages: the native members mint them and the
       // daemon relay swaps them for paths.

@@ -49,6 +49,11 @@ export const FIXTURE_WINDOW_ID: string = consoleWindowId("fixture");
 /** Options for `createFixtureBridge`. */
 export interface FixtureBridgeOptions {
   readonly scenario: Scenario;
+  /** An Electron fixture with its own title bar still uses the installed menu and its actions. */
+  readonly applicationMenu?: Pick<
+    PlatformBridge["window"],
+    "showApplicationMenu" | "subscribeToWindowAction"
+  >;
 }
 
 /**
@@ -80,9 +85,10 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
   // The late copy whose text the system clipboard holds, the one fact of a clipboard a fixture
   // keeps.
   let heldLateCopyId: string | undefined;
-  // A fixture runs no main, so the machine's region and clock never change under it.
+  // The scenario keeps its own region and clock even when Electron hosts its windows.
   const app: PlatformBridge["app"] = {
     ...FIXTURE_APP_META,
+    ...(options.applicationMenu ? { drawsWindowTitle: true } : {}),
     subscribeMachineClock: (): Unsubscribe => () => undefined,
     // A fixture run has no service log, so its windows' diagnostics end here.
     reportWindowDiagnostics: () => Promise.resolve(),
@@ -218,20 +224,23 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       },
       trackViewDrag: async () => null,
       bringForward: async () => {
-        // A fixture runs no main to bring a window forward; the harness lays out every one itself.
+        // The harness lays out every window itself.
       },
-      // A fixture runs no main, so no window's Edit menu can paste for it.
+      showApplicationMenu:
+        options.applicationMenu?.showApplicationMenu ??
+        (() => refuseAbsentCapability("window.showApplicationMenu")),
+      // The fixture never reads the system clipboard.
       paste: () => refuseAbsentCapability("window.paste"),
       setDefaultSizes: async () => {
         // Nothing reads the sizes back, and the harness sizes the fixture window itself.
       },
       endSafeStart: async () => {
-        // A fixture runs no main, so no window place is kept for it to resume.
+        // A fixture keeps no window place to resume.
       },
-      // A fixture runs no main to ask for a window; the harness opens every one itself.
-      subscribeToWindowAction: (): Unsubscribe => () => undefined,
+      subscribeToWindowAction:
+        options.applicationMenu?.subscribeToWindowAction ?? ((): Unsubscribe => () => undefined),
       subscribeToReopenRequest: (): Unsubscribe => () => undefined,
-      // A fixture launch is given no link and runs no main to hand one over.
+      // A fixture launch has no link to open.
       subscribeToNavigationRequest: (): Unsubscribe => () => undefined,
     },
     app,

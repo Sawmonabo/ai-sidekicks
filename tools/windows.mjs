@@ -1,7 +1,15 @@
 // Development only. An installed desktop ships its native programs and needs no compiler.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
@@ -194,7 +202,12 @@ if (values.build && !existsSync("node_modules/.modules.yaml")) {
   runPnpm("install", "--frozen-lockfile");
 }
 if (process.platform === "win32") {
-  if (values.build) runPnpm("build");
+  if (values.build) {
+    runPnpm("build");
+    const distribution = path.resolve(".cache/windows/desktop/electron");
+    cpSync("apps/desktop/node_modules/electron/dist", distribution, { recursive: true });
+    runPnpm("--filter", "@ai-sidekicks/desktop", "windows:electron", distribution);
+  }
 } else {
   run(
     "bash",

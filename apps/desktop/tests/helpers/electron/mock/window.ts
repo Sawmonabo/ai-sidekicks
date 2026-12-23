@@ -366,6 +366,8 @@ export class MockBaseWindowImpl implements MockBaseWindow {
     return this.#showCount > 0 && !this.#isDestroyed;
   }
 
+  public readonly setTitleBarOverlay: ReturnType<typeof vi.fn> = vi.fn();
+
   public setTitle(title: string): void {
     this.#title = title;
   }

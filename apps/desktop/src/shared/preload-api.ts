@@ -725,6 +725,8 @@ export interface PreloadApi {
      * closed while the ask crossed.
      */
     bringForward(windowId: string): Promise<void>;
+    /** Opens the installed application menu below the caption if the window is still open. */
+    showApplicationMenu(windowId: string): Promise<void>;
     /** Hit test visible session windows in front-to-back order and place a floating view. */
     trackViewDrag(request: {
       readonly candidates: readonly string[];
@@ -861,6 +863,7 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
       setMinimumSize: () => stubThrow("window.setMinimumSize"),
       trackViewDrag: () => stubThrow("window.trackViewDrag"),
       bringForward: () => stubThrow("window.bringForward"),
+      showApplicationMenu: () => stubThrow("window.showApplicationMenu"),
       paste: () => stubThrow("window.paste"),
       setDefaultSizes: () => stubThrow("window.setDefaultSizes"),
       endSafeStart: () => stubThrow("window.endSafeStart"),

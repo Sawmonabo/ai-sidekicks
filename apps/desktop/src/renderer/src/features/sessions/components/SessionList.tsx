@@ -4,7 +4,7 @@ import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory
 
 import { BoundChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { ListActionButton } from "#renderer/components/ListActionButton/ListActionButton.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
@@ -174,18 +174,10 @@ export function SessionList(
               <BoundChordHint commandId={SESSION_LIST_SEARCH_ID} />
             </span>
           ) : (
-            <HoverLabel text="Clear search" textRole="name">
-              <button type="button" onClick={clearSearch}>
-                <Glyph name="close" size={GLYPH_SIZE_CHROME} />
-              </button>
-            </HoverLabel>
+            <ListActionButton label="Clear search" glyph="close" onClick={clearSearch} />
           )}
         </div>
-        <HoverLabel text="Close sessions list" textRole="name">
-          <button type="button" onClick={close}>
-            <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
-          </button>
-        </HoverLabel>
+        <ListActionButton label="Close sessions list" glyph="chevron-left" onClick={close} />
       </div>
       <div ref={scroll} className="meridian-session-list__scroll">
         <NewSessionControl

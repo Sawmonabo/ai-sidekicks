@@ -3,16 +3,27 @@
 .meridian-attention {
   display: flex;
   flex-direction: column;
-  gap: var(--meridian-space-3);
   min-width: 0;
-  padding: var(--meridian-space-3);
-  overflow-y: auto;
+  background: var(--meridian-surface);
   border-inline-end: 1px solid var(--meridian-edge);
 }
 
 .meridian-attention__head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  padding: var(--meridian-space-3);
+  color: var(--meridian-text-muted);
+}
+
+.meridian-attention__scroll {
+  min-block-size: 0;
+  padding: 0 var(--meridian-space-3) var(--meridian-space-3);
+  overflow-y: auto;
+}
+
+.meridian-attention__group + .meridian-attention__group {
+  margin-block-start: var(--meridian-space-3);
 }
 
 .meridian-attention__title {
@@ -48,6 +59,8 @@
 /* One line in both forms. The button form resets the platform chrome so a pressable entry and a
    plain one share a shape. */
 .meridian-attention__row {
+  box-sizing: border-box;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--meridian-space-2);
@@ -73,16 +86,20 @@
 }
 
 .meridian-attention__name {
-  flex: 1 1 auto;
+  flex: 1 0 0;
+  color: var(--meridian-text);
+}
+
+.meridian-attention__name,
+.meridian-attention__state {
   min-width: 0;
   overflow: hidden;
-  color: var(--meridian-text);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .meridian-attention__state {
-  flex: none;
+  max-width: 60%;
   color: var(--meridian-text-muted);
 }
 

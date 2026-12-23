@@ -19,9 +19,23 @@ For either checkout, `pnpm windows:build` checks the tools again, installs works
 
 - **Native Windows** uses the MSVC Rust host. The [PowerShell bootstrap](tools/windows/bootstrap.ps1) offers missing Node LTS, the repository's pnpm version and rustup through WinGet. It uses an existing mbx or verifies and installs the [Windows download](https://github.com/jdx/mr-boxington/releases) under `%LOCALAPPDATA%\mbx`, then runs `mbx setup` for Cargo and rust-analyzer. The Windows commands use the shim automatically. Setup checks for [Visual Studio C++ tools](https://learn.microsoft.com/en-us/cpp/overview/acquire-msvc) and offers missing components from the [development configuration](tools/windows/development.vsconfig) through Visual Studio Installer or WinGet. It also offers NASM for x64 assembly. Review installer prompts and reopen PowerShell if asked.
 - **WSL** installs the pinned toolchain's Windows target through rustup. Setup uses existing LLVM tools when available and extracts missing tools locally. [cargo-xwin](https://github.com/rust-cross/cargo-xwin) supplies the SDK, C++ runtime libraries and compiler flags for the same MSVC target as the desktop addon. This keeps the Windows dependencies out of the Linux build and requires no changes to the Windows host. Review [Microsoft's terms](https://go.microsoft.com/fwlink/?LinkId=2086102) at first setup. To accept them without a terminal prompt pass `--accept-microsoft-license`.
-- **Running the WSL build on Windows** requires a copy of the complete `.cache/windows/desktop` folder on a local Windows drive. The development tree carries Windows Electron, the desktop bundles, both native modules, the service and CLI, PDFium, notices and a matching Linux guest runtime. From that copy run `.\electron\electron.exe .\apps\desktop` in PowerShell. The Linux desktop remains available in the original workspace.
 
 Checkout-local tools and the WSL development output live in the ignored `.cache/windows` directory. If the checkout path contains spaces, setup prints a separate SDK location under the user cache because the compiler flags need a space-free path. Remove the checkout cache and any separate SDK folder when done with Windows development. The next setup recreates it. Use the [mbx cleanup steps](docs/operations/rust-build-cache-runbook.md#reclaiming-disk) for compiled artifacts.
+
+### Running the Windows development build
+
+After `pnpm windows:build`, use PowerShell. For a WSL checkout, first copy the complete `.cache/windows/desktop` folder to a local Windows drive. It includes the Windows desktop, both native modules, the service and CLI, PDFium, notices and a matching Linux guest runtime. The original checkout still runs the Linux desktop.
+
+| Run from | Start the Windows app | Optional desktop shortcut |
+| --- | --- | --- |
+| Native checkout root | `.\.cache\windows\desktop\electron\electron.exe .\apps\desktop` | `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\windows\shortcut.ps1` |
+| Windows copy of the WSL build | `.\electron\electron.exe .\apps\desktop` | `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\shortcut.ps1` |
+
+The shortcut opens this build with its app folder argument. To open the Linux desktop through WSLg instead, append `-Distro Ubuntu -Checkout /home/me/dev/ai-sidekicks` to the shortcut command, substituting the distribution and Linux checkout path. The shortcut uses the copy's `electron\icon.ico`. Keep the copy in place or supply `-Icon` with a permanent local path to that file. A shortcut pointing elsewhere is left untouched.
+
+For the native Windows app, electron-builder writes the AI Sidekicks name and icon into the development copy for Task Manager's **Processes** tab. **Details** still lists `electron.exe`. [Electron uses that filename](https://github.com/electron/electron/blob/v44.7.0/shell/browser/api/electron_api_app.cc) to distinguish development from an installed app, which has its own profile and service. WSLg runs the app as a Linux process.
+
+For hot reload on a Windows checkout, set `$env:ELECTRON_EXEC_PATH = (Resolve-Path .\.cache\windows\desktop\electron\electron.exe).Path` in PowerShell before running `pnpm --filter @ai-sidekicks/desktop dev`.
 
 ## Local service files
 

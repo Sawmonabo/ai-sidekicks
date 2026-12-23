@@ -31,7 +31,7 @@
   min-width: 0;
   min-block-size: var(--meridian-space-6);
   gap: var(--meridian-space-2);
-  padding-inline: var(--meridian-space-2);
+  padding-inline: var(--meridian-space-3);
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
   background: var(--meridian-ground);
@@ -48,6 +48,7 @@
 
 .meridian-session-list__shortcut {
   display: inline-flex;
+  margin-inline-start: auto;
 }
 
 .meridian-session-list__shortcut:empty {
@@ -55,7 +56,6 @@
 }
 
 .meridian-session-list__search input,
-.meridian-session-list__tools button,
 .meridian-session-list__fold {
   border: none;
   border-radius: var(--meridian-radius-sm);
@@ -79,15 +79,6 @@
 
 .meridian-session-list__search input::-webkit-search-cancel-button {
   display: none;
-}
-
-.meridian-session-list__tools button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-inline-size: var(--meridian-space-5);
-  min-block-size: var(--meridian-space-5);
-  border-radius: var(--meridian-radius-md);
 }
 
 .meridian-session-list__search button {
@@ -130,8 +121,9 @@
 
 .meridian-session-list__empty {
   margin: 0;
-  padding: var(--meridian-space-4) var(--meridian-space-2);
+  padding: var(--meridian-space-5) var(--meridian-space-3);
   overflow-wrap: anywhere;
+  text-align: center;
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
   font-weight: 400;
@@ -145,7 +137,6 @@
   color: var(--meridian-text);
 }
 
-.meridian-session-list__tools button:hover,
 .meridian-session-list__fold:hover {
   background: var(--meridian-hover);
 }

@@ -41,7 +41,7 @@ function item(): AttentionItem {
 
 describe("the live notification list", () => {
   function ReadThroughCenter(props: { readonly feed: AttentionFeed }): React.JSX.Element {
-    return <NotificationsList reading={useAttentionProjection(props.feed)} />;
+    return <NotificationsList reading={useAttentionProjection(props.feed)} onClose={vi.fn()} />;
   }
 
   it("holds one feed across updates and opens it again on Try again", () => {
@@ -104,6 +104,7 @@ describe("a provider's new build in the list", () => {
               summary: new AttentionSummary([item(), providerBuildItem()]),
             }}
             onOpen={onOpen}
+            onClose={vi.fn()}
           />
         </LiveAnnouncerProvider>
       </PlatformBridgeProvider>,

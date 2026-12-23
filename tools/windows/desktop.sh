@@ -41,17 +41,21 @@ electron=./apps/desktop/node_modules/electron
 version=$(node -p "require('$electron/package.json').version")
 archive="electron-v$version-win32-x64.zip"
 digest=$(node -p "require('$electron/checksums.json')[process.argv[1]]" "$archive")
-installed="$cache/desktop/electron"
-if [[ -s "$installed/electron.exe" && -f "$installed/checksum" &&
-      $(<"$installed/checksum") == "$digest" ]]; then
-  cp -al "$installed" "$stage/electron"
-else
+installed="$cache/electron"
+if [[ ! -s "$installed/electron.exe" || ! -f "$installed/checksum" ||
+      $(<"$installed/checksum") != "$digest" ]]; then
   curl -qfsSL --retry 3 -o "$scratch/$archive" \
     "https://github.com/electron/electron/releases/download/v$version/$archive"
   (cd "$scratch" && printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict -)
-  unzip -q "$scratch/$archive" -d "$stage/electron"
-  printf '%s\n' "$digest" >"$stage/electron/checksum"
+  unzip -q "$scratch/$archive" -d "$scratch/electron"
+  printf '%s\n' "$digest" >"$scratch/electron/checksum"
+  if [[ -d "$installed" ]]; then mv "$installed" "$scratch/old-electron"; fi
+  mv "$scratch/electron" "$installed"
 fi
+cp -al "$installed" "$stage/electron"
+rm "$stage/electron/checksum"
+pnpm --filter @ai-sidekicks/desktop windows:electron "$stage/electron"
+cp tools/windows/shortcut.ps1 "$stage/"
 if [[ -d "$cache/desktop" ]]; then mv "$cache/desktop" "$scratch/old-desktop"; fi
 mv "$stage" "$cache/desktop"
 echo "Windows desktop ready to copy from $cache/desktop to a local Windows drive."

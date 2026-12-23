@@ -5,6 +5,11 @@
 
 import path from "node:path";
 
+import { app } from "electron";
+
+/** The full-color application icon shared by the native window and the About panel. */
+export const APP_ICON_FILE = "icon.png";
+
 /** Where the running app's files are, each fact read off the running app. */
 export interface InstallLocation {
   /** `app.isPackaged`. */
@@ -21,6 +26,15 @@ export interface InstallLocation {
 
 /** The package's `resources/` folder, relative to the folder holding main's built entry. */
 const CHECKOUT_RESOURCES_FOLDER = "../../resources";
+
+/** Locate the current installation when Electron is ready to create its first window. */
+export function currentInstallLocation(): InstallLocation {
+  return {
+    isPackaged: app.isPackaged,
+    mainBundleFolder: import.meta.dirname,
+    resourcesPath: process.resourcesPath,
+  };
+}
 
 /** The path of `fileName` from the package's `resources/` folder, in this install. */
 export function resolveResourceFile(fileName: string, location: InstallLocation): string {

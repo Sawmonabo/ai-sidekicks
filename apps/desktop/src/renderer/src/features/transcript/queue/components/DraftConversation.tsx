@@ -23,7 +23,7 @@ export function DraftConversation({
     attempt: last,
   });
   return entries.length === 0 ? (
-    <EmptyTranscript />
+    <EmptyTranscript isDraft />
   ) : (
     <div className="meridian-transcript-draft">
       {entries.map((entry) =>

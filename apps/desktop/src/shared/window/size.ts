@@ -1,4 +1,7 @@
-// A window's sizes as the renderer hands them to main.
+// Window measurements shared between the native frame and the renderer.
+
+/** Height of the desktop title bar in device-independent pixels outside fullscreen. */
+export const WINDOW_CAPTION_HEIGHT = 36;
 
 /** A window's size, in CSS pixels. */
 export interface WindowSize {

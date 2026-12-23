@@ -9,23 +9,25 @@
 
 /* Dashed at rest, solid on hover or while its picker is open. */
 .meridian-new-session__open {
+  --meridian-glyph-color: var(--meridian-accent);
   display: flex;
   align-items: center;
   gap: var(--meridian-space-2);
-  min-block-size: var(--meridian-space-6);
-  padding: var(--meridian-space-1) var(--meridian-space-2);
+  min-block-size: calc(var(--meridian-space-6) + var(--meridian-space-1));
+  padding: var(--meridian-space-1) var(--meridian-space-3);
   border: 1px dashed var(--meridian-edge-strong);
   border-radius: var(--meridian-radius-md);
-  background: transparent;
-  color: var(--meridian-text-muted);
+  background: var(--meridian-surface-raised);
+  color: var(--meridian-text);
   font: inherit;
+  font-weight: 500;
   text-align: start;
-  cursor: default;
+  cursor: pointer;
   transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
 .meridian-new-session__open:is(:hover, [aria-expanded="true"]) {
   border-style: solid;
+  border-color: var(--meridian-accent);
   background: var(--meridian-hover);
-  color: var(--meridian-text);
 }

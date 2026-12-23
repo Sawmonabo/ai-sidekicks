@@ -75,6 +75,9 @@ export function createWindowBridge(
     bringForward: async (windowId): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.bringWindowForward, windowId);
     },
+    showApplicationMenu: async (windowId): Promise<void> => {
+      await ipc.invoke(BRIDGE_CHANNELS.showApplicationMenu, windowId);
+    },
     paste: async (windowId): Promise<void> => {
       await ipc.invoke(BRIDGE_CHANNELS.pasteInWindow, windowId);
     },

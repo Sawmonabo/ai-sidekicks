@@ -4,6 +4,7 @@
 // use one projection.
 
 import { useLayoutEffect, useRef } from "react";
+import { ListActionButton } from "#renderer/components/ListActionButton/ListActionButton.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useAgesNow } from "#renderer/hooks/useAgesNow.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
@@ -19,6 +20,7 @@ export interface NotificationsListProps {
   readonly id?: string;
   /** Widening a window restores its list alongside the still-focused conversation. */
   readonly focusOnMount?: boolean;
+  readonly onClose: () => void;
   /** The projection read's result; the destination performs it and the session list shares it. */
   readonly reading: AttentionReading;
   /**
@@ -35,7 +37,7 @@ export interface NotificationsListProps {
 export function NotificationsList(props: NotificationsListProps): React.JSX.Element {
   const { reading } = props;
   const clock = useClock();
-  const list = useRef<HTMLElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const focusOnMount = useRef(props.focusOnMount !== false);
   const scroll = useDrawOverlayScrollbar(list);
   useAttentionSettlementAnnouncement(reading);
@@ -49,22 +51,23 @@ export function NotificationsList(props: NotificationsListProps): React.JSX.Elem
     reading.phase === "read" ? reading.summary.liveItems.map((item) => item.createdAt) : [],
   );
   return (
-    <section
-      id={props.id}
-      ref={scroll}
-      className="meridian-attention"
-      aria-label="Notifications"
-      tabIndex={-1}
-    >
+    <section id={props.id} className="meridian-attention" aria-label="Notifications">
       <header className="meridian-attention__head">
         <h2 className="meridian-attention__title">Notifications</h2>
+        <ListActionButton
+          label="Close notifications list"
+          glyph="chevron-left"
+          onClick={props.onClose}
+        />
       </header>
-      <NotificationsListBody
-        reading={reading}
-        clock={clock}
-        nowMilliseconds={nowMilliseconds}
-        onOpen={props.onOpen}
-      />
+      <div ref={scroll} className="meridian-attention__scroll" tabIndex={-1}>
+        <NotificationsListBody
+          reading={reading}
+          clock={clock}
+          nowMilliseconds={nowMilliseconds}
+          onOpen={props.onOpen}
+        />
+      </div>
     </section>
   );
 }

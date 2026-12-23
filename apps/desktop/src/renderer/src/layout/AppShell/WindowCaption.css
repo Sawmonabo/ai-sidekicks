@@ -1,0 +1,72 @@
+/* A caption occupies the native controls' inset, which goes away in fullscreen. */
+.meridian-window {
+  block-size: 100%;
+  box-sizing: border-box;
+}
+
+.meridian-window[data-caption] {
+  --meridian-rail-inset: var(--meridian-space-3);
+  padding-block-start: env(titlebar-area-height, 0px);
+}
+
+.meridian-caption {
+  position: absolute;
+  inset-block-start: env(titlebar-area-y, 0px);
+  inset-inline-start: env(titlebar-area-x, 0px);
+  inline-size: env(titlebar-area-width, 100%);
+  block-size: env(titlebar-area-height, 0px);
+  display: flex;
+  align-items: center;
+  overflow: clip;
+  container-type: size;
+  background: var(--meridian-ground);
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-12);
+  white-space: nowrap;
+  user-select: none;
+  app-region: drag;
+}
+
+.meridian-caption__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  margin-inline-start: var(--meridian-space-2);
+  block-size: calc(100% - var(--meridian-space-1));
+  padding: 0 var(--meridian-space-2) 0 0;
+  color: var(--meridian-text);
+  border: 0;
+  border-radius: var(--meridian-radius-md);
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  app-region: no-drag;
+}
+
+.meridian-caption__brand:hover {
+  background: var(--meridian-surface-sunken);
+}
+
+.meridian-caption__title {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  padding-inline: var(--meridian-space-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+  color: var(--meridian-text-muted);
+}
+
+/* Keep the menu button out of the tab order when fullscreen hides the window controls. */
+@container (block-size: 0px) {
+  .meridian-caption__brand {
+    display: none;
+  }
+}
+
+/* A detached pane can fit the menu mark and a short title, but not the wordmark. */
+@container (inline-size < 22rem) {
+  .meridian-caption__name {
+    display: none;
+  }
+}

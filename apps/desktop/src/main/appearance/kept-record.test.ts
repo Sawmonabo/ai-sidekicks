@@ -20,6 +20,7 @@ import {
   type AppearanceGrounds,
   type AppearanceRecord,
 } from "#shared/appearance.js";
+import type { ColorScheme } from "#shared/color-scheme.js";
 import type { MainDiagnosticEntry } from "../services/diagnostic-log.js";
 import type { OwnerOnlyFileOperatingSystem } from "../services/owner-only-file.js";
 import { folderFlushAnswers } from "../services/owner-only-file.test-support.js";
@@ -99,7 +100,10 @@ interface HeldWrite {
  * A kept appearance over a file whose every write waits in `writes` until the case settles it, and
  * the record the file holds once the last write that landed is in.
  */
-function startOverHeldWrites(nativeTheme = createNativeTheme()) {
+function startOverHeldWrites(
+  nativeTheme = createNativeTheme(),
+  readHost?: () => Promise<ColorScheme>,
+) {
   const writes: HeldWrite[] = [];
   let fileRecord: AppearanceRecord = DEFAULT_APPEARANCE_RECORD;
   const appearance = new KeptAppearance({
@@ -115,6 +119,7 @@ function startOverHeldWrites(nativeTheme = createNativeTheme()) {
         }),
     },
     nativeTheme: nativeTheme as never,
+    ...(readHost && { host: { read: readHost, log: { write: (entry) => logged.push(entry) } } }),
   });
   let changes = 0;
   appearance.subscribe(() => {
@@ -215,6 +220,38 @@ for (const { title, operatingSystem, canRunHere } of folderFlushAnswers()) {
 }
 
 describe("a choice", () => {
+  it("follows host changes only under System and never saves the resolved color", async () => {
+    const nativeTheme = createNativeTheme();
+    const host = Promise.withResolvers<ColorScheme>();
+    const readHost = vi.fn(() => host.promise);
+    const { appearance, writes, fileRecord } = startOverHeldWrites(nativeTheme, readHost);
+    appearance.refreshSystemScheme();
+    expect(readHost).toHaveBeenCalledTimes(1);
+    host.resolve("dark");
+    await host.promise;
+    expect(appearance.resolvedScheme).toBe("dark");
+    expect(appearance.scheme).toBe("system");
+    expect(writes).toHaveLength(0);
+
+    const delayed = Promise.withResolvers<ColorScheme>();
+    readHost.mockReturnValueOnce(delayed.promise);
+    appearance.refreshSystemScheme();
+    const explicit = appearance.chooseScheme("light");
+    delayed.resolve("dark");
+    await delayed.promise;
+    expect(appearance.resolvedScheme).toBe("light");
+    writes[0]?.land();
+    await explicit;
+
+    readHost.mockResolvedValueOnce("light");
+    const follow = appearance.chooseScheme("system");
+    expect(appearance.resolvedScheme).toBe("dark");
+    writes[1]?.land();
+    await follow;
+    expect(appearance.resolvedScheme).toBe("light");
+    expect(fileRecord().scheme).toBe("system");
+  });
+
   it("made during a write is written as the last of a run of quick ones", async () => {
     const { appearance, writes } = startOverHeldWrites();
 

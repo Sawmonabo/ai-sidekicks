@@ -1,0 +1,17 @@
+.meridian-list-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: var(--meridian-space-6);
+  min-block-size: var(--meridian-space-6);
+  border: none;
+  border-radius: var(--meridian-radius-md);
+  background: transparent;
+  color: inherit;
+  padding: var(--meridian-space-1);
+  cursor: pointer;
+}
+
+.meridian-list-action:hover {
+  background: var(--meridian-hover);
+}

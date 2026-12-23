@@ -26,6 +26,11 @@ import path from "node:path";
 
 import type { MainOperatingSystem } from "../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
+import {
+  APP_ICON_FILE,
+  currentInstallLocation,
+  resolveResourceFile,
+} from "../services/resource-file.js";
 import { RENDERER_INDEX_URL } from "../services/renderer/scheme.js";
 import { devServerUrl, installNavigationPolicy, type ChildWindowOpener } from "./navigation.js";
 import { loadDocument } from "./load-failure/recovery.js";
@@ -110,9 +115,13 @@ export function createPreviewView(partition: Session): WebContentsView {
   return view;
 }
 
+function windowOptions() {
+  return { show: false, icon: resolveResourceFile(APP_ICON_FILE, currentInstallLocation()) };
+}
+
 /** A site sign-in window contains the page alone and always shows its address. */
 export function showSignInWindow(view: WebContentsView): BaseWindow {
-  const owner = new BaseWindow({ show: false });
+  const owner = new BaseWindow(windowOptions());
   attachWindowView(owner, view);
   const address = (): void => {
     if (!owner.isDestroyed()) owner.setTitle(view.webContents.getURL());
@@ -134,7 +143,7 @@ export function showSignInWindow(view: WebContentsView): BaseWindow {
 function constructLockedWindow(options: LockedWindowOptions): RendererWindow {
   const baseWindow = new BaseWindow({
     ...options.bounds,
-    show: false,
+    ...windowOptions(),
     ...options.operatingSystem.titleBar,
     backgroundColor: options.background,
   });

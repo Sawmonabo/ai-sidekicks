@@ -97,6 +97,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
 
   const sessionsButton = useRef<HTMLButtonElement>(null);
   const notificationsButton = useRef<HTMLButtonElement>(null);
+  const toggleNotifications = (): void => frameStore.toggleSessionsTrackList("notifications");
   const previousList = useRef(sessionsTrackList);
   const wasFolded = useRef(isFrameFolded);
   const previousRoute = useRef(route);
@@ -145,9 +146,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           controlsId: notificationsListId,
           buttonRef: notificationsButton,
           ...(reading.phase === "read" ? { count: reading.summary.waiting.length } : {}),
-          onToggle: () => {
-            frameStore.toggleSessionsTrackList("notifications");
-          },
+          onToggle: toggleNotifications,
         },
         onCycleColorScheme: props.onCycleColorScheme,
         isUpdateStaged: props.isUpdateStaged,
@@ -161,6 +160,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           <NotificationsList
             id={notificationsListId}
             focusOnMount={isFrameFolded || !wasFolded.current}
+            onClose={toggleNotifications}
             reading={reading}
             onOpen={(route) => {
               frameStore.navigate(route);

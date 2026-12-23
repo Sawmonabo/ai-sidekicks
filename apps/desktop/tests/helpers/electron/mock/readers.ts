@@ -7,8 +7,9 @@
 import { expect, vi, type Mock } from "vitest";
 
 import type { MainDiagnosticLog } from "#main/services/diagnostic-log.js";
+import type { OpenWindowsOptions } from "#main/windows/registry.js";
 import type { WindowFrame } from "#main/windows/factory.js";
-import { THEME_GROUNDS } from "#shared/appearance.js";
+import { DEFAULT_APPEARANCE_RECORD, THEME_GROUNDS } from "#shared/appearance.js";
 
 import { createMockWebContents, type MockBaseWindow, type MockWebContents } from "./window.js";
 
@@ -21,6 +22,15 @@ export const DEV_SERVER_URL = "http://localhost:5173";
  */
 export const INDEX_URL = "sidekicks-renderer://app/index.html";
 
+/** A light desktop whose appearance remains fixed while the window moves. */
+export const TEST_WINDOW_APPEARANCE: OpenWindowsOptions["appearance"] = {
+  resolvedScheme: "light",
+  ground: THEME_GROUNDS.meridian.light,
+  painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
+  refreshSystemScheme: () => undefined,
+  subscribe: () => () => undefined,
+};
+
 /** Main's log as a window case reads it: every entry written, and a drain that settles at once. */
 interface RecordingWindowLog {
   readonly write: Mock<MainDiagnosticLog["write"]>;
@@ -30,7 +40,7 @@ interface RecordingWindowLog {
 
 /**
  * A window frame at a fixed rectangle, answering no `window.open`, over a log of its own, on Linux
- * for the system's own title strip; a unit build reveals every window as it is. Imported when
+ * for the title bar with native controls; a unit build reveals every window as it is. Imported when
  * called, after the suite's `electron` mock is in place, since the system module reads Electron.
  */
 export async function testWindowFrame(): Promise<
@@ -40,7 +50,7 @@ export async function testWindowFrame(): Promise<
   return {
     bounds: { x: 0, y: 25, width: 1200, height: 800 },
     reveal: { isMaximized: false, isFullScreen: false },
-    background: THEME_GROUNDS.meridian.light,
+    background: TEST_WINDOW_APPEARANCE.ground,
     openChildWindow: () => undefined,
     log: {
       write: vi.fn<MainDiagnosticLog["write"]>(),

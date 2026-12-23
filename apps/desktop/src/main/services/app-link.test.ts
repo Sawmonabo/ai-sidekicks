@@ -17,7 +17,6 @@ import { composeAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 
-import { DEFAULT_APPEARANCE_RECORD, THEME_GROUNDS } from "#shared/appearance.js";
 import { BRIDGE_CHANNELS, NAVIGATION_REQUEST_CHANNEL } from "#shared/bridge-channels.js";
 import type { NavigationRequest } from "#shared/preload-api.js";
 import { createElectronMock } from "#test/helpers/electron/mock/module.js";
@@ -27,6 +26,7 @@ import {
   INDEX_URL,
   loggedMessages,
   testWindowFrame,
+  TEST_WINDOW_APPEARANCE,
   windowOpenHandlerOf,
 } from "#test/helpers/electron/mock/readers.js";
 
@@ -87,11 +87,7 @@ async function startLinkHandler(commandLine: readonly string[] = []) {
       writeSync() {},
     },
     screen,
-    appearance: {
-      ground: THEME_GROUNDS.meridian.light,
-      painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
-      subscribe: () => () => undefined,
-    },
+    appearance: TEST_WINDOW_APPEARANCE,
     log,
     appDiagnosticRelay: { reportRendererGone: vi.fn() },
     operatingSystem: MAC_MAIN_OPERATING_SYSTEM,
@@ -102,7 +98,7 @@ async function startLinkHandler(commandLine: readonly string[] = []) {
     {
       appearance: {
         choose: vi.fn(),
-        painted: { record: DEFAULT_APPEARANCE_RECORD, schemeSaveFailure: null },
+        painted: TEST_WINDOW_APPEARANCE.painted,
       },
       openWindows,
     },

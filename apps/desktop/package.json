@@ -23,6 +23,7 @@
   "scripts": {
     "postinstall": "node --experimental-strip-types scripts/materialize-electron.ts",
     "dev": "electron-vite dev",
+    "windows:electron": "node --experimental-strip-types scripts/windows-electron.ts",
     "build": "electron-vite build",
     "build:smoke": "electron-vite build --mode=smoke",
     "build:fixtures": "electron-vite build --mode=fixtures",

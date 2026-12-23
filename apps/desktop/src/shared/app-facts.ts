@@ -34,6 +34,8 @@ export interface AppFacts {
   readonly hasPrimarySelection: boolean;
   /** The window compositor owns cross-window drags and the placement of new windows. */
   readonly usesNativeViewDrag?: true;
+  /** Draw the window title beside the system's caption buttons. */
+  readonly drawsWindowTitle?: true;
   /** The app's UI language, which carries no hour cycle and never decides a clock or a date. */
   readonly locale: string;
   /** The machine's physical memory in bytes; the screen's cache budgets are a share of it. */
@@ -51,6 +53,7 @@ const VERSION_SWITCH = "--sidekicks-app-version=";
 const MICROPHONE_SWITCH = "--sidekicks-microphone-settings=";
 const PLATFORM_SWITCH = "--sidekicks-app-platform=";
 const ARCH_SWITCH = "--sidekicks-app-arch=";
+const WINDOW_TITLE_SWITCH = "--sidekicks-draw-window-title=";
 const NATIVE_DRAG_SWITCH = "--sidekicks-native-view-drag=";
 const PRIMARY_SELECTION_SWITCH = "--sidekicks-app-primary-selection=";
 const LOCALE_SWITCH = "--sidekicks-app-locale=";
@@ -102,6 +105,7 @@ export function appFactsSwitches(facts: AppFacts): string[] {
       ? []
       : [`${MICROPHONE_SWITCH}${encodeURIComponent(facts.microphoneSettings)}`]),
     `${ARCH_SWITCH}${facts.arch}`,
+    ...(facts.drawsWindowTitle ? [`${WINDOW_TITLE_SWITCH}true`] : []),
     ...(facts.usesNativeViewDrag ? [`${NATIVE_DRAG_SWITCH}true`] : []),
     `${PRIMARY_SELECTION_SWITCH}${String(facts.hasPrimarySelection)}`,
     `${LOCALE_SWITCH}${encodeURIComponent(facts.locale)}`,
@@ -126,6 +130,7 @@ export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
     ...(microphoneSettings === undefined ? {} : { microphoneSettings }),
     platform: supportedPlatform(readRequiredSwitchValue(argv, PLATFORM_SWITCH)),
     arch: supportedArch(readRequiredSwitchValue(argv, ARCH_SWITCH)),
+    ...(readSwitchValue(argv, WINDOW_TITLE_SWITCH) === "true" ? { drawsWindowTitle: true } : {}),
     ...(readSwitchValue(argv, NATIVE_DRAG_SWITCH) === "true" ? { usesNativeViewDrag: true } : {}),
     hasPrimarySelection: switchBoolean(readRequiredSwitchValue(argv, PRIMARY_SELECTION_SWITCH)),
     locale: readRequiredSwitchValue(argv, LOCALE_SWITCH),

@@ -1,3 +1,4 @@
+import { WINDOW_CAPTION_HEIGHT } from "#shared/window/size.js";
 import { useCallback, useEffect, useRef } from "react";
 import { isConsoleWindowId } from "#shared/window/frame-name.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
@@ -146,9 +147,12 @@ export function useViewDrag(
         const view = (event.target as Element).closest("[data-session-view]");
         if (!view) return;
         const bounds = view.getBoundingClientRect();
+        // A torn-off view opens below its new window's caption. Native drag images
+        // contain just the view, so their grip stays relative to the element.
+        const inset = !native && bridge.app.drawsWindowTitle ? WINDOW_CAPTION_HEIGHT : 0;
         grip.current = {
           gripX: Math.round(event.clientX - bounds.left),
-          gripY: Math.round(event.clientY - bounds.top),
+          gripY: Math.round(event.clientY - bounds.top) + inset,
         };
       },
       ...(native

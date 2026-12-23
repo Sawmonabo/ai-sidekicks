@@ -1,13 +1,20 @@
-/* The logo mark: the icon's line drawing as a mask, filled with the hairline color, two of the
- * space scale's largest steps square so it grows with the text size. */
+/* Let the mark shrink before the empty line when a tall draft leaves little room. */
 
 .meridian-logo-mark {
+  display: block;
   inline-size: calc(2 * var(--meridian-space-8));
   block-size: calc(2 * var(--meridian-space-8));
-  flex: none;
-  background-color: var(--meridian-edge);
+  min-block-size: 0;
+  background-color: var(--meridian-edge-strong);
   mask-size: contain;
   mask-repeat: no-repeat;
   mask-position: center;
   pointer-events: none;
+}
+
+/* The title bar uses the artwork's silhouette in the active theme's contrasting ink. */
+.meridian-logo-mark[data-variant="caption"] {
+  inline-size: var(--meridian-space-8);
+  block-size: 100%;
+  background-color: var(--meridian-accent-text);
 }

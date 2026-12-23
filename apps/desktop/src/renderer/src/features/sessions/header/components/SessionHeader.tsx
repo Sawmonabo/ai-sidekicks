@@ -36,7 +36,11 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
   const canRename = entry !== undefined && canEditSession(entry);
   return (
     <>
-      <header className="meridian-session-header" aria-label="Session">
+      <header
+        className="meridian-session-header"
+        aria-label="Session"
+        data-draft={props.draftShape}
+      >
         <span
           className="meridian-session-header__identity"
           ref={actions?.edit?.kind === "rename" ? undefined : views.titleGrip}

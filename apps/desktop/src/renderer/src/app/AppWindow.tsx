@@ -36,6 +36,7 @@ import { paneRegistry } from "#renderer/registries/panes/registry.js";
 import { type ScreenContext } from "#renderer/registries/screens/context.js";
 import { screenRegistry } from "#renderer/registries/screens/registry.js";
 import { AppShell } from "#renderer/layout/AppShell/AppShell.js";
+import { WindowCaption } from "#renderer/layout/AppShell/WindowCaption.js";
 import { BootCover } from "#renderer/layout/AppShell/BootCover.js";
 import { useBootCover } from "#renderer/layout/AppShell/hooks/useBootCover.js";
 import { OfflineRestore } from "#renderer/features/settings/index.js";
@@ -120,7 +121,7 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
   const clock = useClock();
   const cover = useBootCover(frameStore, hasServiceAnswered);
   return (
-    <>
+    <div className="meridian-window" data-caption={props.bridge.app.drawsWindowTitle}>
       <AttentionProvider
         canRead={hasServiceAnswered}
         attentionFeed={attentionFeedFor(props.bridge)}
@@ -136,7 +137,7 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
           recovery={<OfflineRestore frameStore={frameStore} />}
         />
       )}
-    </>
+    </div>
   );
 }
 
@@ -283,9 +284,16 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   );
 }
 
-function WindowTitle({ frameStore, openWindow, appTitle, bridge }: AppWindowProps): null {
+function WindowTitle({
+  frameStore,
+  openWindow,
+  appTitle,
+  bridge,
+}: AppWindowProps): React.JSX.Element | null {
   const route = useWindowStore(frameStore, (state) => state.route);
   const pane = useWindowStore(frameStore, (state) => state.detachedPane?.kind);
-  useWindowTitle(openWindow.window, route, appTitle, bridge, pane);
-  return null;
+  const title = useWindowTitle(openWindow.window, route, appTitle, bridge, pane);
+  return bridge.app.drawsWindowTitle ? (
+    <WindowCaption appTitle={appTitle} title={title} windowId={openWindow.windowId} />
+  ) : null;
 }

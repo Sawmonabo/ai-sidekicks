@@ -84,6 +84,7 @@ const realPlatform = process.platform;
 function stubPrivateHome(): void {
   vi.stubEnv("HOME", "/sidekicks-main-startup-home");
   vi.stubEnv("USERPROFILE", "/sidekicks-main-startup-home");
+  vi.stubEnv("WSL_INTEROP", undefined);
 }
 
 /**

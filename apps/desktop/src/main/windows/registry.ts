@@ -33,6 +33,8 @@ import type {
 } from "electron";
 
 import type { MachineClock } from "#shared/app-facts.js";
+import { formatPaintedHex } from "#shared/color.js";
+import { THEME_PALETTES } from "#shared/theme/registry.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
 import {
   APPEARANCE_VALUE_CHANNEL,
@@ -62,6 +64,7 @@ import {
   adoptRendererChild,
   openHiddenWindow,
   type HiddenWindowOptions,
+  type SharedWindowOptions,
   type RendererWindow,
   type WindowFrame,
 } from "./factory.js";
@@ -71,7 +74,10 @@ import { bringWindowForward } from "./reveal.js";
 export interface OpenWindowsOptions {
   readonly placeFile: Pick<WindowPlaceFile, "readSync" | "writeSync">;
   readonly screen: Pick<Screen, "getDisplayMatching" | "getPrimaryDisplay">;
-  readonly appearance: Pick<KeptAppearance, "ground" | "painted" | "subscribe">;
+  readonly appearance: Pick<
+    KeptAppearance,
+    "ground" | "resolvedScheme" | "painted" | "subscribe" | "refreshSystemScheme"
+  >;
   /** Main's diagnostic log, where a window's failures are recorded. */
   readonly log: Pick<MainDiagnosticLog, "write" | "drain" | "lastWriteFailure">;
   /** Where the renderer's loss goes on to the background service's diagnostic log. */
@@ -411,10 +417,7 @@ export class OpenWindows {
     this.#isConsoleDocumentBeingReplaced = false;
     this.#wasReadDeferred = false;
     const hiddenWindow = openHiddenWindow({
-      background: this.#appearance.ground,
-      openChildWindow: this.#openChildWindow,
-      log: this.#log,
-      operatingSystem: this.#operatingSystem,
+      ...this.#windowOptions(),
       additionalArguments: [
         ...(this.#hiddenWindowArguments ?? []),
         lastUsedWindowIdSwitch(this.#consoleWindowUsedLast),
@@ -567,10 +570,7 @@ export class OpenWindows {
         isMaximized: place?.isMaximized ?? false,
         isFullScreen: place?.isFullScreen ?? false,
       },
-      background: this.#appearance.ground,
-      openChildWindow: this.#openChildWindow,
-      log: this.#log,
-      operatingSystem: this.#operatingSystem,
+      ...this.#windowOptions(),
     };
   }
 
@@ -616,6 +616,7 @@ export class OpenWindows {
       if (this.#closingWithTheirDocument.has(openWindow)) {
         return;
       }
+      this.#appearance.refreshSystemScheme();
       this.#moveToFront(openWindow);
       if (isConsoleWindowId(windowId) && !this.#isQuitting) {
         this.#consoleWindowUsedLast = windowId;
@@ -790,15 +791,43 @@ export class OpenWindows {
     }
   }
 
-  /** Every open window and its view repainted in the ground the appearance now resolves to. */
+  #captionColors() {
+    const { titleBarOverlay } = this.#operatingSystem.titleBar;
+    if (typeof titleBarOverlay !== "object") return undefined;
+    const { theme } = this.#appearance.painted.record;
+    return {
+      ...titleBarOverlay,
+      color: this.#appearance.ground,
+      symbolColor: formatPaintedHex(
+        THEME_PALETTES[theme].colors.text[this.#appearance.resolvedScheme],
+      ),
+    };
+  }
+
+  #windowOptions(): SharedWindowOptions {
+    const { titleBar } = this.#operatingSystem;
+    const caption = this.#captionColors();
+    return {
+      background: this.#appearance.ground,
+      openChildWindow: this.#openChildWindow,
+      log: this.#log,
+      operatingSystem: caption
+        ? { ...this.#operatingSystem, titleBar: { ...titleBar, titleBarOverlay: caption } }
+        : this.#operatingSystem,
+    };
+  }
+
+  /** Repaint the native controls, window and content together on a theme change. */
   #paintGrounds(): void {
     const ground = this.#appearance.ground;
+    const caption = this.#captionColors();
     const rendererWindows = [
       ...(this.#hiddenWindow === undefined ? [] : [this.#hiddenWindow]),
       ...this.#windows.map((openWindow) => openWindow.rendererWindow),
     ];
     for (const { baseWindow, view } of rendererWindows) {
       baseWindow.setBackgroundColor(ground);
+      if (caption) baseWindow.setTitleBarOverlay(caption);
       view.setBackgroundColor(ground);
     }
   }

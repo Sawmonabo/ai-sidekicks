@@ -13,6 +13,7 @@ import type {
 
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
+import type { ColorScheme } from "#shared/color-scheme.js";
 
 import type { MachineClockReader } from "../bridge/machine-clock/reader.js";
 import type { ClipboardOperatingSystem } from "../bridge/native/clipboard/host.js";
@@ -68,6 +69,8 @@ export interface MainOperatingSystem
   readonly requestMicrophone?: () => Promise<boolean>;
   /** Where the machine's region and 12- or 24-hour clock are read. */
   readonly machineClock: MachineClockReader;
+  /** Read the host's app colors where Electron sees only a guest desktop. */
+  readonly readHostColorScheme?: () => Promise<ColorScheme | undefined>;
   /** Read installed editors on demand so changes to the system's register are visible. */
   readonly installedEditors: (runProgram: ProgramRunner) => InstalledEditors;
   /** The title bar every window is built with. */

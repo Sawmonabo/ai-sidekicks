@@ -16,6 +16,11 @@
   app-region: drag;
 }
 
+.meridian-session-header[data-draft] {
+  border-bottom-color: transparent;
+  background: transparent;
+}
+
 /* A press on a control presses it. The session's title is kept out of the window's drag region
    because a press there drags the view, never the window. */
 .meridian-session-header :is(button, input, select, textarea, a, [role="button"]),

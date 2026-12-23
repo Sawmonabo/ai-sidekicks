@@ -8,7 +8,7 @@ import { windowTripwires } from "#renderer/lib/tripwires/registry.js";
 import { formatRoute } from "#renderer/routing/routes.js";
 import { ScenarioFixtureControl } from "#renderer/services/daemon/selection.fixture.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
-import { readFixtureLaunch } from "#renderer/services/platform/live-bridge.js";
+import { readFixtureLaunch, readInstalledBridge } from "#renderer/services/platform/live-bridge.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { findScenario } from "#fixtures/index.js";
 import {
@@ -52,7 +52,11 @@ export function createFixtureComposition(scenarioId: string): BridgeComposition 
   const page = globalThis as unknown as Record<string, unknown>;
   return {
     createBridge: () => {
-      const { bridge, scenarioEngine } = createFixtureBridge({ scenario });
+      const installed = readInstalledBridge();
+      const { bridge, scenarioEngine } = createFixtureBridge({
+        scenario,
+        ...(installed?.app.drawsWindowTitle && { applicationMenu: installed.window }),
+      });
       return {
         bridge,
         clock: scenarioEngine.clock,

@@ -8,6 +8,7 @@
 // It lives in `app/` and not `styles/` because it is the one part that touches a `Document`, and
 // node-context tooling imports `styles/` with no DOM lib.
 
+import { DARK_SCHEME_QUERY } from "#renderer/lib/appearance.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { type FontLoadingDocument } from "#renderer/lib/font-loading-document.js";
 import { lossyStringify } from "#renderer/lib/wire/errors.js";
@@ -35,6 +36,34 @@ export function installMeridianTokens(targetDocument: Document): boolean {
   targetDocument.head.prepend(styleElement);
   loadTypefaces(targetDocument);
   return true;
+}
+
+/**
+ * Apply main's appearance record to the document root, as main stamped it on the served document,
+ * with the scheme resolved to light or dark read from the document's window. Throws for a document
+ * with no window.
+ *
+ * Under `"system"` the scheme attribute is removed rather than a resolved value written: the
+ * sheet's `prefers-color-scheme` layer is guarded by `:root:not([data-color-scheme="light"])`, so
+ * with no attribute the OS keeps deciding, including after a later change. The resolved scheme's
+ * own attribute is written again only when this runs again.
+ */
+export function applyAppearance(targetDocument: Document, record: AppearanceRecord): void {
+  const root = targetDocument.documentElement;
+  const { attributes, styleProperties } = composeRootAppearance(
+    record,
+    readPlatformScheme(targetDocument),
+  );
+  for (const [name, value] of Object.entries(attributes)) {
+    if (value === undefined) {
+      root.removeAttribute(name);
+    } else {
+      root.setAttribute(name, value);
+    }
+  }
+  for (const [name, value] of Object.entries(styleProperties)) {
+    root.style.setProperty(name, value);
+  }
 }
 
 /**
@@ -68,37 +97,6 @@ function loadTypefaces(targetDocument: FontLoadingDocument): void {
         ),
       );
     });
-  }
-}
-
-/** The media query that answers whether the platform draws in the dark scheme now. */
-export const DARK_SCHEME_QUERY = "(prefers-color-scheme: dark)";
-
-/**
- * Apply main's appearance record to the document root, as main stamped it on the served document,
- * with the scheme resolved to light or dark read from the document's window. Throws for a document
- * with no window.
- *
- * Under `"system"` the scheme attribute is removed rather than a resolved value written: the
- * sheet's `prefers-color-scheme` layer is guarded by `:root:not([data-color-scheme="light"])`, so
- * with no attribute the OS keeps deciding, including after a later change. The resolved scheme's
- * own attribute is written again only when this runs again.
- */
-export function applyAppearance(targetDocument: Document, record: AppearanceRecord): void {
-  const root = targetDocument.documentElement;
-  const { attributes, styleProperties } = composeRootAppearance(
-    record,
-    readPlatformScheme(targetDocument),
-  );
-  for (const [name, value] of Object.entries(attributes)) {
-    if (value === undefined) {
-      root.removeAttribute(name);
-    } else {
-      root.setAttribute(name, value);
-    }
-  }
-  for (const [name, value] of Object.entries(styleProperties)) {
-    root.style.setProperty(name, value);
   }
 }
 
