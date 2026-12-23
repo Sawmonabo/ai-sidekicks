@@ -3,6 +3,7 @@ import { Menu } from "@base-ui/react/menu";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
+import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
@@ -18,7 +19,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import "./WorkflowsScreen.css";
 
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
-import { formatRoute, type AppRoute } from "#renderer/routing/routes.js";
+import type { AppRoute } from "#renderer/routing/routes.js";
 import { workflowsRunId } from "#renderer/routing/readers.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -303,12 +304,12 @@ function WorkflowsDestination(props: {
     <div className="meridian-workflows-destination" ref={destinationScrollbarRef}>
       <nav className="meridian-workflows-tabs" aria-label="Workflows">
         <h1>Workflows</h1>
-        <a
+        <RouteLink
           className="meridian-workflows-tabs__tab"
-          href={
+          route={
             props.route.kind === "workflows" && props.route.tab === "builder"
-              ? formatRoute(props.route)
-              : "#/workflows/builder"
+              ? props.route
+              : { kind: "workflows", tab: "builder" }
           }
           aria-current={
             props.route.kind === "workflows" && props.route.tab === "builder" ? "page" : undefined
@@ -316,10 +317,10 @@ function WorkflowsDestination(props: {
         >
           <Glyph name="workflow" size={GLYPH_SIZE_ROW} />
           Builder
-        </a>
-        <a
+        </RouteLink>
+        <RouteLink
           className="meridian-workflows-tabs__tab"
-          href="#/workflows"
+          route={{ kind: "workflows" }}
           aria-current={
             props.route.kind === "workflows" && props.route.tab === undefined ? "page" : undefined
           }
@@ -331,10 +332,10 @@ function WorkflowsDestination(props: {
               <WireFigure value={formatCount(props.definitionCount)} />
             </span>
           )}
-        </a>
-        <a
+        </RouteLink>
+        <RouteLink
           className="meridian-workflows-tabs__tab"
-          href="#/workflows/runs"
+          route={{ kind: "workflows", tab: "runs" }}
           aria-current={isOnRunsTab ? "page" : undefined}
         >
           <Glyph name="clock" size={GLYPH_SIZE_ROW} />
@@ -344,7 +345,7 @@ function WorkflowsDestination(props: {
               <WireFigure value={formatCount(props.runCount)} />
             </span>
           )}
-        </a>
+        </RouteLink>
         {props.actions}
       </nav>
       {bodyTopRaise === undefined ? null : (

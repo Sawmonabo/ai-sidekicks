@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { WorkflowRunSummary } from "@ai-sidekicks/contracts/workflow/run/list";
 
+import { drawnText } from "#test/helpers/live-region.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { advanceScenarioUntil } from "#test/helpers/scenario/manual-clock.js";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
@@ -150,7 +151,7 @@ describe("the runs table's pages", () => {
 
     await press("Load older runs");
     await advanceScenarioUntil(mounted.engine, () => {
-      expect(screen.getByText("Couldn't load older runs")).toBeDefined();
+      expect(drawnText(document.body)).toContain("Couldn't load older runs");
     });
     expect(screen.queryByText("The background service dropped the page.")).toBeNull();
     expect(drawnRunIds()).toStrictEqual(idsOf(loaded.slice(0, RUNS_PAGE_SIZE)));
@@ -164,6 +165,6 @@ describe("the runs table's pages", () => {
     await advanceScenarioUntil(mounted.engine, () => {
       expect(drawnRunIds()).toStrictEqual(idsOf(loaded));
     });
-    expect(screen.queryByText("Couldn't load older runs")).toBeNull();
+    expect(drawnText(document.body)).not.toContain("Couldn't load older runs");
   });
 });

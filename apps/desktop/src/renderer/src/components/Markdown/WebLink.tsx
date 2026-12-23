@@ -5,8 +5,8 @@ import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { navigationRoute } from "#renderer/routing/readers.js";
-import { formatRoute } from "#renderer/routing/routes.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
+import { RouteLink } from "../RouteLink/RouteLink.js";
 
 import { renderWorkspaceFiles } from "./WorkspaceFile.js";
 import "./WebLink.css";
@@ -30,14 +30,13 @@ export function WebLink(props: {
   const target = parseAppLink(props.address);
   if (target) {
     return (
-      <a
+      <RouteLink
         className="meridian-web-link"
-        href={formatRoute(navigationRoute(target))}
+        route={navigationRoute(target)}
         title={props.address}
-        onClick={(event) => event.stopPropagation()}
       >
         {props.children}
-      </a>
+      </RouteLink>
     );
   }
   const address = URL.parse(props.address);

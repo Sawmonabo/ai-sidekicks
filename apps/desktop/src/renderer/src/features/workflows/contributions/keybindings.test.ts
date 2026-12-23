@@ -43,6 +43,8 @@ async function pressChordOf(commandId: string, target: EventTarget): Promise<Key
     altKey: modifiers.includes("Alt"),
     shiftKey: modifiers.includes("Shift"),
   });
+  // Happy DOM reports AltGraph for every Alt press. Supply the modifiers of this chord.
+  keyPress.getModifierState = (key) => modifiers.includes(key);
   await act(async () => {
     target.dispatchEvent(keyPress);
     await crossMacrotaskBoundary();

@@ -5,6 +5,7 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
@@ -39,9 +40,9 @@ export function PluginsScreen(): React.JSX.Element {
     <section className="meridian-plugins" aria-label="Browse plugins">
       <CatalogHeader title="Browse plugins" />
       <div className="meridian-plugins__toolbar">
-        <a className="meridian-plugins__back" href="#/sidekicks">
+        <RouteLink className="meridian-plugins__back" route={{ kind: "sidekicks" }}>
           <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> All sidekicks
-        </a>
+        </RouteLink>
         <label className="meridian-plugins__search">
           <Glyph name="search" size={GLYPH_SIZE_CHROME} />
           <input
