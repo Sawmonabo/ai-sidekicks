@@ -7,6 +7,7 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 /** The same control starts a new account or renews one the provider signed in before. */
 export function ProviderSignInButton(props: {
   readonly isSigningIn: boolean;
+  readonly canRestart: boolean;
   readonly isReplaced: boolean;
   readonly refusal: Refusal | undefined;
   readonly onPress: () => void;
@@ -17,10 +18,10 @@ export function ProviderSignInButton(props: {
       <button
         type="button"
         className="meridian-settings-page__action meridian-settings-page__action--primary meridian-action-button"
-        disabled={props.isSigningIn}
+        disabled={props.isSigningIn && !props.canRestart}
         onClick={props.onPress}
       >
-        {props.isSigningIn ? "Signing in…" : "Sign in"}
+        {props.canRestart ? "Sign in again" : props.isSigningIn ? "Signing in…" : "Sign in"}
       </button>
       {props.isReplaced ? (
         <InlineRefusal code="sign-in-unfinished" detail={ACCOUNT_SIGN_IN_UNFINISHED} />

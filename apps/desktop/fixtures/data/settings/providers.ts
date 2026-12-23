@@ -47,6 +47,10 @@ import {
 } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type {
+  ProviderProtectedPathListResponse,
+  ProviderStandingRuleListResponse,
+} from "@ai-sidekicks/contracts/provider/settings";
+import type {
   AnsweredRequests,
   ScenarioNotice,
   ScenarioRefusalEnvelope,
@@ -195,6 +199,35 @@ const DAEMON_STATUS: DaemonStatusReadResponse = {
 
 /** Every call the Providers page makes, and what each is answered with. */
 export const PROVIDERS_PAGE_REPLIES: readonly ScenarioReply[] = [
+  {
+    call: "provider.standingRule.list",
+    resultFor: (request): ProviderStandingRuleListResponse | undefined => {
+      const provider = requestedProvider(request);
+      if (provider === undefined) return undefined;
+      return {
+        provider,
+        rules: [],
+        ignored: [],
+        effect: provider === CLAUDE ? "nextToolCall" : "newConversations",
+      };
+    },
+  },
+  {
+    call: "provider.protectedPath.list",
+    resultFor: (request): ProviderProtectedPathListResponse | undefined => {
+      const provider = requestedProvider(request);
+      if (provider === undefined) return undefined;
+      return {
+        provider,
+        entries: [],
+        ignored: [],
+        enforcement:
+          provider === CLAUDE
+            ? "Deny rules apply at every permission level."
+            : "The sandbox enforces denied paths except in Full Access.",
+      };
+    },
+  },
   // Computed, so a moved default and a re-supplied token read back applied.
   { call: "provider.account.list", resultFor: answerAccountList },
   { call: "provider.account.usage.list", resultFor: answerUsageList },
@@ -737,6 +770,10 @@ function answerAccountRegistration(
   return account === undefined ? undefined : { account };
 }
 
+function requestedProvider(request: unknown): ProviderId | undefined {
+  return READINESS_PROVIDERS.find((known) => known === readMember(request, "provider"));
+}
+
 function registeredAccount(
   request: unknown,
   ordinal: number,
@@ -744,7 +781,7 @@ function registeredAccount(
 ): ProviderAccount | undefined {
   const displayLabel = readMember(request, "displayLabel");
   const billingMode = readMember(request, "billingMode");
-  const provider = READINESS_PROVIDERS.find((known) => known === readMember(request, "provider"));
+  const provider = requestedProvider(request);
   if (
     provider === undefined ||
     typeof displayLabel !== "string" ||

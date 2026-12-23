@@ -18,6 +18,8 @@ export function SignInCodeForm<AttemptId extends string>(props: {
     code: string;
   }) => Promise<{ readonly status: SignInCodeSubmitStatus }>;
   readonly mismatch: string;
+  /** A provider prompt may have ended without a notice while disconnected. */
+  readonly onNotFound?: () => void;
 }): ReactNode {
   const { scope, attemptId, submit } = props;
   const failureId = useId();
@@ -40,8 +42,17 @@ export function SignInCodeForm<AttemptId extends string>(props: {
     publish("sending");
     void submit({ attemptId, code: takeWriteOnlyValue(field.current) }).then(
       ({ status }) => {
-        if (status === "mismatched") claim.release();
-        publish(status === "mismatched" ? "mismatched" : "sent");
+        if (!claim.isCurrent) return;
+        if (status === "submitted") {
+          publish("sent");
+          return;
+        }
+        claim.release();
+        if (status === "notFound" && props.onNotFound) {
+          props.onNotFound();
+          return;
+        }
+        publish(status === "mismatched" ? "mismatched" : "failed");
       },
       () => {
         claim.release();

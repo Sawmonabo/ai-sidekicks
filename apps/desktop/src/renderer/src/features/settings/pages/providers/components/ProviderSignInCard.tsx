@@ -1,5 +1,4 @@
 import { ACCOUNT_SIGN_IN_UNFINISHED } from "@ai-sidekicks/contracts/account/sign-in";
-import type { ProviderAccountSignInResponse } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import type { ReactNode } from "react";
 
 import { SignInAddress } from "#renderer/features/settings/components/SignInAddress.js";
@@ -16,14 +15,8 @@ import type { ProviderSignInCodeCall, ProviderSignInFlowState } from "../sign-in
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 
 /** Guides a provider sign-in. The account registry reports whether it succeeded. */
-export function ProviderSignInCard(props: {
-  readonly flow: ProviderSignInFlowState;
-  readonly prompt: ProviderSignInCodeRequest | undefined;
-  readonly submit: ProviderSignInCodeCall;
-  readonly onCancel: () => void;
-  readonly onSignInAgain: () => void;
-}): ReactNode {
-  const { flow, onCancel, onSignInAgain } = props;
+export function ProviderSignInCard(props: SignInCardProps): ReactNode {
+  const { flow, onSignInAgain } = props;
   if (flow.kind === "idle" || flow.kind === "starting") {
     return null;
   }
@@ -49,29 +42,25 @@ export function ProviderSignInCard(props: {
       </AnnouncedLine>
     );
   }
-  return (
-    <SignInInProgress
-      key={flow.attempt.attemptId}
-      attempt={flow.attempt}
-      prompt={props.prompt}
-      submit={props.submit}
-      isCanceling={flow.kind === "canceling"}
-      onCancel={onCancel}
-      onSignInAgain={onSignInAgain}
-    />
-  );
+  return <SignInInProgress key={flow.attempt.attemptId} {...props} flow={flow} />;
+}
+
+interface SignInCardProps<Flow extends ProviderSignInFlowState = ProviderSignInFlowState> {
+  readonly flow: Flow;
+  readonly prompt: ProviderSignInCodeRequest | undefined;
+  readonly submit: ProviderSignInCodeCall;
+  readonly onCodeNotFound: (prompt: ProviderSignInCodeRequest) => void;
+  readonly onCancel: () => void;
+  readonly onSignInAgain: () => void;
 }
 
 /** The live card. Its own component so the countdown and the browser hand-off run as hooks. */
-function SignInInProgress(props: {
-  readonly attempt: ProviderAccountSignInResponse;
-  readonly isCanceling: boolean;
-  readonly prompt: ProviderSignInCodeRequest | undefined;
-  readonly submit: ProviderSignInCodeCall;
-  readonly onCancel: () => void;
-  readonly onSignInAgain: () => void;
-}): ReactNode {
-  const { attempt, isCanceling, onCancel, onSignInAgain } = props;
+function SignInInProgress(
+  props: SignInCardProps<Extract<ProviderSignInFlowState, { kind: "live" | "canceling" }>>,
+): ReactNode {
+  const { flow, prompt, onCancel, onSignInAgain } = props;
+  const { attempt, recovery } = flow;
+  const isCanceling = flow.kind === "canceling";
   const timeLeftMilliseconds = useSignInTimeLeft(attempt.expiresAt);
   const { refusal, openSignInPage, isOpening } = useOpenSignInPage({
     attemptId: attempt.attemptId,
@@ -80,6 +69,14 @@ function SignInInProgress(props: {
   });
   return (
     <div className="meridian-accounts__signin">
+      {recovery && (
+        <AnnouncedLine
+          element="p"
+          className="meridian-settings-page__aside"
+          words={recovery === "codeNotSent" ? "Code wasn't sent" : "Sign-in status unknown"}
+          politeness={recovery === "codeNotSent" ? "assertive" : "polite"}
+        />
+      )}
       {attempt.userCode === undefined ? null : (
         <p className="meridian-settings-page__state">
           <WireFigure value={attempt.userCode} />
@@ -87,7 +84,7 @@ function SignInInProgress(props: {
       )}
       {attempt.userCode === undefined || timeLeftMilliseconds === undefined
         ? null
-        : renderTimeLeft(timeLeftMilliseconds, onSignInAgain)}
+        : renderTimeLeft(timeLeftMilliseconds, recovery || isCanceling ? undefined : onSignInAgain)}
       <p className="meridian-settings-page__state">
         <button
           type="button"
@@ -105,11 +102,12 @@ function SignInInProgress(props: {
           <InlineRefusal {...refusal} />
         </p>
       )}
-      {!isCanceling && props.prompt?.attemptId === attempt.attemptId && (
+      {!isCanceling && prompt?.attemptId === attempt.attemptId && (
         <SignInCodeForm
-          scope={props.prompt}
+          scope={prompt}
           attemptId={attempt.attemptId}
           submit={props.submit}
+          onNotFound={() => props.onCodeNotFound(prompt)}
           mismatch="Couldn't finish sign-in · Code belongs to another sign-in"
         />
       )}
@@ -129,7 +127,7 @@ function SignInInProgress(props: {
  * The line under the code: how long it has left, or once it has run out, `Code expired` with
  * `Sign in again`, which is said as it appears; the button beside it is not read out.
  */
-function renderTimeLeft(timeLeftMilliseconds: number, onSignInAgain: () => void): ReactNode {
+function renderTimeLeft(timeLeftMilliseconds: number, onSignInAgain?: () => void): ReactNode {
   if (timeLeftMilliseconds > 0) {
     return (
       <p className="meridian-settings-page__aside">
@@ -144,7 +142,13 @@ function renderTimeLeft(timeLeftMilliseconds: number, onSignInAgain: () => void)
       words={CODE_EXPIRED_SENTENCE}
       politeness="assertive"
     >
-      {CODE_EXPIRED_SENTENCE} · <TryAgainButton word="Sign in again" onPress={onSignInAgain} />
+      {CODE_EXPIRED_SENTENCE}
+      {onSignInAgain && (
+        <>
+          {" · "}
+          <TryAgainButton word="Sign in again" onPress={onSignInAgain} />
+        </>
+      )}
     </AnnouncedLine>
   );
 }

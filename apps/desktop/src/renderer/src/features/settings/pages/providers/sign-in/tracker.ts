@@ -106,7 +106,9 @@ export class ProviderSignInFlowTracker {
           this.#settleEndedFlow(flowAfterSignInCompleted(early, target));
           return;
         }
-        this.#publish({ flow: outcome, prompt: early });
+        const pending = this.#snapshot.flow;
+        const recovery = pending.kind === "starting" ? pending.recovery : undefined;
+        this.#publish({ flow: recovery ? { ...outcome, recovery } : outcome, prompt: early });
       },
       (error: unknown) => {
         claim.settle(() => {
@@ -136,21 +138,40 @@ export class ProviderSignInFlowTracker {
     this.#cancelThen(() => undefined);
   }
 
-  /** Restart an expired sign-in after its cancel has settled. */
+  /** Restart a sign-in after its cancel has settled, unless a late success got there first. */
   public signInAgain(): void {
     const { flow } = this.#snapshot;
     if (flow.kind === "expired") this.start(flow.target);
     if (flow.kind === "live") this.#cancelThen(() => this.start(flow.target));
   }
 
+  /** A lost notification cannot be reconstructed from the account's current health. */
+  public noteSubscriptionReopened(): void {
+    if (this.#isDisposed) return;
+    const { flow } = this.#snapshot;
+    if (this.#previous && !this.#previous.recovery) {
+      this.#previous = { ...this.#previous, recovery: "reopened" };
+    }
+    if ((flow.kind === "starting" || "attempt" in flow) && !flow.recovery) {
+      this.#publish({ flow: { ...flow, recovery: "reopened" } });
+    }
+  }
+
+  /** The service wasn't waiting for this code. Another prompt or the end can still arrive. */
+  public noteCodeNotFound(prompt: ProviderSignInCodeRequest): void {
+    const { flow } = this.#snapshot;
+    if (this.#isDisposed || this.#snapshot.prompt !== prompt || flow.kind !== "live") return;
+    this.#publish({ flow: { ...flow, recovery: "codeNotSent" }, prompt: undefined });
+  }
+
   /** Only the card for the named attempt can draw a code field. */
   public noteCodeRequested(prompt: ProviderSignInCodeRequest): void {
     if (this.#isDisposed) return;
     const { flow } = this.#snapshot;
-    if (
-      ("attempt" in flow && flow.attempt.attemptId === prompt.attemptId) ||
-      this.#previous?.attempt.attemptId === prompt.attemptId
-    ) {
+    if ("attempt" in flow && flow.attempt.attemptId === prompt.attemptId) {
+      this.#publish({ flow: { ...flow, recovery: undefined }, prompt });
+    } else if (this.#previous?.attempt.attemptId === prompt.attemptId) {
+      this.#previous = { ...this.#previous, recovery: undefined };
       this.#publish({ prompt });
     } else if (flow.kind === "starting") {
       this.#holdUntilStart(prompt);
@@ -175,7 +196,9 @@ export class ProviderSignInFlowTracker {
     }
     if (!("attempt" in flow) || flow.attempt.attemptId !== completion.attemptId) return;
     // A pending restart still needs its cancel reply to issue the next start.
-    if (flow.kind !== "canceling") this.#flows.supersedeAll();
+    if (flow.kind !== "canceling" || completion.outcome === "succeeded") {
+      this.#flows.supersedeAll();
+    }
     this.#settleEndedFlow(flowAfterSignInCompleted(completion, flow.target));
   }
 
@@ -204,7 +227,7 @@ export class ProviderSignInFlowTracker {
     if (this.#isDisposed || flow.kind !== "live") return;
     const { target, attempt } = flow;
     const round = this.#flows.currentClaim(this, PROVIDER_SIGN_IN_FLOW_KEY);
-    this.#publish({ flow: { kind: "canceling", target, attempt } });
+    this.#publish({ flow: { ...flow, kind: "canceling" } });
     void this.#options.cancelProviderSignIn(attempt).then(
       () => {
         round.settle(() => {
@@ -220,7 +243,7 @@ export class ProviderSignInFlowTracker {
           if (this.#snapshot.flow.kind !== "canceling") return;
           const refusal = coerceToRefusal(error, "provider-account-sign-in", "cancel-failed");
           this.#publish({
-            flow,
+            flow: { ...flow, recovery: this.#snapshot.flow.recovery },
             refusalByTarget: new Map(this.#snapshot.refusalByTarget).set(
               signInTargetKey(target),
               refusal,

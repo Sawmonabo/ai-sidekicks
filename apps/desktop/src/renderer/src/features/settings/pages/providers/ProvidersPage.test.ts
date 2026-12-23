@@ -28,6 +28,7 @@ import {
   PROVIDER_SIGN_IN_ATTEMPT,
 } from "./account-plane-bridge.test-support.js";
 import type { ReadAccountList } from "./account-readout.js";
+import type { ProviderSignInCodeCall } from "./sign-in/flow.js";
 
 afterEach(() => {
   cleanup();
@@ -54,7 +55,10 @@ describe("ProvidersPage", () => {
 
   it("disables only the control that started the current sign-in", async () => {
     const signIns = new Emitter<ProviderSignInCodeRequest | ProviderSignInCompletion>("sign-in");
-    const submitSignInCode = vi.fn(async () => ({ status: "submitted" as const }));
+    const submitSignInCode = vi
+      .fn<ProviderSignInCodeCall>()
+      .mockResolvedValueOnce({ status: "submitted" })
+      .mockResolvedValueOnce({ status: "notFound" });
     const { container } = mountAccountsPage({
       registry: { ...ACCOUNT_REGISTRY, signIns },
       operations: { ...accountPlaneCalls({ signIn: PROVIDER_SIGN_IN_ATTEMPT }), submitSignInCode },
@@ -88,6 +92,19 @@ describe("ProvidersPage", () => {
     expect(submitSignInCode).toHaveBeenCalledWith({ attemptId, code: "pasted-code" });
     expect(input.value).toBe("");
     expect(screen.queryByLabelText(prompt)).toBeNull();
+
+    // The service may stop waiting between a fresh prompt and the person's reply.
+    act(() => signIns.emit({ kind: "signInCodeRequested", attemptId }));
+    fireEvent.change(screen.getByLabelText(prompt), { target: { value: "another-code" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
+      await crossMacrotaskBoundary();
+    });
+    expect(screen.queryByLabelText(prompt)).toBeNull();
+    expect(screen.getByText("Code wasn't sent")).not.toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Sign in again" }).disabled).toBe(
+      false,
+    );
   });
 
   // An expired code is a dead end unless the card offers the way back: ending the old flow and

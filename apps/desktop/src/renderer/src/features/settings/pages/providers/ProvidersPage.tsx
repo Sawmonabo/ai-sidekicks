@@ -99,6 +99,8 @@ export function ProvidersPage(props: {
       signIns?.subscribe((event) => {
         if (event.kind === "signInCompleted") {
           providerSignInFlowTracker.noteSignInCompleted(event);
+        } else if (event.kind === "reopened") {
+          providerSignInFlowTracker.noteSubscriptionReopened();
         } else {
           providerSignInFlowTracker.noteCodeRequested(event);
         }
@@ -172,21 +174,35 @@ export function ProvidersPage(props: {
         : !account.isDefault;
     if (shouldMove) setAsDefault(account.accountId);
   };
-  const renderSignIn = (target: ProviderAccountSignInRequest): ReactNode => {
+  const renderSignIn = (target: ProviderAccountSignInRequest, offered = true): ReactNode => {
     const key = signInTargetKey(target);
+    const ownsFlow = "target" in signIn.flow && signInTargetKey(signIn.flow.target) === key;
+    // A renewal may fail to identify the account after publishing an authenticated reading.
+    if (!offered && !ownsFlow) return null;
+    const canRestart =
+      ownsFlow && signIn.flow.kind === "live" && signIn.flow.recovery !== undefined;
     return (
       <>
         <ProviderSignInButton
           isSigningIn={runningSignInKey(signIn) === key}
+          canRestart={canRestart}
           isReplaced={signIn.replaced.has(key)}
           refusal={signIn.refusalByTarget.get(key)}
-          onPress={() => providerSignInFlowTracker.start(target)}
+          onPress={() =>
+            canRestart
+              ? providerSignInFlowTracker.signInAgain()
+              : providerSignInFlowTracker.start(target)
+          }
         />
-        {"target" in signIn.flow && signInTargetKey(signIn.flow.target) === key && (
+        {ownsFlow && (
           <ProviderSignInCard
             flow={signIn.flow}
             prompt={signIn.prompt}
             submit={operations.submitSignInCode}
+            onCodeNotFound={(prompt) => {
+              providerSignInFlowTracker.noteCodeNotFound(prompt);
+              requestRegistryRead();
+            }}
             onCancel={() => providerSignInFlowTracker.cancel()}
             onSignInAgain={() => providerSignInFlowTracker.signInAgain()}
           />
@@ -236,8 +252,7 @@ export function ProvidersPage(props: {
           secretsPlace={registry.secretsPlace}
           onSettled={requestRegistryRead}
         />
-        {(remedy === "signIn" || runningSignInKey(signIn) === signInTargetKey({ accountId })) &&
-          renderSignIn({ accountId })}
+        {renderSignIn({ accountId }, remedy === "signIn")}
         <AccountActions
           account={account}
           accounts={registry.accounts}

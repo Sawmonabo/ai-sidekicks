@@ -32,28 +32,32 @@ import type { ProviderSignInCompletion } from "#renderer/services/provider-accou
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 
 /** A live sign-in, owned by the control that started it. */
-export interface ProviderSignInStartOutcome {
+export interface ProviderSignInStartOutcome extends PendingSignIn {
   readonly kind: "live";
-  readonly target: ProviderAccountSignInRequest;
   readonly attempt: ProviderAccountSignInResponse;
 }
 
 /** The browser handoff is held only while this window's sign-in is open. */
 export type ProviderSignInFlowState =
   | { readonly kind: "idle" }
-  | { readonly kind: "starting"; readonly target: ProviderAccountSignInRequest }
+  | (PendingSignIn & { readonly kind: "starting" })
   | ProviderSignInStartOutcome
-  | {
+  | (PendingSignIn & {
       readonly kind: "canceling";
-      readonly target: ProviderAccountSignInRequest;
       readonly attempt: ProviderAccountSignInResponse;
-    }
+    })
   | { readonly kind: "expired"; readonly target: ProviderAccountSignInRequest }
   | {
       readonly kind: "unfinished";
       readonly target: ProviderAccountSignInRequest;
       readonly failureReason: string | undefined;
     };
+
+/** When an attempt might have ended without a notice, keep listening and offer a restart. */
+interface PendingSignIn {
+  readonly target: ProviderAccountSignInRequest;
+  readonly recovery?: "reopened" | "codeNotSent" | undefined;
+}
 
 /** The state a flow starts in and returns to. */
 export const IDLE_PROVIDER_SIGN_IN_FLOW: ProviderSignInFlowState = { kind: "idle" };

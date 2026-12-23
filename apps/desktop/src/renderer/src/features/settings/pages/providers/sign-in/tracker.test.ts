@@ -100,16 +100,20 @@ describe("ProviderSignInFlowTracker", () => {
     expect(tracker.snapshot().refusalByTarget.has(WAITING_ACCOUNT_ID)).toBe(false);
   });
 
-  it("clears the flow when the registry reports the attempt finished", async () => {
-    // The second thing that ends a flow: `provider.account.subscribe` carries `signInCompleted`
-    // correlated on the attempt id, which is evidence the process stopped, so a tracker still
-    // holding an attempt is released by the registry.
-    const { tracker, onFlowSettled } = trackerOverServedCalls();
+  it("accepts a late success after reconnect even while a restart is canceling", async () => {
+    const { tracker, calls, onFlowSettled } = trackerOverServedCalls();
 
     tracker.start({ accountId: RUNNING_ACCOUNT_ID });
     await crossMacrotaskBoundary();
+    tracker.noteSubscriptionReopened();
+    expect(tracker.snapshot().flow).toMatchObject({ kind: "live", recovery: "reopened" });
+    expect(onFlowSettled).not.toHaveBeenCalled();
+    tracker.signInAgain();
     tracker.noteSignInCompleted(completionOf(PROVIDER_SIGN_IN_ATTEMPT.attemptId, "succeeded"));
+    await crossMacrotaskBoundary();
 
+    expect(calls.cancelSignIn).toHaveBeenCalledTimes(1);
+    expect(calls.signIn).toHaveBeenCalledTimes(1);
     expect(tracker.snapshot().flow.kind).toBe("idle");
     expect(onFlowSettled).toHaveBeenCalledTimes(1);
     tracker.start({ accountId: WAITING_ACCOUNT_ID });

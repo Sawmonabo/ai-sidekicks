@@ -214,7 +214,11 @@ function createAccountRegistry(
         onFrame: (frame) => {
           deliveries.deliver(frame as ProviderAccountNotification);
         },
-        onReopened: onChange,
+        onReopened: () => {
+          // A registry snapshot cannot replay a missed prompt or completion.
+          deliveries.signIns.emit({ kind: "reopened" });
+          onChange();
+        },
       }),
   });
   return { registryRead, fold, deliveries };
