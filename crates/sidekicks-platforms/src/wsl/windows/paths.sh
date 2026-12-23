@@ -19,6 +19,32 @@ check_private() {
         exit 1
     }
 }
+# The login home can already contain a standalone Linux installation. Only an explicit
+# Windows ownership marker can select that location. Never choose between two claims.
+resolve_profile() {
+    login=${1:-$HOME}
+    home=$login
+    if [ -z "$1" ]; then
+        check_directory "$login"
+        shared=$login/$2/.windows-owner
+        separate=$login$4/$2/.windows-owner
+        # A second erase can find the recorded home without its ownership marker.
+        if [ -e "$shared" ] || [ -L "$shared" ] ||
+            { [ "$5" = remove ] && [ "$3" = "$login" ]; }; then
+            if [ -e "$separate" ] || [ -L "$separate" ]; then
+                echo "Two Windows installations claim this distribution."
+                exit 1
+            fi
+        else
+            home=$login$4
+        fi
+    fi
+    if [ -n "$3" ] && [ "$home" != "$3" ]; then
+        echo "The WSL installation changed homes."
+        exit 1
+    fi
+    data=$home/$2
+}
 # A retry after erasure can find only the folders deliberately kept. Do not adopt
 # another service's data by adding a Windows ownership marker to it.
 only_preserved_folders() {
@@ -49,14 +75,14 @@ describe_profile() {
             if [ -e "$loader" ]; then library=musl; fi
         done
     fi
-    printf '%s\0%s\0%s\0%s\0%s\0' "$home" "$uid" "$gid" "$library" "$mounted"
+    printf '%s\0%s\0%s\0%s\0%s\0' "$home" "$uid" "$gid" "$library" "$1"
 }
 # Refuse even a bind mount of the same filesystem before descending into a tree.
 check_no_mounts() {
     # Linux escapes spaces in mountinfo. Profile paths cannot contain control bytes or backslashes.
     escaped=$(printf '%s' "$1" | sed 's/ /\\040/g')
     found=no
-    while read -r number parent device root point rest; do
+    while read -r _ _ _ _ point _; do
         found=yes
         case "$point" in
             "$escaped"|"$escaped"/*) echo "A filesystem is still mounted in $1."; exit 1 ;;
@@ -71,12 +97,18 @@ owned_runtime() {
     [ "${#digest}" = 64 ] && [ -f "$1/.bundle-digest" ] &&
         [ ! -L "$1/.bundle-digest" ] && [ "$(cat "$1/.bundle-digest")" = "$digest" ]
 }
+owns_command() {
+    [ -L "$1" ] || return 1
+    target=$(readlink "$1") || exit 1
+    folder=${target%/bin/sidekicks}
+    [ "$target" != "$folder" ] && [ ! -L "$folder" ] && owned_runtime "$folder"
+}
 prune_runtimes() {
     check_private "$runtime"
     check_no_mounts "$runtime"
     for older in "$runtime"/sha256-*; do
         [ "$older" != "$1" ] && [ "$older" != "$2" ] || continue
-        [ -d "$older" ] && [ ! -L "$older" ] && owned_runtime "$older" || continue
+        if [ ! -d "$older" ] || [ -L "$older" ] || ! owned_runtime "$older"; then continue; fi
         check_directory "$older/bin"
         rm -f "$older/bin/sidekicks" "$older/bin/sidekicks-daemon" \
             "$older/bin/libgcc_s.so.1" "$older/bin/libpdfium.so" "$older/bin/pdfium-notices.txt" \

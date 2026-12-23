@@ -1,13 +1,14 @@
 //! Whether a standalone Codex keeps itself current: its installer writes the build it follows into
 //! `auto-update-version` only for an install of the latest release and removes the file for a
 //! pinned one.
-use futures::future::BoxFuture;
-use sidekicks_provider::driver::install_table::ProviderInstallKind;
-use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 
 use std::io;
 use std::path::Path;
 
+use futures::future::BoxFuture;
+use sidekicks_provider::driver::install_table::ProviderInstallKind;
+use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
+use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::missing_entry::MissingEntry;
 
 // The standalone install's marker file, under the Codex home.
@@ -41,10 +42,8 @@ pub(crate) fn read_update(
 ) -> BoxFuture<'_, std::io::Result<UpdatePolicy>> {
     Box::pin(async move {
         let (home, _) = crate::service::home::personal_home(source.login, source.home);
-        let kind = if source
-            .path
-            .starts_with(home.join("packages/standalone/releases"))
-        {
+        let releases = resolve_real_location(&home.join("packages/standalone/releases")).await?;
+        let kind = if source.path.starts_with(releases) {
             if read_codex_self_update(&home)
                 .await?
                 .auto_update_version

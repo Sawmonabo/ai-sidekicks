@@ -223,6 +223,15 @@ impl fmt::Debug for GuestHome {
 }
 
 impl GuestHome {
+    /// Resolves links in Linux before using a personal profile. The private Windows mount
+    /// sits inside the distribution's data folder.
+    pub async fn is_managed_profile(&self, spawner: &Spawner, folder: &Path) -> io::Result<bool> {
+        let request = Request::IsManagedProfile {
+            folder: folder.to_owned(),
+        };
+        wsl::request(spawner, &self.place, &request).await
+    }
+
     /// Checks this distribution's local and mounted account folders before using a shared
     /// sign-in. An unfinished or removed account need not have a local folder or registry row.
     pub async fn check_account_home(

@@ -5,6 +5,7 @@ import type {
 } from "@ai-sidekicks/contracts/plugin";
 
 import { quantity } from "#renderer/lib/wire/figures.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 
 /** A successful removal has no row. A refused change still warrants a fresh installed list. */
@@ -14,6 +15,9 @@ export type PluginChangeReply = DaemonReply<PluginSummary | undefined>;
 export interface PluginSubmission {
   readonly pending: boolean;
   readonly checking: boolean;
+  readonly refusal: ExtendedRefusal | undefined;
+  /** Report failures at the form until it closes or its page leaves the window. */
+  readonly registerQuestion: (id: string) => () => void;
   /** True only when this press was admitted and the provider confirmed the change. */
   readonly submit: (send: () => Promise<PluginChangeReply>) => Promise<boolean>;
 }
@@ -24,43 +28,27 @@ export interface ListedPlugin extends PluginSummary {
   readonly carries?: PluginCatalogEntry["carries"];
 }
 
-/** Match by the provider's id. Installed state is authoritative even after the catalog was read. */
-export function listedPlugins(
-  catalog: readonly PluginCatalogEntry[],
-  installed: readonly PluginSummary[] | undefined,
-  changes: ReadonlyMap<string, PluginSummary | undefined>,
-): readonly ListedPlugin[] {
-  const inventory = installed ?? catalog.filter((plugin) => plugin.installed);
-  const remaining = new Map<string, PluginSummary>(inventory.map((entry) => [entry.id, entry]));
-  for (const [id, plugin] of changes) {
-    if (plugin) remaining.set(id, plugin);
-    else remaining.delete(id);
-  }
-  const rows = new Map<string, ListedPlugin>();
-  for (const entry of catalog) {
-    if (rows.has(entry.id)) continue;
-    const current = remaining.get(entry.id);
-    if (current) {
-      remaining.delete(entry.id);
-      rows.set(entry.id, {
-        ...current,
-        section: entry.section,
-        carries: entry.carries,
-        description: current.description || entry.description,
-      });
-    } else if (!entry.installed) {
-      rows.set(entry.id, entry);
-    } else {
-      const { loadError: _error, ...available } = entry;
-      rows.set(entry.id, { ...available, installed: false });
-    }
-  }
-  for (const plugin of remaining.values()) rows.set(plugin.id, { ...plugin, section: "catalog" });
-  return [...rows.values()];
+/** A terminal refresh wins over installation flags in older catalog pages. */
+export function listedPlugin(
+  entry: PluginCatalogEntry,
+  installed: ReadonlyMap<string, PluginSummary> | undefined,
+): ListedPlugin {
+  if (!installed) return entry;
+  const current = installed.get(entry.id);
+  if (current)
+    return {
+      ...current,
+      section: entry.section,
+      carries: entry.carries,
+      description: current.description || entry.description,
+    };
+  if (!entry.installed) return entry;
+  const { loadError: _error, ...available } = entry;
+  return { ...available, installed: false };
 }
 
 /** The counts a row carries even while closed. A provider may supply none. */
-export function carriedCounts({ carries }: ListedPlugin): string {
+export function carriedCounts(carries: ListedPlugin["carries"]): string {
   if (!carries) return "";
   return [
     carries.agents && quantity(carries.agents, "sidekick"),

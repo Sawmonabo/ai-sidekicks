@@ -27,6 +27,7 @@ export function AddMarketplace({
   const [folder, setFolder] = useState<PickedFolder>();
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
+  const canAdd = provider !== undefined && !pending && (folder !== undefined || hasAddress);
   const confirmation = useInlineConfirm(() => {
     if (!pending) onCancel();
   });
@@ -45,7 +46,7 @@ export function AddMarketplace({
   }
 
   async function add(): Promise<void> {
-    if (!provider || pending || (!folder && !hasAddress)) return;
+    if (!canAdd) return;
     setPending(true);
     setFailure(undefined);
     setHasAddress(false);
@@ -67,83 +68,89 @@ export function AddMarketplace({
         Sidekicks.
       </p>
       <form
-        className="meridian-plugins__actions"
+        className="meridian-plugins__form"
         aria-label="Add a marketplace"
         onSubmit={(event) => {
           event.preventDefault();
           void add();
         }}
       >
-        <select
-          aria-label="Provider"
-          className="meridian-form__input"
-          value={provider}
-          disabled={pending}
-          onChange={(event) => {
-            setFailure(undefined);
-            setProvider(
-              sections.find((option) => option.provider === event.currentTarget.value)?.provider,
-            );
-          }}
-        >
-          {sections.map(({ provider, name }) => (
-            <option key={provider} value={provider}>
-              {name}
-            </option>
-          ))}
-        </select>
-        {folder ? (
-          <>
-            <span>{folder.name}</span>
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              disabled={pending}
-              onClick={() => {
-                setFolder(undefined);
-                setFailure(undefined);
-              }}
-            >
-              Use a repository
-            </button>
-          </>
-        ) : (
-          <input
-            className="meridian-form__input meridian-form__input--wire meridian-plugins__address"
-            type="text"
-            aria-label="Repository address"
-            placeholder="Repository address"
-            ref={address}
-            autoComplete="off"
-            spellCheck={false}
+        <div className="meridian-plugins__actions">
+          <select
+            aria-label="Provider"
+            className="meridian-form__input"
+            value={provider}
             disabled={pending}
-            required
-            onChange={(event) => setHasAddress(event.currentTarget.value.trim() !== "")}
-          />
-        )}
-        <button
-          type="button"
-          className="meridian-link-button"
-          disabled={pending}
-          onClick={() => void chooseFolder()}
-        >
-          {folder ? "Change folder" : "Choose folder"}
-        </button>
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          disabled={pending}
-          onClick={onCancel}
-        >
-          Cancel
-        </button>
-        <button
-          type="submit"
-          className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
-          disabled={pending || !provider || (!folder && !hasAddress)}
-        >
-          Add
-        </button>
+            onChange={(event) => {
+              setFailure(undefined);
+              setProvider(
+                sections.find((option) => option.provider === event.currentTarget.value)?.provider,
+              );
+            }}
+          >
+            {sections.map(({ provider, name }) => (
+              <option key={provider} value={provider}>
+                {name}
+              </option>
+            ))}
+          </select>
+          {folder ? (
+            <>
+              <code className="meridian-plugins__address">{folder.name}</code>
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                disabled={pending}
+                onClick={() => {
+                  setFolder(undefined);
+                  setFailure(undefined);
+                }}
+              >
+                Use a repository
+              </button>
+            </>
+          ) : (
+            <input
+              className="meridian-form__input meridian-form__input--wire meridian-plugins__address"
+              type="text"
+              aria-label="Repository address"
+              placeholder="Repository address"
+              ref={address}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={pending}
+              required
+              onChange={(event) => setHasAddress(event.currentTarget.value.trim() !== "")}
+            />
+          )}
+          <button
+            type="button"
+            className="meridian-link-button"
+            disabled={pending}
+            onClick={() => void chooseFolder()}
+          >
+            {folder ? "Change folder" : "Choose folder"}
+          </button>
+        </div>
+        <div className="meridian-plugins__actions">
+          <button
+            type="button"
+            className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
+            disabled={pending}
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className={`meridian-action-button meridian-action-button--compact ${
+              canAdd ? "meridian-accent-fill" : "meridian-action-button--raised"
+            }`}
+            disabled={!canAdd}
+          >
+            Add
+          </button>
+        </div>
       </form>
       {failure && <PluginRefusal refusal={failure} />}
     </div>

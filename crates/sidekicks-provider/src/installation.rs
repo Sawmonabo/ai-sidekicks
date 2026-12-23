@@ -35,7 +35,9 @@ mod kind;
 pub use kind::{ReadUpdate, UpdatePolicy, UpdateReading, UpdateSource};
 mod places;
 mod watch;
-pub use command::{CheckedBuild, InstallOutcome, read_build, run_installer};
+pub use command::{
+    CheckedBuild, InstallOutcome, installation_environment, read_build, run_installer,
+};
 pub use places::{command_override, import_places, preferred_distribution, same_place};
 pub use watch::CommandWatch;
 
@@ -289,15 +291,14 @@ pub fn read_update(
     }).optional()
 }
 
-/// Returns true only when both command and marker identify builds in increasing semver order.
-pub fn is_newer(current: &ProviderVersion, candidate: &ProviderVersion) -> bool {
-    match (
-        semver::Version::parse(current.as_str()),
-        semver::Version::parse(candidate.as_str()),
-    ) {
-        (Ok(current), Ok(candidate)) => candidate.cmp_precedence(&current).is_gt(),
-        _ => false,
-    }
+/// Compares release precedence, failing if either build cannot be compared as a semver version.
+pub fn is_newer(
+    current: &ProviderVersion,
+    candidate: &ProviderVersion,
+) -> Result<bool, semver::Error> {
+    let current = semver::Version::parse(current.as_str())?;
+    let candidate = semver::Version::parse(candidate.as_str())?;
+    Ok(candidate.cmp_precedence(&current).is_gt())
 }
 
 /// The write that removes `provider`'s reading in `place`, a WSL distribution that is gone; a place

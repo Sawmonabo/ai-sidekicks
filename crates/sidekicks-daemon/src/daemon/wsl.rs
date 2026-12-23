@@ -52,11 +52,7 @@ pub(crate) fn run() -> ExitCode {
 
 fn start(serving: &mut bool) -> io::Result<()> {
     let folders = wsl::runtime_folders()?;
-    let home = folders
-        .data
-        .parent()
-        .ok_or_else(|| io::Error::other("no WSL home"))?
-        .to_owned();
+    let home = folders.login.clone();
     let instance = if isolated(&home) {
         DaemonInstance::isolated(&home)?
     } else {

@@ -263,6 +263,7 @@ fn start_and_run(start: &ServiceStart) -> Result<ExitCode, ServiceStartError> {
         folder: data_folder.clone(),
         source,
     };
+    sidekicks_platforms::wsl::check_native_storage(&data_folder).map_err(folder_error)?;
     if matches!(start, ServiceStart::Isolated(_)) {
         check_isolated_data_folder(&data_folder).map_err(folder_error)?;
     }

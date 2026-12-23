@@ -14,12 +14,20 @@ use crate::provider::account::record::ProviderAccountId;
 use crate::provider::declaration::ProviderValueText;
 use crate::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use crate::provider::id::ProviderId;
-use crate::typescript::{Definition, TypeScriptModule};
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
-use crate::wire::integer::SafeInt;
+use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::record::Record;
 use crate::wire::text::{BoundedText, FreeFormText, NonEmptyText};
 use crate::wire::{NullableSchema, True, nullable};
+
+ts_constants! {
+    /// The largest page a catalog read can request, also used when the caller omits the limit.
+    pub const PLUGIN_CATALOG_PAGE_LIMIT_MAX: usize = 100;
+}
+
+/// The number of catalog rows to read, starting at the requested offset.
+pub type PluginCatalogLimit = BoundedInt<1, { count_bound(PLUGIN_CATALOG_PAGE_LIMIT_MAX) }>;
 
 /// A token in a provider's own plugin vocabulary: a plugin id, a name, a marketplace.
 pub type PluginToken = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
@@ -108,20 +116,32 @@ plugin_summary! {
     PluginCatalogEntry {
         /// Where it appears in the provider's catalog.
         pub section: PluginSection,
-        /// What it carries.
-        pub carries: PluginCarriedCounts,
+        /// Counts when available in the catalog. Otherwise, read the items with `plugin.read`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "PluginCarriedCounts")]
+        pub carries: Option<PluginCarriedCounts>,
     }
 }
 
-/// `plugin.catalog.list`: one provider's catalog, filtered by `query` as the person types. The
-/// daemon filters, so a provider's own command needs no query. The catalog is read once per
-/// opening of the view and held only while it is open.
+/// `plugin.catalog.list` filters the provider's entire catalog before selecting a page.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginCatalogListRequest {
     /// The provider.
     pub provider: ProviderId,
+    /// Ask for a fresh remote catalog on an explicit refresh of the first page.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub force_refetch: Option<True>,
     /// The typed filter.
     #[serde(
         default,
@@ -130,17 +150,25 @@ pub struct PluginCatalogListRequest {
     )]
     #[schemars(with = "BoundedText<0, PROVIDER_WIRE_TOKEN_MAX_LEN>")]
     pub query: Option<BoundedText<0, PROVIDER_WIRE_TOKEN_MAX_LEN>>,
-    /// Where the page starts.
+    /// How many matching plugins to skip. Defaults to zero.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "PluginToken")]
-    pub cursor: Option<PluginToken>,
+    #[schemars(with = "SafeInt<0>")]
+    pub offset: Option<SafeInt<0>>,
+    /// The maximum number of matching plugins to return.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PluginCatalogLimit")]
+    pub limit: Option<PluginCatalogLimit>,
 }
 
-/// A page of the catalog; `nextCursor` is present while more remain.
+/// A page in section order, with counts for positioning an arbitrary page in the filtered list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -149,14 +177,21 @@ pub struct PluginCatalogListResponse {
     pub plugins: Vec<PluginCatalogEntry>,
     /// The provider's marketplaces, even when no rows match the query.
     pub marketplaces: Vec<PluginMarketplace>,
-    /// Where the next page starts.
+    /// Matches across all sections, including those outside this page.
+    pub total: SafeInt<0>,
+    /// Matches in Workspace, after the regular catalog.
+    pub workspace_total: SafeInt<0>,
+    /// Matches in Shared with me, after Workspace.
+    pub shared_with_me_total: SafeInt<0>,
+    /// Installed ids in the unfiltered catalog, so the first page can distinguish installations
+    /// missing from the catalog from those on later pages. Omitted at nonzero offsets.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "PluginToken")]
-    pub next_cursor: Option<PluginToken>,
+    #[schemars(with = "Vec<PluginToken>")]
+    pub catalog_ids: Option<Vec<PluginToken>>,
 }
 
 /// One plugin, named by its provider and that provider's id for it: what `plugin.read` and
@@ -601,6 +636,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PluginApp>(),
         Definition::read::<PluginAppListResponse>(),
     ],
-    constants: &[],
+    constants: TS_CONSTANTS,
     method_tables: &[&PLUGIN_METHOD_DESCRIPTORS],
 };

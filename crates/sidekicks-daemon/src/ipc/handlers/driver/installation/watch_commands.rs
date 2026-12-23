@@ -98,7 +98,7 @@ impl Installations {
             .providers
             .descriptor(&key.0)
             .map_err(io::Error::other)?;
-        let environment = self.environment(descriptor);
+        let environment = self.environment(descriptor).await?;
         let mut watcher = CommandWatch::start(
             descriptor,
             &self.home,
@@ -144,8 +144,7 @@ impl Installations {
             if Some(&target) == current.target.as_ref() {
                 return Ok(());
             }
-            let login = Arc::clone(&self.environment.borrow());
-            read_build(&self.spawner, build, descriptor, &self.home, &login)
+            read_build(&self.spawner, build, descriptor, &self.home)
                 .await
                 .map(Some)
         } else if current.target.is_some() {

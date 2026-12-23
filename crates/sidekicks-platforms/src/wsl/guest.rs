@@ -57,7 +57,7 @@ pub fn is_isolated_home(home: &Path) -> bool {
 }
 
 /// The CLI can identify the guest even after the stopped host has unmounted its data.
-pub(super) fn runtime_data(executable: &Path) -> Option<&Path> {
+pub(crate) fn runtime_data(executable: &Path) -> Option<&Path> {
     executable
         .ancestors()
         .nth(3)
@@ -66,8 +66,7 @@ pub(super) fn runtime_data(executable: &Path) -> Option<&Path> {
         .filter(|folder| folder.ends_with(DAEMON_DATA_FOLDER_NAME))
 }
 
-/// Identifies the guest data folder by the running binary's immutable runtime path. A
-/// distribution's ordinary or isolated home is the parent of this folder.
+/// Identifies the guest data folder by the running binary's immutable runtime path.
 pub fn runtime_folders() -> io::Result<GuestFolders> {
     if !cfg!(target_os = "linux") || std::env::var_os("WSL_DISTRO_NAME").is_none() {
         return Err(io::Error::other(
@@ -77,6 +76,10 @@ pub fn runtime_folders() -> io::Result<GuestFolders> {
     let executable = std::env::current_exe()?;
     let data = runtime_data(&executable)
         .ok_or_else(|| invalid_data("the WSL server is outside its runtime"))?;
+    let home = data
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| invalid_data("no WSL service home"))?;
     let mounted_data = data.join(MOUNT_FOLDER);
     if real_path(&mounted_data)? != mounted_data || !mounted_data.is_dir() {
         return Err(invalid_data(
@@ -95,6 +98,7 @@ pub fn runtime_folders() -> io::Result<GuestFolders> {
         }
     }
     Ok(GuestFolders {
+        login: super::login_home(home).into(),
         data: data.to_owned(),
         mounted_data,
     })

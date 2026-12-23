@@ -44,6 +44,15 @@ pub const RUN_FOLDER_FILE_MODE: u32 = 0o600;
 /// The run folder of this process's user, from its home folder and environment. Fails with
 /// `NotFound` when no home folder is known.
 pub fn daemon_run_folder() -> io::Result<DaemonRunFolder> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WSL_DISTRO_NAME").is_some()
+        && let Some(folder) = crate::wsl::runtime_data(&std::env::current_exe()?)
+            .and_then(crate::wsl::guest_run_folder)
+    {
+        let folder = PathBuf::from(folder);
+        let socket = folder.join(SOCKET_FILE_NAME);
+        return Ok(DaemonRunFolder::with_socket(folder, socket));
+    }
     let home = std::env::home_dir().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "this account has no home folder")
     })?;

@@ -1,5 +1,7 @@
 //! One job owns the command in a place. A reconnect joins its current progress.
 
+use std::sync::Arc;
+
 use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
@@ -8,7 +10,7 @@ use sidekicks_contracts::provider::install::{
     ProviderInstallProgress, ProviderInstallStart, ProviderInstallStop, ProviderInstallSubscribe,
     ProviderInstallUpdateProgress, ProviderInstallUpdateStart, ProviderInstallUpdateSubscribe,
 };
-use sidekicks_contracts::provider::settings::{ProviderPlaceRequest, ProviderVersion};
+use sidekicks_contracts::provider::settings::ProviderPlaceRequest;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -18,10 +20,10 @@ use sidekicks_ipc::stream::latest_value::watch_changes;
 use sidekicks_provider::installation::{read_update, record_update};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use std::sync::Arc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::jobs::UpdateRequest;
 use super::{DriverMethodReadError, Installations, Key};
 
 fn progress<T: Clone + Send + Sync + 'static>(
@@ -95,7 +97,7 @@ impl Installations {
                                 RefusalCode::ProviderNotInstalled,
                             )
                         })?;
-                    updates.launch(key, Some(installed))?;
+                    updates.launch(key, Some(UpdateRequest::Manual(installed)))?;
                     Ok(EmptyPayload {})
                 }
                 .boxed()
@@ -172,7 +174,7 @@ impl Installations {
     pub(super) fn launch(
         self: &Arc<Self>,
         key: Key,
-        update: Option<ProviderVersion>,
+        update: Option<UpdateRequest>,
     ) -> Result<(), HandlerError> {
         let lookup = self.lookup(&key)?.ok_or_else(|| {
             DomainError::new(
@@ -201,9 +203,9 @@ impl Installations {
         }
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let outcome = if let Some(original) = update {
+            let outcome = if let Some(request) = update {
                 let Some(outcome) = stop
-                    .run_until_cancelled(service.update(&key, lookup, original))
+                    .run_until_cancelled(service.update(&key, lookup, request))
                     .await
                 else {
                     return;

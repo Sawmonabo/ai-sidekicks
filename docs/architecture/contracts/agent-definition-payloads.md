@@ -366,18 +366,23 @@ interface PluginSummary {
 }
 interface PluginCatalogListRequest {
   provider: ProviderId;
+  forceRefetch?: true; // a manual refresh of the first page
   query?: string;
-  cursor?: string;
+  offset?: number;
+  limit?: number;
 }
 interface PluginCatalogListResponse {
   plugins: Array<
     PluginSummary & {
       section: "catalog" | "workspace" | "sharedWithMe";
-      carries: { agents: number; skills: number; mcpServers: number; hooks: number };
+      carries?: { agents: number; skills: number; mcpServers: number; hooks: number };
     }
   >;
   marketplaces: Array<{ name: string; removable: boolean }>;
-  nextCursor?: string;
+  total: number;
+  workspaceTotal: number;
+  sharedWithMeTotal: number;
+  catalogIds?: string[]; // installed entries in the full listing, returned with the first page
 }
 interface PluginRef {
   provider: ProviderId;

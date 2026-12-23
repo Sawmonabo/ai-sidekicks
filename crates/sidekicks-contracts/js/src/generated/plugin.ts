@@ -6,6 +6,9 @@
 import type { ProviderAccountId } from "./provider/account/record.js";
 import type { ProviderId } from "./provider/id.js";
 
+/** The largest page a catalog read can request, also used when the caller omits the limit. */
+export const PLUGIN_CATALOG_PAGE_LIMIT_MAX = 100 as const;
+
 /**
  * Where a provider lists the plugin, independently of the marketplace's display name.
  */
@@ -157,14 +160,12 @@ export interface PluginCatalogEntry {
    */
   section: PluginSection;
   /**
-   * What it carries.
+   * Counts when available in the catalog. Otherwise, read the items with `plugin.read`.
    */
-  carries: PluginCarriedCounts;
+  carries?: PluginCarriedCounts;
 }
 /**
- * `plugin.catalog.list`: one provider's catalog, filtered by `query` as the person types. The
- * daemon filters, so a provider's own command needs no query. The catalog is read once per
- * opening of the view and held only while it is open.
+ * `plugin.catalog.list` filters the provider's entire catalog before selecting a page.
  */
 export interface PluginCatalogListRequest {
   /**
@@ -172,16 +173,24 @@ export interface PluginCatalogListRequest {
    */
   provider: ProviderId;
   /**
+   * Ask for a fresh remote catalog on an explicit refresh of the first page.
+   */
+  forceRefetch?: true;
+  /**
    * The typed filter.
    */
   query?: string;
   /**
-   * Where the page starts.
+   * How many matching plugins to skip. Defaults to zero.
    */
-  cursor?: string;
+  offset?: number;
+  /**
+   * The maximum number of matching plugins to return.
+   */
+  limit?: number;
 }
 /**
- * A page of the catalog; `nextCursor` is present while more remain.
+ * A page in section order, with counts for positioning an arbitrary page in the filtered list.
  */
 export interface PluginCatalogListResponse {
   /**
@@ -193,9 +202,22 @@ export interface PluginCatalogListResponse {
    */
   marketplaces: PluginMarketplace[];
   /**
-   * Where the next page starts.
+   * Matches across all sections, including those outside this page.
    */
-  nextCursor?: string;
+  total: number;
+  /**
+   * Matches in Workspace, after the regular catalog.
+   */
+  workspaceTotal: number;
+  /**
+   * Matches in Shared with me, after Workspace.
+   */
+  sharedWithMeTotal: number;
+  /**
+   * Installed ids in the unfiltered catalog, so the first page can distinguish installations
+   * missing from the catalog from those on later pages. Omitted at nonzero offsets.
+   */
+  catalogIds?: string[];
 }
 /**
  * One plugin, named by its provider and that provider's id for it: what `plugin.read` and

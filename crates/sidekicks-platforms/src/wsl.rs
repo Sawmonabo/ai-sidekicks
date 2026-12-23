@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::lifecycle::{DAEMON_KILL_GRACE_MS, DAEMON_STOP_DRAIN_BOUND_MS};
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::place::WslPlace;
@@ -44,6 +45,8 @@ pub use client::{
     configure, data_relative, distributions, is_isolated_host, is_live, observe, open, request,
     request_if_running, rollback, running_distributions, statuses, stop, unavailable_since,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use guest::runtime_data;
 pub use guest::{
     GuestRequestHold, guest_environment, guest_folders, hold_guest_request, is_isolated_home,
     prepare_guest, runtime_folders, serve, stop_recorded_server,
@@ -93,8 +96,77 @@ pub struct InstalledRuntime {
     pub version: ReleaseVersion,
     /// The digest naming its verified folder.
     pub digest: Sha256Hex,
-    /// The resolved guest home the distribution supplied at installation.
+    /// The service home holding the guest data folder, which can differ from the login home.
     pub home: String,
+}
+
+const GUEST_HOME_SUFFIX: &str = "/.local/share";
+
+/// The distribution login that owns this service home. An isolated service has its own login.
+pub fn login_home(service_home: &str) -> &str {
+    service_home
+        .strip_suffix(GUEST_HOME_SUFFIX)
+        .unwrap_or(service_home)
+}
+
+/// The guest storage path in Linux spelling, including when read offline on Windows.
+pub fn data_path(service_home: &str) -> String {
+    format!("{service_home}/{DAEMON_DATA_FOLDER_NAME}")
+}
+
+/// The dedicated guest's run folder in Linux spelling. A distribution already owned by
+/// Windows at the login root continues to use the account's normal socket location.
+pub fn guest_run_folder(data: &Path) -> Option<String> {
+    let profile = data.parent()?.to_str()?;
+    (login_home(profile) != profile).then(|| format!("{}/run", data.display()))
+}
+
+/// The other profile to exclude when checking credential paths under a Linux login.
+/// This is lexical so the caller can check links on the distribution's own disk.
+pub fn other_data_folder(data: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    paired_folder(data, &std::env::home_dir()?)
+}
+
+fn paired_folder(data: &Path, login: &Path) -> Option<PathBuf> {
+    if !login.is_absolute() || is_isolated_home(login) {
+        return None;
+    }
+    let native = login.join(DAEMON_DATA_FOLDER_NAME);
+    let guest = login
+        .join(GUEST_HOME_SUFFIX.trim_start_matches('/'))
+        .join(DAEMON_DATA_FOLDER_NAME);
+    if data == native {
+        Some(guest)
+    } else if data == guest {
+        Some(native)
+    } else {
+        None
+    }
+}
+
+/// Refuses a guest program operating on native data or a native program taking guest storage.
+/// A direct invocation of the guest daemon need not inherit any WSL environment variables.
+pub fn check_native_storage(data: &Path) -> io::Result<()> {
+    if cfg!(target_os = "linux") {
+        return check_linux_storage(data, &std::env::current_exe()?);
+    }
+    Ok(())
+}
+
+fn check_linux_storage(data: &Path, program: &Path) -> io::Result<()> {
+    if guest::runtime_data(program).is_some() {
+        return Err(io::Error::other(
+            "The Windows-managed WSL runtime cannot use a Linux service's data.",
+        ));
+    }
+    match std::fs::symlink_metadata(data.join(".windows-owner")) {
+        Ok(_) => Err(io::Error::other("Windows owns this WSL data folder.")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The host's last verified runtime in each distribution, also used by offline operations.
@@ -196,6 +268,8 @@ pub struct Distribution {
 /// The distribution's local storage and its private view of the Windows store.
 #[derive(Clone, Debug)]
 pub struct GuestFolders {
+    /// The login home used for command lookup, personal settings and the folder picker.
+    pub login: PathBuf,
     /// The local Linux data folder.
     pub data: PathBuf,
     /// Where Windows data is mounted for the account.
@@ -406,6 +480,138 @@ mod tests {
     use rstest::rstest;
 
     use super::{DistributionPath, distribution_of, drive_path_of};
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[case::before_linux_first_run(false)]
+    #[case::existing_linux_profile(true)]
+    fn preparing_and_erasing_a_guest_leaves_the_linux_service_alone(
+        #[case] has_profile: bool,
+    ) -> std::io::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::DirBuilderExt as _;
+        use std::process::Command;
+
+        use sidekicks_contracts::daemon::backup::{
+            BACKUP_DATABASE_FILE_NAME, BACKUP_DEFAULT_FOLDER_NAME,
+        };
+
+        use super::{DAEMON_DATA_FOLDER_NAME, GUEST_HOME_SUFFIX, MOUNT_FOLDER};
+
+        let login = tempfile::tempdir()?;
+        let native = login.path().join(DAEMON_DATA_FOLDER_NAME);
+        let database = native.join(BACKUP_DATABASE_FILE_NAME);
+        if has_profile {
+            fs::create_dir(&native)?;
+            fs::write(&database, "Linux")?;
+        }
+        let run = |step: &str, args: &[&str]| {
+            let script = format!("{}{step}", include_str!("wsl/windows/paths.sh"));
+            Command::new("/bin/sh")
+                .env_clear()
+                .env("HOME", login.path())
+                .args(["-c", &script, "sidekicks"])
+                .args(args)
+                .output()
+        };
+        let prepared = run(
+            include_str!("wsl/windows/prepare.sh"),
+            &[
+                "",
+                DAEMON_DATA_FOLDER_NAME,
+                MOUNT_FOLDER,
+                "owner",
+                BACKUP_DATABASE_FILE_NAME,
+                BACKUP_DEFAULT_FOLDER_NAME,
+                "",
+                GUEST_HOME_SUFFIX,
+            ],
+        )?;
+        let output = String::from_utf8_lossy(&prepared.stdout);
+        assert!(prepared.status.success(), "{output}");
+        let (home, _) = output.split_once('\0').expect("guest home");
+        let guest = PathBuf::from(super::data_path(home));
+        assert_eq!(Path::new(super::login_home(home)), login.path());
+        assert_eq!(
+            super::paired_folder(&native, login.path()).as_ref(),
+            Some(&guest)
+        );
+        assert_eq!(
+            super::paired_folder(&guest, login.path()).as_ref(),
+            Some(&native)
+        );
+        assert_eq!(super::paired_folder(&database, login.path()), None);
+        super::check_native_storage(&native)?;
+        assert!(super::check_native_storage(&guest).is_err());
+        let digest = "a".repeat(64);
+        let runtime = guest.join("runtime").join(format!("sha256-{digest}"));
+        fs::DirBuilder::new().mode(0o700).create(&runtime)?;
+        fs::write(runtime.join(".bundle-digest"), digest)?;
+        fs::create_dir(runtime.join("bin"))?;
+        assert!(
+            super::check_linux_storage(&native, &runtime.join("bin/sidekicks-daemon")).is_err()
+        );
+        let program = runtime.join("bin/sidekicks");
+        fs::write(&program, "Windows")?;
+        let selected = run(
+            include_str!("wsl/windows/select.sh"),
+            &[
+                super::login_home(home),
+                runtime.to_str().expect("runtime path"),
+            ],
+        )?;
+        assert!(
+            selected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&selected.stdout)
+        );
+        let bin = login.path().join(".local/bin");
+        let windows = bin.join("sidekicks-windows");
+        assert_eq!(fs::read_link(&windows)?, program);
+        let linux = bin.join("sidekicks");
+        assert!(!linux.is_symlink());
+        fs::write(&linux, "Linux")?;
+        let folder = super::guest_run_folder(&guest).expect("private guest socket");
+        fs::create_dir(&folder)?;
+        fs::write(Path::new(&folder).join("daemon.token"), "Windows")?;
+        let erase = |owner: &str| {
+            run(
+                include_str!("wsl/windows/remove.sh"),
+                &[
+                    "",
+                    DAEMON_DATA_FOLDER_NAME,
+                    MOUNT_FOLDER,
+                    owner,
+                    home,
+                    "erase",
+                    BACKUP_DATABASE_FILE_NAME,
+                    BACKUP_DEFAULT_FOLDER_NAME,
+                    GUEST_HOME_SUFFIX,
+                    "remove",
+                    "backup.lock",
+                    "workspaces",
+                    "run",
+                ],
+            )
+        };
+        assert!(!erase("unrelated")?.status.success());
+        assert!(guest.exists());
+        let erased = erase("owner")?;
+        assert!(
+            erased.status.success(),
+            "{}",
+            String::from_utf8_lossy(&erased.stdout)
+        );
+        assert!(!guest.exists());
+        assert!(!windows.is_symlink());
+        assert_eq!(fs::read_to_string(&linux)?, "Linux");
+        if has_profile {
+            assert_eq!(fs::read_to_string(&database)?, "Linux");
+        } else {
+            assert!(!native.exists());
+        }
+        Ok(())
+    }
 
     #[rstest]
     #[case::wsl_localhost(r"\\wsl.localhost\Ubuntu\home\me\x", Some(("Ubuntu", "/home/me/x")))]

@@ -6,18 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::place::WslPlace;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{PathRules, Spawner, windows_drive_mounts};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
-use super::{GuestHome, Request, user_home};
+use super::{GuestHome, GuestInstall, Request, user_home};
 use crate::command_search::{ProviderCommandSearch, list_command_folders};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::installation::{self, CheckedBuild, InstallOutcome};
-use crate::spawn_environment::remove_environment_names;
 use crate::spawned_version::{ResolvedProviderExecutable, resolve_provider_executable};
 
 /// Checks only this distribution. An absent command answers None.
@@ -133,20 +131,6 @@ pub async fn executable(
     Ok(None)
 }
 
-fn installation_environment(
-    login: &[(String, String)],
-    provider: &ProviderDescriptor,
-) -> Vec<(String, String)> {
-    let mut environment = login.to_vec();
-    for names in [
-        provider.withheld_environment_names,
-        provider.credential_home_environment_names,
-    ] {
-        remove_environment_names(&mut environment, names, PathRules::Posix);
-    }
-    environment
-}
-
 /// Reads the provider's installed version using the distribution's own login environment.
 pub async fn read_build(
     spawner: &Spawner,
@@ -154,33 +138,36 @@ pub async fn read_build(
     command: Option<String>,
 ) -> io::Result<Option<CheckedBuild>> {
     let login = wsl::guest_environment(spawner)?.snapshot();
-    let environment = installation_environment(&login, provider);
+    let data = &wsl::guest_folders(spawner)?.data;
+    let environment = installation::installation_environment(&login, provider, data).await?;
     let Some(build) = executable(spawner, provider, command, environment, &[]).await? else {
         return Ok(None);
     };
-    installation::read_build(spawner, build, provider, user_home(&login)?, &login)
+    installation::read_build(spawner, build, provider, user_home(&login)?)
         .await
         .map(Some)
 }
 
 /// Runs the distribution's installer, waiting for its process tree to exit even on cancellation.
+/// Automatic updates can use only an existing channel.
 pub async fn run_installer(
     spawner: &Spawner,
     place: &WslPlace,
-    provider: &ProviderId,
-    program: &str,
-    arguments: &[String],
-    environment: &[(String, String)],
+    install: GuestInstall,
+    automatic: bool,
     stop: &CancellationToken,
 ) -> io::Result<InstallOutcome> {
-    let request = Request::Install {
-        provider: provider.clone(),
-        program: program.to_owned(),
-        arguments: arguments.to_vec(),
-        environment: environment.to_vec(),
-    };
+    let request = Request::Install(install);
     // The open input stream distinguishes an active install from an explicit stop.
-    let mut stream = wsl::open(spawner, place, &request).await?;
+    let mut stream = if automatic {
+        wsl::observe(spawner, place, &request)
+            .await?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "The distribution stopped.")
+            })?
+    } else {
+        wsl::open(spawner, place, &request).await?
+    };
     tokio::select! {
         result = stream.read_reply() => return result,
         () = stop.cancelled() => stream.write_u8(0).await?,
@@ -197,8 +184,11 @@ pub(super) async fn execute(
     overrides: Vec<(String, String)>,
     refresh: impl Future<Output = io::Result<()>> + Send,
 ) -> io::Result<()> {
+    // An idle guest must not shut down halfway through replacing a build.
+    let _hold = wsl::hold_guest_request();
     let login = wsl::guest_environment(spawner)?.snapshot();
-    let mut environment = installation_environment(&login, provider);
+    let data = &wsl::guest_folders(spawner)?.data;
+    let mut environment = installation::installation_environment(&login, provider, data).await?;
     environment.retain(|(name, _)| !overrides.iter().any(|(key, _)| key == name));
     environment.extend(overrides);
     let stop = CancellationToken::new();

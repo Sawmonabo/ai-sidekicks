@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::account::credential_home::is_account_home;
+use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::wsl::prepare_home;
+use sidekicks_provider::wsl::{GuestHome, prepare_home};
 use tokio::task::JoinHandle;
 
 use super::distribution::personal_folder;
-use super::{CodexServiceRegistry, home_socket_path, is_terminal_reach_home, switching_home};
+use super::{CodexServiceRegistry, home_socket_path, is_terminal_reach_home};
 use crate::DESCRIPTOR;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::supervisor::CodexService;
@@ -94,8 +94,7 @@ impl CodexServiceRegistry {
                 }
             };
             let folder = personal_folder(&guest);
-            check_personal_folder(&guest.data, &folder)?;
-            check_personal_folder(&guest.mounted_data, &folder)?;
+            self.check_personal_folder(Some(&guest), &folder).await?;
             let socket = PathBuf::from(PathRules::NATIVE.posix_form(&home_socket_path(&folder)));
             let home = CodexServiceHome {
                 codex_home: guest.host_path(&folder),
@@ -108,7 +107,7 @@ impl CodexServiceRegistry {
             (home, socket, dependencies, make_default)
         } else {
             let (home, make_default) = self.homes.terminal_folder();
-            check_personal_folder(&self.dependencies.data_folder, &home.codex_home)?;
+            self.check_personal_folder(None, &home.codex_home).await?;
             let socket = home_socket_path(&home.codex_home);
             let mut dependencies = (*self.dependencies).clone();
             dependencies.personal_home = home.codex_home.clone();
@@ -169,16 +168,28 @@ impl CodexServiceRegistry {
         self.leave_home(&service.home().codex_home)
             .map(|service| self.retire_once_free(service))
     }
-}
 
-/// Prevents a personal command or join from operating on an app account.
-pub(super) fn check_personal_folder(data: &Path, folder: &Path) -> Result<(), DriverError> {
-    if is_account_home(data, folder) || folder == switching_home(data) {
-        return Err(internal(io::Error::other(
-            "CODEX_HOME points to an app account.",
-        )));
+    /// Prevents a personal command or join from operating on an app account or switching home.
+    pub(super) async fn check_personal_folder(
+        &self,
+        guest: Option<&GuestHome>,
+        folder: &Path,
+    ) -> Result<(), DriverError> {
+        let managed = match guest {
+            Some(guest) => {
+                guest
+                    .is_managed_profile(&self.dependencies.spawner, folder)
+                    .await
+            }
+            None => is_managed_profile(&self.dependencies.data_folder, folder).await,
+        };
+        if managed.map_err(internal)? {
+            return Err(internal(io::Error::other(
+                "CODEX_HOME points to an app account.",
+            )));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn internal(error: io::Error) -> DriverError {

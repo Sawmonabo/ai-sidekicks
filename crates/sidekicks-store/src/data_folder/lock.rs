@@ -100,6 +100,7 @@ impl DataFolderLock {
             path: lock_path.clone(),
             source,
         };
+        sidekicks_platforms::wsl::check_native_storage(data_folder).map_err(lock_error)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)

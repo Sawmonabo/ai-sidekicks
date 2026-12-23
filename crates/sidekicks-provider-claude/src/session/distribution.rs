@@ -105,7 +105,8 @@ impl Request {
         command: Option<String>,
     ) -> io::Result<Value> {
         let spawner = &services.spawner;
-        let data = &guest_folders(spawner)?.data;
+        let folders = guest_folders(spawner)?;
+        let data = &folders.data;
         let scratch = provider_scratch_folder(data);
         let environment = || {
             ClaudeEnvironmentSources {
@@ -154,7 +155,7 @@ impl Request {
                 use crate::session::rules::deny_list::read_claude_deny_list;
                 use crate::session::settings_file::ClaudeSettingsSources;
 
-                let home = data.parent().ok_or(io::ErrorKind::NotFound)?;
+                let home = &folders.login;
                 let person =
                     ClaudePersonConfigFiles::resolve(&guest_environment(spawner)?.snapshot(), home)
                         .await;

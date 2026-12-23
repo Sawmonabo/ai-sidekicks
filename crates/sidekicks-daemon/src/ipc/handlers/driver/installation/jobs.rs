@@ -1,6 +1,9 @@
 //! Installer scripts are the driver's own static text. Updates use argv, with a pinned release
 //! passed as an environment value. An update's exit status does not tell us what will run.
 
+use std::io;
+use std::sync::Arc;
+
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::install::{
     ProviderInstallProgress as Install, ProviderInstallUpdateProgress as Update,
@@ -12,12 +15,24 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::install_table::{ProviderCommandLookup, ProviderUpdateCommand};
 use sidekicks_provider::installation::{InstallOutcome, run_installer};
 use sidekicks_provider::spawn_environment::remove_environment_names;
-use std::io;
-use std::sync::Arc;
+use sidekicks_provider::wsl::GuestInstall;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::output_tail::NO_OUTPUT;
 use tokio_util::sync::CancellationToken;
 
+use super::check::Installed;
+use super::refresh::MarkerReading;
 use super::{Installations, Key};
 use crate::daemon::login_shell_environment::refresh_provider_base_environment;
+
+/// A scheduled check already has the build and release. A press must check the current channel.
+pub(super) enum UpdateRequest {
+    Manual(ProviderVersion),
+    Automatic {
+        current: Box<Installed>,
+        latest: ProviderVersion,
+    },
+}
 
 struct Command {
     program: String,
@@ -62,9 +77,7 @@ fn text<const MAX: usize>(detail: &str) -> FreeFormText<MAX> {
             .take(MAX)
             .collect(),
     )
-    .unwrap_or_else(|_| {
-        FreeFormText::new("(no output)".into()).expect("an empty output label fits")
-    })
+    .unwrap_or_else(|_| FreeFormText::new(NO_OUTPUT.into()).expect("an empty output label fits"))
 }
 
 impl Installations {
@@ -72,16 +85,20 @@ impl Installations {
         &self,
         key: &Key,
         command: &Command,
+        automatic: bool,
         stop: &CancellationToken,
     ) -> io::Result<InstallOutcome> {
         if let Some(Place::Wsl(place)) = &key.1 {
             return sidekicks_provider::wsl::run_installer(
                 &self.spawner,
                 place,
-                &key.0,
-                &command.program,
-                &command.arguments,
-                &command.variables,
+                GuestInstall {
+                    provider: key.0.clone(),
+                    program: command.program.clone(),
+                    arguments: command.arguments.clone(),
+                    environment: command.variables.clone(),
+                },
+                automatic,
                 stop,
             )
             .await;
@@ -90,7 +107,7 @@ impl Installations {
             .providers
             .descriptor(&key.0)
             .map_err(io::Error::other)?;
-        let mut environment = self.environment(descriptor);
+        let mut environment = self.environment(descriptor).await?;
         for (name, value) in &command.variables {
             remove_environment_names(&mut environment, &[name], PathRules::NATIVE);
             environment.push((name.clone(), value.clone()));
@@ -119,7 +136,7 @@ impl Installations {
             reason: text(reason),
             command: text(&command.shown),
         };
-        match self.run(key, &command, stop).await {
+        match self.run(key, &command, false, stop).await {
             Err(error) => return failed(&error.to_string()),
             Ok(outcome) if !outcome.success => return failed(&outcome.tail),
             Ok(_) => {}
@@ -149,26 +166,42 @@ impl Installations {
         self: &Arc<Self>,
         key: &Key,
         lookup: &ProviderCommandLookup,
-        original: ProviderVersion,
+        request: UpdateRequest,
     ) -> Update {
         let provider = key.0.clone();
-        let fail = |reason: &str, command: &str| Update::NotUpdated {
+        let fail = |version: ProviderVersion, reason: &str, command: &str| Update::NotUpdated {
             provider: provider.clone(),
-            version: original.clone(),
+            version,
             command: text(command),
             reason: text(reason),
         };
-        let current = match self.check(key, false).await {
-            Ok(Some(build)) => build,
-            Ok(None) => return fail("The command is gone.", lookup.installer),
-            Err(error) => return fail(&error.to_string(), lookup.installer),
+        let automatic = matches!(request, UpdateRequest::Automatic { .. });
+        let (current, mut latest) = match request {
+            UpdateRequest::Automatic { current, latest } => (*current, Some(latest)),
+            UpdateRequest::Manual(original) => match self.check(key, false).await {
+                Ok(Some(build)) => (build, None),
+                Ok(None) => {
+                    return fail(
+                        original,
+                        "Could not verify the installed command.",
+                        lookup.installer,
+                    );
+                }
+                Err(error) => return fail(original, &error.to_string(), lookup.installer),
+            },
         };
         let update = current.build.update.entry(lookup);
-        let mut latest = current.latest.clone();
         if latest.is_none() && !matches!(update.command, ProviderUpdateCommand::Shown(_)) {
             match self.marker(key, &current).await {
-                Ok(Some(available)) => latest = Some(available),
-                Ok(None) => {
+                Ok(MarkerReading::Available(available)) => latest = Some(available),
+                Ok(MarkerReading::Replaced) => {
+                    return fail(
+                        current.version,
+                        "The installed command changed during the update check. Check again.",
+                        lookup.installer,
+                    );
+                }
+                Ok(MarkerReading::Current) => {
                     return Update::Current {
                         provider,
                         version: current.version,
@@ -180,7 +213,7 @@ impl Installations {
                         ProviderUpdateCommand::InstallerAtRelease { .. }
                     ) =>
                 {
-                    return fail(&error.to_string(), lookup.installer);
+                    return fail(current.version, &error.to_string(), lookup.installer);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -190,7 +223,7 @@ impl Installations {
                 }
             }
         }
-        let command = match update.command {
+        let mut command = match update.command {
             ProviderUpdateCommand::Shown(command) => {
                 return Update::NeedsAdministrator {
                     provider,
@@ -214,9 +247,7 @@ impl Installations {
                 Command::new((*program).to_owned(), arguments, words.join(" "), lookup)
             }
             ProviderUpdateCommand::InstallerAtRelease { release_variable } => {
-                let Some(release) = &latest else {
-                    return fail("Could not read the latest release.", lookup.installer);
-                };
+                let release = latest.as_ref().expect("a pinned update requires a marker");
                 let mut command = Command::installer(key, lookup);
                 command
                     .variables
@@ -224,32 +255,39 @@ impl Installations {
                 command
             }
         };
-        if let Some(release) = &latest {
-            sidekicks_std::mutex_lock::lock(&self.attempted).insert(key.clone(), release.clone());
+        if let Some(path) = current.build.search_path {
+            command.variables.push(("PATH".to_owned(), path));
         }
-        let tail = match self.run(key, &command, &self.stop).await {
+        if let Some(release) = latest {
+            lock(&self.attempted).insert(key.clone(), release);
+        }
+        let tail = match self.run(key, &command, automatic, &self.stop).await {
             Ok(outcome) => outcome.tail,
+            Err(error) if automatic && error.kind() == io::ErrorKind::NotConnected => {
+                lock(&self.attempted).remove(key);
+                return fail(current.version, &error.to_string(), &command.shown);
+            }
             Err(error) => error.to_string(),
         };
         let before = current.version;
-        match self.check(key, false).await {
+        let checked = if automatic {
+            self.check_if_running(key).await
+        } else {
+            self.check(key, false).await
+        };
+        match checked {
             Ok(Some(after)) if before != after.version => Update::Updated {
                 provider,
                 from_version: before,
                 to_version: after.version,
             },
-            Ok(Some(after)) if latest.as_ref() == Some(&after.version) => Update::Current {
-                provider,
-                version: after.version,
-            },
-            Ok(Some(after)) => Update::NotUpdated {
-                provider,
-                version: after.version,
-                reason: text(&tail),
-                command: text(&command.shown),
-            },
-            Ok(None) => fail("The command is gone.", &command.shown),
-            Err(error) => fail(&error.to_string(), &command.shown),
+            Ok(Some(after)) => fail(after.version, &tail, &command.shown),
+            Ok(None) => fail(
+                before,
+                &format!("Could not verify the installed version after the update.\n{tail}"),
+                &command.shown,
+            ),
+            Err(error) => fail(before, &format!("{error}\n{tail}"), &command.shown),
         }
     }
 }

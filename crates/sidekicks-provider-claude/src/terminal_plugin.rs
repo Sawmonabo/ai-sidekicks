@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_platforms::{LeftoverSweep, replace_file_atomically};
+use sidekicks_platforms::{LeftoverSweep, PathRules, replace_file_atomically, wsl};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::settings::ProviderAction;
 use sidekicks_provider::driver::plugin::plugin_failure;
@@ -248,7 +248,15 @@ struct Target<'a> {
     commands: Commands<'a>,
     folder: PathBuf,
     command_path: PathBuf,
+    guest_terminal: Option<GuestTerminal>,
     receipt: PathBuf,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GuestTerminal {
+    run_folder: String,
+    program: String,
 }
 
 // The pre-install state is sufficient to undo just our change. A disabled plugin or an
@@ -271,12 +279,24 @@ impl<'a> Target<'a> {
         place: Option<&Place>,
         command: Option<String>,
     ) -> Result<Self, DriverError> {
-        let folder = marketplace_root(sources);
+        let mut folder = marketplace_root(sources);
+        let mut guest_terminal = None;
         let (commands, command_path) = if let Some(Place::Wsl(place)) = place {
             let mut guest = prepare_home(&sources.spawner, place, &DESCRIPTOR, None)
                 .await
                 .map_err(internal)?;
             guest.command = command;
+            if let Some(run_folder) = wsl::guest_run_folder(&guest.data) {
+                // A standalone Linux CLI may already own the command on the login PATH.
+                let program = guest.daemon_program.with_file_name("sidekicks");
+                guest_terminal = Some(GuestTerminal {
+                    run_folder,
+                    program: PathRules::NATIVE.posix_form(&program),
+                });
+                folder = folder
+                    .join("distributions")
+                    .join(provider_home_key(&guest.host_path(&guest.data)));
+            }
             let path = guest
                 .mounted_path(&sources.data_folder, &folder)
                 .map_err(internal)?;
@@ -296,13 +316,15 @@ impl<'a> Target<'a> {
             commands,
             folder,
             command_path,
+            guest_terminal,
             receipt,
         })
     }
 
     async fn publish(&self) -> Result<(), DriverError> {
         let folder = self.folder.clone();
-        tokio::task::spawn_blocking(move || publish(&folder))
+        let guest_terminal = self.guest_terminal.clone();
+        tokio::task::spawn_blocking(move || publish(&folder, guest_terminal.as_ref()))
             .await
             .map_err(internal)?
     }
@@ -481,12 +503,15 @@ fn write_asset(path: &Path, body: &[u8]) -> Result<(), DriverError> {
 
 // The provider reads a local marketplace in place. Publish the entry last and keep its path
 // stable across daemon versions, including when the CLI runs before the first desktop launch.
-fn publish(folder: &Path) -> Result<(), DriverError> {
+fn publish(folder: &Path, guest_terminal: Option<&GuestTerminal>) -> Result<(), DriverError> {
     let root = folder.join(PLUGIN);
-    write_asset(
-        &root.join("hooks/register.tsx"),
-        include_bytes!("../terminal/register.tsx"),
-    )?;
+    let mut registration = include_str!("../terminal/register.tsx").to_owned();
+    if let Some(guest) = guest_terminal {
+        registration.push_str("\nObject.assign(terminal, ");
+        registration.push_str(&serde_json::to_string(guest).map_err(internal)?);
+        registration.push_str(");\n");
+    }
+    write_asset(&root.join("hooks/register.tsx"), registration.as_bytes())?;
     write_asset(
         &root.join("hooks/hooks.json"),
         br#"{"modules":["./register.tsx"]}"#,

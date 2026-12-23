@@ -15,7 +15,6 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::skill::{FileVisibility, ProviderSkillFiles};
-use sidekicks_store::data_folder::data_folder;
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 
 use super::roots::AccountHomes;
@@ -73,17 +72,17 @@ pub(super) fn skill_disabled(
 
 /// The account settings file watched and read on this disk.
 pub(super) fn account_file(
-    home: &Path,
+    data: &Path,
     place: Option<&WslPlace>,
     homes: &AccountHomes,
     provider: &ProviderId,
     files: &ProviderSkillFiles,
 ) -> Option<PathBuf> {
     let name = Path::new(files.settings.first()?).file_name()?;
-    let relative = home_path(&data_folder(Path::new("")), homes.get(provider)?).join(name);
+    let relative = home_path(Path::new(""), homes.get(provider)?).join(name);
     Some(wsl::child(
         place,
-        home,
+        data,
         &PathRules::NATIVE.posix_form(&relative),
     ))
 }
@@ -95,7 +94,7 @@ impl Changes<PathBuf> {
         providers: &[&ProviderDescriptor],
         homes: &AccountHomes,
         projects: &[AttachedProjectRoot],
-        personal: &Path,
+        data: &Path,
         place: Option<&WslPlace>,
     ) -> (Self, bool) {
         let Some(paths) = refresh.paths() else {
@@ -120,7 +119,7 @@ impl Changes<PathBuf> {
                 continue;
             };
             let provider = descriptor.provider_id();
-            if let Some(file) = account_file(personal, place, homes, &provider, &rules)
+            if let Some(file) = account_file(data, place, homes, &provider, &rules)
                 && touched(&file)
             {
                 files.push(Change {

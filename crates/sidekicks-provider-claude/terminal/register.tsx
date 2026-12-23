@@ -4,6 +4,8 @@ import type { EngineInterface, On, Timer, ToolSpec } from "claude-code";
 const PANE = "sidekicks";
 const UNAVAILABLE = "The Sidekicks app is not running.";
 const INTEROP = "This terminal cannot start Windows programs. Turn WSL interop back on.";
+// The installer supplies both paths when publishing for a separate distribution profile.
+const terminal: { runFolder?: string; program: string } = { program: "sidekicks" };
 const ACTIVITY = {
   running: "Working",
   waiting: "Waiting on you",
@@ -32,6 +34,7 @@ class Refusal extends Error {
 }
 
 async function runDirectory($: EngineInterface): Promise<string> {
+  if (terminal.runFolder) return terminal.runFolder;
   const { platform } = await $.session.info();
   if (platform === "windows") {
     const local = await $.env.get("LOCALAPPDATA");
@@ -74,7 +77,7 @@ async function overview($: EngineInterface, afterRevision: number): Promise<Over
     return await post<Overview>($, "session.overview.read", { afterRevision });
   } catch (error) {
     if (error instanceof Refusal || (await $.session.info()).platform !== "wsl") throw error;
-    const started = await $.process.run(["sidekicks", "daemon", "bridge"]);
+    const started = await $.process.run([terminal.program, "daemon", "bridge"]);
     if (started.exitCode !== 0) {
       if (started.stderr.startsWith("This terminal cannot start Windows programs")) {
         throw new Refusal(503, INTEROP);
@@ -252,7 +255,7 @@ export function register(on: On): void {
   async function open($: EngineInterface, id: string): Promise<void> {
     errors.delete(id);
     try {
-      const result = await $.process.run(["sidekicks", "open", `sidekicks://session/${id}`]);
+      const result = await $.process.run([terminal.program, "open", `sidekicks://session/${id}`]);
       if (result.exitCode !== 0) {
         throw new Error(result.stderr.trim() || `sidekicks exited with code ${result.exitCode}`);
       }

@@ -9,18 +9,21 @@ for directory in "$home/.local" "$home/.local/bin"; do
     check_directory "$directory"
 done
 link=$home/.local/bin/sidekicks
-if [ -L "$link" ]; then
-    target=$(readlink "$link")
-    folder=${target%/bin/sidekicks}
-    [ "$target" != "$folder" ] && [ ! -L "$folder" ] && owned_runtime "$folder" || {
-        echo "Another program owns $link"
-        exit 1
-    }
-elif [ -e "$link" ]; then
+# A Linux CLI elsewhere on PATH can exist before its first database. Give a separate
+# guest its own command and keep an existing verified link across upgrades.
+data=${runtime%/*}
+alternate=$home/.local/bin/sidekicks-windows
+if ! owns_command "$link" && {
+    [ "${data%/*}" != "$home" ] || [ -L "$link" ] || [ -e "$link" ] || owns_command "$alternate"
+}; then
+    link=$alternate
+fi
+target=
+if { [ -L "$link" ] || [ -e "$link" ]; } && ! owns_command "$link"; then
     echo "Another program owns $link"
     exit 1
 fi
-if [ "${target:-}" != "$destination/bin/sidekicks" ]; then
+if [ "$target" != "$destination/bin/sidekicks" ]; then
     stage=$(mktemp -d "$home/.local/bin/.sidekicks.XXXXXXXX")
     trap 'rm -f "$stage/sidekicks"; rmdir "$stage"' EXIT
     ln -s "$destination/bin/sidekicks" "$stage/sidekicks"

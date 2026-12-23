@@ -288,6 +288,7 @@ fn plugin_event(plugins: &[PathBuf], paths: &[PathBuf]) -> bool {
 pub(super) async fn start(
     locations: &Locations,
     home: &Path,
+    data: &Path,
     providers: &[&ProviderDescriptor],
     homes: &AccountHomes,
     projects: Option<Vec<PathBuf>>,
@@ -300,7 +301,7 @@ pub(super) async fn start(
     }));
     for descriptor in providers {
         if let Some(rules) = descriptor.skill_files
-            && let Some(path) = account_file(home, None, homes, &descriptor.provider_id(), &rules)
+            && let Some(path) = account_file(data, None, homes, &descriptor.provider_id(), &rules)
         {
             roots.push(RegistryRoot {
                 path,
@@ -332,11 +333,12 @@ pub(crate) async fn serve(
         accounts,
         plugins,
     } = serde_json::from_value(arguments)?;
-    let home = wsl::home(spawner)?;
-    let locations = Locations::new(providers, &home);
+    let folders = sidekicks_platforms::wsl::guest_folders(spawner)?;
+    let locations = Locations::new(providers, &folders.login);
     let (_router, mut changes) = start(
         &locations,
-        &home,
+        &folders.login,
+        &folders.data,
         providers,
         &accounts,
         Some(projects),
@@ -344,9 +346,8 @@ pub(crate) async fn serve(
     )
     .await
     .map_err(io::Error::other)?;
-    let folders = sidekicks_platforms::wsl::guest_folders(spawner)?;
     stream
-        .reply(&(home, &folders.data, &folders.mounted_data))
+        .reply(&(&folders.login, &folders.data, &folders.mounted_data))
         .await?;
     while let Some(notice) = changes.recv().await {
         let paths = match notice {

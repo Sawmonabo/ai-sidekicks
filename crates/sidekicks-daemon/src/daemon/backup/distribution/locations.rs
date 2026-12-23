@@ -15,7 +15,7 @@ use sidekicks_contracts::machine::settings::{
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
-use sidekicks_platforms::wsl::InstalledRuntime;
+use sidekicks_platforms::wsl::{self, InstalledRuntime};
 use sidekicks_provider::account::homes::query_account_homes;
 use sidekicks_recovery::database_file::restore::check_restore_path;
 use sidekicks_std::file::atomic_write::write_and_flush;
@@ -124,10 +124,22 @@ pub(super) fn restore(
             )
             .optional()?;
         if let Some(previous) = previous {
+            // Projects and commands follow the person's login. Only managed files follow
+            // the service when the destination has a separate guest profile.
+            let old_login = wsl::login_home(&previous);
+            let new_login = wsl::login_home(&runtime.home);
             changed |= rewrite(
                 &transaction,
-                &previous,
-                &runtime.home,
+                old_login,
+                new_login,
+                Some(name),
+                settings.as_mut(),
+            )?;
+            let relocated = format!("{new_login}{}", &previous[old_login.len()..]);
+            changed |= rewrite(
+                &transaction,
+                &wsl::data_path(&relocated),
+                &wsl::data_path(&runtime.home),
                 Some(name),
                 settings.as_mut(),
             )?;

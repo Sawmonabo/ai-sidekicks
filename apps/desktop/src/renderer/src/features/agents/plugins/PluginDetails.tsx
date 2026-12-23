@@ -35,7 +35,7 @@ export function PluginDetails({
       </dl>
       {hasApps && <AppLinks plugin={plugin} />}
       <div className="meridian-plugins__note">
-        From {source.marketplace}
+        From <code>{source.marketplace}</code>
         {source.repository && (
           <>
             {" "}

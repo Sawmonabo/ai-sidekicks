@@ -8,7 +8,7 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::wsl::request_if_running;
-use sidekicks_provider::driver::plugin::ProviderPlugins;
+use sidekicks_provider::driver::plugin::{PluginInventory, ProviderPlugins};
 use sidekicks_provider::installation::command_override;
 use sidekicks_provider::wsl::{GuestHome, Request};
 
@@ -110,7 +110,10 @@ impl Installations {
         }
         let mut roots = Vec::new();
         if let Some(revision) = revision {
-            roots = provider.installed(Some(Arc::clone(&home))).await?.roots;
+            roots = provider
+                .installed(PluginInventory::Watched(Some(Arc::clone(&home))))
+                .await?
+                .roots;
             for root in &mut roots {
                 for path in std::iter::once(&mut root.folder)
                     .chain(&mut root.skills)

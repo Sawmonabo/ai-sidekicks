@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { useCallback, useRef, type ReactNode } from "react";
 import type { PluginOption, PluginSummary } from "@ai-sidekicks/contracts/plugin";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -8,6 +8,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import type { PluginChangeReply, PluginSubmission } from "./catalog.js";
+import { PluginRefusal } from "./components/PluginRefusal.js";
 
 const verbs = {
   install: { confirm: "Install", busy: "Installing…" },
@@ -40,7 +41,11 @@ export function PluginQuestion({
   const { provider, id, displayName } = plugin;
   const name = useProviderName(provider);
   const fields = useRef(new Map<string, HTMLInputElement>());
-  const { pending, checking } = submission;
+  const { pending, checking, refusal, registerQuestion } = submission;
+  const register = useCallback(
+    (form: HTMLFormElement | null) => (form ? registerQuestion(id) : undefined),
+    [id, registerQuestion],
+  );
   const confirmation = useInlineConfirm(() => {
     if (!pending) onCancel();
   });
@@ -83,8 +88,9 @@ export function PluginQuestion({
     ? `This changes ${name} in the terminal and on the signed-in account. Other accounts keep their own plugins.`
     : `This changes ${name} in the terminal and on all its accounts in Sidekicks.`;
   return (
-    <div {...confirmation} className="meridian-plugins__panel">
+    <div {...confirmation} className="meridian-plugins__panel" data-change={change}>
       <form
+        ref={register}
         className="meridian-plugins__form"
         autoComplete="off"
         aria-label={`${verbs[change].confirm} ${displayName}`}
@@ -94,7 +100,7 @@ export function PluginQuestion({
         }}
       >
         <AnnouncedLine element="div" words={`${question} ${impact}`} politeness="polite">
-          {question}
+          <strong>{question}</strong>
           <div className="meridian-plugins__note">{impact}</div>
         </AnnouncedLine>
         {children}
@@ -128,9 +134,10 @@ export function PluginQuestion({
             />
           </label>
         ))}
+        {refusal && <PluginRefusal refusal={refusal} />}
         <div className="meridian-plugins__actions">
           <button
-            className="meridian-clickable-word"
+            className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
             type="button"
             disabled={pending}
             onClick={onCancel}
@@ -140,7 +147,13 @@ export function PluginQuestion({
           {options && (
             <button
               type="submit"
-              className={`meridian-action-button meridian-action-button--compact meridian-action-button--raised${change === "remove" ? " meridian-action-button--destructive" : ""}`}
+              className={`meridian-action-button meridian-action-button--compact ${
+                change === "remove"
+                  ? "meridian-action-button--raised meridian-action-button--destructive"
+                  : pending || checking
+                    ? "meridian-action-button--raised"
+                    : "meridian-accent-fill"
+              }`}
               disabled={pending || checking}
             >
               {pending ? verbs[change].busy : verbs[change].confirm}

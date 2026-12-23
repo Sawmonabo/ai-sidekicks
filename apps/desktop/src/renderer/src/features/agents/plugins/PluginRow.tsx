@@ -3,10 +3,10 @@ import { useRef, useState } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
-import { carriedCounts, type ListedPlugin, type PluginSubmission } from "./catalog.js";
-import { PluginRefusal } from "./components/PluginRefusal.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
+import type { ListedPlugin, PluginSubmission } from "./catalog.js";
+import { usePluginDetails } from "./hooks/usePluginDetails.js";
 import { PluginPanel } from "./PluginPanel.js";
 import type { PluginChange } from "./PluginQuestion.js";
 
@@ -14,13 +14,15 @@ import type { PluginChange } from "./PluginQuestion.js";
 export function PluginRow({
   plugin,
   revision,
-  failure,
+  position,
+  total,
   submission,
   onDismiss,
 }: {
   readonly plugin: ListedPlugin;
   readonly revision: number;
-  readonly failure: ExtendedRefusal | undefined;
+  readonly position: number;
+  readonly total: number;
   readonly submission: PluginSubmission;
   readonly onDismiss: () => void;
 }): React.JSX.Element {
@@ -35,14 +37,23 @@ export function PluginRow({
   if (receipt && !plugin.installed) setReceipt(undefined);
   const { checking, pending } = submission;
   const disabled = checking || pending || change !== undefined;
-  const counts = carriedCounts(plugin);
+  const { details, counts, observe } = usePluginDetails(
+    plugin,
+    revision,
+    expanded || change === "install",
+  );
   const ask = (action: PluginChange): void => {
-    if (failure) onDismiss();
+    onDismiss();
     setChange(action);
     setReceipt(undefined);
   };
   return (
-    <li className="meridian-plugins__row">
+    <li
+      className="meridian-plugins__row"
+      ref={observe}
+      aria-posinset={position + 1}
+      aria-setsize={total}
+    >
       <div className="meridian-plugins__line">
         <button
           type="button"
@@ -51,15 +62,17 @@ export function PluginRow({
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
         >
-          <Glyph name={expanded ? "chevron-down" : "chevron-right"} />
-          <span className="meridian-plugins__copy">
+          <span className="meridian-plugins__name">
             <strong>{plugin.displayName}</strong>
-            {plugin.description && <span>{plugin.description}</span>}
-            <span className="meridian-plugins__note">
-              {plugin.marketplace}
-              {plugin.accountScoped && " · Signed-in account only"}
-              {counts && ` · ${counts}`}
-            </span>
+            <Glyph name={expanded ? "chevron-down" : "chevron-right"} size={GLYPH_SIZE_ROW} />
+          </span>
+          {plugin.description && (
+            <span className="meridian-plugins__description">{plugin.description}</span>
+          )}
+          <span className="meridian-plugins__metadata">
+            <code>{plugin.marketplace}</code>
+            {counts && <span>{counts}</span>}
+            {plugin.accountScoped && <span>Signed-in account only</span>}
           </span>
         </button>
         <div className="meridian-plugins__actions">
@@ -68,7 +81,9 @@ export function PluginRow({
               {plugin.loadError ? (
                 <span className="meridian-plugins__error">Didn't load</span>
               ) : (
-                <span className="meridian-plugins__note">Installed</span>
+                <span className="meridian-plugins__installed">
+                  <Glyph name="check" size={GLYPH_SIZE_ROW} /> Installed
+                </span>
               )}
               {plugin.hasOptions && (
                 <button
@@ -105,7 +120,6 @@ export function PluginRow({
         </div>
       </div>
       {plugin.loadError && <LoadError reason={plugin.loadError} />}
-      {failure && <PluginRefusal refusal={failure} onDismiss={disabled ? undefined : onDismiss} />}
       {pending && !change && <span className="meridian-plugins__note">Applying changes…</span>}
       {checking && (
         <span className="meridian-plugins__note">
@@ -124,12 +138,13 @@ export function PluginRow({
         <PluginPanel
           key={Number(plugin.installed)}
           plugin={plugin}
+          details={details}
           revision={revision}
           expanded={expanded}
           change={change}
           submission={submission}
           onCancel={() => {
-            if (failure && !checking) onDismiss();
+            if (!checking) onDismiss();
             setChange(undefined);
             disclosure.current?.focus();
           }}

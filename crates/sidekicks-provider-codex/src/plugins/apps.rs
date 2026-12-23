@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use serde_json::json;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plugin::{PluginApp, PluginAppAccountLink, PluginAppListResponse};
 use sidekicks_contracts::provider::account::label::account_label;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
@@ -16,7 +17,7 @@ use super::request;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::APP_LIST_METHOD;
 use crate::lifecycle::CodexDriver;
-use crate::session::errors::read_codex_failure_words;
+use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::transport::connection::CodexPageCursors;
 
 /// An app in a plugin's details.
@@ -51,6 +52,7 @@ struct Page {
 
 async fn connections(
     driver: &CodexDriver,
+    place: Option<&Place>,
     account: &RegisteredAccount,
     force: bool,
     apps: &[App],
@@ -61,25 +63,34 @@ async fn connections(
     ) {
         return Err("Apps need a ChatGPT sign-in.".to_owned());
     }
-    driver
-        .registry
-        .read_on_account_home(&account.account_id, None, |service| async move {
-            let connection = service.connection()?;
-            let selected = apps.iter().map(|app| app.id.as_str()).collect();
-            app_catalog(&connection, force, &selected).await
-        })
-        .await
-        .map_err(|error| {
-            read_codex_failure_words(&error).map_or_else(
-                || "Couldn't check this account's apps.".to_owned(),
-                sidekicks_contracts::wire::text::FreeFormText::into_string,
-            )
-        })
+    async {
+        let guest = driver
+            .registry
+            .account_guest(place, Some(&account.account_id))
+            .await
+            .map_err(CodexError::Driver)?;
+        driver
+            .registry
+            .read_on_account_home(&account.account_id, guest.as_ref(), |service| async move {
+                let connection = service.connection()?;
+                let selected = apps.iter().map(|app| app.id.as_str()).collect();
+                app_catalog(&connection, force, &selected).await
+            })
+            .await
+    }
+    .await
+    .map_err(|error| {
+        read_codex_failure_words(&error).map_or_else(
+            || "Couldn't check this account's apps.".to_owned(),
+            sidekicks_contracts::wire::text::FreeFormText::into_string,
+        )
+    })
 }
 
 /// Reads only the selected plugin's apps, taking one account service at a time.
 pub(super) async fn list(
     driver: &CodexDriver,
+    place: Option<&Place>,
     apps: Vec<App>,
     accounts: Vec<RegisteredAccount>,
     force: bool,
@@ -109,7 +120,7 @@ pub(super) async fn list(
         .unwrap_or_else(|| {
             NonEmptyText::new(DESCRIPTOR.name.to_owned()).expect("a provider name is nonempty")
         });
-        let linked_apps = connections(driver, &account, force, &apps).await;
+        let linked_apps = connections(driver, place, &account, force, &apps).await;
         for (app, row) in apps.iter().zip(&mut rows) {
             let entry = linked_apps
                 .as_ref()

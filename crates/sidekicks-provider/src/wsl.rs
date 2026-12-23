@@ -65,16 +65,7 @@ pub enum Request {
         target: Option<PathBuf>,
     },
     /// Run an installer or update command as the signed-in user.
-    Install {
-        /// The provider whose credential variables must stay out of the installer.
-        provider: ProviderId,
-        /// The provider's installer.
-        program: String,
-        /// Its literal arguments.
-        arguments: Vec<String>,
-        /// The provider's non-interactive overrides.
-        environment: Vec<(String, String)>,
-    },
+    Install(GuestInstall),
     /// Copy memory within this distribution, following the local file system's link rules.
     ImportMemory {
         /// The driver's source and destination folders inside the distribution.
@@ -95,6 +86,11 @@ pub enum Request {
         provider: ProviderId,
         /// The account whose home must be under the distribution's own account root.
         account: ProviderAccountId,
+    },
+    /// Check a personal profile against private storage using this distribution's link rules.
+    IsManagedProfile {
+        /// The provider folder as seen by the Linux process.
+        folder: PathBuf,
     },
     /// Resolve the actual executable after the driver applied its launch policy.
     Resolve {
@@ -146,6 +142,19 @@ pub enum Request {
     },
 }
 
+/// A provider's installer or updater, run with a fresh distribution login environment.
+#[derive(Serialize, Deserialize)]
+pub struct GuestInstall {
+    /// The provider whose credential variables must stay out of the installer.
+    pub provider: ProviderId,
+    /// The provider's installer.
+    pub program: String,
+    /// Its literal arguments.
+    pub arguments: Vec<String>,
+    /// The provider's non-interactive overrides and the checked command's search path.
+    pub environment: Vec<(String, String)>,
+}
+
 impl Operation for Request {
     const SERVICE: &'static str = "provider";
 }
@@ -172,19 +181,14 @@ pub async fn serve(
             command,
             target,
         } => watch::observe(spawner, stream, descriptor(&provider)?, command, target).await,
-        Request::Install {
-            provider,
-            program,
-            arguments,
-            environment,
-        } => {
+        Request::Install(install) => {
             command::execute(
                 spawner,
                 stream,
-                descriptor(&provider)?,
-                &program,
-                &arguments,
-                environment,
+                descriptor(&install.provider)?,
+                &install.program,
+                &install.arguments,
+                install.environment,
                 refresh,
             )
             .await
@@ -215,6 +219,12 @@ pub async fn serve(
             })
             .await??;
             stream.reply(&()).await
+        }
+        Request::IsManagedProfile { folder } => {
+            let data = &wsl::guest_folders(spawner)?.data;
+            let managed =
+                crate::account::credential_home::is_managed_profile(data, &folder).await?;
+            stream.reply(&managed).await
         }
         Request::Resolve {
             provider,

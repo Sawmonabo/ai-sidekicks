@@ -32,7 +32,7 @@ use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
     ClaudeCommandInput, run_claude_one_shot, run_claude_one_shot_reply,
 };
-use sidekicks_provider::account::credential_home::is_account_home;
+use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::resolver::credential_home_folders;
 
@@ -81,7 +81,11 @@ impl<'sources> Commands<'sources> {
         guest: Arc<GuestHome>,
     ) -> Result<Self, DriverError> {
         let folder = guest_plugin_folder(&guest);
-        if is_account_home(&guest.data, &folder) || is_account_home(&guest.mounted_data, &folder) {
+        if guest
+            .is_managed_profile(&sources.spawner, &folder)
+            .await
+            .map_err(internal)?
+        {
             return Err(plugin_failure(
                 "CLAUDE_CONFIG_DIR points to an app account.",
             ));
@@ -142,7 +146,10 @@ impl<'sources> Commands<'sources> {
             ));
             ClaudeProcessHome::Account { folders: &folders }
         } else {
-            if is_account_home(&sources.data_folder, &folder) {
+            if is_managed_profile(&sources.data_folder, &folder)
+                .await
+                .map_err(internal)?
+            {
                 return Err(plugin_failure(
                     "CLAUDE_CONFIG_DIR points to an app account.",
                 ));

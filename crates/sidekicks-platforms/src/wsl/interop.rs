@@ -57,21 +57,32 @@ fn start_in_distribution() -> io::Result<()> {
     Ok(())
 }
 
-/// Replaces an installed guest CLI with the Windows CLI for daemon and hosted account commands.
-/// Other commands continue here. Fails if the host cannot be reached or launched.
-pub fn run_host_daemon_command(arguments: &[std::ffi::OsString]) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if arguments.first().is_some_and(|arg| {
+#[cfg(target_os = "linux")]
+fn host_options(arguments: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString]> {
+    // A backup path after -- may itself be named --help or --isolated-home.
+    let options = arguments
+        .split(|arg| arg == "--")
+        .next()
+        .unwrap_or_default();
+    let forward = options.first().is_some_and(|arg| {
         arg == "daemon"
-            || (arg == "account"
+            || ((arg == "account" || arg == "data" || arg == "crash" || arg == "open")
                 && arguments.len() > 1
-                && !arguments.iter().any(|arg| arg == "--help" || arg == "-h"))
-    }) && !arguments.iter().any(|arg| {
+                && !options.iter().any(|arg| arg == "--help" || arg == "-h"))
+    }) && !options.iter().any(|arg| {
         arg == crate::ISOLATED_HOME_OPTION
             || arg
                 .to_string_lossy()
                 .starts_with(&format!("{}=", crate::ISOLATED_HOME_OPTION))
-    }) && std::env::var_os("WSL_DISTRO_NAME").is_some()
+    });
+    forward.then_some(options)
+}
+
+/// Replaces an installed guest CLI with the Windows CLI for commands owned by the host.
+/// Other commands continue here. Fails if the host cannot be reached or launched.
+pub fn run_host_daemon_command(arguments: &[std::ffi::OsString]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(options) = host_options(arguments)
         && let Some(home) =
             super::guest::runtime_data(&std::env::current_exe()?).and_then(std::path::Path::parent)
     {
@@ -82,14 +93,39 @@ pub fn run_host_daemon_command(arguments: &[std::ffi::OsString]) -> io::Result<(
                 "An isolated terminal cannot use the account's service.",
             ));
         }
+        // A stripped login environment must never redirect a guest data command to Linux.
+        let distribution = std::env::var_os("WSL_DISTRO_NAME")
+            .ok_or_else(|| io::Error::other("this terminal is outside WSL"))?;
         let mut command = std::process::Command::new(host_program()?);
-        command.args(arguments);
-        // Windows may have a desktop even when this terminal belongs to an SSH session.
-        if matches!(arguments, [group, verb, ..] if group == "account" && verb == "login")
-            && !arguments.iter().any(|arg| arg == "--no-browser")
-            && !crate::can_open_browser_here()
+        // Interop does not translate a CLI argument naming a backup or export destination.
+        if let [group, verb, rest @ ..] = arguments
+            && group == "data"
+            && (verb == "restore" || verb == "export")
         {
-            command.arg("--no-browser");
+            command.arg(group).arg(verb);
+            let mut positional = false;
+            for item in rest {
+                if !positional && item.as_encoded_bytes().starts_with(b"-") {
+                    positional = item == "--";
+                    command.arg(item);
+                } else {
+                    let folder = std::path::absolute(item)?;
+                    command.arg(translated_path(&folder, crate::PathRules::Windows)?);
+                }
+            }
+        } else {
+            command.args(options);
+            if matches!(options, [group, verb] if group == "daemon" && verb == "bridge") {
+                command.arg("--distribution").arg(distribution);
+            }
+            // Windows may have a desktop even when this terminal belongs to an SSH session.
+            if matches!(options, [group, verb, ..] if group == "account" && verb == "login")
+                && !options.iter().any(|arg| arg == "--no-browser")
+                && !crate::can_open_browser_here()
+            {
+                command.arg("--no-browser");
+            }
+            command.args(&arguments[options.len()..]);
         }
         // Keep the interop program's own terminal, signal handling and exit status.
         return Err(command.exec());
@@ -134,24 +170,46 @@ fn host_program() -> io::Result<std::path::PathBuf> {
         .filter_map(|line| line.split_once('='))
         .find_map(|(key, value)| key.eq_ignore_ascii_case("LOCALAPPDATA").then_some(value))
         .ok_or_else(|| io::Error::other("the Windows account folder is missing"))?;
-    let record = linux_path(folder)?
+    let record = translated_path(folder.as_ref(), crate::PathRules::Posix)?
         .join(RUN_FOLDER_NAME)
         .join("run")
         .join(PROGRAM_FILE);
-    linux_path(&std::fs::read_to_string(record)?)
+    translated_path(
+        std::fs::read_to_string(record)?.as_ref(),
+        crate::PathRules::Posix,
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn linux_path(windows_path: &str) -> io::Result<std::path::PathBuf> {
+fn translated_path(
+    path: &std::path::Path,
+    target: crate::PathRules,
+) -> io::Result<std::path::PathBuf> {
+    let option = match target {
+        crate::PathRules::Posix => "-u",
+        crate::PathRules::Windows => "-w",
+    };
     let output = std::process::Command::new("wslpath")
-        .args(["-u", windows_path])
+        .arg(option)
+        .arg(path)
         .output()?;
     let text = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
-    let path = std::path::PathBuf::from(text.trim_end_matches(['\r', '\n']));
-    if !output.status.success() || !path.is_absolute() {
-        return Err(io::Error::other(
-            "the Windows program folder could not be reached",
-        ));
+    let path = text.trim_end_matches(['\r', '\n']);
+    if !output.status.success() || !target.names_complete_location(path) {
+        return Err(io::Error::other("WSL could not translate the folder path"));
     }
-    Ok(path)
+    Ok(path.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_backup_name_cannot_redirect_a_guest_restore_to_the_linux_service() {
+    use std::ffi::OsString;
+
+    for name in ["--help", "-h", "--isolated-home", "--isolated-home=folder"] {
+        let restore = ["data", "restore", "--yes", "--", name].map(OsString::from);
+        assert_eq!(host_options(&restore), Some(&restore[..3]));
+        let options = ["data", "restore", name].map(OsString::from);
+        assert!(host_options(&options).is_none());
+    }
 }

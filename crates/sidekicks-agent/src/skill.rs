@@ -338,6 +338,7 @@ impl SkillLibrary {
         watch::start(
             &self.locations,
             &self.home,
+            &sidekicks_store::data_folder::data_folder(&self.home),
             &self.descriptors,
             homes,
             None,

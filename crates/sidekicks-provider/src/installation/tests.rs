@@ -8,10 +8,11 @@ use sidekicks_store::database::statement::{WriteStatement, run_statement};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{
-    CommandTarget, MarkerAnswer, MarkerEtag, forget_place, read_place_reading, read_place_readings,
-    record_check, record_marker,
+    CommandTarget, MarkerAnswer, MarkerEtag, forget_place, installation_environment,
+    read_place_reading, read_place_readings, record_check, record_marker,
 };
 use crate::driver::schema::schema_parts;
+use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use crate::driver::test_registry::first_provider;
 
 // Runs `statement` as the writer runs it, holding it to its expected row count.
@@ -41,6 +42,39 @@ fn target(path: &str, identity: &str) -> CommandTarget {
         size: 4096,
         modified_at: jiff::Timestamp::new(1_700_000_000, 123_456_789).expect("a time"),
     }
+}
+
+#[tokio::test]
+async fn updates_follow_the_personal_profile_without_using_an_account_or_its_token() {
+    let root = tempfile::tempdir().expect("the home is made");
+    let data = root.path().join("data");
+    let personal = root.path().join("personal");
+    let provider = STAND_IN_PROVIDERS[0];
+    let home = provider.credential_home_environment_names[0].to_owned();
+    let token = provider.withheld_environment_names[0].to_owned();
+    let mut login = vec![
+        (home, personal.to_string_lossy().into_owned()),
+        (token, "private".to_owned()),
+    ];
+    let environment = installation_environment(&login, provider, &data)
+        .await
+        .expect("the personal profile resolves");
+    assert_eq!(environment, login[..1]);
+
+    login[0].1 = data.join("accounts/one").to_string_lossy().into_owned();
+    let environment = installation_environment(&login, provider, &data)
+        .await
+        .expect("the managed profile resolves");
+    assert!(environment.is_empty());
+
+    std::fs::create_dir_all(data.join("accounts")).expect("the account folder is made");
+    sidekicks_platforms::make_folder_link(&data.join("accounts"), &personal)
+        .expect("the personal path links to the account folder");
+    login[0].1 = personal.join("one").to_string_lossy().into_owned();
+    let environment = installation_environment(&login, provider, &data)
+        .await
+        .expect("the linked profile resolves");
+    assert!(environment.is_empty());
 }
 
 #[test]

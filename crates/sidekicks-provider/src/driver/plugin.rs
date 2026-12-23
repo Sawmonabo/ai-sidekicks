@@ -1,16 +1,16 @@
 //! Provider-owned plugin installation and discovery. Only the provider knows its catalog,
 //! installation paths, connection state and how changes reach an account.
 
-use crate::wsl::GuestHome;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginCarriedCounts, PluginCarriedItems,
-    PluginCatalogEntry, PluginCatalogListResponse, PluginInstallRequest, PluginMarketplaceSource,
+    PluginCatalogEntry, PluginInstallRequest, PluginMarketplace, PluginMarketplaceSource,
     PluginOptionValues, PluginOptionsResponse, PluginReadResponse, PluginSection, PluginSource,
     PluginSummary, PluginToken,
 };
@@ -22,8 +22,20 @@ use url::Url;
 
 use super::contract::error::{DriverError, read_provider_words};
 use crate::account::registry::RegisteredAccount;
+use crate::wsl::GuestHome;
 
 pub mod inventory;
+
+/// Release catalog summaries and the provider's browsing resources after this much inactivity.
+pub const PLUGIN_BROWSE_IDLE: Duration = Duration::from_secs(60);
+
+/// The complete provider listing, before the daemon filters it into pages.
+pub struct PluginListing {
+    /// Plugin summaries in provider order.
+    pub plugins: Vec<PluginCatalogEntry>,
+    /// All marketplaces, including those without plugins.
+    pub marketplaces: Vec<PluginMarketplace>,
+}
 
 /// Files reported by a provider for one enabled installation. Paths belong to the provider.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -49,6 +61,23 @@ pub struct InstalledPlugins {
     pub plugins: Vec<PluginSummary>,
     /// The installations contributing files to the libraries.
     pub roots: Vec<PluginRoot>,
+}
+
+/// Which installation to read and whether the browser will ask for other rows on it.
+pub enum PluginInventory {
+    /// The person's catalog, including plugins no longer available for installation.
+    Browser(Option<Arc<GuestHome>>),
+    /// A native or distribution installation watched by the libraries.
+    Watched(Option<Arc<GuestHome>>),
+}
+
+impl PluginInventory {
+    /// The distribution whose terminal folders supply this list, if any.
+    pub fn guest(&self) -> Option<&Arc<GuestHome>> {
+        match self {
+            Self::Browser(guest) | Self::Watched(guest) => guest.as_ref(),
+        }
+    }
 }
 
 /// Access to a driver's optional marketplace and installed plugins.
@@ -79,29 +108,50 @@ pub trait ProviderPlugins: Send + Sync {
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<Option<u64>, DriverError>>;
 
-    /// Reads the catalog and its marketplaces on opening the browser.
-    fn catalog(&self) -> BoxFuture<'_, Result<PluginCatalogListResponse, DriverError>>;
+    /// The distribution serving this browser when the native installation is unavailable.
+    fn browser_guest(&self) -> BoxFuture<'_, Result<Option<Arc<GuestHome>>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Reads the catalog, requesting a fresh remote copy only on explicit refresh.
+    fn catalog(&self, force_refetch: bool) -> BoxFuture<'_, Result<PluginListing, DriverError>>;
 
     /// Reads only the installed list. Never fetches the full remote catalog.
     fn installed(
         &self,
-        guest: Option<Arc<GuestHome>>,
+        inventory: PluginInventory,
     ) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>>;
 
     /// Resolves an id against the provider's list before inspecting its contents.
     fn read(&self, id: PluginToken) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>>;
 
     /// Saves optional answers on installation before publishing the new plugin.
-    fn install(&self, request: PluginInstallRequest) -> BoxFuture<'_, Result<(), DriverError>>;
+    fn install(
+        &self,
+        request: PluginInstallRequest,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Removes an installation through its provider.
-    fn uninstall(&self, id: PluginToken) -> BoxFuture<'_, Result<(), DriverError>>;
+    fn uninstall(
+        &self,
+        id: PluginToken,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Adds a remote repository or a folder chosen by the host, returning its assigned name.
-    fn add_marketplace(&self, source: String) -> BoxFuture<'_, Result<PluginToken, DriverError>>;
+    fn add_marketplace(
+        &self,
+        source: String,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<PluginToken, DriverError>>;
 
     /// Removes a named marketplace.
-    fn remove_marketplace(&self, name: PluginToken) -> BoxFuture<'_, Result<(), DriverError>>;
+    fn remove_marketplace(
+        &self,
+        name: PluginToken,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Saves supplied fields only and reads back their presence, never the stored values.
     fn options(
@@ -122,6 +172,7 @@ pub trait ProviderPlugins: Send + Sync {
         &self,
         accounts: Vec<RegisteredAccount>,
         configured: Option<(PluginToken, PluginOptionValues)>,
+        guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 }
 
@@ -187,11 +238,11 @@ pub fn token(text: &str) -> Result<PluginToken, DriverError> {
         .map_err(|_invalid_name| plugin_failure("The provider returned an invalid plugin name."))
 }
 
-/// The summary and counts on a catalog row.
+/// The summary and any counts available without a separate detail request.
 pub fn catalog_entry(
     summary: PluginSummary,
     section: PluginSection,
-    items: &PluginCarriedItems,
+    items: Option<&PluginCarriedItems>,
 ) -> PluginCatalogEntry {
     let count = |length: usize| SafeInt::new(length as u64).expect("plugin replies are bounded");
     PluginCatalogEntry {
@@ -206,12 +257,12 @@ pub fn catalog_entry(
         has_options: summary.has_options,
         load_error: summary.load_error,
         section,
-        carries: PluginCarriedCounts {
+        carries: items.map(|items| PluginCarriedCounts {
             agents: count(items.agents.len()),
             skills: count(items.skills.len()),
             mcp_servers: count(items.mcp_servers.len()),
             hooks: count(items.hooks.len()),
-        },
+        }),
     }
 }
 

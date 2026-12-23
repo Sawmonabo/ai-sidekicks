@@ -50,6 +50,9 @@ const CHANNEL_MARKER: LatestVersionMarker = LatestVersionMarker {
 // `claude update`, which installs the newest release of the person's channel.
 const CLAUDE_UPDATE: ProviderUpdateCommand = ProviderUpdateCommand::OwnCommand(&["update"]);
 
+/// The `WinGet` package identifier in the install folder and the upgrade command.
+pub(crate) const WINGET_PACKAGE: &str = "Anthropic.ClaudeCode";
+
 // How each kind of install updates on macOS and Linux. A Homebrew cask follows the channel its
 // name says, and a system package the channel of its repository; a system package's upgrade needs
 // an administrator, so it is shown and never run.
@@ -99,7 +102,16 @@ const CLAUDE_WINDOWS_KINDS: &[InstallKindUpdate] = &[
     updated_by_claude(ProviderInstallKind::GlobalPackage),
     InstallKindUpdate {
         kind: ProviderInstallKind::WinGet,
-        command: ProviderUpdateCommand::Program(&["winget", "upgrade", "Anthropic.ClaudeCode"]),
+        command: ProviderUpdateCommand::Program(&[
+            "winget",
+            "upgrade",
+            "--id",
+            WINGET_PACKAGE,
+            "--exact",
+            "--source",
+            "winget",
+            "--disable-interactivity",
+        ]),
         marker: CHANNEL_MARKER,
     },
 ];

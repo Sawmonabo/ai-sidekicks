@@ -7,16 +7,16 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVersion};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, wsl};
 use sidekicks_provider::command_search::{list_command_folders, typed_command};
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::install_table::ProviderCommandLookup;
 use sidekicks_provider::driver::session_control::ProviderBuildChange;
 use sidekicks_provider::installation::{
-    CheckedBuild, StoredPlaceReading, read_build, read_place_reading, record_check,
+    CheckedBuild, StoredPlaceReading, installation_environment, read_build, read_place_reading,
+    record_check,
 };
-use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_provider::spawned_version::{parse_cli_version_report, resolve_provider_executable};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -29,8 +29,6 @@ pub(in crate::ipc::handlers::driver) struct Installed {
     pub(super) version: ProviderVersion,
     /// The resolved target and its update route.
     pub(super) build: CheckedBuild,
-    /// A newer version the marker already named.
-    pub(super) latest: Option<ProviderVersion>,
 }
 
 impl Installations {
@@ -47,20 +45,13 @@ impl Installations {
         Ok(self.providers.descriptor(&key.0)?.command_lookup(rules))
     }
 
-    /// The login environment without account credentials.
-    pub(super) fn environment(&self, descriptor: &ProviderDescriptor) -> Vec<(String, String)> {
-        let mut environment = self.environment.borrow().to_vec();
-        remove_environment_names(
-            &mut environment,
-            descriptor.withheld_environment_names,
-            PathRules::NATIVE,
-        );
-        remove_environment_names(
-            &mut environment,
-            descriptor.credential_home_environment_names,
-            PathRules::NATIVE,
-        );
-        environment
+    /// Takes one login snapshot for the command, failing if its profile cannot be resolved.
+    pub(super) async fn environment(
+        &self,
+        descriptor: &ProviderDescriptor,
+    ) -> io::Result<Vec<(String, String)>> {
+        let login = Arc::clone(&self.environment.borrow());
+        installation_environment(&login, descriptor, &self.data).await
     }
 
     /// The last check of one command, without starting it.
@@ -106,8 +97,7 @@ impl Installations {
         let Some(build) = self.resolve_native(key, descriptor, path).await? else {
             return Ok(None);
         };
-        let login = Arc::clone(&self.environment.borrow());
-        read_build(&self.spawner, build, descriptor, &self.home, &login)
+        read_build(&self.spawner, build, descriptor, &self.home)
             .await
             .map(Some)
     }
@@ -128,7 +118,7 @@ impl Installations {
             lookup.names.iter().map(ToString::to_string).collect()
         };
         for name in names {
-            let environment = self.environment(descriptor);
+            let environment = self.environment(descriptor).await?;
             let folders = list_command_folders(descriptor, &self.home, &environment);
             match resolve_provider_executable(&self.search, &key.0, name, environment, folders, &[])
                 .await
@@ -150,7 +140,30 @@ impl Installations {
         let _guard = self.check_lock(key).lock_owned().await;
         let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
         let build = self.inspect(key, path).await;
-        self.commit_check(key, build, refresh).await
+        self.commit_check(key, build, refresh || key.1.is_some())
+            .await
+    }
+
+    /// Background checks never reconnect to a guest that stopped during an update.
+    pub(super) async fn check_if_running(
+        self: &Arc<Self>,
+        key: &Key,
+    ) -> Result<Option<Installed>, HandlerError> {
+        let Some(Place::Wsl(place)) = &key.1 else {
+            return self.check(key, false).await;
+        };
+        let _guard = self.check_lock(key).lock_owned().await;
+        let request = sidekicks_provider::wsl::Request::Inspect {
+            provider: key.0.clone(),
+            command: self.search.override_for(&key.0, key.1.as_ref()).await?,
+        };
+        let Some(result) = wsl::request_if_running(&self.spawner, place, &request)
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?
+        else {
+            return Ok(None);
+        };
+        self.commit_check(key, Ok(result), false).await
     }
 
     /// Stores an observation under the command lock and moves sessions if the build changed.
@@ -181,20 +194,19 @@ impl Installations {
                             return None;
                         };
                         latest_version.filter(|latest| {
-                            sidekicks_provider::installation::is_newer(&version, latest)
+                            matches!(
+                                sidekicks_provider::installation::is_newer(&version, latest),
+                                Ok(true)
+                            )
                         })
                     });
                     (
                         ProviderInstallation::Installed {
                             raw_version,
                             parsed_version,
-                            latest_version: latest.clone(),
+                            latest_version: latest,
                         },
-                        Some(Installed {
-                            version,
-                            build,
-                            latest,
-                        }),
+                        Some(Installed { version, build }),
                     )
                 } else {
                     (ProviderInstallation::Indeterminate {}, None)
@@ -229,7 +241,8 @@ impl Installations {
         )
         .map(|path| path.as_str().to_owned());
         self.arm_watch(key, path.clone(), target.cloned());
-        if installed.is_some() {
+        // A driver's settings refresh can launch a terminal service and wake a stopped guest.
+        if installed.is_some() && (key.1.is_none() || refresh) {
             let values = inputs
                 .provider_settings
                 .as_map()
@@ -291,7 +304,7 @@ impl Installations {
                     let run = async {
                         let path = checks.search.override_for(&key.0, key.1.as_ref()).await?;
                         let build = checks.inspect(&key, path).await;
-                        checks.commit_check(&key, build, false).await
+                        checks.commit_check(&key, build, key.1.is_some()).await
                     };
                     if let Some(Err(error)) = checks.stop.run_until_cancelled(run).await {
                         tracing::warn!(?error, "a provider check failed");

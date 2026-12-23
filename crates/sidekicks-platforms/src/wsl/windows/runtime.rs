@@ -21,8 +21,9 @@ use crate::windows::file_system::hold_parents;
 use crate::windows::process_user::read_user_sid_text;
 use crate::windows::run_folder::check_isolated_path;
 use crate::wsl::{
-    Distribution, DistributionPath, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH, InstalledRuntime,
-    MOUNT_FOLDER, READY_DEADLINE, RuntimeConfig, SERVER_MODE, StorageRemoval, invalid_data,
+    Distribution, DistributionPath, GUEST_HOME_SUFFIX, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH,
+    InstalledRuntime, MOUNT_FOLDER, READY_DEADLINE, RuntimeConfig, SERVER_MODE, StorageRemoval,
+    data_path, invalid_data, login_home,
 };
 use crate::{PipeChild, Spawner, check_private_run_folder, real_path};
 
@@ -77,7 +78,7 @@ where
         .as_ref()
         .map_or("", |runtime| runtime.home.as_str());
     let profile = timeout(bound, prepare(spawner, distro, &source, previous_home)).await??;
-    let mount = format!("{}/{DAEMON_DATA_FOLDER_NAME}/{MOUNT_FOLDER}", profile.home);
+    let mount = format!("{}/{MOUNT_FOLDER}", data_path(&profile.home));
     let action = if profile.mounted { "verify" } else { "mount" };
     mount_private(spawner, distro, &source, &profile, &mount, action).await?;
     // Digest folders are immutable. Keep the last working record through every failed step,
@@ -165,8 +166,8 @@ where
 
 fn runtime_folder(runtime: &InstalledRuntime) -> String {
     format!(
-        "{}/{DAEMON_DATA_FOLDER_NAME}/runtime/sha256-{}",
-        runtime.home,
+        "{}/runtime/sha256-{}",
+        data_path(&runtime.home),
         runtime.digest.as_str()
     )
 }
@@ -179,7 +180,7 @@ async fn start(
     let binary = format!("{}/bin/sidekicks-daemon", runtime_folder(runtime));
     let mut start = command(&[
         "--cd",
-        &runtime.home,
+        login_home(&runtime.home),
         "--distribution",
         distro,
         "--exec",
@@ -201,7 +202,7 @@ async fn select(
 ) -> io::Result<()> {
     let folder = runtime_folder(current);
     let previous = previous.map(runtime_folder);
-    let mut parameters = vec![current.home.as_str(), folder.as_str()];
+    let mut parameters = vec![login_home(&current.home), folder.as_str()];
     if let Some(previous) = previous.as_deref() {
         parameters.push(previous);
     }
@@ -295,6 +296,7 @@ async fn prepare(
             BACKUP_DATABASE_FILE_NAME,
             BACKUP_DEFAULT_FOLDER_NAME,
             previous_home,
+            GUEST_HOME_SUFFIX,
         ],
     )
     .await?;
@@ -325,7 +327,7 @@ fn parse_profile(output: &str, isolated: &str) -> io::Result<Profile> {
         || home.contains('\\')
         || home.chars().any(char::is_control)
         || (!isolated.is_empty() && isolated != home)
-        || (isolated.is_empty() && crate::wsl::is_isolated_home(Path::new(&home)))
+        || (isolated.is_empty() && crate::wsl::is_isolated_home(Path::new(login_home(&home))))
         || home.split('/').any(|part| matches!(part, "." | ".."))
         || !matches!(library.as_str(), "musl" | "glibc")
     {
@@ -404,6 +406,7 @@ pub(in crate::wsl) async fn remove_storage(
         },
         BACKUP_DATABASE_FILE_NAME,
         BACKUP_DEFAULT_FOLDER_NAME,
+        GUEST_HOME_SUFFIX,
     ];
     let output = timeout(COLD_DEADLINE, script(spawner, distro, REMOVE, &args)).await??;
     if output == "absent" {
@@ -414,7 +417,7 @@ pub(in crate::wsl) async fn remove_storage(
         return Err(invalid_data("the WSL installation changed owners"));
     }
     if profile.mounted {
-        let target = format!("{home}/{DAEMON_DATA_FOLDER_NAME}/{MOUNT_FOLDER}");
+        let target = format!("{}/{MOUNT_FOLDER}", data_path(home));
         mount_private(spawner, distro, &source, &profile, &target, "unmount").await?;
     }
     let mut removal = args.to_vec();

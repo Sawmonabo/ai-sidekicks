@@ -86,14 +86,6 @@ pub(crate) async fn execute<T: Work>(
     })
 }
 
-pub(crate) fn home(spawner: &Spawner) -> io::Result<PathBuf> {
-    wsl::guest_folders(spawner)?
-        .data
-        .parent()
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("No home directory for the registry"))
-}
-
 pub(crate) async fn activate(spawner: &Spawner, place: &WslPlace) -> io::Result<PathBuf> {
     wsl::request(spawner, place, &Request(Kind::Home, ())).await
 }
@@ -117,7 +109,7 @@ pub async fn serve(
     match kind {
         Kind::Home => {
             let mut stream = stream;
-            stream.reply(&home(spawner)?).await
+            stream.reply(&wsl::guest_folders(spawner)?.login).await
         }
         Kind::Watch => skill::watch::serve(spawner, args, stream, providers).await,
         Kind::Skills => reply::<skill::registry::Read>(args, stream, providers).await,

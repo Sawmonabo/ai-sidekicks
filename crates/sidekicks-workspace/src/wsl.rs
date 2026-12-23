@@ -148,7 +148,8 @@ pub async fn serve(
             stream.reply(&translated).await
         }
         Work::List(request) => {
-            let listing = FolderListService::new(folders::home(git.spawner())?, git.clone());
+            let home = &wsl::guest_folders(git.spawner())?.login;
+            let listing = FolderListService::new(home.clone(), git.clone());
             let result = match listing.local_listing(request).await {
                 Ok(listing) => Ok(listing),
                 Err(FolderListError::Refused(refusal)) => Err(refusal),

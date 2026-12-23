@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import type { PluginSummary } from "@ai-sidekicks/contracts/plugin";
+import type { PluginReadResponse, PluginSummary } from "@ai-sidekicks/contracts/plugin";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
@@ -15,6 +15,7 @@ import { PluginQuestion, type PluginChange } from "./PluginQuestion.js";
 export function PluginPanel({
   plugin,
   revision,
+  details,
   expanded,
   change,
   submission,
@@ -23,6 +24,7 @@ export function PluginPanel({
 }: {
   readonly plugin: PluginSummary;
   readonly revision: number;
+  readonly details: ReturnType<typeof useDaemonRead<PluginReadResponse>>;
   readonly expanded: boolean;
   readonly change: PluginChange | undefined;
   readonly submission: PluginSubmission;
@@ -32,17 +34,11 @@ export function PluginPanel({
   const bridge = usePlatformBridge();
   const clock = useClock();
   const { provider, id } = plugin;
-  const read = useCallback(
-    (signal: AbortSignal) => callDaemon(bridge, "plugin.read", { provider, id }, { signal }),
-    [bridge, provider, id],
-  );
   const readOptions = useCallback(
     (signal: AbortSignal) =>
       callDaemon(bridge, "plugin.options.read", { provider, id }, { signal }),
     [bridge, provider, id],
   );
-  const needsDetails = expanded || change === "install";
-  const details = useDaemonRead(needsDetails ? read : undefined, revision);
   const settings = useDaemonRead(change === "options" ? readOptions : undefined, revision);
   const fields = change === "install" ? details : change === "options" ? settings : undefined;
   const contents = details.reply?.status === "served" ? details.reply.value : undefined;

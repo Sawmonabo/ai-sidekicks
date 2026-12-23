@@ -53,6 +53,7 @@ use crate::lifecycle::service_events::CodexDriverServiceEvents;
 use crate::lifecycle::views::CodexSessionViews;
 use crate::mcp::live_switch::CodexSessionServerSwitch;
 use crate::model_windows::CodexModelWindowCache;
+use crate::plugins::PluginCatalog;
 use crate::pricing::compose_codex_live_pricing;
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::rules::CodexProjectRuleFiles;
@@ -136,6 +137,8 @@ pub(crate) struct CodexDriver {
     pub(super) log_expiry: AccountHomeLogExpiry,
     /// The Codex service of each credential home.
     pub(super) registry: Arc<CodexServiceRegistry>,
+    /// The browser's temporary hold on the catalog service and its plugin addresses.
+    pub(super) plugin_catalog: PluginCatalog,
     release: Arc<CodexConversationRelease>,
     /// The switch of each session's own set of tool servers.
     pub(super) session_servers: Arc<CodexSessionServerSwitch>,
@@ -476,6 +479,7 @@ impl CodexDriver {
             }),
             log_expiry: AccountHomeLogExpiry::default(),
             registry,
+            plugin_catalog: PluginCatalog::default(),
             release,
             session_servers: Arc::new(CodexSessionServerSwitch {
                 runtime_bindings: Arc::clone(&services.runtime_bindings),

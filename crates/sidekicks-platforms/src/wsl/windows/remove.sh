@@ -1,6 +1,4 @@
-home=${1:-$HOME}
-[ "$home" = "$5" ] || { echo "The WSL installation changed homes."; exit 1; }
-data=$home/$2
+resolve_profile "$1" "$2" "$5" "$9" remove
 if [ ! -e "$data" ] && [ ! -L "$data" ]; then printf absent; exit 0; fi
 check_directory "$home"
 check_private "$data"
@@ -17,22 +15,19 @@ if [ "$6" = erase ] && [ -e "$data/$7" ]; then
     echo "A Linux background service also uses $data."
     exit 1
 fi
-if [ "$#" = 8 ]; then describe_profile; exit 0; fi
+if [ "$#" = 9 ]; then describe_profile "$mounted"; exit 0; fi
 [ "$mounted" = no ] || exit 1
 cd -P "$data"
 [ "$(pwd -P)" = "$data" ] || exit 1
 check_no_mounts "$data"
 runtime=$data/runtime
 if [ -e "$runtime" ] || [ -L "$runtime" ]; then check_private "$runtime"; fi
-link=$home/.local/bin/sidekicks
-if [ -L "$link" ]; then
-    check_directory "$home/.local/bin"
-    target=$(readlink "$link")
-    folder=${target%/bin/sidekicks}
-    if [ "$target" != "$folder" ] && [ ! -L "$folder" ] && owned_runtime "$folder"; then
-        rm "$link"
+for link in "$login/.local/bin/sidekicks" "$login/.local/bin/sidekicks-windows"; do
+    if [ -L "$link" ]; then
+        check_directory "$login/.local/bin"
+        if owns_command "$link"; then rm "$link"; fi
     fi
-fi
+done
 if [ -d "$runtime" ]; then
     prune_runtimes "" ""
     if [ -z "$(ls -A "$runtime")" ]; then rmdir "$runtime"; fi
@@ -40,7 +35,7 @@ fi
 if [ "$6" = erase ]; then
     backups=$8
     mount=$3
-    shift 9
+    shift 10
     backup_lock=$1
     workspaces=$2
     shift 2
@@ -53,11 +48,11 @@ if [ "$6" = erase ]; then
                 for workspace in "./$entry"/* "./$entry"/.[!.]* "./$entry"/..?*; do
                     [ -e "$workspace" ] || [ -L "$workspace" ] || continue
                     name=${workspace##*/}
-                    [ "${#name}" -eq 36 ] && printf '%s\n' "$name" |
-                        grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$' || {
+                    if [ "${#name}" -ne 36 ] || ! printf '%s\n' "$name" |
+                        grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'; then
                         echo "The workspace entry $name does not belong to a session."
                         exit 1
-                    }
+                    fi
                 done
                 found=$(find "./$entry" -name "$backup_lock" -print -quit)
             else

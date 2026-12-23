@@ -51,21 +51,32 @@ pub(crate) fn run_data_folder_mode<T: Serialize, Act>(
 where
     Act: Future<Output = DaemonModeOutcome<T>>,
 {
-    let home = isolated_home
+    let Some(home_folder) = isolated_home
         .map(Path::to_path_buf)
-        .or_else(std::env::home_dir);
-    let outcome = match home {
-        None => DaemonModeOutcome::failed(format!("the {mode} found no home folder")),
-        Some(home) => match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime.block_on(act(ModeFolders {
-                data_folder: data_folder(&home),
-                home_folder: home,
-            })),
-            Err(failure) => not_started(&format!("the {mode}'s runtime did not start"), &failure),
-        },
+        .or_else(std::env::home_dir)
+    else {
+        return write_mode_outcome::<T>(
+            mode,
+            &DaemonModeOutcome::failed(format!("the {mode} found no home folder")),
+        );
+    };
+    let data_folder = data_folder(&home_folder);
+    // Refuse before a mode can read settings, create folders or change their permissions.
+    if let Err(failure) = sidekicks_platforms::wsl::check_native_storage(&data_folder) {
+        return write_mode_outcome::<T>(
+            mode,
+            &not_started("the data folder is unavailable", &failure),
+        );
+    }
+    let outcome = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(act(ModeFolders {
+            home_folder,
+            data_folder,
+        })),
+        Err(failure) => not_started(&format!("the {mode}'s runtime did not start"), &failure),
     };
     write_mode_outcome(mode, &outcome)
 }

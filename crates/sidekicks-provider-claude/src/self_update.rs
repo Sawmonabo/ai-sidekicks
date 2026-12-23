@@ -1,21 +1,22 @@
 //! Whether the person keeps Claude Code from updating itself, and which release channel its
 //! updates follow, read from their own environment and settings files as Claude Code reads them,
 //! never from the daemon's own process environment.
-use futures::future::BoxFuture;
-use sidekicks_provider::driver::install_table::ProviderInstallKind;
-use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 
 use std::path::{Path, PathBuf};
 
+use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::install_table::ProviderInstallKind;
+use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
+use sidekicks_provider::switch_variable::is_switched_on;
 
+use crate::descriptor::WINGET_PACKAGE;
 use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::session::settings_file::{
     ClaudeSettingsFiles, ClaudeSettingsReadError, find_claude_setting,
     read_claude_managed_settings, read_claude_settings_file,
 };
-use sidekicks_provider::switch_variable::is_switched_on;
 
 // The settings key holding the variables Claude Code writes into its environment.
 const ENV_KEY: &str = "env";
@@ -239,6 +240,21 @@ async fn read_settings(file: &Path) -> Result<Option<Map<String, Value>>, Claude
             failure,
         })
 }
+
+// User and machine installs have different roots above WinGet's packages folder.
+fn is_winget_install(path: &Path) -> bool {
+    path.ancestors().any(|folder| {
+        folder
+            .parent()
+            .is_some_and(|root| root.ends_with("WinGet/Packages"))
+            && folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.split_once('_'))
+                .is_some_and(|(id, _)| id.eq_ignore_ascii_case(WINGET_PACKAGE))
+    })
+}
+
 /// Identifies the command's installer and reads the person's own update choices.
 pub(crate) fn read_update(
     source: UpdateSource<'_>,
@@ -262,13 +278,7 @@ pub(crate) fn read_update(
             .any(|dir| dir.ends_with("node_modules/@anthropic-ai/claude-code"))
         {
             ProviderInstallKind::GlobalPackage
-        } else if source.path.ancestors().any(|dir| {
-            dir.parent()
-                .is_some_and(|root| root.ends_with("Microsoft/WinGet/Packages"))
-                && dir
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("Anthropic.ClaudeCode_"))
-        }) {
+        } else if is_winget_install(source.path) {
             ProviderInstallKind::WinGet
         } else {
             ProviderInstallKind::Unknown
@@ -283,4 +293,24 @@ pub(crate) fn read_update(
             automatic: policy.kept_from_updating.is_none(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_winget_install;
+
+    #[test]
+    fn winget_updates_only_its_own_package_in_either_install_scope() {
+        for root in ["AppData/Local/Microsoft", "Program Files"] {
+            let packages = Path::new(root).join("WinGet/Packages");
+            assert!(is_winget_install(
+                &packages.join("Anthropic.ClaudeCode_source/claude.exe")
+            ));
+            assert!(!is_winget_install(
+                &packages.join("Anthropic.ClaudeCodeOther_source/claude.exe")
+            ));
+        }
+    }
 }

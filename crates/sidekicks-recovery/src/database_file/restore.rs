@@ -258,16 +258,16 @@ pub(crate) async fn restore_backup(
     let data_folder = data_folder(home);
     let locked_folder = data_folder.clone();
     let _lock = tokio::task::spawn_blocking(move || {
+        let folder_error = |source| RestoreError::DataFolder {
+            path: locked_folder.clone(),
+            source,
+        };
+        sidekicks_platforms::wsl::check_native_storage(&locked_folder).map_err(folder_error)?;
         for name in [DAEMON_LOCK_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME] {
             check_restore_path(&locked_folder, &locked_folder.join(name))
                 .map_err(RestoreError::MirrorList)?;
         }
-        create_missing_private_folders(&locked_folder).map_err(|source| {
-            RestoreError::DataFolder {
-                path: locked_folder.clone(),
-                source,
-            }
-        })?;
+        create_missing_private_folders(&locked_folder).map_err(folder_error)?;
         DataFolderLock::take(&locked_folder).map_err(|failure| match failure {
             DataFolderLockError::Held(held) => RestoreError::Held(held),
             DataFolderLockError::Lock { .. } | DataFolderLockError::RecordProcessId { .. } => {

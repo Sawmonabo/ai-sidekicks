@@ -9,7 +9,7 @@ use sidekicks_agent::definition::file::ours::own_agent_folder;
 use sidekicks_agent::skill::OWN_ROOT;
 use sidekicks_agent::tools::listener::port_file_path;
 use sidekicks_contracts::daemon::data::{
-    DAEMON_DATA_FOLDER_NAME, DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME,
+    DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME, DAEMON_PROCESS_ID_FILE_NAME,
 };
 use sidekicks_contracts::daemon::secrets_place::SECRETS_PLACE_RECORD_FILE_NAME;
 use sidekicks_contracts::machine::settings::MACHINE_SETTINGS_FILE_PATH_SEGMENTS;
@@ -176,7 +176,7 @@ fn overlaps_guest_storage(data: &Path, folder: &Path, names: &[String]) -> io::R
 }
 
 fn in_guest_storage(home: &str, path: &str, names: &[String]) -> bool {
-    let data = format!("{home}/{DAEMON_DATA_FOLDER_NAME}");
+    let data = sidekicks_platforms::wsl::data_path(home);
     path == data
         || path
             .strip_prefix(&data)

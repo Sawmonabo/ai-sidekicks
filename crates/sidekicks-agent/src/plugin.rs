@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plugin::{
-    PluginAppListRequest, PluginAppListResponse, PluginCatalogListRequest,
-    PluginCatalogListResponse, PluginInstallRequest, PluginInstallResponse,
+    PluginAppListRequest, PluginAppListResponse, PluginInstallRequest, PluginInstallResponse,
     PluginInstalledListRequest, PluginInstalledListResponse, PluginMarketplaceAddRequest,
     PluginMarketplaceAddResponse, PluginMarketplaceRemoveRequest, PluginMarketplaceRemoveResponse,
     PluginOptionValues, PluginOptionsResponse, PluginOptionsUpdateRequest, PluginReadResponse,
@@ -24,7 +23,7 @@ use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::contract::ProviderDriver;
 pub use sidekicks_provider::driver::plugin::PluginRoot;
 use sidekicks_provider::driver::plugin::{
-    ProviderPlugins, marketplace_source, plugin_failure, token,
+    PluginInventory, ProviderPlugins, marketplace_source, plugin_failure,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -35,17 +34,16 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::definition::watch::{RegistryFileWatch, RegistryNotice, RegistryRoot};
 
+mod catalog;
 pub(crate) mod distribution;
-
-const PAGE_SIZE: usize = 100;
 
 /// The daemon's provider catalog and the installed files published to saved agents and skills.
 pub struct PluginLibrary {
     providers: Arc<ProviderRegistry>,
     accounts: Arc<ProviderAccountRegistry>,
     roots: watch::Sender<Arc<Vec<PluginRoot>>>,
-    operations: KeyedLock<ProviderId>,
-    pages: Mutex<HashMap<ProviderId, PluginCatalogListResponse>>,
+    operations: Arc<KeyedLock<ProviderId>>,
+    pages: Mutex<HashMap<ProviderId, catalog::Catalog>>,
     revisions: Mutex<HashMap<ProviderId, u64>>,
 }
 
@@ -70,7 +68,7 @@ impl PluginLibrary {
         let library = Arc::new(Self {
             providers,
             accounts,
-            operations: KeyedLock::new(),
+            operations: Arc::default(),
             roots: watch::channel(Arc::new(Vec::new())).0,
             pages: Mutex::default(),
             revisions: Mutex::default(),
@@ -175,7 +173,8 @@ impl PluginLibrary {
         {
             return Ok(());
         }
-        self.publish(id, provider, true, None).await?;
+        self.publish(id, provider, PluginInventory::Watched(None), true, None)
+            .await?;
         Ok(())
     }
 
@@ -183,26 +182,37 @@ impl PluginLibrary {
         &self,
         id: &ProviderId,
         driver: &dyn ProviderPlugins,
+        inventory: PluginInventory,
         changed: bool,
         configured: Option<(PluginToken, PluginOptionValues)>,
     ) -> Result<Vec<PluginSummary>, HandlerError> {
-        let revision = if changed {
+        if changed {
+            self.pages.lock().await.remove(id);
+        }
+        let native = inventory.guest().is_none();
+        let revision = if changed && native {
             driver.revision(None).await?
         } else {
             None
         };
         let delivery = if changed {
-            self.pages.lock().await.remove(id);
             let accounts = self
                 .accounts
                 .list(Some(id.clone()))
                 .await
                 .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-            driver.refresh(accounts, configured).await
+            driver
+                .refresh(accounts, configured, inventory.guest().cloned())
+                .await
         } else {
             Ok(())
         };
-        let installed = driver.installed(None).await?;
+        let installed = driver.installed(inventory).await?;
+        if !native {
+            // Each distribution's file watcher publishes its own paths to the libraries.
+            delivery?;
+            return Ok(installed.plugins);
+        }
         self.roots.send_if_modified(|current| {
             if !changed
                 && current
@@ -227,63 +237,6 @@ impl PluginLibrary {
             }
         }
         Ok(installed.plugins)
-    }
-
-    /// Filters a fresh catalog and serves its remaining pages from a single per-provider snapshot.
-    pub async fn catalog(
-        &self,
-        request: PluginCatalogListRequest,
-    ) -> Result<PluginCatalogListResponse, HandlerError> {
-        let id = request.provider;
-        let _hold = self.operations.acquire(id.clone()).await;
-        let cursor = request
-            .cursor
-            .as_ref()
-            .map(|value| value.as_str().parse::<usize>())
-            .transpose()
-            .map_err(|_invalid_cursor| plugin_failure("This catalog page is no longer available."))?
-            .unwrap_or(0);
-        let prior = self.pages.lock().await.remove(&id);
-        let mut catalog = match prior {
-            Some(prior) if cursor != 0 => prior,
-            _ => plugins(&self.providers.lookup(&id)?)?.catalog().await?,
-        };
-        let query = request
-            .query
-            .map_or_default(|query| query.into_string().to_lowercase());
-        let mut entries = catalog
-            .plugins
-            .iter()
-            .filter(|entry| {
-                query.is_empty()
-                    || [
-                        entry.name.as_str(),
-                        entry.display_name.as_str(),
-                        entry.description.as_str(),
-                        entry.marketplace.as_str(),
-                    ]
-                    .iter()
-                    .any(|value| value.to_lowercase().contains(&query))
-            })
-            .skip(cursor);
-        let plugins = entries.by_ref().take(PAGE_SIZE).cloned().collect();
-        let next_cursor = if entries.next().is_some() {
-            Some(token(&cursor.saturating_add(PAGE_SIZE).to_string())?)
-        } else {
-            None
-        };
-        let marketplaces = if next_cursor.is_some() {
-            let marketplaces = catalog.marketplaces.clone();
-            self.pages.lock().await.insert(id, catalog);
-            marketplaces
-        } else {
-            std::mem::take(&mut catalog.marketplaces)
-        };
-        Ok(PluginCatalogListResponse {
-            plugins,
-            marketplaces,
-            next_cursor,
-        })
     }
 
     /// One plugin's source and inventory, including its option schema before installation.
@@ -312,7 +265,9 @@ impl PluginLibrary {
         for id in ids {
             let driver = self.providers.lookup(&id)?;
             let _hold = self.operations.acquire(id.clone()).await;
-            rows.extend(self.publish(&id, plugins(&driver)?, false, None).await?);
+            let provider = plugins(&driver)?;
+            let inventory = PluginInventory::Browser(provider.browser_guest().await?);
+            rows.extend(self.publish(&id, provider, inventory, false, None).await?);
         }
         Ok(PluginInstalledListResponse { plugins: rows })
     }
@@ -331,9 +286,16 @@ impl PluginLibrary {
             .options
             .clone()
             .map(|options| (selected.clone(), options));
-        provider.install(request).await?;
+        let guest = provider.browser_guest().await?;
+        provider.install(request, guest.clone()).await?;
         let plugin = self
-            .publish(&id, provider, true, configured)
+            .publish(
+                &id,
+                provider,
+                PluginInventory::Browser(guest),
+                true,
+                configured,
+            )
             .await?
             .into_iter()
             .find(|plugin| plugin.id == selected)
@@ -349,9 +311,16 @@ impl PluginLibrary {
         let driver = self.providers.lookup(&request.provider)?;
         let provider = plugins(&driver)?;
         let _hold = self.operations.acquire(request.provider.clone()).await;
-        provider.uninstall(request.id).await?;
-        self.publish(&request.provider, provider, true, None)
-            .await?;
+        let guest = provider.browser_guest().await?;
+        provider.uninstall(request.id, guest.clone()).await?;
+        self.publish(
+            &request.provider,
+            provider,
+            PluginInventory::Browser(guest),
+            true,
+            None,
+        )
+        .await?;
         Ok(PluginUninstallResponse {
             uninstalled: True::default(),
         })
@@ -381,6 +350,7 @@ impl PluginLibrary {
         self.publish(
             &request.provider,
             provider,
+            PluginInventory::Browser(provider.browser_guest().await?),
             true,
             Some((request.id, request.values)),
         )
@@ -396,11 +366,25 @@ impl PluginLibrary {
         let driver = self.providers.lookup(&request.provider)?;
         let provider = plugins(&driver)?;
         let _hold = self.operations.acquire(request.provider.clone()).await;
-        let name = provider
-            .add_marketplace(marketplace_source(request.source)?)
-            .await?;
-        self.publish(&request.provider, provider, true, None)
-            .await?;
+        let guest = provider.browser_guest().await?;
+        let mut source = marketplace_source(request.source)?;
+        if let Some(guest) = &guest
+            && std::path::Path::new(&source).is_absolute()
+        {
+            source = crate::wsl::picked(&source, Some(&guest.place))
+                .ok_or_else(|| plugin_failure("Choose a folder in the provider's distribution."))?
+                .to_string_lossy()
+                .into_owned();
+        }
+        let name = provider.add_marketplace(source, guest.clone()).await?;
+        self.publish(
+            &request.provider,
+            provider,
+            PluginInventory::Browser(guest),
+            true,
+            None,
+        )
+        .await?;
         Ok(PluginMarketplaceAddResponse { name })
     }
 
@@ -412,9 +396,18 @@ impl PluginLibrary {
         let driver = self.providers.lookup(&request.provider)?;
         let provider = plugins(&driver)?;
         let _hold = self.operations.acquire(request.provider.clone()).await;
-        provider.remove_marketplace(request.name).await?;
-        self.publish(&request.provider, provider, true, None)
+        let guest = provider.browser_guest().await?;
+        provider
+            .remove_marketplace(request.name, guest.clone())
             .await?;
+        self.publish(
+            &request.provider,
+            provider,
+            PluginInventory::Browser(guest),
+            true,
+            None,
+        )
+        .await?;
         Ok(PluginMarketplaceRemoveResponse {
             removed: True::default(),
         })

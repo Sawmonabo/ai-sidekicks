@@ -70,16 +70,17 @@ impl CodexServiceRegistry {
     ) -> Result<HeldServiceOnHome, CodexError> {
         let home = if let Some(guest) = guest {
             let folder = personal_folder(guest);
-            for data in [&guest.data, &guest.mounted_data] {
-                super::check_personal_folder(data, &folder).map_err(CodexError::Driver)?;
-            }
+            self.check_personal_folder(Some(guest), &folder)
+                .await
+                .map_err(CodexError::Driver)?;
             CodexServiceHome {
                 codex_home: guest.host_path(&folder),
                 kind: CodexHomeKind::PersonalFolder,
             }
         } else {
             let home = self.homes.terminal_reach_home();
-            super::check_personal_folder(&self.dependencies.data_folder, &home.codex_home)
+            self.check_personal_folder(None, &home.codex_home)
+                .await
                 .map_err(CodexError::Driver)?;
             home
         };

@@ -8,15 +8,17 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::provider::install::PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::{
-    Spawner, file_facts, find_executables, read_child_exit, start_child_tree,
+    PathRules, Spawner, file_facts, find_executables, read_child_exit, start_child_tree,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 
 use super::{CommandTarget, UpdateReading};
+use crate::account::credential_home::is_managed_profile;
 use crate::command_search::{VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
 use crate::program_run::{ProgramRunRequest, program_command, run_program_to_end};
+use crate::spawn_environment::remove_environment_names;
 use crate::spawned_version::ResolvedProviderExecutable;
 
 /// The build found by a check, with its filesystem identity and printed version.
@@ -26,6 +28,8 @@ pub struct CheckedBuild {
     pub target: CommandTarget,
     /// What the command printed.
     pub version_output: String,
+    /// The search path used to run this command, including its installation's runtime folder.
+    pub search_path: Option<String>,
     /// How to check and update the installed command in this place.
     pub update: UpdateReading,
 }
@@ -47,19 +51,46 @@ impl CommandTarget {
     }
 }
 
+/// Keeps the person's profile for checks and updates, excluding the driver's withheld variables
+/// and daemon-managed folders. Fails if a profile's location cannot be resolved.
+pub async fn installation_environment(
+    login: &[(String, String)],
+    descriptor: &ProviderDescriptor,
+    data: &Path,
+) -> io::Result<Vec<(String, String)>> {
+    let rules = PathRules::NATIVE;
+    let mut environment = login.to_vec();
+    remove_environment_names(
+        &mut environment,
+        descriptor.withheld_environment_names,
+        rules,
+    );
+    for &name in descriptor.credential_home_environment_names {
+        let Some(folder) = rules
+            .environment_value(login, name)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if is_managed_profile(data, Path::new(folder)).await? {
+            remove_environment_names(&mut environment, &[name], rules);
+        }
+    }
+    Ok(environment)
+}
+
 /// Checks one resolved command without opening a provider session.
 pub async fn read_build(
     spawner: &Spawner,
     build: ResolvedProviderExecutable,
     descriptor: &ProviderDescriptor,
     home: &Path,
-    login: &[(String, String)],
 ) -> io::Result<CheckedBuild> {
     let target = CommandTarget::read(build.resolved_executable_path).await?;
     let request = ProgramRunRequest {
         program: target.resolved_path.clone(),
         arguments: vec!["--version".into()],
-        environment: build.environment,
+        environment: build.environment.clone(),
         working_folder: None,
     };
     let output = run_program_to_end(
@@ -77,10 +108,13 @@ pub async fn read_build(
             output.status
         )));
     }
-    let update = UpdateReading::read(spawner, descriptor, home, login, &target).await;
+    let update = UpdateReading::read(spawner, descriptor, home, &build.environment, &target).await;
     Ok(CheckedBuild {
         target,
         update,
+        search_path: PathRules::NATIVE
+            .environment_value(&build.environment, "PATH")
+            .map(str::to_owned),
         version_output: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
     })
 }

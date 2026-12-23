@@ -125,14 +125,17 @@ impl SkillLibrary {
         place: Option<&WslPlace>,
         refresh: Refresh,
     ) -> Result<(), HandlerError> {
-        let home = if let Some(place) = place {
+        let (home, data) = if let Some(place) = place {
             let guests = self.guests.lock().await;
             let Some(guest) = guests.get(place) else {
                 return Ok(());
             };
-            guest.home.clone()
+            (guest.home.clone(), guest.data.clone())
         } else {
-            self.home.clone()
+            (
+                self.home.clone(),
+                sidekicks_store::data_folder::data_folder(&self.home),
+            )
         };
         let listed = self.list();
         let projects = self.attached(place).await?;
@@ -145,7 +148,7 @@ impl SkillLibrary {
             refresh
         };
         let (settings, settings_only) =
-            Changes::select(&refresh, &self.descriptors, &homes, &projects, &home, place);
+            Changes::select(&refresh, &self.descriptors, &homes, &projects, &data, place);
         let current = || {
             listed
                 .skills

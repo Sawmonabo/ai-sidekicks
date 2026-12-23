@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { PluginMarketplace } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
@@ -19,34 +19,46 @@ export function MarketplaceList({
   readonly onSettled: (failure: ExtendedRefusal | undefined) => void;
 }): React.JSX.Element | null {
   const [removing, setRemoving] = useState<string>();
+  const trigger = useRef<HTMLButtonElement>(null);
   if (!marketplaces.length) return null;
   return (
     <div className="meridian-plugins__markets">
-      <span className="meridian-plugins__note">Marketplaces</span>
+      <span>Marketplaces</span>
       {marketplaces.map(({ name, removable }) => (
-        <div key={name} className="meridian-plugins__actions">
-          <span>{name}</span>
-          {removable &&
-            (removing === name ? (
-              <RemoveMarketplace
-                provider={provider}
-                name={name}
-                onCancel={() => setRemoving(undefined)}
-                onSettled={onSettled}
-              />
-            ) : (
-              <button
-                className="meridian-clickable-word"
-                type="button"
-                aria-label={`Remove marketplace ${name}`}
-                disabled={removing !== undefined}
-                onClick={() => setRemoving(name)}
-              >
-                Remove
-              </button>
-            ))}
+        <div key={name} className="meridian-plugins__market">
+          <code>{name}</code>
+          {removable && (
+            <button
+              className="meridian-clickable-word"
+              type="button"
+              aria-label={`Remove marketplace ${name}`}
+              aria-expanded={removing === name}
+              aria-disabled={removing !== undefined}
+              onClick={(event) => {
+                if (removing !== undefined) return;
+                trigger.current = event.currentTarget;
+                setRemoving(name);
+              }}
+            >
+              Remove
+            </button>
+          )}
         </div>
       ))}
+      {removing !== undefined && (
+        <RemoveMarketplace
+          provider={provider}
+          name={removing}
+          onCancel={() => {
+            setRemoving(undefined);
+            trigger.current?.focus();
+          }}
+          onSettled={(failure) => {
+            setRemoving(undefined);
+            onSettled(failure);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -76,26 +88,29 @@ function RemoveMarketplace({
     onSettled(reply.status === "refused" ? reply.refusal : undefined);
   }
   return (
-    <div {...confirmation} className="meridian-plugins__actions">
+    <div {...confirmation} className="meridian-plugins__marketplace">
       <span>
-        Remove {name} from {providerName} in the terminal and on all its accounts in Sidekicks?
+        Remove <code>{name}</code> from {providerName} in the terminal and on all its accounts in
+        Sidekicks?
       </span>
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        disabled={pending}
-        onClick={onCancel}
-      >
-        Cancel
-      </button>
-      <button
-        className="meridian-action-button meridian-action-button--compact meridian-action-button--destructive meridian-action-button--raised"
-        type="button"
-        disabled={pending}
-        onClick={() => void remove()}
-      >
-        {pending ? "Removing…" : "Remove"}
-      </button>
+      <div className="meridian-plugins__actions">
+        <button
+          type="button"
+          className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
+          disabled={pending}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+        <button
+          className="meridian-action-button meridian-action-button--compact meridian-action-button--destructive meridian-action-button--raised"
+          type="button"
+          disabled={pending}
+          onClick={() => void remove()}
+        >
+          {pending ? "Removing…" : "Remove"}
+        </button>
+      </div>
     </div>
   );
 }
