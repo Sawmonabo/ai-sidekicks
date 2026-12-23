@@ -161,9 +161,8 @@ static CHANGE_SETTINGS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// A new account's id and credential home, minted at its sign-in's start and held in memory until
-/// [`ProviderAccountRegistry::admit`] writes its row or [`ProviderAccountRegistry::abandon`]
-/// removes its home, signed out first where a provider ran there.
+/// A new account's id and credential home, held until the registry commits its row or
+/// [`ProviderAccountRegistry::abandon`] removes the home.
 #[derive(Debug)]
 pub struct MintedAccount {
     account_id: ProviderAccountId,
@@ -351,26 +350,34 @@ impl ProviderAccountRegistry {
         })
     }
 
-    /// Writes `minted`'s row with `admission`, at generation 1, current where its provider has no
-    /// current account, and answers it. Fails with
-    /// [`ProviderAccountRegistryError::DisplayLabelTaken`] for a name another account of the
-    /// provider holds, and when the write is not kept, including for an account already
-    /// admitted; the minted home stays for the caller to abandon. A written row takes the account's
-    /// minted mark away.
+    /// Admits a test account and reads the row for the fixture.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn admit(
         &self,
         minted: &MintedAccount,
         admission: &AccountAdmission,
     ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
+        self.admit_registration(minted, admission).await?;
+        self.read(minted.account_id.clone()).await
+    }
+
+    /// Registers a new account, making it current if its provider has none.
+    /// Only a failed write leaves the caller responsible for abandoning the home.
+    pub async fn admit_registration(
+        &self,
+        minted: &MintedAccount,
+        admission: &AccountAdmission,
+    ) -> Result<(), ProviderAccountRegistryError> {
         self.write_admission(minted, admission, None).await
     }
 
+    // Callers discard the home and any sealed token on failure, so a read must follow separately.
     async fn write_admission(
         &self,
         minted: &MintedAccount,
         admission: &AccountAdmission,
         login_details: Option<WriteStatement>,
-    ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
+    ) -> Result<(), ProviderAccountRegistryError> {
         let home_path = minted.home.path().to_string_lossy();
         let display_label = admission.display_label.as_ref().map(DisplayLabel::as_str);
         let display_label_folded = display_label.map(fold_name);
@@ -417,7 +424,7 @@ impl ProviderAccountRegistry {
                 "an admitted account's home kept its minted mark; the next start clears it"
             );
         }
-        self.read(minted.account_id.clone()).await
+        Ok(())
     }
 
     /// Records the first successful use in a distribution. Concurrent starts append and

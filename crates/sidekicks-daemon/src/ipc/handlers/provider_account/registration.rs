@@ -198,7 +198,10 @@ async fn register_account(
                 health: None,
                 observed_auth_mode: None,
             };
-            let admitted = sources.accounts.admit(&minted, &admission).await;
+            let admitted = sources
+                .accounts
+                .admit_registration(&minted, &admission)
+                .await;
             let account = keep_or_abandon(sources, minted, admitted, None).await?;
             (account, registration.make_default)
         }
@@ -272,30 +275,27 @@ fn mint(
 
 // The account legs a token registration's refused home is signed out through: none where the
 // refusal came before the provider's status read, which then ran no provider in the home.
-fn token_registration_legs<'legs, Registered>(
-    admitted: &Result<Registered, TokenCustodyError>,
+fn token_registration_legs<'legs>(
+    admitted: &Result<(), TokenCustodyError>,
     legs: &'legs HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
 ) -> Option<&'legs HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>> {
     match admitted {
         Err(TokenCustodyError::NoStatusRead | TokenCustodyError::Sealing(_)) => None,
-        Ok(_) | Err(_) => Some(legs),
+        Ok(()) | Err(_) => Some(legs),
     }
 }
 
-// The admitted account, or the admission's refusal with the minted home signed out through its
-// provider's entry in `legs`, where its provider ran there, and removed; a home or mark that
-// stays is logged, since the refusal is what the caller must know.
+// A committed account owns its home even when the read for the reply fails.
 async fn keep_or_abandon<Failure: Into<HandlerError>>(
     sources: &ProviderAccountMethodSources,
     minted: MintedAccount,
-    admitted: Result<RegisteredAccount, Failure>,
+    admitted: Result<(), Failure>,
     legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>>,
 ) -> Result<RegisteredAccount, HandlerError> {
-    let failure = match admitted {
-        Ok(account) => return Ok(account),
-        Err(failure) => failure,
-    };
     let account_id = minted.account_id().clone();
+    let Err(failure) = admitted else {
+        return Ok(sources.accounts.read(account_id).await?);
+    };
     if let Err(error) = sources.accounts.abandon(minted, legs).await {
         tracing::warn!(
             account_id = account_id.as_str(),

@@ -18,7 +18,7 @@ use sidekicks_store::database::statement::{
 use super::record::RECORD_IDENTITY_SQL;
 use super::{
     AccountAdmission, HealthObservation, HealthObserver, KNOWN_HEALTH_STATE_SQL, MintedAccount,
-    ProviderAccountRegistry, RegisteredAccount, credential_generation, refusal_or_failure,
+    ProviderAccountRegistry, credential_generation, refusal_or_failure,
 };
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::driver::contract::account::ProviderSignInObservation;
@@ -96,7 +96,7 @@ impl ProviderAccountRegistry {
         minted: &MintedAccount,
         completed_at: &WireInstant,
         sign_in: &ProviderSignInObservation,
-    ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
+    ) -> Result<(), ProviderAccountRegistryError> {
         self.write_admission(
             minted,
             &AccountAdmission {

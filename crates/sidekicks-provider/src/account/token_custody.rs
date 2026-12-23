@@ -122,7 +122,7 @@ impl ProviderTokenCustody {
         folders: &ProviderAccountFolders,
         registration: TokenAccountRegistration,
         token: &SecretString,
-    ) -> Result<RegisteredAccount, TokenCustodyError> {
+    ) -> Result<(), TokenCustodyError> {
         let status_legs = self.status_legs(minted.provider())?;
         let account_id = minted.account_id();
         let admitted = async {
@@ -138,7 +138,10 @@ impl ProviderTokenCustody {
                 health: Some(health),
                 observed_auth_mode: Some(observed_auth_mode),
             };
-            Ok(self.registry.admit(minted, &admission).await?)
+            self.registry
+                .admit_registration(minted, &admission)
+                .await
+                .map_err(TokenCustodyError::Registry)
         }
         .await;
         if admitted.is_err() {

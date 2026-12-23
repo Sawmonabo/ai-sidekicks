@@ -140,8 +140,8 @@ impl Fixture {
                 &secret(token),
             )
             .await
-            .expect("the token is registered")
-            .account_id
+            .expect("the token is registered");
+        minted.account_id().clone()
     }
 
     async fn mark_removal_intent(&self, account_id: &ProviderAccountId) {
@@ -571,7 +571,7 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
     let fixture = Fixture::new().await;
     let minted = fixture.mint();
     let home_before = snapshot(minted.home().path());
-    let account = fixture
+    fixture
         .custody
         .register(
             &minted,
@@ -581,6 +581,11 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
         )
         .await
         .expect("the token is registered");
+    let account = fixture
+        .registry
+        .read(minted.account_id().clone())
+        .await
+        .expect("the registered account reads");
     assert_eq!(
         account.observed_auth_mode,
         Some(ProviderAuthMode::OauthToken)

@@ -364,8 +364,7 @@ impl Attempt {
             Some(minted) => Some(
                 registry
                     .admit_sign_in(minted, &completed_at, &observation)
-                    .await
-                    .map(|_| ()),
+                    .await,
             ),
             None => Some(
                 registry
