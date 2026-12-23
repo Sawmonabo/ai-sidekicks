@@ -1,5 +1,6 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import "@xyflow/react/dist/base.css";
+import { ReactFlowProvider } from "@xyflow/react";
 import "./WorkflowBuilder.css";
 import { useEffect, useState } from "react";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
@@ -78,7 +79,12 @@ export function WorkflowBuilder(props: BuilderLocation): React.JSX.Element {
     if (gone) missing();
   }, [gone, missing]);
   if (gone) return <LoadingNotice clock={clock} title="Loading workflows…" />;
-  if (opened !== undefined) return <WorkflowEditor location={props} start={opened} />;
+  if (opened !== undefined)
+    return (
+      <ReactFlowProvider>
+        <WorkflowEditor location={props} start={opened} />
+      </ReactFlowProvider>
+    );
   if (checks.state === "failed")
     return (
       <div role="alert">

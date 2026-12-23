@@ -1,7 +1,5 @@
 /*
- * The switch: a track that is a boundary until it is on, then the accent with an ink knob. Sized
- * from the spacing scale, so it grows with the text size. Imported by `Switch.tsx`; Meridian
- * tokens only. The global reduced-motion rule stops the knob's slide.
+ * The switch grows with the text size. The global reduced-motion rule stops the knob's slide.
  */
 
 .meridian-switch {
@@ -23,8 +21,8 @@
 }
 
 .meridian-switch[data-checked] {
-  background: var(--meridian-accent);
-  border-color: var(--meridian-accent);
+  background: color-mix(in oklab, var(--meridian-accent) 20%, var(--meridian-surface));
+  border-color: var(--meridian-accent-text);
 }
 
 .meridian-switch[data-disabled] {
@@ -43,7 +41,7 @@
 
 .meridian-switch__thumb[data-checked] {
   translate: var(--meridian-space-4) 0;
-  background: var(--meridian-accent-ink);
+  background: var(--meridian-accent-text);
 }
 
 /* The switch with its words after it. */

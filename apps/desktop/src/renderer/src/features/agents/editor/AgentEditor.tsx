@@ -2,10 +2,10 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { quantity } from "#renderer/lib/wire/figures.js";
 import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibility.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
@@ -165,48 +165,34 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   });
   return (
     <>
-      <header className="meridian-agent-head" inert={leaving}>
-        <button type="button" className="meridian-link-button" disabled={busy} onClick={back}>
-          All sidekicks
-        </button>
-        <h1>{draft.name || (definitionId === undefined ? "New sidekick" : "Sidekicks")}</h1>
-        {saved !== undefined && (
-          <span className="meridian-agent-chip">{catalogOrigin(saved, providers.sections)}</span>
+      <CatalogHeader
+        title={draft.name || (definitionId === undefined ? "New sidekick" : "Sidekicks")}
+        inert={leaving || (deleting && saved !== undefined)}
+        detail={
+          saved !== undefined && (
+            <span className="meridian-agent-chip">{catalogOrigin(saved, providers.sections)}</span>
+          )
+        }
+        editor={{
+          backLabel: "All sidekicks",
+          onBack: back,
+          changes: changes.length,
+          isSaving: busy && !deleting,
+          canSave,
+          onSave: readOnly || (unavailable && !dirty) ? undefined : () => void save(),
+        }}
+      >
+        {!readOnly && saved !== undefined && !unavailable && (
+          <button
+            type="button"
+            className="meridian-action-button meridian-action-button--compact meridian-action-button--raised meridian-action-button--destructive"
+            disabled={busy || stale || deleting}
+            onClick={() => setDeleting(true)}
+          >
+            Delete
+          </button>
         )}
-        {dirty && (
-          <span className="meridian-agent-note">{quantity(changes.length, "unsaved change")}</span>
-        )}
-        {!readOnly && (
-          <>
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              disabled={busy || saved === undefined || unavailable || stale || deleting}
-              onClick={() => setDeleting(true)}
-            >
-              Delete
-            </button>
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              disabled={busy}
-              onClick={back}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="meridian-action-button meridian-action-button--raised meridian-action-button--compact"
-              disabled={!canSave}
-              onClick={() => {
-                void save();
-              }}
-            >
-              Save
-            </button>
-          </>
-        )}
-      </header>
+      </CatalogHeader>
       {leaving && (
         <LeaveQuestion
           held={!canSave}
@@ -298,7 +284,8 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
             </div>
           </div>
           <TryIt
-            definition={unavailable ? undefined : listed}
+            definition={listed}
+            isUnavailable={unavailable}
             dirty={dirty}
             reading={providers}
             context={props.context}

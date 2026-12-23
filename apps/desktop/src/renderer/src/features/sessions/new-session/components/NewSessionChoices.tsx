@@ -54,7 +54,9 @@ export function NewSessionChoices(
       <button
         ref={props.firstRowRef}
         type="button"
-        className="meridian-new-session__row"
+        className={
+          isStart ? "meridian-new-session__row meridian-accent-fill" : "meridian-new-session__row"
+        }
         disabled={isHeld}
         onClick={() => {
           destinations.openDraft(undefined);

@@ -126,6 +126,9 @@ import MoreFace from "~icons/signature/more";
 import PlusFace from "~icons/tabler/plus";
 // A shaft and an open head, all straight lines.
 import ArrowUpFace from "~icons/tabler/arrow-up";
+import UndoFace from "~icons/tabler/arrow-back-up";
+import RedoFace from "~icons/tabler/arrow-forward-up";
+import GridFace from "~icons/tabler/grid-dots";
 
 /** One compiled face: an `<svg>` component that forwards every prop to its root. */
 export type GlyphIcon = ComponentType<SVGProps<SVGSVGElement>>;
@@ -189,4 +192,7 @@ export const GLYPH_ICONS: Readonly<Record<GlyphName, GlyphIcon>> = {
   more: MoreFace,
   plus: PlusFace,
   "arrow-up": ArrowUpFace,
+  undo: UndoFace,
+  redo: RedoFace,
+  grid: GridFace,
 };

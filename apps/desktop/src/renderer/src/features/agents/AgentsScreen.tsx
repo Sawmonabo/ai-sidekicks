@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { PendingScreenBody } from "#renderer/registries/screens/PendingScreenBody.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
@@ -26,9 +27,7 @@ export function Body(context: ScreenContext): React.JSX.Element {
   if (!hasServiceAnswered)
     return (
       <section className="meridian-agents">
-        <header className="meridian-agent-head">
-          <h1>Sidekicks</h1>
-        </header>
+        <CatalogHeader title="Sidekicks" />
       </section>
     );
   if (route.kind === "sidekicks-plugins")

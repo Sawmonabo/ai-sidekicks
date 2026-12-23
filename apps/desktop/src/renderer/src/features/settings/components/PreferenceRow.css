@@ -50,7 +50,6 @@
   color: var(--meridian-text);
   font-family: var(--meridian-settings-row-label-font, inherit);
   font-size: var(--meridian-settings-row-label-size, var(--meridian-text-md));
-  font-weight: 500;
 }
 
 /* Only a label tied to a drawn control takes a press; a row whose control is not drawn does not. */

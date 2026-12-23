@@ -70,13 +70,16 @@
   min-inline-size: 0;
   min-block-size: 0;
   margin-block: var(--meridian-space-2) var(--meridian-conversation-gap);
-  background: var(--meridian-surface-raised);
+  background: color-mix(
+    in oklab,
+    var(--meridian-surface-raised) var(--meridian-glass),
+    transparent
+  );
+  backdrop-filter: blur(var(--meridian-glass-blur));
   border: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-lg);
-  box-shadow:
-    0 1px var(--meridian-space-1) color-mix(in oklab, var(--meridian-text) 6%, transparent),
-    0 var(--meridian-space-2) var(--meridian-space-5)
-      color-mix(in oklab, var(--meridian-text) 8%, transparent);
+  box-shadow: 0 var(--meridian-space-2) var(--meridian-space-5)
+    color-mix(in oklab, var(--meridian-text) 8%, transparent);
 }
 
 .meridian-session-screen__composer:focus-within {
@@ -95,6 +98,7 @@
 
 :root[data-screen-reader-mode] .meridian-session-screen__composer {
   box-shadow: none;
+  backdrop-filter: none;
   background: transparent;
   border-color: transparent;
 }

@@ -99,7 +99,11 @@
   padding: var(--meridian-space-1);
 }
 
-.meridian-workflows-actions [role="menuitem"] {
+.meridian-workflows-actions :is([role="menuitem"], [role="menuitemradio"]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
   padding: var(--meridian-space-1) var(--meridian-space-2);
   border-radius: var(--meridian-radius-sm);
   cursor: pointer;

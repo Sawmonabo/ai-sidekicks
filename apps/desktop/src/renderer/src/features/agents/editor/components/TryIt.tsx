@@ -7,6 +7,8 @@ import type {
 } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionCreateResponse } from "@ai-sidekicks/contracts/session/directory";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
@@ -24,6 +26,7 @@ import { BindingAxes } from "./ProviderBindings.js";
 /** Keep the session and its resolved binding through a failed send. Retry only the failed request. */
 export function TryIt(props: {
   readonly definition: AgentDefinitionListEntry | undefined;
+  readonly isUnavailable: boolean;
   readonly dirty: boolean;
   readonly context: ScreenContext;
   readonly interrupt: React.RefObject<(() => void) | undefined>;
@@ -113,6 +116,7 @@ export function TryIt(props: {
           );
         }}
       >
+        <Glyph name="play" size={GLYPH_SIZE_CHROME} />
         {busy || running ? "Running…" : retry === undefined ? "Try it" : "Retry"}
       </button>
     );
@@ -121,7 +125,9 @@ export function TryIt(props: {
     <>
       <TextBox
         aria-label="Message"
-        className="meridian-agent-text"
+        className="meridian-form__input meridian-agent-text"
+        disabled={definition === undefined}
+        placeholder={definition === undefined ? undefined : "Message"}
         rows={3}
         maxRows={7}
         value={content}
@@ -138,7 +144,9 @@ export function TryIt(props: {
     <aside className="meridian-agent-try" aria-label="Try it" ref={scroll}>
       <h2>Try it</h2>
       {definition === undefined ? (
-        <span className="meridian-agent-note">Save this sidekick first</span>
+        <span className="meridian-agent-note">
+          {props.isUnavailable ? "Saved sidekick unavailable" : "Save this sidekick first"}
+        </span>
       ) : (
         <>
           <span className="meridian-agent-note">

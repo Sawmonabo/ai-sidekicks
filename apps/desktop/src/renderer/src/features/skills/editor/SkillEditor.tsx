@@ -1,4 +1,5 @@
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
+import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -7,7 +8,6 @@ import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
-import { quantity } from "#renderer/lib/wire/figures.js";
 import { ProjectScope } from "#renderer/registries/screens/ProjectScope.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SkillListReading } from "#renderer/store/skills/hooks/useSkillListState.js";
@@ -74,40 +74,18 @@ export function SkillEditor({
           : "Saved to";
   return (
     <>
-      <header className="meridian-skills-header" inert={editor.isLeaving}>
-        <button
-          type="button"
-          disabled={editor.isSaving}
-          className="meridian-link-button"
-          onClick={editor.goBack}
-        >
-          All skills
-        </button>
-        <h1>{draft.name || (route.folder === "new" ? "New skill" : "Skills")}</h1>
-        {editor.isDirty && (
-          <span className="meridian-skills-note">{quantity(changes.length, "unsaved change")}</span>
-        )}
-        {!isReadOnly && (!unavailable || editor.isDirty) && (
-          <>
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              disabled={editor.isSaving}
-              onClick={editor.goBack}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="meridian-action-button meridian-action-button--compact meridian-skills-primary"
-              disabled={saveHeld}
-              onClick={editor.save}
-            >
-              {editor.isSaving ? "Saving…" : "Save"}
-            </button>
-          </>
-        )}
-      </header>
+      <CatalogHeader
+        title={draft.name || (route.folder === "new" ? "New skill" : "Skills")}
+        inert={editor.isLeaving}
+        editor={{
+          backLabel: "All skills",
+          onBack: editor.goBack,
+          changes: changes.length,
+          isSaving: editor.isSaving,
+          canSave: !saveHeld,
+          onSave: isReadOnly || (unavailable && !editor.isDirty) ? undefined : editor.save,
+        }}
+      />
       {editor.isLeaving && (
         <LeaveQuestion
           changes={changes}
@@ -146,7 +124,7 @@ export function SkillEditor({
           <div className="meridian-skills-editor">
             {isReadOnly && (
               <p>
-                Installed by a plugin. Update or remove it in{" "}
+                Installed by a plugin · Update or remove it in{" "}
                 <button
                   type="button"
                   className="meridian-link-button"
@@ -154,7 +132,6 @@ export function SkillEditor({
                 >
                   Browse plugins
                 </button>
-                .
               </p>
             )}
             <div className="meridian-skills-fields">
@@ -166,7 +143,7 @@ export function SkillEditor({
                   </>
                 ) : (
                   <label className="meridian-form__field">
-                    Name
+                    <strong>Name</strong>
                     <input
                       className="meridian-form__input meridian-form__input--wire"
                       type="text"
@@ -199,7 +176,7 @@ export function SkillEditor({
                   </>
                 ) : (
                   <label className="meridian-form__field">
-                    Description
+                    <strong>Description</strong>
                     <TextBox
                       className="meridian-form__input"
                       rows={2}
@@ -216,8 +193,8 @@ export function SkillEditor({
               </div>
             </div>
             <span className="meridian-skills-note">
-              Name and description come from the front matter in SKILL.md. Sidekicks keeps the icon
-              in its own record.
+              Name and description come from <code>SKILL.md</code> front matter · Sidekicks stores
+              the icon separately
             </span>
             <div className="meridian-skills-inline">
               <strong>Icon</strong>
@@ -230,7 +207,7 @@ export function SkillEditor({
             {skill === undefined && (
               <ProjectScope
                 label="Where"
-                description="Global skills stay on this computer. Project skills travel with the repository."
+                description="Global skills stay on this computer · Project skills travel with the repository"
                 projectId={draft.projectId}
                 frameStore={frameStore}
                 onPick={(projectId) => change({ ...draft, projectId })}

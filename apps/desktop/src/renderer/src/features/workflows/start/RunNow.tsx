@@ -53,7 +53,7 @@ export function RunNow(props: StartProps): React.JSX.Element {
         start.setPanel(show ? (start.panel ?? "manual") : undefined);
       }}
       label={label}
-      primary={saved !== undefined && execution === undefined}
+      glyph={saved === undefined ? undefined : "play"}
       disabled={props.disabled === true}
     >
       {open && definition !== undefined && definition.packageWarnings.length > 0 ? (

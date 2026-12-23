@@ -7,13 +7,65 @@
   font-size: var(--meridian-text-sm);
 }
 .meridian-workflow-editor .meridian-workflow-toolbar {
-  gap: var(--meridian-space-1) var(--meridian-space-2);
-  padding: var(--meridian-space-2) var(--meridian-space-4);
+  gap: var(--meridian-space-1);
+  padding: var(--meridian-space-1) var(--meridian-space-3);
   background: var(--meridian-surface);
   border-block-end: 1px solid var(--meridian-edge);
 }
-.meridian-workflow-toolbar select {
-  field-sizing: content;
+.meridian-workflow-toolbar form,
+.meridian-workflow-toolbar label {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+  font-size: var(--meridian-text-xs);
+}
+.meridian-workflow-save:is(:disabled, [aria-disabled="true"]) {
+  background: color-mix(in oklab, var(--meridian-accent) 22%, var(--meridian-surface));
+  color: var(--meridian-text-muted);
+  border-color: var(--meridian-edge);
+  cursor: default;
+}
+.meridian-workflow-setting,
+.meridian-workflow-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--meridian-space-1);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  font: inherit;
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
+  background: transparent;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-lg);
+  cursor: pointer;
+}
+.meridian-workflow-tools {
+  display: inline-flex;
+  padding-inline-start: var(--meridian-space-1);
+  border-inline-start: 1px solid var(--meridian-edge);
+}
+.meridian-workflow-tool {
+  inline-size: var(--meridian-space-6);
+  border-color: transparent;
+  border-radius: var(--meridian-radius-sm);
+}
+.meridian-workflow-tool[data-inverted="true"] {
+  transform: rotate(180deg);
+}
+:is(.meridian-workflow-setting, .meridian-workflow-tool):is(:hover, [data-popup-open]) {
+  background: var(--meridian-surface-sunken);
+  color: var(--meridian-text);
+}
+:is(.meridian-workflow-setting, .meridian-workflow-tool):is(:disabled, [aria-disabled="true"]) {
+  background: transparent;
+  color: var(--meridian-text-faint);
+  cursor: default;
+}
+.meridian-workflow-zoom {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 .meridian-workflow-tag-field {
   inline-size: 10ch;
@@ -25,7 +77,8 @@
   min-inline-size: min(18ch, 100%);
   max-inline-size: min(36ch, 100%);
 }
-.meridian-workflow-toolbar .meridian-workflow-name:not(:hover, :focus) {
+.meridian-workflow-toolbar
+  :is(.meridian-workflow-name, .meridian-workflow-tag-field):not(:hover, :focus) {
   border-color: transparent;
 }
 .meridian-workflow-workspace {
@@ -108,6 +161,15 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.meridian-workflow-triggers .meridian-workflow-kind {
+  align-content: start;
+  padding: var(--meridian-space-2);
+  border-color: var(--meridian-edge);
+}
+.meridian-workflow-triggers .meridian-workflow-kind:hover {
+  border-color: var(--meridian-edge-strong);
+}
+.meridian-workflow-triggers .meridian-workflow-kind small,
 .meridian-workflow-kind:focus-visible small {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -119,7 +181,7 @@
   flex: 1;
   position: relative;
   min-inline-size: 12rem;
-  background: var(--meridian-surface-sunken);
+  background: var(--meridian-ground);
   overflow: hidden;
 }
 .meridian-workflow-drawing {
@@ -130,19 +192,48 @@
   --xy-edge-stroke: var(--meridian-edge-strong);
   --xy-edge-stroke-selected: var(--meridian-accent);
   --xy-connectionline-stroke: var(--meridian-accent);
-  --xy-background-pattern-dots-color: var(--meridian-edge-strong);
+  --xy-background-pattern-dots-color: color-mix(
+    in oklab,
+    var(--meridian-edge-strong) 55%,
+    transparent
+  );
   --xy-minimap-background-color: var(--meridian-surface-raised);
+  --xy-minimap-mask-stroke-color: var(--meridian-accent);
+  --xy-minimap-mask-stroke-width: 1;
   --xy-minimap-mask-background-color: color-mix(
     in oklab,
     var(--meridian-surface-sunken) 65%,
     transparent
   );
   --xy-minimap-node-background-color: var(--meridian-edge-strong);
-  --xy-controls-button-background-color: var(--meridian-surface-raised);
-  --xy-controls-button-background-color-hover: var(--meridian-surface);
-  --xy-controls-button-color: var(--meridian-text);
-  --xy-controls-button-border-color: var(--meridian-edge);
   --xy-attribution-background-color: var(--meridian-surface);
+}
+.meridian-workflow-drawing :is(.react-flow__controls, .react-flow__minimap) {
+  overflow: hidden;
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+}
+.meridian-workflow-drawing .react-flow__controls-button {
+  inline-size: var(--meridian-space-6);
+  block-size: var(--meridian-space-6);
+  padding: var(--meridian-space-1);
+  background: transparent;
+  color: var(--meridian-text-muted);
+  border: 0;
+  cursor: pointer;
+  outline-offset: calc(-1 * var(--meridian-space-1));
+}
+.meridian-workflow-drawing .react-flow__controls-button:hover:enabled {
+  background: var(--meridian-surface-sunken);
+  color: var(--meridian-text);
+}
+.meridian-workflow-drawing .react-flow__controls-button:disabled {
+  color: var(--meridian-text-faint);
+  cursor: default;
+}
+.meridian-workflow-drawing .meridian-workflow-add-note svg {
+  fill: none;
 }
 .meridian-workflow-drawing .react-flow__attribution a {
   color: var(--meridian-text-muted);

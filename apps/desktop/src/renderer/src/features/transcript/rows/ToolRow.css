@@ -119,7 +119,7 @@
   inset: 0;
 }
 
-.meridian-tool-card__failure > span:last-child {
+.meridian-tool-card__failure > span {
   display: none;
 }
 
@@ -129,11 +129,11 @@
 }
 
 :root[data-screen-reader-mode] .meridian-tool-card__mark,
-:root[data-screen-reader-mode] .meridian-tool-card__failure > :first-child {
+:root[data-screen-reader-mode] .meridian-tool-card__failure > .meridian-glyph {
   display: none;
 }
 
-:root[data-screen-reader-mode] .meridian-tool-card__failure > span:last-child {
+:root[data-screen-reader-mode] .meridian-tool-card__failure > span {
   display: inline;
 }
 

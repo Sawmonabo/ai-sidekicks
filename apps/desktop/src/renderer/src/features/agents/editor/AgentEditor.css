@@ -7,7 +7,6 @@
 .meridian-agent-fields,
 .meridian-agent-stack,
 .meridian-agent-binding,
-.meridian-agent-field,
 .meridian-agent-try {
   display: flex;
   flex-direction: column;
@@ -16,7 +15,7 @@
   min-inline-size: 0;
 }
 .meridian-agent-fields {
-  max-inline-size: 58rem;
+  max-inline-size: 46rem;
   margin-inline: auto;
   gap: var(--meridian-space-5);
 }
@@ -25,18 +24,30 @@
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
 }
-.meridian-agent-editor .meridian-agent-stack > button {
+.meridian-agent-fields strong {
+  font-weight: 600;
+}
+.meridian-agent-fields :is(input, select) {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.meridian-agent-fields input[type="number"] {
+  max-inline-size: 14ch;
+}
+.meridian-agent-editor .meridian-agent-stack > button,
+.meridian-agent-try > button {
   align-self: flex-start;
 }
-.meridian-agents .meridian-agent-head h1 {
-  flex: 1;
+.meridian-agent-input,
+.meridian-agent-fields .meridian-agent-text {
+  background: var(--meridian-surface-raised);
+}
+.meridian-agent-input {
+  padding: var(--meridian-space-2) var(--meridian-space-3);
 }
 .meridian-agent-text {
   --meridian-text-box-padding: var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge-strong);
-  background: var(--meridian-surface);
-  border-radius: var(--meridian-radius-md);
-  font-size: var(--meridian-text-sm);
+  resize: vertical;
 }
 .meridian-agent-value {
   white-space: pre-wrap;
@@ -71,6 +82,24 @@
   color: var(--meridian-accent-text);
   border-color: var(--meridian-accent);
 }
+.meridian-agent-palette {
+  gap: var(--meridian-space-1);
+}
+.meridian-agent-palette > strong {
+  min-inline-size: 8ch;
+}
+.meridian-agent-palette .meridian-agent-choice {
+  min-block-size: var(--meridian-space-6);
+  min-inline-size: var(--meridian-space-6);
+  padding: var(--meridian-space-1);
+  background: transparent;
+}
+.meridian-agent-palette .meridian-agent-choice:not([aria-pressed="true"]) {
+  border-color: transparent;
+}
+.meridian-agent-palette .meridian-agent-choice:hover:not([aria-pressed="true"]) {
+  border-color: var(--meridian-edge-strong);
+}
 .meridian-agent-hue {
   inline-size: var(--meridian-space-3);
   block-size: var(--meridian-space-3);
@@ -92,10 +121,10 @@
 .meridian-agent-try {
   min-block-size: 0;
   overflow: auto;
-  gap: var(--meridian-space-4);
+  gap: var(--meridian-space-3);
   padding: var(--meridian-space-5);
   border-inline-start: 1px solid var(--meridian-edge);
-  background: var(--meridian-surface-sunken);
+  background: var(--meridian-surface-raised);
 }
 @container agents (max-width:48rem) {
   .meridian-agent-editor {

@@ -1,9 +1,14 @@
 import { EnabledSwitch } from "../../definitions/components/EnabledSwitch.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useId, useState } from "react";
+import { Menu } from "@base-ui/react/menu";
 import type { PermissionLevel } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { WorkflowBackgroundBrowser } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import { LEVEL_WORDS, PERMISSION_ORDER } from "#renderer/components/LeadControls/levels.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
+import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { scheduledFire } from "../../definitions/rows.js";
@@ -14,11 +19,8 @@ import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 import type { BuilderLocation } from "../author.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
 
-const BROWSERS: Readonly<Record<WorkflowBackgroundBrowser, string>> = {
-  settingsDefault: "Settings default",
-  sandboxed: "Sandboxed",
-  notSandboxed: "Not sandboxed",
-};
+const SANDBOXED = { value: "sandboxed", label: "Sandboxed" } as const;
+const NOT_SANDBOXED = { value: "notSandboxed", label: "Not sandboxed" } as const;
 
 /** Definition settings persist independently of the immutable version body. */
 export function DefinitionSettings(props: {
@@ -81,6 +83,7 @@ export function DefinitionSettings(props: {
     setTag("");
   }
   const schedule = summary?.schedule;
+  const defaultBrowser = settings.sandboxBackgroundBrowser ? SANDBOXED : NOT_SANDBOXED;
   return (
     <>
       {tags.map((value) => (
@@ -119,14 +122,15 @@ export function DefinitionSettings(props: {
         </datalist>
       </form>
       <ActionButton
+        className="meridian-workflow-setting"
         disabled={document.trigger === undefined}
         onClick={() => {
           if (document.trigger !== undefined) editing.select([document.trigger.id]);
         }}
       >
-        Schedule ·{" "}
+        <Glyph name="clock" size={GLYPH_SIZE_ROW} />
         {schedule?.nextFireAt === undefined
-          ? "off"
+          ? "Schedule · off"
           : scheduledFire(schedule.nextFireAt, locale, schedule.timeZone)}
       </ActionButton>
       {summary !== undefined && (
@@ -134,54 +138,35 @@ export function DefinitionSettings(props: {
           <EnabledSwitch bridge={bridge} definition={summary} refresh={location.refresh} /> Enabled
         </label>
       )}
-      <select
-        aria-label="Permission level"
+      <SettingPicker
+        name="Permission level"
+        glyph="lock"
         disabled={saved === undefined || level.state.kind === "sending"}
         value={saved?.permissionLevel ?? "yolo"}
-        onChange={(event) => {
-          level.take(event.target.value as PermissionLevel);
-        }}
-      >
-        {PERMISSION_ORDER.map((value) => (
-          <option key={value} value={value}>
-            {LEVEL_WORDS[value]}
-          </option>
-        ))}
-      </select>
-      <select
-        aria-label="Background browser"
+        choices={PERMISSION_ORDER.map((value) => ({ value, label: LEVEL_WORDS[value] }))}
+        change={level.take}
+      />
+      <SettingPicker<WorkflowBackgroundBrowser>
+        name="Browser"
+        showName
+        glyph="browser"
         disabled={saved === undefined || browser.state.kind === "sending"}
         value={saved?.backgroundBrowser ?? "settingsDefault"}
-        onChange={(event) => {
-          browser.take(event.target.value as WorkflowBackgroundBrowser);
-        }}
-      >
-        {Object.entries(BROWSERS).map(([value, words]) => (
-          <option key={value} value={value}>
-            Browser · {words}
-            {value === "settingsDefault"
-              ? ` · ${settings.sandboxBackgroundBrowser ? BROWSERS.sandboxed : BROWSERS.notSandboxed}`
-              : ""}
-          </option>
-        ))}
-      </select>
-      <select
-        aria-label="Provider"
-        disabled={saved === undefined || provider.state.kind === "sending"}
-        value={saved?.provider ?? ""}
-        onChange={(event) => {
-          provider.take(event.target.value as (typeof sections)[number]["provider"]);
-        }}
-      >
-        <option value="" disabled>
-          Provider
-        </option>
-        {sections.map((section) => (
-          <option key={section.provider} value={section.provider}>
-            {section.name}
-          </option>
-        ))}
-      </select>
+        choices={[
+          { value: "settingsDefault", label: "Settings default", detail: defaultBrowser.label },
+          SANDBOXED,
+          NOT_SANDBOXED,
+        ]}
+        change={browser.take}
+      />
+      <SettingPicker
+        name="Provider"
+        glyph="plug"
+        disabled={saved === undefined || provider.state.kind === "sending" || sections.length === 0}
+        value={saved?.provider}
+        choices={sections.map(({ provider, name }) => ({ value: provider, label: name }))}
+        change={provider.take}
+      />
       {[level, browser, provider, changeTags].map(({ state }, index) =>
         state.kind === "refused" ? (
           <small role="alert" key={index}>
@@ -190,5 +175,52 @@ export function DefinitionSettings(props: {
         ) : null,
       )}
     </>
+  );
+}
+
+function SettingPicker<Value extends string>(props: {
+  readonly name: string;
+  readonly showName?: boolean;
+  readonly glyph: GlyphName;
+  readonly disabled: boolean;
+  readonly value: Value | undefined;
+  readonly choices: readonly { value: Value; label: string; detail?: string }[];
+  readonly change: (value: Value) => void;
+}): React.JSX.Element {
+  const selected = props.choices.find((choice) => choice.value === props.value);
+  const label = selected?.label ?? props.value ?? props.name;
+  const fullName = [props.name, label === props.name ? undefined : label, selected?.detail]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <Menu.Root>
+      <HoverLabel text={fullName} textRole="name" side="bottom">
+        <Menu.Trigger className="meridian-workflow-setting" disabled={props.disabled}>
+          <Glyph name={props.glyph} size={GLYPH_SIZE_ROW} />
+          {props.showName === true ? `${props.name} · ${label}` : label}
+        </Menu.Trigger>
+      </HoverLabel>
+      <OverlayMenuPopup className="meridian-workflow-popup meridian-workflows-actions">
+        <Menu.RadioGroup value={props.value ?? null} aria-label={props.name}>
+          {props.choices.map(({ value, label, detail }) => (
+            <Menu.RadioItem
+              key={value}
+              value={value}
+              label={label}
+              onClick={() => {
+                if (value !== props.value) props.change(value);
+              }}
+              closeOnClick
+            >
+              {label}
+              {detail === undefined ? null : ` · ${detail}`}
+              <Menu.RadioItemIndicator>
+                <Glyph name="check" size={GLYPH_SIZE_ROW} />
+              </Menu.RadioItemIndicator>
+            </Menu.RadioItem>
+          ))}
+        </Menu.RadioGroup>
+      </OverlayMenuPopup>
+    </Menu.Root>
   );
 }

@@ -123,6 +123,9 @@ export const GLYPH_NAMES = [
   "more",
   "plus",
   "arrow-up",
+  "undo",
+  "redo",
+  "grid",
 ] as const;
 
 /** Every glyph the app can draw: exactly {@link GLYPH_NAMES}' members. */

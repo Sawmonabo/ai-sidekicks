@@ -356,11 +356,11 @@ export function AgentLibrary(props: {
         )}
       </CatalogList>
       {selection !== undefined && (
-        <footer className="meridian-agent-head">
+        <footer className="meridian-agent-export">
           <span>{formatCount(selected.length)} selected</span>
           <button
             type="button"
-            className="meridian-action-button meridian-action-button--compact"
+            className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
             disabled={!selected.length || busy}
             onClick={() => {
               void transfer(selected);

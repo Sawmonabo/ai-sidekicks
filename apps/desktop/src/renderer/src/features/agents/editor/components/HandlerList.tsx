@@ -68,7 +68,7 @@ export function HandlerList(props: {
               </div>
             ) : (
               <div className="meridian-agent-question">
-                <label>
+                <label className="meridian-form__field">
                   When
                   <select
                     className="meridian-form__input"
@@ -91,7 +91,7 @@ export function HandlerList(props: {
                   </select>
                 </label>
                 {isToolEvent(event) && (
-                  <label>
+                  <label className="meridian-form__field">
                     Matching
                     <input
                       className="meridian-form__input"
@@ -103,7 +103,7 @@ export function HandlerList(props: {
                     />
                   </label>
                 )}
-                <label>
+                <label className="meridian-form__field">
                   Run
                   <select
                     className="meridian-form__input"
@@ -125,7 +125,7 @@ export function HandlerList(props: {
                   </select>
                 </label>
                 {kind === "mcp_tool" && (
-                  <label>
+                  <label className="meridian-form__field">
                     Tool server
                     <input
                       className="meridian-form__input"
@@ -134,7 +134,7 @@ export function HandlerList(props: {
                     />
                   </label>
                 )}
-                <label>
+                <label className="meridian-form__field">
                   {form.label}
                   <input
                     className="meridian-form__input"

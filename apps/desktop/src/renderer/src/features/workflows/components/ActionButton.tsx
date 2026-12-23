@@ -15,16 +15,21 @@ export function ActionButton(
     readonly focusableWhenDisabled?: boolean;
   },
 ): React.JSX.Element {
-  const { tone = "outline", type = "button", size = "small", className, ...buttonProps } = props;
+  const { tone = "outline", type = "button", size, className, ...buttonProps } = props;
   return (
-    <Button
-      {...buttonProps}
-      type={type}
-      className={
-        `meridian-action-button meridian-action-button--${size} ${TONE_CLASSES[tone]}` +
-        (className === undefined ? "" : ` ${className}`)
-      }
-    />
+    <Button {...buttonProps} type={type} className={actionButtonClasses(tone, className, size)} />
+  );
+}
+
+/** Use the same action treatment on buttons and anchored form triggers. */
+export function actionButtonClasses(
+  tone: ActionButtonTone,
+  className?: string,
+  size: "regular" | "small" = "small",
+): string {
+  return (
+    `meridian-action-button meridian-action-button--${size} ${TONE_CLASSES[tone]}` +
+    (className === undefined ? "" : ` ${className}`)
   );
 }
 

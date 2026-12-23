@@ -3,6 +3,7 @@ import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
+import { useViewport } from "@xyflow/react";
 import type { WorkflowVersionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { WORKFLOW_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
@@ -10,6 +11,8 @@ import { workflowPinHash } from "@ai-sidekicks/contracts/workflow/definition/che
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { formatPercent } from "#renderer/lib/wire/figures.js";
+import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { RunProgressControl } from "../components/RunControl.js";
@@ -95,6 +98,8 @@ export function WorkflowEditor(props: {
       : undefined;
   const control = run === undefined ? undefined : builderRunControl(run);
   const trigger = document.trigger;
+  const hasCanvasContent =
+    trigger !== undefined || document.nodes.length > 0 || (document.layout?.notes?.length ?? 0) > 0;
   const repositoryParam = trigger && editing.graph.nodeHandles[trigger.id]?.repositoryParam;
   const launchRun = useWorkflowStart(sources.bridge, afterStart);
   const { panel, setPanel } = launchRun;
@@ -181,7 +186,8 @@ export function WorkflowEditor(props: {
     return (
       <WorkflowPopover
         label={retry ? "Retry package lock" : "Save"}
-        primary={!retry && enabled}
+        primary={!retry}
+        className={retry ? undefined : "meridian-workflow-save"}
         title={
           retry
             ? "Retry locking packages and save a version if the locks change?"
@@ -282,14 +288,17 @@ export function WorkflowEditor(props: {
               startRun("manual");
             }}
           >
+            <Glyph name="play" size={GLYPH_SIZE_ROW} />
             Run now
           </ActionButton>
         )}
         <DefinitionSettings editing={editing} location={location} />
         {saved !== undefined && (
           <WorkflowPopover
-            label={`v${saved.versionNumber} · b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`}
-            title="Versions"
+            label={`v${saved.versionNumber}`}
+            title={`Versions · b3:${saved.contentHash.replace(/^b3:/u, "").slice(0, 8)}`}
+            glyph="worktree"
+            className="meridian-workflow-setting"
             open={versionOpen}
             onOpenChange={setVersionOpen}
           >
@@ -305,39 +314,42 @@ export function WorkflowEditor(props: {
             />
           </WorkflowPopover>
         )}
-        <ActionButton disabled={editing.undo === undefined} onClick={editing.undo}>
-          Undo
-        </ActionButton>
-        <ActionButton disabled={editing.redo === undefined} onClick={editing.redo}>
-          Redo
-        </ActionButton>
-        <ActionButton
-          onClick={() => {
-            const layout = layoutCanvas(
-              document,
-              start.kinds,
-              Object.entries(editing.graph.nodeHandles),
-            );
-            change(
-              { ...document, layout: { ...document.layout, nodes: layout.nodes } },
-              "Tidied the canvas",
-            );
-          }}
-        >
-          Tidy up
-        </ActionButton>
-        <ActionButton
-          disabled={saved === undefined || files.busy}
-          onClick={() => {
-            if (saved !== undefined)
-              files.exportWorkflow(saved.id, saved.name, saved.versionNumber);
-          }}
-        >
-          Export…
-        </ActionButton>
-        <ActionButton disabled={files.busy} onClick={files.importWorkflow}>
-          Import…
-        </ActionButton>
+        <div className="meridian-workflow-tools">
+          <ToolbarAction
+            label="Tidy up"
+            glyph="grid"
+            act={() => {
+              const layout = layoutCanvas(
+                document,
+                start.kinds,
+                Object.entries(editing.graph.nodeHandles),
+              );
+              change(
+                { ...document, layout: { ...document.layout, nodes: layout.nodes } },
+                "Tidied the canvas",
+              );
+            }}
+          />
+          <ToolbarAction
+            label="Export…"
+            glyph="arrow-up"
+            act={
+              saved === undefined || files.busy
+                ? undefined
+                : () => files.exportWorkflow(saved.id, saved.name, saved.versionNumber)
+            }
+          />
+          <ToolbarAction
+            label="Import…"
+            glyph="arrow-up"
+            inverted
+            act={files.busy ? undefined : files.importWorkflow}
+          />
+        </div>
+        <div className="meridian-workflow-tools">
+          <ToolbarAction label="Undo" glyph="undo" act={editing.undo} />
+          <ToolbarAction label="Redo" glyph="redo" act={editing.redo} />
+        </div>
         <span className="meridian-workflow-spacer" />
         {run !== undefined && (
           <>
@@ -369,16 +381,16 @@ export function WorkflowEditor(props: {
             {refusedActWords("load the version this run used", pinned.refusal)} · Try again
           </ActionButton>
         )}
-        <HoverLabel text="New workflow" textRole="name">
-          <ActionButton
-            disabled={saved === undefined}
-            onClick={() => {
-              location.frameStore.navigate({ kind: "workflows", tab: "builder" });
-            }}
-          >
-            <Glyph name="plus" />
-          </ActionButton>
-        </HoverLabel>
+        <ToolbarAction
+          label="New workflow"
+          glyph="plus"
+          act={
+            saved === undefined
+              ? undefined
+              : () => location.frameStore.navigate({ kind: "workflows", tab: "builder" })
+          }
+        />
+        <ZoomReadout />
       </div>
       <div className="meridian-workflow-workspace" inert={editing.saving}>
         <WorkflowCanvas
@@ -424,9 +436,7 @@ export function WorkflowEditor(props: {
             {unsaved === undefined && saveButton("retryPackages")}
           </>
         )}
-        {editing.leave === undefined && (trigger !== undefined || document.nodes.length > 0) && (
-          <ValidationIssues editing={editing} />
-        )}
+        {editing.leave === undefined && hasCanvasContent && <ValidationIssues editing={editing} />}
       </footer>
       {editing.leave !== undefined && (
         <Dialog.Root
@@ -472,6 +482,32 @@ export function WorkflowEditor(props: {
       )}
     </section>
   );
+}
+
+function ToolbarAction(props: {
+  readonly label: string;
+  readonly glyph: GlyphName;
+  readonly inverted?: boolean;
+  readonly act: (() => void) | undefined;
+}): React.JSX.Element {
+  return (
+    <HoverLabel text={props.label} textRole="name" side="bottom">
+      <ActionButton
+        className="meridian-workflow-tool"
+        data-inverted={props.inverted}
+        disabled={props.act === undefined}
+        focusableWhenDisabled
+        onClick={props.act}
+      >
+        <Glyph name={props.glyph} size={GLYPH_SIZE_CHROME} />
+      </ActionButton>
+    </HoverLabel>
+  );
+}
+
+function ZoomReadout(): React.JSX.Element {
+  const { zoom } = useViewport();
+  return <span className="meridian-workflow-zoom">{formatPercent(zoom)}</span>;
 }
 
 function ValidationIssues({ editing }: { readonly editing: WorkflowEditing }): React.JSX.Element {

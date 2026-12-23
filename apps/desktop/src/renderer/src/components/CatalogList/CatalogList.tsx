@@ -2,6 +2,7 @@ import type { ReactNode, Ref } from "react";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { formatCount, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
 import { GLYPH_DEFAULT_SIZE, GLYPH_SIZE_CHROME, type GlyphName } from "#renderer/styles/glyphs.js";
+import { CatalogHeader } from "../CatalogHeader/CatalogHeader.js";
 import { ChordHint } from "../ChordHint/ChordHint.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import "./CatalogList.css";
@@ -39,11 +40,10 @@ export function CatalogList(props: {
   );
   return (
     <>
-      <header className="meridian-catalog-header">
-        <div className="meridian-catalog-title">
-          <h1>{props.title}</h1>
-          <span>{props.count === undefined ? UNREADABLE_FIGURE : formatCount(props.count)}</span>
-        </div>
+      <CatalogHeader
+        title={props.title}
+        detail={props.count === undefined ? UNREADABLE_FIGURE : formatCount(props.count)}
+      >
         <label className="meridian-catalog-search">
           <Glyph name="search" size={GLYPH_SIZE_CHROME} />
           <input
@@ -70,7 +70,7 @@ export function CatalogList(props: {
           </button>
           {props.count !== 0 && create}
         </div>
-      </header>
+      </CatalogHeader>
       <div className="meridian-catalog-scroll" ref={scroll}>
         <div className="meridian-catalog-content">
           {props.notices}

@@ -18,19 +18,22 @@
 }
 
 .meridian-new-session__row {
-  --meridian-glyph-color: var(--meridian-text-muted);
   display: flex;
   align-items: center;
   min-block-size: var(--meridian-space-6);
   min-inline-size: 0;
   gap: var(--meridian-space-2);
   padding: var(--meridian-space-1) var(--meridian-space-2);
+  font: inherit;
+  text-align: start;
+}
+
+.meridian-new-session__row:not(.meridian-accent-fill) {
+  --meridian-glyph-color: var(--meridian-text-muted);
   border: none;
   border-radius: var(--meridian-radius-sm);
   background: none;
   color: var(--meridian-text);
-  font: inherit;
-  text-align: start;
   cursor: default;
 }
 
@@ -38,7 +41,7 @@
   display: none;
 }
 
-.meridian-new-session__row:hover:not(:disabled, [aria-disabled="true"]) {
+.meridian-new-session__row:hover:not(.meridian-accent-fill, :disabled, [aria-disabled="true"]) {
   background: var(--meridian-hover);
 }
 
@@ -85,10 +88,10 @@
   font-weight: 500;
 }
 
-.meridian-new-session__picker[data-start] > .meridian-new-session__row:first-child {
-  --meridian-glyph-color: currentColor;
+.meridian-new-session__row.meridian-accent-fill:disabled {
   color: var(--meridian-accent-ink);
-  background: var(--meridian-accent);
+  opacity: 0.55;
+  cursor: default;
 }
 
 .meridian-new-session__picker[data-start] > :not(.meridian-new-session__row) {

@@ -38,13 +38,13 @@ export function DefinitionFields(props: {
       change?.({ [key]: key === "goal" && !next ? null : next });
     };
     return (
-      <label className="meridian-agent-field">
+      <label className="meridian-form__field">
         <strong>{label}</strong>
         {change === undefined ? (
           <span className="meridian-agent-value">{value || "None"}</span>
         ) : key === "instructions" || key === "goal" ? (
           <TextBox
-            className="meridian-agent-text"
+            className="meridian-form__input meridian-agent-text"
             rows={key === "instructions" ? 5 : 2}
             maxRows={24}
             value={value}
@@ -54,7 +54,7 @@ export function DefinitionFields(props: {
           <input
             type={key === "turnCap" ? "number" : "text"}
             min={key === "turnCap" ? 1 : undefined}
-            className="meridian-form__input"
+            className="meridian-form__input meridian-agent-input"
             value={value}
             onChange={onChange}
           />
@@ -76,7 +76,7 @@ export function DefinitionFields(props: {
       )}
       {textField("Role", "description")}
       <div className="meridian-agent-stack">
-        <div className="meridian-agent-inline">
+        <div className="meridian-agent-inline meridian-agent-palette">
           <strong>Icon</strong>
           {change === undefined ? (
             <AgentMark definition={draft} />
@@ -95,7 +95,7 @@ export function DefinitionFields(props: {
             ))
           )}
         </div>
-        <div className="meridian-agent-inline">
+        <div className="meridian-agent-inline meridian-agent-palette">
           <strong>Accent</strong>
           {change === undefined ? (
             draft.accentHue === null ? (
@@ -157,13 +157,13 @@ export function DefinitionFields(props: {
         onChange={change === undefined ? undefined : (hooks) => change({ hooks })}
       />
       <div className="meridian-agent-stack">
-        <label className="meridian-agent-field">
+        <label className="meridian-form__field">
           <strong>Memory</strong>
           {change === undefined ? (
             <span>{draft.memoryScope === null ? "None" : MEMORY[draft.memoryScope]}</span>
           ) : (
             <select
-              className="meridian-form__input"
+              className="meridian-form__input meridian-agent-input"
               value={draft.memoryScope ?? ""}
               onChange={(event) =>
                 change({

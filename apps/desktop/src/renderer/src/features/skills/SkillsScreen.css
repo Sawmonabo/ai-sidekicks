@@ -9,7 +9,6 @@
   container: skills / inline-size;
 }
 
-.meridian-skills-header,
 .meridian-skills-inline,
 .meridian-skills-choice,
 .meridian-skills-files li,
@@ -21,43 +20,15 @@
   min-inline-size: 0;
 }
 
-.meridian-skills-header {
-  gap: var(--meridian-space-3);
-  padding: var(--meridian-space-4) var(--meridian-space-6);
-  border-block-end: 1px solid var(--meridian-edge);
-}
-
-.meridian-skills-header h1 {
-  flex: 1;
-  margin: 0;
-  font-size: var(--meridian-text-xl);
-  letter-spacing: var(--meridian-tracking-heading);
-  min-inline-size: 0;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
 .meridian-skills code {
   font-family: var(--meridian-font-mono);
-}
-
-.meridian-skills-primary {
-  color: var(--meridian-accent-text);
-  border-color: var(--meridian-accent);
-  background: var(--meridian-surface);
-}
-
-.meridian-skills-primary:disabled {
-  color: var(--meridian-text-faint);
-  border-color: var(--meridian-edge);
 }
 
 .meridian-skills-scroll {
   flex: 1;
   min-block-size: 0;
   overflow: auto;
-  padding: var(--meridian-space-5) var(--meridian-space-6) var(--meridian-space-8);
+  padding: var(--meridian-space-5) var(--meridian-space-5) var(--meridian-space-8);
 }
 
 .meridian-skills-scroll p {
@@ -192,7 +163,6 @@
 }
 
 .meridian-skills-choice:not([aria-disabled="true"]):hover,
-.meridian-skills-primary:not(:disabled):hover,
 .meridian-skills-row:has(.meridian-skills-open:hover),
 .meridian-skills-files li:hover {
   background: var(--meridian-hover);
@@ -216,7 +186,15 @@
 }
 
 .meridian-skills-editor {
+  max-inline-size: 68rem;
+  margin-inline: auto;
   gap: var(--meridian-space-4);
+}
+.meridian-skills-editor strong {
+  font-weight: 600;
+}
+.meridian-skills-editor .meridian-skills-fields {
+  row-gap: var(--meridian-space-3);
 }
 .meridian-skills-fields,
 .meridian-skills-columns {
@@ -228,8 +206,10 @@
 
 .meridian-skills-columns {
   grid-template-columns: minmax(15rem, 1fr) minmax(0, 2fr);
-  padding-block: var(--meridian-space-4);
-  border-block: 1px solid var(--meridian-edge);
+  padding: var(--meridian-space-4);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-lg);
 }
 
 .meridian-skills-editor :is(select, input) {
@@ -287,7 +267,6 @@
   .meridian-skills-fields {
     grid-template-columns: minmax(0, 1fr);
   }
-  .meridian-skills-header,
   .meridian-skills-scroll {
     padding-inline: var(--meridian-space-3);
   }

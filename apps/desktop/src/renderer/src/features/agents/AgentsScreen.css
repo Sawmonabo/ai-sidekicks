@@ -8,23 +8,15 @@
   overflow-wrap: anywhere;
   container: agents / inline-size;
 }
-.meridian-agents h1,
 .meridian-agents h2,
 .meridian-agents p {
   margin: 0;
 }
-.meridian-agents h1 {
-  font-size: var(--meridian-text-xl);
-  letter-spacing: var(--meridian-tracking-heading);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  min-inline-size: 0;
-}
 .meridian-agents h2 {
   font-size: var(--meridian-text-md);
+  font-weight: 600;
 }
-.meridian-agent-head,
+.meridian-agent-export,
 .meridian-agent-inline,
 .meridian-agent-question {
   display: flex;
@@ -33,14 +25,10 @@
   align-items: center;
   min-inline-size: 0;
 }
-.meridian-agent-head {
+.meridian-agent-export {
   gap: var(--meridian-space-3);
-  padding: var(--meridian-space-4) var(--meridian-space-6);
-  border-block-end: 1px solid var(--meridian-edge);
-}
-footer.meridian-agent-head {
+  padding: var(--meridian-space-3) var(--meridian-space-5);
   border-block-start: 1px solid var(--meridian-edge);
-  border-block-end: 0;
   justify-content: flex-end;
 }
 .meridian-agent-scroll {
@@ -48,7 +36,7 @@ footer.meridian-agent-head {
   min-block-size: 0;
   min-inline-size: 0;
   overflow: auto;
-  padding: var(--meridian-space-5) var(--meridian-space-6) var(--meridian-space-8);
+  padding: var(--meridian-space-5) var(--meridian-space-5) var(--meridian-space-8);
 }
 .meridian-agent-question {
   flex-direction: column;
@@ -73,7 +61,7 @@ footer.meridian-agent-head {
 }
 @container agents (max-width:40rem) {
   .meridian-agent-scroll,
-  .meridian-agent-head {
+  .meridian-agent-export {
     padding-inline: var(--meridian-space-3);
   }
 }

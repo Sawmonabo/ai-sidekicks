@@ -2,15 +2,14 @@ import { useEditorKeys } from "../hooks/useEditorKeys.js";
 import { useMemo, useRef, useState } from "react";
 import {
   Background,
+  ControlButton,
   Controls,
   MarkerType,
   MiniMap,
   Panel,
   ReactFlow,
-  ReactFlowProvider,
   SelectionMode,
   useReactFlow,
-  useViewport,
   type Connection,
   type EdgeTypes,
   type NodeTypes,
@@ -24,10 +23,12 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
-import { formatPercent, widestCompactCount } from "#renderer/lib/wire/figures.js";
+import { widestCompactCount } from "#renderer/lib/wire/figures.js";
 import { readWorkflowSelection } from "#renderer/services/workflow-input.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { tokenReference } from "#renderer/styles/tokens.js";
@@ -71,16 +72,8 @@ const NODE_TYPES: NodeTypes = { step: StepNode, note: StickyNote };
 const EDGE_TYPES: EdgeTypes = { link: LinkEdge };
 const GRID_SIZE: [number, number] = [GRID, GRID];
 
-/** Isolate the editable viewport from any run graph in this window. */
-export function WorkflowCanvas(props: CanvasProps): React.JSX.Element {
-  return (
-    <ReactFlowProvider>
-      <Canvas {...props} />
-    </ReactFlowProvider>
-  );
-}
-
-function Canvas({
+/** Draw and edit the workflow in the viewport shared with the builder toolbar. */
+export function WorkflowCanvas({
   editing,
   kinds,
   run,
@@ -103,7 +96,6 @@ function Canvas({
   const mark = useInViewMarks();
   const cards = useDrawOverlayScrollbar<HTMLDivElement>();
   const flow = useReactFlow<Box, CanvasLink>();
-  const viewport = useViewport();
   const locale = useClockLocale();
   const countFigure = useMemo(() => widestCompactCount(), []);
   const nodes = workflowNodes(document);
@@ -517,13 +509,12 @@ function Canvas({
             onlyRenderVisibleElements={boxes.length > 150}
             colorMode="light"
           >
-            <Background gap={GRID} />
-            <Controls showInteractive={false} />
-            <MiniMap pannable zoomable />
-            <Panel position="bottom-center">
-              <div className="meridian-workflow-line">
-                <ActionButton
-                  tone="raised"
+            <Background gap={GRID / 2} />
+            <Controls showInteractive={false}>
+              <HoverLabel text="Add a note" textRole="name" side="right">
+                <ControlButton
+                  type="button"
+                  className="meridian-workflow-add-note"
                   onClick={() => {
                     const id = crypto.randomUUID();
                     const note = { id, text: "", ...center(), width: GRID * 13, height: GRID * 8 };
@@ -541,11 +532,11 @@ function Canvas({
                     select([id]);
                   }}
                 >
-                  Add a note
-                </ActionButton>
-                <span>{formatPercent(viewport.zoom)}</span>
-              </div>
-            </Panel>
+                  <Glyph name="artifact" />
+                </ControlButton>
+              </HoverLabel>
+            </Controls>
+            {boxes.length > 0 && <MiniMap pannable zoomable />}
             {selected !== undefined && (
               <Panel position="top-center">
                 <div className="meridian-workflow-line">
@@ -615,7 +606,7 @@ function Canvas({
             )}
           </ReactFlow>
         </div>
-        {nodes.length === 0 && placement === undefined && (
+        {boxes.length === 0 && placement === undefined && (
           <section className="meridian-workflow-triggers" ref={cards}>
             <h2>Pick a trigger</h2>
             <p>Every workflow starts with one trigger</p>

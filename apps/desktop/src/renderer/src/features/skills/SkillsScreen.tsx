@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { skillListFeedFor } from "#renderer/services/daemon/skills.js";
 import { useSkillListState } from "#renderer/store/skills/hooks/useSkillListState.js";
@@ -29,9 +30,7 @@ export function Body({
   return (
     <section className="meridian-skills" aria-label="Skills">
       {!hasServiceAnswered ? (
-        <header className="meridian-skills-header">
-          <h1>Skills</h1>
-        </header>
+        <CatalogHeader title="Skills" />
       ) : route.folder === undefined ? (
         <SkillLibrary reading={reading} frameStore={frameStore} query={query} onSearch={setQuery} />
       ) : (
