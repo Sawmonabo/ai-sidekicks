@@ -9,6 +9,8 @@
   "scripts": {
     "build": "turbo run build && node tools/runtime.mjs",
     "runtime": "node tools/runtime.mjs",
+    "windows:setup": "node tools/windows.mjs",
+    "windows:build": "node tools/windows.mjs --build",
     "typecheck": "turbo run typecheck",
     "lint": "turbo run lint",
     "test": "turbo run test",

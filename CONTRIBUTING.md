@@ -4,7 +4,17 @@ How work lands (branches, squash-merge, what CI and review mean on `develop`, th
 
 ## Setup
 
-Install rustup, which installs the toolchain `rust-toolchain.toml` pins, and a C compiler for the crates `cc` builds (the bundled SQLite and the daemon's SQLite shell among them): Xcode's Command Line Tools on macOS, `gcc` on Linux, and Visual Studio's C++ build tools on Windows. Then run `pnpm install`.
+Install rustup, which installs the toolchain `rust-toolchain.toml` pins, and a C compiler for the crates `cc` builds (the bundled SQLite and the daemon's SQLite shell among them): Xcode's Command Line Tools on macOS, `gcc` on Linux, and [the Windows setup](#windows-development) on Windows. Then run `pnpm install`.
+
+## Windows development
+
+Use the repository's Node and pnpm versions, rustup and [mbx](docs/operations/rust-build-cache-runbook.md). Run `pnpm windows:setup` from the repository root to prepare the compiler. Run `pnpm install --frozen-lockfile` for the workspace dependencies. After checkout, `pnpm windows:build` includes the tool check and builds the desktop. These commands are for developers. Using a built desktop requires no Rust or C++ tools.
+
+- **Windows x64** uses the native MSVC Rust host. Setup checks for a compatible Visual Studio installation with the C++ components in [the development configuration](tools/windows/development.vsconfig). If components are missing, the Visual Studio installer offers to add them. On a fresh machine WinGet opens the Build Tools installer and installs NASM for x64 assembly. Review the installer prompts. The build then uses the regular workspace build in this checkout.
+- **Ubuntu x64 under WSL** needs the Linux build prerequisites, `uv`, an up-to-date apt package index, `curl` and `unzip`. Keep the checkout on the Linux filesystem. Setup installs the pinned toolchain's Windows target through rustup. It uses existing LLVM tools when available and extracts missing tools locally. [cargo-xwin](https://github.com/rust-cross/cargo-xwin) supplies the SDK, C++ runtime libraries and compiler flags for the same MSVC target as the desktop addon. This keeps the Windows dependencies out of the Linux build and requires no changes to the Windows host. Review [Microsoft's terms](https://go.microsoft.com/fwlink/?LinkId=2086102) at first setup. To accept them without a terminal prompt pass `--accept-microsoft-license`.
+- **Running the WSL build on Windows** requires a copy of the complete `.cache/windows/desktop` folder on a local Windows drive. The development tree carries Windows Electron, the desktop bundles, both native modules, the service and CLI, PDFium, notices and a matching Linux guest runtime. From that copy run `.\electron\electron.exe .\apps\desktop` in PowerShell. The Linux desktop remains available in the original workspace.
+
+The WSL tools and development output live in the ignored `.cache/windows` directory. If the checkout path contains spaces, setup prints a separate SDK location under the user cache because the compiler flags need a space-free path. Remove this directory when done with Windows development. The next setup recreates it. Use the [mbx cleanup steps](docs/operations/rust-build-cache-runbook.md#reclaiming-disk) for compiled artifacts.
 
 ## Local service files
 
