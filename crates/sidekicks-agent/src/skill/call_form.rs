@@ -84,16 +84,12 @@ pub fn assign_call_forms(providers: &ProviderRegistry, skills: &mut [SkillListEn
                 driver.native_skill_name(skill, earlier)
             };
             let command = format!("{}{name}", descriptor.skill_call_sigil);
-            match SkillCallForm::new(command) {
-                Ok(call_form) => forms[index].push(SkillProviderCallForm {
-                    provider: target.clone(),
-                    hint: hint.and_then(|hint| NonEmptyText::new(hint.to_owned())),
-                    call_form,
-                }),
-                Err(error) => {
-                    tracing::warn!(%target, %error, "skill command exceeds the wire limit");
-                }
-            }
+            forms[index].push(SkillProviderCallForm {
+                provider: target.clone(),
+                hint: hint.and_then(|hint| NonEmptyText::new(hint.to_owned())),
+                call_form: SkillCallForm::new(command)
+                    .expect("a sigil and a checked skill name are nonblank and NUL-free"),
+            });
         }
     }
     for (skill, forms) in skills.iter_mut().zip(forms) {

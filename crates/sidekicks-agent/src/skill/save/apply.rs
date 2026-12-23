@@ -5,7 +5,6 @@ use std::fs;
 use std::io::{self, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::wsl::{self, Descriptors, Work};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::skill::SkillWriteRefusedReason;
@@ -24,6 +23,7 @@ use crate::skill::SkillLibrary;
 use crate::skill::folder::{ENTRY, checked_file, inventory};
 use crate::skill::record::{Record, statement};
 use crate::skill::refusal::{internal, write_refused};
+use crate::wsl::{self, Descriptors, Work};
 
 const PREFIX: &str = ".sidekicks-skills-";
 const READY: &str = "ready";
@@ -144,6 +144,7 @@ impl SkillLibrary {
     }
 }
 
+/// A checked edit and its rollback instructions for the disk that owns the folder.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Apply {
     id: String,
@@ -227,7 +228,7 @@ impl Work for Apply {
             work.prepare(changes, before.as_ref())?;
             if let Some(hash) = record.last_update.take() {
                 let (_, revision) = inventory(&record)?;
-                record.last_update = Some(format!("{}:{}", hash, revision.as_str()));
+                record.last_update = Some(super::update_key(&hash, &revision));
             }
             Ok::<_, HandlerError>(record)
         })
@@ -236,6 +237,7 @@ impl Work for Apply {
     }
 }
 
+/// Completes or reverses a file journal on its owning disk.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Finish {
     journal: Journal,

@@ -430,6 +430,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
         "attempted": { "providerAccountId": "account-2" },
     })));
     samples.add(read::<SkillListEntry>(json!({
+        "folderRevision": "revision",
         "skillId": "0190f1c4-7e3a-7b1c-9d2e-3f4a5b6c7d92",
         "name": "review",
         "description": null,
@@ -439,7 +440,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
         "scope": "project",
         "projectId": project_id,
         "folderPath": "/tmp/project/skills/review",
-        "files": [{ "path": "/tmp/project/skills/review/SKILL.md", "size": 120, "readable": true }],
+        "files": [{ "path": "SKILL.md", "size": 120, "readable": true }],
         "availability": [{ "provider": "claude", "available": true }],
         "callForms": [{ "provider": "claude", "callForm": "/review" }],
         "orphaned": false,
@@ -448,6 +449,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
     })));
     samples.add(read::<SkillCreateRequest>(json!({
         "name": "review",
+        "availabilityChanges": [{ "provider": "codex", "available": false }],
         "description": "Reviews a change.",
         "body": "Read the diff.",
         "scope": "project",
@@ -456,6 +458,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
     })));
     samples.add(read::<SkillCallFormReadRequest>(json!({
         "name": "review",
+        "availabilityChanges": [{ "provider": "codex", "available": false }],
         "scope": "project",
         "projectId": project_id,
     })));

@@ -1,24 +1,27 @@
-import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useMemo, useRef } from "react";
-import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
+import { useMemo, useRef, useState } from "react";
+import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
-import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { formatCount, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
 import { skillRoute } from "#renderer/routing/readers.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { SkillListReading } from "#renderer/store/skills/hooks/useSkillListState.js";
-import { catalogOrigin } from "#renderer/store/catalog-origin.js";
+import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { SkillAvailability } from "../components/SkillAvailability.js";
-import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { SkillIcon } from "../components/SkillIcon.js";
 import { compareNames, fileCount, folderLabel } from "../folder.js";
-import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { MissingFolder } from "./MissingFolder.js";
 
 /** All live folders, then the records that lost theirs. Search never changes availability. */
@@ -185,6 +188,25 @@ function SkillRow({
   readonly origin: string;
   readonly onOpen: () => void;
 }): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const { value: availability, publish } = useSubjectScopedState(
+    skill,
+    undefined,
+    () => skill.availability,
+  );
+  const [isPending, setPending] = useState(false);
+  const [failure, setFailure] = useState<string>();
+  async function toggle(choice: SkillProviderAvailability): Promise<void> {
+    setPending(true);
+    setFailure(undefined);
+    const reply = await callDaemon(bridge, "skill.availability.update", {
+      skillId: skill.skillId,
+      ...choice,
+    });
+    setPending(false);
+    if (reply.status === "refused") setFailure(reply.refusal.detail);
+    else publish(reply.value.availability);
+  }
   return (
     <li className="meridian-skills-row">
       <SkillIcon icon={skill.icon} />
@@ -199,7 +221,17 @@ function SkillRow({
             <code>{folderLabel(skill)}</code> · {fileCount(skill.files.length)}
           </span>
         </button>
-        <SkillAvailability skill={skill} />
+        <SkillAvailability
+          skill={skill}
+          name={skill.name}
+          availability={availability}
+          forms={skill.callForms}
+          isPending={isPending}
+          onToggle={(choice) => {
+            void toggle(choice);
+          }}
+        />
+        {failure !== undefined && <CatalogFailure words={failure} />}
       </div>
       <Glyph name="chevron-right" />
     </li>

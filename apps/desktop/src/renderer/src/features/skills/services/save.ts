@@ -22,7 +22,7 @@ export async function saveFolder(
   draft: FolderDraft,
   createKey: () => string,
 ): Promise<DaemonReply<SkillEntryResponse>> {
-  const { base, name, description, icon, projectId } = draft;
+  const { base, name, description, icon, projectId, availabilityChanges } = draft;
   const body = draft.files.find((file) => file.path === SKILL_ENTRY_PATH)?.edit?.text;
   const others = draft.files.filter((file) => file.path !== SKILL_ENTRY_PATH);
   if (base === undefined) {
@@ -30,6 +30,7 @@ export async function saveFolder(
       clientIdempotencyKey: createKey(),
       name,
       icon,
+      availabilityChanges,
       body: body ?? "",
       description: heldIdAsWireId<SkillCreateRequest["description"]>(description),
       files: others.map((file) => ({ path: file.path, content: file.edit?.text ?? "" })),
@@ -58,6 +59,7 @@ export async function saveFolder(
     ...(name === base.name ? {} : { name }),
     description,
     icon,
+    availabilityChanges,
     files,
     ...(body === undefined ? {} : { body }),
     removedPaths: base.files

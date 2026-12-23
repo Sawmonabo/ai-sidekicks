@@ -1,13 +1,13 @@
 import { useCallback, useState } from "react";
 import type { SkillId } from "@ai-sidekicks/contracts/skill";
-import { TextBox } from "#renderer/components/TextBox/TextBox.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { formatByteQuantity, formatCount } from "#renderer/lib/wire/figures.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import type { DraftFile } from "./draft.js";
 
 /** Read the selected file by its original path, never treating a partial result as editable. */
@@ -47,13 +47,17 @@ export function FileBody(props: {
   const isCode = /\.(sh|bash|zsh|yaml|yml|json|js|ts|py|rb|toml|sql)$/i.test(path);
   const result = reply?.status === "served" ? reply.value : undefined;
   const isPartial = result !== undefined && result.shownBytes < result.size;
+  const isUnreadable =
+    !file.readable ||
+    (reply?.status === "refused" &&
+      (reply.refusal.code === "skill.notUtf8" || reply.refusal.code === "skill.fileUnreadable"));
   const initial = heldText ?? result?.content ?? "";
   return (
     <div className="meridian-skills-body">
       <div className="meridian-skills-inline">
         <code>{path}</code>
         <span className="meridian-skills-note">
-          {file.readable ? (isCode ? "Code" : "Text") : formatByteQuantity(file.size).text}
+          {isUnreadable ? formatByteQuantity(file.size).text : isCode ? "Code" : "Text"}
         </span>
       </div>
       {!file.readable ? (

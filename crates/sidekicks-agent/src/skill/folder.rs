@@ -116,8 +116,17 @@ pub(super) fn inventory(record: &Record) -> Result<(Vec<SkillFile>, NonEmptyText
         let readable = match open_regular_file(&record.folder, Path::new(relative)) {
             Ok(RegularFileOpen::Opened(mut file)) => {
                 let mut prefix = [0_u8; 8192];
-                file.read(&mut prefix)
-                    .is_ok_and(|count| !prefix[..count].contains(&0))
+                file.read(&mut prefix).is_ok_and(|count| {
+                    let sample = &prefix[..count];
+                    !sample.contains(&0)
+                        && match std::str::from_utf8(sample) {
+                            Ok(_) => true,
+                            // A code point can span the end of the sample.
+                            Err(error) => {
+                                error.error_len().is_none() && metadata.len() > count as u64
+                            }
+                        }
+                })
             }
             Ok(_) | Err(_) => false,
         };
@@ -260,6 +269,9 @@ pub(super) fn read_chunks(
             return if prefix == 0 { Ok(()) } else { Err(not_utf8()) };
         }
         let end = prefix + count;
+        if buffer[..end].contains(&0) {
+            return Err(unreadable());
+        }
         match std::str::from_utf8(&buffer[..end]) {
             Ok(chunk) => {
                 consume(chunk);
@@ -299,6 +311,7 @@ impl SkillLibrary {
     }
 }
 
+/// Reads text by its listed relative path on the disk holding this folder.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReadFile {
     readable: bool,

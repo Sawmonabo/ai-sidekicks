@@ -21,7 +21,7 @@ use super::SkillLibrary;
 use super::call_form::assign_call_forms;
 use super::folder::row;
 use super::record::Record;
-use super::refusal::path_refused;
+use super::refusal::{missing, path_refused};
 use super::roots::Root;
 use crate::wsl;
 
@@ -143,58 +143,94 @@ impl SkillLibrary {
         &self,
         request: SkillCallFormReadRequest,
     ) -> Result<SkillCallFormReadResponse, HandlerError> {
-        let previous = request.skill_id.map(|id| self.entry(id)).transpose()?;
-        let project = previous
-            .as_ref()
-            .map_or(request.project_id, |entry| entry.project_id);
-        let place = self.project_place(project).await?;
-        let roots = self.roots.lock().await;
-        let folder = destination(
-            self,
-            &roots,
-            project,
-            request.name.as_str(),
-            previous.is_none(),
-            &self.list().skills,
-        )
-        .await?;
-        let unsuffixed = fold(request.name.as_str())?;
-        let mut preview = row(
-            &Record::new(folder, place, None, project),
-            &self.descriptors,
-        )?;
-        if let Some(existing) = previous {
-            preview.skill_id = existing.skill_id;
-            preview.availability = existing.availability;
-        }
-        let id = preview.skill_id;
         let mut entries = self.list().skills.clone();
-        entries.retain(|entry| entry.skill_id != id);
-        let colliding_id = entries
-            .iter()
-            .find(|other| {
-                !other.orphaned
-                    && other.origin == AgentDefinitionOrigin::Ours
-                    && (other.project_id.is_none()
-                        || project.is_none()
-                        || other.project_id == project)
-                    && other.name.as_str() == unsuffixed
+        let previous = request
+            .skill_id
+            .map(|id| {
+                entries
+                    .iter()
+                    .position(|entry| entry.skill_id == id && !entry.orphaned)
+                    .ok_or_else(missing)
             })
-            .map(|other| other.skill_id);
-        let index = entries
-            .iter()
-            .position(|other| {
-                other.project_id > project
-                    || (other.project_id == project
-                        && other.origin == AgentDefinitionOrigin::Ours
-                        && other.folder_path > preview.folder_path)
-            })
-            .unwrap_or(entries.len());
+            .transpose()?;
+        let existing = previous.map(|index| entries.remove(index));
+        let (place, project) = match &existing {
+            Some(entry) => (entry.place.clone(), entry.project_id),
+            None => (
+                self.project_place(request.project_id).await?,
+                request.project_id,
+            ),
+        };
+        let keep_folder = existing.as_ref().is_some_and(|entry| {
+            entry.origin != AgentDefinitionOrigin::Ours || entry.name == request.name
+        });
+        let folder = match &existing {
+            Some(entry) if keep_folder => Self::folder(entry).to_owned(),
+            _ => {
+                let roots = self.roots.lock().await;
+                destination(
+                    self,
+                    &roots,
+                    project,
+                    request.name.as_str(),
+                    existing.is_none(),
+                    &entries,
+                )
+                .await?
+            }
+        };
+        let provider = existing
+            .as_ref()
+            .and_then(|entry| entry.origin_provider.clone());
+        let mut record = Record::new(folder, place, provider, project);
+        if let Some(entry) = &existing {
+            record.id = entry.skill_id;
+            record.switches.extend(
+                entry
+                    .availability
+                    .as_slice()
+                    .iter()
+                    .map(|choice| (choice.provider.clone(), choice.available)),
+            );
+        }
+        self.apply_switches(&mut record, request.availability_changes.as_ref())?;
+        let preview = match existing {
+            Some(mut entry) if keep_folder => {
+                entry.availability = record.availability(&self.descriptors);
+                entry
+            }
+            _ => row(&record, &self.descriptors)?,
+        };
+        // Provider folders must keep the driver's root order, including same-name folders.
+        let index = previous.filter(|_| keep_folder).unwrap_or_else(|| {
+            entries
+                .iter()
+                .position(|other| {
+                    other.project_id > project
+                        || (other.project_id == project
+                            && other.origin == AgentDefinitionOrigin::Ours
+                            && other.folder_path > preview.folder_path)
+                })
+                .unwrap_or(entries.len())
+        });
         entries.insert(index, preview);
         assign_call_forms(&self.providers, &mut entries);
-        let entry = entries.swap_remove(index);
-        let collision = colliding_id
-            .and_then(|id| entries.into_iter().find(|other| other.skill_id == id))
+        let entry = entries.remove(index);
+        let collision = entries
+            .into_iter()
+            .find(|other| {
+                entry.origin == AgentDefinitionOrigin::Ours
+                    && other.origin == AgentDefinitionOrigin::Ours
+                    && other.scope != entry.scope
+                    && other.name == entry.name
+                    && entry.call_forms.as_slice().iter().any(|form| {
+                        other
+                            .call_forms
+                            .as_slice()
+                            .iter()
+                            .any(|call| call.provider == form.provider)
+                    })
+            })
             .map(|other| SkillCallFormCollision {
                 skill_id: other.skill_id,
                 scope: other.scope,

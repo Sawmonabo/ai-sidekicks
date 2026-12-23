@@ -1,12 +1,11 @@
 //! Whole-folder saves. Every path, name and revision is decided before the journal is opened.
 
-use crate::wsl::{self, Descriptors, Work};
-use serde::{Deserialize, Serialize};
-use sidekicks_contracts::place::WslPlace;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::skill::{
     SkillCreateRequest, SkillEntryResponse, SkillFileChange, SkillListEntry, SkillNameTakenDetails,
     SkillPathRefusedReason, SkillUpdateRequest, SkillWriteRefusedReason,
@@ -21,6 +20,7 @@ use super::name::{destination, folder_name};
 use super::record::{Record, read_creation};
 use super::refusal::{internal, missing, path_refused, unreadable, write_refused};
 use super::{Refresh, SkillLibrary};
+use crate::wsl::{self, Descriptors, Work};
 
 mod apply;
 mod paths;
@@ -85,6 +85,7 @@ impl SkillLibrary {
             .into());
         }
         let mut record = Record::new(folder.clone(), place.clone(), None, request.project_id);
+        self.apply_switches(&mut record, request.availability_changes.as_ref())?;
         let name = folder_name(&folder);
         self.check_name(name, &record.availability(&self.descriptors))?;
         record.key = Some(key);
@@ -118,7 +119,7 @@ impl SkillLibrary {
         request: SkillUpdateRequest,
     ) -> Result<SkillEntryResponse, HandlerError> {
         let mut roots = self.roots.lock().await;
-        let (entry, record) = self.editable(request.skill_id).await?;
+        let (entry, mut record) = self.editable(request.skill_id).await?;
         let place = record.place.clone();
         if record.orphaned {
             return Err(missing());
@@ -132,6 +133,7 @@ impl SkillLibrary {
         {
             return Err(missing());
         }
+        self.apply_switches(&mut record, request.availability_changes.as_ref())?;
         let target = if let Some(name) = &request.name
             && name.as_str() != entry.name.as_str()
         {
@@ -140,8 +142,8 @@ impl SkillLibrary {
             }
             let folder =
                 destination(self, &roots, record.project, name.as_str(), false, &[]).await?;
-            if folder != old {
-                if wsl::execute(
+            if folder != old
+                && (wsl::execute(
                     &self.spawner,
                     place.as_ref(),
                     vec![],
@@ -152,10 +154,11 @@ impl SkillLibrary {
                         .list()
                         .skills
                         .iter()
-                        .any(|row| row.place == place && Self::folder(row) == folder)
-                {
-                    return Err(name_taken(&folder, place));
-                }
+                        .any(|row| row.place == place && Self::folder(row) == folder))
+            {
+                return Err(name_taken(&folder, place));
+            }
+            if folder != old || folder_name(&folder) != entry.name.as_str() {
                 self.check_name(
                     folder_name(&folder),
                     &record.availability(&self.descriptors),
@@ -181,15 +184,24 @@ impl SkillLibrary {
             skill: self.entry(id)?,
         })
     }
+
     async fn save(&self, request: Prepare) -> Result<(), HandlerError> {
         let place = request.record.place.clone();
-        if let Some(plan) = wsl::execute(&self.spawner, place.as_ref(), vec![], request).await? {
-            self.apply(plan).await?;
+        match wsl::execute(&self.spawner, place.as_ref(), vec![], request).await? {
+            Prepared::Unchanged => {}
+            Prepared::Record(record) => {
+                self.writer
+                    .write(vec![record.save()])
+                    .await
+                    .map_err(internal)?;
+            }
+            Prepared::Files(plan) => self.apply(*plan).await?,
         }
         Ok(())
     }
 }
 
+/// Checks a complete folder edit on the disk that holds it.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Prepare {
     record: Record,
@@ -205,9 +217,20 @@ enum Edit {
     Update(Box<(SkillListEntry, SkillUpdateRequest, PathBuf)>),
 }
 
+/// Only file edits need a journal on the disk that holds the folder.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Prepared {
+    /// A retry of the edit already committed.
+    Unchanged,
+    /// Switches or icon only, even for a read-only directory.
+    Record(Box<Record>),
+    /// Folder edits and the record that belongs with them.
+    Files(Box<Apply>),
+}
+
 impl Work for Prepare {
     const KIND: wsl::Kind = wsl::Kind::Prepare;
-    type Output = Option<Apply>;
+    type Output = Prepared;
     async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
         tokio::task::spawn_blocking(move || {
             let Self { mut record, edit } = self;
@@ -235,22 +258,43 @@ impl Work for Prepare {
                         return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
                     }
                     let (files, revision) = inventory(&record)?;
-                    if record.last_update.as_deref()
-                        == Some(format!("{}:{}", edit_hash, revision.as_str()).as_str())
-                    {
-                        return Ok(None);
+                    if record.last_update.as_ref() == Some(&update_key(&edit_hash, &revision)) {
+                        return Ok(Prepared::Unchanged);
                     }
                     if revision != request.expected_revision {
                         return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
                     }
-                    let mut changes =
-                        paths::check(&record.folder, &files, request.files, request.removed_paths)?;
-                    let new_name =
-                        (destination != record.folder).then(|| folder_name(&destination));
+                    // Outside edits can leave the front matter and folder with different names.
+                    let new_name = request
+                        .name
+                        .as_ref()
+                        .filter(|typed| typed.as_str() != entry.name.as_str())
+                        .map(|_| folder_name(&destination))
+                        .filter(|name| {
+                            destination != record.folder || *name != entry.name.as_str()
+                        });
                     let description = (entry.description.as_deref().unwrap_or_default()
                         != request.description)
                         .then_some(request.description.as_str());
-                    if new_name.is_some() || description.is_some() || request.body.is_some() {
+                    let has_entry_edit =
+                        new_name.is_some() || description.is_some() || request.body.is_some();
+                    if !has_entry_edit
+                        && request.files.is_empty()
+                        && request.removed_paths.is_empty()
+                    {
+                        // The icon contributes to the folder revision, the switches do not.
+                        let revision = if record.icon == request.icon {
+                            revision
+                        } else {
+                            record.icon = request.icon;
+                            inventory(&record)?.1
+                        };
+                        record.last_update = Some(update_key(&edit_hash, &revision));
+                        return Ok(Prepared::Record(Box::new(record)));
+                    }
+                    let mut changes =
+                        paths::check(&record.folder, &files, request.files, request.removed_paths)?;
+                    if has_entry_edit {
                         changes.push(entry_change(&entry, new_name, description, request.body)?);
                     }
                     let original = Original {
@@ -264,11 +308,17 @@ impl Work for Prepare {
                     (Some(original), changes)
                 }
             };
-            Apply::plan(before, record, changes).map(Some)
+            Ok(Prepared::Files(Box::new(Apply::plan(
+                before, record, changes,
+            )?)))
         })
         .await
         .map_err(internal)?
     }
+}
+
+fn update_key(hash: &str, revision: &NonEmptyText) -> String {
+    format!("{hash}:{}", revision.as_str())
 }
 
 fn request_hash(request: &impl serde::Serialize) -> Result<String, HandlerError> {
@@ -319,6 +369,13 @@ fn entry_change(
     }
     let keep_body_at = body.is_none().then_some(start as u64);
     if let Some(text) = body {
+        // A header-only file can end at the closing fence. Keep new instructions off that line.
+        if !header.is_empty() && !header.ends_with('\n') && !text.is_empty() {
+            if !header.ends_with('\r') && header.contains("\r\n") {
+                header.push('\r');
+            }
+            header.push('\n');
+        }
         header.push_str(&text);
     }
     Ok(Change {

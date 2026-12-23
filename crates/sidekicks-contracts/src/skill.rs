@@ -46,13 +46,11 @@ branded_uuid_id! {
     SkillId
 }
 
-/// A new skill's name, before the daemon folds it into a folder name. Bounded by the call form that
-/// holds it; each provider's own name cap is its driver's, checked by the daemon for every provider
-/// the skill is on.
-pub type NewSkillName = FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>;
+/// A typed folder name. Each provider's driver limits the folded name when enabled.
+pub type NewSkillName = FreeFormText<FILE_PATH_MAX_LEN>;
 
-/// What a person types to call a skill on one provider.
-pub type SkillCallForm = FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>;
+/// A provider adds its sigil and sometimes a namespace to the skill's name.
+pub type SkillCallForm = FreeFormText<{ usize::MAX }>;
 
 /// Whether a skill is on one provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -313,11 +311,8 @@ pub enum SkillFileChange {
 }
 
 /// `skill.create`: a new skill, written whole in one save under the scope's
-/// `.ai-sidekicks/skills/`: the name folded into the folder name (compatibility folded to ASCII letters,
-/// digits and hyphens), and a colliding folder suffixed rather than overwritten; a folder named
-/// `new` keeps its name. `description` and `body` become `SKILL.md` and `files` are the other
-/// files. It is available on every installed provider. `scope` defaults to `global`; a project
-/// scope names its project.
+/// `.ai-sidekicks/skills/`. The folder name folds to ASCII letters, digits and hyphens and a
+/// collision adds a suffix. Scope defaults to global and every provider starts on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -328,8 +323,7 @@ pub enum SkillFileChange {
 pub struct SkillCreateRequest {
     /// Its name.
     pub name: NewSkillName,
-    /// Its description: a new skill reaches every installed provider, and a provider can refuse to
-    /// load a skill without one.
+    /// A provider can refuse to load a skill without a description.
     pub description: NonBlankText,
     /// The body of `SKILL.md`.
     pub body: String,
@@ -341,6 +335,15 @@ pub struct SkillCreateRequest {
     )]
     #[schemars(with = "NullableSchema<NonEmptyText>")]
     pub icon: Option<Option<NonEmptyText>>,
+    /// The switches changed from the new folder's defaults.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SkillAvailability")]
+    #[garde(dive)]
+    pub availability_changes: Option<SkillAvailability>,
     /// The other files.
     #[serde(
         default,
@@ -401,6 +404,15 @@ pub struct SkillUpdateRequest {
     pub body: Option<String>,
     /// The folder version the editor opened.
     pub expected_revision: NonEmptyText,
+    /// Only the switches changed in this edit. Other providers keep their current settings.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SkillAvailability")]
+    #[garde(dive)]
+    pub availability_changes: Option<SkillAvailability>,
     /// The changed files.
     pub files: Vec<SkillFileChange>,
     /// The removed files.
@@ -411,10 +423,8 @@ pub struct SkillUpdateRequest {
     pub icon: Option<NonEmptyText>,
 }
 
-/// `skill.callForm.read`: the name a skill of ours would be called by, read while its name is typed
-/// and before any save: the typed `name`, folded as `skill.create` folds it, at `scope` (default
-/// `global`; a project scope names its project). `skillId` names the folder being edited, so it is
-/// never its own collision; a new skill sends none.
+/// `skill.callForm.read` previews the name and provider switches before a save.
+/// An existing folder keeps its origin and cannot collide with itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -425,6 +435,15 @@ pub struct SkillUpdateRequest {
 pub struct SkillCallFormReadRequest {
     /// The typed name.
     pub name: NewSkillName,
+    /// Preview only the switches changed in the editor.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SkillAvailability")]
+    #[garde(dive)]
+    pub availability_changes: Option<SkillAvailability>,
     /// Every project, or one.
     #[serde(
         default,
@@ -735,21 +754,23 @@ methods! {
             mutating: true,
             params: SkillCreateRequest,
             result: SkillEntryResponse,
-            refusals: [SkillIdempotencyConflict, SkillPathRefused, SkillNameTooLong, ProjectNotFound],
+            refusals: [SkillIdempotencyConflict, SkillPathRefused, SkillNameTooLong,
+                ProjectNotFound, ProviderNotFound],
         },
         /// Saves a skill's folder whole.
         SkillUpdate = mutation "skill.update" {
             mutating: true,
             params: SkillUpdateRequest,
             result: SkillEntryResponse,
-            refusals: [SkillNotFound, SkillPathRefused, SkillWriteRefused, SkillNameTaken, SkillNameTooLong, SkillFileUnreadable, SkillNotUtf8],
+            refusals: [SkillNotFound, SkillPathRefused, SkillWriteRefused, SkillNameTaken,
+                SkillNameTooLong, SkillFileUnreadable, SkillNotUtf8, ProviderNotFound],
         },
         /// The name a typed skill would be called by.
         SkillCallFormRead = query "skill.callForm.read" {
             mutating: false,
             params: SkillCallFormReadRequest,
             result: SkillCallFormReadResponse,
-            refusals: [SkillNotFound, ProjectNotFound, SkillPathRefused],
+            refusals: [SkillNotFound, ProjectNotFound, SkillPathRefused, ProviderNotFound],
         },
         /// Sets one provider on or off.
         SkillAvailabilityUpdate = mutation "skill.availability.update" {

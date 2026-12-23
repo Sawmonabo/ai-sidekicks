@@ -1,20 +1,36 @@
 //! A provider's own files never carry the switches, icon or attachment record.
 
-use crate::wsl;
-
 use sidekicks_contracts::agent::definition::AgentDefinitionOrigin;
 use sidekicks_contracts::skill::{
-    SkillAvailabilityUpdateRequest, SkillAvailabilityUpdateResponse, SkillEntryResponse, SkillId,
-    SkillListEntry, SkillPathRefusedReason, SkillRecordDiscardRequest, SkillRecordDiscardResponse,
-    SkillRecordReattachRequest, SkillWriteRefusedReason,
+    SkillAvailability, SkillAvailabilityUpdateRequest, SkillAvailabilityUpdateResponse,
+    SkillEntryResponse, SkillId, SkillListEntry, SkillPathRefusedReason, SkillRecordDiscardRequest,
+    SkillRecordDiscardResponse, SkillRecordReattachRequest, SkillWriteRefusedReason,
 };
 use sidekicks_ipc::registry::HandlerError;
 
 use super::record::{RECORDS, Record, read_records};
 use super::refusal::{internal, missing, path_refused, write_refused};
 use super::{Refresh, SkillLibrary};
+use crate::wsl;
 
 impl SkillLibrary {
+    /// Apply only the choices made in this editor, before checking a new name or packing it.
+    pub(super) fn apply_switches(
+        &self,
+        record: &mut Record,
+        changes: Option<&SkillAvailability>,
+    ) -> Result<(), HandlerError> {
+        if let Some(changes) = changes {
+            for choice in changes.as_slice() {
+                self.providers.descriptor(&choice.provider)?;
+                record
+                    .switches
+                    .insert(choice.provider.clone(), choice.available);
+            }
+        }
+        Ok(())
+    }
+
     /// Mutations can name only a listed, writable record.
     pub(super) async fn editable(
         &self,
@@ -40,7 +56,11 @@ impl SkillLibrary {
         let mut roots = self.roots.lock().await;
         self.providers.descriptor(&request.provider)?;
         let (_, mut record) = self.editable(request.skill_id).await?;
+        if record.orphaned {
+            return Err(missing());
+        }
         record.switches.insert(request.provider, request.available);
+        record.last_update = None;
         self.writer
             .write(vec![record.save()])
             .await

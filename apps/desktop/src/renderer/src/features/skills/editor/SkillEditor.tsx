@@ -1,25 +1,24 @@
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
-import { structuralKey } from "#renderer/lib/structural-key.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
+import { ProjectScope } from "#renderer/registries/screens/ProjectScope.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { SkillListReading } from "#renderer/store/skills/hooks/useSkillListState.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { CallForms } from "../components/CallForms.js";
 import { SkillAvailability } from "../components/SkillAvailability.js";
-import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { SkillIcon } from "../components/SkillIcon.js";
 import { folderLabel } from "../folder.js";
 import { editFile } from "./draft.js";
 import { FileBody } from "./FileBody.js";
 import { FilesPanel } from "./FilesPanel.js";
-import { ProjectScope } from "#renderer/registries/screens/ProjectScope.js";
 import { type FolderRoute, useFolderEditor } from "./hooks/useFolderEditor.js";
 
 /** One mounted editor per folder. A missing feed never drops text that has been edited. */
@@ -38,7 +37,6 @@ export function SkillEditor({
 }): React.JSX.Element {
   const clock = useClock();
   const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
-  const sections = useProviderSections();
   const state = reading.state;
   const listed =
     route.folder === "existing" && state.status === "served"
@@ -287,22 +285,18 @@ export function SkillEditor({
                 />
               )}
             </div>
-            {skill !== undefined ? (
-              <SkillAvailability
-                skill={skill}
-                forms={preview.result?.callForms ?? skill.callForms}
-              />
-            ) : (
-              <div className="meridian-skills-stack">
-                <span>Available on: {sections.map((section) => section.name).join(" · ")}</span>
-                {preview.result && <CallForms forms={preview.result.callForms} />}
-              </div>
-            )}
+            <SkillAvailability
+              skill={skill}
+              name={draft.name}
+              availability={editor.availability}
+              forms={preview.forms}
+              onToggle={editor.setAvailability}
+            />
             {!isReadOnly && (
               <span className="meridian-skills-note">
                 {skill?.origin === "provider"
                   ? "Sidekicks keeps only the icon and where this skill is available in its own record."
-                  : "Sidekicks saves the folder in its own tree and includes it in each provider’s pack at launch. Nothing is copied into the provider’s tree."}
+                  : "Sidekicks saves the folder in its own tree and includes it in the selected providers’ packs at launch. Nothing is copied into the provider’s tree."}
               </span>
             )}
           </div>

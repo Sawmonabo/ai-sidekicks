@@ -1,5 +1,9 @@
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
-import type { SkillFile, SkillListEntry } from "@ai-sidekicks/contracts/skill";
+import type {
+  SkillFile,
+  SkillListEntry,
+  SkillProviderAvailability,
+} from "@ai-sidekicks/contracts/skill";
 import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
 import { compareNames } from "../folder.js";
 
@@ -16,6 +20,7 @@ export interface FolderDraft {
   readonly description: string;
   readonly icon: string | null;
   readonly projectId: ProjectId | undefined;
+  readonly availabilityChanges: SkillProviderAvailability[];
   readonly files: readonly DraftFile[];
 }
 
@@ -32,6 +37,7 @@ export function openFolder(skill: SkillListEntry | undefined): FolderDraft {
     description: skill?.description ?? "",
     icon: skill?.icon ?? null,
     projectId: skill?.projectId,
+    availabilityChanges: [],
     files:
       skill === undefined
         ? [newFile(SKILL_ENTRY_PATH)]
@@ -46,6 +52,7 @@ export function changedFields(draft: FolderDraft): string[] {
   if (draft.description !== (draft.base?.description ?? "")) fields.push("Description");
   if (draft.icon !== (draft.base?.icon ?? null)) fields.push("Icon");
   if (draft.projectId !== draft.base?.projectId) fields.push("Where");
+  if (draft.availabilityChanges.length > 0) fields.push("Availability");
   if (
     draft.files.length !== (draft.base?.files.length ?? 1) ||
     draft.files.some((file) => file.path !== file.originalPath && file.path !== SKILL_ENTRY_PATH)

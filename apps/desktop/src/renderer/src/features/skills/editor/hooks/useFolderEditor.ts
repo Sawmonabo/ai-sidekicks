@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
+import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -7,9 +7,10 @@ import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
 import { skillRoute } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { fileCount, folderLabel } from "../../folder.js";
-import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { saveFolder } from "../../services/save.js";
 import { changedFields, openFolder, type FolderDraft, type FileQuestion } from "../draft.js";
 import { useNamePreview } from "./useNamePreview.js";
@@ -25,6 +26,7 @@ export function useFolderEditor(
   onSaved: (skill: SkillListEntry) => void,
 ): FolderEditor {
   const bridge = usePlatformBridge();
+  const sections = useProviderSections();
   const [held, setHeld] = useState<FolderDraft>();
   const [question, askFile] = useState<FileQuestion>();
   const [newPath, setNewPath] = useState(SKILL_ENTRY_PATH);
@@ -37,7 +39,15 @@ export function useFolderEditor(
   const draft = useMemo(() => held ?? openFolder(listed), [held, listed]);
   const { base } = draft;
   const skill = listed ?? base;
-  const preview = useNamePreview(draft, skill?.availability);
+  const initial = useMemo(
+    () => skill?.availability ?? sections.map(({ provider }) => ({ provider, available: true })),
+    [skill, sections],
+  );
+  const availability = initial.map(
+    (choice) =>
+      draft.availabilityChanges.find((edit) => edit.provider === choice.provider) ?? choice,
+  );
+  const preview = useNamePreview(draft, skill);
   const changes = useMemo(() => changedFields(draft), [draft]);
   const isDirty = changes.length > 0;
   const isReadOnly = base?.origin === "plugin";
@@ -90,6 +100,13 @@ export function useFolderEditor(
     createKey.current = undefined;
     setHeld(changedFields(next).length > 0 ? next : undefined);
     setFailure(undefined);
+  }
+
+  function setAvailability(choice: SkillProviderAvailability): void {
+    const edits = draft.availabilityChanges.filter((edit) => edit.provider !== choice.provider);
+    const current = initial.find((item) => item.provider === choice.provider);
+    if (choice.available !== current?.available) edits.push(choice);
+    change({ ...draft, availabilityChanges: edits });
   }
 
   function open(path: string, replace = false): void {
@@ -176,6 +193,8 @@ export function useFolderEditor(
     isSaving,
     isStale,
     preview,
+    availability,
+    setAvailability,
     nameError,
     descriptionError: hasTried && descriptionMissing ? "Enter a description." : undefined,
     failure: nameRefused ? undefined : failure,
@@ -202,6 +221,8 @@ interface FolderEditor {
   readonly isSaving: boolean;
   readonly isStale: boolean;
   readonly preview: ReturnType<typeof useNamePreview>;
+  readonly availability: readonly SkillProviderAvailability[];
+  readonly setAvailability: (choice: SkillProviderAvailability) => void;
   readonly nameError: string | undefined;
   readonly descriptionError: string | undefined;
   readonly failure: ExtendedRefusal | undefined;

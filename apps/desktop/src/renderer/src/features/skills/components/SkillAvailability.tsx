@@ -1,10 +1,14 @@
 import { useCallback, useState } from "react";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import type { SkillListEntry, SkillScanFinding } from "@ai-sidekicks/contracts/skill";
+import type {
+  SkillListEntry,
+  SkillProviderAvailability,
+  SkillScanFinding,
+} from "@ai-sidekicks/contracts/skill";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
@@ -14,50 +18,32 @@ import { useProviderName } from "#renderer/store/providers/hooks/useProviderName
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { CallForms } from "./CallForms.js";
-import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 
 /** The same provider controls, calls, facts and non-blocking scan in either view of a folder. */
 export function SkillAvailability({
   skill,
-  forms = skill.callForms,
+  name,
+  forms,
+  availability,
+  isPending = false,
+  onToggle,
 }: {
-  readonly skill: SkillListEntry;
-  readonly forms?: SkillListEntry["callForms"];
+  readonly skill: SkillListEntry | undefined;
+  readonly name: string;
+  readonly forms: SkillListEntry["callForms"];
+  readonly availability: readonly SkillProviderAvailability[];
+  readonly isPending?: boolean;
+  readonly onToggle: (choice: SkillProviderAvailability) => void;
 }): React.JSX.Element {
   const sections = useProviderSections();
-  const bridge = usePlatformBridge();
-  const { value: availability, publish } = useSubjectScopedState(
-    skill,
-    undefined,
-    () => skill.availability,
-  );
-  const [pending, setPending] = useState<ProviderId>();
-  const [failure, setFailure] = useState<string>();
-  const [widened, setWidened] = useState<ProviderId>();
-  const isHeld = skill.origin === "plugin";
-  async function toggle(provider: ProviderId, available: boolean): Promise<void> {
-    if (isHeld || pending !== undefined) return;
-    setPending(provider);
-    setFailure(undefined);
-    const reply = await callDaemon(bridge, "skill.availability.update", {
-      skillId: skill.skillId,
-      provider,
-      available,
-    });
-    setPending(undefined);
-    if (reply.status === "refused") {
-      setFailure(reply.refusal.detail);
-      return;
-    }
-    publish(reply.value.availability);
-    setWidened(available ? provider : undefined);
-  }
+  const [widened, setWidened] = useState<ReadonlySet<ProviderId>>(() => new Set<ProviderId>());
+  const isHeld = skill?.origin === "plugin";
   return (
     <div className="meridian-skills-availability">
       <div className="meridian-skills-inline">
         <span>Available on:</span>
         {availability.map(({ provider, available }) => {
-          const name = providerNameOf(sections, provider);
+          const providerName = providerNameOf(sections, provider);
           return (
             <HoverLabel
               key={provider}
@@ -70,28 +56,31 @@ export function SkillAvailability({
                 type="button"
                 className="meridian-skills-choice"
                 aria-pressed={available}
-                aria-disabled={isHeld || pending !== undefined}
-                aria-label={`${skill.name} on ${name}`}
-                onClick={
-                  isHeld
-                    ? undefined
-                    : () => {
-                        void toggle(provider, !available);
-                      }
-                }
+                aria-disabled={isHeld || isPending}
+                aria-label={`${name || "New skill"} on ${providerName}`}
+                onClick={() => {
+                  if (isHeld || isPending) return;
+                  setWidened((previous) => {
+                    const next = new Set(previous);
+                    if (available) next.delete(provider);
+                    else next.add(provider);
+                    return next;
+                  });
+                  onToggle({ provider, available: !available });
+                }}
               >
-                {name}
+                {providerName}
               </button>
             </HoverLabel>
           );
         })}
         <CallForms forms={forms} availability={availability} />
       </div>
-      {failure !== undefined && <CatalogFailure words={failure} />}
       {availability.map(({ provider, available }) =>
         available &&
+        skill !== undefined &&
         !isHeld &&
-        (widened === provider ||
+        (widened.has(provider) ||
           (skill.origin === "provider" && skill.originProvider !== provider)) ? (
           <ScanLine
             key={structuralKey([provider, skill.folderRevision])}
@@ -100,10 +89,10 @@ export function SkillAvailability({
           />
         ) : null,
       )}
-      {skill.disabledInProvider.map((provider) => (
+      {skill?.disabledInProvider.map((provider) => (
         <span key={provider}>Off in {providerNameOf(sections, provider)}</span>
       ))}
-      {skill.loadErrors.map(({ provider, reason }) => (
+      {skill?.loadErrors.map(({ provider, reason }) => (
         <span key={provider} className="meridian-skills-error">
           {providerNameOf(sections, provider)} · Didn't load · {reason}
         </span>
