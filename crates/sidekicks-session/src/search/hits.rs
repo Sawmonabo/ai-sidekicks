@@ -11,7 +11,8 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::ops::ControlFlow;
 
-use sidekicks_search::index::{MatchRange, SearchQuery, find_tail_start, mark_matches};
+use sidekicks_contracts::transcript::limits::TRANSCRIPT_READ_LIMIT_MAX;
+use sidekicks_search::index::{MatchRange, RowMatcher, SearchQuery, find_tail_start, mark_matches};
 
 use crate::search::index::rows::{
     DamagedSourceRow, IndexRowReader, LogRowPosition, PageReadError, SourceRow, SourceRowRead,
@@ -174,6 +175,47 @@ impl<'connection> HitLineReader<'connection> {
             }
         }
     }
+}
+
+/// Rechecks changing text and rows cut by damage before counting or showing them. A row must
+/// contain every phrase across its readable pages. Fails if SQLite refuses a read.
+pub(crate) fn matching_keys(
+    rows: &IndexRowReader<'_>,
+    keys: impl IntoIterator<Item = u64>,
+    query: &SearchQuery,
+) -> rusqlite::Result<HashSet<u64>> {
+    let mut matched = HashSet::new();
+    let mut keys = keys.into_iter().peekable();
+    while keys.peek().is_some() {
+        for (key, read) in rows.read_rows(keys.by_ref().take(TRANSCRIPT_READ_LIMIT_MAX))? {
+            let row = match read {
+                SourceRowRead::Whole(row) => row,
+                SourceRowRead::Damaged(damaged) => {
+                    log_damaged_hit(&damaged);
+                    continue;
+                }
+            };
+            let Some(mut matcher) = RowMatcher::new(query) else {
+                return Ok(matched);
+            };
+            let paged = rows.for_each_page(&row, |page| {
+                if matcher.add_page(&page) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            match paged {
+                Ok(Some(())) => {
+                    matched.insert(key);
+                }
+                Ok(None) => {}
+                Err(PageReadError::Damaged(damaged)) => log_damaged_hit(&damaged),
+                Err(PageReadError::Refused(refused)) => return Err(refused),
+            }
+        }
+    }
+    Ok(matched)
 }
 
 // Logs a hit whose row is damaged, which shows no line.

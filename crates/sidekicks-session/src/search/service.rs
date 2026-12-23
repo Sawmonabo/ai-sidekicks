@@ -41,13 +41,13 @@ use sidekicks_search::index::{HeldSearch, IndexRowKind, SearchIndex, SearchIndex
 use sidekicks_store::database::stored_column::{
     optional_text_column, text_column, unsigned_integer_column,
 };
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
 use crate::search::cursor::{
     SearchCursorPosition, SearchPagePosition, decode_search_cursor, encode_search_cursor,
     search_cursor_unresolvable,
 };
-use crate::search::hits::{HitLine, HitLineReader};
+use crate::search::hits::{HitLine, HitLineReader, matching_keys};
 use crate::search::index::columns::{index_key_of, index_row_kind_of};
 use crate::search::index::rows::IndexRowReader;
 use crate::search::page::{PageCandidate, PageHit, SearchPage, assemble_search_page};
@@ -253,15 +253,9 @@ fn read_held_page(
 ) -> Result<SearchPage, SessionSearchError> {
     let held_row_check = RowidFloorLog::new(reader).held_row_check(snapshot.floor_position)?;
     let mut view = snapshot.lock_view();
-    let hit_lines = HitLineReader::new(
-        IndexRowReader::new(reader, None),
-        SESSION_SEARCH_HIT_LINE_MAX_LEN,
-        false,
-    );
     let first_index = resume.map_or(0, |resume| resume.position.session_index);
     let candidates = SessionCandidates {
         reader,
-        hit_lines,
         query: &snapshot.query,
         view: &mut view,
         held_row_check,
@@ -289,6 +283,7 @@ struct SessionRow {
 // earlier page showed in it, and its hit keys after that one that still name their indexed rows.
 struct ShownSession {
     session: SessionRow,
+    read_bound: i64,
     session_index: usize,
     resume_after: Option<u64>,
     hit_keys: Vec<u64>,
@@ -312,7 +307,6 @@ struct ReadBatch {
 // a failure it offers nothing more.
 struct SessionCandidates<'read> {
     reader: &'read Connection,
-    hit_lines: HitLineReader<'read>,
     query: &'read ParsedSearchQuery,
     view: &'read mut HeldSearch,
     held_row_check: Option<HeldRowCheck>,
@@ -357,7 +351,7 @@ impl SessionCandidates<'_> {
         if let Some(batch) = &mut self.batch {
             if !batch.unread.is_empty() {
                 let group = take_group(&mut batch.unread, self.hits_offered, self.limit);
-                let candidates = read_group(&self.hit_lines, self.query, group, self.limit + 1)?;
+                let candidates = read_group(self.reader, self.query, group, self.limit + 1)?;
                 let hit_count: usize = candidates
                     .iter()
                     .map(|candidate| candidate.hits.len())
@@ -437,16 +431,29 @@ impl SessionCandidates<'_> {
             }
             // After the resume drain, so a cursor whose hit is now past the damaged point still
             // finds where it stood.
-            if let Some(damaged_from) = (self.read_damaged_from_sequence)(&session.session_id) {
-                let highest_key = IndexRowReader::new(self.reader, None)
-                    .highest_key_before(&session.session_id, damaged_from)?;
+            let damaged_from = (self.read_damaged_from_sequence)(&session.session_id);
+            let read_bound = session_read_bound(|_| damaged_from, &session.session_id, None);
+            if damaged_from.is_some() {
+                let rows = IndexRowReader::new(self.reader, None).before(read_bound);
+                let highest_key = rows.highest_key_before(&session.session_id, read_bound)?;
                 hit_keys.retain(|&hit_key| {
                     index_row_kind_of(hit_key) != IndexRowKind::Event
                         || highest_key.is_some_and(|highest_key| hit_key <= highest_key)
                 });
+                // A snippet highlights the first matching phrase. A cut row may have lost
+                // a different phrase that the held index required for this hit.
+                if let Some(query) = &self.query.search_query
+                    && query.words.len() > 1
+                {
+                    let cut = rows.cut_rows(&session.session_id)?;
+                    let offered = hit_keys.iter().copied().filter(|key| cut.contains(key));
+                    let matched = matching_keys(&rows, offered, query)?;
+                    hit_keys.retain(|key| !cut.contains(key) || matched.contains(key));
+                }
             }
             unread.push_back(ShownSession {
                 session,
+                read_bound,
                 session_index,
                 resume_after: resume_after.map(|(after_hit_key, _)| after_hit_key),
                 hit_keys,
@@ -461,7 +468,7 @@ impl SessionCandidates<'_> {
 }
 
 // The sessions whose lines are read together: on through the first whose hit keys could fill the
-// page's room, where the page may end, so no session past that is read for it.
+// page's room. Each group uses one read bound for its snippets and their continuation pieces.
 fn take_group(
     unread: &mut VecDeque<ShownSession>,
     hits_offered: usize,
@@ -470,6 +477,9 @@ fn take_group(
     let mut keys_ahead = 0;
     let mut group_size = 0;
     for shown in &*unread {
+        if shown.read_bound != unread[0].read_bound {
+            break;
+        }
         keys_ahead += shown.hit_keys.len();
         group_size += 1;
         if hits_offered + keys_ahead > limit {
@@ -482,11 +492,16 @@ fn take_group(
 // Reads and marks the lines of a group's sessions together, at most `count` a session, and offers
 // each session with them.
 fn read_group(
-    hit_lines: &HitLineReader<'_>,
+    reader: &Connection,
     query: &ParsedSearchQuery,
     group: Vec<ShownSession>,
     count: usize,
 ) -> Result<Vec<PageCandidate>, SessionSearchError> {
+    let hit_lines = HitLineReader::new(
+        IndexRowReader::new(reader, None).before(group[0].read_bound),
+        SESSION_SEARCH_HIT_LINE_MAX_LEN,
+        false,
+    );
     let key_lists: Vec<&[u64]> = group
         .iter()
         .map(|shown| shown.hit_keys.as_slice())

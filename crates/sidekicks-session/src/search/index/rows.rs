@@ -11,7 +11,7 @@
 //! hands it back damaged on rusqlite's conversion or UTF-8 error, so every reader passes it over
 //! alike, and only SQLite's refusal of a read fails it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -22,6 +22,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::search::TRANSCRIPT_SEARCH_EVENTS;
+use sidekicks_contracts::wire::integer::MAX_SAFE_SIGNED_INTEGER;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{IndexRowKind, IndexRowTag, find_page_end};
 use sidekicks_std::number::LocalNumberFormat;
@@ -32,7 +33,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::content::codec::{
     StoredBodyPlace, stored_body_encoding_sql, stored_body_length_sql, stored_body_place_sql,
 };
-use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
+use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::transcript::rejoin::row_condition_sql;
 
 use crate::messaging::exchanges::ended_exchange_sql;
@@ -70,7 +71,8 @@ static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
         "CASE
            WHEN NOT json_valid(event.payload) THEN NULL
            WHEN event.type = '{user_message}' THEN json_extract(event.payload, '$.message')
-           WHEN event.type IN ('{agent_message}', '{reasoning}') THEN CASE WHEN event.content_payload IS NOT NULL THEN '' END
+           WHEN event.type IN ('{agent_message}', '{reasoning}')
+             THEN CASE WHEN event.content_payload IS NOT NULL THEN '' END
            WHEN event.type = '{tool_call}' THEN json_extract(event.payload, '$.toolName')
            WHEN event.type = '{interrupted}' AND json_extract(event.payload, '$.cause') IS NULL
              AND {exchange}
@@ -82,7 +84,7 @@ static EVENT_TEXT_SQL: LazyLock<String> = LazyLock::new(|| {
             "event.session_id",
             "event.run_id",
             "event.turn_number",
-            &outside_skipped_ranges_sql("exchange"),
+            &readable_event_sql("exchange"),
         ),
     )
 });
@@ -116,11 +118,28 @@ static CONTINUATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
              ON piece.session_id = first.session_id
             AND piece.joins_sequence = coalesce(first.joins_sequence, first.sequence)
             AND piece.sequence > first.sequence
-          WHERE first.rowid = ? AND piece.content_payload IS NOT NULL
+          WHERE first.rowid = @rowid AND piece.content_payload IS NOT NULL
             AND json_valid(piece.payload) AND {}
           ORDER BY piece.sequence",
         stored_body_place_sql("piece"),
-        outside_skipped_ranges_sql("piece"),
+        readable_event_sql("piece"),
+    )
+});
+
+// Only rows with pieces on both sides of the damage point can match differently once cut.
+static CUT_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT event.rowid FROM session_events AS event
+          WHERE event.session_id = @session_id AND {readable}
+            AND event.join_key IS NOT NULL AND event.type IN ({types}) AND {is_row}
+            AND EXISTS (
+              SELECT 1 FROM session_events AS piece
+               WHERE piece.session_id = event.session_id
+                 AND piece.joins_sequence = coalesce(event.joins_sequence, event.sequence)
+                 AND piece.sequence >= @read_bound)",
+        readable = readable_event_sql("event"),
+        types = INDEXED_EVENT_TYPES_SQL.as_str(),
+        is_row = row_condition_sql("event"),
     )
 });
 
@@ -282,6 +301,7 @@ pub(crate) struct IndexRowReader<'connection> {
     find_descriptor: Option<&'connection ProviderDescriptorLookup>,
     numbers: LocalNumberFormat,
     live_children: HashMap<u64, u64>,
+    read_bound: i64,
 }
 
 impl<'connection> IndexRowReader<'connection> {
@@ -295,7 +315,33 @@ impl<'connection> IndexRowReader<'connection> {
             find_descriptor,
             numbers: LocalNumberFormat::of_locale(None),
             live_children: HashMap::new(),
+            read_bound: MAX_SAFE_SIGNED_INTEGER,
         }
+    }
+
+    /// Stop before this sequence in every session read together, including joined body pieces.
+    pub(crate) fn before(mut self, read_bound: i64) -> Self {
+        self.read_bound = read_bound;
+        self
+    }
+
+    /// The keys of rows spanning this session's damage point. Fails if SQLite refuses the read.
+    pub(crate) fn cut_rows(&self, session_id: &SessionId) -> rusqlite::Result<HashSet<u64>> {
+        if self.read_bound == MAX_SAFE_SIGNED_INTEGER {
+            return Ok(HashSet::new());
+        }
+        let mut statement = self.reader.prepare_cached(&CUT_ROWS_SQL)?;
+        let keys = statement.query_map(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@read_bound": self.read_bound,
+            },
+            |row| {
+                let rowid = unsigned_integer_column(row, 0)?;
+                Ok(index_key_of(rowid, IndexRowKind::Event))
+            },
+        )?;
+        keys.collect()
     }
 
     /// Read the text of a transcript hit with this window's numbers and current child counts.
@@ -361,11 +407,15 @@ impl<'connection> IndexRowReader<'connection> {
             let mut statement = self
                 .reader
                 .prepare_cached(&row_sql(kind, RowChoice::Keys))?;
-            let read = statement.query_map(named_params! { "@rowids": rowids }, |row| {
-                source_row_of(kind, row, self)
-            })?;
-            for row in read {
-                let row = row?;
+            let mut read = if kind == IndexRowKind::Event {
+                statement.query(named_params! {
+                    "@rowids": rowids, "@read_bound": self.read_bound,
+                })?
+            } else {
+                statement.query(named_params! { "@rowids": rowids })?
+            };
+            while let Some(row) = read.next()? {
+                let row = source_row_of(kind, row, self)?;
                 rows.insert(row.key(), row);
             }
         }
@@ -391,12 +441,18 @@ impl<'connection> IndexRowReader<'connection> {
         let mut statement = self
             .reader
             .prepare_cached(&row_sql(kind, RowChoice::Between))?;
-        let read = statement.query_map(
-            named_params! { "@after_rowid": after_rowid, "@through_rowid": through_rowid },
-            |row| source_row_of(kind, row, self),
-        )?;
-        for row in read {
-            let row = row?;
+        let mut read = if kind == IndexRowKind::Event {
+            statement.query(named_params! {
+                "@after_rowid": after_rowid, "@through_rowid": through_rowid,
+                "@read_bound": self.read_bound,
+            })?
+        } else {
+            statement.query(named_params! {
+                "@after_rowid": after_rowid, "@through_rowid": through_rowid,
+            })?
+        };
+        while let Some(row) = read.next()? {
+            let row = source_row_of(kind, row, self)?;
             if !fits(&row) {
                 break;
             }
@@ -462,7 +518,10 @@ impl<'connection> IndexRowReader<'connection> {
             return Ok(first);
         }
         let mut statement = self.reader.prepare_cached(&CONTINUATIONS_SQL)?;
-        let mut pieces = statement.query([sqlite_rowid(source_rowid_of(row.key))])?;
+        let mut pieces = statement.query(named_params! {
+            "@rowid": sqlite_rowid(source_rowid_of(row.key)),
+            "@read_bound": self.read_bound,
+        })?;
         while let Some(piece) = pieces.next()? {
             if let Some(place) = StoredBodyPlace::read(piece, 0)?
                 && let ControlFlow::Break(stop) = place.stream_column(self.reader, 0, &mut each)?
@@ -496,7 +555,8 @@ fn last_rowid_sql(kind: IndexRowKind) -> &'static str {
 }
 
 // Each kind's rows: the key, the owner's key, the text and, for a log row, its id and position,
-// and for a tag, its fold and its session's last activity.
+// and for a tag, its fold and its session's last activity. An unreadable piece makes the length
+// NULL so the row is marked damaged instead of joining the text on either side.
 fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
     match kind {
         IndexRowKind::Event => format!(
@@ -504,8 +564,9 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
            {event_text} AS text, event.id AS event_id, event.sequence, {NO_TAG_SQL},
            {event_body},
            CASE WHEN event.join_key IS NOT NULL THEN (
-              SELECT coalesce(sum(CASE WHEN json_valid(piece.payload)
-                          THEN coalesce({piece_length}, length(piece.content_payload)) END), 0)
+              SELECT CASE WHEN min(json_valid(piece.payload)) = 0 THEN NULL
+                     ELSE coalesce(sum(CASE WHEN json_valid(piece.payload)
+                          THEN coalesce({piece_length}, length(piece.content_payload)) END), 0) END
                 FROM session_events AS piece
                WHERE piece.session_id = event.session_id
                  AND piece.joins_sequence = coalesce(event.joins_sequence, event.sequence)
@@ -514,19 +575,21 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
            CASE WHEN event.type IN ({scoped_types}) THEN (
              SELECT json_extract(creation.payload, '$.mainAgent.agentId')
                FROM session_events AS creation WHERE creation.session_id = event.session_id
-                AND creation.type = '{created}' AND json_valid(creation.payload) LIMIT 1) END
+                AND creation.type = '{created}' AND {creation_readable}
+                AND json_valid(creation.payload) LIMIT 1) END
       FROM session_events AS event
       JOIN sessions AS session ON session.id = event.session_id
      WHERE event.type IN ({types}) AND ({event_text}) IS NOT NULL
-       AND {outside_skipped} AND {is_row}
+       AND {readable} AND {is_row}
        {chosen}",
             key = index_key_sql("event.rowid", IndexRowKind::Event),
             event_text = EVENT_TEXT_SQL.as_str(),
             event_body = EVENT_BODY_SQL.as_str(),
             piece_length = stored_body_length_sql("piece"),
-            piece_readable = outside_skipped_ranges_sql("piece"),
+            piece_readable = readable_event_sql("piece"),
+            creation_readable = readable_event_sql("creation"),
             types = INDEXED_EVENT_TYPES_SQL.as_str(),
-            outside_skipped = outside_skipped_ranges_sql("event"),
+            readable = readable_event_sql("event"),
             is_row = row_condition_sql("event"),
             scoped_types = sql_list_of(
                 [
@@ -581,7 +644,9 @@ fn damage_of(
 ) -> Result<DamagedSourceRow, rusqlite::Error> {
     if !matches!(
         error,
-        rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::Utf8Error(..)
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..)
     ) {
         return Err(error);
     }

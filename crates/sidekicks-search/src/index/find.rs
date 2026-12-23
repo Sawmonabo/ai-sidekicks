@@ -1,6 +1,8 @@
 //! One session's matching log rows with every match counted, and the matched stretches of one
 //! text, both by the index's own tokens so a row's count is the number of stretches marked in it.
 
+use std::ops::Range;
+
 use tantivy::TERMINATED;
 use tantivy::schema::IndexRecordOption;
 
@@ -9,7 +11,7 @@ use crate::index::cursor::{CursorPurpose, GatedCursors, PhraseCursor, RowMatch};
 use crate::index::long_row::matches::long_row_match_counts;
 use crate::index::phrase::{Phrase, query_phrases};
 use crate::index::schema::{Owner, is_transcript_row, owner_term};
-use crate::index::tokenizer::tokenize;
+use crate::index::tokenizer::{EDGE_PLACES, TextToken, tokenize, tokenize_with_places};
 use crate::index::version::IndexVersion;
 use crate::index::{MatchRange, SearchQuery, SessionFind};
 
@@ -73,38 +75,11 @@ pub(crate) fn find_in_session(
 /// Where the query's phrases match in `text`, in order: each token a phrase occurrence covers, in
 /// UTF-16 code units, once however many phrases cover it.
 pub fn mark_matches(text: &str, query: &SearchQuery) -> Vec<MatchRange> {
-    marked_tokens(text, query, false)
-}
-
-/// Whether one complete line contains every query phrase, using the index's token rules.
-pub fn matches_query(text: &str, query: &SearchQuery) -> bool {
-    !marked_tokens(text, query, true).is_empty()
-}
-
-fn marked_tokens(text: &str, query: &SearchQuery, require_all: bool) -> Vec<MatchRange> {
-    let phrases = query_phrases(query);
     let tokens = tokenize(text);
     let mut marked = vec![false; tokens.len()];
-    for phrase in &phrases {
-        let mut found = false;
-        let width = phrase.parts.len();
-        for start in 0..tokens.len() {
-            let first_position = tokens[start].position;
-            let occurs = (0..width).all(|offset| {
-                let offset_position =
-                    u32::try_from(offset).expect("a phrase has far fewer parts than 2^32");
-                tokens.get(start + offset).is_some_and(|token| {
-                    token.position == first_position + offset_position
-                        && phrase.part_matches(offset, &token.folded)
-                })
-            });
-            if occurs {
-                found = true;
-                marked[start..start + width].fill(true);
-            }
-        }
-        if require_all && !found {
-            return Vec::new();
+    for phrase in query_phrases(query) {
+        for occurrence in occurrences(&tokens, &phrase) {
+            marked[occurrence].fill(true);
         }
     }
     tokens
@@ -116,6 +91,68 @@ fn marked_tokens(text: &str, query: &SearchQuery, require_all: bool) -> Vec<Matc
             end: token.end,
         })
         .collect()
+}
+
+/// Checks every phrase against one row, retaining only the token places a page edge can span.
+pub struct RowMatcher {
+    missing: Vec<Phrase>,
+    tail: Vec<TextToken>,
+    tail_places: u32,
+}
+
+impl RowMatcher {
+    /// Starts a row, or returns `None` if the query contains no searchable tokens.
+    pub fn new(query: &SearchQuery) -> Option<Self> {
+        let missing = query_phrases(query);
+        (!missing.is_empty()).then_some(Self {
+            missing,
+            tail: Vec::new(),
+            tail_places: 0,
+        })
+    }
+
+    /// Takes the next page at a token boundary. Returns true once every phrase has matched.
+    pub fn add_page(&mut self, text: &str) -> bool {
+        let (tokens, places) = tokenize_with_places(text);
+        let start = self.tail_places;
+        self.tail.extend(tokens.into_iter().map(|mut token| {
+            token.position += start;
+            token
+        }));
+        self.missing
+            .retain(|phrase| occurrences(&self.tail, phrase).next().is_none());
+        if self.missing.is_empty() {
+            return true;
+        }
+        // Dropped tokens still occupy places, including at either side of an edge.
+        let end = start + places;
+        let first = end.saturating_sub(EDGE_PLACES);
+        self.tail.retain_mut(|token| {
+            if token.position < first {
+                return false;
+            }
+            token.position -= first;
+            true
+        });
+        self.tail_places = end - first;
+        false
+    }
+}
+
+fn occurrences(tokens: &[TextToken], phrase: &Phrase) -> impl Iterator<Item = Range<usize>> {
+    let width = phrase.parts.len();
+    tokens
+        .windows(width)
+        .enumerate()
+        .filter_map(move |(start, window)| {
+            let occurs = window.iter().enumerate().all(|(offset, token)| {
+                let position =
+                    u32::try_from(offset).expect("a phrase has far fewer parts than 2^32");
+                token.position == window[0].position + position
+                    && phrase.part_matches(offset, &token.folded)
+            });
+            occurs.then_some(start..start + width)
+        })
 }
 
 fn counts_need_positions(phrases: &[Phrase]) -> bool {

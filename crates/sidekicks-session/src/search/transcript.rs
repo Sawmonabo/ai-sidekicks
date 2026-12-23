@@ -30,7 +30,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::ProviderDescriptorLookup;
 use sidekicks_search::index::{
-    IndexRowKind, SearchIndex, SearchIndexError, SearchQuery, SessionFind, matches_query,
+    IndexRowKind, SearchIndex, SearchIndexError, SearchQuery, SessionFind,
 };
 use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::stored_column::unsigned_integer_column;
@@ -38,9 +38,9 @@ use sidekicks_store::events::session::read::{readable_event_sql, session_read_bo
 
 use crate::agent_tree::read::AgentTreeReadError;
 use crate::agent_tree::read::interruptions::read_interrupted_turns;
-use crate::search::hits::{HitLine, HitLineReader};
+use crate::search::hits::{HitLine, HitLineReader, matching_keys};
 use crate::search::index::columns::index_key_of;
-use crate::search::index::rows::{IndexRowReader, SourceRowRead};
+use crate::search::index::rows::IndexRowReader;
 use crate::search::query::parse_find_query;
 use crate::search::rowid_floors::RowidFloorLog;
 
@@ -142,7 +142,7 @@ fn answer(
         &search_query,
         applied_floor_position,
     )?;
-    let rows = with_current_counts(
+    let rows = with_current_text(
         reader,
         find_descriptor,
         request,
@@ -220,9 +220,9 @@ static COUNT_KEYS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The index holds stable words. Recheck only the changing messages before taking page bounds,
-// and use the same reader for the matching snippets.
-fn with_current_counts<'read>(
+// The index holds whole rows. Recheck changed counts and rows cut by damage before paging,
+// then use the same read bound for snippets.
+fn with_current_text<'read>(
     reader: &'read Connection,
     find_descriptor: &'read ProviderDescriptorLookup,
     request: &TranscriptSearchRequest,
@@ -258,20 +258,12 @@ fn with_current_counts<'read>(
         }
     }
     let rows = IndexRowReader::new(reader, Some(find_descriptor))
+        .before(read_bound)
         .with_transcript_counts(LocalNumberFormat::of_locale(locale.as_ref()), live);
+    changing.extend(rows.cut_rows(&request.session_id)?);
     if !changing.is_empty() {
         keys.retain(|key| !changing.contains(key));
-        let mut changing = changing.into_iter().peekable();
-        while changing.peek().is_some() {
-            let page = changing.by_ref().take(TRANSCRIPT_READ_LIMIT_MAX);
-            for (key, row) in rows.read_rows(page)? {
-                if let SourceRowRead::Whole(row) = row
-                    && matches_query(&row.text, query)
-                {
-                    keys.push(key);
-                }
-            }
-        }
+        keys.extend(matching_keys(&rows, changing, query)?);
         keys.sort_unstable_by(|left, right| right.cmp(left));
     }
     Ok(rows)
