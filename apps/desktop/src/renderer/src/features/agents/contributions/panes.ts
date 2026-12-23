@@ -1,21 +1,22 @@
-// The Agents pane's registration, called from `app/registrations.ts`.
+import { createElement, lazy, Suspense } from "react";
+import type { PaneRegistry } from "#renderer/registries/panes/registry.js";
+import { childDispatches } from "#renderer/registries/transcript/child.js";
 
-import { type PaneRegistry } from "#renderer/registries/panes/registry.js";
-
-/** The owner string this body's claim carries, so a hot reload replaces. */
 const AGENTS_PANE_OWNER = "agents";
+const DispatchGroup = lazy(async () => ({
+  default: (await import("../pane/components/DispatchGroup.js")).DispatchGroup,
+}));
 
-/**
- * Claims the `agents` pane kind with a loader-backed body wearing the shared chrome. The body
- * module composes the chrome from the pane's address (session and agent reference); it passes
- * no head actions and no host controls, since close and tear-off are the pane layout's and
- * reach the chrome through context.
- */
+/** Load the pane and the conversation's dispatch groups only when they are drawn. */
 export function registerAgentsPane(registry: PaneRegistry): void {
   registry.register({
     kind: "agents",
     owner: AGENTS_PANE_OWNER,
-    // A loader, not a `render`, so the body stays off the initial import graph.
     body: () => import("../pane/body.js"),
+  });
+  childDispatches.register({
+    owner: AGENTS_PANE_OWNER,
+    render: (props) =>
+      createElement(Suspense, { fallback: null }, createElement(DispatchGroup, props)),
   });
 }

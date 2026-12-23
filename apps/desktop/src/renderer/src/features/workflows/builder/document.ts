@@ -29,6 +29,12 @@ import { kindOf } from "../canvas/kinds.js";
 import { layoutCanvas } from "../canvas/node-box.js";
 import { codeWords } from "#renderer/lib/code-words.js";
 
+/** Keep node ids until display so each marked node can open its own inspector. */
+export interface WorkflowIssue {
+  readonly nodeIds: readonly WorkflowNodeId[];
+  readonly message: string;
+}
+
 /** The trigger and ordinary nodes in drawing order. */
 export function workflowNodes(document: WorkflowDraftDocument): readonly WorkflowTriggerNode[] {
   return document.trigger === undefined ? document.nodes : [document.trigger, ...document.nodes];
@@ -78,14 +84,16 @@ export function removeSelection(
   ids: ReadonlySet<string>,
   edges: ReadonlySet<string>,
 ): WorkflowDraftDocument {
+  const remaining = document.edges.filter(
+    (edge) => !edges.has(edge.id) && !ids.has(edge.source) && !ids.has(edge.target),
+  );
+  if (ids.size === 0) return { ...document, edges: remaining };
   const { trigger, layout, pinData, ...body } = document;
   return {
     ...body,
     ...(trigger !== undefined && !ids.has(trigger.id) ? { trigger } : {}),
     nodes: body.nodes.filter((node) => !ids.has(node.id)),
-    edges: body.edges.filter(
-      (edge) => !edges.has(edge.id) && !ids.has(edge.source) && !ids.has(edge.target),
-    ),
+    edges: remaining,
     ...(pinData === undefined
       ? {}
       : { pinData: Object.fromEntries(Object.entries(pinData).filter(([id]) => !ids.has(id))) }),
@@ -183,23 +191,32 @@ export function isToolOnly(graph: WorkflowGraphCheckInput, id: WorkflowNodeId): 
   return true;
 }
 
-/** The refusal with its node names in place of wire ids. */
-export function findingWords(
-  finding: WorkflowDefinitionFinding,
-  document: WorkflowDraftDocument,
-): string {
-  const names = workflowNodes(document)
-    .filter((node) => finding.nodeIds.includes(node.id))
-    .map((node) => node.name);
-  const issue =
-    "detail" in finding
-      ? finding.detail
-      : finding.rule === "nameTaken"
-        ? "Another workflow already has this name."
-        : finding.rule === "triggerMissing"
-          ? "Pick a trigger"
-          : codeWords(finding.rule);
-  return [...names, issue].join(" · ");
+const ISSUE_WORDS: Partial<Record<WorkflowDefinitionFinding["rule"], string>> = {
+  nameTaken: "Another workflow already has this name.",
+  triggerMissing: "Pick a trigger.",
+  orphan: "Connect this node to the workflow.",
+  cycle: "This connection would create a cycle.",
+  nodeNameDuplicate: "Give each node a different name.",
+  edgeIntoTrigger: "A trigger can’t have incoming connections.",
+  edgeOutOfTerminal: "A terminal node can’t have outgoing connections.",
+  edgeDuplicate: "These ports are already connected.",
+  handleTypeUnknown: "A connected port is unavailable.",
+  handleTypeMismatch: "Connect matching ports. A sidekick used as a tool needs its own node.",
+  toolEdgeWithoutToolInput: "Connect this tool to a tool input.",
+  inputConnectionsExceeded: "This input has no room for another connection.",
+  paramMissing: "Fill in the required fields.",
+  paramInvalid: "Check the parameter values.",
+  expressionUnknownNode: "An expression refers to an unknown node.",
+  repositoryRequired: "Choose a repository on the trigger for this node.",
+};
+
+/** Use the same reason for a drag refusal, a draft check and a refused save. */
+export function findingIssue(finding: WorkflowDefinitionFinding): WorkflowIssue {
+  return {
+    nodeIds: finding.nodeIds,
+    message:
+      "detail" in finding ? finding.detail : (ISSUE_WORDS[finding.rule] ?? codeWords(finding.rule)),
+  };
 }
 
 /** Validate the graph and the values on every known node with the shared checks. */
@@ -208,18 +225,27 @@ export function validationIssues(
   document: WorkflowDraftDocument,
   kinds: readonly WorkflowNodeKindSpec[],
   catalog: readonly CallbackToolEntry[] | undefined,
-): string[] {
-  const messages = checkWorkflowGraph(input).map((finding) => findingWords(finding, document));
-  if (document.name.trim() === "") messages.unshift("Give the workflow a name.");
+): WorkflowIssue[] {
+  const messages = checkWorkflowGraph(input).map(findingIssue);
+  if (document.name.trim() === "")
+    messages.unshift({ nodeIds: [], message: "Give the workflow a name." });
   for (const node of workflowNodes(document)) {
     const spec = kindOf(kinds, node);
+    const nodeIds = [node.id];
     if (spec === undefined) {
-      messages.push(`${node.name} · This node is unavailable.`);
+      messages.push({ nodeIds, message: "This node is unavailable." });
       continue;
     }
-    const issues = checkWorkflowNodeParams({ params: node.params, specs: spec.params });
+    const issues = checkWorkflowNodeParams({
+      kind: node.kind,
+      params: node.params,
+      specs: spec.params,
+    });
     for (const issue of issues) {
-      messages.push(`${node.name} · ${issue.path.join(".")} ${issue.message}`);
+      const [first, ...rest] = issue.path;
+      const field = spec.params.find((param) => param.id === first);
+      const path = [field?.label ?? first, ...rest].join(".");
+      messages.push({ nodeIds, message: `${path} ${issue.message}` });
     }
     if (catalog === undefined) continue;
     for (const field of spec.params) {
@@ -227,7 +253,7 @@ export function validationIssues(
         continue;
       const name = node.params[field.id];
       if (typeof name === "string" && !catalog.some((tool) => tool.name === name))
-        messages.push(`${node.name} · Choose an available app tool.`);
+        messages.push({ nodeIds, message: "Choose an available app tool." });
     }
   }
   return messages;

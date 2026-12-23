@@ -11,7 +11,16 @@ import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js
 import "./TranscriptFeed.css";
 
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
-import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { childDispatches } from "#renderer/registries/transcript/child.js";
+import { WorkflowWindow } from "../../rows/WorkflowRow.js";
 import { TranscriptCommands } from "./TranscriptCommands.js";
 import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -78,6 +87,7 @@ export interface TranscriptFeedProps {
   readonly uiStateStore?: UiStateStore | undefined;
   readonly sessionStore: SessionStore;
   readonly child?: ChildRunLink | undefined;
+  readonly parentStore?: SessionStore | undefined;
   readonly isActive?: boolean;
   readonly readChildPage?: ((afterCursor: EventCursor) => void) | undefined;
   /** The registered row renderer. Resolved by the pane, so this file reads no registry. */
@@ -138,6 +148,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const windows = useTranscriptFeedWindows({
     uiStateStore: props.uiStateStore,
     child: props.child,
+    parentStore: props.parentStore,
     sessionStore: props.sessionStore,
     clock,
     messageAnchorCursor: command.cursor ?? props.messageAnchorCursor,
@@ -323,7 +334,43 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   // object every render; depending on the whole object rebuilt `renderRow` on every render and
   // re-rendered every mounted row.
   const renderTranscriptRow = props.rowRenderer.render;
+  const frameStore = useContext(WorkflowWindow);
+  const foldStore = props.sessionStore;
+  const sessionStore = props.parentStore ?? foldStore;
+  const { dispatches, childLinks } = windows;
+  const renderDispatch = useCallback(
+    (key: string) => {
+      const ids = dispatches.get(key);
+      if (ids === undefined) return undefined;
+      const Dispatch = childDispatches.renderer();
+      if (Dispatch === undefined || frameStore === undefined)
+        throw new Error("No sidekick dispatch view is registered for this window.");
+      return (
+        <Dispatch
+          bridge={bridge}
+          frameStore={frameStore}
+          sessionStore={sessionStore}
+          foldStore={foldStore}
+          links={childLinks}
+          childRunIds={ids}
+          isOpen={!foldedRunGroupKeys.has(key)}
+          onToggle={() => toggleRunGroup(key)}
+        />
+      );
+    },
+    [
+      bridge,
+      frameStore,
+      sessionStore,
+      foldStore,
+      dispatches,
+      childLinks,
+      foldedRunGroupKeys,
+      toggleRunGroup,
+    ],
+  );
   const renderRow = useTranscriptRowRenderer({
+    renderDispatch,
     transcriptWindow,
     foldedRunGroupKeys,
     foldedCallRowIds,
@@ -341,29 +388,25 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   // for its lifetime; what each act does is its own module's. A press that would change no group
   // holds nothing, so it leaves a reader following the tail where they are.
   const runGroupByHeaderKey = transcriptWindow.runGroupByHeaderKey;
+  const runGroupKeys = useMemo(
+    () => [...runGroupByHeaderKey.keys(), ...dispatches.keys()],
+    [runGroupByHeaderKey, dispatches],
+  );
   const foldEveryRun = useCallback(() => {
-    const runGroupKeys = [...runGroupByHeaderKey.keys()];
     if (runGroupKeys.every((runGroupKey) => foldedRunGroupKeys.has(runGroupKey))) {
       return;
     }
     // A member row leaves with its group; a header or a row outside every group stays.
     holdRowNearestMiddle((rowKey) => !transcriptWindow.runGroupKeyByRowId.has(rowKey));
     foldEveryRunGroup(runGroupKeys);
-  }, [
-    runGroupByHeaderKey,
-    foldedRunGroupKeys,
-    holdRowNearestMiddle,
-    transcriptWindow,
-    foldEveryRunGroup,
-  ]);
+  }, [runGroupKeys, foldedRunGroupKeys, holdRowNearestMiddle, transcriptWindow, foldEveryRunGroup]);
   const unfoldEveryRun = useCallback(() => {
-    const runGroupKeys = [...runGroupByHeaderKey.keys()];
     if (!runGroupKeys.some((runGroupKey) => foldedRunGroupKeys.has(runGroupKey))) {
       return;
     }
     holdRowNearestMiddle(() => true);
     unfoldEveryRunGroup(runGroupKeys);
-  }, [runGroupByHeaderKey, foldedRunGroupKeys, holdRowNearestMiddle, unfoldEveryRunGroup]);
+  }, [runGroupKeys, foldedRunGroupKeys, holdRowNearestMiddle, unfoldEveryRunGroup]);
   useTranscriptStructureActs(
     {
       openFind: findAndJump.onOpen,
@@ -378,7 +421,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       foldEveryRun,
       unfoldEveryRun,
     },
-    runGroupByHeaderKey.size > 0,
+    runGroupKeys.length > 0,
     props.isActive,
   );
   const clockLocale = useClockLocale();

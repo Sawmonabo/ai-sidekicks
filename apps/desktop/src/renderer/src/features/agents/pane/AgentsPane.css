@@ -1,11 +1,21 @@
 /* The Sidekicks pane body's list view. Pane head and border belong to the shared chrome sheet. */
 
-.meridian-agents {
+.meridian-agents-pane {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   gap: var(--meridian-space-3);
   padding: var(--meridian-space-5);
+  min-width: 0;
+}
+
+.meridian-child-runs__divider {
+  block-size: 1em;
+  border-inline-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-child-runs__bar button[aria-pressed="true"] {
+  color: var(--meridian-text);
 }
 
 .meridian-child-runs__bar {
@@ -15,114 +25,7 @@
   gap: var(--meridian-space-3);
 }
 
-/* The dispatched children as one tree: each level indents one step of the text size, with a 1px
- * connector beside the nested rows; a finished row dims where it stands. */
-.meridian-child-runs {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-2);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.meridian-child-runs__item {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
-  margin-inline-start: calc(var(--meridian-child-run-depth) * 1em);
-  min-width: 0;
-}
-
-.meridian-child-runs__row {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
-  min-width: 0;
-  margin: 0;
-  border: 0;
-  padding: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-}
-
-.meridian-child-runs__row:hover {
-  cursor: pointer;
-  color: var(--meridian-text);
-}
-
-.meridian-child-runs__waiting {
-  color: var(--meridian-amber-text);
-}
-
-.meridian-child-runs__row--nested {
-  border-inline-start: 1px solid var(--meridian-edge);
-  padding-inline-start: var(--meridian-space-2);
-}
-
-.meridian-child-runs__row--settled {
-  color: var(--meridian-text-muted);
-}
-
-/* Mark, name and task share the line; the task is cut with an ellipsis, never the model and
- * effort after it. */
-.meridian-child-runs__line {
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-space-2);
-  min-width: 0;
-}
-
-.meridian-child-runs__name {
-  flex: none;
-}
-
-.meridian-child-runs__task {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.meridian-child-runs__tuning {
-  flex: none;
-  color: var(--meridian-text-faint);
-}
-
-.meridian-child-runs__activity,
-.meridian-child-runs__result,
-.meridian-child-runs__failed,
-.meridian-child-runs__foot {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-.meridian-child-runs__activity {
-  color: var(--meridian-child-run-state-color, inherit);
-}
-
-.meridian-child-runs__row[data-state="failed"] {
-  --meridian-child-run-state-color: var(--meridian-red-text);
-}
-
-.meridian-child-runs__row[data-state="waitingForApproval"],
-.meridian-child-runs__row[data-state="waitingForInput"] {
-  --meridian-child-run-state-color: var(--meridian-amber-text);
-}
-
-.meridian-child-runs__foot {
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
-}
-
-.meridian-child-runs__failed {
-  color: var(--meridian-red-text);
-}
-
-.meridian-agents:has(.meridian-child-view),
+.meridian-agents-pane:has(.meridian-child-view),
 .meridian-child-view {
   display: flex;
   flex: 1 1 auto;
@@ -141,6 +44,11 @@
   cursor: pointer;
 }
 
-.meridian-child-view .meridian-child-runs__bar button:hover {
+.meridian-child-view .meridian-child-runs__bar button:hover:enabled {
   text-decoration: underline;
+}
+
+.meridian-child-view .meridian-child-runs__bar button:disabled {
+  color: var(--meridian-text-faint);
+  cursor: default;
 }

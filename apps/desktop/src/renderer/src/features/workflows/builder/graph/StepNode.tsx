@@ -11,12 +11,13 @@ import type {
 import type { WorkflowNodeHandles } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
+import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
-import { formatCompactCount } from "#renderer/lib/wire/figures.js";
+import { ItemCount } from "../../canvas/ItemCount.js";
 import { workflowKindGlyph } from "../../canvas/kinds.js";
 import { nodeKindWords } from "../../words.js";
-import type { RunGraphNodeView } from "../../runs/page/graph/node-views.js";
+import { RUN_GRAPH_RESUME_WORDS, type RunGraphNodeView } from "../../runs/page/graph/node-views.js";
 
 /** The graph library's node data carries the node's declared handles and last execution. */
 export type StepBox = Node<
@@ -28,6 +29,7 @@ export type StepBox = Node<
     readonly agents: ReadonlyMap<string, AgentDefinitionListEntry> | undefined;
     readonly callbackTools: readonly CallbackToolEntry[] | undefined;
     readonly stale: boolean;
+    readonly invalid: boolean;
     readonly pinned: boolean;
     readonly packagesNotLocked: boolean;
     readonly rename: (name: string) => void;
@@ -80,6 +82,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       data-waiting={view?.isWaitingOnPerson}
       data-selected={selected}
       data-disabled={node.disabled}
+      data-invalid={data.invalid}
     >
       <div className="meridian-workflow-node__title">
         <Glyph name={workflowKindGlyph(kind)} />
@@ -115,7 +118,7 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
             }}
           />
         )}
-        {view?.outputCount !== undefined && <span>{formatCompactCount(view.outputCount)}</span>}
+        {view?.outputCount !== undefined && <ItemCount count={view.outputCount} />}
       </div>
       <small>
         {data.packagesNotLocked
@@ -124,12 +127,23 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
       </small>
       <small>
         {data.pinned ? "Pinned" : (view?.stateWords ?? kind?.displayName)}
+        {view?.attemptWords !== undefined && (
+          <>
+            {" · "}
+            <FigureSentence parts={view.attemptWords} />
+          </>
+        )}
         {data.stale ? " · Stale" : ""}
         {node.disabled ? " · Disabled" : ""}
       </small>
       {view?.errorLine !== undefined && (
         <small>
           <FigureSentence parts={view.errorLine} />
+        </small>
+      )}
+      {view?.resumeFigure !== undefined && (
+        <small>
+          {RUN_GRAPH_RESUME_WORDS} <DayClockFigure {...view.resumeFigure} />
         </small>
       )}
       {handles !== undefined &&

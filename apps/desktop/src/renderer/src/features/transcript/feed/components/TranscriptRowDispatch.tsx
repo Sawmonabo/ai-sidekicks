@@ -40,6 +40,7 @@ export interface TranscriptRowDispatchOptions {
   readonly openRunStretch: (runGroup: RunGroup, edge: RunWindowEdgeName) => void;
   /** The registered row renderer's body. STABLE across renders, or the row memo moves with it. */
   readonly renderTranscriptRow: TranscriptRowBody;
+  readonly renderDispatch: (rowId: string) => React.JSX.Element | undefined;
 }
 
 /** The props of one dispatched key: the viewport row and the options it is looked up in. */
@@ -97,6 +98,8 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
     // than left blank: a vanished row is a fact about the cap, not the session.
     return <Nothing kind="not-loaded" placement="inline" title="This entry is no longer loaded" />;
   }
+  const dispatch = props.renderDispatch(projected.id);
+  if (dispatch !== undefined) return dispatch;
   const agentHue = projected.actor === undefined ? undefined : hueForAgent(projected.actor);
   const isSuperseded = transcriptWindow.supersededRowIds.has(projected.id);
   // A system message is the transcript's own row, drawn before the row renderer is asked: it has

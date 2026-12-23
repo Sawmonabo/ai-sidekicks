@@ -1,10 +1,10 @@
-// Wait for a recognized command before clearing the line. A failure reaches the dispatching
-// window's toast and leaves the words in place. The provider receives an unrecognized line.
+// Wait for a recognized command before clearing the line. A refusal stays beside the typed
+// words. The provider receives an unrecognized line.
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
-import { stateCommandFailure } from "#renderer/registries/commands/refusal.js";
+import { commandFailure } from "#renderer/registries/commands/refusal.js";
 import type { CommandExecutor, CommandOutcome, ComposerCommandLine } from "../../types.js";
 import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import { readComposerCommands, type ComposerCommands } from "../registry-view.js";
@@ -47,12 +47,16 @@ export function createConsoleCommandExecutor(options: {
       // The registry changed since the router claimed the name or the list was drawn.
       return { status: "send-as-typed" };
     }
-    const reportFailure = stateCommandFailure(CONSOLE_COMMAND_REFUSAL_ORIGIN, command);
+    const refused = (failure: unknown): CommandOutcome => ({
+      status: "refused",
+      refusal: commandFailure(CONSOLE_COMMAND_REFUSAL_ORIGIN, command, failure),
+    });
     try {
       // Argument-reading commands need the typed line. Running their palette act would drop it.
       const handler = options.readCommandLineHandlers().get(command.id);
       if (handler !== undefined) {
-        return await handler(line);
+        const result = await handler(line);
+        return result.status === "refused" ? refused(result.refusal) : result;
       }
       if (options.lineReadingCommandIds.includes(command.id)) {
         return { status: "not-run" };
@@ -65,8 +69,7 @@ export function createConsoleCommandExecutor(options: {
       await outcome.completion;
       return { status: "applied" };
     } catch (failure) {
-      reportFailure(failure);
-      return { status: "not-run" };
+      return refused(failure);
     }
   };
 }
@@ -89,8 +92,10 @@ export function firstLineCommand(
       { bridge, sessionId },
     ),
   );
-  for (const [word, handler] of sessionActions({ bridge, sessionId, lead }))
-    handlers.set(word, handler);
+  const actions = sessionActions({ bridge, sessionId, lead, sessionStore: target.sessionStore });
+  for (const [word, handler] of actions) handlers.set(word, handler);
+  // A palette id typed before a session mounts is just text.
+  if (!handlers.has(consoleWord(commandName) ?? commandName)) return undefined;
   const execute = createConsoleCommandExecutor({
     readCommands: () => {
       const commands = readComposerCommands({ kind: "session", sessionId }, handlers);

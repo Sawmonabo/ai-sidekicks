@@ -2,11 +2,11 @@
 // commands, holds a lease on the session's shared agent tree read, which reads again whenever a
 // helper moves to or from the background, and reads whether the lead's provider moves a helper of
 // its own. It publishes whether anything can move, so Ctrl+B is bound only then, and an ask moves
-// every command of the lead the provider offers to move and every foreground helper of the lead. A
-// refusal is held for the session it was refused in and read back to be drawn under the line.
+// every command the provider offers to move and every foreground helper of the lead. Each command
+// and helper owns its answer.
 
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef } from "react";
 
 import type { RunningCommand } from "@ai-sidekicks/contracts/command";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
@@ -14,13 +14,11 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import {
   createChildRunLinks,
   readChildRunLinks,
 } from "#renderer/services/daemon/child-run-links.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { heldIdAsWireId, readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -38,11 +36,8 @@ import {
   type LeadForeground,
 } from "../background-requests.js";
 
-/** The last background request's refusal in `sessionStore`'s session, or `undefined`. */
-export function useMoveToBackground(
-  bridge: PlatformBridge,
-  sessionStore: SessionStore,
-): Refusal | undefined {
+/** Bind the chord to the foreground work of the focused session. */
+export function useMoveToBackground(bridge: PlatformBridge, sessionStore: SessionStore): void {
   const { isCommandTarget } = useSessionViews();
   const commands = useContext(RunningCommandsContext);
   const sessionId = sessionStore.sessionId;
@@ -60,9 +55,6 @@ export function useMoveToBackground(
     children: NO_CHILDREN,
     canMoveHelpers: false,
   });
-  const [refused, setRefused] = useState<
-    { readonly sessionId: string; readonly refusal: Refusal } | undefined
-  >(undefined);
   useEffect(() => {
     if (!isCommandTarget) return;
     const held = heldRef.current;
@@ -102,21 +94,19 @@ export function useMoveToBackground(
     held.commands = commands?.rows.map((row) => row.command) ?? NO_COMMANDS;
     publishCanMoveToBackground(canMoveToBackground(leadForegroundIn(held, sessionId)));
     const stopListening = subscribeToBackgroundRequests(() => {
-      setRefused(undefined);
       moveToBackground(wireSessionId, leadForegroundIn(held, sessionId), (request) => {
         const { target } = request;
         if (target.kind === "command") {
           commands?.rows.find((row) => row.command.commandId === target.commandId)?.move();
           return;
         }
-        void callDaemon(bridge, "agent.command.background", request).then((reply) => {
-          if (
-            reply.status === "refused" &&
-            reply.refusal.code !== "agent.command.notInForeground"
-          ) {
-            setRefused({ sessionId, refusal: reply.refusal });
-          }
-        });
+        const helper = held.children.find(
+          (child) =>
+            child.kind === "providerChild" &&
+            child.runId === target.runId &&
+            child.childHandle === target.childHandle,
+        );
+        if (helper !== undefined) commands?.moveHelper(helper.childRunId, target);
       });
     });
     return () => {
@@ -124,8 +114,7 @@ export function useMoveToBackground(
       held.commands = NO_COMMANDS;
       publishCanMoveToBackground(false);
     };
-  }, [isCommandTarget, bridge, sessionId, commands]);
-  return refused?.sessionId === sessionId ? refused.refusal : undefined;
+  }, [isCommandTarget, sessionId, commands]);
 }
 
 /** What the composer last read of the lead's foreground, and the session its tree belongs to. */

@@ -74,6 +74,8 @@ export interface StepPanelProps {
     | undefined;
   readonly kinds: readonly WorkflowNodeKindSpec[] | undefined;
   readonly nodeId: string;
+  readonly selectedExecution: number | undefined;
+  readonly onSelectExecution: (index: number) => void;
   readonly nodeName: (nodeId: string) => string;
   readonly payerOf: (providerAccountId: string) => PayerReading;
   readonly bridge: PlatformBridge;
@@ -107,9 +109,8 @@ export interface StepPanelProps {
 export function StepPanel(props: StepPanelProps): React.JSX.Element {
   const { run, nodeId } = props;
   const passes = nodePasses(run.steps, nodeId);
-  const [pickedExecution, setPickedExecution] = useState<number | undefined>(undefined);
   const picked =
-    passes.find((entry) => entry.step.executionIndex === pickedExecution) ?? passes.at(-1);
+    passes.find((entry) => entry.step.executionIndex === props.selectedExecution) ?? passes.at(-1);
   const step = picked?.step;
   const name = props.nodeName(nodeId);
   const panelScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
@@ -125,7 +126,7 @@ export function StepPanel(props: StepPanelProps): React.JSX.Element {
               aria-label="Execution"
               value={picked.step.executionIndex}
               onChange={(event) => {
-                setPickedExecution(Number(event.currentTarget.value));
+                props.onSelectExecution(Number(event.currentTarget.value));
               }}
             >
               {passes.map((entry) => (
@@ -162,7 +163,8 @@ function StepBody(
   props: StepPanelProps & { readonly step: WorkflowStep; readonly execution: string },
 ): React.JSX.Element {
   const { run, step, bridge } = props;
-  const [tab, setTab] = useState<StepTab>(step.status === "failed" ? "error" : "output");
+  const [selectedTab, setTab] = useState<StepTab>();
+  const tab = selectedTab ?? (step.status === "failed" ? "error" : "output");
   const [view, setView] = useState<StepPayloadView>("table");
   const versionId = step.reusedVersionId ?? run.workflowVersionId;
   const document = props.documents?.versions.get(versionId);

@@ -176,7 +176,7 @@ function ComposerBody({
     enumerationDisposal,
   );
   const draftKey = composerDraftKey(props.sessionStore.sessionId);
-  const backgroundRefusal = useMoveToBackground(props.bridge, props.sessionStore);
+  useMoveToBackground(props.bridge, props.sessionStore);
   // One follow of the session's context reading for every part of the composer that reads it.
   const sessionContext = useFollowedSessionContext(props.bridge, props.sessionStore);
   const { heldDraft, staging: files } = editor ?? regular;
@@ -340,7 +340,6 @@ function ComposerBody({
         {regular.reading.saveRefusal === undefined ? null : (
           <InlineRefusal {...regular.reading.saveRefusal} />
         )}
-        {backgroundRefusal === undefined ? null : <InlineRefusal {...backgroundRefusal} />}
         {wireSessionId === undefined || staging === undefined ? (
           <ComposerToolbar {...props} sessionContext={sessionContext} />
         ) : (

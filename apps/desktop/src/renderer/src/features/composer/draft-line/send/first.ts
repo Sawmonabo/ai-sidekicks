@@ -1,16 +1,17 @@
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import type { DraftComposerProps, DraftView } from "#renderer/registries/composer/registry.js";
 import { CALL_REJECTED_FALLBACK, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { ComposerStaging } from "../../attachments/staging.js";
 import { firstLineCommand } from "../../command-list/console/executor.js";
 import { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { sessionComposition } from "../../hooks/useHeldDraft.js";
-import { readComposerTarget } from "../../target.js";
 import { composerDraftKey } from "../draft-key.js";
 import { returnWordsToDraft } from "../returned-words.js";
 import type { DraftLineCaret } from "./controller-contract.js";
@@ -54,10 +55,11 @@ export function promoteDraft(
   }
   const { draftStore, draftId } = view;
   const newer = draftStore.read(draftId)?.text;
+  const session = sessionComposition(bridge, sessionStore, draftStore, clock);
   if (newer !== undefined) {
     returnWordsToDraft(draftStore, composerDraftKey(sessionStore.sessionId), newer);
+    composition.heldDraft.transferSkillPicksTo(session.heldDraft, newer);
   }
-  const session = sessionComposition(bridge, sessionStore, draftStore, clock);
   if (session.staging !== undefined) {
     composition.staging.transferTo(session.staging);
   }
@@ -74,7 +76,11 @@ export async function sendFirstMessage(
 ): Promise<void> {
   const { start, draftStore, draftId, bridge } = props;
   const { heldDraft, staging, messages } = composition;
-  if (staging.picking !== undefined && !(await staging.picking)) {
+  const line = draftStore.read(draftId);
+  if (
+    staging.picking !== undefined &&
+    (!(await staging.picking) || draftStore.read(draftId) !== line)
+  ) {
     return;
   }
   if (
@@ -84,12 +90,23 @@ export async function sendFirstMessage(
   ) {
     return;
   }
-  const content = draftStore.read(draftId)?.text ?? "";
+  const content = line?.text ?? "";
   const extras = heldDraft.extrasFor(content);
   if (carriesNothing(content, extras) && staging.snapshot().pending.length === 0) {
     return;
   }
-  const key = crypto.randomUUID();
+  const router = new ComposerSendRouter({ calls: sendCallsOver(bridge) });
+  const prepared = router.prepareMessage(content, extras);
+  if (prepared.outcome === "refused") {
+    messages.fail({
+      key: crypto.randomUUID(),
+      label: prepared.refusal.detail,
+      failedAt: instantOf(clock),
+      afterEventId: undefined,
+    });
+    return;
+  }
+  const key = prepared.request.clientIdempotencyKey;
   const caret = lineCaret.read();
   const copies = staging.takePending();
   draftStore.clear(draftId);
@@ -98,14 +115,7 @@ export async function sendFirstMessage(
   messages.press(row);
   let delivery: Promise<void> | undefined;
   const ready: Promise<DaemonReply<void>> = start((sessionStore, agentId) => {
-    const router = new ComposerSendRouter({
-      calls: sendCallsOver(bridge),
-      mintIdempotencyKey: () => key,
-    });
-    const resolved = router.resolveAsTyped(content, readComposerTarget(sessionStore), extras);
-    if (resolved.outcome === "refused") {
-      throw resolved.refusal;
-    }
+    const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
     const session = sessionComposition(bridge, sessionStore, draftStore, clock);
     sessionStore.sentMessages.press(row);
     promoteDraft(props, bridge, sessionStore, clock);
@@ -113,7 +123,7 @@ export async function sendFirstMessage(
       sessionStore,
       clock,
       key,
-      request: resolved.request,
+      request: { ...prepared.request, sessionId },
       copies,
       taken,
       caret,
@@ -122,7 +132,7 @@ export async function sendFirstMessage(
       ready: () => ready,
       command: firstLineCommand(
         bridge,
-        resolved.request.sessionId,
+        sessionId,
         content,
         // The create reply names the lead before its standing events reach the store.
         () => agentId,

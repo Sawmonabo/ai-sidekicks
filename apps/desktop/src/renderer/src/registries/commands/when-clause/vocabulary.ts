@@ -10,7 +10,7 @@ import type { Keybinding } from "../keybinding.js";
  * whether the window's focus is in one of a session's panes, and `commandCanMoveToBackground`,
  * whether the open session's lead waits on a command its provider offers to move to the background
  * or on a helper in the foreground. `canInitializeGit` marks a palette opened on a plain folder.
- * Every context builder supplies every key.
+ * `sidekicksBadgeVisible` follows the badge of the focused session.
  */
 export const WHEN_CLAUSE_KEYS = [
   "sessionActive",
@@ -22,6 +22,7 @@ export const WHEN_CLAUSE_KEYS = [
   "paneFocused",
   "previewFocused",
   "commandCanMoveToBackground",
+  "sidekicksBadgeVisible",
   "canInitializeGit",
 ] as const;
 

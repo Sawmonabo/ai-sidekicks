@@ -1,8 +1,5 @@
-// What the strip's Sidekicks badge reads from the session's child-run counts: hidden while the
-// session dispatched nothing, its count the children dispatched, accent while any child waits on
-// an approval, and the count dimmed while none is running.
-
 import type { ChildRunCounts } from "@ai-sidekicks/contracts/orchestration";
+import { Emitter } from "#renderer/lib/emitter.js";
 
 /** The badge as drawn: absent, or its count with its accent and dimming. */
 export type SidekicksBadgeReading =
@@ -14,15 +11,40 @@ export type SidekicksBadgeReading =
       readonly isCountDimmed: boolean;
     };
 
-/** The badge for `counts`; hidden until the counts are read. */
+/** Show live helpers while any are running, then dim the total dispatched. */
 export function readSidekicksBadge(counts: ChildRunCounts | undefined): SidekicksBadgeReading {
   if (counts === undefined || counts.total === 0) {
     return { kind: "hidden" };
   }
   return {
     kind: "shown",
-    count: counts.total,
+    count: counts.live || counts.total,
     isWaiting: counts.waiting > 0,
     isCountDimmed: counts.live === 0,
   };
 }
+
+class VisibleBadges {
+  readonly #sessions = new WeakMap<Document, string>();
+  readonly #changes = new Emitter<void>("Sidekicks badge visibility");
+
+  public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
+
+  public show(owner: Document, sessionId: string): () => void {
+    this.#sessions.set(owner, sessionId);
+    this.#changes.emit();
+    return () => {
+      if (this.#sessions.get(owner) === sessionId) {
+        this.#sessions.delete(owner);
+        this.#changes.emit();
+      }
+    };
+  }
+
+  public isVisible(owner: Document | undefined, sessionId: string): boolean {
+    return owner !== undefined && this.#sessions.get(owner) === sessionId;
+  }
+}
+
+/** The badge in each window's focused session controls its shortcut and palette row. */
+export const visibleBadges = new VisibleBadges();

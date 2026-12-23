@@ -213,6 +213,8 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
               documents={documentRead.kind === "read" ? documentRead : undefined}
               kinds={catalog.state.kind === "loaded" ? catalog.state.value.kinds : undefined}
               nodeId={page.selectedNodeId}
+              selectedExecution={page.selectedExecution}
+              onSelectExecution={(index) => page.selectNode(page.selectedNodeId, index)}
               nodeName={nodeName}
               payerOf={props.payerOf}
               bridge={props.sources.bridge}

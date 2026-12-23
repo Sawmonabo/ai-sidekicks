@@ -163,7 +163,7 @@ const backgroundMoveAvailability = new BackgroundMoveAvailability();
 export function focusChildBackground(
   child: ChildRunLink,
   canMoveHelpers: boolean,
-  move: (target: AgentCommandBackgroundTarget) => void,
+  move: (target: Extract<AgentCommandBackgroundTarget, { kind: "helper" }>) => void,
 ): Unsubscribe {
   return backgroundMoveAvailability.focus(
     child.kind === "providerChild" &&

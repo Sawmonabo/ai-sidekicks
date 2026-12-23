@@ -2,8 +2,7 @@
 // drawn from the composer's send controller (`useComposerSendController.ts`). Send dims while the
 // message carries no words, no staged file and no composed notes, but derives no eligibility, and
 // the daemon refuses. A message that fails says so in the transcript, not under the line. A
-// command's answer that came after its line cleared is held to one line, its whole words on the
-// hover label, and the next key or edit in the line clears it.
+// command refusal takes one line with its whole words on hover, until the next act.
 //
 // The disabled button covers only the pointer path: a second press in the same frame reaches
 // the handler. A message's press takes the draft at once, so the second finds it empty; a console
@@ -26,7 +25,9 @@ import { SendIconButton } from "../../components/SendIconButton.js";
 import type { SendController } from "../send/controller-contract.js";
 import { useSendControllerReading } from "../hooks/useSendControllerReading.js";
 import { useSendKeybinding } from "../hooks/useSendKeybinding.js";
-import { draftLineIn } from "../caret.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { onNextAct } from "#renderer/lib/next-act-events.js";
+import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "../../command-list/console/recognizer.js";
 
 /** What Send is handed beyond the composer's own props. */
 export type SendButtonProps = ComposerProps & {
@@ -57,7 +58,16 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
   );
   const held = useSyncExternalStore(props.heldDraft.subscribe, props.heldDraft.snapshot);
   useSendKeybinding(props.region, controller.send);
-  useDismissLateRefusalOnEdit(props.region, controller.dismissLateRefusal);
+  const commandRefusal: ExtendedRefusal | undefined =
+    lateRefusal ??
+    (refusal?.origin === CONSOLE_COMMAND_REFUSAL_ORIGIN || refusal?.code === "command-unexecutable"
+      ? refusal
+      : undefined);
+  useDismissCommandRefusal(
+    props.region,
+    commandRefusal !== undefined,
+    controller.dismissLateRefusal,
+  );
 
   return (
     <>
@@ -71,21 +81,21 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
           void controller.send();
         }}
       />
-      {lateRefusal === undefined ? null : (
+      {commandRefusal === undefined ? null : (
         // Cut to the row, so its whole words are the hover label of the line they draw.
         <HoverLabel
           text={
-            refusedActCause(lateRefusal) ??
-            refusalCause(lateRefusal.code, lateRefusal.reason, lateRefusal.detail)
+            refusedActCause(commandRefusal) ??
+            refusalCause(commandRefusal.code, commandRefusal.reason, commandRefusal.detail)
           }
           textRole="visible-text"
         >
           <div className="meridian-composer__send-refusal meridian-composer__send-refusal--late">
-            <RefusalWithRemedy refusal={lateRefusal} />
+            <RefusalWithRemedy refusal={commandRefusal} />
           </div>
         </HoverLabel>
       )}
-      {lateRefusal !== undefined || refusal === undefined ? null : (
+      {commandRefusal !== undefined || refusal === undefined ? null : (
         // Through the remedy join: a refusal such as `session.notFound` has a next move the
         // daemon's sentence lacks.
         <div className="meridian-composer__send-refusal">
@@ -96,30 +106,20 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
   );
 }
 
-/**
- * Clear a command's late answer under the line at the person's next key or edit in the region's
- * line: read on capture, so a key the command list stops (Escape, the arrows) clears it too, and on
- * `input`, so a paste or a drop does. A line a send raises comes after the key that sent it.
- */
-function useDismissLateRefusalOnEdit(
+// Listen only while the answer stands. A paste can edit the line without a key press.
+function useDismissCommandRefusal(
   region: React.RefObject<HTMLElement | null>,
-  dismissLateRefusal: () => void,
+  isVisible: boolean,
+  dismiss: () => void,
 ): void {
   useEffect(() => {
     const element = region.current;
-    if (element === null) {
-      return undefined;
-    }
-    const onLineEvent = (event: Event): void => {
-      if (event.target === draftLineIn(element)) {
-        dismissLateRefusal();
-      }
-    };
-    element.addEventListener("keydown", onLineEvent, { capture: true });
-    element.addEventListener("input", onLineEvent);
+    if (!isVisible || element === null) return;
+    const release = onNextAct(element.ownerDocument, dismiss);
+    element.addEventListener("input", dismiss);
     return () => {
-      element.removeEventListener("keydown", onLineEvent, { capture: true });
-      element.removeEventListener("input", onLineEvent);
+      release();
+      element.removeEventListener("input", dismiss);
     };
-  }, [region, dismissLateRefusal]);
+  }, [region, isVisible, dismiss]);
 }

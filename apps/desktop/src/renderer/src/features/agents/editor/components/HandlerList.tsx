@@ -1,10 +1,10 @@
 import { useState } from "react";
+import { HOOK_EVENTS, hookEventWords } from "#renderer/lib/hook-events.js";
 import type { AgentHooks } from "@ai-sidekicks/contracts/agent/definition";
 import {
   groupHandlers,
   HANDLER_FORMS,
   handlerRows,
-  HOOK_EVENTS,
   isToolEvent,
   type HandlerRow,
 } from "../handlers.js";
@@ -24,7 +24,7 @@ export function HandlerList(props: {
       {rows.map(({ event, matcher, handler }, index) => {
         const kind = handler["type"] as keyof typeof HANDLER_FORMS;
         const form = HANDLER_FORMS[kind];
-        const when = HOOK_EVENTS[event as keyof typeof HOOK_EVENTS] ?? "Other event";
+        const when = hookEventWords(event);
         const value = form === undefined ? "Other action" : String(handler[form.field] ?? "");
         const summary = [
           when,
@@ -82,6 +82,7 @@ export function HandlerList(props: {
                       });
                     }}
                   >
+                    {!Object.hasOwn(HOOK_EVENTS, event) && <option value={event}>{when}</option>}
                     {Object.entries(HOOK_EVENTS).map(([id, words]) => (
                       <option key={id} value={id}>
                         {words}

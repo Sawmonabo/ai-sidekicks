@@ -2,7 +2,7 @@ import { useState } from "react";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { inventoryCallsOver } from "#renderer/services/daemon/mcp/methods.js";
 import {
@@ -22,7 +22,7 @@ export function ToolAllowlist(props: {
 }): React.JSX.Element {
   const { value, onChange } = props;
   const [choosing, setChoosing] = useState(false);
-  const exact = choosing || (value !== null && value.length > 0);
+  const exact = value !== null && (choosing || value.length > 0);
   const selected = value ?? [];
   function toggle(name: string): void {
     setChoosing(true);
@@ -63,7 +63,11 @@ export function ToolAllowlist(props: {
             type="button"
             className="meridian-agent-choice"
             aria-pressed={exact}
-            onClick={() => setChoosing(true)}
+            onClick={() => {
+              setChoosing(true);
+              // An empty selection must never give the agent the provider's default tools.
+              if (value === null) onChange([]);
+            }}
           >
             Exactly these
           </button>
@@ -73,9 +77,7 @@ export function ToolAllowlist(props: {
         <ToolChoices selected={selected} onToggle={onChange === undefined ? undefined : toggle} />
       )}
       {exact && selected.length === 0 && (
-        <span className="meridian-agent-note">
-          {value === null ? "Choose tools to replace the provider defaults" : "No tools selected"}
-        </span>
+        <span className="meridian-agent-note">No tools selected</span>
       )}
     </section>
   );
@@ -120,7 +122,7 @@ function ToolChoices(props: {
   }
   return (
     <div className="meridian-agent-stack">
-      <strong>Tool servers and background service tools</strong>
+      <strong>Tool servers and callback tools</strong>
       {incomplete && !failed && <LoadingNotice title="Loading…" clock={clock} />}
       <div className="meridian-agent-tool-options">{servers.map((name) => choice(name, name))}</div>
       {failed && (

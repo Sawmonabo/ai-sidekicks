@@ -1,11 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import { RUN_INITIAL_STATE } from "@ai-sidekicks/contracts/run/state";
+import { runStateOfEventType } from "@ai-sidekicks/contracts/transcript/run-facts";
 import { decodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
 import {
   appendTranscriptChange,
   childTranscriptRow,
 } from "#renderer/store/session/apply/streamed-rows.js";
+import { isRunSettled } from "#renderer/lib/run-state.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { isRepairEdge } from "#renderer/store/reads/triggers.js";
 import {
   payloadOf,
@@ -26,7 +30,7 @@ export function useChildTranscript(
   disclosure: ChildRunDisclosure,
   page: ChildRunExpansion,
   isLatestRun: boolean,
-): SessionStore {
+): { readonly sessionStore: SessionStore; readonly liveStart: string | undefined } {
   const { childHandle, childRunId } = child;
   // Like a page, the stream files agent-only reports with the newest run of that agent.
   const agentId = isLatestRun && child.kind === "run" ? child.agentId : undefined;
@@ -126,7 +130,10 @@ export function useChildTranscript(
     update(current, current.lastAdmittedEvents);
     return parent.readable.subscribe((state, previous) => {
       if (isRepairEdge(previous.degradedCause, state.degradedCause)) {
-        readPage(childRunId, page.afterCursor);
+        readPage(
+          childRunId,
+          page.status === "expand-failed" ? page.retryAfterCursor : page.afterCursor,
+        );
       }
       if (!previous.initialized && state.initialized) {
         update(state, state.transcript);
@@ -135,5 +142,30 @@ export function useChildTranscript(
       }
     });
   }, [parent, store, childRunId, agentId, page, readPage]);
-  return store;
+  // A failed first page can still open a finished child's live document. Require the full
+  // stretch, from its own creation through the reported end, within the held window.
+  const mayUseLive = page.status === "expand-failed" && page.entries.length === 0;
+  const isContinuous = useSessionStore(
+    parent,
+    (state) =>
+      mayUseLive &&
+      state.degradedCause === undefined &&
+      state.releasedStretches.length === 0 &&
+      state.transcriptTail.following === "live",
+  );
+  const liveStart = useSessionStore(store, ({ transcript }) => {
+    if (!isContinuous || !isRunSettled(child.state)) return undefined;
+    const start = transcript.find((event) => event.runStamp?.runId === childRunId);
+    if (start === undefined || runStateOfEventType(start.kind) !== RUN_INITIAL_STATE) {
+      return undefined;
+    }
+    const end = transcript.findLast(
+      (event) =>
+        event.runStamp?.runId === childRunId && runStateOfEventType(event.kind) !== undefined,
+    );
+    return end !== undefined && runStateOfEventType(end.kind) === child.state
+      ? start.cursor
+      : undefined;
+  });
+  return { sessionStore: store, liveStart };
 }

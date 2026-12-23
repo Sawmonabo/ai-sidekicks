@@ -1,23 +1,5 @@
 import type { AgentHooks, AgentHookGroup } from "@ai-sidekicks/contracts/agent/definition";
 
-/** Names for every event the service supports across providers. */
-export const HOOK_EVENTS = {
-  PreToolUse: "Before a tool runs",
-  PermissionRequest: "When a tool asks for permission",
-  PostToolUse: "After a tool runs",
-  PreCompact: "Before the context is compacted",
-  PostCompact: "After the context is compacted",
-  SessionStart: "When a session starts",
-  SessionEnd: "When a session ends",
-  UserPromptSubmit: "When a prompt is sent",
-  SubagentStart: "When a helper starts",
-  SubagentStop: "When a helper finishes",
-  Stop: "When the sidekick finishes",
-  Notification: "When a notification is sent",
-  ElicitationResult: "When a tool server’s question is answered",
-  Interrupt: "When the sidekick is interrupted",
-} as const;
-
 /** Handler forms use the provider's own keys so an untouched handler keeps all its options. */
 export const HANDLER_FORMS = {
   command: { label: "A command", field: "command" },

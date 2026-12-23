@@ -1,0 +1,24 @@
+.meridian-dispatch {
+  padding: calc(var(--meridian-transcript-row-gap) / 2) var(--meridian-space-3);
+  color: var(--meridian-text);
+}
+
+.meridian-dispatch__heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+  width: 100%;
+  text-align: start;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-dispatch .meridian-child-runs {
+  margin-block-start: var(--meridian-space-2);
+}
+
+.meridian-dispatch .meridian-child-runs__item {
+  position: relative;
+  padding-inline-start: 1em;
+}

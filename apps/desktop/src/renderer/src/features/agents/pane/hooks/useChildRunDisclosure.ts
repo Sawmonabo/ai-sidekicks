@@ -64,7 +64,7 @@ export function useChildRunDisclosure(sessionId: string): ChildRunDisclosure {
       // against a slow daemon the row keeps offering an enabled `Expand` or `Retry`.
       const expanding = expansionState.expand(bridge, childRunId, afterCursor);
       publish();
-      void expanding.then(publish, publish);
+      void expanding.then(publish);
     },
     [bridge, expansionState, publish],
   );

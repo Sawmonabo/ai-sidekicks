@@ -149,7 +149,7 @@ export function runGraphNodeCenter(node: RunGraphFlowNode): WorkflowCanvasPoint 
 
 /**
  * The library's edges for one run. Each joins the two handles the document names and carries
- * the count of items that went through it, summed over every pass, as a short mono figure whose
+ * the count of items on a data connection, summed over every pass, as a short mono figure whose
  * hover label is the whole count; an edge nothing has gone through yet carries `0`. An edge a run
  * is flowing through is animated, and an edge into or out of a disabled node is drawn struck
  * through, as the node is grayed.
@@ -175,7 +175,10 @@ export function toRunGraphFlowEdges(
       sourceHandle: edge.sourceHandle,
       target: edge.target,
       targetHandle: edge.targetHandle,
-      label: edgeCountLabel(countByEdge.get(edge.id) ?? 0),
+      label:
+        parseWorkflowHandle(edge.sourceHandle).type === "main"
+          ? edgeCountLabel(countByEdge.get(edge.id) ?? 0)
+          : undefined,
       labelBgPadding: [EDGE_LABEL_PADDING[0], EDGE_LABEL_PADDING[1]],
       markerEnd: { type: MarkerType.ArrowClosed },
       animated: isFlowing,

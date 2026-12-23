@@ -1,10 +1,7 @@
-// The strip's Sidekicks badge: the robot and the count of children the session dispatched, read
-// off the session's child-run links read the Sidekicks pane shares. Pressing it opens the
-// Sidekicks pane on its list.
-
 import { useEffect, useState } from "react";
 import type { ChildRunCounts } from "@ai-sidekicks/contracts/orchestration";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import {
   createChildRunLinks,
   readChildRunLinks,
@@ -14,7 +11,8 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { readSidekicksBadge } from "../badge.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
+import { readSidekicksBadge, visibleBadges } from "../badge.js";
 
 /** What the badge reads, the session whose children it counts, and what its press opens. */
 export interface SidekicksBadgeProps {
@@ -46,6 +44,14 @@ export function SidekicksBadge(props: SidekicksBadgeProps): React.JSX.Element | 
         ? last.counts
         : undefined,
   );
+  const { isFocused } = useSessionViews();
+  const { document } = useOwnerWindow();
+  useEffect(() => {
+    if (isFocused && badge.kind === "shown") {
+      return visibleBadges.show(document, owner.sessionId);
+    }
+    return undefined;
+  }, [badge.kind, document, isFocused, owner]);
   if (badge.kind === "hidden") {
     return null;
   }

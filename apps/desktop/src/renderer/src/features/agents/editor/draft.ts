@@ -114,7 +114,9 @@ export function definitionWrite(
   | { readonly create: AgentDefinitionCreateRequest }
   | { readonly update: AgentDefinitionUpdateRequest } {
   if (!draft.name.trim()) return { error: "Enter a name" };
-  if (incompleteHandler(draft.hooks)) return { error: "Complete the hook or remove it" };
+  if ((id === undefined || !sameValue(base.hooks, draft.hooks)) && incompleteHandler(draft.hooks)) {
+    return { error: "Complete the hook or remove it" };
+  }
   if (
     draft.turnCap !== "" &&
     (!Number.isSafeInteger(Number(draft.turnCap)) || Number(draft.turnCap) < 1)

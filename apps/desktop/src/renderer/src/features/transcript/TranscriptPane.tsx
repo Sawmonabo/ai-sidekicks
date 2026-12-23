@@ -107,6 +107,7 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
           <WorkflowWindow value={frameStore}>
             <TranscriptFeed
               child={props.child}
+              parentStore={props.context.sessionStore}
               isActive={props.isFocused}
               rowRenderer={registeredTranscriptRowRenderer()}
               feedLabel={props.child.head.agentName ?? "Sidekick"}

@@ -17,7 +17,10 @@ import type { CommandPaletteProps } from "#renderer/layout/CommandPalette/hooks/
 import { useTranscriptHoldsRunGroup } from "#renderer/features/transcript/index.js";
 import { PREVIEW_SELECTOR } from "#renderer/features/preview/index.js";
 import { useIsFocusInPane } from "#renderer/features/sessions/index.js";
-import { useCanMoveToBackground } from "#renderer/features/composer/index.js";
+import {
+  useCanMoveToBackground,
+  useSidekicksBadgeVisible,
+} from "#renderer/features/composer/index.js";
 
 /** What one window's palette and chords are built against. */
 export interface WindowCommandsInput {
@@ -72,6 +75,10 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   const paneFocused = useIsFocusInPane(ownerWindow.document);
   // Whether a running command can move, so Ctrl+B is bound only then.
   const commandCanMoveToBackground = useCanMoveToBackground();
+  const sidekicksBadgeVisible = useSidekicksBadgeVisible(
+    ownerWindow.document,
+    route.kind === "session" ? route.sessionId : undefined,
+  );
 
   // Derived from the route, so the palette cannot disagree with the rail about where it is.
   const whenContext: WindowWhenClauseContext = useMemo(
@@ -85,6 +92,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       paneFocused,
       previewFocused,
       commandCanMoveToBackground,
+      sidekicksBadgeVisible,
       canInitializeGit: folder !== undefined,
     }),
     [
@@ -94,6 +102,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       paneFocused,
       previewFocused,
       commandCanMoveToBackground,
+      sidekicksBadgeVisible,
       folder,
     ],
   );

@@ -1,13 +1,10 @@
-// The Sidekicks pane body: the list view of what the session dispatched. It draws no heading of
-// its own; the pane frame names the pane. Every prop the frame resolves is optional because a bare
-// route resolves no session, so the body says when there is no session to read.
-
 import "./AgentsPane.css";
 
 import { useAgentsPaneModels } from "./hooks/useAgentsPaneModels.js";
 import type { AgentsPaneCalls } from "../reads.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { PaneFrame, TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { ChildRunTree } from "./components/ChildRunTree.js";
@@ -27,19 +24,26 @@ export interface AgentsPaneProps {
 export function AgentsPane(props: AgentsPaneProps): React.JSX.Element {
   const models = useAgentsPaneModels(props.bridge, props.sessionStore, props.calls);
 
+  if (models === undefined || props.bridge === undefined) {
+    return (
+      <PaneFrame
+        kind="agents"
+        heading={TITLE_BY_PANE_KIND.agents}
+        sessionId={props.sessionStore?.sessionId}
+      >
+        {props.bridge === undefined || props.sessionStore === undefined ? (
+          <Nothing kind="not-checked" placement="block" title="No session" />
+        ) : null}
+      </PaneFrame>
+    );
+  }
   return (
-    <div className="meridian-agents">
-      {models === undefined || props.bridge === undefined ? (
-        <Nothing kind="not-checked" placement="block" title="No session" />
-      ) : (
-        <ChildRunTree
-          key={models.sessionId}
-          context={props.context}
-          models={models}
-          bridge={props.bridge}
-          stopAllChildRuns={props.calls.stopAllChildRuns}
-        />
-      )}
-    </div>
+    <ChildRunTree
+      key={models.sessionId}
+      context={props.context}
+      models={models}
+      bridge={props.bridge}
+      stopAllChildRuns={props.calls.stopAllChildRuns}
+    />
   );
 }

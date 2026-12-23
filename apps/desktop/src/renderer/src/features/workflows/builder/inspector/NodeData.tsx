@@ -279,7 +279,9 @@ function Schema({
         <Schema
           key={key}
           depth={depth + 1}
-          path={`${path}[${Array.isArray(value) ? key : JSON.stringify(key)}]`}
+          path={
+            Array.isArray(value) ? `${path}[${key}]` : `$lookup(${path}, ${JSON.stringify(key)})`
+          }
           value={child}
         />
       ))}

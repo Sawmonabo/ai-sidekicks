@@ -1,4 +1,5 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
@@ -20,6 +21,7 @@ import { layoutCanvas } from "../canvas/node-box.js";
 import { createRunRead } from "../reading.js";
 import { useRunDocument } from "../runs/page/hooks/useRunDocument.js";
 import { PackageWarnings } from "../components/PackageWarnings.js";
+import { NodeLink } from "../components/NodeLink.js";
 import { WorkflowRefusal } from "../components/WorkflowRefusal.js";
 import { useWorkflowStart, type PartialExecution } from "../hooks/useWorkflowStart.js";
 import { RunNow } from "../start/RunNow.js";
@@ -27,7 +29,7 @@ import { RUN_STATUS_WORDS } from "../words.js";
 import { DefinitionSettings } from "./components/DefinitionSettings.js";
 import { Versions } from "./components/Versions.js";
 import type { BuilderLocation, EditorStart } from "./author.js";
-import { useEditing } from "./hooks/useEditing.js";
+import { useEditing, type WorkflowEditing } from "./hooks/useEditing.js";
 import { dirtyNodes, workflowNodes } from "./document.js";
 import { WorkflowCanvas } from "./graph/WorkflowCanvas.js";
 import { Inspector } from "./inspector/Inspector.js";
@@ -156,9 +158,9 @@ export function WorkflowEditor(props: {
     launch(execution, saved.workflowVersionId);
   }
   function commit(): void {
+    setSaveDialog(undefined);
+    setPending(undefined);
     save((version) => {
-      setSaveDialog(undefined);
-      setPending(undefined);
       if (pending === undefined || version.packageWarnings.length > 0) return;
       if (saved === undefined) {
         location.afterCreate?.({
@@ -235,7 +237,7 @@ export function WorkflowEditor(props: {
         }
         if (
           (event.key === "Delete" || event.key === "Backspace") &&
-          (event.target as Element).closest("input,textarea,select,[contenteditable]") === null
+          !isEditableTarget(event.target)
         ) {
           event.preventDefault();
           editing.deleteSelection();
@@ -399,6 +401,9 @@ export function WorkflowEditor(props: {
         {inspector}
       </div>
       <footer className="meridian-workflow-validation">
+        {editing.connectionRefusal !== undefined && (
+          <strong role="alert">{editing.connectionRefusal}</strong>
+        )}
         {unsaved !== undefined && <span>{unsaved}</span>}
         {editing.unfinished.size > 0 && (
           <ActionButton onClick={editing.discardInputs}>Discard incomplete edits</ActionButton>
@@ -414,13 +419,13 @@ export function WorkflowEditor(props: {
         )}
         {saved !== undefined && hasPackageWarnings && (
           <>
-            <PackageWarnings definition={saved} />
+            <PackageWarnings definition={saved} nodes={document.nodes} select={editing.select} />
             {unsaved === undefined && saveButton("retryPackages")}
           </>
         )}
-        {trigger === undefined && document.nodes.length === 0
-          ? null
-          : editing.issues.map((issue, index) => <span key={index}>{issue}</span>)}
+        {editing.leave === undefined && (trigger !== undefined || document.nodes.length > 0) && (
+          <ValidationIssues editing={editing} />
+        )}
       </footer>
       {editing.leave !== undefined && (
         <Dialog.Root
@@ -436,6 +441,7 @@ export function WorkflowEditor(props: {
             <Dialog.Title>Leave the builder?</Dialog.Title>
             <Dialog.Description>{unsaved}</Dialog.Description>
             {failures}
+            <ValidationIssues editing={editing} />
             <div className="meridian-workflow-line">
               <Dialog.Close disabled={editing.saving}>Stay</Dialog.Close>
               <ActionButton
@@ -464,5 +470,32 @@ export function WorkflowEditor(props: {
         </Dialog.Root>
       )}
     </section>
+  );
+}
+
+function ValidationIssues({ editing }: { readonly editing: WorkflowEditing }): React.JSX.Element {
+  const nodes = new Map(workflowNodes(editing.document).map((node) => [node.id, node]));
+  function select(ids: readonly string[]): void {
+    editing.leave?.("stay");
+    editing.select(ids);
+  }
+  return (
+    <>
+      {editing.issues.map(({ nodeIds, message }, index) => (
+        <span key={index}>
+          {nodeIds.map((id) => {
+            const node = nodes.get(id);
+            if (node === undefined) return null;
+            return (
+              <span key={id}>
+                <NodeLink node={node} select={select} />
+                {" · "}
+              </span>
+            );
+          })}
+          {message}
+        </span>
+      ))}
+    </>
   );
 }

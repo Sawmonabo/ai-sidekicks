@@ -23,6 +23,7 @@ import type {
   ConsoleCommandPredicate,
   ComposerMessageOutcome,
   ComposerMessageResolution,
+  ComposerRefusedResolution,
   ComposerSendResolution,
 } from "./resolutions.js";
 import { composerRefusal, unparsableIdentifier } from "./refusals.js";
@@ -94,31 +95,14 @@ export class ComposerSendRouter {
     return await dispatchQueuedMessage(this.#calls, request);
   }
 
-  /**
-   * The slash rules under the reserved prefix. Returns `undefined` when the line names no
-   * command that runs here, the only outcome that continues to a send: the provider answers any
-   * other slash word, its own included, as it does in its own terminal. Whether a line names a
-   * command is asked of `slash-command-syntax.ts`, as the command list does.
-   */
-  #resolveSlashPrefix(body: string): ComposerSendResolution | undefined {
-    const commandName = readSlashCommandName(body);
-    if (commandName === undefined || commandName.length === 0) {
-      return undefined;
-    }
-    return this.#recognizeConsoleCommand(commandName)
-      ? { outcome: "console-command", commandName }
-      : undefined;
-  }
-
-  #resolveMessage(
+  /** Resolve recipients at the press, even when the sending session still needs to be created. */
+  public prepareMessage(
     body: string,
-    target: ComposerTarget,
     extras: ComposerSendExtras,
-  ): ComposerMessageResolution {
-    const sessionId = readSessionId(target.sessionId);
-    if (sessionId === undefined) {
-      return { outcome: "refused", refusal: unparsableIdentifier() };
-    }
+    sessionId?: string,
+  ):
+    | ComposerRefusedResolution
+    | { outcome: "queue"; request: Omit<AgentQueueItemCreateRequest, "sessionId"> } {
     const directory = body.includes("@") ? this.#calls.directory?.() : undefined;
     if (body.startsWith("@") && directory !== undefined && directory.status !== "served") {
       return {
@@ -148,14 +132,44 @@ export class ComposerSendRouter {
         ),
       };
     }
-    const request: AgentQueueItemCreateRequest = {
+    const request = {
       ...addresses,
-      sessionId,
       clientIdempotencyKey: this.#mintIdempotencyKey(),
       content: body,
       ...extras,
     };
     return { outcome: "queue", request };
+  }
+
+  /**
+   * The slash rules under the reserved prefix. Returns `undefined` when the line names no
+   * command that runs here, the only outcome that continues to a send: the provider answers any
+   * other slash word, its own included, as it does in its own terminal. Whether a line names a
+   * command is asked of `slash-command-syntax.ts`, as the command list does.
+   */
+  #resolveSlashPrefix(body: string): ComposerSendResolution | undefined {
+    const commandName = readSlashCommandName(body);
+    if (commandName === undefined || commandName.length === 0) {
+      return undefined;
+    }
+    return this.#recognizeConsoleCommand(commandName)
+      ? { outcome: "console-command", commandName }
+      : undefined;
+  }
+
+  #resolveMessage(
+    body: string,
+    target: ComposerTarget,
+    extras: ComposerSendExtras,
+  ): ComposerMessageResolution {
+    const sessionId = readSessionId(target.sessionId);
+    if (sessionId === undefined) {
+      return { outcome: "refused", refusal: unparsableIdentifier() };
+    }
+    const prepared = this.prepareMessage(body, extras, sessionId);
+    return prepared.outcome === "refused"
+      ? prepared
+      : { outcome: "queue", request: { ...prepared.request, sessionId } };
   }
 }
 

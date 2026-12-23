@@ -27,6 +27,7 @@ import {
 import { type MessageReadBack } from "../../viewport/landing.js";
 import { useDuplicateRowKeyCapture } from "../../viewport/hooks/useDuplicateRowKeyCapture.js";
 import { useTranscriptFirstReadSettled } from "../../window/hooks/useTranscriptFirstReadSettled.js";
+import { DispatchGroups } from "../../dispatches/groups.js";
 import { useTranscriptProjection } from "../../window/hooks/useTranscriptProjection.js";
 import { ChangingRowIndex } from "../../window/changing-rows.js";
 import { WaitingTailJoin } from "../../window/waiting-tail.js";
@@ -83,6 +84,7 @@ export interface TranscriptFeedWindowsInputs {
   readonly uiStateStore?: UiStateStore | undefined;
   readonly sessionStore: SessionStore;
   readonly child?: ChildRunLink | undefined;
+  readonly parentStore?: SessionStore | undefined;
   /** The frame scheduler's clock, minted once by the mount that holds this chain. */
   readonly clock: Clock;
   /** The event cursor of the message a link opened the session at, or `undefined` for none. */
@@ -105,6 +107,8 @@ export interface TranscriptFeedWindowsInputs {
 /** The chain's windows, unfolded and as the feed draws them, with what the feed does over them. */
 export interface TranscriptFeedWindows {
   readonly firstReadSettled: boolean;
+  readonly childLinks: readonly ChildRunLink[];
+  readonly dispatches: ReadonlyMap<string, readonly string[]>;
   readonly queueProvider: string | undefined;
   /** What this session's reader folded, and the acts that fold and open. */
   readonly folds: TranscriptFolds;
@@ -169,6 +173,7 @@ export function useTranscriptFeedWindows(
   const folds = useTranscriptFolds(childValues);
   const {
     logWindow,
+    childLinks,
     waitingTail,
     queueProvider,
     waitingRowByKey,
@@ -182,6 +187,7 @@ export function useTranscriptFeedWindows(
     inputs.queueItems,
     inputs.retriedItemFrom,
     inputs.child,
+    inputs.parentStore,
   );
   const [waitingTailJoin] = useState(() => new WaitingTailJoin());
   const unfurledWindow = useMemo(
@@ -238,7 +244,12 @@ export function useTranscriptFeedWindows(
   // A find's step and a link's landing open what hides their row before they land on it.
   const foldsOpenRunGroup = folds.openRunGroup;
   const foldsOpenRunStretchAt = folds.openRunStretchAt;
-  const drawsBody = inputs.drawsBody;
+  const [groups] = useState(() => new DispatchGroups());
+  const dispatches = groups.read(logWindow, childLinks, inputs.child);
+  const drawsBody = useMemo<TranscriptRowRenderer["drawsBody"]>(() => {
+    const draw = inputs.drawsBody;
+    return dispatches.size === 0 ? draw : (row) => dispatches.has(row.id) || draw(row);
+  }, [dispatches, inputs.drawsBody]);
   const drawnWindow = useDrawnRows(
     foldedWindow,
     drawsBody,
@@ -620,6 +631,8 @@ export function useTranscriptFeedWindows(
 
   return {
     firstReadSettled,
+    childLinks,
+    dispatches,
     queueProvider,
     folds,
     unfurledWindow,

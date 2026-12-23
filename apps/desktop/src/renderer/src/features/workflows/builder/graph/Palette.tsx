@@ -1,21 +1,31 @@
 import { useState } from "react";
+import { Menu } from "@base-ui/react/menu";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { codeWords } from "#renderer/lib/code-words.js";
 import { workflowKindGlyph } from "../../canvas/kinds.js";
-import { ActionButton } from "../../components/ActionButton.js";
 
 /** Only a catalog key crosses the drag boundary. */
 export const KIND_DRAG_TYPE = "application/x-sidekicks-workflow-kind";
 
-/** The searchable catalog, narrowed to matching handles for an unfinished connection. */
+/** The docked catalog and its matching kinds at either end of a drag or on an edge. */
 export function Palette(props: {
   readonly kinds: readonly WorkflowNodeKindSpec[];
   readonly choose: (spec: WorkflowNodeKindSpec) => void;
-  readonly cancel: (() => void) | undefined;
+  readonly menu:
+    | {
+        readonly anchor: NonNullable<Menu.Positioner.Props["anchor"]>;
+        readonly kinds: readonly WorkflowNodeKindSpec[];
+        readonly choose: (spec: WorkflowNodeKindSpec) => void;
+        readonly dismiss: () => void;
+      }
+    | undefined;
 }): React.JSX.Element {
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
+  const menuScroll = useDrawOverlayScrollbar<HTMLDivElement>();
+  const { menu } = props;
   const [query, setQuery] = useState("");
   const found = props.kinds.filter((kind) =>
     [kind.displayName, kind.description, ...(kind.aliases ?? [])].some((word) =>
@@ -45,11 +55,6 @@ export function Palette(props: {
           setQuery(event.target.value);
         }}
       />
-      {props.cancel !== undefined && (
-        <div className="meridian-workflow-line">
-          Choose a matching node <ActionButton onClick={props.cancel}>Cancel</ActionButton>
-        </div>
-      )}
       <div ref={scroll} className="meridian-workflow-scroll">
         {found.length === 0 && <p>No matching nodes</p>}
         {[...groups].map(([category, entries]) => (
@@ -69,14 +74,45 @@ export function Palette(props: {
                   props.choose(spec);
                 }}
               >
-                <Glyph name={workflowKindGlyph(spec)} />
-                <strong>{spec.displayName}</strong>
-                <small>{spec.description}</small>
+                <KindLabel spec={spec} />
               </button>
             ))}
           </details>
         ))}
       </div>
+      <Menu.Root
+        open={menu !== undefined}
+        onOpenChange={(open) => {
+          if (!open) menu?.dismiss();
+        }}
+      >
+        <OverlayMenuPopup className="meridian-workflow-popup" anchor={menu?.anchor}>
+          <div className="meridian-workflow-popup__content" ref={menuScroll}>
+            {menu?.kinds.length === 0 && <p>No matching nodes</p>}
+            {menu?.kinds.map((spec) => (
+              <Menu.Item
+                key={spec.kind}
+                label={spec.displayName}
+                className="meridian-workflow-kind"
+                onClick={() => menu.choose(spec)}
+              >
+                <KindLabel spec={spec} />
+              </Menu.Item>
+            ))}
+          </div>
+        </OverlayMenuPopup>
+      </Menu.Root>
     </aside>
+  );
+}
+
+/** One catalog entry for the dock, connection menu and initial trigger cards. */
+export function KindLabel({ spec }: { readonly spec: WorkflowNodeKindSpec }): React.JSX.Element {
+  return (
+    <>
+      <Glyph name={workflowKindGlyph(spec)} />
+      <strong>{spec.displayName}</strong>
+      <small>{spec.description}</small>
+    </>
   );
 }

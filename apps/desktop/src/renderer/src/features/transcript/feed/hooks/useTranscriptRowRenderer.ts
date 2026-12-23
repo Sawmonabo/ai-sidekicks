@@ -30,6 +30,7 @@ export function useTranscriptRowRenderer(
     runCallWindows,
     openRunStretch,
     renderTranscriptRow,
+    renderDispatch,
   } = options;
   const locale = useClockLocale();
   const { viewportRows } = transcriptWindow;
@@ -57,6 +58,7 @@ export function useTranscriptRowRenderer(
         runCallWindows,
         openRunStretch,
         renderTranscriptRow,
+        renderDispatch,
       });
       const before = previousKey.get(row.key);
       if (before === undefined) return body;
@@ -85,6 +87,7 @@ export function useTranscriptRowRenderer(
       openedOutputRowIds,
       openedSummaryRowIds,
       renderTranscriptRow,
+      renderDispatch,
       toggleRunGroup,
       toggleSummary,
       runCallWindows,

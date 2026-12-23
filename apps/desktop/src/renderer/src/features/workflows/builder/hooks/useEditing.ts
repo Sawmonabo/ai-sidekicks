@@ -33,13 +33,14 @@ import type { BuilderLocation, EditorStart } from "../author.js";
 import {
   bindReferences,
   blankWorkflow,
-  findingWords,
+  findingIssue,
   graphInput,
   isToolOnly,
   removeSelection,
   unsavedWords,
   validationIssues,
   workflowNodes,
+  type WorkflowIssue,
 } from "../document.js";
 import { canPinNode } from "../../runs/page/step/pin.js";
 import { WorkflowDraftWriter } from "../drafts.js";
@@ -57,7 +58,9 @@ export interface WorkflowEditing {
   readonly setInspectorOpen: (open: boolean) => void;
   readonly isSelectionToolOnly: boolean;
   readonly graph: WorkflowGraphCheckInput;
-  readonly issues: readonly string[];
+  readonly issues: readonly WorkflowIssue[];
+  readonly connectionRefusal: string | undefined;
+  readonly showConnectionRefusal: (reason: string | undefined) => void;
   readonly failure: string | undefined;
   readonly draftFailure: string | undefined;
   readonly unsaved: string | undefined;
@@ -70,6 +73,7 @@ export interface WorkflowEditing {
   readonly select: (ids: readonly string[]) => void;
   readonly updateSelection: (part: keyof Selection, changes: readonly SelectionChange[]) => void;
   readonly deleteSelection: () => void;
+  readonly disconnect: (edgeId: string) => void;
   readonly change: (
     document: WorkflowDraftDocument,
     announcement?: string,
@@ -168,6 +172,8 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   const [saved, setSaved] = useState(start.saved);
   const [saving, setSaving] = useState(false);
   const [failure, report] = useState<string>();
+  const [saveIssues, setSaveIssues] = useState<WorkflowIssue[]>([]);
+  const [connectionRefusal, showConnectionRefusal] = useState<string>();
   const [leave, setLeave] = useState<ResolveLeave>();
   const [unfinished, setUnfinished] = useState<ReadonlyMap<string, string>>(new Map());
   const [draftFailure, setDraftFailure] = useState<string>();
@@ -269,6 +275,15 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     if (saving) return;
     setHistory(next);
     const doc = next.current.document;
+    showConnectionRefusal(undefined);
+    if (
+      saveIssues.length > 0 &&
+      (doc.name !== document.name ||
+        doc.trigger !== document.trigger ||
+        doc.nodes !== document.nodes ||
+        doc.edges !== document.edges)
+    )
+      setSaveIssues([]);
     if (unfinished.size > 0) {
       const remaining = workflowNodes(doc);
       setUnfinished((fields) => {
@@ -374,6 +389,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     }
     const ready = { ...localDraft(document, saved), trigger: document.trigger };
     setSaving(true);
+    setSaveIssues([]);
     try {
       await writer.flush();
       let result: WorkflowDefinitionCreateResponse;
@@ -426,10 +442,10 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       then?.(result);
     } catch (error: unknown) {
       const refused = coerceToRefusal(error, "workflow-save");
-      report(
-        refused.workflowFindings?.map((finding) => findingWords(finding, document)).join(" · ") ??
-          refusedActWords("save this workflow", refused),
-      );
+      if (refused.workflowFindings?.length) {
+        setSaveIssues(refused.workflowFindings.map(findingIssue));
+        report(undefined);
+      } else report(refusedActWords("save this workflow", refused));
     } finally {
       setSaving(false);
     }
@@ -448,7 +464,9 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     setInspectorOpen,
     isSelectionToolOnly,
     graph,
-    issues,
+    issues: saveIssues.length === 0 ? issues : [...issues, ...saveIssues],
+    connectionRefusal,
+    showConnectionRefusal,
     draftFailure,
     failure:
       failure ??
@@ -477,6 +495,9 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
       if (saving || selection.nodes.size + selection.edges.size === 0) return;
       change(removeSelection(document, selection.nodes, selection.edges), "Removed selection");
       select([]);
+    },
+    disconnect: (edgeId) => {
+      change(removeSelection(document, new Set(), new Set([edgeId])), "Removed connection");
     },
     change,
     unfinished,

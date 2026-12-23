@@ -30,6 +30,8 @@ export interface ChildRunExpansion {
   readonly hasUnreadEntries: boolean;
   /** Why the expansion failed, on the `expand-failed` arm only. */
   readonly refusal: Refusal | undefined;
+  /** A refused continuation can differ from the page still on screen. */
+  readonly retryAfterCursor?: EventCursor | undefined;
 }
 
 /** The state a child run starts in: summarized, with nothing read and nothing wrong. */
@@ -142,7 +144,12 @@ export class ChildRunExpansionState {
     afterCursor: EventCursor | undefined,
   ): ChildRunExpansion {
     if (reply.status === "refused") {
-      return { ...held, status: "expand-failed", refusal: reply.refusal };
+      return {
+        ...held,
+        status: "expand-failed",
+        refusal: reply.refusal,
+        retryAfterCursor: afterCursor,
+      };
     }
     return {
       status: "expanded",

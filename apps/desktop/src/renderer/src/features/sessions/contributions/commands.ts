@@ -35,6 +35,8 @@ const WHEN_PANE_FOCUSED = "sessionActive && paneFocused";
 /** The session header's pane commands. */
 const TOGGLE_REVIEW_COMMAND_ID = "paneLayout.toggleReview";
 const OPEN_PREVIEW_COMMAND_ID = "paneLayout.openPreview";
+const TOGGLE_AGENTS_COMMAND_ID = "paneLayout.toggleAgents";
+const WHEN_AGENTS_VISIBLE = "sessionActive && sidekicksBadgeVisible";
 
 /** Pane moves and the shortcuts that open or toggle a pane. */
 const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
@@ -58,11 +60,16 @@ const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
     commandId: PANE_MOVE_COMMAND_IDS.moveTerminalDown,
     when: WHEN_PANE_FOCUSED,
   },
+  {
+    chord: "$mod+Shift+s",
+    commandId: TOGGLE_AGENTS_COMMAND_ID,
+    when: WHEN_AGENTS_VISIBLE,
+    allowInTextInput: true,
+  },
   ...[
     { chord: "$mod+Shift+g", commandId: TOGGLE_REVIEW_COMMAND_ID },
     { chord: "$mod+Shift+b", commandId: OPEN_PREVIEW_COMMAND_ID },
     { chord: "$mod+Shift+t", commandId: "paneLayout.toggleTerminal" },
-    { chord: "$mod+Shift+s", commandId: "paneLayout.toggleAgents" },
     { chord: "$mod+i", commandId: OPEN_INSPECTOR_COMMAND_ID },
   ].map((binding) => ({ ...binding, when: WHEN_SESSION_ACTIVE, allowInTextInput: true })),
 ];
@@ -150,11 +157,11 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
       run: acts.toggleTerminal,
     },
     {
-      id: "paneLayout.toggleAgents",
+      id: TOGGLE_AGENTS_COMMAND_ID,
       title: "Sidekicks",
-      description: "Opens or closes the Sidekicks pane for this session.",
+      description: "Opens or closes the Sidekicks pane, while this session has dispatched one.",
       group: PANE_LAYOUT_COMMAND_GROUP,
-      when: WHEN_SESSION_ACTIVE,
+      when: WHEN_AGENTS_VISIBLE,
       run: acts.toggleAgents,
     },
     {

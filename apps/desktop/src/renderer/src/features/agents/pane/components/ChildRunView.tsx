@@ -1,11 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { parseInstant } from "#renderer/lib/instant.js";
 import { dateTimeFormatFor } from "#renderer/lib/intl-formatter-cache.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
-import { formatCompactCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
+import {
+  formatCompactCount,
+  formatUsdMicros,
+  formatZonedDateTime,
+} from "#renderer/lib/wire/figures.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import { childControls, childConversation } from "#renderer/registries/transcript/child.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
@@ -21,7 +29,7 @@ import {
 import { useChildTranscript } from "../hooks/useChildTranscript.js";
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 
-/** One child in the Sidekicks pane, with its own conversation, controls and sibling navigation. */
+/** One child in the Sidekicks pane, with its own conversation, controls and ancestry. */
 export function ChildRunView(props: {
   readonly context: PaneContextOf<"agents"> | undefined;
   readonly parentStore: SessionStore;
@@ -37,7 +45,6 @@ export function ChildRunView(props: {
   const child = row.link;
   const { head, childRunId } = child;
   const name = head.agentName;
-  const siblings = rows.filter(({ link }) => parentKeyOf(link) === parentKeyOf(child));
   const ancestors = new Map<number, ChildRunLink>();
   let position = head.ancestry.length - 1;
   let parent = parentKeyOf(child);
@@ -51,15 +58,13 @@ export function ChildRunView(props: {
     position -= 1;
     parent = parentKeyOf(candidate.link);
   }
-  const place = siblings.indexOf(row);
-  const before = siblings[place - 1];
-  const after = siblings[place + 1];
+  const clock = useClock();
   const locale = useClockLocale();
   const provider = useProviderName(head.providerName);
   const started = parseInstant(head.startedAt).epochMilliseconds;
   const page = disclosure.expansionFor(childRunId);
   const { readPage } = disclosure;
-  const sessionStore = useChildTranscript(
+  const { sessionStore, liveStart } = useChildTranscript(
     props.parentStore,
     child,
     disclosure,
@@ -71,7 +76,13 @@ export function ChildRunView(props: {
   const root = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const node = root.current;
-    if (node !== null && node.ownerDocument.activeElement === node.ownerDocument.body) {
+    if (node === null) return;
+    const active = node.ownerDocument.activeElement;
+    if (
+      active === node.ownerDocument.body ||
+      active?.getAttribute("data-open-child") === childRunId ||
+      node.closest(".meridian-pane--agents")?.contains(active)
+    ) {
       node.focus({ preventScroll: true });
     }
   }, [childRunId]);
@@ -84,6 +95,7 @@ export function ChildRunView(props: {
   const conversation =
     context === undefined ? undefined : { context, child, sessionStore, isFocused };
   const refusal = page.refusal;
+  const hasDocument = refusal === undefined || page.entries.length !== 0 || liveStart !== undefined;
   return (
     <div
       ref={root}
@@ -94,30 +106,6 @@ export function ChildRunView(props: {
         if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
       }}
     >
-      <nav aria-label="Sidekicks" className="meridian-child-runs__bar">
-        <button type="button" onClick={() => onOpen()}>
-          Sidekicks
-        </button>
-        {name === null ? null : (
-          <>
-            <span>›</span>
-            <span title={head.nickname}>{name}</span>
-          </>
-        )}
-        {before === undefined ? null : (
-          <button type="button" aria-label="Previous sidekick" onClick={() => onOpen(before.link)}>
-            ‹
-          </button>
-        )}
-        {after === undefined ? null : (
-          <button type="button" aria-label="Next sidekick" onClick={() => onOpen(after.link)}>
-            ›
-          </button>
-        )}
-        <button type="button" onClick={() => onOpen()}>
-          All
-        </button>
-      </nav>
       <header>
         <div className="meridian-child-runs__line">
           <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
@@ -128,12 +116,15 @@ export function ChildRunView(props: {
             {head.ask}
           </div>
         )}
-        <div className="meridian-child-runs__foot">
+        <div
+          className="meridian-child-runs__foot"
+          title={formatZonedDateTime(head.startedAt, locale)}
+        >
           {[
             provider,
             head.modelId,
-            head.effort,
-            formatCompactCount(head.tokens, locale) + " tokens",
+            head.effort === undefined ? undefined : effortWord(head.effort),
+            formatCompactCount(head.tokens, locale) + (head.tokens === 1 ? " token" : " tokens"),
             formatUsdMicros(head.spendUsdMicros),
             started === undefined
               ? undefined
@@ -148,8 +139,15 @@ export function ChildRunView(props: {
             if (ancestor === undefined && (index > 0 || member.kind !== "agent")) return null;
             const key = ancestor?.childRunId ?? memberKeyOf(member);
             return (
-              <button key={key} type="button" onClick={() => onOpen(ancestor)}>
-                {ancestor?.head.agentName ?? "Lead"}
+              <button
+                key={key}
+                type="button"
+                aria-label={ancestor?.head.agentName === null ? "Open parent sidekick" : undefined}
+                onClick={() => onOpen(ancestor)}
+              >
+                {ancestor === undefined
+                  ? "Lead"
+                  : (ancestor.head.agentName ?? <Glyph name="agent" />)}
               </button>
             );
           })}
@@ -159,7 +157,7 @@ export function ChildRunView(props: {
         <div className="meridian-child-runs__failed">
           This sidekick&apos;s record could not be read ·{" "}
           {refusalCause(refusal.code, undefined, refusal.detail)}
-          <TryAgainButton onPress={() => readPage(childRunId, page.afterCursor)} />
+          <TryAgainButton onPress={() => readPage(childRunId, page.retryAfterCursor)} />
         </div>
       )}
       {page.afterCursor === undefined && !page.hasUnreadEntries ? null : (
@@ -188,11 +186,11 @@ export function ChildRunView(props: {
         </div>
       )}
       {isReading && page.entries.length === 0 ? (
-        <div>Loading this sidekick&apos;s work…</div>
-      ) : conversation === undefined ? null : (
+        <LoadingNotice clock={clock} title="Loading…" />
+      ) : conversation === undefined || !hasDocument ? null : (
         childConversation.renderer()?.({
           ...conversation,
-          messageAnchorCursor: isFollowing ? undefined : page.entries[0]?.cursor,
+          messageAnchorCursor: isFollowing ? undefined : (page.entries[0]?.cursor ?? liveStart),
           readChildPage: (afterCursor) => {
             setFollowing(false);
             readPage(childRunId, afterCursor);

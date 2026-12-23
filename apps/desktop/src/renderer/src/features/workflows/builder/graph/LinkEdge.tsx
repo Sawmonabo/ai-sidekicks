@@ -6,7 +6,7 @@ import {
   type EdgeProps,
 } from "@xyflow/react";
 import type { WorkflowCanvasPoint } from "@ai-sidekicks/contracts/workflow/definition/document";
-import { formatCompactCount } from "#renderer/lib/wire/figures.js";
+import { ItemCount } from "../../canvas/ItemCount.js";
 
 /** A link's midpoint can open the palette and insert one intervening node. */
 export type CanvasLink = Edge<
@@ -36,7 +36,7 @@ export function LinkEdge(props: EdgeProps<CanvasLink>): React.JSX.Element {
           style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}
           data-selected={props.selected}
         >
-          {data?.count !== undefined && <span>{formatCompactCount(data.count)}</span>}
+          {data?.count !== undefined && <ItemCount count={data.count} />}
           <button
             type="button"
             aria-label="Insert node"

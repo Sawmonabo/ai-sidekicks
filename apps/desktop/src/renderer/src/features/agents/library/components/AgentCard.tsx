@@ -3,9 +3,9 @@ import { useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import { AgentIdentity } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibility.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
-import { formatRelativeTime } from "#renderer/lib/wire/figures.js";
+import { formatCompactCount, formatRelativeTime, quantity } from "#renderer/lib/wire/figures.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -79,6 +79,7 @@ export function AgentCard(props: {
               <input
                 type="checkbox"
                 checked={props.selected}
+                disabled={busy}
                 readOnly
                 tabIndex={-1}
                 aria-label={`Select ${entry.name}`}
@@ -112,6 +113,9 @@ export function AgentCard(props: {
               {binding.providerName === undefined
                 ? null
                 : " · " + (explicitModelOf(entry, binding) ?? "Default")}
+              {binding.providerName !== undefined && binding.largerWindow !== undefined
+                ? " · " + formatCompactCount(binding.largerWindow)
+                : null}
             </span>
             {binding.effort !== null && (
               <span className="meridian-agent-chip">{effortWord(binding.effort)}</span>
@@ -150,6 +154,7 @@ export function AgentCard(props: {
                   : providerNameOf(providers, entry.originProvider)}
               </span>
             )}
+            <ProjectVisibility exceptions={entry.projectVisibility} />
             {entry.loadErrors.map((error) => (
               <span key={error.provider}>
                 {providerNameOf(providers, error.provider)} · Didn't load · {error.reason}

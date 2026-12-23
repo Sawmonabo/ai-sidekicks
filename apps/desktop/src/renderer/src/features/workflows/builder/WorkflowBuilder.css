@@ -62,7 +62,10 @@
   border-radius: var(--meridian-radius-sm);
   cursor: grab;
 }
-.meridian-workflow-kind:hover {
+.meridian-workflow-kind[role="menuitem"] {
+  cursor: pointer;
+}
+.meridian-workflow-kind:is(:hover, [data-highlighted]) {
   background: var(--meridian-surface-raised);
   border-color: var(--meridian-edge-strong);
 }
@@ -108,6 +111,9 @@
 .meridian-workflow-drawing .react-flow__attribution a {
   color: var(--meridian-text-muted);
 }
+.meridian-workflow-drawing .react-flow__connection.invalid {
+  --xy-connectionline-stroke: var(--meridian-red-mark);
+}
 .meridian-workflow-drawing:not([data-in-view="true"]) .react-flow__edge.animated path {
   animation-play-state: paused;
 }
@@ -120,6 +126,9 @@
   display: flex;
   align-items: center;
   font-size: var(--meridian-workflow-canvas-text-xs);
+}
+.meridian-workflow-midpoint:is(:hover, :focus-within, [data-selected="true"]) {
+  z-index: 1;
 }
 .meridian-workflow-midpoint button {
   background: var(--meridian-surface-raised);
@@ -183,6 +192,9 @@
 .meridian-workflow-node[data-disabled="true"] {
   color: var(--meridian-text-faint);
   border-style: dashed;
+}
+.meridian-workflow-node[data-invalid="true"] .meridian-workflow-node__title {
+  color: var(--meridian-red-text);
 }
 .meridian-workflow-node .react-flow__handle {
   inline-size: var(--meridian-workflow-canvas-space-3);
@@ -273,13 +285,6 @@
   overflow: auto;
   color: var(--meridian-text-muted);
 }
-.meridian-workflow-reason {
-  position: absolute;
-  inset: auto var(--meridian-space-2) var(--meridian-space-2);
-  padding: var(--meridian-space-1);
-  background: var(--meridian-surface-raised);
-}
-.meridian-workflow-reason,
 .meridian-workflow-validation strong,
 .meridian-workflow-fields [role="alert"] {
   color: var(--meridian-red-text);

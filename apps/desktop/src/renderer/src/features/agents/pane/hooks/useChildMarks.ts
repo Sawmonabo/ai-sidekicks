@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
@@ -37,7 +38,7 @@ export function useChildMarks(
     useSessionDirectory(sessionDirectoryFeedFor(bridge), hasNative),
     sessionId,
   );
-  return useMemo(() => {
+  const { byRole, byAgent } = useMemo(() => {
     const byId = new Map<string, AgentDefinitionListEntry>();
     const byRole = new Map<string, AgentDefinitionListEntry | undefined>();
     const projectRoles = new Set<string>();
@@ -50,14 +51,14 @@ export function useChildMarks(
           session === undefined ||
           entry.orphaned ||
           isDisabledInProject(entry, projectId) ||
-          entry.loadErrors.length > 0 ||
           !isAvailableInPlace(entry, session.place) ||
           (entry.scope === "project" && entry.projectId !== projectId)
         )
           continue;
         for (const [provider, form] of Object.entries(entry.callForms)) {
-          if (form === undefined) continue;
-          const key = JSON.stringify([provider, form.identifier]);
+          if (form === undefined || entry.loadErrors.some((error) => error.provider === provider))
+            continue;
+          const key = structuralKey([provider, form.identifier]);
           if (entry.scope === "project" && !projectRoles.has(key)) {
             projectRoles.add(key);
             byRole.set(key, entry);
@@ -79,15 +80,18 @@ export function useChildMarks(
         );
       }
     }
+    return { byAgent, byRole };
+  }, [agents, saved, session, hasNative]);
+  return useMemo(() => {
     const byHandle = new Map<string, Mark>();
     for (const link of links) {
-      if (link.kind !== "providerChild") continue;
-      const role = byRole.get(JSON.stringify([link.head.providerName, link.head.agentName]));
+      if (link.kind !== "providerChild" || link.head.agentName === null) continue;
+      const role = byRole.get(structuralKey([link.head.providerName, link.head.agentName]));
       if (role !== undefined) byHandle.set(link.childHandle, role);
     }
     return (link: ChildRunLink) =>
       link.kind === "run" ? byAgent.get(link.agentId) : byHandle.get(link.childHandle);
-  }, [agents, saved, session, hasNative, links]);
+  }, [byRole, byAgent, links]);
 }
 
 type Mark = Pick<AgentDefinitionListEntry, "name" | "icon" | "accentHue">;

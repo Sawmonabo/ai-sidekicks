@@ -37,6 +37,7 @@ import { TranscriptWindowDerivation, type TranscriptWindowModel } from "../trans
 export interface TranscriptProjection {
   /** The log's rows, with no waiting row among them: what the run group fold reads. */
   readonly logWindow: TranscriptWindowModel;
+  readonly childLinks: readonly ChildRunLink[];
   readonly queueProvider: string | undefined;
   /** The waiting rows' events, in the order drawn, which follow every row of `logWindow`. */
   readonly waitingTail: readonly ProjectedSessionEvent[];
@@ -76,6 +77,7 @@ export function useTranscriptProjection(
   queueItems: PlacedQueue["items"],
   retriedItemFrom: PlacedQueue["retriedItemFrom"],
   child?: ChildRunLink,
+  parentStore: SessionStore = sessionStore,
 ): TranscriptProjection {
   const transcript = useSessionStore(sessionStore, selectTranscript);
   const isTailLive = useSessionStore(sessionStore, selectIsTailLive);
@@ -109,10 +111,11 @@ export function useTranscriptProjection(
   const places = useSettingsFilePlaces(sessionStore.sessionId, transcript);
   const clock = useClock();
   const bridge = usePlatformBridge();
-  const links = useSessionChildRunLinks(sessionStore, () =>
-    createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
+  const links = useSessionChildRunLinks(parentStore, () =>
+    createChildRunLinks(bridge, parentStore, clock, readChildRunLinks),
   );
   const children = usePushDrivenRead(links);
+  const childLinks = children.kind === "loaded" ? children.value.children : NO_CHILDREN;
   const counts = children.kind === "loaded" ? children.value.interruptedTurns : undefined;
   const interruptedTurns = useMemo(
     () => new Map(counts?.map(({ rowId, live }) => [rowId, live] as const)),
@@ -161,6 +164,7 @@ export function useTranscriptProjection(
   }, [sentMessages, reportedKeys, releasableKeys]);
   return useMemo(
     () => ({
+      childLinks,
       logWindow: held.derivation.derive(placed.events, runEntities, messageContext),
       waitingTail: placed.waitingEvents,
       queueProvider: queue.leadProvider,
@@ -171,9 +175,11 @@ export function useTranscriptProjection(
       placeSentMessages,
       messageContext,
     }),
-    [placed, runEntities, held, deriveHeldWindow, placeSentMessages, messageContext],
+    [placed, runEntities, held, deriveHeldWindow, placeSentMessages, messageContext, childLinks],
   );
 }
+
+const NO_CHILDREN: readonly ChildRunLink[] = [];
 
 /** One session's derivation and the placement its log passes through first. */
 interface HeldWindow {

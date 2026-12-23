@@ -1,5 +1,6 @@
 import { Fragment } from "react";
 import type { SessionHookListResponse } from "@ai-sidekicks/contracts/session/inspector";
+import { hookEventWords } from "#renderer/lib/hook-events.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { SourcePath, type SourceFiles } from "./SourcePath.js";
@@ -110,7 +111,7 @@ function HookRow({
   return (
     <div className="meridian-inspection__hook" data-disabled={disabled}>
       <span>
-        {event} · {handlerLabel(handler)}
+        {hookEventWords(event)} · {handlerLabel(handler)}
       </span>
       {file === undefined ? (
         <span>{plugin ?? "Session"}</span>

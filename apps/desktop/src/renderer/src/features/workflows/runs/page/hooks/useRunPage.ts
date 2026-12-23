@@ -26,7 +26,9 @@ export interface RunPageHold {
   readonly document: RunDocumentHold;
   /** The node whose step the panel shows, or `undefined` while the panel is closed. */
   readonly selectedNodeId: string | undefined;
-  readonly selectNode: (nodeId: string | undefined) => void;
+  /** A specific pass being inspected. Picking the node again follows its latest pass. */
+  readonly selectedExecution: number | undefined;
+  readonly selectNode: (nodeId: string | undefined, executionIndex?: number) => void;
   /** A step on this run takes the answer shortcut ahead of a shared chain question. */
   readonly hasLocalQuestion: boolean;
   /** The answers this sitting gave, by step. */
@@ -66,7 +68,10 @@ export function useRunPage(options: {
     run?.steps,
   );
   // `undefined` until a person picks or closes, so the page opens on its default.
-  const [picked, setPicked] = useState<{ readonly nodeId: string | undefined } | undefined>();
+  const [picked, setPicked] = useState<{
+    readonly nodeId: string | undefined;
+    readonly executionIndex: number | undefined;
+  }>();
   // The step the page opened on, kept once the run is first read: a wait answered elsewhere
   // leaves the panel on its receipt rather than closing it.
   const [opened, setOpened] = useState<{ readonly nodeId: string | undefined } | undefined>();
@@ -95,9 +100,9 @@ export function useRunPage(options: {
   const ownerDocument = useOwnerWindow().document;
   const { answerThisRun } = useWorkflowCommandTargets();
   const selectNode = useCallback(
-    (nodeId: string | undefined) => {
+    (nodeId: string | undefined, executionIndex?: number) => {
       answerThisRun.cancelPending(ownerDocument);
-      setPicked({ nodeId });
+      setPicked({ nodeId, executionIndex });
     },
     [answerThisRun, ownerDocument],
   );
@@ -120,7 +125,7 @@ export function useRunPage(options: {
       take: () => {
         if (waiting !== undefined) {
           options.onShowGraph();
-          setPicked({ nodeId: waiting.nodeId });
+          setPicked({ nodeId: waiting.nodeId, executionIndex: waiting.executionIndex });
         }
       },
     },
@@ -130,7 +135,7 @@ export function useRunPage(options: {
     (step: StepAddress, answer: HeldStepAnswer) => {
       setAnswers((held) => new Map(held).set(stepKeyText(step), answer));
       // Held on the answered step: once it stops waiting, the default would close the panel.
-      setPicked({ nodeId: step.nodeId });
+      setPicked({ nodeId: step.nodeId, executionIndex: step.executionIndex });
       onAnswered();
     },
     [onAnswered],
@@ -143,6 +148,7 @@ export function useRunPage(options: {
     },
     document,
     selectedNodeId: (picked ?? opened ?? { nodeId: openingNode(run) }).nodeId,
+    selectedExecution: picked?.executionIndex,
     selectNode,
     hasLocalQuestion: waiting !== undefined && waiting.waitCause !== "chain",
     answers,

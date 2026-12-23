@@ -24,14 +24,14 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { formatPercent, widestCompactCount } from "#renderer/lib/wire/figures.js";
 import { readWorkflowSelection } from "#renderer/services/workflow-input.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { tokenReference } from "#renderer/styles/tokens.js";
-import { kindOf, workflowKindGlyph } from "../../canvas/kinds.js";
+import { kindOf } from "../../canvas/kinds.js";
 import { WORKFLOW_CANVAS_MEASURES } from "../../canvas/measures.js";
 import { deriveNodeBoxSize } from "../../canvas/node-box.js";
 import { ActionButton } from "../../components/ActionButton.js";
@@ -40,11 +40,18 @@ import { useInViewMarks } from "../../runs/hooks/useInViewMarks.js";
 import { flowingEdgeIds, runGraphNodeViews } from "../../runs/page/graph/node-views.js";
 import type { PartialExecution } from "../../hooks/useWorkflowStart.js";
 import { nodeKindWords } from "../../words.js";
-import { removeSelection, replaceNode, sameConnection, workflowNodes } from "../document.js";
+import { replaceNode, sameConnection, workflowNodes } from "../document.js";
 import type { WorkflowEditing } from "../hooks/useEditing.js";
-import { connectionIssue, insertKind, wireEdge, type Placement } from "./connection.js";
+import {
+  connectionIssue,
+  connectionPorts,
+  insertKind,
+  matchingKinds,
+  wireEdge,
+  type Placement,
+} from "./connection.js";
 import { LinkEdge, type CanvasLink } from "./LinkEdge.js";
-import { Palette, KIND_DRAG_TYPE } from "./Palette.js";
+import { KindLabel, Palette, KIND_DRAG_TYPE } from "./Palette.js";
 import { GRID, pasteSelection, selectionOf } from "./selection.js";
 import { StepNode, type StepBox } from "./StepNode.js";
 import { StickyNote, type CanvasNote } from "./StickyNote.js";
@@ -84,12 +91,13 @@ function Canvas({
   askSave,
 }: CanvasProps): React.JSX.Element {
   const { document, graph, change, selected, select, report } = editing;
+  const { connectionRefusal: reason, showConnectionRefusal: setReason } = editing;
   const { layout, trigger } = document;
   const [placement, setPlacement] = useState<Placement>();
   const { nodes: selection, edges: links } = editing.selection;
   const [moving, setMoving] = useState(new Map<string, WorkflowCanvasPoint>());
-  const [reason, setReason] = useState<string>();
   const reconnect = useRef<string | undefined>(undefined);
+  const newConnection = useRef<string | undefined>(undefined);
   const didReconnect = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const mark = useInViewMarks();
@@ -123,6 +131,10 @@ function Canvas({
     () => new Set(editing.saved?.packageWarnings.map((warning) => warning.nodeId)),
     [editing.saved],
   );
+  const invalid = useMemo(
+    () => new Set(editing.issues.flatMap((issue) => issue.nodeIds)),
+    [editing.issues],
+  );
   const boxes: Box[] = nodes.map((node) => {
     const kind = kindOf(kinds, node);
     const handles = graph.nodeHandles[node.id];
@@ -132,7 +144,7 @@ function Canvas({
       kindWords: kind?.displayName ?? nodeKindWords(node.kind),
       countFigure,
       handles,
-      hasExtraLine: view?.errorLine !== undefined,
+      hasExtraLine: view?.errorLine !== undefined || view?.resumeFigure !== undefined,
     });
     return {
       id: node.id,
@@ -140,11 +152,18 @@ function Canvas({
       ...size,
       position: moving.get(node.id) ?? layout?.nodes[node.id] ?? { x: 0, y: 0 },
       selected: selection.has(node.id),
-      ariaLabel: `${view?.accessibleName ?? node.name}${stale ? " · Stale" : ""}`,
+      ariaLabel: [
+        view?.accessibleName ?? node.name,
+        stale && "Stale",
+        invalid.has(node.id) && "Needs attention",
+      ]
+        .filter(Boolean)
+        .join(" · "),
       data: {
         node,
         kind,
         handles,
+        invalid: invalid.has(node.id),
         packagesNotLocked: unresolvedPackages.has(node.id),
         agents: editing.agents,
         callbackTools: catalog.kind === "loaded" ? catalog.value : undefined,
@@ -183,37 +202,53 @@ function Canvas({
         },
       },
     });
-  const edges: CanvasLink[] = document.edges.map((edge) => ({
-    ...edge,
-    type: "link",
-    animated: flowing.has(edge.id) && sameConnection(previousEdges.get(edge.id), edge),
-    selected: links.has(edge.id),
-    className:
-      disabled.has(edge.source) || disabled.has(edge.target)
-        ? "meridian-workflow-edge--disabled"
-        : "",
-    markerEnd: { type: MarkerType.ArrowClosed, color: tokenReference("edge-strong") },
-    data: {
-      count: sameConnection(previousEdges.get(edge.id), edge) ? counts.get(edge.id) : undefined,
-      split: (point) => {
-        setPlacement({ point, source: edge.source, sourceHandle: edge.sourceHandle, split: edge });
+  const edges: CanvasLink[] = [];
+  for (const edge of document.edges) {
+    const { input, output } = connectionPorts(graph, edge);
+    if (input === undefined || output === undefined) continue;
+    const carriesData = output.type === "main" && sameConnection(previousEdges.get(edge.id), edge);
+    edges.push({
+      ...edge,
+      type: "link",
+      animated: carriesData && flowing.has(edge.id),
+      selected: links.has(edge.id),
+      className:
+        disabled.has(edge.source) || disabled.has(edge.target)
+          ? "meridian-workflow-edge--disabled"
+          : "",
+      markerEnd: { type: MarkerType.ArrowClosed, color: tokenReference("edge-strong") },
+      data: {
+        count: carriesData ? (counts.get(edge.id) ?? 0) : undefined,
+        split: (point) => {
+          setPlacement({ point, connection: edge });
+        },
+        remove: () => editing.disconnect(edge.id),
       },
-      remove: () => {
-        change(removeSelection(document, new Set(), new Set([edge.id])), "Removed connection");
-      },
-    },
-  }));
-  const matching =
-    placement?.source === undefined
+    });
+  }
+  const palette = matchingKinds(kinds, graph, undefined);
+  const menu =
+    placement === undefined
       ? undefined
-      : graph.nodeHandles[placement.source]?.outputs.find(
-          (handle) => handle.id === placement.sourceHandle,
-        );
-  const palette = kinds.filter(
-    (kind) =>
-      (trigger === undefined || kind.category !== "trigger") &&
-      (matching === undefined || kind.inputs.some((input) => input.type === matching.type)),
-  );
+      : {
+          anchor: {
+            getBoundingClientRect: () =>
+              DOMRect.fromRect(flow.flowToScreenPosition(placement.point)),
+          },
+          kinds: matchingKinds(kinds, graph, placement.connection),
+          choose: (spec: WorkflowNodeKindSpec) => pick(spec, placement),
+          dismiss: () => setPlacement(undefined),
+        };
+  function dropPoint(event: MouseEvent | TouchEvent): WorkflowCanvasPoint | undefined {
+    const pointer = "changedTouches" in event ? event.changedTouches[0] : event;
+    const canvas = root.current;
+    if (pointer === undefined || canvas === null) return undefined;
+    const { clientX: x, clientY: y } = pointer;
+    const target = canvas.ownerDocument.elementFromPoint(x, y);
+    if (!target?.classList.contains("react-flow__pane") || !canvas.contains(target))
+      return undefined;
+    return flow.screenToFlowPosition({ x, y }, { snapToGrid: true });
+  }
   function center(): WorkflowCanvasPoint {
     const bounds = root.current?.getBoundingClientRect();
     if (bounds === undefined) return { x: 0, y: 0 };
@@ -231,11 +266,12 @@ function Canvas({
     }
     return point;
   }
-  function pick(spec: WorkflowNodeKindSpec, point?: WorkflowCanvasPoint): void {
+  function pick(spec: WorkflowNodeKindSpec, where: Placement = { point: center() }): void {
     try {
-      const result = insertKind(document, kinds, spec, placement ?? { point: point ?? center() });
+      const result = insertKind(document, graph, spec, where);
       change(result.document, `Added ${spec.displayName}`, `${result.nodeId}/placement`);
       select([result.nodeId]);
+      root.current?.focus();
       setPlacement(undefined);
       setReason(undefined);
     } catch (error: unknown) {
@@ -243,8 +279,9 @@ function Canvas({
     }
   }
   function connect(link: Connection, replace?: string): void {
-    const edge = wireEdge(link, replace ?? crypto.randomUUID());
-    const issue = connectionIssue(graph, edge, document);
+    const edge = wireEdge(link, replace ?? newConnection.current ?? crypto.randomUUID());
+    newConnection.current = undefined;
+    const issue = connectionIssue(graph, edge);
     setReason(issue);
     if (issue !== undefined) return;
     change(
@@ -292,11 +329,8 @@ function Canvas({
       setMoving(new Map());
     } else if (changes.some((item) => item.type === "position")) setMoving(moved);
   }
-  function textTarget(target: EventTarget): boolean {
-    return (target as Element).closest("input,textarea,select,[contenteditable]") !== null;
-  }
   function keys(event: React.KeyboardEvent<HTMLDivElement>): void {
-    if (textTarget(event.target)) return;
+    if (isEditableTarget(event.target)) return;
     const id = (event.target as HTMLElement).closest<HTMLElement>(".react-flow__node")?.dataset[
       "id"
     ];
@@ -343,24 +377,15 @@ function Canvas({
   });
   return (
     <>
-      <Palette
-        kinds={palette}
-        choose={pick}
-        cancel={
-          placement === undefined
-            ? undefined
-            : () => {
-                setPlacement(undefined);
-              }
-        }
-      />
+      <Palette kinds={palette} choose={pick} menu={menu} />
       <div
         className="meridian-workflow-canvas"
         style={WORKFLOW_CANVAS_MEASURES}
         ref={root}
+        tabIndex={-1}
         onKeyDown={keys}
         onCopy={(event) => {
-          if (!textTarget(event.target) && selection.size > 0) {
+          if (!isEditableTarget(event.target) && selection.size > 0) {
             event.preventDefault();
             event.clipboardData.setData(
               "text/plain",
@@ -369,7 +394,7 @@ function Canvas({
           }
         }}
         onPaste={(event) => {
-          if (textTarget(event.target)) return;
+          if (isEditableTarget(event.target)) return;
           event.preventDefault();
           paste(event.clipboardData.getData("text/plain"));
         }}
@@ -385,10 +410,11 @@ function Canvas({
           );
           if (spec === undefined) return;
           event.preventDefault();
-          pick(
-            spec,
-            flow.screenToFlowPosition({ x: event.clientX, y: event.clientY }, { snapToGrid: true }),
+          const point = flow.screenToFlowPosition(
+            { x: event.clientX, y: event.clientY },
+            { snapToGrid: true },
           );
+          pick(spec, { point });
         }}
       >
         <div ref={mark} className="meridian-workflow-drawing">
@@ -429,24 +455,27 @@ function Canvas({
             onConnect={(connection) => {
               connect(connection);
             }}
+            onConnectStart={() => {
+              setPlacement(undefined);
+              setReason(undefined);
+            }}
             onConnectEnd={(event, state) => {
-              if (
-                reconnect.current !== undefined ||
-                state.fromHandle?.type !== "source" ||
-                state.toHandle !== null ||
-                state.fromHandle.id == null
-              )
+              const from = state.fromHandle;
+              if (from !== null && from.type === state.toHandle?.type)
+                setReason("Connect an output to an input.");
+              if (reconnect.current !== undefined || state.toHandle !== null || from?.id == null)
                 return;
-              const point = "changedTouches" in event ? event.changedTouches[0] : event;
-              if (point !== undefined)
-                setPlacement({
-                  point: flow.screenToFlowPosition(
-                    { x: point.clientX, y: point.clientY },
-                    { snapToGrid: true },
-                  ),
-                  source: state.fromHandle.nodeId as WorkflowNodeId,
-                  sourceHandle: state.fromHandle.id,
-                });
+              const point = dropPoint(event);
+              if (point === undefined) return;
+              const id = from.nodeId as WorkflowNodeId;
+              setReason(undefined);
+              setPlacement({
+                point,
+                connection:
+                  from.type === "source"
+                    ? { source: id, sourceHandle: from.id }
+                    : { target: id, targetHandle: from.id },
+              });
             }}
             onReconnectStart={(_event, edge) => {
               reconnect.current = edge.id;
@@ -456,20 +485,22 @@ function Canvas({
               didReconnect.current = true;
               connect(connection, edge.id);
             }}
-            onReconnectEnd={(_event, edge, _handle, state) => {
-              if (!didReconnect.current && state.toHandle === null) edge.data?.remove();
+            onReconnectEnd={(event, edge, _handle, state) => {
+              if (
+                !didReconnect.current &&
+                state.toHandle === null &&
+                dropPoint(event) !== undefined
+              )
+                edge.data?.remove();
               reconnect.current = undefined;
             }}
             isValidConnection={(connection) => {
-              const issue = connectionIssue(
-                graph,
-                wireEdge(connection, reconnect.current ?? "connection"),
-                document,
-              );
+              newConnection.current ??= crypto.randomUUID();
+              const edge = wireEdge(connection, reconnect.current ?? newConnection.current);
+              const issue = connectionIssue(graph, edge);
               setReason(issue);
               return issue === undefined;
             }}
-            connectionLineStyle={reason === undefined ? {} : { stroke: tokenReference("red-mark") }}
             nodesFocusable
             disableKeyboardA11y
             deleteKeyCode={null}
@@ -602,18 +633,11 @@ function Canvas({
                       pick(kind);
                     }}
                   >
-                    <Glyph name={workflowKindGlyph(kind)} />
-                    <strong>{kind.displayName}</strong>
-                    <small>{kind.description}</small>
+                    <KindLabel spec={kind} />
                   </button>
                 ))}
             </div>
           </section>
-        )}
-        {reason !== undefined && (
-          <div role="alert" className="meridian-workflow-reason">
-            {reason}
-          </div>
         )}
       </div>
     </>

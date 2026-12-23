@@ -6,13 +6,13 @@ import type {
 } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
-import { formatCount, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
+import { formatCount, quantity, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
 import { pickFolder } from "#renderer/services/daemon/folder.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -241,6 +241,7 @@ export function AgentLibrary(props: {
         <button
           type="button"
           className="meridian-clickable-word"
+          disabled={busy}
           onClick={() => frameStore.navigate({ kind: "sidekicks-plugins" })}
         >
           Browse plugins
@@ -271,6 +272,7 @@ export function AgentLibrary(props: {
         <button
           type="button"
           className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+          disabled={busy}
           onClick={() => props.onNew()}
         >
           <Glyph name="plus" />
@@ -306,9 +308,7 @@ export function AgentLibrary(props: {
             retry={state.retryStanding === "spent" ? reading.readAgain : undefined}
           />
         ) : count === 0 ? (
-          <p role="status">
-            No sidekicks yet · Save instructions and a model for use in sessions and workflows
-          </p>
+          <p>No sidekicks yet · Save instructions and a model for use in sessions and workflows</p>
         ) : (
           <>
             <div className="meridian-agent-inline meridian-agent-caption">
@@ -343,7 +343,13 @@ export function AgentLibrary(props: {
                 </button>
               )}
             </div>
-            {filtered.length === 0 && <p role="status">No sidekicks match “{query}”</p>}
+            {filtered.length === 0 && (
+              <AnnouncedLine
+                element="p"
+                politeness="polite"
+                words={`No sidekicks match “${query}”`}
+              />
+            )}
             <ul className="meridian-agent-grid" aria-label="Saved sidekicks" ref={grid}>
               {live.map(card)}
             </ul>

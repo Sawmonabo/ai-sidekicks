@@ -100,25 +100,25 @@ export function runGraphNodeViews(
 }
 
 /**
- * The edges a run is flowing through: each edge into a node whose latest step is running, from
- * a node that step's recorded sources name, so a join fed by one branch flows only on that one.
+ * Follow only the main output recorded for each running step's input slot. Two branches between
+ * the same nodes, or a tool also used as a regular step, need distinct paths.
  */
 export function flowingEdgeIds(
   document: WorkflowDocument,
   steps: readonly WorkflowStep[],
 ): ReadonlySet<string> {
-  const sourcesByRunningNode = new Map<string, ReadonlySet<string>>();
-  for (const step of latestStepByNode(steps).values()) {
-    if (step.status === "running") {
-      const sourceNodeIds = step.source.flatMap((source) => (source === null ? [] : source.nodeId));
-      sourcesByRunningNode.set(step.nodeId, new Set(sourceNodeIds));
-    }
+  const latest = latestStepByNode(steps);
+  const flowing = new Set<string>();
+  for (const edge of document.edges) {
+    const step = latest.get(edge.target);
+    if (step?.status !== "running") continue;
+    const input = parseWorkflowHandle(edge.targetHandle);
+    const output = parseWorkflowHandle(edge.sourceHandle);
+    if (input.type !== "main" || output.type !== "main") continue;
+    const source = step.source[input.index];
+    if (source?.nodeId === edge.source && source.outputIndex === output.index) flowing.add(edge.id);
   }
-  return new Set(
-    document.edges
-      .filter((edge) => sourcesByRunningNode.get(edge.target)?.has(edge.source) === true)
-      .map((edge) => edge.id),
-  );
+  return flowing;
 }
 
 /** The latest pass for each node shown on the graph, including reused steps. */

@@ -81,6 +81,6 @@ export interface SendController {
    * transcript, and any other rejected call settles as the held refusal.
    */
   send(): Promise<void>;
-  /** Clear a refusal that came after its command's line cleared, at the next key or edit. */
+  /** Clear the command's refusal at the next act, including an answer that arrived late. */
   dismissLateRefusal(): void;
 }

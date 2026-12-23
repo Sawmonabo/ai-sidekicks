@@ -5,7 +5,8 @@ import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/def
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
+import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibility.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
@@ -270,7 +271,12 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                   </button>
                 </span>
               )}
-              {saved !== undefined && <code>{definitionPath(saved)}</code>}
+              {saved !== undefined && (
+                <>
+                  <code>{definitionPath(saved)}</code>
+                  <ProjectVisibility exceptions={saved.projectVisibility} />
+                </>
+              )}
               {conflict && (
                 <span className="meridian-agent-warning">
                   A sidekick here already has this name

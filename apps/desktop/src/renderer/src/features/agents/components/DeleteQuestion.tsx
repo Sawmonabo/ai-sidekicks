@@ -2,7 +2,7 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useCallback, useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";

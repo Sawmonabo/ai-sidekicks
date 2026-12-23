@@ -213,6 +213,14 @@ export class ComposerHeldDraft {
     return kept.length === 0 ? rest : { ...rest, skills: kept };
   }
 
+  /** Keep picks made while a session was starting, including the spelling that removes each. */
+  public transferSkillPicksTo(destination: ComposerHeldDraft, text: string): void {
+    for (const pick of this.extrasFor(text).skills ?? []) {
+      const callForm = this.#callFormByPick.get(skillPickKey(pick));
+      if (callForm !== undefined) destination.addSkillPick(pick, callForm);
+    }
+  }
+
   /** A historical edit needs confirmation when the person changed any part of it. */
   public matches(message: { readonly content: string } & SessionDraftExtras): boolean {
     return sameDraft(this.#current(), { text: message.content, extras: message });

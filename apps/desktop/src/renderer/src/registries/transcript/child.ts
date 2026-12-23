@@ -1,8 +1,30 @@
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import { SingleEntryRegistry } from "#renderer/lib/single-entry-registry.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PaneContext } from "../panes/context.js";
+
+/** A conversation's dispatch roots and its own fold control. */
+export interface ChildDispatchProps {
+  readonly bridge: PlatformBridge;
+  readonly frameStore: WindowStore;
+  readonly sessionStore: SessionStore;
+  readonly foldStore: SessionStore;
+  readonly links: readonly ChildRunLink[];
+  readonly childRunIds: readonly string[];
+  readonly isOpen: boolean;
+  readonly onToggle: () => void;
+}
+
+type DispatchRenderer = (props: ChildDispatchProps) => React.ReactNode;
+
+/** The same child rows as the pane, grouped under their dispatch in the transcript. */
+export const childDispatches: SingleEntryRegistry<DispatchRenderer> = new SingleEntryRegistry(
+  "child dispatches",
+  "one tree draws a dispatch and all of its descendants",
+);
 
 /** One child's own log and queue. The pane's session holds its parent's controls and stream. */
 export interface ChildConversationProps {

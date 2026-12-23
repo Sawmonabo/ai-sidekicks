@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
-import type { CommandId } from "@ai-sidekicks/contracts/command";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { AgentCommandBackgroundTarget, CommandId } from "@ai-sidekicks/contracts/command";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { onNextAct } from "#renderer/lib/next-act-events.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { CommandTail, type LiveCommand } from "#renderer/lib/running-command.js";
@@ -16,6 +18,31 @@ export function RunningCommands(props: {
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const { bridge, sessionId } = props;
+  const ownerDocument = useOwnerWindow().document;
+  const [helperFailures, setHelperFailures] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+  const helperAttempts = useMemo(() => new Map<string, Promise<DaemonReply<unknown>>>(), []);
+  const moveHelper = useCallback(
+    (childRunId: string, target: Extract<AgentCommandBackgroundTarget, { kind: "helper" }>) => {
+      const request = callDaemon(bridge, "agent.command.background", { sessionId, target });
+      helperAttempts.set(childRunId, request);
+      void request.then((reply) => {
+        if (helperAttempts.get(childRunId) !== request) return;
+        helperAttempts.delete(childRunId);
+        if (
+          reply.status === "served" ||
+          reply.refusal.code === "agent.command.notInForeground" ||
+          reply.refusal.code === "agent.childRun.notFound"
+        ) {
+          return;
+        }
+        const failure = refusedActWords("move to background", reply.refusal);
+        setHelperFailures((held) => new Map(held).set(childRunId, failure));
+      });
+    },
+    [bridge, helperAttempts, sessionId],
+  );
   const [show] = useState(() => new Emitter<ShowCommand>("show running command"));
   const [rows, setRows] = useState<readonly LiveCommand[]>([]);
   useEffect(() => {
@@ -82,6 +109,19 @@ export function RunningCommands(props: {
       });
     });
   }, [bridge, sessionId]);
-  const reading = useMemo(() => ({ rows, show }), [rows, show]);
+  const hasFailures = helperFailures.size > 0 || rows.some((row) => row.failure !== undefined);
+  useEffect(() => {
+    if (!hasFailures) return;
+    return onNextAct(ownerDocument, () => {
+      setHelperFailures(new Map());
+      setRows((held) =>
+        held.map((row) => (row.failure === undefined ? row : { ...row, failure: undefined })),
+      );
+    });
+  }, [hasFailures, ownerDocument]);
+  const reading = useMemo(
+    () => ({ rows, show, moveHelper, helperFailures }),
+    [rows, show, moveHelper, helperFailures],
+  );
   return <RunningCommandsContext value={reading}>{props.children}</RunningCommandsContext>;
 }

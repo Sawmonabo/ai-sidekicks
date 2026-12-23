@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from "react";
 
-import { NEXT_ACT_EVENTS } from "#renderer/lib/next-act-events.js";
+import { onNextAct } from "#renderer/lib/next-act-events.js";
 import { useOwnerWindow } from "./useOwnerWindow.js";
 
 /**
@@ -20,18 +20,7 @@ export function useUntilNextAct(raisedKey: string | undefined): boolean {
     if (!isStanding) {
       return undefined;
     }
-    const putAway = (): void => {
-      setPutAwayKey(raisedKey);
-    };
-    const options = { capture: true, passive: true } as const;
-    for (const eventName of NEXT_ACT_EVENTS) {
-      ownerDocument.addEventListener(eventName, putAway, options);
-    }
-    return () => {
-      for (const eventName of NEXT_ACT_EVENTS) {
-        ownerDocument.removeEventListener(eventName, putAway, options);
-      }
-    };
+    return onNextAct(ownerDocument, () => setPutAwayKey(raisedKey));
   }, [isStanding, raisedKey, ownerDocument]);
   return isStanding;
 }

@@ -1,7 +1,7 @@
-import { useCallback, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
 
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
@@ -37,21 +37,15 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const [failure, setFailure] = useState<string>();
   const [lostHold, setLostHold] = useState(false);
   const canMoveHelpers = useCanMoveHelpers(bridge, sessionId, child.head.providerName);
+  const commands = useContext(RunningCommandsContext);
+  const moveHelper = commands?.moveHelper;
+  const backgroundFailure = commands?.helperFailures.get(child.childRunId);
   useLayoutEffect(() => {
     if (!isFocused) return undefined;
     return focusChildBackground(child, canMoveHelpers, (target) => {
-      setFailure(undefined);
-      void callDaemon(bridge, "agent.command.background", {
-        sessionId: heldIdAsWireId<SessionId>(sessionId),
-        target,
-      }).then((reply) => {
-        if (reply.status === "refused" && reply.refusal.code !== "agent.command.notInForeground") {
-          const { code, detail } = reply.refusal;
-          setFailure("Couldn't move to background · " + refusalCause(code, undefined, detail));
-        }
-      });
+      moveHelper?.(child.childRunId, target);
     });
-  }, [child, sessionId, bridge, isFocused, canMoveHelpers]);
+  }, [child, moveHelper, isFocused, canMoveHelpers]);
   const control = useCallback(
     async (act: PaletteRunControl, deliverFirst?: string): Promise<void> => {
       const runId = child.kind === "run" ? child.childRunId : child.runId;
@@ -160,9 +154,9 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           ),
         )}
       </WorkingLine>
-      {failure === undefined && !lostHold ? null : (
+      {backgroundFailure === undefined && failure === undefined && !lostHold ? null : (
         <div className="meridian-run-composer__failure">
-          {failure ?? "Couldn't resume · the pause was lost"}
+          {backgroundFailure ?? failure ?? "Couldn't resume · the pause was lost"}
         </div>
       )}
       <PendingApprovals runId={child.childRunId} />

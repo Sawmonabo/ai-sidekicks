@@ -1,11 +1,15 @@
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
-import type { WorkflowDraftDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type {
+  WorkflowDraftDocument,
+  WorkflowNodeId,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import type {
   WorkflowLeafParamSpec,
   WorkflowNodeKindSpec,
   WorkflowParamSpec,
 } from "@ai-sidekicks/contracts/workflow/kind";
 import { kindOf } from "../canvas/kinds.js";
+import type { WorkflowIssue } from "./document.js";
 
 /** Resolve the selected provider against this agent alone, including a team member's own setup. */
 export function agentChoice(
@@ -41,15 +45,20 @@ export function clearMissingAgents(
   document: WorkflowDraftDocument,
   kinds: WorkflowNodeKindSpec[],
   agents: ReadonlyMap<string, AgentDefinitionListEntry>,
-): { document: WorkflowDraftDocument; issues: string[] } {
-  const issues: string[] = [];
-  function prune(params: Params, fields: WorkflowParamSpec[], name: string): Params {
+): { document: WorkflowDraftDocument; issues: WorkflowIssue[] } {
+  const issues: WorkflowIssue[] = [];
+  function prune(
+    params: Params,
+    fields: WorkflowParamSpec[],
+    nodeId: WorkflowNodeId,
+    prefix = "",
+  ): Params {
     let result = params;
     for (const field of fields) {
       const value = params[field.id];
       if (field.type === "agent") {
         const { selected, issue } = agentChoice(agents, field, params);
-        if (issue !== undefined) issues.push(`${name} · ${issue}`);
+        if (issue !== undefined) issues.push({ nodeIds: [nodeId], message: prefix + issue });
         if (typeof value === "string" && selected === undefined) {
           result = { ...result };
           delete result[field.id];
@@ -60,12 +69,12 @@ export function clearMissingAgents(
       if (Array.isArray(value)) {
         const rows = value as Params[];
         const changed = rows.map((row, index) =>
-          prune(row, field.fields, `${name} · ${index + 1}`),
+          prune(row, field.fields, nodeId, `${prefix}${field.label} ${index + 1} · `),
         );
         if (changed.some((entry, index) => entry !== rows[index]))
           result = { ...result, [field.id]: changed };
       } else if (value !== null && typeof value === "object") {
-        const next = prune(value as Params, field.fields, name);
+        const next = prune(value as Params, field.fields, nodeId, prefix);
         if (next !== value) result = { ...result, [field.id]: next };
       }
     }
@@ -74,7 +83,7 @@ export function clearMissingAgents(
   const nodes = document.nodes.map((node) => {
     const spec = kindOf(kinds, node);
     if (spec === undefined || spec.category !== "agent") return node;
-    const params = prune(node.params, spec.params, node.name);
+    const params = prune(node.params, spec.params, node.id);
     return params === node.params ? node : { ...node, params };
   });
   return {

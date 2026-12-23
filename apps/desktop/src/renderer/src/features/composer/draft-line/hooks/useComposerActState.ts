@@ -48,7 +48,7 @@ export interface ComposerActState {
   readonly clearSentDraft: (identity: ComposerSettlementIdentity, sentDraftKey: string) => void;
   /** Draw a refusal that an act's answer brought after the act settled, for its session. */
   readonly postLateRefusal: (lateRefusal: ExtendedRefusal) => void;
-  /** Clear a late refusal, as the person's next key or edit in the line does; leaves any other. */
+  /** The next act dismisses the visible command refusal. */
   readonly dismissLateRefusal: () => void;
 }
 
@@ -68,8 +68,6 @@ export function useComposerActState(
       draftKey,
       () => NO_COMPOSER_REFUSALS,
     );
-  // The late refusal has its own slot on the session's composer requests, so the key or edit that
-  // clears it never clears a refusal that stays until the next act.
   const readings = useMemo<SendControllerReadings>(
     () => ({ status: statusSource, refusals: refusalsSource, composerRequests }),
     [statusSource, refusalsSource, composerRequests],
@@ -104,7 +102,8 @@ export function useComposerActState(
 
   const dismissLateRefusal = useCallback((): void => {
     composerRequests.dismissLateRefusal();
-  }, [composerRequests]);
+    publishRefusalsByOperation(NO_COMPOSER_REFUSALS);
+  }, [composerRequests, publishRefusalsByOperation]);
 
   return {
     readings,

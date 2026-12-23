@@ -1,5 +1,5 @@
 import { createContext, type Context } from "react";
-import type { RunningCommand } from "@ai-sidekicks/contracts/command";
+import type { AgentCommandBackgroundTarget, RunningCommand } from "@ai-sidekicks/contracts/command";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
 import type { Emitter } from "#renderer/lib/emitter.js";
@@ -15,6 +15,11 @@ export interface ShowCommand {
 interface RunningCommandsReading {
   readonly rows: readonly LiveCommand[];
   readonly show: Emitter<ShowCommand>;
+  readonly helperFailures: ReadonlyMap<string, string>;
+  readonly moveHelper: (
+    childRunId: string,
+    target: Extract<AgentCommandBackgroundTarget, { kind: "helper" }>,
+  ) => void;
 }
 
 /** One stream serves the list, Ctrl+B and the matching tool rows. */

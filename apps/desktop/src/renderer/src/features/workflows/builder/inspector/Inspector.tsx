@@ -6,11 +6,14 @@ import type {
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useBindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { ActionButton } from "../../components/ActionButton.js";
+import { NodeLink } from "../../components/NodeLink.js";
 import { StepPermission } from "../../components/StepPermission.js";
-import { isLaterStep } from "../../runs/steps.js";
+import { latestStepByNode } from "../../runs/page/graph/node-views.js";
+import { StepError } from "../../runs/page/step/components/StepError.js";
 import { nodeKindWords } from "../../words.js";
 import { kindOf } from "../../canvas/kinds.js";
-import { replaceNode } from "../document.js";
+import { replaceNode, workflowNodes } from "../document.js";
+import { connectionPorts } from "../graph/connection.js";
 import { inspectorInput, type Inspection } from "./context.js";
 import { Parameters } from "./Parameters.js";
 import { TriggerInputs } from "./TriggerInputs.js";
@@ -27,14 +30,15 @@ export function Inspector(props: Inspection): React.JSX.Element {
   const { document, isSelectionToolOnly: toolOnly } = editing;
   const kind = kindOf(kinds, node);
   const tabs = toolOnly ? EDITOR_TABS : TABS;
-  let step: import("@ai-sidekicks/contracts/workflow/run/step/record").WorkflowStep | undefined;
-  for (const candidate of run?.steps ?? [])
-    if (candidate.nodeId === node.id && isLaterStep(candidate, step)) step = candidate;
+  const step = run === undefined ? undefined : latestStepByNode(run.steps).get(node.id);
   const [schemaOpen, setSchemaOpen] = useState(false);
-  const [selectedTab, setTab] = useState<(typeof TABS)[number]>(
-    !toolOnly && step?.status === "failed" ? "Error" : "Parameters",
-  );
-  const tab = toolOnly && selectedTab !== "Settings" ? "Parameters" : selectedTab;
+  const [selectedTab, setTab] = useState<(typeof TABS)[number]>();
+  const tab =
+    toolOnly && selectedTab !== "Settings"
+      ? "Parameters"
+      : selectedTab === "Error" && step?.error === undefined
+        ? "Output"
+        : (selectedTab ?? (step?.error === undefined ? "Parameters" : "Error"));
   const bindings = useBindingCatalog(tab === "Parameters" && kind?.category === "agent");
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   function edit(next: WorkflowTriggerNode, group?: string): void {
@@ -98,6 +102,7 @@ export function Inspector(props: Inspection): React.JSX.Element {
         {tab === "Parameters" ? (
           <>
             <small>{kind?.description}</small>
+            <Connections editing={editing} node={node} />
             {!toolOnly && step !== undefined && (
               <details
                 onToggle={(event) => {
@@ -243,11 +248,37 @@ export function Inspector(props: Inspection): React.JSX.Element {
             </label>
           </>
         ) : tab === "Error" ? (
-          <p role="alert">{step?.error?.message ?? "This node has no error."}</p>
+          step !== undefined && <StepError step={step} />
         ) : (
           <NodeData key={tab} inspection={props} step={step} which={tab} canPin={canPin} />
         )}
       </div>
     </aside>
   );
+}
+
+function Connections({ editing, node }: Pick<Inspection, "editing" | "node">): React.ReactNode {
+  const { graph, document, select, disconnect } = editing;
+  const nodes = new Map(workflowNodes(document).map((entry) => [entry.id, entry]));
+  return graph.edges.map((edge) => {
+    const incoming = edge.target === node.id;
+    if (!incoming && edge.source !== node.id) return null;
+    const { input, output } = connectionPorts(graph, edge);
+    if (input?.type === "main" && output?.type === "main") return null;
+    const peer = nodes.get(incoming ? edge.source : edge.target);
+    const label =
+      input === undefined || output === undefined ? "Missing port" : incoming ? "Tool" : "Used by";
+    return (
+      <div className="meridian-workflow-line" key={edge.id}>
+        <small>{label}</small>
+        {peer !== undefined && <NodeLink node={peer} select={select} />}
+        <ActionButton
+          aria-label={peer === undefined ? "Disconnect" : `Disconnect ${peer.name}`}
+          onClick={() => disconnect(edge.id)}
+        >
+          Disconnect
+        </ActionButton>
+      </div>
+    );
+  });
 }

@@ -80,6 +80,8 @@ function renderPanel(
         documents={{ versions, versionNumbers }}
         kinds={options.kinds}
         nodeId="summary"
+        selectedExecution={undefined}
+        onSelectExecution={() => undefined}
         nodeName={(nodeId) => nodeId}
         payerOf={() => ({ kind: "unread" })}
         bridge={bridge}

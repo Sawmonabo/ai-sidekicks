@@ -1,6 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
-import { isWorkflowConditionMet } from "@ai-sidekicks/contracts/workflow/definition/check";
+import {
+  isWorkflowConditionMet,
+  isWorkflowLiteralParam,
+} from "@ai-sidekicks/contracts/workflow/definition/check";
 import type {
   WorkflowLeafParamSpec,
   WorkflowParamSpec,
@@ -153,14 +156,12 @@ function Parameter({
   readonly set: (value: unknown) => void;
 }): React.JSX.Element {
   const [fixed, setFixed] = useState<unknown>();
-  const [mode, setMode] = useState(
-    field.type === "expression" || (typeof value === "string" && value.startsWith("=")),
-  );
+  const focusExpression = useRef(false);
   const [source, setSource] = useState<{ raw: string; parsed: unknown }>();
   const invalid = inspection.editing.unfinished.get(path);
-  const expression =
-    (mode && (field.type !== "mcpTool" || typeof value === "string")) ||
-    (typeof value === "string" && value.startsWith("="));
+  const literal = isWorkflowLiteralParam(inspection.node.kind, field.id);
+  const canUseExpression = !literal && invalid === undefined;
+  const expression = !literal && typeof value === "string" && value.startsWith("=");
   const text = typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
   const choices = field.options ?? [];
   const required = field.required === true ? " *" : "";
@@ -171,6 +172,13 @@ function Parameter({
       return (
         <>
           <textarea
+            ref={(editor) => {
+              if (editor === null || !focusExpression.current) return;
+              focusExpression.current = false;
+              editor.focus();
+              const cursor = text === "=" ? text.length : text.indexOf("}}") - 1;
+              editor.setSelectionRange(cursor, cursor);
+            }}
             aria-label={label}
             value={text}
             onChange={(event) => {
@@ -303,43 +311,46 @@ function Parameter({
     <div
       className="meridian-workflow-fields"
       onKeyDown={(event) => {
-        if (event.key === "=" && !expression && (value === undefined || value === "")) {
+        if (canUseExpression && event.key === "=" && (value === undefined || value === "")) {
           event.preventDefault();
+          focusExpression.current = true;
           setFixed(value);
-          setMode(true);
           set("=");
         }
       }}
       onDragOver={(event) => {
-        if (event.dataTransfer.types.includes(EXPRESSION_FORMAT)) event.preventDefault();
+        if (event.dataTransfer.types.includes(EXPRESSION_FORMAT)) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = canUseExpression ? "copy" : "none";
+        }
       }}
       onDrop={(event) => {
         const next = event.dataTransfer.getData(EXPRESSION_FORMAT);
         if (next === "") return;
         event.preventDefault();
+        if (!canUseExpression) return;
         if (!expression) setFixed(value);
-        setMode(true);
         set(next);
       }}
     >
       <div className="meridian-workflow-line">
         <span>{heading}</span>
-        <ActionButton
-          disabled={invalid !== undefined}
-          aria-pressed={expression}
-          onClick={() => {
-            if (expression) {
-              setMode(false);
-              set(fixed === value ? undefined : fixed);
-            } else {
-              setFixed(value);
-              setMode(true);
-              set("={{  }}");
-            }
-          }}
-        >
-          {expression ? "Expression" : "Fixed"}
-        </ActionButton>
+        {!literal && (
+          <ActionButton
+            disabled={!canUseExpression}
+            aria-pressed={expression}
+            onClick={() => {
+              if (expression) set(fixed);
+              else {
+                focusExpression.current = true;
+                setFixed(value);
+                set("={{  }}");
+              }
+            }}
+          >
+            {expression ? "Expression" : "Fixed"}
+          </ActionButton>
+        )}
       </div>
       {control()}
       {field.help !== undefined && <small>{field.help}</small>}

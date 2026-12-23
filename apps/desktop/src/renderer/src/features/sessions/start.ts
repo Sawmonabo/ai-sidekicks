@@ -188,7 +188,7 @@ function followClone(
           verifyStart === undefined
             ? { status: "served", value: undefined }
             : await verifyStart(read.value);
-        verifyStart = undefined;
+        if (outcome.status === "served") verifyStart = undefined;
       }
       if (outcome.status === "refused") {
         pending = undefined;

@@ -2,7 +2,7 @@ import { AGENT_ACCENT_HUES, type AgentMemoryScope } from "@ai-sidekicks/contract
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { ProjectScope } from "#renderer/registries/screens/ProjectScope.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { CATALOG_ICONS } from "#renderer/styles/catalog-icons.js";

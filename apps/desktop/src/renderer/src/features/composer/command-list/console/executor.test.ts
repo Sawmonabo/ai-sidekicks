@@ -1,6 +1,4 @@
-// A recognized command settles before the line is cleared: a failure is stated on the window's
-// toast in the command's own name, and a command that reads its line gets the line. Driven
-// through the real `commandRegistry` a person's `/name` reaches.
+// The composer keeps a refusal beside its command. The palette's toast stays empty.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -78,11 +76,11 @@ describe("createConsoleCommandExecutor", () => {
 
     const outcome = await executorOverConsoleRegistry()(commandLine(FAILING_COMMAND_ID));
 
-    // The line stays as typed and the composer draws nothing; the window's toast says it.
-    expect(outcome).toStrictEqual({ status: "not-run" });
-    expect(toast.map((refusal) => refusal.detail)).toStrictEqual([
-      "Couldn't run the executor test",
-    ]);
+    expect(outcome).toMatchObject({
+      status: "refused",
+      refusal: { detail: "Couldn't run the executor test" },
+    });
+    expect(toast).toHaveLength(0);
     expect(recorded).toHaveBeenCalledWith(
       expect.objectContaining({
         detail: `${FAILING_COMMAND_ID}: the act did not complete`,
@@ -109,13 +107,15 @@ describe("createConsoleCommandExecutor", () => {
     const recorded = vi.spyOn(windowDiagnosticCapture, "record");
     const executor = executorOverConsoleRegistry();
 
-    await executor(commandLine("test.stopRun"));
-    await executor(commandLine("test.undo"));
-
-    expect(toast.map((refusal) => refusal.detail)).toStrictEqual([
-      "Couldn't stop run · Run not running",
-      "Couldn't undo changes · Session restore failed",
-    ]);
+    expect(await executor(commandLine("test.stopRun"))).toMatchObject({
+      status: "refused",
+      refusal: { detail: "Couldn't stop run · Run not running" },
+    });
+    expect(await executor(commandLine("test.undo"))).toMatchObject({
+      status: "refused",
+      refusal: { detail: "Couldn't undo changes · Session restore failed" },
+    });
+    expect(toast).toHaveLength(0);
     // A cause drawn in words is not captured as a defect.
     expect(recorded).not.toHaveBeenCalled();
   });
@@ -143,10 +143,7 @@ describe("a command that reads arguments off its own line", () => {
 });
 
 describe("a command handler that fails", () => {
-  // The executor never throws to report a failure, and a command handler is reached through
-  // it; the send controller awaits under a `finally` with no `catch`, so an escaping rejection
-  // would leave the line unexplained.
-  it("states a handler that returns a rejected promise on the toast", async () => {
+  it("returns a rejected handler's failure to the composer", async () => {
     registerCommand({ id: "test.rejectingHandler", run: vi.fn() });
     const toast = toastSink();
     const executor = executorOverConsoleRegistry(
@@ -155,7 +152,7 @@ describe("a command handler that fails", () => {
 
     const outcome = await executor(commandLine("test.rejectingHandler"));
 
-    expect(outcome).toStrictEqual({ status: "not-run" });
-    expect(toast.map((refusal) => refusal.code)).toStrictEqual(["command-failed"]);
+    expect(outcome).toMatchObject({ status: "refused", refusal: { code: "command-failed" } });
+    expect(toast).toHaveLength(0);
   });
 });

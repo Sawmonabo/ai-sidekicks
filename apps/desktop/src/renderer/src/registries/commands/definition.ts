@@ -40,7 +40,7 @@ export interface CommandDefinition {
   readonly keywords?: readonly string[];
   /**
    * Performs the act. The registry never awaits it; the palette, a chord and the `/` list state a
-   * rejection on the window (see `stateCommandFailure`), so a command that can fail may throw its
+   * rejection on the window (see `reportCommandFailure`), so a command that can fail may throw its
    * refusal, whose words become the failure's cause.
    */
   readonly run: (folder?: CommandFolder) => void | Promise<void>;

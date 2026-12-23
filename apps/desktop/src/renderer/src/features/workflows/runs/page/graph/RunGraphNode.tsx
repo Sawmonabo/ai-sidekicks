@@ -8,14 +8,11 @@ import "./RunGraphNode.css";
 
 import { Handle, type NodeProps } from "@xyflow/react";
 
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
-import { formatCompactCount } from "#renderer/lib/wire/figures.js";
-import { joinFigureSentence } from "#renderer/lib/figure-sentence.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { workflowKindGlyph } from "#renderer/features/workflows/canvas/kinds.js";
-import { itemCountWords } from "#renderer/features/workflows/words.js";
+import { ItemCount } from "#renderer/features/workflows/canvas/ItemCount.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import type { RunGraphFlowNode } from "./elements.js";
 import { RUN_GRAPH_RESUME_WORDS } from "./node-views.js";
@@ -50,10 +47,7 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
         <span className="meridian-run-graph-node__name">{view.node.name}</span>
         {view.outputCount === undefined ? null : (
           <span className="meridian-run-graph-node__count">
-            <WireFigure
-              value={formatCompactCount(view.outputCount)}
-              hoverLabel={joinFigureSentence(itemCountWords(view.outputCount, "wire"))}
-            />
+            <ItemCount count={view.outputCount} />
           </span>
         )}
       </span>

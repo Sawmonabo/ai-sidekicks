@@ -52,11 +52,6 @@ import {
 import { leadChangeFor } from "#renderer/features/composer/chips/lead-change.js";
 import type { SendController, SendControllerDependencies } from "../controller-contract.js";
 
-/** What a recognized command with nowhere to run says; the text is still in the line. */
-const NO_EXECUTOR_DETAIL =
-  "That command was recognized but nothing here can run it, so " +
-  "nothing happened. The message is still in the line.";
-
 /** Build the controller for one session's composer. */
 export function useSendController(dependencies: SendControllerDependencies): SendController {
   const {
@@ -225,7 +220,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       const identity = issueSettlementIdentity("send");
       try {
         if (commandExecutor === undefined) {
-          settle(identity, composerRefusal("command-unexecutable", NO_EXECUTOR_DETAIL));
+          settle(identity, composerRefusal("command-unexecutable", `Couldn't run /${commandName}`));
           return;
         }
         const line = draftStore.read(draftKey);

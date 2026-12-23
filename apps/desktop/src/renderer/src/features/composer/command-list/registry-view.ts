@@ -4,6 +4,7 @@
 // evaluates false, so a hand-written context would silently hide commands.
 
 import { type WindowWhenClauseContext } from "#renderer/registries/commands/when-clause/vocabulary.js";
+import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { type CommandInvocationOutcome } from "#renderer/registries/commands/registry.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
@@ -11,6 +12,7 @@ import type { AppRoute } from "#renderer/routing/routes.js";
 import { CONSOLE_WORDS } from "./console/words.js";
 import type { ComposerCommandLineHandlers } from "./line-handlers.js";
 import { readCanMoveToBackground } from "../background-requests.js";
+import { visibleBadges } from "../strip/badge.js";
 
 /**
  * The narrow face of the console's command list the composer reads and acts through. Only what
@@ -52,17 +54,10 @@ export function readComposerCommands(
   };
 }
 
-/**
- * Where a command run from the composer would be running. `sessionActive` is true because the
- * composer only renders inside a session; the three rail destinations are false because it does
- * not render on the sessions list, the workflows builder or settings. `transcriptHoldsRunGroup` is
- * false because the composer's list offers no transcript fold, `paneFocused` because the
- * composer stands in the conversation, outside every pane, and `commandCanMoveToBackground` is read
- * as the composer last published it.
- */
+// A draft has no session to act on. The composer sits outside the focused pane.
 function composerWhenContext(route: AppRoute): WindowWhenClauseContext {
   return {
-    sessionActive: true,
+    sessionActive: route.kind === "session",
     onSessions: false,
     onSession: route.kind === "session",
     onWorkflows: false,
@@ -71,6 +66,8 @@ function composerWhenContext(route: AppRoute): WindowWhenClauseContext {
     paneFocused: false,
     previewFocused: false,
     commandCanMoveToBackground: readCanMoveToBackground(),
+    sidekicksBadgeVisible:
+      route.kind === "session" && visibleBadges.isVisible(readCommandWindow(), route.sessionId),
     canInitializeGit: false,
   };
 }

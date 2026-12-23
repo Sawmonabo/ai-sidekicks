@@ -3,7 +3,7 @@
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { RealClock } from "#renderer/lib/clock.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { refusalCause, refusedActCause } from "#renderer/lib/code-words.js";
 import {
   diagnosticStampAt,
   windowDiagnosticCapture,
@@ -38,33 +38,23 @@ export function commandFailedRefusal(
   return refuse(origin, COMMAND_FAILED, commandFailedLine(command, cause));
 }
 
-/** Capture the failure handler for this press before the command starts waiting on a reply. */
-export function stateCommandFailure(
+/** Name a refused command once, wherever its caller draws the line. */
+export function commandFailure(
   origin: string,
   command: Pick<CommandDefinition, "id" | "title" | "name">,
-): (failure: unknown) => void {
-  const sink = commandRefusals.current?.();
-  return (failure) => {
-    const thrownRefusal: ExtendedRefusal | undefined =
-      failure instanceof RefusalError ? failure.refusal : isRefusal(failure) ? failure : undefined;
-    if (thrownRefusal === undefined || sink === undefined) {
-      recordCommandFailure(origin, command.id, failure);
-    }
-    if (thrownRefusal?.code === COMMAND_FAILED) {
-      sink?.(thrownRefusal);
-      return;
-    }
-    const cause =
-      thrownRefusal === undefined
-        ? undefined
-        : refusalCause(
-            thrownRefusal.code,
-            thrownRefusal.reason,
-            thrownRefusal.detail,
-            thrownRefusal.cause,
-          );
-    sink?.(commandFailedRefusal(origin, command, cause));
-  };
+  failure: unknown,
+): Refusal {
+  const refusal: ExtendedRefusal | undefined =
+    failure instanceof RefusalError ? failure.refusal : isRefusal(failure) ? failure : undefined;
+  if (refusal === undefined) {
+    recordCommandFailure(origin, command.id, failure);
+    return commandFailedRefusal(origin, command, undefined);
+  }
+  if (refusal.code === COMMAND_FAILED) return refusal;
+  const cause =
+    refusedActCause(refusal) ??
+    refusalCause(refusal.code, refusal.reason, refusal.detail, refusal.cause);
+  return commandFailedRefusal(origin, command, cause);
 }
 
 /** Report a palette or chord command's failure in the window that ran it. */
@@ -72,7 +62,14 @@ export function reportCommandFailure(
   command: Pick<CommandDefinition, "id" | "title" | "name">,
   completion: Promise<void>,
 ): void {
-  completion.catch(stateCommandFailure("commands", command));
+  const sink = commandRefusals.current?.();
+  completion.catch((failure: unknown) => {
+    if (sink === undefined) {
+      recordCommandFailure("commands", command.id, failure);
+      return;
+    }
+    sink(commandFailure("commands", command, failure));
+  });
 }
 
 type CommandRefusalSink = (refusal: Refusal) => void;
