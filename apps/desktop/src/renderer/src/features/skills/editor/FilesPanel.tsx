@@ -4,9 +4,8 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
-import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
+import { formatByteQuantity, quantity } from "#renderer/lib/wire/figures.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
-import { fileCount } from "../folder.js";
 import { changeFiles, type FileQuestion, type FolderDraft } from "./draft.js";
 
 /** The ordered folder and its inline questions. Only Save commits the edits made here. */
@@ -34,7 +33,7 @@ export function FilesPanel(props: {
     <div className="meridian-skills-files">
       <div className="meridian-skills-inline">
         <strong>Files</strong>
-        <span className="meridian-skills-note">{fileCount(draft.files.length)}</span>
+        <span className="meridian-skills-note">{quantity(draft.files.length, "file")}</span>
         {canEdit && (
           <button
             type="button"

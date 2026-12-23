@@ -4,9 +4,10 @@ import type {
   SessionForkPreviewResponse,
 } from "@ai-sidekicks/contracts/session/directory";
 import { RestoreCounts } from "#renderer/components/RestorePrompt/RestorePrompt.js";
-import { quantity, SKIP_REASON } from "#renderer/components/RestorePrompt/preview.js";
+import { SKIP_REASON } from "#renderer/components/RestorePrompt/preview.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";

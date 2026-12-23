@@ -41,7 +41,7 @@ export function useNamePreview(
   );
   const { reply, retry } = useDaemonRead(canPreview ? read : undefined);
   const result = reply?.status === "served" ? reply.value : undefined;
-  const length = result?.name === base?.name ? undefined : result?.name.length;
+  const length = result && result.name !== base?.name ? Array.from(result.name).length : undefined;
   const limited = sections.find(
     ({ provider, skillNameMaxLength }) =>
       skillNameMaxLength !== null &&

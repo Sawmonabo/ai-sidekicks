@@ -139,6 +139,11 @@ export function formatCount(value: number, locale?: string): string {
   return numberFormatFor("count", locale).format(value);
 }
 
+/** A localized count with the regular singular or plural noun it qualifies. */
+export function quantity(value: number, name: string): string {
+  return `${formatCount(value)} ${name}${value === 1 ? "" : "s"}`;
+}
+
 /**
  * A count shortened for a figure that must stay narrow, in the locale's compact notation (`1.2K`,
  * `3.4M`). The full count, `formatCount`, belongs in its hover label. Non-finite is an em dash.

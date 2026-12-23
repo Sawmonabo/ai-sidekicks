@@ -86,13 +86,13 @@ import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 
 import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
 import { LEVEL_WORDS } from "#renderer/components/LeadControls/levels.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
 import {
   formatByteQuantity,
   formatCompactCount,
   formatCount,
   formatUsdMicros,
   formatWholeDuration,
+  quantity,
 } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { providerNameOf, providerSectionOf } from "#renderer/store/providers/name.js";

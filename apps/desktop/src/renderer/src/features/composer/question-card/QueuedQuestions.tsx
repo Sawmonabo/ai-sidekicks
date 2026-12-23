@@ -10,7 +10,7 @@ import type { AgentQueueItemCreateRequest } from "@ai-sidekicks/contracts/run/qu
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import {
   quotedQuestion,
   UNSENT_ANSWER_DELIVERY,

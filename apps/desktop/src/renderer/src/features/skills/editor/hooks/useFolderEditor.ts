@@ -1,16 +1,18 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { skillRoute } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { fileCount, folderLabel } from "../../folder.js";
+import { folderLabel } from "../../folder.js";
 import { saveFolder } from "../../services/save.js";
 import { changedFields, openFolder, type FolderDraft, type FileQuestion } from "../draft.js";
 import { useNamePreview } from "./useNamePreview.js";
@@ -28,7 +30,6 @@ export function useFolderEditor(
   const bridge = usePlatformBridge();
   const sections = useProviderSections();
   const [held, setHeld] = useState<FolderDraft>();
-  const [question, askFile] = useState<FileQuestion>();
   const [newPath, setNewPath] = useState(SKILL_ENTRY_PATH);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const [isSaving, setSaving] = useState(false);
@@ -38,6 +39,11 @@ export function useFolderEditor(
   const savedId = useRef<string | undefined>(undefined);
   const draft = useMemo(() => held ?? openFolder(listed), [held, listed]);
   const { base } = draft;
+  const { value: question, publish: askFile } = useSubjectScopedState<FileQuestion | undefined>(
+    frameStore,
+    base?.folderRevision,
+    () => undefined,
+  );
   const skill = listed ?? base;
   const initial = useMemo(
     () => skill?.availability ?? sections.map(({ provider }) => ({ provider, available: true })),
@@ -52,7 +58,8 @@ export function useFolderEditor(
   const isDirty = changes.length > 0;
   const isReadOnly = base?.origin === "plugin";
   const isStale =
-    base !== undefined && listed !== undefined && base.folderRevision !== listed.folderRevision;
+    failure?.reason === "folderChanged" ||
+    (base !== undefined && listed !== undefined && base.folderRevision !== listed.folderRevision);
   const nameMissing = draft.name.trim() === "" && (base === undefined || base.origin === "ours");
   const descriptionMissing = base === undefined && draft.description.trim() === "";
   const nameRefused =
@@ -88,7 +95,7 @@ export function useFolderEditor(
           return new Promise<boolean>((resolve) => setLeave(() => resolve));
         },
       }),
-    [frameStore, skillId, status],
+    [askFile, frameStore, skillId, status],
   );
 
   function answer(decision: boolean): void {
@@ -153,7 +160,7 @@ export function useFolderEditor(
     const saved = reply.value.skill;
     onSaved(saved);
     frameStore.showToast({
-      title: `Saved ${fileCount(saved.files.length)} · ${saved.name}`,
+      title: `Saved ${quantity(saved.files.length, "file")} · ${saved.name}`,
       detail: folderLabel(saved),
       ink: "settled",
       leaving: { kind: "fade" },

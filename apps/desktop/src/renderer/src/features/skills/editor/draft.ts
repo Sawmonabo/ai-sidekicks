@@ -21,6 +21,7 @@ export interface FolderDraft {
   readonly icon: string | null;
   readonly projectId: ProjectId | undefined;
   readonly availabilityChanges: SkillProviderAvailability[];
+  readonly removedPaths: string[];
   readonly files: readonly DraftFile[];
 }
 
@@ -38,6 +39,7 @@ export function openFolder(skill: SkillListEntry | undefined): FolderDraft {
     icon: skill?.icon ?? null,
     projectId: skill?.projectId,
     availabilityChanges: [],
+    removedPaths: [],
     files:
       skill === undefined
         ? [newFile(SKILL_ENTRY_PATH)]
@@ -45,7 +47,7 @@ export function openFolder(skill: SkillListEntry | undefined): FolderDraft {
   };
 }
 
-/** Changed file contents have their own names. Structural changes share the Files label. */
+/** Name each changed file once, including files removed from the panel. */
 export function changedFields(draft: FolderDraft): string[] {
   const fields: string[] = [];
   if (draft.name !== (draft.base?.name ?? "")) fields.push("Name");
@@ -53,20 +55,16 @@ export function changedFields(draft: FolderDraft): string[] {
   if (draft.icon !== (draft.base?.icon ?? null)) fields.push("Icon");
   if (draft.projectId !== draft.base?.projectId) fields.push("Where");
   if (draft.availabilityChanges.length > 0) fields.push("Availability");
-  if (
-    draft.files.length !== (draft.base?.files.length ?? 1) ||
-    draft.files.some((file) => file.path !== file.originalPath && file.path !== SKILL_ENTRY_PATH)
-  ) {
-    fields.push("Files");
-  }
-  for (const file of draft.files) {
-    if (
-      file.edit !== undefined &&
-      (file.originalPath !== undefined || file.path === SKILL_ENTRY_PATH)
-    ) {
-      fields.push(file.path);
+  for (const { path, originalPath, edit } of draft.files) {
+    if (originalPath !== undefined && originalPath !== path) {
+      fields.push(`${originalPath} → ${path}`);
+    } else if (originalPath === undefined && path !== SKILL_ENTRY_PATH) {
+      fields.push(`Added ${path}`);
+    } else if (edit !== undefined) {
+      fields.push(path);
     }
   }
+  for (const path of draft.removedPaths) fields.push(`Deleted ${path}`);
   return fields;
 }
 
@@ -95,8 +93,13 @@ export function changeFiles(
   typed: string,
 ): { readonly error: string } | { readonly draft: FolderDraft; readonly openPath: string } {
   if (question.kind === "delete") {
-    const files = draft.files.filter((file) => file.path !== question.path);
-    return { draft: { ...draft, files }, openPath: SKILL_ENTRY_PATH };
+    const removed = draft.files.find((file) => file.path === question.path);
+    const files = draft.files.filter((file) => file !== removed);
+    const removedPaths =
+      removed?.originalPath === undefined
+        ? draft.removedPaths
+        : [...draft.removedPaths, removed.originalPath];
+    return { draft: { ...draft, files, removedPaths }, openPath: SKILL_ENTRY_PATH };
   }
   const path = typed
     .trim()
@@ -108,14 +111,15 @@ export function changeFiles(
     return { error: "A folder has exactly one SKILL.md. It can't be replaced." };
   const source = question.kind === "rename" ? question.path : undefined;
   const current = draft.files.find((file) => file.path === source);
-  const occupied = draft.files.some(
-    (file) =>
-      file !== current &&
-      (file.path === path || file.path.startsWith(path + "/") || path.startsWith(file.path + "/")),
-  );
-  if (occupied) return { error: `${path} is already in this folder.` };
-  if (draft.base?.files.some((file) => file.path === path && file.path !== current?.originalPath)) {
-    return { error: `Save the removal or rename of ${path} before using that path again.` };
+  const overlaps = (file: SkillFile): boolean =>
+    file.path === path || file.path.startsWith(path + "/") || path.startsWith(file.path + "/");
+  if (draft.files.some((file) => file !== current && overlaps(file))) {
+    return { error: `${path} is already in this folder.` };
+  }
+  // A save still needs the old path as a file until its rename or removal has completed.
+  const occupied = draft.base?.files.find(overlaps);
+  if (occupied && path !== current?.originalPath) {
+    return { error: `Save the removal or rename of ${occupied.path} before using ${path}.` };
   }
   const files =
     current === undefined

@@ -40,9 +40,7 @@ export async function saveFolder(
     return callDaemon(bridge, "skill.create", request);
   }
   const files: SkillFileChange[] = [];
-  const kept = new Set<string>();
   for (const { originalPath, path, edit } of others) {
-    if (originalPath !== undefined) kept.add(originalPath);
     if (originalPath !== undefined && originalPath !== path) {
       files.push({
         path,
@@ -62,9 +60,7 @@ export async function saveFolder(
     availabilityChanges,
     files,
     ...(body === undefined ? {} : { body }),
-    removedPaths: base.files
-      .map((file) => file.path)
-      .filter((path) => path !== SKILL_ENTRY_PATH && !kept.has(path)),
+    removedPaths: draft.removedPaths,
   };
   if (exceedsFrame("skill.update", request)) return tooLarge();
   return callDaemon(bridge, "skill.update", request);

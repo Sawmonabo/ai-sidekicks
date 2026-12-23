@@ -3,7 +3,7 @@ import type {
   SessionRestoreSkipReason,
   SessionRestoreStops,
 } from "@ai-sidekicks/contracts/session/restore";
-import { formatCount } from "#renderer/lib/wire/figures.js";
+import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 
 /** A preview's count and its path-by-path explanation. */
 export function previewWords(preview: SessionRestorePreviewResponse): {
@@ -98,11 +98,6 @@ export function stopWords(
     parts.push("can't be resumed");
   }
   return `${grouped ? "stops" : "Stops"} ${parts.join(" · ")}`;
-}
-
-/** A localized count with the regular singular or plural noun it qualifies. */
-export function quantity(value: number, name: string): string {
-  return `${formatCount(value)} ${name}${value === 1 ? "" : "s"}`;
 }
 
 /** Explanation beside a path the service left alone. */

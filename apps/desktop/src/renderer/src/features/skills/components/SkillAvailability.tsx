@@ -11,6 +11,7 @@ import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailu
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
+import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibility.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -92,6 +93,7 @@ export function SkillAvailability({
       {skill?.disabledInProvider.map((provider) => (
         <span key={provider}>Off in {providerNameOf(sections, provider)}</span>
       ))}
+      <ProjectVisibility exceptions={skill?.projectVisibility} />
       {skill?.loadErrors.map(({ provider, reason }) => (
         <span key={provider} className="meridian-skills-error">
           {providerNameOf(sections, provider)} · Didn't load · {reason}

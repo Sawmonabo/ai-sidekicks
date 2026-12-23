@@ -1,4 +1,4 @@
-import { useDeferredValue, useState } from "react";
+import { useCallback, useDeferredValue, useState } from "react";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -19,6 +19,9 @@ export function PluginsScreen(): React.JSX.Element {
   const [changes, setChanges] = useState<ReadonlyMap<ProviderId, number>>(() => new Map());
   const [receipt, setReceipt] = useState<string>();
   const search = useDeferredValue(query.trim().toLocaleLowerCase());
+  const refresh = useCallback((provider: ProviderId) => {
+    setChanges((current) => new Map(current).set(provider, (current.get(provider) ?? 0) + 1));
+  }, []);
   return (
     <section className="meridian-plugins" aria-label="Browse plugins">
       <header className="meridian-plugins__header">
@@ -52,12 +55,11 @@ export function PluginsScreen(): React.JSX.Element {
       {adding && (
         <AddMarketplace
           onCancel={() => setAdding(false)}
-          onAdded={(provider, name) => {
+          onSettled={(provider, name) => {
+            refresh(provider);
+            if (name === undefined) return;
             setAdding(false);
             setReceipt(`Added the marketplace ${name}`);
-            setChanges((current) =>
-              new Map(current).set(provider, (current.get(provider) ?? 0) + 1),
-            );
           }}
         />
       )}
@@ -77,6 +79,7 @@ export function PluginsScreen(): React.JSX.Element {
             name={name}
             search={search}
             revision={changes.get(provider) ?? 0}
+            onRefresh={refresh}
           />
         ))}
       </div>

@@ -7,7 +7,7 @@ import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { ProjectScope } from "#renderer/registries/screens/ProjectScope.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SkillListReading } from "#renderer/store/skills/hooks/useSkillListState.js";
@@ -85,9 +85,7 @@ export function SkillEditor({
         </button>
         <h1>{draft.name || (route.folder === "new" ? "New skill" : "Skills")}</h1>
         {editor.isDirty && (
-          <span className="meridian-skills-note">
-            {formatCount(changes.length)} unsaved {changes.length === 1 ? "change" : "changes"}
-          </span>
+          <span className="meridian-skills-note">{quantity(changes.length, "unsaved change")}</span>
         )}
         {!isReadOnly && (!unavailable || editor.isDirty) && (
           <>
@@ -138,7 +136,12 @@ export function SkillEditor({
         {editor.isStale && !editor.isSaving && (
           <CatalogFailure words="The folder changed on disk. Copy any edits to keep, then reopen it to see the changes." />
         )}
-        {editor.failure && !refusedFile && <CatalogFailure words={editor.failure.detail} />}
+        {editor.failure && !refusedFile && editor.failure.reason !== "folderChanged" && (
+          <CatalogFailure
+            words={editor.failure.detail}
+            retry={saveHeld ? undefined : editor.save}
+          />
+        )}
         {(!unavailable || editor.isDirty) && (
           <div className="meridian-skills-editor">
             {isReadOnly && (

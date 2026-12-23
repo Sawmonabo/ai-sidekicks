@@ -5,10 +5,9 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { refusedActCause, refusedActWords, refusalCause } from "#renderer/lib/code-words.js";
-import { formatWireString } from "#renderer/lib/wire/figures.js";
+import { formatWireString, quantity } from "#renderer/lib/wire/figures.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";

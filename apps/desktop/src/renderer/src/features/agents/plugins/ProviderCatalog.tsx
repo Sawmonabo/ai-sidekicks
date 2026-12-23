@@ -1,16 +1,22 @@
-import { memo, useCallback, useMemo } from "react";
-import type { PluginSection, PluginSummary } from "@ai-sidekicks/contracts/plugin";
+import { memo, useMemo, useState } from "react";
+import type {
+  PluginCatalogListResponse,
+  PluginSection,
+  PluginSummary,
+} from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
+import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { listedPlugins } from "./catalog.js";
+import { listedPlugins, type ListedPlugin, type PluginChangeReply } from "./catalog.js";
 import { PluginRefusal } from "./components/PluginRefusal.js";
 import { PluginRow } from "./PluginRow.js";
 import { usePluginList } from "./hooks/usePluginList.js";
@@ -28,7 +34,10 @@ interface ProviderCatalogProps {
   readonly name: string;
   readonly search: string;
   readonly revision: number;
+  readonly onRefresh: (provider: ProviderId) => void;
 }
+
+type CatalogReply = DaemonReply<PluginCatalogListResponse>;
 
 /** Keep earlier rows while typing. A failed catalog still leaves its installed plugins available. */
 export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> = memo(
@@ -37,32 +46,50 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     name,
     search,
     revision,
+    onRefresh,
   }: ProviderCatalogProps): React.JSX.Element {
     const bridge = usePlatformBridge();
     const clock = useClock();
     const announce = useAnnounce();
-    const readCatalog = useCallback(
-      (signal: AbortSignal) => readPluginCatalog(bridge, provider, signal),
-      [bridge, provider],
+    const { value: catalog } = useSubjectRead<
+      CatalogReply,
+      { reply: CatalogReply; revision: number } | undefined
+    >(
+      bridge,
+      provider,
+      (_key, signal) => readPluginCatalog(bridge, provider, signal),
+      { unsettled: () => undefined, settled: (reply) => ({ reply, revision }) },
+      revision,
     );
-    const { reply, retry } = useDaemonRead(readCatalog, revision);
-    const { state, read } = usePluginList(provider, (signal) =>
-      callDaemon(bridge, "plugin.installed.list", { provider }, { signal }),
+    const reply = catalog?.reply;
+    const refreshing = catalog?.revision !== revision;
+    const [marketplaceFailure, setMarketplaceFailure] = useState<ExtendedRefusal>();
+    const [installRevision, setInstallRevision] = useState(0);
+    const { state, read } = usePluginList(
+      structuralKey([provider, String(revision), String(installRevision)]),
+      (signal) => callDaemon(bridge, "plugin.installed.list", { provider }, { signal }),
     );
-    // Use a successful change at once while the terminal list is being refreshed.
+    // A failed refresh cannot undo a confirmed change or restore a stale catalog flag.
+    const [installed, setInstalled] = useState<PluginSummary[]>();
+    if (state.kind === "loaded" && state.value.plugins !== installed) {
+      setInstalled(state.value.plugins);
+    }
     const changes = useSubjectScopedState<ReadonlyMap<string, PluginSummary | undefined>>(
-      state,
+      installed ?? bridge,
       undefined,
       () => new Map(),
     );
+    const [failures, setFailures] = useState<
+      ReadonlyMap<string, { name: string; refusal: ExtendedRefusal }>
+    >(() => new Map());
     const rows = useMemo(
       () =>
         listedPlugins(
           reply?.status === "served" ? reply.value.plugins : [],
-          state.kind === "loaded" ? state.value.plugins : undefined,
+          installed,
           changes.value,
         ),
-      [reply, state, changes.value],
+      [reply, installed, changes.value],
     );
     const matches = rows.filter(
       (row) =>
@@ -72,31 +99,87 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
         ),
     );
     const refreshInstalled = (): void => read.refresh("user-request");
+    function dismiss(id: string): void {
+      setFailures((previous) => {
+        if (!previous.has(id)) return previous;
+        const next = new Map(previous);
+        next.delete(id);
+        return next;
+      });
+    }
+    function settle(plugin: ListedPlugin, result: PluginChangeReply): void {
+      // The provider may already have changed the terminal before an account refresh failed.
+      if (result.status === "refused") {
+        setFailures((previous) =>
+          new Map(previous).set(plugin.id, { name: plugin.displayName, refusal: result.refusal }),
+        );
+      } else {
+        dismiss(plugin.id);
+        if (result.value === undefined) announce(`Removed ${plugin.displayName}`, "polite");
+        else if (!plugin.installed) announce(`Installed ${plugin.displayName}`, "polite");
+        changes.settle()((previous) => new Map(previous).set(plugin.id, result.value));
+      }
+      // Only an inventory requested after this reply can decide whether to offer it again.
+      setInstallRevision((current) => current + 1);
+    }
     return (
       <section className="meridian-plugins__catalog" aria-label={name}>
-        <h2>{name}</h2>
-        {reply === undefined || state.kind === "not-loaded" ? (
+        <div className="meridian-plugins__line">
+          <h2>{name}</h2>
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-label={`Refresh ${name} catalog`}
+            disabled={refreshing || state.kind === "not-loaded"}
+            onClick={() => onRefresh(provider)}
+          >
+            Refresh catalog
+          </button>
+        </div>
+        {refreshing || state.kind === "not-loaded" ? (
           <LoadingNotice clock={clock} title={`Loading ${name} plugins…`} />
         ) : null}
-        {reply?.status === "refused" && <PluginRefusal refusal={reply.refusal} retry={retry} />}
+        {!refreshing && reply?.status === "refused" && (
+          <PluginRefusal refusal={reply.refusal} retry={() => onRefresh(provider)} />
+        )}
         {state.kind === "failed" && (
           <PluginRefusal refusal={state.refusal} retry={refreshInstalled} />
         )}
-        {reply?.status === "served" && (
+        {marketplaceFailure && (
+          <PluginRefusal
+            refusal={marketplaceFailure}
+            onDismiss={() => setMarketplaceFailure(undefined)}
+          />
+        )}
+        {!refreshing && reply?.status === "served" && (
           <MarketplaceList
             provider={provider}
             marketplaces={reply.value.marketplaces}
-            onRemoved={() => {
-              retry();
-              refreshInstalled();
+            onSettled={(failure) => {
+              setMarketplaceFailure(failure);
+              onRefresh(provider);
             }}
           />
         )}
-        {matches.length === 0 && reply?.status === "served" && state.kind === "loaded" && (
-          <p className="meridian-plugins__note">
-            {search ? "Nothing in this catalog matches." : "No plugins in this catalog."}
-          </p>
+        {Array.from(failures, ([id, failure]) =>
+          matches.some((plugin) => plugin.id === id) ? null : (
+            <div className="meridian-plugins__actions" key={id}>
+              <strong>{failure.name}</strong>
+              <PluginRefusal
+                refusal={failure.refusal}
+                onDismiss={state.kind === "loaded" ? () => dismiss(id) : undefined}
+              />
+            </div>
+          ),
         )}
+        {!refreshing &&
+          matches.length === 0 &&
+          reply?.status === "served" &&
+          state.kind === "loaded" && (
+            <p className="meridian-plugins__note">
+              {search ? "Nothing in this catalog matches." : "No plugins in this catalog."}
+            </p>
+          )}
         <StandingContent isOpening={!reply || state.kind === "not-loaded"}>
           {Object.entries(groups).map(([section, label]) => {
             const plugins = matches.filter((plugin) => plugin.section === section);
@@ -107,16 +190,12 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
                 <ul className="meridian-plugins__rows">
                   {plugins.map((plugin) => (
                     <PluginRow
-                      key={plugin.id}
+                      key={structuralKey([plugin.id, String(plugin.accountScoped)])}
                       plugin={plugin}
-                      onChanged={(result) => {
-                        if (result === undefined)
-                          announce(`Removed ${plugin.displayName}`, "polite");
-                        else if (!plugin.installed)
-                          announce(`Installed ${plugin.displayName}`, "polite");
-                        changes.publish((previous) => new Map(previous).set(plugin.id, result));
-                        refreshInstalled();
-                      }}
+                      failure={failures.get(plugin.id)?.refusal}
+                      checking={failures.has(plugin.id) && state.kind !== "loaded"}
+                      onDismiss={() => dismiss(plugin.id)}
+                      onSettled={(result) => settle(plugin, result)}
                     />
                   ))}
                 </ul>

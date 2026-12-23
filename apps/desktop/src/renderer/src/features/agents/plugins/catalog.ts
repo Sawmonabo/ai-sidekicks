@@ -4,7 +4,11 @@ import type {
   PluginSummary,
 } from "@ai-sidekicks/contracts/plugin";
 
-import { formatCount } from "#renderer/lib/wire/figures.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+
+/** A successful removal has no row. A refused change still warrants a fresh installed list. */
+export type PluginChangeReply = DaemonReply<PluginSummary | undefined>;
 
 /** A catalog entry or a plugin the terminal still has after it left the catalog. */
 export interface ListedPlugin extends PluginSummary {
@@ -24,32 +28,38 @@ export function listedPlugins(
     if (plugin) remaining.set(id, plugin);
     else remaining.delete(id);
   }
-  const rows: ListedPlugin[] = catalog.map((entry) => {
+  const rows = new Map<string, ListedPlugin>();
+  for (const entry of catalog) {
+    if (rows.has(entry.id)) continue;
     const current = remaining.get(entry.id);
     if (current) {
       remaining.delete(entry.id);
-      return { ...entry, ...current, description: current.description || entry.description };
+      rows.set(entry.id, {
+        ...current,
+        section: entry.section,
+        carries: entry.carries,
+        description: current.description || entry.description,
+      });
+    } else if (!entry.installed) {
+      rows.set(entry.id, entry);
+    } else {
+      const { loadError: _error, ...available } = entry;
+      rows.set(entry.id, { ...available, installed: false });
     }
-    const { loadError: _error, ...available } = entry;
-    return { ...available, installed: false };
-  });
-  for (const plugin of remaining.values()) rows.push({ ...plugin, section: "catalog" });
-  return rows;
+  }
+  for (const plugin of remaining.values()) rows.set(plugin.id, { ...plugin, section: "catalog" });
+  return [...rows.values()];
 }
 
 /** The counts a row carries even while closed. A provider may supply none. */
 export function carriedCounts({ carries }: ListedPlugin): string {
   if (!carries) return "";
   return [
-    quantity(carries.agents, "sidekick"),
-    quantity(carries.skills, "skill"),
-    quantity(carries.mcpServers, "tool server"),
-    quantity(carries.hooks, "hook"),
+    carries.agents && quantity(carries.agents, "sidekick"),
+    carries.skills && quantity(carries.skills, "skill"),
+    carries.mcpServers && quantity(carries.mcpServers, "tool server"),
+    carries.hooks && quantity(carries.hooks, "hook"),
   ]
     .filter(Boolean)
     .join(" · ");
-}
-
-function quantity(count: number, name: string): string {
-  return count === 0 ? "" : `${formatCount(count)} ${name}${count === 1 ? "" : "s"}`;
 }

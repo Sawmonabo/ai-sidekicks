@@ -1,8 +1,9 @@
 import type { SessionRestorePreviewResponse } from "@ai-sidekicks/contracts/session/restore";
 import type { RestoreReading } from "#renderer/lib/restore.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { AnnouncedLine } from "../AnnouncedLine/AnnouncedLine.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
-import { previewWords, quantity, stopWords } from "./preview.js";
+import { previewWords, stopWords } from "./preview.js";
 import "./RestorePrompt.css";
 
 /** The owner supplies the current reading and answers only that specific question. */

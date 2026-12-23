@@ -6,7 +6,7 @@ import type {
 } from "@ai-sidekicks/contracts/run/control";
 import { RUN_STATE_EVENT_STREAM } from "#shared/daemon/streams.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";

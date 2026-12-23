@@ -5,9 +5,11 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 export function PluginRefusal({
   refusal,
   retry,
+  onDismiss,
 }: {
   readonly refusal: ExtendedRefusal;
   readonly retry?: () => void;
+  readonly onDismiss?: (() => void) | undefined;
 }): React.JSX.Element {
   return (
     <InlineRefusal
@@ -15,6 +17,13 @@ export function PluginRefusal({
       detail={refusal.providerFailureDetail ?? refusal.detail}
       providerFailureDetail={refusal.providerFailureDetail}
       onTryAgain={retry}
+      action={
+        onDismiss && (
+          <button type="button" className="meridian-clickable-word" onClick={onDismiss}>
+            Dismiss
+          </button>
+        )
+      }
       attempt={refusal}
     />
   );

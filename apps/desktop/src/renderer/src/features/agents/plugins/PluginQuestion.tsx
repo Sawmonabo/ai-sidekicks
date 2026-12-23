@@ -4,11 +4,10 @@ import type { PluginOption, PluginSummary } from "@ai-sidekicks/contracts/plugin
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
-import { PluginRefusal } from "./components/PluginRefusal.js";
+import type { PluginChangeReply } from "./catalog.js";
 
 const verbs = {
   install: { confirm: "Install", busy: "Installing…" },
@@ -23,16 +22,18 @@ export type PluginChange = keyof typeof verbs;
 export function PluginQuestion({
   plugin,
   change,
+  checking,
   options,
   onCancel,
-  onChanged,
+  onSettled,
   children,
 }: {
   readonly plugin: PluginSummary;
   readonly change: PluginChange;
+  readonly checking: boolean;
   readonly options: readonly PluginOption[] | undefined;
   readonly onCancel: () => void;
-  readonly onChanged: (result: PluginSummary | undefined) => void;
+  readonly onSettled: (reply: PluginChangeReply) => void;
   readonly children: ReactNode;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
@@ -40,16 +41,14 @@ export function PluginQuestion({
   const name = useProviderName(provider);
   const fields = useRef(new Map<string, HTMLInputElement>());
   const [pending, setPending] = useState(false);
-  const [failure, setFailure] = useState<ExtendedRefusal>();
   const confirmation = useInlineConfirm(() => {
     if (!pending) onCancel();
   });
 
   async function submit(form: HTMLFormElement): Promise<void> {
-    if (pending || options === undefined) return;
+    if (pending || checking || options === undefined) return;
     const values = enteredOptions(fields.current, options);
     setPending(true);
-    setFailure(undefined);
     const result =
       change === "remove"
         ? await callDaemon(bridge, "plugin.uninstall", { provider, id })
@@ -62,21 +61,26 @@ export function PluginQuestion({
             });
     setPending(false);
     if (result.status === "refused") {
-      setFailure(result.refusal);
+      onSettled(result);
       return;
     }
     form.reset();
-    onChanged(
-      "plugin" in result.value ? result.value.plugin : change === "remove" ? undefined : plugin,
-    );
+    onSettled({
+      status: "served",
+      value:
+        "plugin" in result.value ? result.value.plugin : change === "remove" ? undefined : plugin,
+    });
   }
 
   const question =
     change === "install"
       ? "This plugin can run commands on this computer. Install only plugins you trust."
       : change === "remove"
-        ? `Remove ${displayName}? This removes it from the terminal and ${name}'s sessions.`
+        ? `Remove ${displayName}?`
         : `Options for ${displayName}`;
+  const impact = plugin.accountScoped
+    ? `This changes ${name} in the terminal and on the signed-in account. Other accounts keep their own plugins.`
+    : `This changes ${name} in the terminal and on all its accounts in Sidekicks.`;
   return (
     <div {...confirmation} className="meridian-plugins__panel">
       <form
@@ -88,12 +92,10 @@ export function PluginQuestion({
           void submit(event.currentTarget);
         }}
       >
-        <AnnouncedLine element="div" words={question} politeness="polite" />
-        {change === "install" && (
-          <span className="meridian-plugins__note">
-            Installs for {name} in the terminal and in Sidekicks.
-          </span>
-        )}
+        <AnnouncedLine element="div" words={`${question} ${impact}`} politeness="polite">
+          {question}
+          <div className="meridian-plugins__note">{impact}</div>
+        </AnnouncedLine>
         {children}
         {options?.map((option) => (
           <label key={option.key} className="meridian-form__field">
@@ -125,7 +127,6 @@ export function PluginQuestion({
             />
           </label>
         ))}
-        {failure && <PluginRefusal refusal={failure} />}
         <div className="meridian-plugins__actions">
           <button
             className="meridian-clickable-word"
@@ -139,7 +140,7 @@ export function PluginQuestion({
             <button
               type="submit"
               className={`meridian-action-button meridian-action-button--compact meridian-action-button--raised${change === "remove" ? " meridian-action-button--destructive" : ""}`}
-              disabled={pending}
+              disabled={pending || checking}
             >
               {pending ? verbs[change].busy : verbs[change].confirm}
             </button>

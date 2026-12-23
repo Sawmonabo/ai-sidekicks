@@ -4,7 +4,6 @@ import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { WorkflowToolBinding } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { quantity } from "#renderer/components/RestorePrompt/preview.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { bindingOf, mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
@@ -20,6 +19,7 @@ import {
 } from "#renderer/lib/mcp/tool-setting-words.js";
 import { placedPath } from "#renderer/lib/place.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
 import { useMcpAccounts } from "#renderer/services/daemon/hooks/useMcpAccounts.js";
 import { missingSourceCount } from "#renderer/services/daemon/mcp/inventory.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";

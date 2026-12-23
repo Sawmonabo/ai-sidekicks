@@ -9,7 +9,7 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
-import { formatCount, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
+import { formatCount, quantity, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
 import { skillRoute } from "#renderer/routing/readers.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -21,7 +21,7 @@ import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationK
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { SkillAvailability } from "../components/SkillAvailability.js";
 import { SkillIcon } from "../components/SkillIcon.js";
-import { compareNames, fileCount, folderLabel } from "../folder.js";
+import { compareNames, folderLabel } from "../folder.js";
 import { MissingFolder } from "./MissingFolder.js";
 
 /** All live folders, then the records that lost theirs. Search never changes availability. */
@@ -142,7 +142,7 @@ export function SkillLibrary(props: {
         ) : (
           <StandingContent>
             <p className="meridian-skills-caption">
-              {formatCount(state.skills.length)} {count === 1 ? "folder" : "folders"} · Sidekicks,{" "}
+              {quantity(state.skills.length, "folder")} · Sidekicks,{" "}
               {sections.map((section) => section.name).join(", ")} and plugins
             </p>
             <p className="meridian-skills-note">
@@ -195,8 +195,20 @@ function SkillRow({
     () => skill.availability,
   );
   const [isPending, setPending] = useState(false);
-  const [failure, setFailure] = useState<string>();
+  const [failure, setFailure] = useState<{
+    readonly detail: string;
+    readonly choice: SkillProviderAvailability;
+  }>();
+  const canRetry =
+    failure !== undefined &&
+    skill.origin !== "plugin" &&
+    availability.some(
+      (choice) =>
+        choice.provider === failure.choice.provider &&
+        choice.available !== failure.choice.available,
+    );
   async function toggle(choice: SkillProviderAvailability): Promise<void> {
+    if (isPending || skill.origin === "plugin") return;
     setPending(true);
     setFailure(undefined);
     const reply = await callDaemon(bridge, "skill.availability.update", {
@@ -204,7 +216,7 @@ function SkillRow({
       ...choice,
     });
     setPending(false);
-    if (reply.status === "refused") setFailure(reply.refusal.detail);
+    if (reply.status === "refused") setFailure({ detail: reply.refusal.detail, choice });
     else publish(reply.value.availability);
   }
   return (
@@ -218,7 +230,7 @@ function SkillRow({
           </span>
           {skill.description && <span>{skill.description}</span>}
           <span className="meridian-skills-note">
-            <code>{folderLabel(skill)}</code> · {fileCount(skill.files.length)}
+            <code>{folderLabel(skill)}</code> · {quantity(skill.files.length, "file")}
           </span>
         </button>
         <SkillAvailability
@@ -231,7 +243,12 @@ function SkillRow({
             void toggle(choice);
           }}
         />
-        {failure !== undefined && <CatalogFailure words={failure} />}
+        {failure && (
+          <CatalogFailure
+            words={failure.detail}
+            retry={canRetry ? () => void toggle(failure.choice) : undefined}
+          />
+        )}
       </div>
       <Glyph name="chevron-right" />
     </li>

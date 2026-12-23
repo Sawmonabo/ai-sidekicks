@@ -6,6 +6,7 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { PluginChangeReply } from "./catalog.js";
 import { PluginRefusal } from "./components/PluginRefusal.js";
 import { PluginDetails } from "./PluginDetails.js";
 import { PluginQuestion, type PluginChange } from "./PluginQuestion.js";
@@ -15,14 +16,16 @@ export function PluginPanel({
   plugin,
   expanded,
   change,
+  checking,
   onCancel,
-  onChanged,
+  onSettled,
 }: {
   readonly plugin: PluginSummary;
   readonly expanded: boolean;
   readonly change: PluginChange | undefined;
+  readonly checking: boolean;
   readonly onCancel: () => void;
-  readonly onChanged: (result: PluginSummary | undefined) => void;
+  readonly onSettled: (reply: PluginChangeReply) => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
@@ -48,6 +51,7 @@ export function PluginPanel({
           key={change}
           plugin={plugin}
           change={change}
+          checking={checking}
           options={
             fields
               ? fields.reply?.status === "served"
@@ -56,7 +60,7 @@ export function PluginPanel({
               : []
           }
           onCancel={onCancel}
-          onChanged={onChanged}
+          onSettled={onSettled}
         >
           {fields &&
             (fields.reply === undefined ? (

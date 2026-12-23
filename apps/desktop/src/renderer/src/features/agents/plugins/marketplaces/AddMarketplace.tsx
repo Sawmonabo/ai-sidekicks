@@ -13,10 +13,10 @@ import { PluginRefusal } from "../components/PluginRefusal.js";
 
 /** Repository text and a folder token are separate choices. Only main can supply a folder path. */
 export function AddMarketplace({
-  onAdded,
+  onSettled,
   onCancel,
 }: {
-  readonly onAdded: (provider: ProviderId, name: string) => void;
+  readonly onSettled: (provider: ProviderId, name: string | undefined) => void;
   readonly onCancel: () => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
@@ -56,15 +56,16 @@ export function AddMarketplace({
         : { kind: "repository", address: takeWriteOnlyValue(address.current).trim() },
     });
     setPending(false);
-    if (reply.status === "refused") {
-      setFailure(reply.refusal);
-      return;
-    }
-    onAdded(provider, reply.value.name);
+    if (reply.status === "refused") setFailure(reply.refusal);
+    onSettled(provider, reply.status === "served" ? reply.value.name : undefined);
   }
 
   return (
     <div {...confirmation} className="meridian-plugins__marketplace">
+      <p className="meridian-plugins__note">
+        This adds the marketplace to the provider in the terminal and on all its accounts in
+        Sidekicks.
+      </p>
       <form
         className="meridian-plugins__actions"
         aria-label="Add a marketplace"

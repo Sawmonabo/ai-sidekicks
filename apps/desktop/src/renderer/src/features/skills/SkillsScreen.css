@@ -171,7 +171,7 @@
   content: "";
 }
 
-.meridian-skills-row .meridian-skills-choice {
+.meridian-skills-row button:not(.meridian-skills-open) {
   position: relative;
 }
 .meridian-skills-open {
