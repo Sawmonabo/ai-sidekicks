@@ -21,7 +21,7 @@
 .meridian-nothing__skeleton-bar {
   block-size: 0.75rem;
   border-radius: var(--meridian-radius-sm);
-  background: var(--meridian-surface-sunken);
+  background: var(--meridian-skeleton-fill, var(--meridian-surface-sunken));
   animation: meridian-skeleton-pulse 1100ms var(--meridian-ease-settle) infinite alternate;
 }
 

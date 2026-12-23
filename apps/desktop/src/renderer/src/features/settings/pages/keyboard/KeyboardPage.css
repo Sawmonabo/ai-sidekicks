@@ -1,12 +1,21 @@
 .meridian-keymap__filter {
-  max-inline-size: 40ch;
+  flex: 1 1 30ch;
+  min-inline-size: 0;
+}
+
+.meridian-keymap__toolbar {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-3) var(--meridian-space-5);
 }
 
 .meridian-keymap__instructions {
+  --meridian-settings-description-measure: 84ch;
   display: flex;
+  flex: 2 1 48ch;
   flex-direction: column;
-  gap: var(--meridian-space-5);
-  max-inline-size: 62ch;
+  gap: var(--meridian-space-1);
 }
 
 .meridian-keymap__note {
@@ -34,6 +43,7 @@
   border-block-start: 1px solid var(--meridian-edge);
   border-radius: var(--meridian-radius-md);
   overflow-wrap: anywhere;
+  transition: background var(--meridian-motion-quick) var(--meridian-ease-settle);
 }
 
 .meridian-keymap__row:is(:hover, :focus-within) {
@@ -60,7 +70,8 @@
 }
 
 .meridian-keymap__text {
-  flex: 1 1 22ch;
+  --meridian-settings-description-measure: none;
+  flex: 1 1 18ch;
   min-inline-size: 0;
 }
 
@@ -71,8 +82,10 @@
 }
 
 .meridian-keymap__keys {
+  flex: 0 1 clamp(12rem, 44%, 22rem);
   margin-inline-start: auto;
   justify-content: flex-end;
+  min-block-size: var(--meridian-space-6);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
 }
@@ -81,11 +94,24 @@
   gap: var(--meridian-space-1);
 }
 
-/* Reserve the buttons' space so revealing them never moves a key or wraps the row. */
+/* Let the keycaps yield just enough room for this row's actions. Keep them reachable by Tab. */
 @media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  .meridian-keymap__controls {
+    interpolate-size: allow-keywords;
+    inline-size: max-content;
+    max-inline-size: 100%;
+    flex-wrap: nowrap;
+    overflow: clip;
+    overflow-clip-margin: var(--meridian-space-1);
+    transition:
+      inline-size var(--meridian-motion-quick) var(--meridian-ease-settle),
+      opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
+  }
+
   :root:not([data-screen-reader-mode])
     .meridian-keymap__row:not(:hover, :focus-within)
     .meridian-keymap__controls {
+    inline-size: 0;
     opacity: 0;
     pointer-events: none;
   }
@@ -93,6 +119,8 @@
 
 .meridian-keymap__record,
 .meridian-keymap__reset {
+  flex: none;
+  white-space: nowrap;
   border-radius: var(--meridian-radius-md);
   font-size: var(--meridian-text-12);
   line-height: 1.2;

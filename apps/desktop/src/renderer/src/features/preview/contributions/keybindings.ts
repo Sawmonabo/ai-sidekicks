@@ -25,6 +25,8 @@ export function registerPreviewKeys(registry: CommandContributionRegistry): void
       {
         id: INSPECT_COMMAND_ID,
         title: "Inspect",
+        description:
+          "Opens or closes the previewed page's developer tools, inside Preview, while the focus is in Preview.",
         group: PANE_LAYOUT_COMMAND_GROUP,
         when,
         run: () => {

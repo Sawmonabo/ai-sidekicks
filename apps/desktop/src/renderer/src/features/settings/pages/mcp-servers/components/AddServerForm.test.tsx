@@ -19,6 +19,7 @@ import { withDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { collectSentDiagnostics } from "#test/helpers/sent-diagnostics.js";
 import { settle } from "#test/helpers/settle.js";
+import { SettingsToolInventory } from "#renderer/features/settings/components/SettingsToolInventory.js";
 import { McpServersMount } from "../McpServersMount.js";
 
 afterEach(() => {
@@ -81,7 +82,9 @@ describe("AddServerForm", () => {
       const { container } = render(
         <FixtureBridgeProvider fixture={{ ...fixture, bridge: under.bridge }}>
           <LiveAnnouncerProvider>
-            <McpServersMount />
+            <SettingsToolInventory visible>
+              <McpServersMount />
+            </SettingsToolInventory>
           </LiveAnnouncerProvider>
         </FixtureBridgeProvider>,
       );

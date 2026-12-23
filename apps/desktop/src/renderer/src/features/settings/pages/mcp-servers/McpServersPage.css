@@ -1,6 +1,7 @@
 /* The list and the selected server side by side, the selected one taking the wider share; a
    pane too narrow for both stacks them. */
 .meridian-mcp {
+  --meridian-skeleton-fill: var(--meridian-edge);
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
@@ -262,6 +263,10 @@
 .meridian-mcp__check button:disabled {
   color: var(--meridian-text-muted);
   background: var(--meridian-surface-sunken);
+}
+
+.meridian-mcp__add-actions {
+  margin-inline-start: auto;
 }
 
 .meridian-mcp__add-actions,

@@ -197,7 +197,7 @@
   flex: none;
   inline-size: 100%;
   gap: var(--meridian-space-3);
-  /* Room for the label and its note beside a choice. Split views use the full pane. */
+  /* Keep simple preferences readable. Tables and split views use the whole pane. */
   max-inline-size: calc(56ch + 32ch + var(--meridian-space-4));
 }
 
@@ -206,7 +206,11 @@
   min-inline-size: calc(22ch + 16ch + var(--meridian-space-4));
 }
 
-.meridian-settings__page[data-page="mcp-servers"] {
+.meridian-settings__page:is(
+  [data-page="providers"],
+  [data-page="keyboard"],
+  [data-page="mcp-servers"]
+) {
   max-inline-size: none;
 }
 

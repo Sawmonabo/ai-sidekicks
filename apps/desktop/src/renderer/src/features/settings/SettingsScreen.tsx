@@ -34,6 +34,7 @@ import { useSettingsSearch } from "./hooks/useSettingsSearch.js";
 import { SettingsSearchField } from "./components/SettingsSearchField.js";
 import { SettingsPageList } from "./components/SettingsPageList.js";
 import { SettingsSearchResults } from "./components/SettingsSearchResults.js";
+import { SettingsToolInventory } from "./components/SettingsToolInventory.js";
 import { SettingsPane } from "./components/SettingsPane.js";
 
 /** Props for {@link SettingsScreen}. */
@@ -202,20 +203,24 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
         />
       </div>
       <div ref={setPagePane} className="meridian-settings__pane" hidden={!isShowingPage}>
-        {isShowingPage ? (
-          <div className="meridian-settings__page-scroll" ref={pageScrollbar} key={currentPageId}>
-            <SettingsPane
-              pageId={currentPageId}
-              attempted={visiblePage}
-              context={pageContext}
-              pages={pages}
-              hitOrdinal={hitOrdinal}
-              pendingSearchHit={pendingSearchHit}
-              isPageBodyDrawn={context.hasServiceAnswered}
-              onShowPageList={isOneAtATime ? showPageList : undefined}
-            />
-          </div>
-        ) : null}
+        <SettingsToolInventory
+          visible={currentPageId === "mcp-servers" && context.hasServiceAnswered}
+        >
+          {isShowingPage ? (
+            <div className="meridian-settings__page-scroll" ref={pageScrollbar} key={currentPageId}>
+              <SettingsPane
+                pageId={currentPageId}
+                attempted={visiblePage}
+                context={pageContext}
+                pages={pages}
+                hitOrdinal={hitOrdinal}
+                pendingSearchHit={pendingSearchHit}
+                isPageBodyDrawn={context.hasServiceAnswered}
+                onShowPageList={isOneAtATime ? showPageList : undefined}
+              />
+            </div>
+          ) : null}
+        </SettingsToolInventory>
       </div>
     </section>
   );

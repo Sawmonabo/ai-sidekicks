@@ -25,12 +25,10 @@ export function CommandRow({
   section,
   reading,
   isStopped,
-  children,
 }: {
   readonly section: ProviderSection;
   readonly reading: ProviderPlaceReading;
   readonly isStopped: boolean;
-  readonly children: ReactNode;
 }): ReactNode {
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
@@ -149,30 +147,31 @@ export function CommandRow({
       }}
     />
   );
+  const installLabel =
+    place === undefined
+      ? "Install"
+      : place === "windows"
+        ? "Install on Windows"
+        : `Install in ${place.distro}`;
   const action = isInstalling ? (
-    <>
-      <span>Installing {name}…</span>
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        disabled={operation !== undefined}
-        onClick={() => void run("cancel")}
-      >
-        Cancel
-      </button>
-    </>
+    <button
+      type="button"
+      className="meridian-settings-page__action meridian-action-button"
+      disabled={operation !== undefined}
+      onClick={() => void run("cancel")}
+    >
+      Cancel
+    </button>
   ) : installation?.state === "notInstalled" && !isChecking ? (
     <button
       type="button"
       className="meridian-settings-page__action meridian-action-button"
       disabled={isBusy || changed}
+      aria-label={installLabel}
+      title={installLabel}
       onClick={() => void run("install")}
     >
-      {place === undefined
-        ? "Install"
-        : place === "windows"
-          ? "Install on Windows"
-          : `Install in ${place.distro}`}
+      Install
     </button>
   ) : installed ? (
     <button
@@ -185,63 +184,54 @@ export function CommandRow({
       {isUpdating ? "Updating…" : "Update"}
     </button>
   ) : null;
+  const settled = !isInstalling && !isUpdating;
+  const updateResult = settled && showUpdate ? lastUpdate : undefined;
+  const updateSucceeded = updateResult?.state === "updated" || updateResult?.state === "current";
+  const outcome =
+    settled && !installed && install.frame?.state === "failed" ? (
+      <InstallationOutcome name={name} result={install.frame} isReplay={install.isReplay} />
+    ) : updateResult ? (
+      <InstallationOutcome name={name} result={updateResult} isReplay={update.isReplay} />
+    ) : null;
   return (
     <div className="meridian-provider-command__place">
-      {place === undefined ? (
-        <div className="meridian-provider-command__summary">
-          {children}
+      <div className="meridian-provider-command__controls">
+        <span className="meridian-provider-command__name">{label || "Command"}</span>
+        {path}
+        <div className="meridian-provider-command__version">
+          {isInstalling ? (
+            <span>Installing {name}…</span>
+          ) : (
+            <span>
+              {version ? (
+                <WireFigure {...version} />
+              ) : (
+                !checking && installationWords(installation?.state)
+              )}
+              {isStopped && checkedAt !== null && (
+                <>
+                  {" · checked "}
+                  <WireFigure
+                    value={formatDate(checkedAt, locale, "monthDay")}
+                    hoverLabel={formatZonedDateTime(checkedAt, locale)}
+                  />
+                </>
+              )}
+            </span>
+          )}
+          {installed && installation.latestVersion !== undefined && (
+            <span className="meridian-settings-provider__attention">
+              Update available · <WireFigure value={installation.latestVersion} />
+            </span>
+          )}
+          {updateSucceeded && outcome}
+        </div>
+        <div className="meridian-provider-command__actions">
+          {check}
           {action}
         </div>
-      ) : (
-        <div className="meridian-provider-command__controls">
-          <span className="meridian-provider-command__name">{label}</span>
-          {path}
-          <span>
-            {version ? (
-              <WireFigure {...version} />
-            ) : (
-              !checking && installationWords(installation?.state)
-            )}
-            {isStopped && checkedAt !== null && (
-              <>
-                {" · checked "}
-                <WireFigure
-                  value={formatDate(checkedAt, locale, "monthDay")}
-                  hoverLabel={formatZonedDateTime(checkedAt, locale)}
-                />
-              </>
-            )}
-          </span>
-          <div className="meridian-provider-command__actions">
-            {check}
-            {action}
-          </div>
-        </div>
-      )}
-      {installed && installation.latestVersion !== undefined && (
-        <span className="meridian-settings-provider__attention">
-          Update available · <WireFigure value={installation.latestVersion} />
-        </span>
-      )}
-      {!isInstalling &&
-        !isUpdating &&
-        (!installed && install.frame?.state === "failed" ? (
-          <InstallationOutcome name={name} result={install.frame} isReplay={install.isReplay} />
-        ) : showUpdate && lastUpdate ? (
-          <InstallationOutcome name={name} result={lastUpdate} isReplay={update.isReplay} />
-        ) : null)}
-      {place === undefined && !unavailable && (
-        <div className="meridian-provider-command__controls meridian-provider-command__path">
-          <div className="meridian-provider-command__label">
-            <h4>Command</h4>
-            <p className="meridian-settings-page__row-description">
-              Where this provider’s command lives. It is checked again when the path changes.
-            </p>
-          </div>
-          {path}
-          {check}
-        </div>
-      )}
+      </div>
+      {!updateSucceeded && outcome}
       {confirmed && installed && (
         <AnnouncedLine
           element="p"

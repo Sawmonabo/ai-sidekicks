@@ -1,11 +1,10 @@
 import type { ProviderReadiness } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ReactNode } from "react";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { commandVersion, type installationState, installationWords } from "../command/place.js";
+import { type installationState, installationWords } from "../command/place.js";
 
 /** A working command does not establish a login. Each place reports its own version. */
 export function ReadinessRow({
@@ -20,11 +19,6 @@ export function ReadinessRow({
   readonly state: ReturnType<typeof installationState>;
 }): ReactNode {
   const clockLocale = useClockLocale();
-  const first = section.places[0];
-  const installation =
-    first.place === undefined && first.installation?.state === "installed"
-      ? first.installation
-      : undefined;
   const status =
     readiness === undefined
       ? "Sign-in status unavailable"
@@ -34,16 +28,14 @@ export function ReadinessRow({
           : "No account added"
         : PROVIDER_READINESS_STATE_WORDS[readiness.state](section.name);
   return (
-    <p className="meridian-settings-page__row-description meridian-settings-provider__identity">
-      {section.name}
-      {installation !== undefined && (
-        <>
-          {" "}
-          <WireFigure {...commandVersion(installation)} />
-        </>
-      )}
-      {" · "}
-      {installationWords(state)}
+    <div className="meridian-settings-provider__identity">
+      <h3 className="meridian-settings-provider__title">{section.name}</h3>
+      <span
+        className="meridian-settings-provider__installation"
+        data-installed={state === "installed"}
+      >
+        {installationWords(state)}
+      </span>
       {" · "}
       <span
         className={
@@ -60,6 +52,6 @@ export function ReadinessRow({
         {status}
       </span>
       {state === "installed" && !section.availableForNewSessions && " · Off for new sessions"}
-    </p>
+    </div>
   );
 }

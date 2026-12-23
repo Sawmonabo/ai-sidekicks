@@ -124,26 +124,28 @@ export function KeyboardPage(): ReactNode {
   return (
     <div className="meridian-settings-page">
       <section className="meridian-settings-page__block" aria-label={CHORDS_HEADING}>
-        <div
-          className="meridian-keymap__filter"
-          {...settingsControlAnchor(KEYBOARD_CONTROLS.shortcutSearch)}
-        >
-          <SettingsSearchField
-            label={KEYBOARD_CONTROLS.shortcutSearch.label}
-            query={query}
-            onQueryChange={setQuery}
-          />
-        </div>
-        <div className="meridian-keymap__instructions">
-          <p className="meridian-settings-page__row-description">
-            Press Rebind on a row and then the chord to use. Escape leaves the chord alone, and
-            Backspace or Delete leaves that act with no chord at all. The rest of the keyboard stops
-            answering while a chord is being recorded.
-          </p>
-          <p className="meridian-settings-page__row-description">
-            In the terminal, keys with {mac ? "⌘" : "Ctrl+Shift"} act here. Everything else goes to
-            the program.
-          </p>
+        <div className="meridian-keymap__toolbar">
+          <div
+            className="meridian-keymap__filter"
+            {...settingsControlAnchor(KEYBOARD_CONTROLS.shortcutSearch)}
+          >
+            <SettingsSearchField
+              label={KEYBOARD_CONTROLS.shortcutSearch.label}
+              query={query}
+              onQueryChange={setQuery}
+            />
+          </div>
+          <div className="meridian-keymap__instructions">
+            <p className="meridian-settings-page__row-description">
+              Press Rebind on a row and then the chord to use. Escape leaves the chord alone, and
+              Backspace or Delete leaves that act with no chord at all. The rest of the keyboard
+              stops answering while a chord is being recorded.
+            </p>
+            <p className="meridian-settings-page__row-description">
+              In the terminal, keys with {mac ? "⌘" : "Ctrl+Shift"} act here. Everything else goes
+              to the program.
+            </p>
+          </div>
         </div>
         {rows.length > 0 && visibleRows.length === 0 ? (
           <p className="meridian-keymap__empty">No shortcut matches that.</p>

@@ -1,6 +1,10 @@
 /* Keep each provider's identity, account actions and settings together at every pane width. */
 .meridian-settings-provider {
   container: provider / inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--meridian-space-6);
+  --meridian-settings-action-height: var(--meridian-space-6);
   min-inline-size: 0;
   padding: var(--meridian-space-4);
   border: 1px solid var(--meridian-edge);
@@ -9,23 +13,42 @@
   overflow-wrap: anywhere;
 }
 
-.meridian-settings-provider__title {
+.meridian-settings-provider__identity {
   display: flex;
   align-items: center;
-  gap: var(--meridian-space-2);
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-settings-provider__title {
   margin: 0;
-  padding-block-end: var(--meridian-space-2);
   color: var(--meridian-text);
   font-size: var(--meridian-text-lg);
   font-weight: 600;
 }
 
-.meridian-settings-provider__title svg {
-  color: var(--meridian-accent-text);
+.meridian-settings-provider__installation {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  margin-inline-start: var(--meridian-space-1);
 }
 
-.meridian-settings-provider__identity {
-  flex: 1 1 24ch;
+.meridian-settings-provider__installation[data-installed="true"]::before {
+  content: "";
+  inline-size: var(--meridian-space-2);
+  block-size: var(--meridian-space-2);
+  border-radius: 50%;
+  background: var(--meridian-accent);
+}
+
+.meridian-settings-provider__accounts {
+  min-inline-size: 0;
+  flex: 1 1 26rem;
+  border-block-start: 1px solid var(--meridian-edge);
+  padding-block-start: var(--meridian-space-3);
 }
 
 .meridian-settings-provider__attention {
@@ -33,13 +56,9 @@
 }
 
 .meridian-settings-provider__empty {
-  margin: var(--meridian-space-3) 0 0;
-  padding: var(--meridian-space-4);
-  border: 1px dashed var(--meridian-edge-strong);
-  border-radius: var(--meridian-radius-md);
+  margin: var(--meridian-space-2) 0 0;
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
-  text-align: center;
 }
 
 .meridian-accounts__registration {

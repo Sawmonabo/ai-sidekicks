@@ -1,15 +1,6 @@
-// The MCP servers page over this window's bridge. Its inventory read and its changes go
-// through `callDaemon`, so each reply is parsed against the method's registered shape, and its
-// live-status signal is the governance stream, opened before the first read and opened again when
-// it ends, with a read after each re-open for what the gap hid. The running sessions are named
-// from the window's session list feed, which the sessions list shares, and the projects a
-// server's switches apply in come from the window's project feed.
-
 import { useMemo, type ReactNode } from "react";
 
-import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { inventoryCallsOver } from "#renderer/services/daemon/mcp/methods.js";
-import { unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useSettingsProjects } from "../../hooks/useSettingsProjects.js";
@@ -18,7 +9,6 @@ import { McpServersPage, type McpServerOperations } from "./McpServersPage.js";
 /** The MCP servers page, its verbs answered by the daemon this window's bridge reaches. */
 export function McpServersMount(): ReactNode {
   const bridge = usePlatformBridge();
-  // Held per bridge: the page restarts its inventory read when the operations change.
   const operations = useMemo(() => mcpServerOperationsOver(bridge), [bridge]);
   const { projects, sessionDirectory } = useSettingsProjects(bridge);
   return (
@@ -38,7 +28,6 @@ export function McpServersMount(): ReactNode {
  */
 function mcpServerOperationsOver(bridge: PlatformBridge): McpServerOperations {
   return {
-    ...inventoryCallsOver(bridge),
     sendEnabled: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "mcp.server.enabled.update", request)),
     sendToolOverride: async (request) =>

@@ -33,8 +33,6 @@ import { AccountActions } from "./components/Account/AccountActions.js";
 import { RemoveAccount, RemovedAccountFailure } from "./components/Account/RemoveAccount.js";
 import { ProviderUsage } from "./components/ProviderUsage.js";
 import { readinessForProvider } from "./quota-rows.js";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import {
   signInTargetKey,
   startProviderSignIn,
@@ -47,7 +45,6 @@ import {
 } from "./sign-in/flow.js";
 import { AccountDefaultControl } from "./components/Account/AccountDefaultControl.js";
 import { useAccountDefaultMove } from "./hooks/useAccountDefaultMove.js";
-import { ProviderImport } from "./import/ProviderImport.js";
 import { ProviderSignInCard } from "./components/ProviderSignInCard.js";
 import { ProviderSignInFlowTracker, runningSignInKey } from "./sign-in/tracker.js";
 import { TokenRegistrationForm } from "./components/Token/TokenRegistrationForm.js";
@@ -341,8 +338,7 @@ export function ProvidersPage(props: {
           places.some(({ place }) => typeof place === "object"),
         ) && (
           <p className="meridian-settings-page__aside">
-            The Windows app and the Linux app in WSL keep separate accounts. Sign in here to use
-            your account on Windows.
+            Windows and the Linux app in WSL have separate sign-ins.
           </p>
         )}
       {providerSections.map((section) => {
@@ -356,44 +352,41 @@ export function ProvidersPage(props: {
             aria-label={name}
             data-provider={provider}
           >
-            <h3 className="meridian-settings-provider__title">
-              <Glyph name="star" size={GLYPH_SIZE_CHROME} />
-              {name}
-            </h3>
             <ProviderCommands section={section} accounts={accounts} readiness={readiness} />
-            <ProviderImport provider={provider} />
-            <h4 className="meridian-settings-page__section-head">Accounts</h4>
-            <ProviderUsage
-              section={section}
-              accounts={accounts}
-              registry={registry}
-              selected={selected}
-              renderAccountControls={renderAccountControls}
-              onSelect={chooseAccount}
-            />
-            <div
-              role="group"
-              className="meridian-accounts__registration"
-              aria-label="Register an account"
-              {...settingsControlAnchor({ id: providerAccountControlId(provider), label: name })}
-            >
-              {renderSignIn({ provider }, accounts.length > 0 ? "Add account" : "Sign in")}
-              <TokenRegistrationForm
-                register={operations.register}
-                provider={provider}
-                accounts={registry.accounts}
-                secretsPlace={registry.secretsPlace}
+            <div className="meridian-settings-provider__accounts">
+              <h4 className="meridian-settings-page__section-head">Accounts</h4>
+              <ProviderUsage
+                section={section}
+                accounts={accounts}
+                registry={registry}
+                selected={selected}
+                renderAccountControls={renderAccountControls}
+                onSelect={chooseAccount}
               />
-              {destination?.provider === provider &&
-                destination.accountId !== undefined &&
-                accountTarget === undefined && (
-                  <AnnouncedLine
-                    element="p"
-                    className="meridian-settings-page__aside"
-                    words={`The account selected for this session is no longer listed for ${name}.`}
-                    politeness="polite"
-                  />
-                )}
+              <div
+                role="group"
+                className="meridian-accounts__registration"
+                aria-label="Register an account"
+                {...settingsControlAnchor({ id: providerAccountControlId(provider), label: name })}
+              >
+                {renderSignIn({ provider }, accounts.length > 0 ? "Add account" : "Sign in")}
+                <TokenRegistrationForm
+                  register={operations.register}
+                  provider={provider}
+                  accounts={registry.accounts}
+                  secretsPlace={registry.secretsPlace}
+                />
+                {destination?.provider === provider &&
+                  destination.accountId !== undefined &&
+                  accountTarget === undefined && (
+                    <AnnouncedLine
+                      element="p"
+                      className="meridian-settings-page__aside"
+                      words={`The account selected for this session is no longer listed for ${name}.`}
+                      politeness="polite"
+                    />
+                  )}
+              </div>
             </div>
           </section>
         );

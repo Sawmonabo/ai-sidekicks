@@ -13,6 +13,7 @@ import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
 import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { settle } from "#test/helpers/settle.js";
 import { CONCURRENT_STREAMING_SCENARIO } from "#fixtures/scenarios/concurrent-streaming.js";
+import { SettingsToolInventory } from "#renderer/features/settings/components/SettingsToolInventory.js";
 import { McpServersMount } from "./McpServersMount.js";
 
 afterEach(() => {
@@ -25,7 +26,9 @@ describe("McpServersMount", () => {
     const { container } = render(
       <FixtureBridgeProvider fixture={fixture}>
         <LiveAnnouncerProvider>
-          <McpServersMount />
+          <SettingsToolInventory visible>
+            <McpServersMount />
+          </SettingsToolInventory>
         </LiveAnnouncerProvider>
       </FixtureBridgeProvider>,
     );
@@ -53,7 +56,9 @@ describe("McpServersMount", () => {
     const { container } = render(
       <FixtureBridgeProvider fixture={fixture}>
         <LiveAnnouncerProvider>
-          <McpServersMount />
+          <SettingsToolInventory visible>
+            <McpServersMount />
+          </SettingsToolInventory>
         </LiveAnnouncerProvider>
       </FixtureBridgeProvider>,
     );
@@ -71,7 +76,9 @@ describe("McpServersMount", () => {
     const { container } = render(
       <FixtureBridgeProvider fixture={fixture}>
         <LiveAnnouncerProvider>
-          <McpServersMount />
+          <SettingsToolInventory visible>
+            <McpServersMount />
+          </SettingsToolInventory>
         </LiveAnnouncerProvider>
       </FixtureBridgeProvider>,
     );
@@ -103,7 +110,9 @@ describe("McpServersMount", () => {
     const { container } = render(
       <FixtureBridgeProvider fixture={fixture}>
         <LiveAnnouncerProvider>
-          <McpServersMount />
+          <SettingsToolInventory visible>
+            <McpServersMount />
+          </SettingsToolInventory>
         </LiveAnnouncerProvider>
       </FixtureBridgeProvider>,
     );

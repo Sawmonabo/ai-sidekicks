@@ -19,8 +19,8 @@ import { RETRY_WAITS_MS } from "#renderer/lib/reads/refresh/retries.js";
 import { frozenClockOf, settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { drawnText } from "#test/helpers/live-region.js";
-import type { McpServerOperations } from "./McpServersPage.js";
 import {
+  type McpServerOperations,
   bindingIdFor,
   CLAUDE,
   FILESYSTEM,

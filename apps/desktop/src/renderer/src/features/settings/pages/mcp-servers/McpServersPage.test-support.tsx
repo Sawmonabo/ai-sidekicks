@@ -26,7 +26,12 @@ import { unscriptedScenario } from "#test/helpers/fixture/bridge.js";
 import { FixtureBridgeProvider } from "#test/helpers/app/frame-fixtures.js";
 import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
-import { McpServersPage, type McpServerOperations } from "./McpServersPage.js";
+import { SettingsToolInventory } from "../../components/SettingsToolInventory.js";
+import type { inventoryCallsOver } from "#renderer/services/daemon/mcp/methods.js";
+import { McpServersPage, type McpServerOperations as ServerChanges } from "./McpServersPage.js";
+
+/** The fixture drives both inventory responses and edits. */
+export type McpServerOperations = ServerChanges & ReturnType<typeof inventoryCallsOver>;
 
 /** The first of the two running sessions the session list names. */
 export const SESSION_A = "11111111-1111-4111-8111-111111111111" as SessionId;
@@ -219,20 +224,15 @@ function MountedMcpPage(props: {
   readonly mintKey?: () => string;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
-  return props.mintKey === undefined ? (
-    <McpServersPage
-      bridge={bridge}
-      operations={props.operations}
-      sessionDirectory={SESSION_DIRECTORY}
-      projects={{ state: ATTACHED_PROJECTS, readAgain: () => undefined }}
-    />
-  ) : (
-    <McpServersPage
-      bridge={bridge}
-      operations={props.operations}
-      mintKey={props.mintKey}
-      sessionDirectory={SESSION_DIRECTORY}
-      projects={{ state: ATTACHED_PROJECTS, readAgain: () => undefined }}
-    />
+  return (
+    <SettingsToolInventory visible operations={props.operations}>
+      <McpServersPage
+        bridge={bridge}
+        operations={props.operations}
+        {...(props.mintKey && { mintKey: props.mintKey })}
+        sessionDirectory={SESSION_DIRECTORY}
+        projects={{ state: ATTACHED_PROJECTS, readAgain: () => undefined }}
+      />
+    </SettingsToolInventory>
   );
 }

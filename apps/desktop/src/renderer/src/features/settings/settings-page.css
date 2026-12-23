@@ -27,7 +27,7 @@
 .meridian-settings-page__row-description,
 .meridian-settings-page__prose {
   margin: 0;
-  max-inline-size: 62ch;
+  max-inline-size: var(--meridian-settings-description-measure, 62ch);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-12);
   line-height: 1.5;
@@ -127,7 +127,7 @@
 
 .meridian-settings-page__action {
   padding: calc(var(--meridian-space-1) / 2) var(--meridian-space-3);
-  min-block-size: var(--meridian-space-5);
+  min-block-size: var(--meridian-settings-action-height, var(--meridian-space-5));
   border-radius: var(--meridian-radius-md);
   border-color: var(--meridian-edge-strong);
   background: var(--meridian-surface);

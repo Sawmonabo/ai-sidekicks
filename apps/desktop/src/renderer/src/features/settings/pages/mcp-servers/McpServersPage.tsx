@@ -1,6 +1,6 @@
 import "./McpServersPage.css";
 
-import { Fragment, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import type {
   McpProviderReadFailure,
@@ -27,17 +27,17 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { MCP_PROBE_FAILURE, MCP_PROBE_NOTICE } from "#renderer/lib/mcp/server-status-words.js";
-import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import {
+  LOADING_NOTICE_DELAY_MS,
+  LoadingNotice,
+} from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { useIsPastDelay } from "#renderer/hooks/useIsPastDelay.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { useToolInventory } from "#renderer/services/daemon/hooks/useToolInventory.js";
+import { SettingsToolInventoryContext } from "../../components/SettingsToolInventory.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { policySource, serverPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import type {
-  ListMcpInventory,
-  SubscribeMcpInventoryChanges,
-} from "#renderer/services/daemon/mcp/inventory.js";
 import { mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import {
   IDLE_MCP_MUTATION,
@@ -78,8 +78,6 @@ const MCP_MUTATION_FAILED = "mcp-mutation-failed";
 
 /** The daemon verbs the page drives. */
 export interface McpServerOperations {
-  readonly listInventory: ListMcpInventory;
-  readonly subscribeInventoryChanges: SubscribeMcpInventoryChanges;
   readonly sendEnabled: SendMcpEnabled;
   readonly sendToolOverride: SendMcpToolOverride;
   readonly sendClearToolOverride: SendMcpClearToolOverride;
@@ -98,7 +96,6 @@ export interface McpServerOperations {
  */
 export function McpServersPage(props: {
   readonly bridge: PlatformBridge;
-  /** Held stable by the caller: a new object restarts the inventory read. */
   readonly operations: McpServerOperations;
   /** Injected so a suite can assert that one press reused one key. */
   readonly mintKey?: IdempotencyKeyMinter;
@@ -123,6 +120,8 @@ export function McpServersPage(props: {
   // The last number handed to an opening of the add form, kept for the page's whole life; a ref,
   // since handing out a number draws nothing.
   const lastOpening = useRef(0);
+  const inventory = useContext(SettingsToolInventoryContext);
+  if (!inventory) throw new Error("The MCP page needs the Settings inventory.");
   const {
     state,
     read: inventoryRead,
@@ -130,35 +129,36 @@ export function McpServersPage(props: {
     probeState,
     probe,
     retry: readAgain,
-  } = useToolInventory({
-    bridge,
-    operations,
-    clock,
-    onSignIn: ({ serverBindingId, outcome, failureReason }) => {
-      publishOutcomes((held) => {
-        const key = signInOutcomeKeyOf(serverBindingId);
-        const current = held.get(key);
-        if (
-          current?.kind !== "signInPageOpened" &&
-          current?.kind !== "browserUnavailable" &&
-          current?.kind !== "sending"
-        )
-          return held;
-        const next = new Map(held);
-        if (outcome === "success") next.delete(key);
-        else
-          next.set(key, {
-            kind: "refused",
-            binding: current.binding,
-            refusal: {
-              ...refuse(MCP_MUTATION_ORIGIN, "mcp-sign-in-failed", "Couldn't sign in"),
-              ...(failureReason ? { providerFailureDetail: failureReason } : {}),
-            },
-          });
-        return next;
-      });
-    },
-  });
+    signIns,
+  } = inventory;
+  useEffect(
+    () =>
+      signIns.subscribe(({ serverBindingId, outcome, failureReason }) => {
+        publishOutcomes((held) => {
+          const key = signInOutcomeKeyOf(serverBindingId);
+          const current = held.get(key);
+          if (
+            current?.kind !== "signInPageOpened" &&
+            current?.kind !== "browserUnavailable" &&
+            current?.kind !== "sending"
+          )
+            return held;
+          const next = new Map(held);
+          if (outcome === "success") next.delete(key);
+          else
+            next.set(key, {
+              kind: "refused",
+              binding: current.binding,
+              refusal: {
+                ...refuse(MCP_MUTATION_ORIGIN, "mcp-sign-in-failed", "Couldn't sign in"),
+                ...(failureReason ? { providerFailureDetail: failureReason } : {}),
+              },
+            });
+          return next;
+        });
+      }),
+    [signIns, publishOutcomes],
+  );
 
   // The update form: two presses settling in one tick would each write the map they read at
   // render and the second would erase the first, and an update refused because the bridge has
@@ -332,6 +332,10 @@ export function McpServersPage(props: {
   };
 
   const servers = state.kind === "loaded" ? state.value.servers : NO_SERVERS;
+  const showPending = useIsPastDelay(
+    state.kind === "not-loaded" ? clock : undefined,
+    LOADING_NOTICE_DELAY_MS,
+  );
   const { providerSections, accounts, accountRead } = useMcpAccounts(bridge, clock, servers);
   const missingStatusCount =
     probeState === "checked"
@@ -390,22 +394,20 @@ export function McpServersPage(props: {
     <>
       <ServerAdding
         statusCheck={
-          state.kind === "loaded" && (
-            <div className="meridian-mcp__check">
-              <button
-                type="button"
-                className="meridian-settings-page__action meridian-action-button"
-                aria-describedby={checkScopeId}
-                disabled={probeState === "checking"}
-                onClick={probe}
-              >
-                Check all servers
-              </button>
-              <span id={checkScopeId} className="meridian-settings-page__aside">
-                {MCP_PROBE_NOTICE}
-              </span>
-            </div>
-          )
+          <div className="meridian-mcp__check">
+            <button
+              type="button"
+              className="meridian-settings-page__action meridian-action-button"
+              aria-describedby={checkScopeId}
+              disabled={state.kind !== "loaded" || probeState === "checking"}
+              onClick={probe}
+            >
+              Check all servers
+            </button>
+            <span id={checkScopeId} className="meridian-settings-page__aside">
+              {MCP_PROBE_NOTICE}
+            </span>
+          </div>
         }
         mintOpening={() => {
           lastOpening.current += 1;
@@ -476,7 +478,24 @@ export function McpServersPage(props: {
           />
         )}
       {state.kind === "not-loaded" ? (
-        <LoadingNotice clock={clock} placement="block" title="Loading…" />
+        showPending && (
+          <>
+            <div className="meridian-visually-hidden">
+              <LoadingNotice isPastDelay title="Loading MCP servers…" />
+            </div>
+            <div className="meridian-mcp" aria-hidden="true">
+              <div className="meridian-mcp__list">
+                <Nothing kind="not-loaded" title="Servers" />
+              </div>
+              <div className="meridian-mcp__detail">
+                <Nothing kind="not-loaded" title="Server details" />
+                <div className="meridian-mcp__detail-block">
+                  <Nothing kind="not-loaded" title="Configuration" />
+                </div>
+              </div>
+            </div>
+          </>
+        )
       ) : state.kind === "failed" ? (
         <InlineRefusal
           code={state.refusal.code}

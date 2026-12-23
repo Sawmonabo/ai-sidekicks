@@ -1,10 +1,20 @@
-.meridian-provider-command h4 {
+.meridian-provider-command {
+  flex: 1 0 100%;
+  min-inline-size: 0;
+  padding-block-end: var(--meridian-space-4);
+}
+
+.meridian-provider-command__preferences {
+  flex: 1 1 26rem;
+  min-inline-size: 0;
+}
+
+.meridian-provider-command__preferences h4 {
   margin: 0;
   font-size: var(--meridian-text-md);
   font-weight: 500;
 }
 
-.meridian-provider-command__places,
 .meridian-provider-command__place,
 .meridian-provider-command__setting,
 .meridian-provider-command__field {
@@ -15,7 +25,7 @@
 }
 
 .meridian-provider-command__setting,
-.meridian-provider-command h4:not(:first-of-type) {
+.meridian-provider-command__preferences h4:not(:first-of-type) {
   border-block-start: 1px solid var(--meridian-edge);
   padding-block-start: var(--meridian-space-3);
 }
@@ -37,8 +47,6 @@
 }
 
 .meridian-provider-command__summary,
-.meridian-provider-command__actions,
-.meridian-provider-command__controls,
 .meridian-provider-command__manual,
 .meridian-provider-command__switch {
   --meridian-clickable-word-color: var(--meridian-accent-text);
@@ -49,52 +57,105 @@
   font-size: var(--meridian-text-sm);
 }
 
-.meridian-provider-command__summary,
-.meridian-provider-command__availability,
-.meridian-provider-command > .meridian-provider-command__label,
-.meridian-provider-command__path {
-  padding-block-start: var(--meridian-space-3);
-  border-block-start: 1px solid var(--meridian-edge);
-}
-
 .meridian-provider-command__summary {
-  padding-block-end: var(--meridian-space-1);
+  justify-content: space-between;
+  padding-block-end: var(--meridian-space-3);
+  border-block-end: 1px solid var(--meridian-edge);
 }
 
 .meridian-provider-command__availability {
-  margin-block-start: var(--meridian-space-3);
-  padding-block-end: var(--meridian-space-3);
+  min-inline-size: 0;
 }
 
-.meridian-provider-command__path,
-.meridian-provider-command > .meridian-provider-command__label {
-  margin-block-start: var(--meridian-space-2);
+.meridian-provider-command__hint {
+  margin: var(--meridian-space-3) 0;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-12);
 }
 
-.meridian-provider-command__label {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 32ch;
-  gap: var(--meridian-space-1);
-  margin-inline-end: var(--meridian-space-2);
+.meridian-provider-command__places {
+  display: grid;
+  gap: var(--meridian-space-3);
 }
 
-.meridian-provider-command > .meridian-provider-command__label {
-  margin-block-end: var(--meridian-space-3);
+.meridian-provider-command__columns {
+  display: none;
+}
+
+.meridian-provider-command__controls {
+  display: grid;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
 }
 
 .meridian-provider-command__name {
-  flex: 0 0 14ch;
-  color: var(--meridian-text-muted);
+  font-weight: 500;
 }
 
 .meridian-provider-command__controls input {
-  flex: 1 1 18ch;
-  min-width: 0;
+  box-sizing: border-box;
+  min-block-size: var(--meridian-space-6);
+  min-inline-size: 0;
+  inline-size: 100%;
+  grid-column: 1 / -1;
+}
+
+.meridian-provider-command__version {
+  display: grid;
+  grid-column: 2;
+  grid-row: 1;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--meridian-text-12);
+  color: var(--meridian-text-muted);
 }
 
 .meridian-provider-command__actions {
-  margin-inline-start: auto;
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: var(--meridian-space-2);
+  inline-size: min(100%, 13rem);
+  justify-self: end;
+}
+
+.meridian-provider-command__actions:empty {
+  display: none;
+}
+
+@container provider (min-width: 34rem) {
+  .meridian-provider-command__controls {
+    grid-template-columns: minmax(0, 1fr) 13rem;
+    column-gap: var(--meridian-space-4);
+  }
+
+  .meridian-provider-command__controls input,
+  .meridian-provider-command__actions {
+    grid-column: auto;
+  }
+}
+
+/* Use the same tracks for every location, including rows with a longer installer result. */
+@container provider (min-width: 52rem) {
+  .meridian-provider-command__columns,
+  .meridian-provider-command__controls {
+    display: grid;
+    grid-template-columns: minmax(10rem, 1fr) minmax(0, 3fr) minmax(14rem, 1.5fr) 13rem;
+    column-gap: var(--meridian-space-4);
+  }
+
+  .meridian-provider-command__columns {
+    margin-block-end: var(--meridian-space-2);
+  }
+
+  .meridian-provider-command__version {
+    grid-column: 3;
+  }
+
+  .meridian-provider-command__actions {
+    grid-column: 4;
+  }
 }
 
 .meridian-provider-command__result {
@@ -130,19 +191,4 @@
   align-self: end;
   max-inline-size: 100%;
   box-sizing: border-box;
-}
-
-@container provider (max-width: 34rem) {
-  .meridian-provider-command__label,
-  .meridian-provider-command__name {
-    flex-basis: 100%;
-  }
-
-  .meridian-provider-command__places {
-    gap: var(--meridian-space-4);
-  }
-
-  .meridian-provider-command__controls:not(.meridian-provider-command__path) input {
-    flex-basis: 100%;
-  }
 }
