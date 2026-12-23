@@ -37,6 +37,7 @@ const READ_WAIT: u8 = 1;
 const READ_SHELL_WAIT: u8 = 2;
 const INTERRUPT_SHELL: u8 = 3;
 const KILL_SHELL_PROGRAMS: u8 = 4;
+const FILE_TIME_BYTES: usize = size_of::<u64>();
 const IS_WAITING: u8 = 1;
 const HAS_MODE: u8 = 2;
 const IS_ECHO_OFF: u8 = 4;
@@ -455,6 +456,12 @@ impl ConsoleObserver {
                     is_waiting: flags & IS_WAITING != 0,
                     should_mask_input: (flags & HAS_MODE != 0).then_some(flags & IS_ECHO_OFF != 0),
                     error: (flags & HAS_ERROR != 0).then(|| match i32::from_le_bytes(code) {
+                        0 if request[0] == INTERRUPT_SHELL => io::Error::other(
+                            "the console could not safely interrupt this command alone",
+                        ),
+                        0 if request[0] == KILL_SHELL_PROGRAMS => {
+                            io::Error::other("the interrupted programs could not be ended")
+                        }
                         0 => io::Error::other("the console could not be inspected"),
                         code => io::Error::from_raw_os_error(code),
                     }),
@@ -502,25 +509,37 @@ fn write_readings(process_id: u32) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut request = [0];
-    let mut interrupted = None;
+    let mut interrupted: Option<Vec<PinnedProcess>> = None;
     while input.read(&mut request)? != 0 {
-        let mut start = [0; size_of::<u64>()];
+        let mut start = [0; FILE_TIME_BYTES];
         if matches!(request[0], READ_SHELL_WAIT | INTERRUPT_SHELL) {
             input.read_exact(&mut start)?;
         }
         let (flags, error) = match request[0] {
-            INTERRUPT_SHELL => match interrupt_shell(process_id, u64::from_le_bytes(start)) {
-                Ok(programs) => {
-                    interrupted = Some(programs);
+            INTERRUPT_SHELL => {
+                let mut end = [0; FILE_TIME_BYTES];
+                input.read_exact(&mut end)?;
+                if interrupted.is_none() {
+                    match interrupt_shell(
+                        process_id,
+                        u64::from_le_bytes(start),
+                        u64::from_le_bytes(end),
+                    ) {
+                        Ok(programs) => {
+                            interrupted = Some(programs);
+                            (0, None)
+                        }
+                        Err(error) => (0, Some(error)),
+                    }
+                } else {
                     (0, None)
                 }
-                Err(error) => (0, Some(error)),
-            },
+            }
             KILL_SHELL_PROGRAMS => {
-                let programs = interrupted.take().ok_or_else(|| {
+                let programs = interrupted.as_deref().ok_or_else(|| {
                     io::Error::new(ErrorKind::InvalidInput, "no shell command was interrupted")
                 })?;
-                (0, kill_shell_programs(process_id, &programs).err())
+                (0, kill_shell_programs(process_id, programs).err())
             }
             READ_MODE => match read_console_input_mode(process_id) {
                 Ok(mode) => (mode_flags(mode.accepts_input, mode.is_echo_off), None),
@@ -567,14 +586,14 @@ fn mode_flags(accepts_input: bool, is_echo_off: bool) -> u8 {
 /// when the command drops the request pipe.
 pub struct ShellConsole {
     started: u64,
-    observer: tokio::sync::OnceCell<Arc<Mutex<ShellObserver>>>,
+    observer: Arc<tokio::sync::Mutex<Option<ShellObserver>>>,
 }
 
 impl Default for ShellConsole {
     fn default() -> Self {
         Self {
             started: file_time(SystemTime::now()).cast_unsigned(),
-            observer: tokio::sync::OnceCell::new(),
+            observer: Arc::default(),
         }
     }
 }
@@ -649,34 +668,52 @@ impl ShellConsole {
         process_id: u32,
         operation: u8,
     ) -> io::Result<ProbeReading> {
-        let observer = self
-            .observer
-            .get_or_try_init(|| async {
-                let program = std::path::PathBuf::from(program);
+        // Freeze the eligible interval before a queued check or helper startup can delay
+        // delivery. A later command must not enter the set being interrupted.
+        let requested =
+            (operation == INTERRUPT_SHELL).then(|| file_time(SystemTime::now()).cast_unsigned());
+        let mut observer = Arc::clone(&self.observer).lock_owned().await;
+        if observer.is_none() {
+            if operation == KILL_SHELL_PROGRAMS {
+                return Err(io::Error::other(
+                    "the interrupted programs are no longer pinned",
+                ));
+            }
+            let program = std::path::PathBuf::from(program);
+            *observer = Some(
                 spawner
                     .run(move || {
                         let observed = Arc::new(Observation::new());
                         let helper = ConsoleObserver::start(&program, process_id, &observed)?;
-                        Ok::<_, io::Error>(Arc::new(Mutex::new(ShellObserver { helper, observed })))
+                        Ok::<_, io::Error>(ShellObserver { helper, observed })
                     })
-                    .await?
-            })
-            .await?;
-        let observer = Arc::clone(observer);
+                    .await??,
+            );
+        }
         let started = self.started;
         tokio::task::spawn_blocking(move || {
-            let mut observer = observer.lock().unwrap_or_else(PoisonError::into_inner);
-            let ShellObserver { helper, observed } = &mut *observer;
-            let mut frame = [operation; 1 + size_of::<u64>()];
-            let request = if matches!(operation, READ_SHELL_WAIT | INTERRUPT_SHELL) {
-                frame[1..].copy_from_slice(&started.to_le_bytes());
+            let ShellObserver { helper, observed } = observer.as_mut().expect("the helper started");
+            let mut frame = [operation; 1 + 2 * FILE_TIME_BYTES];
+            let start_end = 1 + FILE_TIME_BYTES;
+            if matches!(operation, READ_SHELL_WAIT | INTERRUPT_SHELL) {
+                frame[1..start_end].copy_from_slice(&started.to_le_bytes());
+            }
+            let request = if let Some(requested) = requested {
+                frame[start_end..].copy_from_slice(&requested.to_le_bytes());
                 &frame[..]
+            } else if operation == READ_SHELL_WAIT {
+                &frame[..start_end]
             } else {
                 &frame[..1]
             };
-            helper
-                .read(observed, request)?
-                .ok_or_else(|| io::Error::other("the shell console observer ended"))
+            let result = helper.read(observed, request).and_then(|reading| {
+                reading.ok_or_else(|| io::Error::other("the shell console observer ended"))
+            });
+            // A timeout loses framing. Never mistake its eventual reply for a later stop.
+            if result.is_err() {
+                *observer = None;
+            }
+            result
         })
         .await
         .map_err(io::Error::other)?

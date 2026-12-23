@@ -3,7 +3,7 @@
 mod console;
 pub(super) mod launch;
 
-pub(crate) use console::{capture_command_console, run_command_console};
+pub(crate) use console::{capture_command_console, enable_shell_marks, run_command_console};
 
 use std::ffi::OsStr;
 use std::fs::File;

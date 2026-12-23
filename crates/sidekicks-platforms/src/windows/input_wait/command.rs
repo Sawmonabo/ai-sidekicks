@@ -107,6 +107,7 @@ impl OwnedCommand {
         &self,
         members: &[PinnedProcess],
         started: u64,
+        requested: u64,
     ) -> io::Result<Vec<PinnedProcess>> {
         let mut children = Vec::new();
         let mut shell = None;
@@ -118,7 +119,7 @@ impl OwnedCommand {
                 }
             } else {
                 let created = member.record()?.ok_or_else(scope_error)?.start;
-                if created >= started {
+                if (started..=requested).contains(&created) {
                     children.push((created, parent, member));
                 }
             }

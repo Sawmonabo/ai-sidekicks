@@ -75,6 +75,9 @@ pub fn shell_integration_arguments(_program: &str) -> Option<&'static [&'static 
     None
 }
 
+/// The sandbox's private home already keeps the person's startup files out of this shell.
+pub fn suppress_shell_profile(_program: &str, _arguments: &mut [String]) {}
+
 /// Arms the process to end with the daemon `daemon_pid`, checks the daemon is still its parent and
 /// clears the huge-page switch the daemon set for itself. Async-signal-safe and allocation-free, so
 /// a `Command`'s `pre_exec` calls it. Fails with `ESRCH` when the daemon is no longer the parent,

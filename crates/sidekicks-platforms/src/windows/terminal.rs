@@ -356,7 +356,7 @@ impl TerminalWatch {
         ))
     }
 
-    /// The console has no foreground process group. Its interrupt goes through input.
+    /// The detached observer handles console interruption, outside the PTY's read loop.
     pub fn stop_foreground(&self, _interrupted: Option<u32>) -> io::Result<Option<u32>> {
         Ok(None)
     }

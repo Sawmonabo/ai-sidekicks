@@ -473,7 +473,7 @@ pub use posix::shell_start::{
 #[cfg(unix)]
 pub use posix::shell_start::{
     LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, default_shell as default_terminal_shell,
-    run_shell_start, shell_integration_arguments,
+    run_shell_start, shell_integration_arguments, suppress_shell_profile,
 };
 #[cfg(unix)]
 pub use posix::shell_start_confirmation::{ShellLaunchWriter, ShellStartConfirmation};
@@ -783,7 +783,7 @@ pub use windows::shell_start::{
 #[cfg(target_os = "windows")]
 pub use windows::shell_start::{
     LOGIN_SHELL_ARGUMENTS, POSIX_SHELL, default_shell, default_terminal_shell, run_shell_start,
-    shell_integration_arguments,
+    shell_integration_arguments, suppress_shell_profile,
 };
 #[cfg(target_os = "windows")]
 pub use windows::shell_start_confirmation::{ShellLaunchWriter, ShellStartConfirmation};

@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 
+use sidekicks_contracts::machine::settings::SHELL_MARK_NONCE_FILE_ENVIRONMENT_NAME;
 use sidekicks_contracts::terminal::TerminalStartFailure;
 use windows_sys::Win32::Foundation::{
     ERROR_COMMITMENT_LIMIT, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED, ERROR_HANDLE_DISK_FULL,
@@ -24,6 +25,7 @@ use windows_sys::core::BOOL;
 use crate::shell_folder_start::windows::program_name;
 use crate::shell_start::{ShellStart, ShellStartError};
 use crate::windows::child_command::exit_with_child_status;
+use crate::windows::command_wrapper::enable_shell_marks;
 use crate::windows::known_folder::{program_files_folder, system_folder};
 use crate::windows::shell_start_confirmation::receive_launch;
 
@@ -50,8 +52,8 @@ pub fn default_terminal_shell() -> PathBuf {
     }
 }
 
-/// Loads the console hooks after the normal profiles, in this runspace alone. The command is
-/// fixed text so the nonce and any project data stay out of the command line.
+/// Loads the console hooks after the normal profiles, in this runspace alone. The hook script
+/// is fixed text and carries neither a nonce nor a typed command.
 pub fn shell_integration_arguments(program: &str) -> Option<&'static [&'static str]> {
     const ARGUMENTS: &[&str] = &[
         "-NoLogo",
@@ -59,7 +61,19 @@ pub fn shell_integration_arguments(program: &str) -> Option<&'static [&'static s
         "-Command",
         include_str!("powershell.ps1"),
     ];
-    matches!(program_name(program).as_str(), "pwsh" | "powershell").then_some(ARGUMENTS)
+    match program_name(program).as_str() {
+        // The working directory switch already supplies -NoLogo.
+        "pwsh" => Some(&ARGUMENTS[1..]),
+        "powershell" => Some(ARGUMENTS),
+        _ => None,
+    }
+}
+
+/// A sandboxed PowerShell must not load profiles from the person's known folders.
+pub fn suppress_shell_profile(program: &str, arguments: &mut Vec<String>) {
+    if shell_integration_arguments(program).is_some() {
+        arguments.insert(0, "-NoProfile".to_owned());
+    }
 }
 
 /// Whether a shell's end with the daemon follows the thread that started it: never on Windows,
@@ -128,6 +142,14 @@ pub(crate) fn resource_failure(error: &io::Error) -> Option<TerminalStartFailure
 
 // The mode keeps its own stable folder while the shell starts in the requested one.
 fn start_program(start: &ShellStart) -> Result<Child, ShellStartError> {
+    if start
+        .environment
+        .iter()
+        .any(|(name, _)| name == SHELL_MARK_NONCE_FILE_ENVIRONMENT_NAME)
+        && shell_integration_arguments(&start.program).is_some()
+    {
+        enable_shell_marks().map_err(ShellStartError::ProgramRefused)?;
+    }
     // Registered before the shell starts; a routine is never inherited, so the shell keeps the
     // console's default handling.
     // SAFETY: the routine is a plain function that lives as long as the program and reads nothing.

@@ -1,5 +1,6 @@
 # Run in the interactive session after its profiles, leaving the user's editor and theme in place.
-& {
+$global:__SidekicksShell = & {
+    $ErrorActionPreference = 'Stop'
     $file = $env:SIDEKICKS_SHELL_MARK_NONCE_FILE
     $env:SIDEKICKS_SHELL_MARK_NONCE_FILE = $null
     try {
@@ -7,9 +8,11 @@
     } finally {
         [IO.File]::Delete($file)
     }
-    $global:__SidekicksShell = @{
+    $editor = $ExecutionContext.SessionState.InvokeCommand.GetCommand(
+        'PSConsoleHostReadLine', [System.Management.Automation.CommandTypes]::Function)
+    @{
         Prompt = $function:prompt
-        Editor = $function:PSConsoleHostReadLine
+        Editor = if ($editor) { $editor.ScriptBlock }
         Prefix = [string][char]27 + ']133;'
         Nonce = ';nonce=' + $nonce
         Reading = $false
@@ -17,6 +20,7 @@
         PreviousError = $null
     }
 }
+if (!$global:__SidekicksShell) { return }
 
 function global:PSConsoleHostReadLine {
     $state = $global:__SidekicksShell
@@ -28,6 +32,12 @@ function global:PSConsoleHostReadLine {
             # ConsoleHost can skip loading PSReadLine, for example with a screen reader.
             $line = [Console]::ReadLine()
             if ($null -eq $line) { exit }
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseInput(
+                $line, [ref]$null, [ref]$errors)
+            foreach ($errorRecord in $errors) {
+                if ($errorRecord.IncompleteInput) { return $line }
+            }
         }
     } finally {
         $state.Reading = $false
@@ -53,14 +63,16 @@ function global:prompt {
                 # A failed cmdlet leaves the previous native program's exit code in place.
                 $last = if ($global:Error.Count) { $global:Error[0] }
                 $native = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE')
-                if ($native -and (!$last -or $last -eq $state.PreviousError -or
+                $sameError = [object]::ReferenceEquals($last, $state.PreviousError)
+                if ($native -and (!$last -or $sameError -or
                         $last.FullyQualifiedErrorId -eq 'ProgramExitedWithNonZeroCode')) {
-                    $code = [long]$native -band 0xffffffffL
+                    $code = [long]$native -band 4294967295L
                 } else {
                     $code = 1
                 }
             }
             $marks = $state.Prefix + 'D;' + $code + $state.Nonce + [char]7
+            $state.PreviousError = $null
         }
         $folder = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
         $path = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($folder))

@@ -714,6 +714,17 @@ impl Drop for ConsoleMode {
     }
 }
 
+/// Enables escape sequences on the new shell's private console before its first prompt.
+pub(crate) fn enable_shell_marks() -> io::Result<()> {
+    if let Some((handle, mode)) = console_mode(STD_OUTPUT_HANDLE)? {
+        set_mode(
+            handle,
+            mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        )?;
+    }
+    Ok(())
+}
+
 fn console_mode(which: STD_HANDLE) -> io::Result<Option<(RawHandle, CONSOLE_MODE)>> {
     // SAFETY: the function takes a selector and returns a borrowed standard handle.
     let handle = unsafe { GetStdHandle(which) };

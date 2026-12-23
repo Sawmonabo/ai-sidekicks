@@ -9,7 +9,7 @@ use windows_sys::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent
 use crate::input_wait::{InputTerminal, InputWaitReading};
 use crate::spawner::Spawner;
 use crate::terminal::ConsoleReading;
-use crate::windows::pinned_process::{PinnedProcess, pin_child_process};
+use crate::windows::pinned_process::PinnedProcess;
 use crate::windows::terminal::{ConsoleAttachment, console_process_ids, is_console_echo_off};
 
 mod command;
@@ -57,7 +57,7 @@ fn read_wait(pid: u32, started: Option<u64>) -> io::Result<ConsoleInputObservati
             let members = command.pin_members(console_process_ids(None)?)?;
             let foreground;
             let readers = if let Some(started) = started {
-                foreground = command.shell_members(&members, started)?;
+                foreground = command.shell_members(&members, started, u64::MAX)?;
                 &foreground[..]
             } else {
                 &members[..]
@@ -72,10 +72,14 @@ fn read_wait(pid: u32, started: Option<u64>) -> io::Result<ConsoleInputObservati
 
 /// Saves the command's live console processes before interrupting it. The helper retains their
 /// handles across the grace period, so a later command cannot inherit an escalation.
-pub(crate) fn interrupt_shell(pid: u32, started: u64) -> io::Result<Vec<PinnedProcess>> {
+pub(crate) fn interrupt_shell(
+    pid: u32,
+    started: u64,
+    requested: u64,
+) -> io::Result<Vec<PinnedProcess>> {
     read_owned_console(pid, |command| {
         let members = command.pin_members(console_process_ids(None)?)?;
-        let foreground = command.shell_members(&members, started)?;
+        let foreground = command.shell_members(&members, started, requested)?;
         for member in &foreground {
             command.check_access(member)?;
         }
@@ -103,10 +107,12 @@ pub(crate) fn kill_shell_programs(pid: u32, programs: &[PinnedProcess]) -> io::R
     read_owned_console(pid, |command| {
         let attached = console_process_ids(None)?;
         for program in programs.iter().rev() {
-            if attached.contains(&program.id()) && program.record()?.is_some() {
+            if attached.contains(&program.id())
+                && let Some(record) = program.record()?
+                && let Some(target) = record.pin()?
+            {
                 command.check_access(program)?;
-                // The inspection handle prevents reuse while opening for termination.
-                pin_child_process(program.id())?.kill()?;
+                target.kill()?;
             }
         }
         Ok(())
