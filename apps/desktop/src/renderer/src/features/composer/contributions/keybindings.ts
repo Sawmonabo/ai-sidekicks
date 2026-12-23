@@ -9,11 +9,8 @@ import {
   INTERRUPT_EVERYTHING_COMMAND_ID,
 } from "./commands.js";
 
-/**
- * The chord in `tinykeys` grammar. `KeyL` is the physical key code, the same key on every
- * layout; `$mod` is command on macOS and control elsewhere.
- */
-export const COMPOSER_FOCUS_CHORD = "$mod+KeyL";
+/** The shipped key for focusing the message box. */
+export const COMPOSER_FOCUS_CHORD = "$mod+l";
 
 /**
  * The composer chord's binding. `allowInTextInput` because the chord exists to move the caret
@@ -33,7 +30,7 @@ export const COMPOSER_FOCUS_KEYBINDING: Keybinding = {
  * key inside the terminal, where the press is the program's.
  */
 const MOVE_TO_BACKGROUND_KEYBINDING: Keybinding = {
-  chord: "Control+KeyB",
+  chord: "Control+b",
   commandId: MOVE_TO_BACKGROUND_COMMAND_ID,
   when: "sessionActive && commandCanMoveToBackground",
   allowInTextInput: true,
@@ -41,7 +38,7 @@ const MOVE_TO_BACKGROUND_KEYBINDING: Keybinding = {
 };
 
 const INTERRUPT_EVERYTHING_KEYBINDING: Keybinding = {
-  chord: "Control+KeyC",
+  chord: "Control+c",
   commandId: INTERRUPT_EVERYTHING_COMMAND_ID,
   when: "sessionActive",
   allowInTextInput: true,

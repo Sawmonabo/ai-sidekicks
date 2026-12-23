@@ -83,7 +83,7 @@ import {
   sendFirstMessage,
   type FirstComposition,
 } from "./draft-line/send/first.js";
-import { useSendOnEnter } from "./draft-line/hooks/useSendOnEnter.js";
+import { useSendKeybinding } from "./draft-line/hooks/useSendKeybinding.js";
 import "./Composer.css";
 
 /** Module-level so the resource holder is handed a stable opener. */
@@ -442,7 +442,7 @@ function FirstMessage(
         : undefined,
     );
   }, [props, composition, lineCaret, clock, sections, controls, draftStore, draftId]);
-  useSendOnEnter(region, send);
+  useSendKeybinding(region, send);
   const draft = useComposerDraftText(draftStore, draftId);
   return (
     <ComposerControlsContext value={controls}>

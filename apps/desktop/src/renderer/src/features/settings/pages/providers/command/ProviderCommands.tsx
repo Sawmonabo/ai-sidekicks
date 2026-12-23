@@ -4,6 +4,7 @@ import type {
   ProviderSection,
   ProviderUpdateRequest,
 } from "@ai-sidekicks/contracts/provider/settings";
+import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderRow } from "@ai-sidekicks/contracts/provider/declaration";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -16,6 +17,8 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { ProviderLimits } from "../components/ProviderLimits.js";
+import { VoiceChoice } from "../components/VoiceChoice.js";
 import { ProviderRules } from "../components/ProviderRules.js";
 import { CommandRow } from "./CommandRow.js";
 import { placeName, placeReading } from "./place.js";
@@ -24,10 +27,12 @@ import "./ProviderCommands.css";
 /** The provider and its commands, one per place in the service's order. */
 export function ProviderCommands({
   section,
+  accounts,
   isSignedIn,
   target,
 }: {
   readonly section: ProviderSection;
+  readonly accounts: readonly ProviderAccount[];
   readonly isSignedIn: boolean;
   readonly target: ProviderPlaceRequest | undefined;
 }): ReactNode {
@@ -38,6 +43,23 @@ export function ProviderCommands({
   const focus = useRef<HTMLDivElement>(null);
   const { name, provider, places } = section;
   const available = places.some(({ installation }) => installation?.state === "installed");
+  // A quota update or a change of compaction bound leaves the rule files untouched.
+  const ruleSources = JSON.stringify([
+    places.map(({ place, commandPath, installation, checkedAt }) => [
+      place,
+      commandPath,
+      installation?.state,
+      checkedAt,
+    ]),
+    stopped,
+    accounts
+      .filter((account) => account.provider === provider)
+      .map(({ accountId, credentialGeneration, homePlaces }) => [
+        accountId,
+        credentialGeneration,
+        homePlaces,
+      ]),
+  ]);
   const first = places[0];
   const version =
     first.place === undefined && first.installation?.state === "installed"
@@ -78,7 +100,10 @@ export function ProviderCommands({
     },
   };
   return (
-    <section className="meridian-settings-page__block meridian-provider-command">
+    <section
+      className="meridian-settings-page__block meridian-provider-command"
+      data-provider={provider}
+    >
       <h3 className="meridian-settings-page__section-head">
         {name}
         {version}
@@ -126,6 +151,8 @@ export function ProviderCommands({
           Install the {name} command to turn this on.
         </span>
       )}
+      <ProviderLimits section={section} />
+      <ProviderRules key={ruleSources} section={section} />
       {section.rows.map((row) => (
         <div key={row.id} className="meridian-provider-command__setting">
           <h4>{row.label}</h4>
@@ -133,7 +160,9 @@ export function ProviderCommands({
           <DeclaredSetting {...actions} row={row} />
         </div>
       ))}
-      <ProviderRules section={section} />
+      {section.voiceKinds.map((kind) => (
+        <VoiceChoice key={kind} section={section} kind={kind} />
+      ))}
       {failure !== undefined && (
         <InlineRefusal
           code={failure.code}
@@ -214,27 +243,39 @@ function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow })
   }
   const { control } = row;
   switch (control.control) {
-    case "choice":
+    case "choice": {
+      const selected = control.options.find((option) => option.value === control.value);
+      const description = selected?.unavailableReason ?? selected?.line;
       return (
-        <select
-          aria-label={row.label}
-          value={control.value ?? ""}
-          disabled={saving}
-          onChange={(event) => save({ ...command, value: event.target.value || null })}
-        >
-          {control.noneLabel !== undefined && <option value="">{control.noneLabel}</option>}
-          {control.options.map((option) => (
-            <option
-              key={option.value}
-              value={option.value}
-              title={option.unavailableReason ?? option.line}
-              disabled={option.unavailableReason !== undefined}
-            >
-              {option.label}
-            </option>
-          ))}
-        </select>
+        <>
+          <select
+            aria-label={row.label}
+            value={control.value ?? ""}
+            disabled={saving}
+            onChange={(event) => save({ ...command, value: event.target.value || null })}
+          >
+            {selected === undefined &&
+              (control.value !== null || control.noneLabel === undefined) && (
+                <option hidden disabled value={control.value ?? ""}>
+                  {control.value}
+                </option>
+              )}
+            {control.options.map((option) => (
+              <option
+                key={option.value}
+                value={option.value}
+                title={option.unavailableReason ?? option.line}
+                disabled={option.unavailableReason !== undefined}
+              >
+                {option.label}
+              </option>
+            ))}
+            {control.noneLabel !== undefined && <option value="">{control.noneLabel}</option>}
+          </select>
+          {description && <p className="meridian-settings-page__aside">{description}</p>}
+        </>
       );
+    }
     case "text":
       return (
         <input

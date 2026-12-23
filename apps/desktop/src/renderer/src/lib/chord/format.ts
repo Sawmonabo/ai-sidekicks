@@ -75,7 +75,7 @@ const PUNCTUATION_CODES: Readonly<Record<string, ChordKeyRendering>> = {
  * A key token folded the way tinykeys compares a key, so `k`, `K` and `KeyK` are one keystroke.
  */
 export function foldChordKeyToken(key: string): string {
-  return decodeChordKeyToken(key).toUpperCase();
+  return (PUNCTUATION_CODES[key]?.glyph ?? decodeChordKeyToken(key)).toUpperCase();
 }
 
 /**

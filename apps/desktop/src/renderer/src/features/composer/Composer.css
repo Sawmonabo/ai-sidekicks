@@ -11,6 +11,14 @@
   border-top: 1px solid var(--meridian-edge);
 }
 
+.meridian-composer__sent-match {
+  max-height: calc(var(--meridian-space-8) * 3);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: var(--meridian-text-sm);
+}
+
 .meridian-composer__discard {
   display: flex;
   gap: var(--meridian-space-2);

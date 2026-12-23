@@ -2,6 +2,8 @@ import { useCallback, useLayoutEffect, useMemo, useState } from "react";
 
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { readWireString } from "#renderer/lib/wire/strings.js";
+import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { codeWords, refusalCause } from "#renderer/lib/code-words.js";
@@ -19,6 +21,7 @@ import { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { useServeComposerRequests } from "../../hooks/useServeComposerRequests.js";
 import { offeredRunControls, type PaletteRunControl } from "../../run/controls/gating.js";
 import { runControlCallsOver } from "../../run/controls/hooks/useLeadRunControls.js";
+import { useInterruptKeybinding } from "../../run/controls/hooks/useInterruptKeybinding.js";
 import { useRunControlDispatch } from "../../run/controls/hooks/useRunControlDispatch.js";
 import { SteerBox } from "./SteerBox.js";
 
@@ -27,6 +30,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const { child, sessionStore, isFocused } = props;
   const { bridge, draftStore } = props.context;
   const { sessionId } = sessionStore;
+  const body = useSessionPartition(sessionStore, "run")[child.childRunId]?.body;
   const clock = useClock();
   const calls = useMemo(() => runControlCallsOver(bridge), [bridge]);
   const { dispatcher, dispatch } = useRunControlDispatch(bridge, calls);
@@ -113,6 +117,12 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
       );
     });
   };
+  useInterruptKeybinding(
+    "child",
+    isFocused && offeredRunControls(child.state).includes("interrupt")
+      ? () => press("interrupt")
+      : undefined,
+  );
   const paused = child.state === "paused" || child.state === "pausing";
   const cause = runFailureWords(child.head.failureReason?.failureCause, useClockLocale());
   const status =
@@ -136,6 +146,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         isChild
         activity={status}
         startedAt={child.head.startedAt}
+        stoppedAt={child.head.endedAt ?? readWireString(body?.["stateChangedAt"])}
       >
         {offeredRunControls(child.state).map((act) =>
           act === "interrupt" ? (

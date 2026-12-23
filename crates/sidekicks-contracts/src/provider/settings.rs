@@ -44,6 +44,8 @@ use crate::wire::text::FreeFormText;
 pub mod rules;
 
 ts_constants! {
+    /// The step in percentage points between provider compaction choices.
+    PROVIDER_COMPACT_PERCENT_STEP = CompactPercent::STEP;
     /// The longest provider command version, as the command prints it, in code points; the
     /// provider crate stores and checks a printed version within the same bound.
     pub const PROVIDER_VERSION_MAX_LEN: usize = 128;

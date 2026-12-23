@@ -25,7 +25,7 @@ import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import { SendIconButton } from "../../components/SendIconButton.js";
 import type { SendController } from "../send/controller-contract.js";
 import { useSendControllerReading } from "../hooks/useSendControllerReading.js";
-import { useSendOnEnter } from "../hooks/useSendOnEnter.js";
+import { useSendKeybinding } from "../hooks/useSendKeybinding.js";
 import { draftLineIn } from "../caret.js";
 
 /** What Send is handed beyond the composer's own props. */
@@ -56,7 +56,7 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
     composerDraftKey(props.sessionStore.sessionId),
   );
   const held = useSyncExternalStore(props.heldDraft.subscribe, props.heldDraft.snapshot);
-  useSendOnEnter(props.region, controller.send);
+  useSendKeybinding(props.region, controller.send);
   useDismissLateRefusalOnEdit(props.region, controller.dismissLateRefusal);
 
   return (

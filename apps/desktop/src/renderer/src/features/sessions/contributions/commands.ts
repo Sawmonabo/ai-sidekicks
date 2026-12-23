@@ -1,14 +1,11 @@
-// The pane layout's palette rows, the four moves' chords and the inspector's. Each row is
+// The pane layout's palette rows and shortcuts. Each row is
 // contributed once at composition time and resolves the newest mounted pane layout
 // (`MountedPaneLayouts`) when it is pressed. A layout that closed takes no press.
 //
-// The moves are chords in the window's table, live only with focus in a pane, and the inspector's
-// is live anywhere in a session: the table skips a press in a text field, so there the keys reach
-// the field, and inside the terminal the table answers only the key it derives for a chord (⌘
-// chords on macOS, Ctrl+Shift elsewhere); every other press reaches the shell. Focusing and
-// closing stay on the block's own element behind the wider `isEditableTarget`
-// (`lib/editable-target.ts`), since a listbox in a pane takes bare arrows.
+// A move needs focus in a pane. Opening a pane works from the message box too. Inside the
+// terminal the table answers only the keys it derives for the shell.
 
+import { OPEN_INSPECTOR_COMMAND_ID } from "#renderer/lib/chord/inspector.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
@@ -38,12 +35,8 @@ const WHEN_PANE_FOCUSED = "sessionActive && paneFocused";
 /** The session header's pane commands. */
 const TOGGLE_REVIEW_COMMAND_ID = "paneLayout.toggleReview";
 const OPEN_PREVIEW_COMMAND_ID = "paneLayout.openPreview";
-const OPEN_INSPECTOR_COMMAND_ID = "paneLayout.openInspector";
 
-/** Default shortcut printed beside the inspector in the session menu. */
-export const OPEN_INSPECTOR_CHORD = "$mod+i";
-
-/** The four move chords and the inspector's. */
+/** Pane moves and the shortcuts that open or toggle a pane. */
 const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
   {
     chord: "Alt+Shift+ArrowLeft",
@@ -65,9 +58,13 @@ const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
     commandId: PANE_MOVE_COMMAND_IDS.moveTerminalDown,
     when: WHEN_PANE_FOCUSED,
   },
-  { chord: "$mod+Shift+g", commandId: TOGGLE_REVIEW_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
-  { chord: "$mod+Shift+b", commandId: OPEN_PREVIEW_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
-  { chord: OPEN_INSPECTOR_CHORD, commandId: OPEN_INSPECTOR_COMMAND_ID, when: WHEN_SESSION_ACTIVE },
+  ...[
+    { chord: "$mod+Shift+g", commandId: TOGGLE_REVIEW_COMMAND_ID },
+    { chord: "$mod+Shift+b", commandId: OPEN_PREVIEW_COMMAND_ID },
+    { chord: "$mod+Shift+t", commandId: "paneLayout.toggleTerminal" },
+    { chord: "$mod+Shift+s", commandId: "paneLayout.toggleAgents" },
+    { chord: "$mod+i", commandId: OPEN_INSPECTOR_COMMAND_ID },
+  ].map((binding) => ({ ...binding, when: WHEN_SESSION_ACTIVE, allowInTextInput: true })),
 ];
 
 /** Build the palette commands, given the acts each one performs. */
@@ -145,8 +142,25 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
       run: acts.toggleReview,
     },
     {
+      id: "paneLayout.toggleTerminal",
+      title: "Terminal",
+      description: "Opens or closes the terminal pane for this session.",
+      group: PANE_LAYOUT_COMMAND_GROUP,
+      when: WHEN_SESSION_ACTIVE,
+      run: acts.toggleTerminal,
+    },
+    {
+      id: "paneLayout.toggleAgents",
+      title: "Sidekicks",
+      description: "Opens or closes the Sidekicks pane for this session.",
+      group: PANE_LAYOUT_COMMAND_GROUP,
+      when: WHEN_SESSION_ACTIVE,
+      run: acts.toggleAgents,
+    },
+    {
       id: OPEN_PREVIEW_COMMAND_ID,
       title: "Preview",
+      description: "Opens the Preview pane for this session.",
       name: "Open Preview",
       group: PANE_LAYOUT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
@@ -156,6 +170,7 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
     {
       id: OPEN_INSPECTOR_COMMAND_ID,
       title: "Inspector",
+      description: "Opens the inspector pane for this session.",
       name: "Open inspector",
       group: PANE_LAYOUT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
@@ -210,6 +225,8 @@ function actsOnTheMountedPaneLayout(mountedLayouts: MountedPaneLayouts): PaneLay
     moveTerminalDown: () => {
       perform("moveTerminalDown");
     },
+    toggleTerminal: () => perform("toggleTerminal"),
+    toggleAgents: () => perform("toggleAgents"),
     toggleReview: () => {
       perform("toggleReview");
     },

@@ -369,6 +369,11 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       openFind: findAndJump.onOpen,
       closeFind: findAndJump.onClose,
       stepFind: onStep,
+      stepAsk: (direction) => {
+        const middle = viewport.middleRowKey();
+        const row = middle === undefined ? undefined : transcriptWindow.rowsByKey.get(middle);
+        command.stepAsk(row?.cursor, direction);
+      },
       jumpToTail: viewport.jumpToTail,
       foldEveryRun,
       unfoldEveryRun,
@@ -499,7 +504,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
         {command.refusal === undefined ? null : (
           <InlineRefusal
             code={command.refusal.code}
-            detail="Couldn't find the command"
+            detail={command.isAsk ? "Couldn't find the message" : "Couldn't find the command"}
             attempt={command.refusal}
           />
         )}

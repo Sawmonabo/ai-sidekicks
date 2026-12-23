@@ -252,14 +252,26 @@ impl ClaudeLaunchHeld {
         });
     }
 
-    /// The changes that wait for the owed relaunch, oldest first, as the session record shows
-    /// them.
-    pub(crate) fn waiting_changes(&self) -> Vec<SessionWaitingChange> {
-        lock(&self.owed)
-            .waiting
-            .iter()
-            .map(|waiting| waiting.change.clone())
-            .collect()
+    /// A frame can start or finish the work holding up a pending change.
+    pub(crate) fn has_pending_changes(&self) -> bool {
+        !lock(&self.owed).waiting.is_empty()
+    }
+
+    /// Only a relaunch held up by background work needs an explanation on the changed rows.
+    pub(crate) fn changed_waiting_list(
+        &self,
+        shown: &[SessionWaitingChange],
+        has_background_work: impl FnOnce() -> bool,
+    ) -> Option<Vec<SessionWaitingChange>> {
+        let owed = lock(&self.owed);
+        if owed.rules != RuleRelaunch::AfterBackgroundWork
+            || owed.waiting.is_empty()
+            || !has_background_work()
+        {
+            return (!shown.is_empty()).then(Vec::new);
+        }
+        let changes = owed.waiting.iter().map(|waiting| &waiting.change);
+        (!changes.clone().eq(shown)).then(|| changes.cloned().collect())
     }
 
     /// Whether the process holds a command sandbox from its launch, which only a send that turns

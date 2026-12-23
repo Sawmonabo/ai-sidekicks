@@ -36,6 +36,10 @@ import type { HeldValues } from "#renderer/store/session/held-values.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
 import type { NewSessionProject } from "../../new-session/control-contract.js";
+import {
+  availableLevels,
+  nearestAvailableLevel,
+} from "#renderer/components/LeadControls/levels.js";
 import { LeadControls } from "#renderer/components/LeadControls/LeadControls.js";
 import { failedRead, readLeadControls } from "#renderer/store/providers/lead.js";
 import { DRAFT_LEAD, DraftLeadSelection } from "../selection.js";
@@ -167,7 +171,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       outputSpeed: lead?.outputSpeed,
       onModel: (name, row) => {
         if (row !== controls.model) {
-          selection.chooseModel(name, row, requested?.effort ?? null);
+          selection.chooseModel(name, row, effort);
         }
       },
       onEffort:
@@ -234,11 +238,5 @@ function permittedLevel(
   if (resolved === undefined || chosen === undefined) {
     return resolved?.permissionLevel;
   }
-  if (chosen === "sandboxed" && resolved.sandboxUnavailableReason !== undefined) {
-    return undefined;
-  }
-  if (resolved.modes.includes(chosen)) {
-    return chosen;
-  }
-  return chosen === "reviewed" && resolved.modes.includes("ask") ? "ask" : undefined;
+  return nearestAvailableLevel(chosen, availableLevels(resolved));
 }

@@ -167,7 +167,6 @@ async fn read_lead(
     if let Some((binding, record)) = current {
         lead.permission_level = record.permission_level;
         lead.session_mode = record.session_mode;
-        lead.waiting_changes = Some(record.waiting_changes);
         if reads_current_model {
             lead.model_id = binding.model_id;
             lead.effort = driver

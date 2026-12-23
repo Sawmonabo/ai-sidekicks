@@ -1,12 +1,14 @@
 // One keystroke, parsed, matched and compared. The only tinykeys use is here: `parseKeybinding`
-// turns `"$mod+KeyK"` into modifier sets and a key, and `matchKeybindingPress` matches a
+// turns `"$mod+k"` into modifier sets and a key, and `matchKeybindingPress` matches a
 // `KeyboardEvent` against a parsed press. `tinykeys()` itself is not used (see
 // `table.ts`). Printing and speaking chords lives in `lib/chord/format.ts`; the shared
 // key fold keeps the printer and the conflict comparator agreeing that `k` and `KeyK` are one
 // key.
 
 import { matchKeybindingPress, parseKeybinding, type KeybindingPress } from "tinykeys";
-import { foldChordKeyToken } from "#renderer/lib/chord/format.js";
+import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { encodeChordKeyCode, foldChordKeyToken } from "#renderer/lib/chord/format.js";
 import {
   PLATFORM_MODIFIER_CHORD_TOKEN,
   SPELLED_MODIFIER_TOKENS,
@@ -61,12 +63,40 @@ export function parseChord(chord: string): ChordParseResult {
       message: `"${trimmed}" names ${unknownModifier}, which is not a modifier key`,
     };
   }
-  return { ok: true, press };
+  if (typeof key !== "string") return { ok: true, press };
+  const letter = /^(?:Key)?([a-z])$/i.exec(key)?.[1];
+  const token = letter ?? encodeChordKeyCode(key);
+  return { ok: true, press: [press[0], press[1], token] };
 }
 
-/** Whether this event satisfies this parsed chord; tinykeys owns the semantics. */
-export function chordMatchesEvent(press: KeybindingPress, event: KeyboardEvent): boolean {
-  return matchKeybindingPress(event, press);
+/** AltGr produces text even on systems reporting the press as Ctrl+Alt. */
+export function isAltGraphPress(
+  event: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey"> &
+    Partial<Pick<KeyboardEvent, "key" | "code" | "getModifierState">>,
+  convention: KeyboardConvention,
+): boolean {
+  if (convention.applicationModifier !== "Control") return false;
+  if (event.getModifierState?.("AltGraph")) return true;
+  return (
+    event.ctrlKey &&
+    event.altKey &&
+    event.key !== undefined &&
+    convention.controlAltTypes?.(event.key, event.code ?? "", event.shiftKey) === true
+  );
+}
+
+/** Follow the typed letter across layouts, falling back to its US position on non-Latin keys. */
+export function chordMatchesEvent(
+  press: KeybindingPress,
+  event: KeyboardEvent,
+  convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
+): boolean {
+  const [required, optional, key] = press;
+  const option = convention.applicationModifier === "Meta" && required.includes("Alt");
+  if (typeof key === "string" && key.length === 1 && (option || !/^[a-z]$/i.test(event.key))) {
+    press = [required, optional, encodeChordKeyCode(key)];
+  }
+  return matchKeybindingPress(event, press) && !isAltGraphPress(event, convention);
 }
 
 /**

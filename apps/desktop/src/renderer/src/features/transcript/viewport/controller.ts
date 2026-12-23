@@ -500,23 +500,25 @@ export class ViewportController {
     this.#deferredHold.armAnchoredHoldAtCommit();
   }
 
+  /** Read the row under the middle of the viewport at the instant of a keyboard jump. */
+  public middleRowKey(): string | undefined {
+    const index = this.#middleIndex();
+    return index === undefined ? undefined : this.#rowKeys[index];
+  }
+
   /**
    * Keeps the row nearest the middle of the view where it stands through a change no control on
    * the page was pressed for, as folding every run is. The nearest row `survives` says stays in
    * the list is held, walking out from the middle a row at a time on either side.
    */
   public holdRowNearestMiddle(survives: (rowKey: string) => boolean): void {
-    const geometry = this.scroll.geometry;
-    const middle = this.#virtualizer?.getVirtualItemForOffset(
-      (geometry?.scrollTop ?? 0) + (geometry?.viewportHeight ?? 0) / 2,
-    );
+    const middle = this.#middleIndex();
     if (middle === undefined) {
       return;
     }
     const rowKeys = this.#rowKeys;
     for (let distance = 0; distance < rowKeys.length; distance += 1) {
-      const indexes =
-        distance === 0 ? [middle.index] : [middle.index - distance, middle.index + distance];
+      const indexes = distance === 0 ? [middle] : [middle - distance, middle + distance];
       for (const index of indexes) {
         const rowKey = rowKeys[index];
         if (rowKey !== undefined && survives(rowKey)) {
@@ -637,6 +639,13 @@ export class ViewportController {
     this.#edgeJump.dispose();
     this.#virtualizer = undefined;
     this.#disposed = true;
+  }
+
+  #middleIndex(): number | undefined {
+    const geometry = this.scroll.geometry;
+    return this.#virtualizer?.getVirtualItemForOffset(
+      (geometry?.scrollTop ?? 0) + (geometry?.viewportHeight ?? 0) / 2,
+    )?.index;
   }
 
   /**

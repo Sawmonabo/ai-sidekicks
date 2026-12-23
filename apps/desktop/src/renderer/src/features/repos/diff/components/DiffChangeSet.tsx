@@ -11,6 +11,7 @@ import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { usePaneControls } from "#renderer/components/PaneFrame/usePaneControls.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { observeElementResize } from "#renderer/lib/element-resize.js";
+import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { paneRegionName } from "#renderer/components/PaneFrame/PaneFrame.js";
@@ -114,26 +115,14 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       return next;
     });
   }
+  const nextFile = useLocalKeybinding("review.nextFile");
+  const previousFile = useLocalKeybinding("review.previousFile");
   function moveFile(event: React.KeyboardEvent<HTMLDivElement>): void {
-    if (
-      !review ||
-      event.defaultPrevented ||
-      event.nativeEvent.isComposing ||
-      event.altKey ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.shiftKey ||
-      isEditableTarget(event.target)
-    )
-      return;
-    if (event.key !== "j" && event.key !== "k") return;
+    if (!review || event.repeat || isEditableTarget(event.target)) return;
+    const forward = nextFile(event.nativeEvent);
+    if (!forward && !previousFile(event.nativeEvent)) return;
     const index = diff.files.findIndex((file) => file.path === selectedFilePath);
-    const next =
-      index < 0
-        ? event.key === "j"
-          ? 0
-          : diff.files.length - 1
-        : index + (event.key === "j" ? 1 : -1);
+    const next = index < 0 ? (forward ? 0 : diff.files.length - 1) : index + (forward ? 1 : -1);
     const file = diff.files[next];
     if (file) selectFilePath(file.path);
     event.preventDefault();

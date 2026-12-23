@@ -7,3 +7,8 @@ import { FuzzyMatcher } from "@ai-sidekicks/search-ranking";
 
 /** The app's matcher, which the markdown worker's connection provides with the module it posts. */
 export const appFuzzyMatcher: FuzzyMatcher = new FuzzyMatcher();
+
+/** Keep filtering by the name a person sees while the ranking module is unavailable. */
+export function matchesName(name: string, query: string): boolean {
+  return name.toLowerCase().includes(query.toLowerCase());
+}

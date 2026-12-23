@@ -25,3 +25,12 @@ export function availableLevels(
       !(level === "sandboxed" && resolved.sandboxUnavailableReason !== undefined),
   );
 }
+
+/** Keep the requested level or the closest more careful one the new provider allows. */
+export function nearestAvailableLevel(
+  requested: PermissionLevel,
+  levels: readonly PermissionLevel[],
+): PermissionLevel | undefined {
+  const rank = PERMISSION_ORDER.indexOf(requested);
+  return levels.findLast((choice) => PERMISSION_ORDER.indexOf(choice) <= rank);
+}

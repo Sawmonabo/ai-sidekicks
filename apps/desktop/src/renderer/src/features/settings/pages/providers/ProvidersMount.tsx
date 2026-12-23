@@ -1,4 +1,3 @@
-import { VoiceChoice } from "./components/VoiceChoice.js";
 // The Providers page over this window's bridge. The registry read, the sign-in, its
 // cancellation, the token registration, the account check and the default move go through
 // `callDaemon`, which takes each reply as the method's generated type. The service's
@@ -134,16 +133,6 @@ export function ProvidersMount(): ReactNode {
         operations={operations}
         refreshWakeHelper={status.retry}
       />
-      {sections.map((section) =>
-        section.voiceKinds.length === 0 ? null : (
-          <section className="meridian-settings-page__block" key={section.provider}>
-            <h3 className="meridian-settings-page__section-head">{section.name}</h3>
-            {section.voiceKinds.map((kind) => (
-              <VoiceChoice key={kind} section={section} kind={kind} />
-            ))}
-          </section>
-        ),
-      )}
     </>
   );
 }

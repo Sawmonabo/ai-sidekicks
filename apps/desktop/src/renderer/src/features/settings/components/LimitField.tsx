@@ -8,21 +8,23 @@ import {
   limitInput,
   limitRequirement,
   readSessionLimit,
-  type SessionLimitKind,
+  type SettingsLimitKind,
 } from "#renderer/lib/wire/limits.js";
 
 /** Edits a nullable bound. An invalid or refused draft stays available for correction. */
 export function LimitField(props: {
-  readonly kind: SessionLimitKind | "size";
+  readonly kind: SettingsLimitKind | "size";
   readonly control: SettingsControl;
   readonly value: number | null;
   readonly disabled: boolean;
   readonly hint?: string;
   readonly isRequired?: boolean;
+  readonly placeholder?: string;
   readonly save: (value: number | null) => Promise<boolean>;
 }): ReactNode {
   const { kind, control, value, disabled, hint, isRequired, save } = props;
   const id = useId();
+  const placeholder = props.placeholder ?? (isRequired ? "Size" : "Unlimited");
   const [draft, setDraft] = useState<string>();
   const [error, setError] = useState<string>();
   const canceled = useRef(false);
@@ -43,7 +45,9 @@ export function LimitField(props: {
       controlElementId={id}
       descriptionLines={hint ? [hint] : []}
       changedFromDefault={
-        value === null || isRequired ? undefined : { defaultDescription: "Unlimited by default" }
+        value === null || isRequired
+          ? undefined
+          : { defaultDescription: placeholder + " by default" }
       }
       renderControl={(description) => (
         <div>
@@ -57,7 +61,7 @@ export function LimitField(props: {
             aria-describedby={description}
             aria-invalid={error !== undefined}
             aria-errormessage={error ? id + "-error" : undefined}
-            placeholder={isRequired ? "Size" : "Unlimited"}
+            placeholder={placeholder}
             value={draft ?? text}
             onFocus={() => {
               canceled.current = false;

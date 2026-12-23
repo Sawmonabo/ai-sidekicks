@@ -8,17 +8,20 @@
 
 import "./ScreenNotice.css";
 
-import { ChordHint } from "../ChordHint/ChordHint.js";
-import { COMMAND_PALETTE_OPEN_CHORD } from "#renderer/lib/chord/command-palette.js";
+import { useContext } from "react";
+import { BoundChordContext, ChordHint } from "../ChordHint/ChordHint.js";
 
 /** Centers `children` on a measure with the command palette hint beneath. */
 export function ScreenNotice(props: { readonly children?: React.ReactNode }): React.JSX.Element {
+  const chord = useContext(BoundChordContext)?.("app.palette");
   return (
     <div className="meridian-screen-notice">
       <div className="meridian-screen-notice__body">{props.children}</div>
-      <p className="meridian-screen-notice__hint">
-        <ChordHint chord={COMMAND_PALETTE_OPEN_CHORD} /> opens the command palette.
-      </p>
+      {chord ? (
+        <p className="meridian-screen-notice__hint">
+          <ChordHint chord={chord} /> opens the command palette.
+        </p>
+      ) : null}
     </div>
   );
 }

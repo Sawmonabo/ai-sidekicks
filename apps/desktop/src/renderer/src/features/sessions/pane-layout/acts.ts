@@ -32,6 +32,8 @@ export interface PaneLayoutActs {
   readonly moveFocusedPaneRight: () => void;
   readonly moveTerminalUp: () => void;
   readonly moveTerminalDown: () => void;
+  readonly toggleTerminal: () => void;
+  readonly toggleAgents: () => void;
   readonly toggleReview: () => void;
   readonly openPreview: () => void;
   readonly openInspector: () => void;
@@ -108,7 +110,15 @@ export function paneLayoutActsOn(
     announce(announcement.message, announcement.politeness);
   };
 
+  const togglePane = (kind: "terminal" | "agents"): void => {
+    const pane = layout.snapshot().panes.find((candidate) => candidate.kind === kind);
+    if (pane) layout.close(pane.paneId);
+    else layout.open({ kind });
+  };
+
   return {
+    toggleTerminal: () => togglePane("terminal"),
+    toggleAgents: () => togglePane("agents"),
     focusNextPane: () => {
       focusStep(1);
     },

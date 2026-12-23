@@ -1,25 +1,46 @@
+import type { RememberedScope } from "@ai-sidekicks/contracts/approval";
+import type { SessionWaitingChange } from "@ai-sidekicks/contracts/session/controls/events";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { RULE_SCOPE_LABELS, RULE_SENSE_LABELS } from "#renderer/lib/approval-vocabulary.js";
+import {
+  RULE_SCOPE_LABELS,
+  RULE_SENSE_LABELS,
+  WAITING_CHANGE_LINE,
+} from "#renderer/lib/approval-vocabulary.js";
 import { ruleLabel, type RevokeRuleCommandInput } from "../contributions/commands.js";
 import { useRevokeRuleCommands } from "../hooks/useRevokeRuleCommands.js";
 
 import "./RememberedRules.css";
 
-/** The rules still offered in the inspector and the command palette. */
-export function RememberedRules(props: RevokeRuleCommandInput): React.JSX.Element {
-  useRevokeRuleCommands(props);
-  if (!props.rules.length) return <Nothing kind="empty" placement="block" title="No rules yet" />;
+/** A revoke can still be waiting for the provider after it has left the editable rules. */
+export function RememberedRules(
+  props: RevokeRuleCommandInput & {
+    readonly waiting?: readonly SessionWaitingChange[] | undefined;
+  },
+): React.JSX.Element {
+  const revoked = props.waiting?.filter((change) => change.kind === "ruleRevoked");
+  // Another window's revoke may reach this window before the updated list does.
+  const rules = revoked?.length
+    ? props.rules.filter(
+        (rule) =>
+          !revoked.some(
+            ({ category, scope }) =>
+              rule.category === category &&
+              rule.scope.kind === scope.kind &&
+              rule.scope.sense === scope.sense &&
+              rule.scope.pattern === scope.pattern,
+          ),
+      )
+    : props.rules;
+  useRevokeRuleCommands({ rules, onRevoke: props.onRevoke });
+  if (!rules.length && !revoked?.length) {
+    return <Nothing kind="empty" placement="block" title="No rules yet" />;
+  }
   return (
     <ul className="meridian-remembered-rules__list">
-      {props.rules.map((rule) => (
+      {rules.map((rule) => (
         <li key={rule.ruleId} className="meridian-remembered-rules__row">
-          <span className="meridian-remembered-rules__line">
-            {RULE_SENSE_LABELS[rule.scope.sense]}{" "}
-            <WireFigure value={rule.scope.pattern} hoverLabel={rule.scope.pattern} truncate />
-            {" · "}
-            {RULE_SCOPE_LABELS[rule.scope.kind]}
-          </span>
+          <RuleLine scope={rule.scope} />
           <button
             type="button"
             className="meridian-clickable-word"
@@ -35,6 +56,23 @@ export function RememberedRules(props: RevokeRuleCommandInput): React.JSX.Elemen
           ) : null}
         </li>
       ))}
+      {revoked?.map((change) => (
+        <li key={JSON.stringify(change)} className="meridian-remembered-rules__row">
+          <RuleLine scope={change.scope} />
+          <span className="meridian-remembered-rules__timing">{WAITING_CHANGE_LINE}</span>
+        </li>
+      ))}
     </ul>
+  );
+}
+
+function RuleLine({ scope }: { readonly scope: RememberedScope }): React.JSX.Element {
+  return (
+    <span className="meridian-remembered-rules__line">
+      {RULE_SENSE_LABELS[scope.sense]}{" "}
+      <WireFigure value={scope.pattern} hoverLabel={scope.pattern} truncate />
+      {" · "}
+      {RULE_SCOPE_LABELS[scope.kind]}
+    </span>
   );
 }

@@ -58,7 +58,7 @@ function hostReasonFor(
 describe("composing rows", () => {
   const commands = [
     command("frame.goToWorkflows", "Workflows"),
-    command("frame.goToSessions", "Sessions"),
+    command("frame.goToSessions", "Sessions list"),
     command("bridge.checkForUpdates", "Check for updates", "Help"),
   ];
   const bindings: readonly Keybinding[] = [
@@ -101,11 +101,11 @@ describe("composing rows", () => {
       commands,
       bindings,
       shippedBindings: bindings,
-      overrides: { "frame.goToSessions": "$mod+b", "bridge.checkForUpdates": null },
+      overrides: { "frame.goToSessions": "$mod+m", "bridge.checkForUpdates": null },
       convention: MAC_KEYBOARD_CONVENTION,
     });
     const changed = rows.filter((row) => row.overridden).map((row) => row.commandId);
-    // In the page's order: by group, so `App` before `Help`.
+    // The Sessions group comes before the remaining App entries.
     expect(changed).toStrictEqual(["frame.goToSessions", "bridge.checkForUpdates"]);
   });
 
@@ -125,12 +125,12 @@ describe("composing rows", () => {
 });
 
 describe("reading a keystroke as a chord", () => {
-  it("composes the held modifiers and the physical key, in the app's order", () => {
+  it("composes the held modifiers and the typed letter, in the app's order", () => {
     const read = readChordFromEvent(
       press({ key: "K", code: "KeyK", metaKey: true, shiftKey: true }),
       MAC_KEYBOARD_CONVENTION,
     );
-    expect(read).toStrictEqual<ChordRecording>({ outcome: "captured", chord: "$mod+Shift+KeyK" });
+    expect(read).toStrictEqual<ChordRecording>({ outcome: "captured", chord: "$mod+Shift+k" });
   });
 
   it("writes the platform's command modifier as `$mod` and the other one literally", () => {
@@ -139,7 +139,7 @@ describe("reading a keystroke as a chord", () => {
       readChordFromEvent(press({ key: "k", code: "KeyK", ctrlKey: true }), MAC_KEYBOARD_CONVENTION),
     ).toEqual({
       outcome: "captured",
-      chord: "Control+KeyK",
+      chord: "Control+k",
     });
     expect(
       readChordFromEvent(
@@ -148,7 +148,7 @@ describe("reading a keystroke as a chord", () => {
       ),
     ).toEqual({
       outcome: "captured",
-      chord: "$mod+KeyK",
+      chord: "$mod+k",
     });
   });
 
@@ -272,7 +272,7 @@ describe("reading what is held right now", () => {
     ]);
     expect(readChordFromEvent(held, MAC_KEYBOARD_CONVENTION)).toStrictEqual<ChordRecording>({
       outcome: "captured",
-      chord: "$mod+Shift+KeyK",
+      chord: "$mod+Shift+k",
     });
   });
 
@@ -305,7 +305,7 @@ describe("filtering rows", () => {
   ];
   const rows = composeKeybindingRows({
     commands: [
-      command("frame.goToSessions", "Sessions"),
+      command("frame.goToSessions", "Sessions list"),
       command("bridge.checkForUpdates", "Check for updates", "Help"),
     ],
     bindings,

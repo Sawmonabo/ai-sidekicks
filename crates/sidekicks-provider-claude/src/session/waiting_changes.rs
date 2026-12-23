@@ -18,11 +18,13 @@ use sidekicks_provider::run::delivery::{InboundDelivery, SessionScopedRow};
 use tokio::sync::Mutex;
 
 use crate::delivery::claude_delivery_origin;
+use crate::delivery::stream::ClaudeSessionStreams;
 use crate::session::state::LiveClaudeSession;
 
 /// The lists every session's record shows, and the reports that change them.
 pub(crate) struct ClaudeWaitingChanges {
     dispatch: Arc<dyn InboundDispatch>,
+    streams: Arc<ClaudeSessionStreams>,
     // The list each session's record shows, with the process that reported it; absent where empty.
     shown: Mutex<HashMap<SessionId, ClaudeShownChanges>>,
 }
@@ -35,9 +37,13 @@ struct ClaudeShownChanges {
 
 impl ClaudeWaitingChanges {
     /// Reports through `dispatch`, which writes each list on its session's record.
-    pub(crate) fn new(dispatch: Arc<dyn InboundDispatch>) -> Self {
+    pub(crate) fn new(
+        dispatch: Arc<dyn InboundDispatch>,
+        streams: Arc<ClaudeSessionStreams>,
+    ) -> Self {
         Self {
             dispatch,
+            streams,
             shown: Mutex::default(),
         }
     }
@@ -47,13 +53,17 @@ impl ClaudeWaitingChanges {
     /// again.
     pub(crate) async fn report(&self, live: &LiveClaudeSession) {
         let mut shown = self.shown.lock().await;
-        let waiting_changes = live.launch_held.waiting_changes();
         let shown_changes = shown
             .get(&live.session_id)
             .map_or(&[][..], |shown| &shown.waiting_changes[..]);
-        if shown_changes == waiting_changes.as_slice()
-            || !self.send(live.session_id, waiting_changes.clone()).await
-        {
+        let Some(waiting_changes) = live.launch_held.changed_waiting_list(shown_changes, || {
+            self.streams
+                .get(live.session_id)
+                .is_some_and(|stream| stream.has_background_work())
+        }) else {
+            return;
+        };
+        if !self.send(live.session_id, waiting_changes.clone()).await {
             return;
         }
         if waiting_changes.is_empty() {

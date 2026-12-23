@@ -42,12 +42,6 @@ pub(crate) const SCOPED_ROOT_SUBPATH: &str = ".";
 pub(crate) struct CodexPermissionConfig {
     /// The profile named by the merged settings.
     pub(crate) default_permissions: Option<String>,
-    /// The sandbox requested by the older settings.
-    pub(crate) sandbox_mode: Option<String>,
-    /// When Codex asks, either a policy name or a granular table.
-    pub(crate) approval_policy: Option<Value>,
-    /// Who reviews the asks.
-    pub(crate) approvals_reviewer: Option<String>,
     /// Every profile, by name.
     #[serde(default)]
     pub(crate) permissions: Option<BTreeMap<String, CodexPermissionProfile>>,
@@ -285,35 +279,22 @@ impl<Config> CodexConfigRead<Config> {
     }
 }
 
-impl CodexPermissionConfig {
-    /// The person's profile before managed requirements, or `None` for the older sandbox keys
-    /// or no selection. Fails if the requested layers are missing.
-    pub(crate) fn configured_profile(
-        &self,
-        layers: Option<&[CodexConfigLayer]>,
-    ) -> Result<Option<&str>, CodexError> {
-        let layers = layers.ok_or_else(unreadable_config_reply)?;
-        let profile = self.default_permissions.as_deref();
-        let enabled = layers
-            .iter()
-            .filter(|layer| layer.disabled_reason.is_none());
-        // Codex honors an explicit session profile even above legacy managed settings.
-        if enabled.clone().any(|layer| {
+/// The layer that selects a profile or the legacy sandbox. A session flag naming a profile
+/// wins even over legacy managed settings. Within one layer a profile takes priority.
+pub(crate) fn selection_layer<'a>(
+    mut enabled: impl Iterator<Item = &'a CodexConfigLayer> + Clone,
+) -> Option<&'a CodexConfigLayer> {
+    enabled
+        .clone()
+        .find(|layer| {
             layer.name.kind == "sessionFlags" && layer.config[DEFAULT_PERMISSIONS_KEY].is_string()
-        }) {
-            return Ok(profile);
-        }
-        // Layers arrive highest first. A profile takes priority within its own layer.
-        for layer in enabled {
-            if layer.config[DEFAULT_PERMISSIONS_KEY].is_string() {
-                return Ok(profile);
-            }
-            if layer.config[SANDBOX_MODE_KEY].is_string() {
-                return Ok(None);
-            }
-        }
-        Ok(profile)
-    }
+        })
+        .or_else(|| {
+            enabled.find(|layer| {
+                layer.config[DEFAULT_PERMISSIONS_KEY].is_string()
+                    || layer.config[SANDBOX_MODE_KEY].is_string()
+            })
+        })
 }
 
 /// The configured profile under the home's managed requirements, absent on legacy settings.
@@ -330,7 +311,17 @@ pub(crate) fn active_profile<'a>(
             .or(requirements.default_permissions.as_deref())
             // Codex accepts an omitted required default only when both built-ins are allowed.
             .or(Some(CODEX_WORKSPACE_PROFILE)),
-        None => config.configured_profile(layers)?,
+        None => {
+            let layers = layers.ok_or_else(unreadable_config_reply)?;
+            let selection = selection_layer(
+                layers
+                    .iter()
+                    .filter(|layer| layer.disabled_reason.is_none()),
+            );
+            config.default_permissions.as_deref().filter(|_| {
+                selection.is_none_or(|layer| layer.config[DEFAULT_PERMISSIONS_KEY].is_string())
+            })
+        }
     })
 }
 

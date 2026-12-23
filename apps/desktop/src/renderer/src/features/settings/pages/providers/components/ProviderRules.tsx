@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import type {
   ProviderProtectedPath,
   ProviderProtectedPathListResponse,
@@ -12,43 +12,31 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { providerSentences, refusedActWords } from "#renderer/lib/code-words.js";
 import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 /** The provider's active rules and read-only protections, refreshed together after each edit. */
 export function ProviderRules({ section }: { readonly section: ProviderSection }): ReactNode {
   const bridge = usePlatformBridge();
-  const { name, provider, places } = section;
-  const [revision, setRevision] = useState(0);
-  const [rules, setRules] = useState<DaemonReply<Rules>>();
-  const [paths, setPaths] = useState<DaemonReply<Paths>>();
+  const { name, provider } = section;
+  const { reply: rules, retry } = useDaemonRead(
+    useCallback(
+      (signal: AbortSignal) =>
+        callDaemon(bridge, "provider.standingRule.list", { provider }, { signal }),
+      [bridge, provider],
+    ),
+  );
+  // The two lists can each start a provider command. Read them in sequence.
+  const readPaths = useCallback(
+    (signal: AbortSignal) =>
+      callDaemon(bridge, "provider.protectedPath.list", { provider }, { signal }),
+    [bridge, provider],
+  );
+  const { reply: paths } = useDaemonRead(rules === undefined ? undefined : readPaths);
   const [confirming, setConfirming] = useState<ProviderStandingRuleId>();
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    async function read(): Promise<void> {
-      const standing = await callDaemon(
-        bridge,
-        "provider.standingRule.list",
-        { provider },
-        { signal },
-      );
-      if (signal.aborted) return;
-      setRules(standing);
-      const protectedPaths = await callDaemon(
-        bridge,
-        "provider.protectedPath.list",
-        { provider },
-        { signal },
-      );
-      if (!signal.aborted) setPaths(protectedPaths);
-    }
-    void read();
-    return () => controller.abort();
-  }, [bridge, provider, places, revision]);
 
   async function revoke(ruleId: ProviderStandingRuleId): Promise<void> {
     setSaving(true);
@@ -60,9 +48,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
       return;
     }
     setConfirming(undefined);
-    setRules(undefined);
-    setPaths(undefined);
-    setRevision((current) => current + 1);
+    retry();
   }
 
   return (
@@ -169,7 +155,7 @@ function sourceOf(rule: ProviderStandingRule): string {
     scope === undefined
       ? "managed settings"
       : scope.kind === "project"
-        ? "project"
+        ? "project settings"
         : scope.kind === "accountHome"
           ? "account home"
           : "personal settings";
@@ -189,7 +175,7 @@ function Notices({
   return reply.value.ignored.map((row) => {
     const ref = row.openPath === undefined ? undefined : reply.fileRefs?.[row.openPath];
     return (
-      <div key={JSON.stringify(row)}>
+      <div key={JSON.stringify(row)} className="meridian-settings-page__aside">
         {section.name} ignored{" "}
         {placedPath(row.file ?? `its ${section.settingsFileWord}`, row.place)}
         {" · "}

@@ -1,18 +1,10 @@
 // What can be said about a candidate binding set before it is installed, and which chords
 // the host takes before this application sees them.
 //
-// Every verdict comes from the keybinding table itself: conflicts from
-// `KeybindingTable.conflictsIn` (a pre-flight check that avoids a half-replaced table), and dropped
-// rows from offering each binding to a throwaway table. A second overlap rule or chord parser here
-// would drift from the table. Each operating system's keyboard lists the chords it consumes, so a
-// binding on one installs but never fires, and may name a modifier it keeps for itself in every
-// chord. A chord reaches the lookup in its one spelling, so only its key is folded: `$mod+escape`
-// meets `$mod+Escape`.
+// Preparing the bindings uses the same parser and conflict rules as installing them.
 
-import { CommandRegistry } from "../commands/registry.js";
+import { prepareBindings, detectConflicts, type KeybindingConflict } from "./conflicts.js";
 import { type Keybinding } from "../commands/keybinding.js";
-import { type KeybindingConflict } from "./conflicts.js";
-import { KeybindingTable } from "./table.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { foldChordKeyToken, splitChordTokens } from "#renderer/lib/chord/format.js";
@@ -50,30 +42,17 @@ export function reservedChordReason(
   })?.reason;
 }
 
-/**
- * Asks the keybinding table what is wrong with this set. Drops are found by offering each binding
- * alone to a throwaway table, which cannot conflict with itself and so cannot throw; the probe
- * table is never installed, so no keystroke reaches it.
- */
+/** Report every dropped or conflicting binding without installing any listener. */
 export function auditKeybindings(bindings: readonly Keybinding[]): KeybindingAudit {
-  const probeTable = new KeybindingTable({
-    // An empty registry, so validation cannot reach the window's commands.
-    registry: new CommandRegistry(),
-    readContext: () => ({}),
-  });
-  const dropped: DroppedBinding[] = [];
-  for (const binding of bindings) {
-    probeTable.setBindings([binding]);
-    const diagnostic = probeTable.diagnostics()[0];
-    if (diagnostic !== undefined) {
-      dropped.push({
-        commandId: binding.commandId,
-        chord: binding.chord,
-        reason: diagnostic.detail,
-      });
-    }
-  }
-  return { conflicts: KeybindingTable.conflictsIn(bindings), dropped };
+  const { prepared, diagnostics } = prepareBindings(bindings);
+  return {
+    conflicts: detectConflicts(prepared),
+    dropped: diagnostics.map(({ binding, detail }) => ({
+      commandId: binding.commandId,
+      chord: binding.chord,
+      reason: detail,
+    })),
+  };
 }
 
 // The chord as spelled, its key folded as tinykeys compares a key.

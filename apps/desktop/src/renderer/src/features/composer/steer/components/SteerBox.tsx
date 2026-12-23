@@ -29,6 +29,7 @@ import { steerDraftKey } from "../../draft-line/draft-key.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import type { RunControlDispatcher } from "../../run/controls/services/dispatch.js";
 
+import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
 import "./SteerBox.css";
 
 /** The child the box steers, the dispatcher and where the box keeps its draft and pending sends. */
@@ -51,6 +52,7 @@ export interface SteerBoxProps {
 export function SteerBox(props: SteerBoxProps): React.JSX.Element {
   const { sessionStore, childHandle, agentName, agent, dispatcher, draftStore, clock } = props;
   const { sessionId, heldValues, sentMessages, composerRequests } = sessionStore;
+  const matchesSend = useLocalKeybinding("composer.send");
   const label = agentName === null ? "Steer" : `Steer ${agentName}`;
   const editing = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
   const draftKey = steerDraftKey(sessionId, childHandle);
@@ -156,9 +158,9 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
             if (event.key === "Escape" && leaveMessageEdit(sessionStore)) {
               event.preventDefault();
               event.stopPropagation();
-            } else if (event.key === "Enter" && !event.shiftKey) {
+            } else if (matchesSend(event.nativeEvent)) {
               event.preventDefault();
-              event.currentTarget.form?.requestSubmit();
+              if (!event.repeat) event.currentTarget.form?.requestSubmit();
             }
           }}
           // The child's own composer, so it grows as the composer's line does.

@@ -63,6 +63,9 @@ import { useGoneSessionReturn } from "./hooks/useGoneSessionReturn.js";
 import { useHashRouteBinding } from "./hooks/useHashRouteBinding.js";
 import { useHeldPaste } from "./hooks/useHeldPaste.js";
 import { useWindowFocusRefresh } from "./hooks/useWindowFocusRefresh.js";
+import { BoundChordContext } from "#renderer/components/ChordHint/ChordHint.js";
+import { AccountCycle } from "#renderer/layout/AccountCycle/AccountCycle.js";
+import { useAccountCycle } from "#renderer/layout/AccountCycle/hooks/useAccountCycle.js";
 import { useWindowCommands } from "./hooks/useWindowCommands.js";
 import { useViewDrag } from "./hooks/useViewDrag.js";
 import { useWindowTitle } from "./hooks/useWindowTitle.js";
@@ -163,7 +166,12 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
 
   useHeldPaste(bridge, ownerWindow, props.openWindow.windowId);
 
+  const cycle = useAccountCycle(
+    { bridge, frameStore, route, sessionStoreRegistry: appStores.sessionStoreRegistry },
+    ownerWindow,
+  );
   const { palette, readBoundChord } = useWindowCommands({
+    cycleAccounts: cycle.press,
     route,
     lastOpenedSessionId,
     ownerWindow,
@@ -227,53 +235,56 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
       }}
     >
       {hasServiceAnswered ? <WindowTitle {...props} /> : null}
-      <SessionDestinationsProvider context={screenContext}>
-        {detachedPane ? (
-          <LiveAnnouncerProvider clock={clock}>
-            <DetachedPane
-              context={screenContext}
-              address={detachedPane}
-              windowId={props.openWindow.windowId}
-              onReturn={() =>
-                windows.returnPane({ store: frameStore, openWindow: props.openWindow })
-              }
-            />
-            <CommandPalette
-              {...palette}
-              registry={commandRegistry}
-              convention={HOST_KEYBOARD_CONVENTION}
-              scopeLabel={describePaletteScope(route)}
-            />
-          </LiveAnnouncerProvider>
-        ) : (
-          <>
-            <SessionSearch bridge={bridge} frameStore={frameStore} />
-            <AppShell
-              context={screenContext}
-              screenRegistry={screenRegistry}
-              lastSettingsPage={appStores.lastSettingsPage}
-              palette={palette}
-              readBoundChord={readBoundChord}
-              onCycleColorScheme={cycleColorScheme}
-              isUpdateStaged={isUpdateStaged(updateReading.reading)}
-              isUnderBootCover={!hasServiceAnswered}
-              onWindowFloorChange={(floor) => {
-                bridge.window
-                  .setMinimumSize(props.openWindow.windowId, floor)
-                  .catch((failure: unknown) => {
-                    recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
-                  });
-              }}
-            >
-              {isViewRoute(route) ? (
-                <SessionViews context={screenContext} windows={windows} drag={drag} />
-              ) : (
-                <AppRouter context={screenContext} />
-              )}
-            </AppShell>
-          </>
-        )}
-      </SessionDestinationsProvider>
+      <BoundChordContext value={readBoundChord}>
+        <SessionDestinationsProvider context={screenContext}>
+          {detachedPane ? (
+            <LiveAnnouncerProvider clock={clock}>
+              <DetachedPane
+                context={screenContext}
+                address={detachedPane}
+                windowId={props.openWindow.windowId}
+                onReturn={() =>
+                  windows.returnPane({ store: frameStore, openWindow: props.openWindow })
+                }
+              />
+              <CommandPalette
+                {...palette}
+                registry={commandRegistry}
+                convention={HOST_KEYBOARD_CONVENTION}
+                scopeLabel={describePaletteScope(route)}
+              />
+            </LiveAnnouncerProvider>
+          ) : (
+            <>
+              <SessionSearch bridge={bridge} frameStore={frameStore} />
+              <AppShell
+                context={screenContext}
+                screenRegistry={screenRegistry}
+                lastSettingsPage={appStores.lastSettingsPage}
+                palette={palette}
+                readBoundChord={readBoundChord}
+                onCycleColorScheme={cycleColorScheme}
+                isUpdateStaged={isUpdateStaged(updateReading.reading)}
+                isUnderBootCover={!hasServiceAnswered}
+                onWindowFloorChange={(floor) => {
+                  bridge.window
+                    .setMinimumSize(props.openWindow.windowId, floor)
+                    .catch((failure: unknown) => {
+                      recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
+                    });
+                }}
+              >
+                {isViewRoute(route) ? (
+                  <SessionViews context={screenContext} windows={windows} drag={drag} />
+                ) : (
+                  <AppRouter context={screenContext} />
+                )}
+              </AppShell>
+            </>
+          )}
+        </SessionDestinationsProvider>
+      </BoundChordContext>
+      {cycle.mark ? <AccountCycle {...cycle.mark} /> : null}
     </SessionViewsContext>
   );
 }

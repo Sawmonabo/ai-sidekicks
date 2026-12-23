@@ -1,0 +1,29 @@
+.meridian-account-cycle {
+  position: fixed;
+  inset-block-start: 50%;
+  inset-inline-start: 50%;
+  transform: translate(-50%, -50%);
+  max-inline-size: calc(100% - var(--meridian-space-6));
+  max-block-size: calc(100% - var(--meridian-space-6));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-lg);
+  background: var(--meridian-surface-raised);
+  box-shadow: var(--meridian-shadow-float);
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-account-cycle > div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--meridian-space-4);
+  padding: var(--meridian-space-2);
+}
+
+.meridian-account-cycle [aria-current="true"] {
+  color: var(--meridian-accent-text);
+  background: var(--meridian-surface);
+}

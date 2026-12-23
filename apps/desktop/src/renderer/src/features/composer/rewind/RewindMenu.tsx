@@ -13,7 +13,10 @@ import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { draftLineIn } from "../draft-line/caret.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
 import { readComposerTarget } from "../target.js";
-import { readRewindMessages, type RewindMessage } from "./messages.js";
+import {
+  readSentMessages,
+  type SentMessage,
+} from "#renderer/services/daemon/session/sent-messages.js";
 import "./RewindMenu.css";
 
 const SECOND_ESCAPE_MS = 500;
@@ -106,32 +109,33 @@ function RewindChoices({
 }: Pick<RewindProps, "sessionStore" | "bridge"> & {
   readonly close: () => void;
 }): React.JSX.Element {
-  const [messages, setMessages] = useState<readonly RewindMessage[]>([]);
+  const [messages, setMessages] = useState<readonly SentMessage[]>([]);
   const [page, setPage] = useState<{ before?: EventCursor }>({});
   const [earlier, setEarlier] = useState<EventCursor>();
   const [reading, setReading] = useState(true);
   const [failure, setFailure] = useState<string>();
-  const [selected, setSelected] = useState<RewindMessage>();
+  const [selected, setSelected] = useState<SentMessage>();
   const [requested, setRequested] = useState(false);
   const prompt = useRestorePrompt(sessionStore, REWIND);
   const restore = sessionRestore(sessionStore, bridge);
   useEffect(() => {
     const controller = new AbortController();
-    void readRewindMessages(bridge, sessionStore.sessionId, page.before, controller.signal).then(
-      (reply) => {
-        if (controller.signal.aborted) {
-          return;
-        }
-        setReading(false);
-        if (reply.status === "refused") {
-          const { code, reason, detail } = reply.refusal;
-          setFailure(refusalCause(code, reason, detail));
-          return;
-        }
-        setMessages((prior) => [...prior, ...reply.value.messages]);
-        setEarlier(reply.value.earlier);
-      },
-    );
+    void readSentMessages(bridge, sessionStore.sessionId, page.before, controller.signal, {
+      direction: "older",
+      field: "firstWords",
+    }).then((reply) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      setReading(false);
+      if (reply.status === "refused") {
+        const { code, reason, detail } = reply.refusal;
+        setFailure(refusalCause(code, reason, detail));
+        return;
+      }
+      setMessages((prior) => [...prior, ...reply.value.messages]);
+      setEarlier(reply.value.next);
+    });
     return () => controller.abort();
   }, [sessionStore, bridge, page]);
 
@@ -156,7 +160,7 @@ function RewindChoices({
     for (const message of messages) {
       choices.push({
         key: message.cursor,
-        label: message.firstWords,
+        label: message.text,
         press: () => setSelected(message),
       });
     }
@@ -229,7 +233,7 @@ function RewindChoices({
         }
       }}
     >
-      {selected === undefined ? null : <div>{selected.firstWords}</div>}
+      {selected === undefined ? null : <div>{selected.text}</div>}
       {failure === undefined ? null : (
         <AnnouncedLine element="div" words={failure} politeness="assertive" />
       )}

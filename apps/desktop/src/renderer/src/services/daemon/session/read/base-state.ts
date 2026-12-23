@@ -27,7 +27,6 @@ import type {
 import { projectLiveRun } from "#renderer/store/session/events/run/lifecycle-projector.js";
 import {
   heldRowCursor,
-  type PendingWorkingFolderRead,
   type RepairReopening,
   type SessionBaseState,
 } from "#renderer/store/session/state.js";
@@ -92,7 +91,7 @@ function windowBaseStateOf(
     identity: identityOf(record),
     workflowDefinitionId: record.session.workflowDefinitionId,
     maxStepsPerTurn: record.session.maxStepsPerTurn,
-    pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
+    ...pendingChangesOf(record),
     entities: liveRunEntitiesOf(record),
     runs: page.runs,
     transcript: page.events,
@@ -121,7 +120,7 @@ function repairBaseStateOf(
     identity: identityOf(record),
     workflowDefinitionId: record.session.workflowDefinitionId,
     maxStepsPerTurn: record.session.maxStepsPerTurn,
-    pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
+    ...pendingChangesOf(record),
     entities: liveRunEntitiesOf(record),
     standingEvents: standingEventsOf(record),
     streamAfterCursor: openableCursor(position, refusedCursors),
@@ -138,11 +137,13 @@ function liveRunEntitiesOf(record: SessionReadResponse): StoredEntity[] {
   return record.liveRuns.map((run) => projectLiveRun(run, readThroughSequence));
 }
 
-/** The record's pending working-folder move, true through its newest position. */
-function pendingWorkingFolderReadOf(record: SessionReadResponse): PendingWorkingFolderRead {
+/** Replay and backward pages cannot put a settled change back on screen. */
+function pendingChangesOf(record: SessionReadResponse) {
+  const readThroughSequence = decodeEventCursor(record.transcriptCursors.latest);
+  const { pendingWorkingFolder, waitingChanges } = record.session;
   return {
-    pendingWorkingFolder: record.session.pendingWorkingFolder,
-    readThroughSequence: decodeEventCursor(record.transcriptCursors.latest),
+    pendingWorkingFolderRead: { pendingWorkingFolder, readThroughSequence },
+    waitingChangesRead: { waitingChanges, readThroughSequence },
   };
 }
 

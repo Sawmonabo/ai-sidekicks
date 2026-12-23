@@ -3,7 +3,7 @@
 
 import { lossyStringify } from "#renderer/lib/wire/errors.js";
 
-import { appFuzzyMatcher } from "#renderer/lib/fuzzy-matcher.js";
+import { appFuzzyMatcher, matchesName } from "#renderer/lib/fuzzy-matcher.js";
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import type { CommandDefinition, CommandFolder } from "./definition.js";
 import {
@@ -142,9 +142,15 @@ export class CommandRegistry {
     const recentRankById = new Map(this.#recentCommandIds.map((id, rank) => [id, rank]));
     return (query) => {
       const trimmedQuery = query.trim();
-      return trimmedQuery.length === 0 || !appFuzzyMatcher.isReady
-        ? rankCommandsForEmptyQuery(visibleCommands, recentRankById)
-        : rankCommandsForQuery(visibleCommands, trimmedQuery, recentRankById);
+      if (trimmedQuery.length === 0)
+        return rankCommandsForEmptyQuery(visibleCommands, recentRankById);
+      if (!appFuzzyMatcher.isReady) {
+        return rankCommandsForEmptyQuery(
+          visibleCommands.filter((command) => matchesName(command.title, trimmedQuery)),
+          recentRankById,
+        );
+      }
+      return rankCommandsForQuery(visibleCommands, trimmedQuery, recentRankById);
     };
   }
 }

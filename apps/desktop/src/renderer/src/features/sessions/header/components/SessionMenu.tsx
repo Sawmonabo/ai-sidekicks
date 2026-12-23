@@ -1,10 +1,11 @@
+import { OPEN_INSPECTOR_COMMAND_ID } from "#renderer/lib/chord/inspector.js";
 import { Menu } from "@base-ui/react/menu";
 import { Fragment, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { composeAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 
-import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
+import { BoundChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -31,7 +32,6 @@ import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { openSessionPane } from "#renderer/store/window/open-session-pane.js";
-import { OPEN_INSPECTOR_CHORD } from "../../contributions/commands.js";
 import {
   canDeleteSession,
   canEditSession,
@@ -260,7 +260,7 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
                         className="meridian-session-menu__row"
                         onClick={() => void inspect()}
                       >
-                        Open inspector <ChordHint chord={OPEN_INSPECTOR_CHORD} />
+                        Open inspector <BoundChordHint commandId={OPEN_INSPECTOR_COMMAND_ID} />
                       </Menu.Item>
                       {source === "row" && !views.isOnScreen(sessionId) ? (
                         <Menu.Item

@@ -28,6 +28,7 @@ import type {
   SaveDialogResult,
   UpdateState,
 } from "#shared/preload-api.js";
+import { readMenuKeys } from "../menu.js";
 import { classifyNavigation, inWindowOrigins, openExternalUrl } from "../windows/navigation.js";
 import type { MainOperatingSystem } from "../operating-system/contract.js";
 import type { ClientHelperProcess } from "../services/daemon/client/process.js";
@@ -325,6 +326,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.requestUpdateDownload]: refuseUnavailableUpdate,
     [BRIDGE_CHANNELS.requestUpdateRestart]: refuseUnavailableUpdate,
     [BRIDGE_CHANNELS.readKeyboardMap]: () => keyboardMapFile.read(),
+    [BRIDGE_CHANNELS.readMenuKeys]: readMenuKeys,
     [BRIDGE_CHANNELS.writeKeyboardMap]: (_event, map) =>
       keyboardMapFile.write(parseKeyboardMap(map)),
     [BRIDGE_CHANNELS.reportWindowDiagnostics]: (_event, reports) => {

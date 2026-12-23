@@ -23,8 +23,10 @@ export interface KeybindingRowBodyProps {
   readonly row: KeybindingRow;
   readonly recording: boolean;
   readonly refusal: Refusal | undefined;
+  readonly message: string | undefined;
+  readonly onTryAgain: (() => void) | undefined;
   readonly onStartRecording: () => void;
-  readonly onRecorded: (recording: CompletedChordRecording) => void;
+  readonly onRecorded: (recording: CompletedChordRecording, event?: KeyboardEvent) => void;
   readonly onReset: () => void;
 }
 
@@ -33,16 +35,6 @@ export function describeShippedChords(chords: readonly string[]): string {
   return chords.length === 0
     ? "no chord"
     : chords.map((chord) => formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)).join(" or ");
-}
-
-/** Show all the ways of invoking a command on the same settings row. */
-export function ChordChoices({ chords }: { readonly chords: readonly string[] }): ReactNode {
-  return chords.map((chord, index) => (
-    <Fragment key={chord}>
-      {index === 0 ? null : " or "}
-      <ChordHint chord={chord} />
-    </Fragment>
-  ));
 }
 
 /**
@@ -104,7 +96,7 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
               return;
             }
             setHeldModifiers([]);
-            props.onRecorded(read);
+            props.onRecorded(read, event.nativeEvent);
           }}
           onKeyUp={(event) => {
             if (!recording) {
@@ -132,13 +124,7 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
             }
             onClick={props.onReset}
           >
-            {row.shippedChords.length === 0 ? (
-              "Reset to no chord"
-            ) : (
-              <>
-                Reset to <ChordChoices chords={row.shippedChords} />
-              </>
-            )}
+            Reset
           </button>
         ) : null}
         {recording ? (
@@ -157,7 +143,20 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
       {row.unavailableReason === undefined ? null : (
         <p className="meridian-keymap__unavailable">{row.unavailableReason}</p>
       )}
-      {props.refusal === undefined ? null : <InlineRefusal {...props.refusal} />}
+      {props.message === undefined ? null : <p>{props.message}</p>}
+      {props.refusal === undefined ? null : (
+        <InlineRefusal {...props.refusal} isQuiet onTryAgain={props.onTryAgain} />
+      )}
     </>
   );
+}
+
+/** Show all the ways of invoking a command on the same settings row. */
+function ChordChoices({ chords }: { readonly chords: readonly string[] }): ReactNode {
+  return chords.map((chord, index) => (
+    <Fragment key={chord}>
+      {index === 0 ? null : " or "}
+      <ChordHint chord={chord} />
+    </Fragment>
+  ));
 }

@@ -6,16 +6,16 @@
 // (`registries/keybindings/audit.ts`); this module only joins the answers to rows.
 //
 // {@link readChordFromEvent} is the page's half of the recorder seam: the override store decides
-// whether its chord can be bound. Chords use `KeyboardEvent.code` (`KeyK`, not `k`) where the
-// host supplies one, as `lib/chord/format.ts` does, so a binding stays on the same physical key on
-// AZERTY and Dvorak.
+// whether its chord can be bound. Letters follow the layout
+// unless Alt or a non-Latin key requires the physical position.
 
+import { isAltGraphPress } from "#renderer/registries/keybindings/chord.js";
 import { reservedChordReason } from "#renderer/registries/keybindings/audit.js";
 import { type Keybinding } from "#renderer/registries/commands/keybinding.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { GROUP_ROW_ORDER } from "#renderer/registries/commands/groups.js";
 import type { KeyboardMap } from "#shared/preload-api.js";
-import { appFuzzyMatcher } from "#renderer/lib/fuzzy-matcher.js";
+import { appFuzzyMatcher, matchesName } from "#renderer/lib/fuzzy-matcher.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
@@ -102,11 +102,20 @@ export function composeKeybindingRows(options: {
 }): readonly KeybindingRow[] {
   const convention = options.convention ?? HOST_KEYBOARD_CONVENTION;
   const overrides = options.overrides ?? {};
-  return options.commands
-    .filter((command) => command.takesChord !== false)
+  const groups = Object.keys(GROUP_ROW_ORDER);
+  const commands: Pick<CommandDefinition, "id" | "title" | "group" | "description">[] =
+    options.commands.filter((command) => command.takesChord !== false);
+  for (const { local, commandId } of options.shippedBindings) {
+    if (local) commands.push({ id: commandId, ...local });
+  }
+  return commands
+    .map((command) => ({
+      ...command,
+      group: groups.find((group) => GROUP_ROW_ORDER[group]?.includes(command.title)) ?? "App",
+    }))
     .sort(
       (left, right) =>
-        left.group.localeCompare(right.group) ||
+        groups.indexOf(left.group) - groups.indexOf(right.group) ||
         rankInGroup(left) - rankInGroup(right) ||
         left.title.localeCompare(right.title),
     )
@@ -133,7 +142,7 @@ export function composeKeybindingRows(options: {
  * Narrow the rows to a typed query with the app's one matcher, as settings search does.
  *
  * A row offers what it draws: its title and its chord as the platform prints it (`⌘K`, not
- * the stored `$mod+KeyK`); the best score decides. An empty query answers every row in
+ * the stored `$mod+k`); the best score decides. An empty query answers every row in
  * composition order. An absent chord offers one candidate fewer rather than a placeholder,
  * which would rank a row for text nothing on it says.
  */
@@ -143,9 +152,9 @@ export function matchKeybindingRows(
   convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
 ): readonly KeybindingRow[] {
   const trimmedQuery = query.trim();
-  // Before the matcher holds its module the rows stand unranked, in their own order.
-  if (trimmedQuery === "" || !appFuzzyMatcher.isReady) {
-    return rows;
+  if (trimmedQuery === "") return rows;
+  if (!appFuzzyMatcher.isReady) {
+    return rows.filter((row) => matchesName(row.title, trimmedQuery));
   }
   const candidateRows: KeybindingRow[] = [];
   const candidates: string[] = [];
@@ -168,7 +177,7 @@ export function matchKeybindingRows(
 }
 
 /** A command's place in its group's declared order; a command the group does not list goes last. */
-function rankInGroup(command: CommandDefinition): number {
+function rankInGroup(command: Pick<CommandDefinition, "group" | "title">): number {
   const rank = GROUP_ROW_ORDER[command.group]?.indexOf(command.title) ?? -1;
   return rank === -1 ? Number.MAX_SAFE_INTEGER : rank;
 }
@@ -197,10 +206,12 @@ const MODIFIER_KEYS: ReadonlySet<string> = new Set([
  * `⌘⇧K` a person passes through `⌘` and `⌘⇧`.
  */
 export function readChordFromEvent(
-  event: Pick<KeyboardEvent, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey">,
+  event: Pick<KeyboardEvent, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"> &
+    Partial<Pick<KeyboardEvent, "getModifierState">>,
   convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
 ): ChordRecording {
-  const bare = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+  const held = readHeldModifiersFromEvent(event, convention);
+  const bare = held.length === 0 || held.includes("AltGraph");
   if (bare && event.key === "Escape") {
     return { outcome: "canceled" };
   }
@@ -208,15 +219,19 @@ export function readChordFromEvent(
     return { outcome: "cleared" };
   }
   if (MODIFIER_KEYS.has(event.key)) {
-    return { outcome: "incomplete", heldModifiers: readHeldModifiersFromEvent(event, convention) };
+    return { outcome: "incomplete", heldModifiers: held };
   }
-  const keyToken = event.code === "" ? event.key : event.code;
+  const keyToken =
+    (convention.applicationModifier !== "Meta" || !held.includes("Alt")) &&
+    /^[a-z]$/i.test(event.key)
+      ? event.key.toLowerCase()
+      : event.code || event.key;
   if (keyToken === "") {
-    return { outcome: "incomplete", heldModifiers: readHeldModifiersFromEvent(event, convention) };
+    return { outcome: "incomplete", heldModifiers: held };
   }
   return {
     outcome: "captured",
-    chord: [...readHeldModifiersFromEvent(event, convention), keyToken].join("+"),
+    chord: [...held, keyToken].join("+"),
   };
 }
 
@@ -230,17 +245,20 @@ export function readChordFromEvent(
  * and reads no `key` or `code`.
  */
 export function readHeldModifiersFromEvent(
-  event: Pick<KeyboardEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey">,
+  event: Pick<KeyboardEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey"> &
+    Partial<Pick<KeyboardEvent, "key" | "code" | "getModifierState">>,
   convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
 ): readonly string[] {
   const commandModifier = convention.applicationModifier;
+  if (isAltGraphPress(event, convention)) {
+    return event.shiftKey ? ["AltGraph", "Shift"] : ["AltGraph"];
+  }
   const keyFlags = { Meta: event.metaKey, Control: event.ctrlKey };
   const held: Readonly<Record<SpelledModifierToken, boolean>> = {
     $mod: keyFlags[commandModifier],
     Meta: commandModifier !== "Meta" && keyFlags.Meta,
     Control: commandModifier !== "Control" && keyFlags.Control,
     Alt: event.altKey,
-    // The recorder reads Alt from `altKey`; AltGraph is never written for a press.
     AltGraph: false,
     Shift: event.shiftKey,
   };

@@ -12,6 +12,18 @@ export const TRANSCRIPT_KEY_BINDINGS: readonly Keybinding[] = [
     when: WHEN_SESSION_ACTIVE,
     allowInTextInput: true,
   },
+  {
+    chord: "$mod+Alt+BracketLeft",
+    commandId: "transcript.previousAsk",
+    when: WHEN_SESSION_ACTIVE,
+    allowInTextInput: true,
+  },
+  {
+    chord: "$mod+Alt+BracketRight",
+    commandId: "transcript.nextAsk",
+    when: WHEN_SESSION_ACTIVE,
+    allowInTextInput: true,
+  },
   { chord: "Enter", commandId: "transcript.findNext", when: WHEN_FIND_FOCUSED },
   {
     chord: "$mod+g",

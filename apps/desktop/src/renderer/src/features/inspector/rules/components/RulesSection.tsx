@@ -3,20 +3,26 @@ import type { RememberedRule, RememberedRuleId } from "@ai-sidekicks/contracts/a
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { selectWaitingChanges } from "#renderer/store/session/selectors.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { RememberedRules } from "./RememberedRules.js";
 
 /** Hide a revoked rule at the press and put it back if the background service refuses. */
 export function RulesSection({
+  session,
   rules,
   frameStore,
   refresh,
 }: {
+  readonly session: SessionStore;
   readonly rules: readonly RememberedRule[];
   readonly frameStore: WindowStore;
   readonly refresh: () => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
+  const waiting = useSessionStore(session, selectWaitingChanges);
   const pending = useRef(new Set<RememberedRuleId>());
   const [hidden, setHidden] = useState<ReadonlySet<RememberedRuleId>>(() => new Set());
   const visible = useMemo(() => rules.filter((rule) => !hidden.has(rule.ruleId)), [rules, hidden]);
@@ -51,5 +57,5 @@ export function RulesSection({
       refresh();
     });
   }
-  return <RememberedRules rules={visible} onRevoke={revoke} />;
+  return <RememberedRules rules={visible} waiting={waiting} onRevoke={revoke} />;
 }

@@ -10,7 +10,7 @@ import { PreferenceToggleRow } from "#renderer/features/settings/components/Pref
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { RuntimeConfig } from "./hooks/useRuntimeResource.js";
 import { RUNTIME_CONTROLS } from "./controls.js";
-import { LimitField } from "./LimitField.js";
+import { LimitField } from "#renderer/features/settings/components/LimitField.js";
 
 const NO_TIME_LIMIT = { value: "", label: "No limit" };
 const TIME_LIMITS = [

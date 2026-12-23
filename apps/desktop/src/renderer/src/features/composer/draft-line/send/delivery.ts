@@ -23,7 +23,6 @@ import { selectTranscript } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ComposerStaging, PendingCopy } from "../../attachments/staging.js";
 import type { CommandOutcome } from "../../types.js";
-import { sentHistory } from "../sent-message-history.js";
 import type { DraftCaret } from "../caret.js";
 import type { ComposerSendRouter } from "./router.js";
 import { DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "./refusals.js";
@@ -186,7 +185,6 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         if (request.to === undefined)
           sentMessages.settle(key, result.queueItemId, request.clientIdempotencyKey);
         else sentMessages.release(new Set([key]));
-        sentHistory(sessionStore).recordSent(request.content);
         message.accepted?.();
       }
     } catch (rejection) {
@@ -215,7 +213,6 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         if (reported !== undefined) {
           if (request.to === undefined) sentMessages.settle(key, reported, requestKey);
           else sentMessages.release(new Set([key]));
-          sentHistory(sessionStore).recordSent(request.content);
           message.accepted?.();
           return;
         }

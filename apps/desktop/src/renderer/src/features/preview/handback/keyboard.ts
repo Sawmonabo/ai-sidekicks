@@ -145,7 +145,7 @@ export class KeyboardHandback {
     const pressed = authorKeyboardEvent(descriptor);
     return mirror.some((chord) => {
       const parsed = parseChord(resolvePlatformModifier(chord, this.#convention));
-      return parsed.ok && chordMatchesEvent(parsed.press, pressed);
+      return parsed.ok && chordMatchesEvent(parsed.press, pressed, this.#convention);
     });
   }
 

@@ -9,7 +9,7 @@ import type {
   ProviderReadiness,
   ProviderAccountId,
 } from "@ai-sidekicks/contracts/provider/account/record";
-import { Fragment, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { CONTROLLER_DISPOSAL } from "#renderer/lib/subject-scoped/disposal.js";
@@ -202,6 +202,7 @@ export function ProvidersPage(props: {
         <ProviderCommands
           key={section.provider}
           section={section}
+          accounts={registry.accounts}
           isSignedIn={
             readinessForProvider(registry.readiness, section.provider)?.state === "authenticated"
           }
@@ -264,7 +265,11 @@ export function ProvidersPage(props: {
       </section>
 
       {selected === undefined ? null : (
-        <section className="meridian-settings-page__block" aria-label={selected.label}>
+        <section
+          className="meridian-settings-page__block"
+          data-provider={selected.provider}
+          aria-label={selected.label}
+        >
           <p className="meridian-accounts__identity">{selected.label}</p>
           <AccountDetail account={selected} />
           <AccountDefaultControl
@@ -298,7 +303,11 @@ export function ProvidersPage(props: {
       <section className="meridian-settings-page__block">
         <h3 className="meridian-settings-page__section-head">Register an account</h3>
         {providerSections.map((section) => (
-          <Fragment key={section.provider}>
+          <div
+            key={section.provider}
+            data-provider={section.provider}
+            className="meridian-accounts__registration"
+          >
             <h4 className="meridian-settings-page__section-head">{section.name}</h4>
             {renderSignIn({ provider: section.provider })}
             {registeringAt === section.provider && signInCard}
@@ -308,7 +317,7 @@ export function ProvidersPage(props: {
               accounts={registry.accounts}
               secretsPlace={registry.secretsPlace}
             />
-          </Fragment>
+          </div>
         ))}
       </section>
     </>

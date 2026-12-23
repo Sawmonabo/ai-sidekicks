@@ -18,6 +18,8 @@ export interface TranscriptActs {
   readonly openFind: () => void;
   readonly stepFindNext: () => void;
   readonly stepFindPrevious: () => void;
+  readonly previousAsk: () => void;
+  readonly nextAsk: () => void;
   readonly jumpToLatest: () => void;
   readonly foldEveryRun: () => void;
   readonly unfoldEveryRun: () => void;
@@ -118,6 +120,8 @@ export function forwardActs(perform: (act: TranscriptActName) => void): Transcri
     stepFindPrevious: () => {
       perform("stepFindPrevious");
     },
+    previousAsk: () => perform("previousAsk"),
+    nextAsk: () => perform("nextAsk"),
     jumpToLatest: () => {
       perform("jumpToLatest");
     },

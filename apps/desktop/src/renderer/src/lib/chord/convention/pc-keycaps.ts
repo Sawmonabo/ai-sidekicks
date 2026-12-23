@@ -19,6 +19,9 @@ export const PC_MODIFIER_KEYS: Readonly<
 /** The named keys and press printing of a PC keyboard. */
 export const PC_KEY_PRINTING: Pick<KeyboardConvention, "namedKeys" | "printPress"> = {
   namedKeys: {
+    PageUp: { glyph: "Page Up", spoken: "Page Up" },
+    PageDown: { glyph: "Page Down", spoken: "Page Down" },
+    ContextMenu: { glyph: "Menu", spoken: "Menu" },
     Enter: { glyph: "Enter", spoken: "Enter" },
     Escape: { glyph: "Esc", spoken: "Escape" },
     Backspace: { glyph: "Backspace", spoken: "Backspace" },

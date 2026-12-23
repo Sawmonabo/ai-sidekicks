@@ -6,7 +6,6 @@
 
 import type { KeybindingPress } from "tinykeys";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { encodeChordKeyCode } from "#renderer/lib/chord/format.js";
 import { normalizePressForComparison } from "./chord.js";
 import type { PreparedBinding } from "./conflicts.js";
 
@@ -47,11 +46,6 @@ function deriveTerminalPress(
   if (convention.applicationModifier === "Meta" || requiredModifiers.includes("Shift")) {
     return candidate.press;
   }
-  // Matched on the physical key, since Shift changes the character a digit or punctuation types.
-  const shifted: KeybindingPress = [
-    [...requiredModifiers, "Shift"],
-    optionalModifiers,
-    typeof key === "string" ? encodeChordKeyCode(key) : key,
-  ];
+  const shifted: KeybindingPress = [[...requiredModifiers, "Shift"], optionalModifiers, key];
   return heldPresses.has(normalizePressForComparison(shifted)) ? undefined : shifted;
 }

@@ -8,6 +8,10 @@
  * the inputs line up.
  */
 
+.meridian-accounts__registration {
+  display: contents;
+}
+
 .meridian-accounts__rows {
   display: flex;
   flex-direction: column;

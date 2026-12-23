@@ -184,6 +184,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
     },
     keyboardMap: {
       read: async (): Promise<KeyboardMapReading> => ({ map: keyboardMap }),
+      readMenuKeys: async () => [],
       write: async (map): Promise<KeyboardMap> => {
         keyboardMap = map;
         return map;

@@ -15,6 +15,8 @@ import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
+import { UnreadAutoMemory } from "./MemorySection.js";
+
 const TRIGGERS = {
   memory: [
     "agent.providerBinding.changed",
@@ -48,7 +50,7 @@ export function SectionRead<Value>(props: {
       new PushDrivenRead({
         clock,
         origin: "inspector-" + section,
-        shouldRetryFailedReads: true,
+        shouldRetryFailedReads: section !== "memory",
         read: async (signal) => {
           const reply = await load(signal);
           if (reply.status === "refused") throw new RefusalError(reply.refusal);
@@ -69,6 +71,7 @@ export function SectionRead<Value>(props: {
   );
   if (state.kind === "loaded")
     return <>{props.children(state.value, () => read.refresh("terminal-event"))}</>;
+  if (state.kind === "failed" && section === "memory") return <UnreadAutoMemory />;
   if (state.kind === "failed")
     return (
       <InlineRefusal

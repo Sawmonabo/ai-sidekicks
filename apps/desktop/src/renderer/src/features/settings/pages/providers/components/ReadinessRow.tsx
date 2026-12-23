@@ -40,7 +40,7 @@ export function ReadinessRow(props: {
   const clockLocale = useClockLocale();
   const providerName = useProviderName(readiness.provider);
   return (
-    <li className="meridian-accounts__readiness">
+    <li className="meridian-accounts__readiness" data-provider={readiness.provider}>
       <span className="meridian-accounts__readiness-head">
         <Chip label={providerName} />
         <Chip

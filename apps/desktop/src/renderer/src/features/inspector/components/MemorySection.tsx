@@ -34,7 +34,8 @@ export function MemorySection({
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<string>();
   const [changed, setChanged] = useState<SessionMemoryReadResponse["autoMemory"]>();
-  const { reading, enabledAtNextTurn } = memory.autoMemory;
+  const { reading } = memory.autoMemory;
+  const pending = reading.canChange ? memory.autoMemory.enabledAtNextTurn : undefined;
 
   async function toggle(): Promise<void> {
     setFailure(undefined);
@@ -53,24 +54,19 @@ export function MemorySection({
   }
   return (
     <>
-      <div className="meridian-inspection__switch">
-        {reading.state === "unread" ? (
-          <>
-            <span>Auto memory</span>
-            <span>Couldn't load</span>
-          </>
-        ) : (
-          <>
-            <Switch
-              label="Auto memory"
-              checked={enabledAtNextTurn ?? reading.enabled}
-              disabled={saving || changed === memory.autoMemory || !reading.canChange}
-              onCheckedChange={() => void toggle()}
-            />
-            <span>{memorySetting(reading.enabled, enabledAtNextTurn, isWorking)}</span>
-          </>
-        )}
-      </div>
+      {reading.state === "unread" ? (
+        <UnreadAutoMemory />
+      ) : (
+        <div className="meridian-inspection__switch">
+          <Switch
+            label="Auto memory"
+            checked={pending ?? reading.enabled}
+            disabled={saving || changed === memory.autoMemory || !reading.canChange}
+            onCheckedChange={() => void toggle()}
+          />
+          <span>{memorySetting(reading.enabled, pending, isWorking)}</span>
+        </div>
+      )}
       {reading.state === "read" && !reading.canChange && reading.status !== undefined ? (
         <span className="meridian-inspection__note">{reading.status}</span>
       ) : null}
@@ -98,6 +94,16 @@ export function MemorySection({
         </span>
       </HoverLabel>
     </>
+  );
+}
+
+/** The row stays in place until the next opening can ask the provider again. */
+export function UnreadAutoMemory(): React.JSX.Element {
+  return (
+    <div className="meridian-inspection__switch">
+      <span>Auto memory</span>
+      <span>Couldn't load</span>
+    </div>
   );
 }
 

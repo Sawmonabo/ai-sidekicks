@@ -6,6 +6,7 @@
 // session's, read from its store, so every window of the session draws it and drops it alike; one
 // the service drops because its tree was removed is said on that tree's row as a refused pick is.
 
+import { OPEN_INSPECTOR_COMMAND_ID } from "#renderer/lib/chord/inspector.js";
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
 
@@ -19,7 +20,7 @@ import type {
 } from "@ai-sidekicks/contracts/worktree/lifecycle";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
-import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
+import { BoundChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -475,7 +476,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
             props.openDetails();
           }}
         >
-          Details <ChordHint chord="$mod+KeyI" />
+          Details <BoundChordHint commandId={OPEN_INSPECTOR_COMMAND_ID} />
         </button>
       </OverlayPopoverPopup>
     </Popover.Root>

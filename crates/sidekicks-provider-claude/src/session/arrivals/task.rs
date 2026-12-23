@@ -339,6 +339,9 @@ impl ClaudeSessionTask {
             .delivery
             .take_frame(&self.stream, routed, is_reviewed)
             .await;
+        if live.launch_held.has_pending_changes() {
+            services.restarts.waiting_changes().report(live).await;
+        }
         // A command's hold let go with no turn of its own lets a move parked for the turn go; any
         // other frame may end the last background work a relaunch owed from launch waits on.
         if after.is_command_hold_released {

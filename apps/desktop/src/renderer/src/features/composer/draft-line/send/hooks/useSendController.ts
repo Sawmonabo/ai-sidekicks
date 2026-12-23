@@ -42,8 +42,6 @@ import type { ComposerTarget } from "#renderer/features/composer/target.js";
 import { useComposerActState } from "../../hooks/useComposerActState.js";
 import { useSettlementIdentities } from "../../hooks/useSettlementIdentities.js";
 import { composerRefusal, DAEMON_REFUSAL_ORIGIN } from "../refusals.js";
-import { sentHistory } from "../../sent-message-history.js";
-import { useSentMessageRecall } from "../../hooks/useSentMessageRecall.js";
 import { visitOperationKey, type ComposerSettlementIdentity } from "../settlement.js";
 import { carriesNothing, ComposerSendRouter, type ComposerSendExtras } from "../router.js";
 import { deliverMessage, instantOf, sentFiles } from "../delivery.js";
@@ -117,13 +115,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   const readDraftText = useCallback(
     () => draftStore.read(draftKey)?.text ?? "",
     [draftStore, draftKey],
-  );
-  // The walk back through what was sent from this session, and the record a send writes into.
-  const { recallOlder, recallNewer } = useSentMessageRecall(
-    sentHistory(sessionStore),
-    draftStore,
-    draftKey,
-    readDraftText,
   );
 
   // A message leaves the draft at the press: its row lands under its key, what it carries leaves
@@ -474,8 +465,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     readings,
     send,
     dismissLateRefusal,
-    recallOlder,
-    recallNewer,
   };
 }
 

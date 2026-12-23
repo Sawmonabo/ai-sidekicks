@@ -1,28 +1,23 @@
-// The app's fuzzy matcher as a list it ranks reads it: where its module's load stands, so a list
-// drawn unranked before it arrived is ranked once it does, and the ask that loads it again after
-// its load failed.
-
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 
 import { markdownWorker } from "#renderer/components/Markdown/worker/connection.js";
 import type { PageModuleState } from "#renderer/components/Markdown/worker/page-module-load.js";
 
-/** Where the matcher's module stands, and the ask that loads it again. */
-export interface FuzzyMatcherLoad {
-  readonly state: PageModuleState;
-  readonly loadAgain: () => void;
-}
-
-/** The app's fuzzy matcher's load; the component re-renders as it moves. */
-export function useFuzzyMatcher(): FuzzyMatcherLoad {
+/** Re-rank on arrival. Retry a failed load on the next opening or edit, once per opening. */
+export function useFuzzyMatcher(query: string, open = true): PageModuleState {
   const state = useSyncExternalStore(markdownWorker.fuzzyMatcher.subscribe, readMatcherState);
-  return { state, loadAgain: loadMatcherAgain };
+  const retried = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      retried.current = false;
+    } else if (!retried.current && readMatcherState() === "failed") {
+      retried.current = true;
+      markdownWorker.wantFuzzyMatcher();
+    }
+  }, [open, query]);
+  return state;
 }
 
 function readMatcherState(): PageModuleState {
   return markdownWorker.fuzzyMatcher.state;
-}
-
-function loadMatcherAgain(): void {
-  markdownWorker.wantFuzzyMatcher();
 }

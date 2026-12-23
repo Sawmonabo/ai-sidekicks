@@ -1,23 +1,15 @@
 // The palette's state and effects, so the component only renders: the scope capture, dormancy
-// while closed, the clear after the commit, and the one chord it listens for before any feature
-// has registered a command. The hook takes the props whole so their order lives in one file.
+// while closed and the clear after the commit.
 
 import type { Combobox } from "@base-ui/react/combobox";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { useFuzzyMatcher, type FuzzyMatcherLoad } from "#renderer/hooks/useFuzzyMatcher.js";
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { useFuzzyMatcher } from "#renderer/hooks/useFuzzyMatcher.js";
 import type { RowWindow } from "#renderer/hooks/useRowWindow.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { COMMAND_PALETTE_OPEN_CHORD } from "#renderer/lib/chord/command-palette.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { CommandRegistry } from "#renderer/registries/commands/registry.js";
 import type { CommandSearchResult } from "#renderer/registries/commands/ranking.js";
-import {
-  chordMatchesEvent,
-  parseChord,
-  type ChordParseResult,
-} from "#renderer/registries/keybindings/chord.js";
 import { type KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import type { WhenClauseContext } from "#renderer/registries/commands/when-clause/semantics.js";
 import {
@@ -68,14 +60,11 @@ export interface CommandPaletteState {
     details: Combobox.Root.HighlightEventDetails,
   ) => void;
   readonly resultCountLabel: string;
-  /** The matcher the rows rank with, whose failed load the palette says under its field. */
-  readonly matcher: FuzzyMatcherLoad;
 }
 
 /** Owns the palette's state, effects and derivations; the component only renders the result. */
 export function useCommandPalette(props: CommandPaletteProps): CommandPaletteState {
   const { registry, context, open, onOpenChange, scopeLabel, folder } = props;
-  const ownerWindow = useOwnerWindow();
 
   const [query, setQuery] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -89,8 +78,8 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
   if (open !== (scope !== undefined)) {
     setScope(open ? capturePaletteScope(registry, context, scopeLabel, folder) : undefined);
   }
-  const matcher = useFuzzyMatcher();
-  const results = useMemo(() => scope?.search(query) ?? NO_RESULTS, [scope, query, matcher.state]);
+  const matcher = useFuzzyMatcher(query, open);
+  const results = useMemo(() => scope?.search(query) ?? NO_RESULTS, [scope, query, matcher]);
   const groups = useMemo(() => groupResults(results), [results]);
   const { rows, rowIndexByItemIndex } = useMemo(() => paletteRowsFromGroups(groups), [groups]);
 
@@ -141,26 +130,6 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
     [rowIndexByItemIndex],
   );
 
-  useEffect(() => {
-    // Heard in the window the palette is drawn in, where its chord is pressed.
-    const listener = (event: KeyboardEvent): void => {
-      if (event.repeat || event.isComposing) {
-        return;
-      }
-      if (!chordMatchesEvent(OPEN_CHORD.press, event)) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      // A toggle: pressing the chord again dismisses what it summoned.
-      onOpenChange(!open);
-    };
-    ownerWindow.addEventListener("keydown", listener, { capture: true });
-    return () => {
-      ownerWindow.removeEventListener("keydown", listener, { capture: true });
-    };
-  }, [onOpenChange, open, ownerWindow]);
-
   const resultCountLabel =
     results.length === 1 ? "1 command" : `${formatCount(results.length)} commands`;
 
@@ -177,20 +146,8 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
     runResult,
     highlightResult,
     resultCountLabel,
-    matcher,
   };
 }
 
 /** What a closed palette's search returns: one frozen array, so the grouping memo never reruns. */
 const NO_RESULTS: readonly CommandSearchResult[] = Object.freeze([]);
-
-/** The open chord, parsed once at load; a constant chord that fails to parse is a build defect. */
-const OPEN_CHORD: Extract<ChordParseResult, { readonly ok: true }> = parsedOpenChord();
-
-function parsedOpenChord(): Extract<ChordParseResult, { readonly ok: true }> {
-  const parsed = parseChord(COMMAND_PALETTE_OPEN_CHORD);
-  if (!parsed.ok) {
-    throw new Error(parsed.message);
-  }
-  return parsed;
-}

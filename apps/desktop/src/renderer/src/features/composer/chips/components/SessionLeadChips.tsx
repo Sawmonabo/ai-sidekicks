@@ -22,7 +22,7 @@ import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionRe
 import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
 import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { selectStandingEvents } from "#renderer/store/session/selectors.js";
+import { selectStandingEvents, selectWaitingChanges } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { ComposerLeadContext, useComposerLead } from "../hooks/useComposerLead.js";
@@ -45,7 +45,6 @@ const LEVEL_EVENTS: ReadonlySet<string> = new Set([
   "plan.accepted",
   "plan.proposed",
   "session.notice.posted",
-  "session.waitingChanges.changed",
   "session.addedFolders.changed",
   "session.pendingWorkingFolder.changed",
 ]);
@@ -121,6 +120,7 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
   const binding = lead?.binding;
   const provider = binding?.providerName;
   const changes = leadChangeFor(props.sessionStore);
+  const waiting = useSessionStore(props.sessionStore, selectWaitingChanges);
   const change = useSyncExternalStore(changes.subscribe, changes.snapshot);
   const configure = (act: string, request: Omit<AgentConfigUpdateRequest, "agentId">): void => {
     if (lead !== undefined) {
@@ -132,6 +132,7 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
   const chips = (
     <LeadControls
       isDraft={false}
+      isLevelWaiting={waiting?.some((change) => change.kind === "levelMoved")}
       provider={provider}
       model={controls.model}
       modelId={binding?.modelId}

@@ -16,7 +16,7 @@ import {
   formatCount,
   formatCompactCount,
   formatDateTime,
-  formatDuration,
+  formatElapsedClock,
   formatZonedDateTime,
 } from "#renderer/lib/wire/figures.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -186,7 +186,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         </div>
       )}
       <div className="meridian-working-line" data-stopped={stopped || undefined}>
-        {active && !stopped ? <WorkingIndicator /> : null}
+        {active || stopped ? <WorkingIndicator isPaused={stopped} /> : null}
         {activity === undefined ? null : latest === undefined ? (
           <span className="meridian-working-line__action">{activity}</span>
         ) : (
@@ -203,7 +203,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         )}
         {start === undefined ? null : (
           <>
-            <Elapsed start={start} stopped={stopped} />
+            <Elapsed start={start} stopped={stopped} stoppedAt={props.stoppedAt} />
             <span title={formatCount(tokens, locale)}>
               <span className="meridian-working-line__arrow">↓</span>{" "}
               {formatCompactCount(tokens, locale).toLowerCase()}
@@ -255,6 +255,7 @@ interface WorkingLineProps {
   readonly state: RunState | undefined;
   readonly turnId?: string | undefined;
   readonly startedAt: string | undefined;
+  readonly stoppedAt?: string | undefined;
   readonly activity: string | undefined;
   readonly questionCount?: React.ReactNode;
   readonly warnings?: readonly ProviderWarning[];
@@ -301,13 +302,17 @@ function ConnectionLine(props: {
 function Elapsed({
   start,
   stopped,
+  stoppedAt,
 }: {
   readonly start: number;
   readonly stopped: boolean;
+  readonly stoppedAt?: string | undefined;
 }): React.JSX.Element {
   const clock = useClock();
   const now = useDrawnInstant(clock, [start, stopped], stopped ? frozen : nextSecondMark);
-  return <span>{formatDuration(Math.max(0, now - start), useClockLocale())}</span>;
+  const end = stopped && stoppedAt !== undefined ? parseInstant(stoppedAt).epochMilliseconds : now;
+  const elapsed = Math.max(0, (end ?? now) - start);
+  return <span>{formatElapsedClock(elapsed, useClockLocale())}</span>;
 }
 function frozen(): number {
   return Infinity;

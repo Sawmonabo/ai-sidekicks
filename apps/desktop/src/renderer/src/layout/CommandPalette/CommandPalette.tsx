@@ -12,7 +12,7 @@
 //     navigates by each item's `index` and the list's window scrolls a highlight into view.
 //
 // Rows are `PaletteResultList.tsx`, the empty state is `PaletteEmptyState.tsx`, and every
-// decision (scope capture, dormancy, the post-commit clear, the open chord) is in
+// decision (scope capture, dormancy, the post-commit clear) is in
 // `hooks/useCommandPalette.ts`.
 
 import { Combobox } from "@base-ui/react/combobox";
@@ -21,15 +21,13 @@ import { Dialog } from "@base-ui/react/dialog";
 import "./CommandPalette.css";
 
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
-import { SearchFailed } from "#renderer/components/SearchFailed/SearchFailed.js";
 import { PaletteEmptyState } from "./PaletteEmptyState.js";
 import { PaletteResultList } from "./PaletteResultList.js";
 import { useCommandPalette, type CommandPaletteProps } from "./hooks/useCommandPalette.js";
 
 /**
  * The command palette, controlled on `open`: the frame decides whether it shows and the palette
- * asks for a change. The open chord has its own listener rather than riding `KeybindingTable`, so
- * it works before any feature registers a command and while a person types in the composer.
+ * asks for a change. The window's keybinding table toggles it even while typing.
  */
 export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
   const { open, onOpenChange, convention, bindings, overlayContainer } = props;
@@ -46,7 +44,6 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
     runResult,
     highlightResult,
     resultCountLabel,
-    matcher,
   } = useCommandPalette(props);
 
   return (
@@ -84,7 +81,6 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
             placeholder="Search commands"
             aria-label="Search commands"
           />
-          <SearchFailed matcher={matcher} />
 
           {/* The captured context, so a printed chord is the one that would run that row. */}
           <PaletteResultList

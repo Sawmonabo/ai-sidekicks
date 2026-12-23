@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { ChordChoices, describeShippedChords } from "./KeybindingRowBody.js";
+import { describeShippedChords } from "./KeybindingRowBody.js";
 import type { KeybindingRow } from "../keybinding-map.js";
 
 /** Props for {@link ResetAllKeybindings}. */
@@ -26,22 +26,6 @@ export function ResetAllKeybindings(props: ResetAllKeybindingsProps): ReactNode 
   }
   return (
     <div>
-      <ul>
-        {props.changedRows.map((row) => (
-          <li key={row.commandId}>
-            <span>{row.title}</span>
-            <span>
-              {row.shippedChords.length === 0 ? (
-                "back to no chord"
-              ) : (
-                <>
-                  back to <ChordChoices chords={row.shippedChords} />
-                </>
-              )}
-            </span>
-          </li>
-        ))}
-      </ul>
       <button
         type="button"
         className={

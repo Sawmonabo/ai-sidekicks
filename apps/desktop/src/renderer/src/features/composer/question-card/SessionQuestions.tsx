@@ -32,6 +32,14 @@ interface QuestionReading {
 
 const Questions = createContext<QuestionReading | undefined>(undefined);
 
+/** A waiting question owns the navigation keys until its card closes. */
+export function useHasWaitingQuestion(): boolean {
+  const state = useContext(Questions)?.state;
+  return (
+    state?.kind === "loaded" && state.value.questions.some((question) => question.isAgentWaiting)
+  );
+}
+
 /** Share a durable reading between transcript and composer, including cards older than the window. */
 export function QuestionProvider(props: {
   readonly bridge: PlatformBridge;

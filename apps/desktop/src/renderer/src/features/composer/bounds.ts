@@ -1,12 +1,6 @@
 // The composer feature's named bounds, kept together so another module does not copy one.
 
 /**
- * Sent messages the draft line's history recall walks. Deep enough to reach the message before
- * last after a correction and a retry; past it the transcript is the archive.
- */
-export const COMPOSER_HISTORY_RECALL_CAP = 20;
-
-/**
  * The most lines the draft line, and a child's steer box, grow to before they scroll;
  * `Composer.css` caps the draft line lower when a third of the conversation's visible height is
  * shorter.

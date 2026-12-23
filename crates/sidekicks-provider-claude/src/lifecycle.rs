@@ -450,7 +450,10 @@ impl ClaudeDriver {
         let idle_sleep = Arc::new(ClaudeIdleSleep::new(Arc::clone(
             &ports.session_schedule_stores,
         )));
-        let waiting_changes = Arc::new(ClaudeWaitingChanges::new(Arc::clone(dispatch)));
+        let waiting_changes = Arc::new(ClaudeWaitingChanges::new(
+            Arc::clone(dispatch),
+            Arc::clone(&streams),
+        ));
         let requests = Arc::new(ClaudeInboundRequests::new(
             ClaudeInboundRequestsDependencies {
                 dispatch: Arc::clone(dispatch),

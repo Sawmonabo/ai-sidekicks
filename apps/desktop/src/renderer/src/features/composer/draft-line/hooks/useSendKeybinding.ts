@@ -1,35 +1,28 @@
 import { useEffect } from "react";
 import { draftLineIn } from "../caret.js";
 
-/**
- * Send on Enter in the region's line; Shift+Enter, a key an input method composes and an Enter a
- * listener before this one already handled (the command list picking its row) do not.
- */
-export function useSendOnEnter(
+import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
+
+/** Let completions handle the draft first. Every key except Send retains its normal editing role. */
+export function useSendKeybinding(
   region: React.RefObject<HTMLElement | null>,
   send: () => Promise<void>,
 ): void {
+  const matches = useLocalKeybinding("composer.send");
   useEffect(() => {
     const element = region.current;
     if (element === null) {
       return undefined;
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (
-        event.key !== "Enter" ||
-        event.defaultPrevented ||
-        event.shiftKey ||
-        event.isComposing ||
-        event.target !== draftLineIn(element)
-      ) {
-        return;
-      }
+      const line = draftLineIn(element);
+      if (!line || line.readOnly || event.target !== line || !matches(event)) return;
       event.preventDefault();
-      void send();
+      if (!event.repeat) void send();
     };
     element.addEventListener("keydown", onKeyDown);
     return () => {
       element.removeEventListener("keydown", onKeyDown);
     };
-  }, [region, send]);
+  }, [region, send, matches]);
 }

@@ -1,4 +1,6 @@
-import { memo, type MemoExoticComponent } from "react";
+import { SessionPositions } from "../hooks/useSessionPositions.js";
+import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
+import { memo, useContext, type MemoExoticComponent } from "react";
 import type { SessionActivity, SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -33,6 +35,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
   function SessionRow(props: SessionRowProps): React.JSX.Element {
     const { row, activity, cancelOpen } = props;
     const { sessionId, state } = row;
+    const position = useContext(SessionPositions)?.get(sessionId);
     const { bridge, perform, dragging, setEdit } = useSessionActions();
     const menu = useRowMenu();
     const views = useSessionViews();
@@ -68,6 +71,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
           >
             <button
               className="meridian-session-row__open"
+              data-session-id={sessionId}
               type="button"
               aria-current={props.isCurrent ? "page" : undefined}
               aria-haspopup={hasMenu ? "menu" : undefined}
@@ -120,7 +124,9 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               </span>
             </button>
             <span className="meridian-session-row__age">
-              {state === "closed" ? (
+              {position !== undefined ? (
+                <ChordHint chord={position} />
+              ) : state === "closed" ? (
                 "Closed"
               ) : state === "purgeRequested" ? (
                 "Deleting"

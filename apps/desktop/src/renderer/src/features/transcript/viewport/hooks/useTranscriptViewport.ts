@@ -73,6 +73,7 @@ export interface TranscriptViewportBinding {
    * scroll chokepoint; the write is a find match's.
    */
   readonly jumpToRow: (rowKey: string) => void;
+  readonly middleRowKey: () => string | undefined;
   /**
    * Puts keyboard focus back on the log for a caller that took it (the find field's close).
    * Without it focus falls to `body` and the next Tab restarts from the top of the document.
@@ -527,6 +528,7 @@ export function useTranscriptViewport(
       },
       [controller],
     ),
+    middleRowKey: useCallback(() => controller.middleRowKey(), [controller]),
     holdRowNearestMiddle: useCallback(
       (survives: (rowKey: string) => boolean) => {
         controller.holdRowNearestMiddle(survives);

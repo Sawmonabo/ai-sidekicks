@@ -31,7 +31,7 @@ const TEST_COMMAND_IDS = [
  * `$mod` resolves against the host; `Alt` is the same key everywhere, and the seam is under
  * test, not the modifier.
  */
-export const RECORDED_PRESS = { key: "j", code: "KeyJ", altKey: true } as const;
+export const RECORDED_PRESS = { key: "F8", code: "F8", altKey: true } as const;
 
 /** Render the keyboard page under the announcer it needs. */
 export function renderKeyboardPage(): ReturnType<typeof render> {

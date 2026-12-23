@@ -1,4 +1,4 @@
-//! A new session requests the level in the person's own settings, or YOLO if no layer sets it.
+//! A new session requests the level in the person's own settings, or YOLO if unset.
 //! Codex's profile catalog and approval requirements on the target account constrain the choice.
 //! The real conversation reports any substitution of its own newly generated profile.
 
@@ -18,9 +18,12 @@ use crate::app_server_protocol::{PERMISSION_PROFILE_LIST_METHOD, PermissionProfi
 use crate::compaction::bound::CodexWindowConfig;
 use crate::config_read::permission_profiles::{
     CODEX_FULL_ACCESS_PROFILE, CodexPermissionConfig, CodexPermissionRequirements,
-    DEFAULT_PERMISSIONS_KEY, SANDBOX_MODE_KEY,
+    DEFAULT_PERMISSIONS_KEY, SANDBOX_MODE_KEY, selection_layer,
 };
-use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirements};
+use crate::config_read::{
+    CodexConfigLayerSource, CodexConfigRead, read_codex_config, read_codex_requirements,
+    unreadable_config_reply,
+};
 use crate::permission_level::{
     CodexProfileBase, codex_profile_base, compose_codex_approval_policy,
     compose_codex_approvals_reviewer,
@@ -203,33 +206,35 @@ pub(crate) fn settle_refusal(error: CodexError) -> Result<StartingLevel, CodexEr
 pub(crate) fn compose_starting_level(
     read: &CodexConfigRead<CodexSessionConfig>,
 ) -> Result<PermissionLevel, CodexError> {
-    let is_set = |key: &str| {
-        read.origins.keys().any(|origin| {
-            origin
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        })
+    // Only the person's home and projects it trusts can choose the requested level.
+    // Requirements on the target account constrain it separately.
+    let layers = read.layers.as_deref().ok_or_else(unreadable_config_reply)?;
+    let personal = layers.iter().filter(|layer| {
+        layer.disabled_reason.is_none()
+            && matches!(
+                layer.name.kind.as_str(),
+                CodexConfigLayerSource::USER_KIND | CodexConfigLayerSource::PROJECT_KIND
+            )
+    });
+    let selection = selection_layer(personal.clone());
+    let setting = |key: &str| {
+        personal
+            .clone()
+            .find_map(|layer| layer.config.get(key).filter(|value| !value.is_null()))
     };
-    if ![
-        SANDBOX_MODE_KEY,
-        DEFAULT_PERMISSIONS_KEY,
-        "approval_policy",
-        "approvals_reviewer",
-    ]
-    .into_iter()
-    .any(is_set)
-    {
+    let approval = setting("approval_policy");
+    let reviewer = setting("approvals_reviewer").and_then(serde_json::Value::as_str);
+    if selection.is_none() && approval.is_none() && reviewer.is_none() {
         return Ok(PermissionLevel::Yolo);
     }
-    let settings = &read.config.permissions;
     let posture = CodexSettingsPosture {
-        profile: settings.configured_profile(read.layers.as_deref())?,
-        sandbox_type: settings.sandbox_mode.as_deref(),
+        profile: selection.and_then(|layer| layer.config[DEFAULT_PERMISSIONS_KEY].as_str()),
+        sandbox_type: selection.and_then(|layer| layer.config[SANDBOX_MODE_KEY].as_str()),
     };
     posture.level(
-        settings.permissions.as_ref(),
-        settings.approval_policy.as_ref(),
-        settings.approvals_reviewer.as_deref(),
+        read.config.permissions.permissions.as_ref(),
+        approval,
+        reviewer,
     )
 }
 
@@ -306,7 +311,6 @@ mod tests {
     #[case::built_in_read_only(
         json!({"default_permissions": ":read-only", "permissions": null}),
         &["default_permissions"],
-        json!({"default_permissions": ":read-only"}),
         PermissionLevel::Readonly
     )]
     #[case::own_profile_over_workspace_that_never_asks(
@@ -319,7 +323,6 @@ mod tests {
             }},
         }),
         &["default_permissions", "approval_policy", "permissions.mine.extends"],
-        json!({"default_permissions": "mine"}),
         PermissionLevel::Sandboxed
     )]
     #[case::granular_approval_policy_read_only(
@@ -336,14 +339,12 @@ mod tests {
             "approval_policy.granular.rules",
             "approval_policy.granular.mcp_elicitations",
         ],
-        json!({}),
         PermissionLevel::Readonly
     )]
     #[tokio::test]
     async fn a_persons_codex_permission_default_sets_the_starting_level(
         #[case] effective: Value,
         #[case] user_keys: &[&str],
-        #[case] layer: Value,
         #[case] level: PermissionLevel,
     ) {
         let user = json!({"type": "user", "file": "/home/person/.codex/config.toml"});
@@ -357,7 +358,7 @@ mod tests {
             })
             .collect();
         // Codex's effective config names every key it declares, `null` where none is set.
-        let mut layer = layer;
+        let mut layer = effective.clone();
         layer["sandbox_workspace_write"] = json!({"writable_roots": ["/home/person/notes"]});
         let mut config = effective;
         config["sandbox_workspace_write"] = json!({"writable_roots": ["/from-project"]});

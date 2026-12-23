@@ -31,6 +31,7 @@ export interface WindowCommandsInput {
   readonly bridge: PlatformBridge;
   /** Whether the window takes chords; not under the boot cover, where the console is inert. */
   readonly canTakeChords: boolean;
+  readonly cycleAccounts: (event: KeyboardEvent) => boolean;
 }
 
 /** One window's palette props and its reading of the chords bound now. */
@@ -105,10 +106,18 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   // The shipped chords with this person's overrides, and whether a recording suspends them.
   const keybindingSnapshot = useKeybindingSnapshot(keybindingOverrides);
 
+  const cycle = useRef(input.cycleAccounts);
+  cycle.current = input.cycleAccounts;
   const keyBindingsRef = useRef<KeybindingTable>(undefined);
   keyBindingsRef.current ??= new KeybindingTable({
     registry: commandRegistry,
     readContext: () => whenContextRef.current,
+    onWindowKey: (commandId, event) => {
+      if (commandId === "app.cycleAccounts") return cycle.current(event);
+      if (commandId !== "app.palette") return false;
+      setPaletteOpen((open) => !open);
+      return true;
+    },
   });
   const keyBindings = keyBindingsRef.current;
 

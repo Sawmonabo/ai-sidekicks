@@ -3,8 +3,14 @@ import { MICROS_PER_DOLLAR } from "./figures.js";
 /** The bounds a session can inherit or replace for itself. */
 export type SessionLimitKind = "steps" | "spend" | "tokens";
 
+/** Per-provider limits share the same whole-number input as session limits. */
+export type SettingsLimitKind = SessionLimitKind | "parallel" | "depth";
+
 /** A blank clears the limit. An invalid amount has no wire value. */
-export function readSessionLimit(kind: SessionLimitKind, input: string): number | null | undefined {
+export function readSessionLimit(
+  kind: SettingsLimitKind,
+  input: string,
+): number | null | undefined {
   const text = input.trim();
   if (!text) return null;
   if (kind === "spend") {
@@ -15,11 +21,15 @@ export function readSessionLimit(kind: SessionLimitKind, input: string): number 
     return Number.isSafeInteger(micros) ? micros : undefined;
   }
   const count = Number(text);
-  return /^\d+$/u.test(text) && Number.isSafeInteger(count) && count >= 1 ? count : undefined;
+  return /^\d+$/u.test(text) &&
+    Number.isSafeInteger(count) &&
+    count >= (kind === "parallel" ? 0 : 1)
+    ? count
+    : undefined;
 }
 
 /** Unrounded input text, including every cent and fractional cent of a spending limit. */
-export function limitInput(kind: SessionLimitKind, value: number | null): string {
+export function limitInput(kind: SettingsLimitKind, value: number | null): string {
   if (value === null) return "";
   if (kind !== "spend") return String(value);
   const digits = String(MICROS_PER_DOLLAR).length - 1;
@@ -29,10 +39,13 @@ export function limitInput(kind: SessionLimitKind, value: number | null): string
 }
 
 /** The input requirement for a limit the service cannot accept. */
-export function limitRequirement(kind: SessionLimitKind): string {
+export function limitRequirement(kind: SettingsLimitKind): string {
   switch (kind) {
     case "steps":
       return "1 or more, or empty for unlimited";
+    case "parallel":
+      return "Enter a whole number of zero or more";
+    case "depth":
     case "tokens":
       return "Enter a whole number of 1 or more";
     case "spend":

@@ -12,6 +12,8 @@ export function createSpyingPaneLayoutActs(): SpyingPaneLayoutActs {
     moveFocusedPaneRight: vi.fn<() => void>(),
     moveTerminalUp: vi.fn<() => void>(),
     moveTerminalDown: vi.fn<() => void>(),
+    toggleAgents: vi.fn<() => void>(),
+    toggleTerminal: vi.fn<() => void>(),
     toggleReview: vi.fn<() => void>(),
     openPreview: vi.fn<() => void>(),
     openInspector: vi.fn<() => void>(),
@@ -27,6 +29,8 @@ interface SpyingPaneLayoutActs extends PaneLayoutActs {
   readonly moveFocusedPaneRight: Mock<() => void>;
   readonly moveTerminalUp: Mock<() => void>;
   readonly moveTerminalDown: Mock<() => void>;
+  readonly toggleAgents: Mock<() => void>;
+  readonly toggleTerminal: Mock<() => void>;
   readonly toggleReview: Mock<() => void>;
   readonly openPreview: Mock<() => void>;
   readonly openInspector: Mock<() => void>;

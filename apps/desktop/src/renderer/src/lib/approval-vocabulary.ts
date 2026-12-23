@@ -10,6 +10,9 @@ import type {
 } from "@ai-sidekicks/contracts/approval";
 import type { ToolCallActionKind } from "@ai-sidekicks/contracts/provider/tool-call";
 
+/** When a pending level or revocation will take effect. */
+export const WAITING_CHANGE_LINE = "Applies when background work ends";
+
 /** The palette category the approval rows and the rule revocations sit under. */
 export const APPROVAL_COMMAND_GROUP = "Approvals";
 

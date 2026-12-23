@@ -4,6 +4,8 @@
 // rebuilt only when what the rows say changes. Everything that moves underneath them, the
 // comparand most of all, is read at invoke time through a ref.
 
+import { reportCommandFailure } from "#renderer/registries/commands/refusal.js";
+import { useInterruptKeybinding } from "./useInterruptKeybinding.js";
 import { useMemo } from "react";
 
 import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegisterCommands.js";
@@ -41,6 +43,11 @@ export function useRunControlCommands(input: RunControlCommandInput): void {
   );
 
   useRegisterCommands(RUN_CONTROL_COMMAND_OWNER, commands);
+  const interrupt = commands[rows.findIndex((row) => row.control === "interrupt")];
+  useInterruptKeybinding(
+    "lead",
+    interrupt ? () => reportCommandFailure(interrupt, Promise.resolve(interrupt.run())) : undefined,
+  );
 }
 
 /**
@@ -54,6 +61,7 @@ function buildRunControlCommand(
   return {
     id: commandIdFor(row),
     title: row.title,
+    takesChord: false,
     group: RUN_CONTROL_COMMAND_GROUP,
     // Nothing narrower: a fact that changes with every event does not belong in a vocabulary
     // recomputed per route.

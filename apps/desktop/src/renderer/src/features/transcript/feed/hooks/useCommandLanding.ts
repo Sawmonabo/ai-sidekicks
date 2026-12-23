@@ -1,6 +1,8 @@
 import { useCallback } from "react";
 import type { CommandId } from "@ai-sidekicks/contracts/command";
 import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
+import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
+import { readSentMessages } from "#renderer/services/daemon/session/sent-messages.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -14,8 +16,12 @@ export function useCommandLanding(
   store: SessionStore,
   visit: string,
   readChildPage: ((afterCursor: EventCursor) => void) | undefined,
-): CommandLanding & { readonly locate: (id: CommandId | undefined) => void } {
+): CommandLanding & {
+  readonly locate: (id: CommandId | undefined) => void;
+  readonly stepAsk: (cursor: EventCursor | undefined, direction: "older" | "newer") => void;
+} {
   const bridge = usePlatformBridge();
+  const announce = useAnnounce();
   const { value, publish } = useSubjectScopedState<CommandLanding>(store, visit, () => ({}));
   const scope = useReadScope(store, visit);
   const locate = useCallback(
@@ -46,10 +52,32 @@ export function useCommandLanding(
     },
     [bridge, store, publish, scope, readChildPage],
   );
-  return { ...value, locate };
+  const stepAsk = useCallback(
+    (cursor: EventCursor | undefined, direction: "older" | "newer") => {
+      if (readChildPage !== undefined || (cursor === undefined && direction === "newer")) return;
+      const round = scope.openRound();
+      void readSentMessages(bridge, store.sessionId, cursor, round.signal, {
+        direction,
+        field: "firstWords",
+      }).then((reply) => {
+        if (!round.isCurrent) return;
+        if (reply.status === "refused") {
+          publish({ refusal: reply.refusal, isAsk: true });
+          return;
+        }
+        const message = reply.value.messages[0];
+        if (!message) return;
+        publish({ cursor: message.cursor, isAsk: true });
+        announce(message.text);
+      });
+    },
+    [announce, bridge, readChildPage, scope, store, publish],
+  );
+  return { ...value, locate, stepAsk };
 }
 
 interface CommandLanding {
   readonly cursor?: EventCursor;
+  readonly isAsk?: boolean;
   readonly refusal?: Refusal;
 }

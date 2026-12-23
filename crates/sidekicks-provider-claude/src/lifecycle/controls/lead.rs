@@ -167,7 +167,6 @@ impl ClaudeDriver {
             session_mode: starting.session_mode,
             modes,
             provider_warning: None,
-            waiting_changes: None,
             sandbox_unavailable_on_windows: rules == sidekicks_platforms::PathRules::Windows
                 && !offered.sandbox_enabled,
             sandbox_unavailable_reason: offered.sandbox_unavailable_reason,

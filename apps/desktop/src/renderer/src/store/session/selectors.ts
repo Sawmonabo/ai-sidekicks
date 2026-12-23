@@ -72,6 +72,20 @@ export function selectStandingEvents(state: SessionStoreState): readonly Project
   return state.standingEvents;
 }
 
+/** The provider's latest list, cleared by a fresh read or a newer event with an empty list. */
+export function selectWaitingChanges(
+  state: SessionStoreState,
+): SessionRecord["waitingChanges"] | undefined {
+  const read = state.waitingChangesRead;
+  const changed = state.standingEvents.find(
+    (event) => event.kind === "session.waitingChanges.changed",
+  );
+  return changed !== undefined &&
+    (read === undefined || changed.sequence > read.readThroughSequence)
+    ? payloadOf(changed, "session.waitingChanges.changed")?.waitingChanges
+    : read?.waitingChanges;
+}
+
 /** Every entity of one kind. A narrow pick, never a whole-pane object. */
 export function selectPartition(
   state: SessionStoreState,

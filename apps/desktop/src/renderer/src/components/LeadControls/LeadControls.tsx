@@ -31,6 +31,7 @@ import { OverlayMenuPopup } from "../OverlayPopups/OverlayMenuPopup.js";
 import { SpeedChip } from "../SpeedChip/SpeedChip.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { useModelLabel } from "#renderer/hooks/useModelLabel.js";
+import { WAITING_CHANGE_LINE } from "#renderer/lib/approval-vocabulary.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import {
   modelKeyOf,
@@ -231,9 +232,6 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
             if (reason === undefined && !resolved.modes.includes(level)) {
               return null;
             }
-            const isWaiting =
-              level === permissionLevel &&
-              resolved.waitingChanges?.some((change) => change.kind === "levelMoved");
             return (
               <Choice
                 key={level}
@@ -244,7 +242,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
                 hover={
                   reason ?? (sandbox ? resolved.additionalWritableFolders.join("\n") : undefined)
                 }
-                hasWaitingChange={isWaiting}
+                hasWaitingChange={level === permissionLevel && props.isLevelWaiting}
                 choose={() => props.onPermission(level)}
               />
             );
@@ -267,6 +265,7 @@ interface LeadControlsProps {
     readonly choose: (setting: ProviderOptionSetting) => void;
   };
   readonly isDraft: boolean;
+  readonly isLevelWaiting?: boolean | undefined;
   readonly provider: ProviderId | undefined;
   readonly model: ProviderModel | undefined;
   readonly modelId: string | undefined;
@@ -466,7 +465,7 @@ function Choice(props: {
             <span className="meridian-lead-controls__note">{props.note}</span>
           )}
           {props.hasWaitingChange ? (
-            <span className="meridian-lead-controls__note">Applies when background work ends</span>
+            <span className="meridian-lead-controls__note">{WAITING_CHANGE_LINE}</span>
           ) : null}
         </span>
         <Menu.RadioItemIndicator>

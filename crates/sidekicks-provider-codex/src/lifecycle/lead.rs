@@ -166,7 +166,6 @@ impl CodexDriver {
                         additional_writable_folders,
                         sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some(),
                         sandbox_unavailable_reason,
-                        waiting_changes: None,
                     })
                 },
             )

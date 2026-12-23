@@ -9,7 +9,7 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import {
   availableLevels,
   LEVEL_WORDS,
-  PERMISSION_ORDER,
+  nearestAvailableLevel,
 } from "#renderer/components/LeadControls/levels.js";
 import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -70,9 +70,7 @@ export function FreshSessionButton(props: FreshSessionButtonProps): React.JSX.El
   const selected = alternatives.some(({ provider }) => provider === other?.provider)
     ? other
     : undefined;
-  const nearest = selected?.levels.findLast(
-    (choice) => PERMISSION_ORDER.indexOf(choice) < PERMISSION_ORDER.indexOf(level),
-  );
+  const nearest = selected && nearestAvailableLevel(level, selected.levels);
   return (
     <Menu.Root
       onOpenChange={(open) => {

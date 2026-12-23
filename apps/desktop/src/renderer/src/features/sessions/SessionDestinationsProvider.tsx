@@ -6,6 +6,7 @@ import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/u
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { sessionDestinationActs, type CloneDraft } from "./destination-acts.js";
 import { SessionActionsContext, useWindowSessionActions } from "./hooks/useSessionActions.js";
+import { useSessionNavigation } from "./hooks/useSessionNavigation.js";
 import { useDraftStart } from "./hooks/useDraftStart.js";
 import type { SessionStart } from "./start.js";
 
@@ -25,6 +26,7 @@ export function SessionDestinationsProvider({
   const { frameStore, draftStore } = context;
   const clock = useClock();
   const actions = useWindowSessionActions(context);
+  useSessionNavigation(context);
   const [pending, setPending] = useState<readonly CloneDraft[]>([]);
   const destinations = useMemo(
     () =>

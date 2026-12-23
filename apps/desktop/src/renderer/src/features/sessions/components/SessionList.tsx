@@ -19,6 +19,7 @@ import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { SessionPositions, useSessionPositions } from "../hooks/useSessionPositions.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { PendingClonesContext } from "../SessionDestinationsProvider.js";
 import { NewSessionControl } from "../new-session/components/NewSessionControl.js";
@@ -38,6 +39,7 @@ export function SessionList(
   const { bridge, frameStore } = props;
   const current = useWindowStore(frameStore, (state) => routeSessionId(state.route));
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
+  const positions = useSessionPositions(isOpen);
   const { directory, recheckDirectory } = useAttention();
   const projectFeed = projectListFeedFor(bridge);
   const projectList = useProjectList(projectFeed);
@@ -165,53 +167,55 @@ export function SessionList(
               <span className="meridian-session-list__tally">New session</span>
             </button>
           ))}
-        {sessions.length === 0 && pending.length === 0 ? (
-          <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
-        ) : null}
-        {directory.status === "served" && directory.chatCount > 0 ? (
-          <>
-            <h2>
-              Chats <span>{formatCount(directory.chatCount)}</span>
-            </h2>
-            <SessionRowGroup {...groupProps} label="Chats" rows={groups.chats} />
-          </>
-        ) : null}
-        {groups.projects.length + groups.unlisted.length > 0 ? <h2>Projects</h2> : null}
-        {projectList.status === "failed" ? (
-          <InlineRefusal
-            isQuiet
-            code="projects-unavailable"
-            detail="Couldn't load projects"
-            onTryAgain={
-              projectList.retryStanding === "spent"
-                ? () => projectLists.reread(projectFeed)
-                : undefined
-            }
-          />
-        ) : null}
-        {groups.projects.map(({ project, groups: subgroups, rows }) => (
-          <SessionRowGroup
-            {...groupProps}
-            key={project.projectId}
-            label={project.name}
-            project={project}
-            tally={project.sessionTally}
-            initiallyFolded={false}
-            rows={rows}
-            groups={subgroups}
-          />
-        ))}
-        {groups.unlisted.length === 0 ? null : (
-          <SessionRowGroup {...groupProps} label="Projects" rows={groups.unlisted} />
-        )}
-        {groups.archivedCount === 0 ? null : (
-          <SessionRowGroup
-            {...groupProps}
-            label={`Archived (${formatCount(groups.archivedCount)})`}
-            initiallyFolded
-            rows={groups.archived}
-          />
-        )}
+        <SessionPositions value={positions}>
+          {sessions.length === 0 && pending.length === 0 ? (
+            <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
+          ) : null}
+          {directory.status === "served" && directory.chatCount > 0 ? (
+            <>
+              <h2>
+                Chats <span>{formatCount(directory.chatCount)}</span>
+              </h2>
+              <SessionRowGroup {...groupProps} label="Chats" rows={groups.chats} />
+            </>
+          ) : null}
+          {groups.projects.length + groups.unlisted.length > 0 ? <h2>Projects</h2> : null}
+          {projectList.status === "failed" ? (
+            <InlineRefusal
+              isQuiet
+              code="projects-unavailable"
+              detail="Couldn't load projects"
+              onTryAgain={
+                projectList.retryStanding === "spent"
+                  ? () => projectLists.reread(projectFeed)
+                  : undefined
+              }
+            />
+          ) : null}
+          {groups.projects.map(({ project, groups: subgroups, rows }) => (
+            <SessionRowGroup
+              {...groupProps}
+              key={project.projectId}
+              label={project.name}
+              project={project}
+              tally={project.sessionTally}
+              initiallyFolded={false}
+              rows={rows}
+              groups={subgroups}
+            />
+          ))}
+          {groups.unlisted.length === 0 ? null : (
+            <SessionRowGroup {...groupProps} label="Projects" rows={groups.unlisted} />
+          )}
+          {groups.archivedCount === 0 ? null : (
+            <SessionRowGroup
+              {...groupProps}
+              label={`Archived (${formatCount(groups.archivedCount)})`}
+              initiallyFolded
+              rows={groups.archived}
+            />
+          )}
+        </SessionPositions>
       </div>
     </div>
   );

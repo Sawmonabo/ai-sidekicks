@@ -12,7 +12,7 @@ import { formatByteQuantity, formatClockTime } from "#renderer/lib/wire/figures.
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { RUNTIME_CONTROLS } from "./controls.js";
 import { usePackageCache, type RuntimeConfig } from "./hooks/useRuntimeResource.js";
-import { LimitField } from "./LimitField.js";
+import { LimitField } from "#renderer/features/settings/components/LimitField.js";
 
 const CACHE_CHOICES = [
   { cache: "bun", label: "Clear Bun cache", question: "Clear the Bun package cache?" },

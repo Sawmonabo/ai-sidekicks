@@ -2,9 +2,15 @@
 
 import "./ChordHint.css";
 
+import { createContext, useContext } from "react";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { renderChordForPlatform } from "#renderer/lib/chord/format.js";
+
+/** The current window's effective shortcuts, including deliberate unbindings. */
+export const BoundChordContext = createContext<((commandId: string) => string | undefined) | null>(
+  null,
+);
 
 /** Props for `ChordHint`. */
 export interface ChordHintProps {
@@ -12,6 +18,12 @@ export interface ChordHintProps {
   readonly chord: string;
   /** Which system's keyboard to print in. Defaults to the host's. */
   readonly convention?: KeyboardConvention;
+}
+
+/** Show a command's live keycaps only while it has a binding. */
+export function BoundChordHint(props: { readonly commandId: string }): React.JSX.Element | null {
+  const chord = useContext(BoundChordContext)?.(props.commandId);
+  return chord ? <ChordHint chord={chord} /> : null;
 }
 
 /**

@@ -5,13 +5,12 @@
 // same text in both places. A page is found the same way in its name or the words it declares. A
 // hit ranks by the weakest field any of its words needed (label, then heading, then hint; a
 // page's name counts as a label and its words as a hint), equal ranks fall in page order, and a
-// page sits ahead of its own controls at an equal rank. Until the matcher holds its module every
-// page and control is listed, unranked, in page order.
+// page sits ahead of its own controls at an equal rank.
 
 import { SETTINGS_PAGE_LABELS } from "./pages/labels.js";
 import type { SettingsPageDescriptor } from "./pages/registry.js";
 import type { SettingsPageId } from "#renderer/routing/settings-page-ids.js";
-import { appFuzzyMatcher } from "#renderer/lib/fuzzy-matcher.js";
+import { appFuzzyMatcher, matchesName } from "#renderer/lib/fuzzy-matcher.js";
 
 /** One search hit: what it reads, and the page and control it opens. */
 export interface SettingsSearchHit {
@@ -94,7 +93,8 @@ function rankOf(
 ): number | undefined {
   let rank = 0;
   if (!appFuzzyMatcher.isReady) {
-    return rank;
+    const query = words.join(" ");
+    return fieldTexts.label.some((label) => matchesName(label, query)) ? rank : undefined;
   }
   for (const word of words) {
     const wordRank = SEARCH_FIELDS.findIndex((field) =>

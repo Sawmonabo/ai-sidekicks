@@ -12,12 +12,37 @@ import { app, Menu, type MenuItemConstructorOptions } from "electron";
 
 import { SYSTEM_SCHEME_PREFERENCE, type SchemePreference } from "#shared/color-scheme.js";
 
+import type { MenuKey } from "#shared/preload-api.js";
 import type { KeptAppearance } from "./appearance/kept-record.js";
 import type { ApplicationMenuParts, MainOperatingSystem } from "./operating-system/contract.js";
 import type { OpenWindows } from "./windows/registry.js";
 import type { MainDiagnosticLog } from "./services/diagnostic-log.js";
 import type { InstallLocation } from "./services/resource-file.js";
 import { describeFailure } from "#shared/failure-message.js";
+
+const NEW_WINDOW_ITEM_ID = "new-window";
+
+/** Read each installed accelerator, letting a person's system shortcut take precedence. */
+export function readMenuKeys(): readonly MenuKey[] {
+  const keys: MenuKey[] = [];
+  function visit(menu: Menu, title: string): void {
+    for (const row of menu.items) {
+      const label = row.label.replace(/&&|&(?=\S)/gu, (mark) => (mark === "&&" ? "&" : ""));
+      if (row.submenu) visit(row.submenu, label);
+      // The window command owns its own live binding.
+      if (row.id === NEW_WINDOW_ITEM_ID) continue;
+      const accelerator = row.userAccelerator || row.accelerator;
+      if (!accelerator) continue;
+      const chord = accelerator
+        .replace(/(?:commandorcontrol|cmdorctrl)\+/gi, "$mod+")
+        .replace(/(?:command|cmd|super)\+/gi, "Meta+");
+      keys.push({ chord, label, menu: title });
+    }
+  }
+  const menu = Menu.getApplicationMenu();
+  if (menu) visit(menu, app.getName());
+  return keys;
+}
 
 /** The View menu's scheme rows, in the order the Appearance page lists them. */
 const SCHEME_CHOICES: readonly { readonly scheme: SchemePreference; readonly label: string }[] = [
@@ -100,7 +125,11 @@ function applicationMenuTemplate(
     {
       label: "File",
       submenu: [
-        { label: "New window", click: () => windows.requestWindowAction("new") },
+        {
+          id: NEW_WINDOW_ITEM_ID,
+          label: "New window",
+          click: () => windows.requestWindowAction("new"),
+        },
         {
           label: "Close",
           accelerator: "CommandOrControl+W",

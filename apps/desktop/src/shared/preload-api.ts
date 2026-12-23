@@ -339,6 +339,13 @@ export type ServiceMoveProgress =
  */
 export type KeyboardMap = Readonly<Record<string, string | null>>;
 
+/** A shortcut the installed application menu holds, with the labels a person sees. */
+export interface MenuKey {
+  readonly chord: string;
+  readonly menu: string;
+  readonly label: string;
+}
+
 /**
  * The keyboard map as main read it, and the repair it made when the file was broken: a broken
  * file reads as the shipped chords and main writes that back.
@@ -665,6 +672,8 @@ export interface PreloadApi {
    */
   readonly keyboardMap: {
     read(): Promise<KeyboardMapReading>;
+    /** Read the installed roles and user-assigned shortcuts at the start of a recording. */
+    readMenuKeys(): Promise<readonly MenuKey[]>;
     /** Replace the whole map; answers the map as stored. */
     write(map: KeyboardMap): Promise<KeyboardMap>;
   };
@@ -823,6 +832,7 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
     },
     keyboardMap: {
       read: () => stubThrow("keyboardMap.read"),
+      readMenuKeys: () => stubThrow("keyboardMap.readMenuKeys"),
       write: () => stubThrow("keyboardMap.write"),
     },
     window: {

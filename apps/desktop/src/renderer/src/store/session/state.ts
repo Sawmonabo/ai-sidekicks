@@ -47,15 +47,6 @@ export interface ReleasedEventStretch {
   readonly firstHeldCursorAfter: EventCursor;
 }
 
-/**
- * The working-folder move a read found waiting for the session's run to end, and the newest
- * sequence the read is true through, past which a change event stands over it.
- */
-export interface PendingWorkingFolderRead {
-  readonly pendingWorkingFolder: SessionRecord["pendingWorkingFolder"];
-  readonly readThroughSequence: number;
-}
-
 /** The immutable state one session store holds. */
 export interface SessionStoreState {
   readonly sessionId: string;
@@ -73,6 +64,7 @@ export interface SessionStoreState {
   readonly maxStepsPerTurn: number | undefined;
   /** The pending working-folder move as its newest read said; unknown until one lands. */
   readonly pendingWorkingFolderRead: PendingWorkingFolderRead | undefined;
+  readonly waitingChangesRead: WaitingChangesRead | undefined;
   /** Entity maps, one per kind. Only touched partitions change identity. */
   readonly partitions: SessionPartitions;
   /**
@@ -182,6 +174,7 @@ export interface SessionBaseState {
   readonly maxStepsPerTurn?: number | undefined;
   /** The pending working-folder move the session's record carried. */
   readonly pendingWorkingFolderRead?: PendingWorkingFolderRead;
+  readonly waitingChangesRead?: WaitingChangesRead;
   /**
    * The sequence the base state is current as of: the newest row it carried. Absent when it
    * carried none, and the store learns the sequence from the first event the stream delivers.
@@ -217,6 +210,21 @@ export interface SessionBaseState {
 export type RepairReopening =
   | { readonly from: "row"; readonly rowCursor: EventCursor }
   | { readonly from: "head"; readonly headCursor: EventCursor | undefined };
+
+/**
+ * The working-folder move a read found waiting for the session's run to end, and the newest
+ * sequence the read is true through, past which a change event stands over it.
+ */
+interface PendingWorkingFolderRead {
+  readonly pendingWorkingFolder: SessionRecord["pendingWorkingFolder"];
+  readonly readThroughSequence: number;
+}
+
+/** The changes still waiting for background work, as of the latest session read. */
+interface WaitingChangesRead {
+  readonly waitingChanges: SessionRecord["waitingChanges"];
+  readonly readThroughSequence: number;
+}
 
 /** The edge of a window with nothing beyond it. */
 export const CLOSED_WINDOW_EDGE: TranscriptWindowEdge = { cursor: undefined, hasMore: false };
@@ -296,6 +304,7 @@ export function uninitializedState(input: {
     shape: undefined,
     maxStepsPerTurn: undefined,
     pendingWorkingFolderRead: undefined,
+    waitingChangesRead: undefined,
     partitions: emptyPartitions(),
     transcript: [],
     cursor: UNPLACED_CURSOR,
@@ -350,6 +359,7 @@ export function establishedState(input: {
     workflowDefinitionId: input.baseState.workflowDefinitionId,
     maxStepsPerTurn: input.baseState.maxStepsPerTurn,
     pendingWorkingFolderRead: input.baseState.pendingWorkingFolderRead,
+    waitingChangesRead: input.baseState.waitingChangesRead,
     partitions: input.partitions,
     transcript: input.orderedTranscript,
     cursor: input.cursor,

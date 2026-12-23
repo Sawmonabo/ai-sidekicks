@@ -1,3 +1,4 @@
+import { SESSION_NAVIGATION_COMMANDS } from "./navigation.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
@@ -10,6 +11,7 @@ export const sessionSearchRequests: Emitter<Document> = new Emitter<Document>(
 
 /** Offer full-text search even before a window has opened its first session. */
 export function registerSessionSearch(registry: CommandContributionRegistry): void {
+  registry.contribute(SESSION_NAVIGATION_COMMANDS);
   const id = "session.search";
   registry.contribute({
     owner: id,
@@ -18,7 +20,7 @@ export function registerSessionSearch(registry: CommandContributionRegistry): vo
         id,
         group: SESSIONS_COMMAND_GROUP,
         title: "Search all sessions",
-        description: "Opens the box that searches titles and message text across every session.",
+        description: "Searches titles and message text across every session.",
         keywords: ["find", "messages", "tags", "archived"],
         run: () => {
           const target = readCommandWindow();

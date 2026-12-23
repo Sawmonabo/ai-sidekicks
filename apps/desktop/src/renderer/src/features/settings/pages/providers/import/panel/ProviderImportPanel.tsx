@@ -29,7 +29,11 @@ export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.
   const { confirmation } = model;
   const actionLabel = `Import sessions from ${providerLabel}`;
   return (
-    <section className="meridian-provider-import" aria-label={actionLabel}>
+    <section
+      className="meridian-provider-import"
+      aria-label={actionLabel}
+      data-provider={model.provider}
+    >
       <div className="meridian-provider-import__head">
         <div className="meridian-provider-import__words">
           <span className="meridian-provider-import__name">{actionLabel}</span>

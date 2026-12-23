@@ -7,6 +7,12 @@ export interface Keybinding {
   /** tinykeys syntax, single press, `$mod` for Cmd on macOS and Ctrl elsewhere. */
   readonly chord: string;
   readonly commandId: string;
+  /** A row owned by the window or focused control, so it has no palette command to describe it. */
+  readonly local?: {
+    readonly title: string;
+    readonly group: string;
+    readonly description: string;
+  };
   /** A `when-clause/semantics.ts` expression. Absent means the binding is always live. */
   readonly when?: string;
   /**

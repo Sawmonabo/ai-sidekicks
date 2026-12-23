@@ -57,6 +57,10 @@ class MemoryKeyboardMap implements KeyboardMapBridge {
     this.#holdsReads = true;
   }
 
+  public async readMenuKeys(): Promise<[]> {
+    return [];
+  }
+
   public async read(): Promise<KeyboardMapReading> {
     if (this.#holdsReads) {
       await new Promise<void>((resolve) => {
@@ -181,7 +185,7 @@ describe("a chord is held in one spelling", () => {
     expect(overrides.hydrationRefusals.map((declined) => declined.refusal)).toMatchObject([
       {
         code: "chord-reserved",
-        detail: "Windows opens the Start menu on this chord before any application sees it.",
+        detail: "Ctrl+Esc already closes menus and dialogs.",
       },
     ]);
   });
@@ -194,7 +198,7 @@ describe("what the store refuses", () => {
     expect(result.outcome).toBe("refused");
     if (result.outcome === "refused") {
       expect(result.refusal.code).toBe("chord-taken");
-      expect(result.refusal.detail).toBe("⌥2 already opens Workflows");
+      expect(result.refusal.detail).toBe("⌥2 already opens Workflows.");
     }
     // Refused before anything moved.
     expect(overrides.snapshot.bindings).toStrictEqual(DEFAULTS);
@@ -208,9 +212,6 @@ describe("what one window wrote, the next one reads", () => {
     await writer.hydrateFrom(keyboardMap);
     const written = await writer.bind("frame.goToSessions", "$mod+9");
     expect(written.outcome).toBe("bound");
-    if (written.outcome === "bound") {
-      expect(written.unsaved).toBeUndefined();
-    }
     expect(keyboardMap.stored).toStrictEqual({ "frame.goToSessions": "$mod+9" });
 
     const reader = overrideStore();
@@ -294,17 +295,17 @@ describe("what one window wrote, the next one reads", () => {
   });
 
   it("discloses a refused write rather than reporting a preference that was kept", async () => {
-    // The chord is bound for this window, and the store says it will not come back.
+    // A failed write leaves the installed keyboard untouched.
     const keyboardMap = new MemoryKeyboardMap();
     keyboardMap.failWrites = true;
     const overrides = overrideStore();
     await overrides.hydrateFrom(keyboardMap);
     const result = await overrides.bind("frame.goToSessions", "$mod+9");
-    expect(result.outcome).toBe("bound");
-    if (result.outcome === "bound") {
-      expect(result.unsaved?.code).toBe("keyboard-map-unsaved");
+    expect(result.outcome).toBe("refused");
+    if (result.outcome === "refused") {
+      expect(result.refusal.code).toBe("keyboard-map-unsaved");
     }
-    expect(overrides.snapshot.bindings[0]?.chord).toBe("$mod+9");
+    expect(overrides.snapshot.bindings).toStrictEqual(DEFAULTS);
   });
 
   it("runs on the shipped chords when the map cannot be read", async () => {

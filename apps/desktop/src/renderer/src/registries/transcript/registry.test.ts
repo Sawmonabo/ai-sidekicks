@@ -14,6 +14,8 @@ function namedActs(name: string, fired: string[]): TranscriptActs {
     closeFind: () => fired.push(`${name}:closeFind`),
     stepFindNext: () => fired.push(`${name}:stepFindNext`),
     stepFindPrevious: () => fired.push(`${name}:stepFindPrevious`),
+    previousAsk: () => fired.push(`${name}:previousAsk`),
+    nextAsk: () => fired.push(`${name}:nextAsk`),
     jumpToLatest: () => fired.push(`${name}:jumpToLatest`),
     foldEveryRun: () => fired.push(`${name}:foldEveryRun`),
     unfoldEveryRun: () => fired.push(`${name}:unfoldEveryRun`),

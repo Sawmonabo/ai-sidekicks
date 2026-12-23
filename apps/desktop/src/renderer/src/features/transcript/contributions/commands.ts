@@ -70,6 +70,22 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
       run: acts.closeFind,
     },
     {
+      id: "transcript.previousAsk",
+      title: "Previous ask",
+      description: "Moves to the previous message you sent.",
+      group: TRANSCRIPT_COMMAND_GROUP,
+      when: WHEN_SESSION_ACTIVE,
+      run: acts.previousAsk,
+    },
+    {
+      id: "transcript.nextAsk",
+      title: "Next ask",
+      description: "Moves to the next message you sent.",
+      group: TRANSCRIPT_COMMAND_GROUP,
+      when: WHEN_SESSION_ACTIVE,
+      run: acts.nextAsk,
+    },
+    {
       id: "transcript.scrollToTail",
       title: "Jump to latest",
       group: TRANSCRIPT_COMMAND_GROUP,

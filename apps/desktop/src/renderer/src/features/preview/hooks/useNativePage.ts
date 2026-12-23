@@ -47,7 +47,9 @@ export function useNativePage(
     const inspect = keys
       .filter((binding) => binding.commandId === INSPECT_COMMAND_ID)
       .map((binding) => resolvePlatformModifier(binding.chord, HOST_KEYBOARD_CONVENTION));
-    const installed = keys.map((binding) => binding.chord);
+    const installed = keys
+      .filter((binding) => binding.local === undefined || binding.allowInTextInput)
+      .map((binding) => binding.chord);
     if (!snapshot.recording) installed.push("$mod+Equal", "$mod+Minus", "$mod+Digit0");
     const handback = new KeyboardHandback({
       convention: HOST_KEYBOARD_CONVENTION,

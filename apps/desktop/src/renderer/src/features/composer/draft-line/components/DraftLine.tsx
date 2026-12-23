@@ -1,7 +1,6 @@
 // The composer's message line: the draft field with Send at its right end. The text is the draft
 // store's: this line reads the session's draft key and writes every edit back, so a remount or a
-// return to the session finds the text where it was left. Enter makes no newline here; sending,
-// by Enter or by the press, is `SendButton.tsx`'s.
+// return to the session finds the text where it was left.
 
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
@@ -17,6 +16,7 @@ import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionSto
 import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import { DRAFT_LINE_CLASS_NAME, DRAFT_PLACEHOLDERS, isCaretFreeFor } from "../caret.js";
 import { composerDraftKey } from "../draft-key.js";
+import { useSentMessageRecall } from "../hooks/useSentMessageRecall.js";
 import { leaveMessageEdit } from "../returned-words.js";
 
 /** What the message line is handed: the composer's props and, for a measuring caller, its box. */
@@ -70,6 +70,7 @@ export function DraftLine(props: DraftLineProps): React.JSX.Element {
 export function MessageLine(
   props: Pick<DraftLineProps, "draftStore" | "scrollerRef" | "send"> & {
     readonly speech?: SpeechLine | undefined;
+    readonly bridge?: ComposerProps["bridge"];
     readonly sessionStore?: ComposerProps["sessionStore"];
     readonly draftKey: string;
     readonly shape: SessionShape | undefined;
@@ -80,33 +81,33 @@ export function MessageLine(
   const placeholder =
     speech?.placeholder ?? (shape === undefined ? undefined : DRAFT_PLACEHOLDERS[shape]);
   const { text } = useComposerDraftText(draftStore, draftKey);
+  const lineRef = useRef<HTMLTextAreaElement | null>(null);
+  const recall = useSentMessageRecall(props, lineRef);
   const onChange = useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+      recall.cancel();
       draftStore.write(draftKey, event.currentTarget.value);
     },
-    [draftStore, draftKey],
+    [draftStore, draftKey, recall],
   );
   const { sessionStore } = props;
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       // A message on its way: its text and the reply's are parsed soon, so the parser starts now.
       wakeMarkdownWorker();
-      if (event.key === "Enter" && !event.shiftKey) {
-        event.preventDefault();
-      }
+      recall.onDraftKey(event);
       // Escape handles an edit before anything below it on the ladder.
       if (event.key === "Escape" && sessionStore !== undefined && leaveMessageEdit(sessionStore)) {
         event.preventDefault();
         event.stopPropagation();
       }
     },
-    [sessionStore],
+    [sessionStore, recall],
   );
 
   // Lets a view elsewhere in the window ask for the caret. The ask carries nothing, and one
   // arriving while no composer is mounted reaches nobody.
   const { isCommandTarget, isFocused } = useSessionViews();
-  const lineRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(
     () =>
       isCommandTarget
@@ -137,6 +138,25 @@ export function MessageLine(
 
   return (
     <div ref={rowRef} className="meridian-composer__send">
+      {recall.search ? (
+        <>
+          <input
+            ref={recall.searchInput}
+            type="text"
+            className="meridian-form__input"
+            aria-label="Search sent messages"
+            placeholder="Search sent messages"
+            value={recall.search.query}
+            onChange={(event) => recall.find(event.currentTarget.value)}
+            onKeyDown={recall.onSearchKey}
+            onBlur={recall.cancel}
+          />
+          <div className="meridian-composer__sent-match" role="status">
+            {recall.search.match?.text ?? (recall.search.exhausted ? "No match." : null)}
+          </div>
+        </>
+      ) : null}
+      {recall.failure ? <div role="alert">{recall.failure}</div> : null}
       <div className="meridian-composer__line-row">
         <TextBox
           fieldRef={lineRef}

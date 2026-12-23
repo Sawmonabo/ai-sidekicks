@@ -28,7 +28,7 @@ export interface RailControlActs {
 /**
  * What the palette and the chord table need to offer one rail destination; its command ids are
  * written out because a person can rebind them on the Keyboard page, and Settings takes the
- * platform's own `$mod+,`. A command's title is the act's own name, or the rail label for a
+ * platform's own `$mod+Comma`. A command's title is the act's own name, or the rail label for a
  * destination with no act of its own.
  */
 export const RAIL_NAVIGATION_DETAILS: Readonly<Record<RailDestination, RailNavigationDetail>> = {
@@ -56,7 +56,7 @@ export const RAIL_NAVIGATION_DETAILS: Readonly<Record<RailDestination, RailNavig
   settings: {
     commandId: "frame.goToSettings",
     title: "Open Settings",
-    chord: "$mod+,",
+    chord: "$mod+Comma",
     keywords: ["preferences", "options"],
   },
 };
@@ -88,7 +88,7 @@ export const RAIL_KEYBINDINGS: readonly FrameKeybinding[] = [
   { chord: "$mod+n", commandId: NEW_SESSION_COMMAND.id, allowInTextInput: true },
   ...RAIL_DESTINATIONS.flatMap((destination) => {
     const { chord, commandId } = RAIL_NAVIGATION_DETAILS[destination];
-    return chord === undefined ? [] : [{ chord, commandId }];
+    return chord === undefined ? [] : [{ chord, commandId, allowInTextInput: true }];
   }),
 ];
 
@@ -119,6 +119,7 @@ export function buildNavigationCommands(
     id: RAIL_NAVIGATION_DETAILS[destination].commandId,
     title: RAIL_NAVIGATION_DETAILS[destination].title,
     group: CONSOLE_COMMAND_GROUP,
+    description: `Opens the ${destination === "settings" ? "Settings" : RAIL_ENTRY_TEMPLATES[destination].label} screen.`,
     keywords: RAIL_NAVIGATION_DETAILS[destination].keywords,
     run: () => {
       warmDestination(screenRegistry, destination);
@@ -136,6 +137,7 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
     {
       id: SESSIONS_LIST_COMMAND.commandId,
       title: SESSIONS_LIST_COMMAND.title,
+      description: "Shows or hides the sessions list.",
       actPhrase: "opens the sessions list",
       group: SESSIONS_COMMAND_GROUP,
       keywords: ["sidebar", "flyout"],

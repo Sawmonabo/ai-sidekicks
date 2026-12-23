@@ -4,6 +4,7 @@
 // refusal in a toast in that window.
 
 import { useEffect } from "react";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 
 import type { WindowStores } from "../window/stores.js";
 import {
@@ -61,6 +62,7 @@ export function useAppCommands(input: AppCommandsInput): void {
   const bridgeCommands = useBridgeCommands();
 
   useEffect(() => {
+    const mac = HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta";
     const appCommands: readonly CommandDefinition[] = [
       ...buildNavigationCommands(
         (route) => {
@@ -86,18 +88,21 @@ export function useAppCommands(input: AppCommandsInput): void {
       {
         id: "window.new",
         title: "New window",
+        description: "Opens a new window with the new-session picker.",
         group: SESSIONS_COMMAND_GROUP,
         run: () => windowStores.newWindow(),
       },
       {
         id: "window.close",
         title: "Close session view",
+        takesChord: false,
         group: SESSIONS_COMMAND_GROUP,
         run: () => windowStores.closeCurrent(),
       },
       {
         id: "window.focusLeft",
         title: "Focus session on the left",
+        description: "Moves the focus to the session on the left in this window.",
         group: SESSIONS_COMMAND_GROUP,
         when: WHEN_SESSION_ACTIVE,
         run: () => windowStores.stepFocus(-1),
@@ -105,6 +110,7 @@ export function useAppCommands(input: AppCommandsInput): void {
       {
         id: "window.focusRight",
         title: "Focus session on the right",
+        description: "Moves the focus to the session on the right in this window.",
         group: SESSIONS_COMMAND_GROUP,
         when: WHEN_SESSION_ACTIVE,
         run: () => windowStores.stepFocus(1),
@@ -112,6 +118,9 @@ export function useAppCommands(input: AppCommandsInput): void {
       {
         id: "paneLayout.toggleWindow",
         title: "Open in new window",
+        description:
+          "Moves the focused pane into a window of its own, and returns it to the session " +
+          "when pressed in that window.",
         group: PANE_LAYOUT_COMMAND_GROUP,
         when: WHEN_SESSION_ACTIVE,
         run: () => windowStores.togglePaneWindow(),
@@ -125,13 +134,13 @@ export function useAppCommands(input: AppCommandsInput): void {
         { chord: "$mod+Shift+n", commandId: "window.new", allowInTextInput: true },
         { chord: "$mod+w", commandId: "window.close", allowInTextInput: true },
         {
-          chord: "$mod+Alt+ArrowLeft",
+          chord: mac ? "$mod+Alt+ArrowLeft" : "$mod+Alt+Shift+Home",
           commandId: "window.focusLeft",
           when: WHEN_SESSION_ACTIVE,
           allowInTextInput: true,
         },
         {
-          chord: "$mod+Alt+ArrowRight",
+          chord: mac ? "$mod+Alt+ArrowRight" : "$mod+Alt+Shift+End",
           commandId: "window.focusRight",
           when: WHEN_SESSION_ACTIVE,
           allowInTextInput: true,

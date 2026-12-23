@@ -22,6 +22,7 @@ export function createWorkflowCommands(
     ...EDITOR_ACTS.map((act) => ({
       id: `workflows.${act.id}`,
       title: act.title,
+      description: `${act.title} in the workflow editor.`,
       group: WORKFLOWS_COMMAND_GROUP,
       when: WHEN_ON_WORKFLOWS,
       get isUnavailable() {
@@ -34,6 +35,7 @@ export function createWorkflowCommands(
     {
       id: "workflows.nextWaiting",
       title: "Next waiting",
+      description: "Opens the next waiting run.",
       name: "Open the next waiting run",
       group: WORKFLOWS_COMMAND_GROUP,
       when: WHEN_ON_WORKFLOWS,
@@ -48,6 +50,7 @@ export function createWorkflowCommands(
     {
       id: "workflows.answerThisRun",
       title: "Answer this run",
+      description: "Gives the main answer to the waiting step in the open run.",
       group: WORKFLOWS_COMMAND_GROUP,
       when: WHEN_ON_WORKFLOWS,
       keywords: ["approve", "submit", "keep going"],

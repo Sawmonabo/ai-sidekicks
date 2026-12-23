@@ -27,6 +27,8 @@ export interface ReservedChord {
 export interface KeyboardConvention {
   /** The modifier `$mod` stands for: the key the system's application shortcuts are held on. */
   readonly applicationModifier: "Meta" | "Control";
+  /** Whether Ctrl+Alt on this keyboard can produce an AltGr character without the AltGr flag. */
+  readonly controlAltTypes?: (key: string, code: string, shifted: boolean) => boolean;
   /**
    * Each modifier token, `$mod` resolved first, printed and spoken; typed open because an authored
    * token may be unknown, which reads `undefined`.

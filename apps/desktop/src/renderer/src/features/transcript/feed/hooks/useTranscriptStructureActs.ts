@@ -21,6 +21,7 @@ export function useTranscriptStructureActs(
   isActive = true,
 ): void {
   const { openFind, closeFind, stepFind, jumpToTail, foldEveryRun, unfoldEveryRun } = inputs;
+  const { stepAsk } = inputs;
   const acts = useMemo(
     (): TranscriptActs => ({
       openFind,
@@ -31,11 +32,13 @@ export function useTranscriptStructureActs(
       stepFindPrevious: () => {
         stepFind("previous");
       },
+      previousAsk: () => stepAsk("older"),
+      nextAsk: () => stepAsk("newer"),
       jumpToLatest: jumpToTail,
       foldEveryRun,
       unfoldEveryRun,
     }),
-    [openFind, closeFind, stepFind, jumpToTail, foldEveryRun, unfoldEveryRun],
+    [openFind, closeFind, stepFind, stepAsk, jumpToTail, foldEveryRun, unfoldEveryRun],
   );
   useMountedTranscript(acts, holdsRunGroup, undefined, isActive);
 }
@@ -47,6 +50,7 @@ interface TranscriptStructureActInputs {
   readonly closeFind: () => void;
   /** The find field's own step: the next or previous match, opened and scrolled to. */
   readonly stepFind: (direction: FindStepDirection) => void;
+  readonly stepAsk: (direction: "older" | "newer") => void;
   readonly jumpToTail: () => void;
   /** Fold every run group, holding the row nearest the middle where it stands. */
   readonly foldEveryRun: () => void;

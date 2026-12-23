@@ -63,7 +63,12 @@ export function ProviderInspection({
           load={(signal) => callDaemon(bridge, "approval.rule.list", id, { signal })}
         >
           {({ value }, refresh) => (
-            <RulesSection rules={value.rules} refresh={refresh} frameStore={frameStore} />
+            <RulesSection
+              session={session}
+              rules={value.rules}
+              refresh={refresh}
+              frameStore={frameStore}
+            />
           )}
         </SectionRead>
       </Section>

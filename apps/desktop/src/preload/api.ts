@@ -15,6 +15,7 @@ import {
   type FilePathRef,
   type KeyboardMap,
   type KeyboardMapReading,
+  type MenuKey,
   type NotificationPermission,
   type OpenDialogOptions,
   type OpenDialogPurpose,
@@ -137,6 +138,8 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
     keyboardMap: {
       read: async (): Promise<KeyboardMapReading> =>
         (await ipcRenderer.invoke(BRIDGE_CHANNELS.readKeyboardMap)) as KeyboardMapReading,
+      readMenuKeys: async (): Promise<readonly MenuKey[]> =>
+        (await ipcRenderer.invoke(BRIDGE_CHANNELS.readMenuKeys)) as readonly MenuKey[],
       write: async (map): Promise<KeyboardMap> =>
         (await ipcRenderer.invoke(BRIDGE_CHANNELS.writeKeyboardMap, map)) as KeyboardMap,
     },

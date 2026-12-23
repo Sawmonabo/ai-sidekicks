@@ -371,12 +371,9 @@ async fn read_selected_permissions_on(
     home: PermissionsHome<'_>,
 ) -> Result<CodexPersonalPermissions, CodexError> {
     let connection = service.connection()?;
-    let folder = read_codex_config::<CodexSessionConfig>(
-        &connection,
-        Some(working_directory),
-        !matches!(home, PermissionsHome::TerminalCopy),
-    )
-    .await?;
+    // A terminal copy needs the same layer order to identify the active denies.
+    let folder =
+        read_codex_config::<CodexSessionConfig>(&connection, Some(working_directory), true).await?;
     let requirements = read_codex_requirements(&connection)
         .await?
         .unwrap_or_default();

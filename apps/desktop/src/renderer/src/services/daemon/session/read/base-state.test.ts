@@ -144,6 +144,13 @@ describe("sessionReadThroughDaemon — the base state a store opens on", () => {
     ] as const) {
       expect(read.baseState).toStrictEqual({
         shape: "project",
+        identity: expect.objectContaining({ muted: false }),
+        workflowDefinitionId: undefined,
+        maxStepsPerTurn: undefined,
+        waitingChangesRead: {
+          waitingChanges: [],
+          readThroughSequence: decodeEventCursor(read.cursors.latest),
+        },
         pendingWorkingFolderRead: {
           pendingWorkingFolder: null,
           readThroughSequence: decodeEventCursor(read.cursors.latest),

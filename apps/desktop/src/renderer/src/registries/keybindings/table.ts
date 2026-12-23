@@ -15,6 +15,7 @@
 // `terminal.ts` derives for it, and every other press reaches the program.
 
 import type { KeybindingPress } from "tinykeys";
+import { isHTMLElement } from "@floating-ui/utils/dom";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import { isTerminalTarget, isTextEntryTarget } from "#renderer/lib/editable-target.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
@@ -63,6 +64,8 @@ export interface KeybindingTarget {
 /** How the table reaches the world. */
 export interface KeybindingTableOptions {
   readonly registry: CommandRegistry;
+  /** Window-owned actions need the press itself, including repeats during a held gesture. */
+  readonly onWindowKey?: (commandId: string, event: KeyboardEvent) => boolean;
   /** Reads the live context at dispatch time, never a snapshot taken at install. */
   readonly readContext: () => WhenClauseContext;
   /** Whose keyboard decides each binding's key inside the terminal; defaults to the host's. */
@@ -96,6 +99,7 @@ export class KeybindingConflictError extends RefusalError {
 /** The binding table: installed bindings, at most one listener, and the last diagnostics. */
 export class KeybindingTable {
   readonly #registry: CommandRegistry;
+  readonly #onWindowKey: KeybindingTableOptions["onWindowKey"];
   readonly #readContext: () => WhenClauseContext;
   readonly #convention: KeyboardConvention;
   #preparedBindings: readonly PreparedBinding[] = [];
@@ -106,6 +110,7 @@ export class KeybindingTable {
 
   public constructor(options: KeybindingTableOptions) {
     this.#registry = options.registry;
+    this.#onWindowKey = options.onWindowKey;
     this.#readContext = options.readContext;
     this.#convention = options.convention ?? HOST_KEYBOARD_CONVENTION;
   }
@@ -192,7 +197,7 @@ export class KeybindingTable {
    */
   public handleKeyDown(event: KeyboardEvent): boolean {
     // Auto-repeat must not rerun a command, and an IME composition keystroke is never a chord.
-    if (event.repeat || event.isComposing) {
+    if (event.defaultPrevented || event.isComposing) {
       return false;
     }
 
@@ -202,22 +207,24 @@ export class KeybindingTable {
     const context = this.#readContext();
 
     for (const prepared of this.#preparedBindings) {
+      if (event.repeat && prepared.binding.commandId !== "app.cycleAccounts") continue;
       if (inTextEntry && prepared.binding.allowInTextInput !== true) {
         continue;
       }
       const press = inTerminal ? this.#terminalPresses.get(prepared) : prepared.press;
-      if (press === undefined || !chordMatchesEvent(press, event)) {
+      if (press === undefined || !chordMatchesEvent(press, event, this.#convention)) {
         continue;
       }
       if (!this.#isLive(prepared, context)) {
         continue;
       }
-      if (
-        prepared.binding.yieldsToCopy &&
-        event.ctrlKey &&
-        event.code === "KeyC" &&
-        hasCopySelection(event)
-      ) {
+      if (prepared.binding.local !== undefined) {
+        if (!this.#onWindowKey?.(prepared.binding.commandId, event)) continue;
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
+      }
+      if (prepared.binding.yieldsToCopy && hasCopySelection(event)) {
         return false;
       }
       return this.#dispatch(prepared, event, context);
@@ -248,8 +255,14 @@ export class KeybindingTable {
 
 function hasCopySelection(event: KeyboardEvent): boolean {
   const target = event.target;
-  if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+  if (!isHTMLElement(target)) return false;
+  const document = target.ownerDocument;
+  const view = document.defaultView;
+  if (
+    view &&
+    (target instanceof view.HTMLTextAreaElement || target instanceof view.HTMLInputElement)
+  ) {
     return target.selectionStart !== target.selectionEnd;
   }
-  return target instanceof Node && target.ownerDocument?.getSelection()?.isCollapsed === false;
+  return document.getSelection()?.isCollapsed === false;
 }

@@ -55,6 +55,11 @@
   line-height: 1.5;
 }
 
+.meridian-keymap__row:not(:hover, :focus-within) .meridian-keymap__controls {
+  opacity: 0;
+  pointer-events: none;
+}
+
 .meridian-keymap__controls {
   display: flex;
   flex-wrap: wrap;

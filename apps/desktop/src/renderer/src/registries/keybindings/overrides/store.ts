@@ -1,28 +1,7 @@
-// Who holds this window's keybinding overrides and what the frame installs because of them. They
-// live in main's keyboard map (one local file, no wire), read once per window and written whole on
-// every change through the bridge's `keyboardMap`. `effective-bindings.ts` decides what an override
-// means and whether it is admissible; this module is the state around it and the shapes it
-// answers in:
-//
-//   - Consumers read `snapshot.bindings`, never the raw table, so key dispatch and the Keyboard
-//     page agree on which keyboard this window has. The snapshot also carries the shipped table
-//     so the page can show which rows changed.
-//   - `defaults` is a function, not an array, because features contribute chords from effects
-//     after construction; a movable base supplies `subscribeToDefaults` and the store re-composes.
-//   - An override applies to this window before the write settles, and a refused write is
-//     disclosed ("worked for this window, will not come back").
-//   - A stored override is read into the app's one spelling (`normalizeChord`), so a hand-edited
-//     `Ctrl+KeyK` fires and is written back in that spelling; the recorder and the shipped chords
-//     already write it.
-//   - A stored override passes the same check as a fresh one. A chord that no longer installs is
-//     declined and named, since handing it to `setBindings` would raise in the frame's effect; an
-//     override for a missing act is skipped and left out of the next write.
-//
-// `recording` is here although it is not persisted, because it decides what to install. The table
-// listens in the capture phase, so it would swallow `$mod+b` before the recorder saw it; the frame
-// installs nothing while a chord is being recorded.
+// The one local keyboard map, shared by every window. A recording suspends key dispatch.
+// Each edit is validated against the last confirmed map and published only after main saves it.
 
-import type { KeyboardMap, KeyboardMapReading, Unsubscribe } from "#shared/preload-api.js";
+import type { KeyboardMap, KeyboardMapReading, MenuKey, Unsubscribe } from "#shared/preload-api.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
@@ -35,27 +14,23 @@ import { type Keybinding } from "../../commands/keybinding.js";
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
-import { normalizeChord } from "#renderer/lib/chord/format.js";
+import { auditKeybindings } from "../audit.js";
+import { LOCAL_KEYBINDINGS } from "../local.js";
+import { formatChordForPlatform, normalizeChord } from "#renderer/lib/chord/format.js";
 import {
   KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
   composeEffectiveBindings,
+  isShippedChord,
   refuseCandidateChord,
   type ChordHolder,
   type KeybindingOverride,
   type KeybindingOverrideRefusal,
 } from "./effective-bindings.js";
 
-/**
- * What a rebinding did. `unsaved` sits on the accepted arm: the chord is bound in this window
- * either way, and a refused write only costs a reload.
- */
+/** An accepted change or the reason the previous chord stayed in place. */
 export type KeybindingBindResult =
-  | {
-      readonly outcome: "bound";
-      readonly chord: KeybindingOverride;
-      readonly unsaved: Refusal | undefined;
-    }
-  | { readonly outcome: "refused"; readonly refusal: KeybindingOverrideRefusal };
+  | { readonly outcome: "bound"; readonly chord: KeybindingOverride }
+  | { readonly outcome: "refused"; readonly refusal: Refusal };
 
 /** A stored override this window declined to install, with the reason. */
 export interface KeybindingHydrationRefusal {
@@ -115,8 +90,10 @@ export class KeybindingOverrideStore {
   readonly #convention: KeyboardConvention;
   readonly #changes = new Emitter<void>("keybinding override change");
   #overrides: KeyboardMap = {};
+  #written: Promise<Refusal | undefined> = Promise.resolve(undefined);
   #keyboardMap: PlatformBridge["keyboardMap"] | undefined;
   #recording = false;
+  #recordingKeys: Promise<{ keys: readonly MenuKey[] } | { refusal: Refusal }> | undefined;
   #snapshot: KeybindingSnapshot | undefined;
   #hydrationRefusals: readonly KeybindingHydrationRefusal[] = [];
   /** The ordinal of the failed read this window runs on the shipped chords after, if any. */
@@ -149,8 +126,9 @@ export class KeybindingOverrideStore {
 
   /** What to install and what to draw; one object, stable between changes. */
   public get snapshot(): KeybindingSnapshot {
-    const shippedBindings = this.#snapshot === undefined ? this.#readDefaults() : [];
-    this.#snapshot ??= {
+    if (this.#snapshot) return this.#snapshot;
+    const shippedBindings = this.#readDefaults();
+    this.#snapshot = {
       bindings: composeEffectiveBindings(shippedBindings, this.#overrides),
       shippedBindings,
       recording: this.#recording,
@@ -193,8 +171,8 @@ export class KeybindingOverrideStore {
   /**
    * Attaches this machine's keyboard map and reads the overrides back. The map is attached before
    * the await so a rebinding made meanwhile is written. Entries for unregistered commands are
-   * skipped; each other entry is admitted against the entries admitted before it, so the result
-   * is installable. A failed read keeps the shipped chords and sets {@link unreadKeyboardMapRead}.
+   * skipped. Validate the map as a whole so swapping two keys survives a restart.
+   * A failed read keeps the shipped chords and sets {@link unreadKeyboardMapRead}.
    *
    * Two guards: the round orders the read against a rebinding, and the map identity orders it
    * against a bridge replacement, so a reading installs only into the map it was read from.
@@ -204,8 +182,9 @@ export class KeybindingOverrideStore {
     this.#keyboardMap = keyboardMap;
     this.#hydrationsInFlight += 1;
     let reading: KeyboardMapReading;
+    let menuKeys: readonly MenuKey[];
     try {
-      reading = await keyboardMap.read();
+      [reading, menuKeys] = await Promise.all([keyboardMap.read(), keyboardMap.readMenuKeys()]);
     } catch {
       this.#answerHydration();
       if (round.isCurrent && this.#keyboardMap === keyboardMap) {
@@ -221,26 +200,33 @@ export class KeybindingOverrideStore {
       this.#publish();
       return;
     }
-    const stored = reading.map;
+    const defaults = this.#readDefaults();
     const admitted: Record<string, KeybindingOverride> = {};
     const refusals: KeybindingHydrationRefusal[] = [];
-    for (const commandId of Object.keys(stored).sort()) {
-      if (this.#readCommand(commandId) === undefined) {
-        continue;
-      }
-      const override = stored[commandId];
-      if (override === undefined || override === null) {
-        admitted[commandId] = null;
+    for (const [commandId, override] of Object.entries(reading.map)) {
+      if (this.#readCommand(commandId) === undefined) continue;
+      if (override === null) {
+        if (defaults.some((entry) => entry.commandId === commandId)) admitted[commandId] = null;
         continue;
       }
       const chord = normalizeChord(override, this.#convention);
-      const refusal = this.#refuse(commandId, chord, admitted);
-      if (refusal === undefined) {
-        admitted[commandId] = chord;
-      } else {
-        refusals.push({ commandId, chord: override, refusal });
-      }
+      if (!isShippedChord(defaults, commandId, chord)) admitted[commandId] = chord;
     }
+    // Dropping an invalid entry restores its shipped keys. Recheck any rows they could displace.
+    let dropped: boolean;
+    do {
+      dropped = false;
+      for (const commandId of Object.keys(admitted).sort()) {
+        const { [commandId]: chord, ...others } = admitted;
+        if (typeof chord !== "string") continue;
+        const refusal = this.#refuse(commandId, chord, others, menuKeys);
+        if (refusal) {
+          delete admitted[commandId];
+          refusals.push({ commandId, chord, refusal });
+          dropped = true;
+        }
+      }
+    } while (dropped);
     this.#overrides = admitted;
     this.#hydrationRefusals = refusals;
     this.#unreadKeyboardMapRead = undefined;
@@ -248,48 +234,46 @@ export class KeybindingOverrideStore {
     this.#publish();
   }
 
-  /**
-   * Puts a chord on a command: refused before anything moves, or applied to this window and then
-   * written. The promise settles after the write, when the binding is already live.
-   */
-  public async bind(commandId: string, chord: string): Promise<KeybindingBindResult> {
-    const refusal = this.#refuse(commandId, chord, this.#overrides);
-    if (refusal !== undefined) {
-      return { outcome: "refused", refusal };
-    }
-    return {
-      outcome: "bound",
-      chord,
-      unsaved: await this.#apply(commandId, { ...this.#overrides, [commandId]: chord }),
-    };
+  /** Record a chord. A press of either shipped key restores every binding on the row. */
+  public async bind(
+    commandId: string,
+    recorded: string,
+    event?: KeyboardEvent,
+  ): Promise<KeybindingBindResult> {
+    const chord = normalizeChord(recorded, this.#convention);
+    const refusal = await this.#change(commandId, chord, event);
+    return refusal ? { outcome: "refused", refusal } : { outcome: "bound", chord };
   }
 
-  /**
-   * Leaves a command with no chord, and keeps that across reloads; {@link reset} instead restores
-   * the shipped chord. Nothing to refuse: an absent chord collides with nothing.
-   */
+  /** Leave a row with no shortcut. */
   public async unbind(commandId: string): Promise<KeybindingBindResult> {
-    return {
-      outcome: "bound",
-      chord: null,
-      unsaved: await this.#apply(commandId, { ...this.#overrides, [commandId]: null }),
-    };
+    const refusal = await this.#change(commandId, null);
+    return refusal ? { outcome: "refused", refusal } : { outcome: "bound", chord: null };
   }
 
-  /** Forgets one override, restoring the shipped chord for that command. */
-  public async reset(commandId: string): Promise<Refusal | undefined> {
-    const { [commandId]: _dropped, ...remaining } = this.#overrides;
-    return await this.#apply(commandId, remaining);
+  /** Forget one override, restoring the shipped chords for that command. */
+  public reset(commandId: string): Promise<Refusal | undefined> {
+    return this.#change(commandId, undefined);
   }
 
-  /** Forgets every override. */
-  public async resetAll(): Promise<Refusal | undefined> {
-    return await this.#apply(undefined, {});
+  /** Forget every override. */
+  public resetAll(): Promise<Refusal | undefined> {
+    return this.#change(undefined, undefined);
   }
 
   /** Suspends the app keyboard while a chord is being recorded. */
   public beginRecording(): void {
     if (!this.#recording) {
+      this.#recordingKeys = this.#keyboardMap?.readMenuKeys().then(
+        (keys) => ({ keys }),
+        () => ({
+          refusal: refuse(
+            KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
+            "menu-keys-unavailable",
+            "Couldn’t read menu shortcuts. Press Rebind to try again.",
+          ),
+        }),
+      );
       this.#recording = true;
       this.#publish();
     }
@@ -313,55 +297,80 @@ export class KeybindingOverrideStore {
     }
   }
 
-  /**
-   * Takes the new map, tells the window, and writes it; answers with the refusal if the write was
-   * not kept. `commandId` (or `undefined` for every row) only decides which hydration refusals
-   * stay standing.
-   */
-  async #apply(
+  // All windows edit the same file. Derive each change after the preceding write settles.
+  #change(
     commandId: string | undefined,
-    overrides: KeyboardMap,
+    chord: KeybindingOverride | undefined,
+    event?: KeyboardEvent,
   ): Promise<Refusal | undefined> {
-    this.#overrides = overrides;
+    const recordingKeys = this.#recordingKeys;
+    this.#recordingKeys = undefined;
     this.#overrideRounds.supersedeAll();
-    // The write replaces the repaired file.
-    this.#repair = undefined;
-    // The row a hydration refusal named was just rewritten, so the refusal is stale.
-    this.#hydrationRefusals =
-      commandId === undefined
-        ? []
-        : this.#hydrationRefusals.filter((entry) => entry.commandId !== commandId);
-    this.#publish();
-    return await this.#persist();
-  }
-
-  /**
-   * Writes the map and answers with the refusal if main would not keep it. With no map attached it
-   * answers `undefined`; the frame attaches before any page that can rebind renders.
-   */
-  async #persist(): Promise<Refusal | undefined> {
-    const keyboardMap = this.#keyboardMap;
-    if (keyboardMap === undefined) {
+    this.#written = this.#written.then(async () => {
+      const defaults = this.#readDefaults();
+      const next: Record<string, KeybindingOverride> = commandId ? { ...this.#overrides } : {};
+      if (commandId !== undefined) {
+        if (typeof chord === "string" && !isShippedChord(defaults, commandId, chord)) {
+          const menu = await recordingKeys;
+          if (menu && "refusal" in menu) return menu.refusal;
+          const refusal = this.#refuse(commandId, chord, this.#overrides, menu?.keys ?? [], event);
+          if (refusal) return refusal;
+          next[commandId] = chord;
+        } else if (chord === null && defaults.some((entry) => entry.commandId === commandId)) {
+          next[commandId] = null;
+        } else {
+          delete next[commandId];
+          // Another row may have taken this key after the person cleared it.
+          const conflict = auditKeybindings(composeEffectiveBindings(defaults, next)).conflicts[0];
+          if (conflict) {
+            const other = conflict.commandIds.find((id) => id !== commandId);
+            const holder = other && this.#readCommand(other);
+            const label = formatChordForPlatform(conflict.chord, this.#convention);
+            return refuse(
+              KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
+              "chord-taken",
+              `${label} already opens ${holder ? holder.title : "another command"}.`,
+            );
+          }
+        }
+      }
+      const map = this.#keyboardMap;
+      try {
+        const saved = map === undefined ? next : await map.write(next);
+        if (map !== this.#keyboardMap) return undefined;
+        this.#overrides = saved;
+      } catch {
+        return refuse(
+          KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
+          "keyboard-map-unsaved",
+          "Couldn't save shortcuts.",
+        );
+      }
+      this.#repair = undefined;
+      this.#hydrationRefusals =
+        commandId === undefined
+          ? []
+          : this.#hydrationRefusals.filter((entry) => entry.commandId !== commandId);
+      this.#publish();
       return undefined;
-    }
-    try {
-      await keyboardMap.write(this.#overrides);
-      return undefined;
-    } catch {
-      return refuseKeyboardMap("keyboard-map-unsaved", "The keyboard map could not be written.");
-    }
+    });
+    return this.#written;
   }
 
   #refuse(
     commandId: string,
     chord: string,
     overrides: KeyboardMap,
+    menuKeys: readonly MenuKey[],
+    event?: KeyboardEvent,
   ): KeybindingOverrideRefusal | undefined {
     return refuseCandidateChord({
       defaults: this.#readDefaults(),
       overrides,
       commandId,
       chord,
+      menuKeys,
+      event,
       readCommand: this.#readCommand,
       convention: this.#convention,
     });
@@ -373,19 +382,17 @@ export class KeybindingOverrideStore {
   }
 }
 
-/**
- * This window's overrides; module scope is window scope because each window is its own renderer
- * process.
- */
+/** All windows share a renderer, a recording lock and one map of confirmed edits. */
 export const keybindingOverrides: KeybindingOverrideStore = new KeybindingOverrideStore({
-  defaults: contributedKeybindings,
+  defaults: () => [...contributedKeybindings(), ...LOCAL_KEYBINDINGS],
   subscribeToDefaults: subscribeToCommandContributions,
-  readCommand: (commandId) => commandRegistry.get(commandId),
+  readCommand: (commandId) => {
+    const command = commandRegistry.get(commandId);
+    if (command?.takesChord === false) return undefined;
+    const local = LOCAL_KEYBINDINGS.find((binding) => binding.commandId === commandId);
+    return (
+      local?.local ??
+      (contributedKeybindings().some((key) => key.commandId === commandId) ? command : undefined)
+    );
+  },
 });
-
-/** Why the keyboard map itself, rather than one chord, was refused. */
-type KeyboardMapRefusalCode = "keyboard-map-unsaved";
-
-function refuseKeyboardMap(code: KeyboardMapRefusalCode, detail: string): Refusal {
-  return refuse(KEYBINDING_OVERRIDE_REFUSAL_ORIGIN, code, detail);
-}

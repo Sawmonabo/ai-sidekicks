@@ -196,8 +196,12 @@ export function formatDuration(milliseconds: number, locale?: string): string {
   if (totalSeconds < 60) {
     return `${numberFormatFor("upToOneDecimal", locale).format(totalSeconds)} s`;
   }
-  // Truncated, not rounded: 1:00 for 59.6 s would claim a boundary the run did not cross.
-  const wholeSeconds = Math.floor(totalSeconds);
+  return formatElapsedClock(milliseconds, locale);
+}
+
+/** A working line's digital clock, counting whole seconds even below a minute. */
+export function formatElapsedClock(milliseconds: number, locale?: string): string {
+  const wholeSeconds = Math.floor(milliseconds / 1000);
   const hours = Math.floor(wholeSeconds / 3600);
   const minutes = Math.floor((wholeSeconds % 3600) / 60);
   const seconds = wholeSeconds % 60;

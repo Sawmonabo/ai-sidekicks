@@ -295,7 +295,7 @@ describe("Ctrl+B — move to background", () => {
 
     expect(refusal).toMatchObject({
       code: "chord-taken",
-      detail: "⌃B already moves to the background",
+      detail: "⌃B already moves to the background.",
     });
   });
 

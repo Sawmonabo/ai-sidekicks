@@ -26,6 +26,8 @@ function recordingActs(fired: string[]): TranscriptActs {
     closeFind: () => fired.push("closeFind"),
     stepFindNext: () => fired.push("stepFindNext"),
     stepFindPrevious: () => fired.push("stepFindPrevious"),
+    previousAsk: () => fired.push("previousAsk"),
+    nextAsk: () => fired.push("nextAsk"),
     jumpToLatest: () => fired.push("jumpToLatest"),
     foldEveryRun: () => fired.push("foldEveryRun"),
     unfoldEveryRun: () => fired.push("unfoldEveryRun"),

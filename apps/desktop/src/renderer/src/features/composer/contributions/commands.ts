@@ -33,7 +33,9 @@ const INTERRUPT_EVERYTHING_COMMAND: CommandDefinition = {
   id: INTERRUPT_EVERYTHING_COMMAND_ID,
   title: "Interrupt everything",
   group: SESSIONS_COMMAND_GROUP,
-  description: "Interrupts the lead, ends its exchanges and stops every sidekick.",
+  description:
+    "Interrupts the lead and stops every sidekick, when nothing is selected and the focus " +
+    "is outside the terminal.",
   actPhrase: "interrupts everything",
   when: WHEN_SESSION_ACTIVE,
   get isUnavailable() {

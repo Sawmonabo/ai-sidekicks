@@ -294,6 +294,7 @@ export class SessionStore {
       workflowDefinitionId: baseState.workflowDefinitionId,
       maxStepsPerTurn: baseState.maxStepsPerTurn,
       pendingWorkingFolderRead: baseState.pendingWorkingFolderRead,
+      waitingChangesRead: baseState.waitingChangesRead,
     };
     if (reopening.from === "head") {
       this.#replayFromHead(window, baseState);
@@ -316,6 +317,7 @@ export class SessionStore {
         workflowDefinitionId: window.workflowDefinitionId,
         maxStepsPerTurn: window.maxStepsPerTurn,
         pendingWorkingFolderRead: window.pendingWorkingFolderRead,
+        waitingChangesRead: window.waitingChangesRead,
         degradedCause: undefined,
         lastReadFailed: false,
       });
@@ -695,6 +697,7 @@ export class SessionStore {
       workflowDefinitionId: window.workflowDefinitionId,
       maxStepsPerTurn: window.maxStepsPerTurn,
       pendingWorkingFolderRead: window.pendingWorkingFolderRead,
+      waitingChangesRead: window.waitingChangesRead,
       partitions: admitKeptRunFacts(point.partitions, window.partitions),
       // A replay under way lacks what the window took since it started and what the read carried.
       standingEvents: mergeStandingEvents(source.standingEvents, window.standingEvents, "read"),

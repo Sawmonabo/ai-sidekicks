@@ -1,6 +1,5 @@
 import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { Popover } from "@base-ui/react/popover";
-import { Slider } from "@base-ui/react/slider";
 import { useState } from "react";
 
 import type {
@@ -8,6 +7,7 @@ import type {
   SessionContextReading,
 } from "@ai-sidekicks/contracts/session/inspector";
 
+import { CompactionSlider } from "#renderer/components/CompactionSlider/CompactionSlider.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import {
@@ -60,8 +60,6 @@ function CompactionControl({
   const bottom = reading === undefined || reading.usage === null ? null : bound.bottomStopPercent;
   const minimum = bottom ?? 0;
   const maximum = bound.topStopPercent;
-  // A model's own stop can lie between whole percentages. Reserve the final step for it.
-  const lastStep = Math.ceil(maximum);
   const percent = preview ?? bound.boundPercent;
   const label = formatPercent(percent / 100);
   return (
@@ -88,33 +86,18 @@ function CompactionControl({
           {formatCompactCount(bound.modelWindowTokens)}
         </Popover.Title>
         <div className="meridian-composer-compaction__row">
-          <Slider.Root<number>
-            className="meridian-composer-compaction__slider"
-            min={minimum === maximum ? 0 : minimum}
-            max={lastStep}
+          <CompactionSlider
+            minimum={minimum}
+            maximum={maximum}
             step={1}
-            value={percent === maximum ? lastStep : percent}
-            disabled={bottom === null || minimum === maximum || onBoundChange === undefined}
-            onValueChange={(value) => setPreview(Math.min(value, maximum))}
-            onValueCommitted={(value) => {
-              const selected = Math.min(value, maximum);
+            percent={percent}
+            disabled={bottom === null || onBoundChange === undefined}
+            onPreview={setPreview}
+            onCommit={(selected) => {
               setPreview(undefined);
-              if (selected !== bound.boundPercent) {
-                onBoundChange?.(selected);
-              }
+              if (selected !== bound.boundPercent) onBoundChange?.(selected);
             }}
-          >
-            <Slider.Control className="meridian-composer-compaction__control">
-              <Slider.Track className="meridian-composer-compaction__track">
-                <Slider.Indicator className="meridian-composer-compaction__fill" />
-                <Slider.Thumb
-                  className="meridian-composer-compaction__thumb"
-                  aria-label="Compact automatically at"
-                  aria-valuetext={formatExactPercent(percent)}
-                />
-              </Slider.Track>
-            </Slider.Control>
-          </Slider.Root>
+          />
           <span>{formatExactPercent(maximum)}</span>
           {bound.sessionOverride ? (
             <span className="meridian-composer-compaction__own">session</span>

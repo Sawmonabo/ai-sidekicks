@@ -83,8 +83,4 @@ export interface SendController {
   send(): Promise<void>;
   /** Clear a refusal that came after its command's line cleared, at the next key or edit. */
   dismissLateRefusal(): void;
-  /** Walk one message older. `false` when the caret is not at the start edge. */
-  recallOlder(caret: DraftCaret): boolean;
-  /** Walk one message newer. `false` when the caret is not at the end edge. */
-  recallNewer(caret: DraftCaret): boolean;
 }

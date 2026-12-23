@@ -7,13 +7,14 @@
 // into the whole table and asking `registries/keybindings/audit.ts`, so chord meaning and collision
 // rules are not re-decided here. Everything here is pure; the state is in `store.ts`.
 
-import type { KeyboardMap } from "#shared/preload-api.js";
+import { excludedPressReason } from "./exclusions.js";
+import type { KeyboardMap, MenuKey } from "#shared/preload-api.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { Keybinding } from "../../commands/keybinding.js";
 import type { CommandDefinition } from "../../commands/definition.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
-import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
+import { formatChordForPlatform, normalizeChord } from "#renderer/lib/chord/format.js";
 import { normalizePressForComparison, parseChord } from "../chord.js";
 import { prepareBindings } from "../conflicts.js";
 import { deriveTerminalPresses } from "../terminal.js";
@@ -54,6 +55,8 @@ export interface CandidateChordInput {
   readonly overrides: KeyboardMap;
   readonly commandId: string;
   readonly chord: string;
+  readonly event?: KeyboardEvent | undefined;
+  readonly menuKeys?: readonly MenuKey[];
   /** The act a command id names, or `undefined` for an act this window lacks. */
   readonly readCommand: (commandId: string) => ChordHolder | undefined;
   /** Whose reserved chords to refuse; defaults to the host being run on. */
@@ -101,6 +104,25 @@ export function refuseCandidateChord(
 ): KeybindingOverrideRefusal | undefined {
   const { defaults, overrides, commandId, chord } = input;
   const convention = input.convention ?? HOST_KEYBOARD_CONVENTION;
+  if (isShippedChord(defaults, commandId, chord)) return undefined;
+  const candidate = parseChord(chord);
+  if (!candidate.ok || candidate.press[1].length || typeof candidate.press[2] !== "string") {
+    return refuseOverride("chord-unbindable", "A shortcut takes one key and its modifiers.");
+  }
+  const target = normalizePressForComparison(candidate.press);
+  for (const row of input.menuKeys ?? []) {
+    const menuPress = parseChord(normalizeChord(row.chord, convention));
+    if (menuPress.ok && normalizePressForComparison(menuPress.press) === target) {
+      const label = formatChordForPlatform(chord, convention);
+      return refuseOverride(
+        "chord-taken",
+        `${label} is already ${row.label} in the ${row.menu} menu.`,
+      );
+    }
+  }
+  const enterSends = overrides["composer.send"] === undefined;
+  const excluded = excludedPressReason(chord, convention, enterSends, input.event);
+  if (excluded !== undefined) return refuseOverride("chord-reserved", excluded);
   const reserved = reservedChordReason(chord, convention);
   if (reserved !== undefined) {
     return refuseOverride("chord-reserved", reserved);
@@ -117,30 +139,42 @@ export function refuseCandidateChord(
     const holder = conflict.commandIds.find((id) => id !== commandId) ?? commandId;
     return refuseOverride(
       "chord-taken",
-      `${formatChordForPlatform(chord, convention)} already ${describeHeldAct(input.readCommand(holder))}`,
+      `${formatChordForPlatform(chord, convention)} already ${describeHeldAct(input.readCommand(holder))}.`,
     );
   }
   // Check the table before applying the override. Adding a shifted chord would otherwise
   // displace the terminal key that another row already answers.
-  const candidate = parseChord(chord);
-  if (candidate.ok) {
-    const before = prepareBindings(composeEffectiveBindings(defaults, overrides)).prepared;
-    const target = normalizePressForComparison(candidate.press);
-    for (const [held, press] of deriveTerminalPresses(before, convention)) {
-      if (
-        held.binding.commandId !== commandId &&
-        normalizePressForComparison(held.press) !== target &&
-        normalizePressForComparison(press) === target
-      ) {
-        const act = describeHeldAct(input.readCommand(held.binding.commandId));
-        return refuseOverride(
-          "chord-taken",
-          `${formatChordForPlatform(chord, convention)} already ${act}.`,
-        );
-      }
+  const before = prepareBindings(composeEffectiveBindings(defaults, overrides)).prepared;
+  for (const [held, press] of deriveTerminalPresses(before, convention)) {
+    if (
+      held.binding.commandId !== commandId &&
+      normalizePressForComparison(held.press) !== target &&
+      normalizePressForComparison(press) === target
+    ) {
+      const act = describeHeldAct(input.readCommand(held.binding.commandId));
+      return refuseOverride(
+        "chord-taken",
+        `${formatChordForPlatform(chord, convention)} already ${act}.`,
+      );
     }
   }
   return undefined;
+}
+
+/** The default may have a second spelling or a second key. Either restores the whole row. */
+export function isShippedChord(
+  defaults: readonly Keybinding[],
+  commandId: string,
+  chord: string,
+): boolean {
+  const candidate = parseChord(chord);
+  if (!candidate.ok) return false;
+  const target = normalizePressForComparison(candidate.press);
+  return defaults.some((binding) => {
+    if (binding.commandId !== commandId) return false;
+    const shipped = parseChord(binding.chord);
+    return shipped.ok && normalizePressForComparison(shipped.press) === target;
+  });
 }
 
 /** What the holder does, in its own verb phrase, or as opening it by its title. */

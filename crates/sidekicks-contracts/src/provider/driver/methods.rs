@@ -15,7 +15,6 @@ use crate::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use crate::provider::driver::commands::ProviderCommandListResponse;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::id::ProviderId;
-use crate::session::controls::events::SessionWaitingChange;
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::id::SessionId;
 use crate::session::inspector::SessionCompactionBound;
@@ -133,15 +132,6 @@ pub struct ProviderLeadReadResponse {
     )]
     #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
     pub sandbox_unavailable_reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
-    /// Changes the process has yet to apply. Absent for a draft.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<SessionWaitingChange>")]
-    #[garde(dive)]
-    pub waiting_changes: Option<Vec<SessionWaitingChange>>,
     /// The model's window, threshold and known stops, or `null` until the provider reports them.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SessionCompactionBound>")]
