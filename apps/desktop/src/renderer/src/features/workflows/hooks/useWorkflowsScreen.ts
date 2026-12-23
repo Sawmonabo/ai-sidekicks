@@ -46,7 +46,12 @@ import { useWorkflowNoticeFeed } from "./useWorkflowNoticeFeed.js";
 export type NextWaiting =
   | { readonly kind: "not-loaded" }
   | { readonly kind: "failed"; readonly refusal: Refusal }
-  | { readonly kind: "loaded"; readonly workflowRunId: string | undefined; readonly count: number };
+  | {
+      readonly kind: "loaded";
+      readonly workflowRunId: string | undefined;
+      readonly count: number;
+      readonly isOnlyOpenRunWaiting: boolean;
+    };
 
 /** Everything the workflows screen draws, and the acts its strip and its links take. */
 export interface WorkflowsScreenHold {
@@ -370,8 +375,22 @@ function nextWaitingOf(
   if (attentionState.kind !== "loaded") {
     return attentionState;
   }
-  const waitingOnPerson = attentionState.value.entries.flatMap((entry) =>
-    entry.kind === "run" && entry.workflowRunId !== openRunId ? [entry.workflowRunId] : [],
-  );
-  return { kind: "loaded", workflowRunId: waitingOnPerson[0], count: waitingOnPerson.length };
+  let workflowRunId: string | undefined;
+  let isOpenRunWaiting = false;
+  let count = 0;
+  for (const entry of attentionState.value.entries) {
+    if (entry.kind !== "run") continue;
+    if (entry.workflowRunId === openRunId) {
+      isOpenRunWaiting = true;
+      continue;
+    }
+    workflowRunId ??= entry.workflowRunId;
+    count += 1;
+  }
+  return {
+    kind: "loaded",
+    workflowRunId,
+    count,
+    isOnlyOpenRunWaiting: isOpenRunWaiting && count === 0,
+  };
 }

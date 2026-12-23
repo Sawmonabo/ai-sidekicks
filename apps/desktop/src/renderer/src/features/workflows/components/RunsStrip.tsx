@@ -1,6 +1,7 @@
 import type { WorkflowNewRunHoldState } from "@ai-sidekicks/contracts/workflow/run/new-run-hold";
 
 import { WorkflowRefusal } from "./WorkflowRefusal.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -21,19 +22,26 @@ export function RunsStrip(props: {
 }): React.JSX.Element {
   const { nextWaiting, feedState, pauseAct } = props;
   const nextRunId = nextWaiting.kind === "loaded" ? nextWaiting.workflowRunId : undefined;
+  const isOnlyOpenRunWaiting = nextWaiting.kind === "loaded" && nextWaiting.isOnlyOpenRunWaiting;
   const pause = feedState.kind === "open" ? feedState.pause : undefined;
   return (
     <div className="meridian-workflows-strip">
-      <ActionButton
-        disabled={nextRunId === undefined}
-        onClick={() => {
-          if (nextRunId !== undefined) {
-            props.onOpenRun(nextRunId);
-          }
-        }}
+      <HoverLabel
+        text={isOnlyOpenRunWaiting ? "Only this run needs an answer" : undefined}
+        textRole="description"
       >
-        {nextWaitingWords(nextWaiting)}
-      </ActionButton>
+        <ActionButton
+          disabled={nextRunId === undefined}
+          focusableWhenDisabled={isOnlyOpenRunWaiting}
+          onClick={() => {
+            if (nextRunId !== undefined) {
+              props.onOpenRun(nextRunId);
+            }
+          }}
+        >
+          {nextWaitingWords(nextWaiting)}
+        </ActionButton>
+      </HoverLabel>
       {nextWaiting.kind === "failed" && props.isRunPageOpen ? (
         <WorkflowRefusal
           action="load pending runs"

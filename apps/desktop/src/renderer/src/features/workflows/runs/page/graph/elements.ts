@@ -33,7 +33,8 @@ import type { RunGraphNodeView } from "./node-views.js";
  */
 export type RunGraphNodeData = {
   readonly view: RunGraphNodeView;
-  readonly kindWords: string;
+  /** The kind needs its own line only on a node with a different name. */
+  readonly kindWords: string | undefined;
   readonly kind: WorkflowNodeKindSpec | undefined;
   /** The port geometry used for both edge anchors and visible handles. */
   readonly handles: readonly PlacedHandle[];
@@ -82,9 +83,10 @@ export function toRunGraphFlowNodes(
   return views.map((view) => {
     const handles = handlesByNode.get(view.node.id) ?? NO_HANDLES;
     const kind = kinds.get(view.node.id);
-    const kindWords = kind?.displayName ?? nodeKindWords(view.node.kind);
+    const kindName = kind?.displayName ?? nodeKindWords(view.node.kind);
+    const kindWords = kindName === view.node.name ? undefined : kindName;
     const { width, height } = deriveNodeBoxSize({
-      kindWords,
+      kindWords: kindName,
       handles,
       countFigure,
       hasExtraLine: view.errorLine !== undefined || view.resumeFigure !== undefined,
@@ -101,7 +103,8 @@ export function toRunGraphFlowNodes(
       sourcePosition: Position.Right,
       targetPosition: Position.Left,
       selected: view.node.id === selectedNodeId,
-      ariaLabel: `${view.accessibleName} · ${kindWords}`,
+      ariaLabel:
+        kindWords === undefined ? view.accessibleName : `${view.accessibleName} · ${kindWords}`,
       data: { view, handles: ports, kindWords, kind },
     };
   });

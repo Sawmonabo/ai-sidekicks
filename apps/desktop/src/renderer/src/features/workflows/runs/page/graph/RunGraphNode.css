@@ -34,11 +34,11 @@
   border-color: var(--meridian-surface);
 }
 
-/* The name and the first output's count share the top line; the count never truncates. */
+/* Keep the kind icon and the first output's count whole beside the name. */
 .meridian-run-graph-node__head {
   display: flex;
-  gap: var(--meridian-workflow-canvas-space-2);
-  align-items: baseline;
+  gap: var(--meridian-workflow-canvas-space-1);
+  align-items: center;
   min-inline-size: 0;
 }
 
@@ -70,9 +70,6 @@
 
 /* Held whole on one line: the box's width is derived from it, so it never truncates. */
 .meridian-run-graph-node__kind {
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-workflow-canvas-space-1);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-workflow-canvas-text-xs);
   white-space: nowrap;

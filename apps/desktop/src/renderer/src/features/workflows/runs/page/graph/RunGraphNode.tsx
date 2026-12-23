@@ -1,9 +1,3 @@
-// One node of the run, as a box on the canvas: its name and its first output's item count, short
-// on the box and whole in its hover label; its kind as words, which the box is sized to hold; and
-// a ring and a line saying what its latest step is doing and which attempt it is. The library
-// supplies position, focus and handle geometry; every color is drawn from design tokens through the
-// data attributes the sheet reads.
-
 import "./RunGraphNode.css";
 
 import { Handle, type NodeProps } from "@xyflow/react";
@@ -23,7 +17,7 @@ import { RUN_GRAPH_RESUME_WORDS } from "./node-views.js";
  * connect mode.
  */
 export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Element {
-  const { view, handles } = props.data;
+  const { view, handles, kind, kindWords } = props.data;
   return (
     <div
       className="meridian-run-graph-node"
@@ -43,7 +37,8 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
           style={handle.style}
         />
       ))}
-      <span className="meridian-run-graph-node__head">
+      <span className="meridian-run-graph-node__head" data-workflow-category={kind?.category}>
+        <Glyph name={workflowKindGlyph(kind)} size={GLYPH_SIZE_ROW} />
         <span className="meridian-run-graph-node__name">{view.node.name}</span>
         {view.outputCount === undefined ? null : (
           <span className="meridian-run-graph-node__count">
@@ -51,13 +46,9 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
           </span>
         )}
       </span>
-      <span
-        className="meridian-run-graph-node__kind"
-        data-workflow-category={props.data.kind?.category}
-      >
-        <Glyph name={workflowKindGlyph(props.data.kind)} size={GLYPH_SIZE_ROW} />
-        {props.data.kindWords}
-      </span>
+      {kindWords !== undefined && (
+        <span className="meridian-run-graph-node__kind">{kindWords}</span>
+      )}
       <span className="meridian-run-graph-node__state">
         {view.stateWords}
         {view.attemptWords === undefined ? null : (
