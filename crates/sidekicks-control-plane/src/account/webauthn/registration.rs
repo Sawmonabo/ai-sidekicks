@@ -1,29 +1,29 @@
-//! The registration ceremony: a signed-in account adds a passkey. The issue leg records a
-//! challenge for the caller and answers the options; the verify leg reads the challenge, checks
-//! the attestation, then in one step consumes the challenge and writes the passkey, so a refused
-//! attestation still spends its challenge and writes nothing else.
+//! Registration options for account creation or adding a passkey. The sign-in page commits
+//! the first credential and its user together. Later additions require a signed-in caller.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, FromRequest, Request, State};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::trust_statement::CoseAlgorithm;
 use sidekicks_contracts::webauthn::ceremony::{
     AuthenticatorSelection, CEREMONY_TIMEOUT_MS, CredentialDescriptor, CredentialParameter,
     NoAttestation, PublicKeyCredentialType, RegistrationExtensions, RegistrationOptions,
     RelyingPartyEntity, RelyingPartyText, Required, Transports, UserEntity,
-    WebAuthnPasskeyAdditionOptionsIssueRequest, WebAuthnRegistrationOptionsIssueResponse,
-    WebAuthnRegistrationVerifyRequest, WebAuthnRegistrationVerifyResponse,
+    WebAuthnAccountCreationOptionsIssueRequest, WebAuthnRegistrationOptionsIssueRequest,
+    WebAuthnRegistrationOptionsIssueResponse, WebAuthnRegistrationVerifyRequest,
+    WebAuthnRegistrationVerifyResponse,
 };
 use sidekicks_contracts::wire::BoolLiteral;
 use strum::VariantArray as _;
 
+use crate::account::oauth::pending::start_creation;
 use crate::account::settings::AccountSettings;
 use crate::account::user_record::read_user;
 use crate::account::webauthn::authenticator_list::{AuthenticatorList, read_provider_name};
 use crate::account::webauthn::challenge::{
-    Ceremony, consume_challenge, issue_challenge, read_challenge,
+    Ceremony, ChallengeOwner, consume_challenge, issue_challenge, read_challenge,
 };
 use crate::account::webauthn::credential::{insert_credential, list_credentials};
 use crate::account::webauthn::verifier::{
@@ -32,24 +32,43 @@ use crate::account::webauthn::verifier::{
 use crate::account::{AccountRoutes, RouteOutcome, settle};
 use crate::account_store::{AccountStoreError, SharedAccountStore};
 use crate::server::received_json::ReceivedJson;
-use crate::server::router::{AuthenticationFault, ControlPlaneRefusal, RequestId, SignedInUser};
+use crate::server::router::{
+    AuthenticationFault, ControlPlaneRefusal, RequestId, SignedInCheck, SignedInUser,
+};
 
 /// The relying party's name, which an authenticator may show beside the passkey.
 const RELYING_PARTY_NAME: &str = APP_DISPLAY_NAME;
 
-/// Records a registration challenge for the signed-in caller and answers the options its
-/// authenticator makes a passkey from, listing the caller's passkeys so one is not made twice.
+enum RegistrationCaller {
+    Creation(WebAuthnAccountCreationOptionsIssueRequest),
+    SignedIn(SignedInUser),
+}
+
+/// Issues options for an unspent creation request or authenticates an existing account
+/// before issuing options to add a credential.
 pub(crate) async fn issue_registration_options<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
-    caller: SignedInUser,
-    ReceivedJson(_): ReceivedJson<WebAuthnPasskeyAdditionOptionsIssueRequest>,
+    request: Request,
 ) -> Result<Json<WebAuthnRegistrationOptionsIssueResponse>, ControlPlaneRefusal>
 where
     S: SharedAccountStore,
+    V: PasskeyVerifier,
+    L: AuthenticatorList,
 {
     let request_id = request_id.map(|Extension(request_id)| request_id);
     let settings = routes.read_settings(request_id.as_ref())?;
+    let (parts, body) = request.into_parts();
+    let ReceivedJson(request) =
+        ReceivedJson::from_request(Request::from_parts(parts.clone(), body), &routes).await?;
+    let caller = match request {
+        WebAuthnRegistrationOptionsIssueRequest::AccountCreation(creation) => {
+            RegistrationCaller::Creation(creation)
+        }
+        WebAuthnRegistrationOptionsIssueRequest::PasskeyAddition(_) => {
+            RegistrationCaller::SignedIn(routes.check_signed_in(&parts).await?)
+        }
+    };
     let outcome = compose_registration_options(&routes, settings, caller).await;
     settle(request_id.as_ref(), outcome).map(Json)
 }
@@ -93,38 +112,60 @@ where
 async fn compose_registration_options<S, V, L>(
     routes: &AccountRoutes<S, V, L>,
     settings: Arc<AccountSettings>,
-    caller: SignedInUser,
+    caller: RegistrationCaller,
 ) -> RouteOutcome<WebAuthnRegistrationOptionsIssueResponse>
 where
     S: SharedAccountStore,
 {
     let now = (routes.clock)()?;
     let step = move |store: &S::Store| -> RouteOutcome<WebAuthnRegistrationOptionsIssueResponse> {
-        // A token of an account that is gone signs no one in.
-        let Some(user) = read_user(store, &caller.user_id)? else {
-            return Ok(Err(ControlPlaneRefusal::Unauthenticated(
-                AuthenticationFault::TokenInvalid,
-            )));
-        };
         let mut exclude_credentials = Vec::new();
-        for listed in list_credentials(store, &caller.user_id)? {
-            let transports = match listed.transports {
-                Some(text) => serde_json::from_str(&text).map_err(AccountStoreError::from)?,
-                None => Transports::new(Vec::new()).expect("no transports is in bounds"),
-            };
-            exclude_credentials.push(CredentialDescriptor {
-                credential_type: PublicKeyCredentialType::Value,
-                id: listed.credential_id,
-                transports,
-            });
-        }
-        let issued = issue_challenge(
-            store,
-            Ceremony::Registration,
-            Some(&caller.user_id),
-            None,
-            now,
-        )?;
+        let (owner, user) = match &caller {
+            RegistrationCaller::Creation(creation) => {
+                let user = match start_creation(
+                    store,
+                    &creation.request_uri,
+                    creation.display_name.clone(),
+                    now,
+                )? {
+                    Ok(user) => user,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                (ChallengeOwner::Page(&creation.request_uri), user)
+            }
+            RegistrationCaller::SignedIn(caller) => {
+                // A token of an account that is gone signs no one in.
+                let Some(user) = read_user(store, &caller.user_id)? else {
+                    return Ok(Err(ControlPlaneRefusal::Unauthenticated(
+                        AuthenticationFault::TokenInvalid,
+                    )));
+                };
+
+                for listed in list_credentials(store, &caller.user_id)? {
+                    let transports = match listed.transports {
+                        Some(text) => {
+                            serde_json::from_str(&text).map_err(AccountStoreError::from)?
+                        }
+                        None => Transports::new(Vec::new()).expect("no transports is in bounds"),
+                    };
+                    exclude_credentials.push(CredentialDescriptor {
+                        credential_type: PublicKeyCredentialType::Value,
+                        id: listed.credential_id,
+                        transports,
+                    });
+                }
+
+                (
+                    ChallengeOwner::User(&caller.user_id),
+                    UserEntity {
+                        id: user.identity_ref,
+                        name: user.display_name.clone(),
+                        display_name: user.display_name,
+                    },
+                )
+            }
+        };
+        let issued = issue_challenge(store, Ceremony::Registration, owner, None, now)?;
         Ok(Ok(WebAuthnRegistrationOptionsIssueResponse {
             transaction_id: issued.transaction_id,
             options: RegistrationOptions {
@@ -133,11 +174,7 @@ where
                         .expect("the relying party's name is in bounds"),
                     id: settings.relying_party_id.clone(),
                 },
-                user: UserEntity {
-                    id: user.identity_ref,
-                    name: user.display_name.clone(),
-                    display_name: user.display_name,
-                },
+                user,
                 challenge: issued.challenge,
                 pub_key_cred_params: CoseAlgorithm::VARIANTS
                     .iter()
@@ -186,7 +223,7 @@ where
                     store,
                     &transaction_id,
                     Ceremony::Registration,
-                    Some(user_id.as_str()),
+                    ChallengeOwner::User(&user_id),
                     now,
                 )
             }
@@ -213,7 +250,7 @@ where
             &challenge,
             &transaction_id,
             Ceremony::Registration,
-            Some(user_id.as_str()),
+            ChallengeOwner::User(&user_id),
             now,
         )?;
         if !is_consumed {
@@ -222,7 +259,7 @@ where
         let Some(passkey) = verdict else {
             return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
         };
-        if !insert_credential(store, &user_id, &passkey, transports.as_ref(), now)? {
+        if !insert_credential(store, &user_id, &passkey, transports.as_ref(), None, now)? {
             return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
         }
         Ok(Ok(passkey))

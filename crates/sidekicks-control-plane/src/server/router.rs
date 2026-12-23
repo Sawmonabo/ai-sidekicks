@@ -102,6 +102,30 @@ pub trait SignedInCheck {
 }
 
 impl ControlPlaneRefusal {
+    /// A sign-in page named an unknown, expired or spent authorization request.
+    pub(crate) fn refuse_expired_request() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::AccountSignInRequestExpired,
+            message: "This sign-in expired".to_owned(),
+        })
+    }
+
+    /// The signed-in account already has a chain.
+    pub(crate) fn refuse_open_chain() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::AccountChainAlreadyOpen,
+            message: "The account's chain is already open.".to_owned(),
+        })
+    }
+
+    /// No statement in a refused append is stored.
+    pub(crate) fn refuse_statement() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::DeviceStatementRefused,
+            message: "The statement could not be verified.".to_owned(),
+        })
+    }
+
     /// The refusal of a passkey ceremony whose challenge is unknown, expired, consumed, or not
     /// this transaction's, ceremony's or caller's.
     pub fn refuse_passkey_challenge() -> Self {

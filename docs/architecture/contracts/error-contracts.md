@@ -280,14 +280,17 @@ Agent-surface codes (Plan-013 D-013-11; the provider axis, D-013-17).
 
 ### Account
 
-The hosted account's sign-in refusals, raised by the service's local `account.signIn` ([Hosted Account Payload Contracts §Account Sign-In Method Registry](./hosted-account-payloads.md#account-sign-in-method-registry); Plan-015 T5.4). No `data.fields`. A sign-in the relay cannot be reached for is refused with [`relay.connectionFailed`](#relay) and one the relay limits with [`relay.rateLimited`](#relay); a pushed request the relay refuses, and any other failed attempt, is no refusal but an outcome `account.signIn.subscribe` reports, with one reason from its closed set. `account.signIn.requestExpired` is the control plane's, answered on the sign-in page's routes.
+The hosted account's sign-in and deletion refusals ([Hosted Account Payload Contracts §Account Sign-In Method Registry](./hosted-account-payloads.md#account-sign-in-method-registry); Plan-015 T5.4). No `data.fields`. A sign-in the relay cannot be reached for is refused with [`relay.connectionFailed`](#relay) and one the relay limits with [`relay.rateLimited`](#relay); a pushed request the relay refuses, and any other failed attempt, is no refusal but an outcome `account.signIn.subscribe` reports, with one reason from its closed set. The control plane refuses expired requests on the sign-in page and checks the opening statements on `account.chain.open`.
 
 | Code | Description | Category | HTTP Status |
 | --- | --- | --- | --- |
 | `account.alreadySignedIn` | `account.signIn` on a machine already signed in to the hosted account; nothing starts. A sign-in still waiting is no refusal: a new `account.signIn` replaces it | `failedPrecondition` | 409 |
+| `account.notSignedIn` | The service needs a sign-in before it can call `account.delete` | `failedPrecondition` | 409 |
+| `account.chain.alreadyOpen` | Another sign-in already opened the chain. `account.chain.open` leaves it intact | `failedPrecondition` | 409 |
+| `device.statement.refused` | The opening statements fail verification or their keys differ from those enrolled on this account | `invalidArgument` | 422 |
 | `account.relay.notConfigured` | `account.signIn` on a machine with no relay address set and none given in the request, so there is no relay to sign in at; the same request succeeds once one is set | `failedPrecondition` | 409 |
 | `account.relay.addressInvalid` | The `relayAddress` given to `account.signIn` is not a relay address; nothing is set and no sign-in starts. Drawn under the Devices page's `Relay address` field as `That is not a relay address.` | `invalidArgument` | 422 |
-| `account.signIn.requestExpired` | The sign-in page's approval `{requestUri, transactionId, response}` or account creation `{requestUri, registrationTransactionId, attestation, authenticationTransactionId, assertion, browser}`, or an options issue naming a `requestUri`, named a pushed authorization request that is unknown, expired or already spent; nothing is approved or created ([Hosted Account Payload Contracts §Hosted Account Route Registry](./hosted-account-payloads.md#hosted-account-route-registry)) | `invalidArgument` | 400 |
+| `account.signIn.requestExpired` | The sign-in page's approval `{requestUri, transactionId, response}` or account creation `{requestUri, registrationTransactionId, attestation, authenticationTransactionId, assertion, browser}`, a decline or an options issue names a pushed authorization request that is unknown, expired or already spent, or the action changed since the page opened; nothing is approved or created ([Hosted Account Payload Contracts §Hosted Account Route Registry](./hosted-account-payloads.md#hosted-account-route-registry)) | `invalidArgument` | 400 |
 
 ### Account Passkey
 

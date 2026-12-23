@@ -1,15 +1,16 @@
 //! The account's routes and what they keep: the passkey relying party and the tokens it issues.
 //! Every route over the store is served by the account's one writer: the account object on the
 //! Workers relay, the relay's process on the Compose relay; a JSON call is one POST at
-//! `/<its wire name>`, an OAuth route a form POST at `/oauth/<its name>`. The routes that read no
-//! store are GETs each host's edge serves itself.
+//! `/<its wire name>`. The browser and service use the OAuth routes under `/oauth/`.
+//! The routes that read no store are GETs each host's edge serves itself.
 
 use std::error::Error;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{MethodFilter, post};
+use axum::routing::{MethodFilter, get, post};
+use sidekicks_contracts::account::methods::AccountChainOpen;
 use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::device::DeviceStatementList;
 use sidekicks_contracts::method::Method;
@@ -21,7 +22,9 @@ use sidekicks_contracts::webauthn::credential::WebAuthnCredentialRevoke;
 
 use crate::account::aasa::{APPLE_APP_IDENTIFIER, build_app_site_association_router};
 use crate::account::client_metadata::build_client_metadata_router;
-use crate::account::oauth::{OAUTH_PAR_PATH, OAUTH_REVOKE_PATH, OAUTH_TOKEN_PATH};
+use crate::account::oauth::{
+    OAUTH_AUTHORIZE_PATH, OAUTH_PAR_PATH, OAUTH_REVOKE_PATH, OAUTH_TOKEN_PATH, SIGNED_IN_CODE_PATH,
+};
 use crate::account::settings::{AccountSettings, SettingError, read_origin};
 use crate::account::token::issuer::TokenIssueError;
 use crate::account::webauthn::authenticator_list::AuthenticatorList;
@@ -110,10 +113,8 @@ impl<S, V, L> AccountRoutes<S, V, L> {
     }
 }
 
-/// Builds the account's routes over `routes`, the four ceremony routes and the three OAuth routes
-/// counted by `admission` in the sign-in group, and the signed-in routes it does not count: the
-/// passkey revoke, the account's delete and the statement chain's read. The host adds the refusal
-/// fallbacks after every route it serves.
+/// Builds the account's routes, counting the ceremony, browser and token requests under
+/// the sign-in budget. The host adds the refusal fallbacks after all its routes.
 pub fn build_account_router<S, V, L, A>(routes: AccountRoutes<S, V, L>, admission: A) -> Router
 where
     S: SharedAccountStore,
@@ -138,6 +139,9 @@ where
         (_, revoke_request),
         (_, account_delete),
         (_, statement_list),
+        (_, authorize),
+        (_, code_page),
+        (_, open_chain),
     ] = list_account_route_paths();
     let router = Router::new()
         .route(
@@ -176,25 +180,34 @@ where
         .route(
             &statement_list,
             post(statement_chain::list_statements::<S, V, L>),
-        );
+        )
+        .route(
+            &authorize,
+            get(oauth::page::show_request::<S, V, L>)
+                .post(oauth::authorize::authorize::<S, V, L>)
+                .route_layer(count()),
+        )
+        .route(
+            &code_page,
+            get(oauth::page::show_code::<S, V, L>).route_layer(count()),
+        )
+        .route(&open_chain, post(statement_chain::open_chain::<S, V, L>));
     router.with_state(routes)
 }
 
 /// Builds the routes that read no store, which each host's edge serves without the account's
-/// writer, `read` answering a setting's text by its name: the app site association file and the
-/// client metadata documents. A route whose setting is missing or malformed answers the logged 500.
+/// writer, `read` answering a setting's text by its name. A route whose setting is missing or
+/// malformed answers the logged 500.
 pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) -> Vec<Router> {
     vec![
         build_app_site_association_router(read(APPLE_APP_IDENTIFIER)),
         build_client_metadata_router(read_origin(&read)),
+        oauth::page::result_pages(),
     ]
 }
 
-/// The method and path of each account route, in the order [`build_account_router`] serves them:
-/// the registration options and verify, the sign-in options and verify, the passkey revoke, the
-/// pushed request, the token, the token revoke, the account's delete and the statement chain's
-/// read.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 10] {
+/// The methods and path of each account route, in the order [`build_account_router`] serves them.
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 13] {
     [
         (
             MethodFilter::POST,
@@ -218,6 +231,12 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 10] {
         (MethodFilter::POST, OAUTH_REVOKE_PATH.to_owned()),
         (MethodFilter::POST, route_path::<AccountDelete>()),
         (MethodFilter::POST, route_path::<DeviceStatementList>()),
+        (
+            MethodFilter::GET.or(MethodFilter::POST),
+            OAUTH_AUTHORIZE_PATH.to_owned(),
+        ),
+        (MethodFilter::GET, SIGNED_IN_CODE_PATH.to_owned()),
+        (MethodFilter::POST, route_path::<AccountChainOpen>()),
     ]
 }
 

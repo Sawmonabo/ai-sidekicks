@@ -14,24 +14,27 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::webauthn::ceremony::{
-    AuthenticationOptions, CEREMONY_TIMEOUT_MS, Required,
+    AuthenticationOptions, AuthenticationResponse, CEREMONY_TIMEOUT_MS, CredentialDescriptor,
+    PublicKeyCredentialType, Required, Transports, WebAuthnAuthenticationOptionsIssueRequest,
     WebAuthnAuthenticationOptionsIssueResponse, WebAuthnAuthenticationVerifyRequest,
-    WebAuthnAuthenticationVerifyResponse, WebAuthnStatementOptionsIssueRequest,
+    WebAuthnAuthenticationVerifyResponse,
 };
 
+use crate::account::oauth::pending::issue_page_challenge;
 use crate::account::settings::AccountSettings;
 use crate::account::token::dpop_proof::{ProofForm, check_dpop_proof, record_proof_jti};
 use crate::account::token::issuer::{TokenPair, issue_token_pair};
 use crate::account::user_record::read_user;
 use crate::account::webauthn::challenge::{
-    Ceremony, consume_challenge, issue_challenge, read_challenge,
+    Ceremony, ChallengeBinding, ChallengeOwner, consume_challenge, issue_challenge, read_challenge,
 };
 use crate::account::webauthn::credential::{StoredCredential, advance_counter, read_credential};
 use crate::account::webauthn::verifier::{
-    PasskeyVerifier, RelyingParty, StoredPasskey, check_authentication,
+    PasskeyVerifier, RelyingParty, StoredPasskey, VerifiedAssertion, VerifierError,
+    check_authentication,
 };
 use crate::account::{AccountRoutes, RouteOutcome, settle};
-use crate::account_store::SharedAccountStore;
+use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore};
 use crate::server::received_json::ReceivedJson;
 use crate::server::router::{AuthenticationFault, ControlPlaneRefusal, RequestId};
 
@@ -44,9 +47,11 @@ struct ProofRequest<'a> {
 }
 
 /// The passkey a sign-in names and the user holding it, read before the assertion is checked.
-struct PasskeyHolder {
-    credential: StoredCredential,
-    user_id: UserId,
+pub(crate) struct PasskeyHolder {
+    /// The credential whose counter advances on approval.
+    pub(crate) credential: StoredCredential,
+    /// The account the credential names.
+    pub(crate) user_id: UserId,
     identity_ref: String,
 }
 
@@ -55,7 +60,7 @@ struct PasskeyHolder {
 pub(crate) async fn issue_authentication_options<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
-    ReceivedJson(request): ReceivedJson<WebAuthnStatementOptionsIssueRequest>,
+    ReceivedJson(request): ReceivedJson<WebAuthnAuthenticationOptionsIssueRequest>,
 ) -> Result<Json<WebAuthnAuthenticationOptionsIssueResponse>, ControlPlaneRefusal>
 where
     S: SharedAccountStore,
@@ -99,25 +104,50 @@ where
 async fn compose_authentication_options<S, V, L>(
     routes: &AccountRoutes<S, V, L>,
     settings: &AccountSettings,
-    request: WebAuthnStatementOptionsIssueRequest,
+    request: WebAuthnAuthenticationOptionsIssueRequest,
 ) -> RouteOutcome<WebAuthnAuthenticationOptionsIssueResponse>
 where
     S: SharedAccountStore,
 {
     let now = (routes.clock)()?;
-    let statement_hash = request.statement_hash;
-    let issued = routes
+    let outcome = routes
         .store
-        .run_step(move |store| {
-            issue_challenge(
-                store,
-                Ceremony::Authentication,
-                None,
-                statement_hash.as_ref(),
-                now,
-            )
+        .run_step(move |store: &S::Store| {
+            let (result, credential) = match request {
+                WebAuthnAuthenticationOptionsIssueRequest::Statement(statement) => {
+                    let issued = issue_challenge(
+                        store,
+                        Ceremony::Authentication,
+                        ChallengeOwner::Authentication,
+                        statement
+                            .statement_hash
+                            .as_ref()
+                            .map(ChallengeBinding::Statement),
+                        now,
+                    )?;
+                    (Ok(issued), None)
+                }
+                WebAuthnAuthenticationOptionsIssueRequest::FirstPasskey(first) => (
+                    issue_page_challenge(
+                        store,
+                        &first.request_uri,
+                        Some(&first.credential_id),
+                        now,
+                    )?,
+                    Some(first.credential_id),
+                ),
+                WebAuthnAuthenticationOptionsIssueRequest::Request(page) => (
+                    issue_page_challenge(store, &page.request_uri, None, now)?,
+                    None,
+                ),
+            };
+            Ok::<_, crate::account::AccountRouteError>(result.map(|issued| (issued, credential)))
         })
         .await?;
+    let (issued, credential) = match outcome {
+        Ok(result) => result,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     Ok(Ok(WebAuthnAuthenticationOptionsIssueResponse {
         transaction_id: issued.transaction_id,
         origin: settings.origin_text.clone(),
@@ -126,7 +156,13 @@ where
             rp_id: settings.relying_party_id.clone(),
             timeout: CEREMONY_TIMEOUT_MS,
             user_verification: Required::Value,
-            allow_credentials: None,
+            allow_credentials: credential.map(|id| {
+                vec![CredentialDescriptor {
+                    id,
+                    credential_type: PublicKeyCredentialType::Value,
+                    transports: Transports::new(Vec::new()).expect("no transports is in bounds"),
+                }]
+            }),
         },
         challenge_nonce: issued.nonce,
     }))
@@ -165,21 +201,17 @@ where
             if !record_proof_jti(store, &proof, now)? {
                 return Ok(Err(refuse_proof()));
             }
-            let challenge =
-                read_challenge(store, &transaction_id, Ceremony::Authentication, None, now)?;
+            let challenge = read_challenge(
+                store,
+                &transaction_id,
+                Ceremony::Authentication,
+                ChallengeOwner::Authentication,
+                now,
+            )?;
             let Some(challenge) = challenge else {
                 return Ok(Err(ControlPlaneRefusal::refuse_passkey_challenge()));
             };
-            let holder = match read_credential(store, &credential_id)? {
-                Some(credential) => {
-                    read_user(store, &credential.user_id)?.map(|user| PasskeyHolder {
-                        credential,
-                        user_id: user.id,
-                        identity_ref: user.identity_ref.as_str().to_owned(),
-                    })
-                }
-                None => None,
-            };
+            let holder = read_holder(store, &credential_id)?;
             Ok(Ok((challenge, holder)))
         }
     };
@@ -188,31 +220,14 @@ where
         Err(refusal) => return Ok(Err(refusal)),
     };
 
-    let verdict = match holder {
-        Some(holder) if is_user_handle_of(&request, &holder) => {
-            let public_key = URL_SAFE_NO_PAD.encode(&holder.credential.public_key);
-            let passkey = StoredPasskey {
-                credential_id: &credential_id,
-                public_key: &public_key,
-                counter: u32::try_from(holder.credential.signature_counter)
-                    .expect("a stored counter was written from a u32"),
-            };
-            let relying_party = RelyingParty {
-                id: settings.relying_party_id.as_str(),
-                origins: &settings.relying_party_origins,
-            };
-            check_authentication(
-                &routes.verifier,
-                &request.response,
-                &challenge,
-                relying_party,
-                passkey,
-            )
-            .await?
-            .map(|assertion| (assertion, holder))
-        }
-        _ => None,
-    };
+    let verdict = check_assertion(
+        &routes.verifier,
+        &settings,
+        &request.response,
+        &challenge,
+        holder,
+    )
+    .await?;
 
     // Read after the verifier's wait, so a challenge that expired during it is not consumed.
     let now = (routes.clock)()?;
@@ -222,7 +237,7 @@ where
             &challenge,
             &transaction_id,
             Ceremony::Authentication,
-            None,
+            ChallengeOwner::Authentication,
             now,
         )?;
         if !is_consumed {
@@ -234,26 +249,76 @@ where
         let holder_id = &holder.credential.user_id;
         // Matches only while the passkey is still the holder's and its counter is below the
         // presented one, so a revoke or a racing sign-in in between refuses this one.
-        if !advance_counter(store, &credential_id, holder_id, assertion.new_counter, now)? {
+        if !advance_counter(
+            store,
+            &credential_id,
+            holder_id,
+            &holder.credential.public_key,
+            assertion.new_counter,
+            now,
+        )? {
             return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
         }
-        let pair = issue_token_pair(store, &settings.token_keys, holder_id, &jkt, now)?;
+        let pair = issue_token_pair(store, &settings.token_keys, holder_id, None, &jkt, now)?;
         Ok(Ok((holder.user_id, pair)))
     };
     routes.store.run_step(commit_step).await
 }
 
-// The assertion names the holder: its user handle is present and is the holder's.
-fn is_user_handle_of(
-    request: &WebAuthnAuthenticationVerifyRequest,
-    holder: &PasskeyHolder,
-) -> bool {
-    request
-        .response
-        .response
-        .user_handle
-        .as_ref()
-        .is_some_and(|user_handle| user_handle.as_str() == holder.identity_ref)
+/// Reads the passkey with its owner's identity in the same step that reads the challenge.
+pub(crate) fn read_holder<S: AccountStore>(
+    store: &S,
+    credential_id: &str,
+) -> Result<Option<PasskeyHolder>, AccountStoreError> {
+    let Some(credential) = read_credential(store, credential_id)? else {
+        return Ok(None);
+    };
+    Ok(
+        read_user(store, &credential.user_id)?.map(|user| PasskeyHolder {
+            credential,
+            user_id: user.id,
+            identity_ref: user.identity_ref.as_str().to_owned(),
+        }),
+    )
+}
+
+/// Checks the user handle, credential id, origin, verification flag, signature and counter.
+/// A failed check gives no verdict. A verifier failure is an internal error.
+pub(crate) async fn check_assertion<V: PasskeyVerifier>(
+    verifier: &V,
+    settings: &AccountSettings,
+    response: &AuthenticationResponse,
+    challenge: &str,
+    holder: Option<PasskeyHolder>,
+) -> Result<Option<(VerifiedAssertion, PasskeyHolder)>, VerifierError> {
+    let Some(holder) = holder else {
+        return Ok(None);
+    };
+    if response.id != response.raw_id
+        || response
+            .response
+            .user_handle
+            .as_ref()
+            .is_none_or(|handle| handle.as_str() != holder.identity_ref)
+    {
+        return Ok(None);
+    }
+    let public_key = URL_SAFE_NO_PAD.encode(&holder.credential.public_key);
+    let passkey = StoredPasskey {
+        credential_id: response.id.as_str(),
+        public_key: &public_key,
+        counter: u32::try_from(holder.credential.signature_counter)
+            .expect("a stored counter was written from a u32"),
+    };
+    let relying_party = RelyingParty {
+        id: settings.relying_party_id.as_str(),
+        origins: &settings.relying_party_origins,
+    };
+    Ok(
+        check_authentication(verifier, response, challenge, relying_party, passkey)
+            .await?
+            .map(|assertion| (assertion, holder)),
+    )
 }
 
 fn refuse_proof() -> ControlPlaneRefusal {

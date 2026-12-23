@@ -64,6 +64,8 @@ CREATE TABLE webauthn_credentials (
   user_id           TEXT NOT NULL REFERENCES users(id),
   credential_id     TEXT PRIMARY KEY,       -- base64url; authenticator-minted, unique by construction; the passkey's id
   public_key        BLOB NOT NULL,          -- COSE public key, as returned by the verification library
+  cose_algorithm    INTEGER NOT NULL,       -- COSE algorithm used to verify a first passkey proof
+  browser           TEXT,                   -- browser that created the first passkey on the sign-in page
   aaguid            TEXT NOT NULL,          -- the authenticator's AAGUID, which names the passkey's provider on the Devices page
   signature_counter INTEGER NOT NULL DEFAULT 0,
   transports        TEXT,                   -- JSON array of authenticator-reported transport hints, for allowCredentials
@@ -78,15 +80,17 @@ CREATE TABLE webauthn_challenges (
   challenge       TEXT PRIMARY KEY,         -- the challenge IS the selector a verification presents
   transaction_id  TEXT NOT NULL UNIQUE,     -- a UUID; the correlator an unauthenticated caller quotes back
   user_id         TEXT REFERENCES users(id),  -- the signed-in user adding a passkey; NULL for a sign-in, whose user is known only from the verified response, and for account creation
+  request_uri     TEXT REFERENCES authorization_requests(request_uri) ON DELETE CASCADE,
   ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication')),
   expires_at      INTEGER NOT NULL,
-  created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
+  UNIQUE(request_uri, ceremony)
 ) STRICT;
 
 CREATE INDEX idx_webauthn_challenges_expires ON webauthn_challenges(expires_at);
 ```
 
-**`webauthn_challenges` is the single-use fence, and consuming a challenge is deleting its row (Plan-015 T6.4 / I-015-6).** Consumption is one statement — `DELETE FROM webauthn_challenges WHERE challenge = ?1 AND transaction_id = ?2 AND ceremony = ?3 AND user_id IS ?4 AND expires_at > ?5 RETURNING *`, the router's clock bound as a parameter, the same clock the issue leg wrote `expires_at` from — so two verifications of one challenge cannot both find a row, and an expired row is never returned even before the issue leg's delete reaches it. Each issue first deletes the rows whose `expires_at` has passed, in the same transaction, on the `expires_at` index, so no timer runs and the table holds at most the challenges of the last five minutes; that delete is hygiene, not the correctness mechanism. A sealed stateless challenge was considered and rejected: single-use is the property that matters, and a self-contained token stays replayable until it expires unless a durable fence records its consumption, so the stateless design does not remove the write — it adds a second signing secret to rotate beside a write it still has to perform.
+**`webauthn_challenges` is the single-use fence, and consuming a challenge is deleting its row (Plan-015 T6.4 / I-015-6).** Consumption is one statement — `DELETE FROM webauthn_challenges WHERE transaction_id = ?1 AND ceremony = ?2 AND user_id IS ?3 AND request_uri IS ?4 AND expires_at > ?5 AND challenge = ?6 RETURNING challenge`, the router's clock bound as a parameter, the same clock the issue leg wrote `expires_at` from — so two verifications of one challenge cannot both find a row, and an expired row is never returned even before the issue leg's delete reaches it. Only a sign-in page challenge carries a `request_uri`, with at most one challenge per ceremony on that request. Each issue first deletes the rows whose `expires_at` has passed, in the same transaction, on the `expires_at` index, so no timer runs and the table holds at most the challenges of the last five minutes; that delete is hygiene, not the correctness mechanism. A sealed stateless challenge was considered and rejected: single-use is the property that matters, and a self-contained token stays replayable until it expires unless a durable fence records its consumption, so the stateless design does not remove the write — it adds a second signing secret to rotate beside a write it still has to perform.
 
 **The verification reads and advances the signature counter in the transaction that consumed the challenge (Plan-015 I-015-8).** The advance is a read and a conditional write with nothing awaited between them, on the database's one writer ([§Transactions On One Writer](#transactions-on-one-writer)), so two replays of a cloned authenticator run one after the other: the second reads the first's advance and is refused. A read and a write split by an await would be defeated by the exact adversary the counter exists to detect: both replays would read the old value and each find the presented counter greater.
 
@@ -96,7 +100,7 @@ Both tables carry `REFERENCES users(id)` for the same reason `devices` does — 
 
 ## Tokens And Sign-In
 
-Backs the hosted account's tokens: `refresh_token_families` holds one row per live sign-in, a machine's or a phone's or browser's, the denylist tables hold what was revoked, `dpop_proof_jtis` holds the DPoP proofs already seen, and `authorization_requests` holds each pending sign-in a machine's service started with a pushed authorization request (RFC 9126). Every revocation — a sign-out, which the service sends to `/oauth/revoke` (RFC 7009) (`signOut`), a spent refresh token presented again (`refreshReuse`), an authorization code presented again (`codeReuse`), a device revoked through the statement chain (`deviceRevoked`), the account's deletion (`accountDeleted`), a family presented after 90 days unused (`unusedExpiry`) — writes the token's `jti` or its whole family to the denylist. A trade reads the family's row and writes it in one step on the one writer (`trade_refresh_token` in `crates/sidekicks-control-plane/src/account/token/refresh_family.rs`): a family on the denylist is refused naming its revoked row's cause; a family with neither a live row nor a revoked row is refused, naming `accountDeleted` when its account is gone; a family untraded for over 90 days since `last_traded_at`, or since `issued_at` when never traded, is revoked as `unusedExpiry`; the presented `current_jti` trades, moving it to `previous_jti` and stamping `rotated_at` and `last_traded_at`; the presented `previous_jti` within 30 seconds of `rotated_at` gets a fresh copy of the current token, nothing moved; any other presented `jti` is reuse, so the same step deletes the family's row and writes its `revoked_token_families` row. Two trades of one token run one after the other on the writer, so only the first moves the row. `refresh_token_families`, the denylist tables and `dpop_proof_jtis` are Plan-015 T6.6's, which checks every proof and every signed-in request against them; `authorization_requests`, the trade, reuse detection and sign-out are T5.4's.
+Backs the hosted account's tokens: `refresh_token_families` holds one row per live sign-in, a machine's or a phone's or browser's, the denylist tables hold what was revoked, `dpop_proof_jtis` holds the DPoP proofs already seen, and `authorization_requests` holds each pending sign-in a machine's service started with a pushed authorization request (RFC 9126). Every revocation — a sign-out, which the service sends to `/oauth/revoke` (RFC 7009) (`signOut`), a spent refresh token presented again (`refreshReuse`), an authorization code presented again (`codeReuse`), a device revoked through the statement chain (`deviceRevoked`), replacement of a machine's key (`machineKeyChanged`), a family presented after 90 days unused (`unusedExpiry`) — writes the token's `jti` or its whole family to the denylist. A trade reads the family's row and writes it in one step on the one writer (`trade_refresh_token` in `crates/sidekicks-control-plane/src/account/token/refresh_family.rs`): a family on the denylist is refused naming its revoked row's cause; a family with neither a live row nor a revoked row is refused, naming `accountDeleted` when its account is gone; a family untraded for over 90 days since `last_traded_at`, or since `issued_at` when never traded, is revoked as `unusedExpiry`; the presented `current_jti` trades, moving it to `previous_jti` and stamping `rotated_at` and `last_traded_at`; the presented `previous_jti` within 30 seconds of `rotated_at` gets a fresh copy of the current token, nothing moved; any other presented `jti` is reuse, so the same step deletes the family's row and writes its `revoked_token_families` row. Two trades of one token run one after the other on the writer, so only the first moves the row. `refresh_token_families`, the denylist tables and `dpop_proof_jtis` are Plan-015 T6.6's, which checks every proof and every signed-in request against them; `authorization_requests`, the trade, reuse detection and sign-out are T5.4's.
 
 ```sql
 -- Owner: Plan-015 (T6.6, the control plane's tokens)
@@ -107,7 +111,7 @@ CREATE TABLE revoked_jtis (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'accountDeleted', 'unusedExpiry')),
+                                    'machineKeyChanged', 'unusedExpiry')),
   expires_at       INTEGER NOT NULL               -- aligns with the revoked token's natural expiry
 ) STRICT;
 
@@ -122,17 +126,18 @@ CREATE TABLE revoked_token_families (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'accountDeleted', 'unusedExpiry'))
+                                    'machineKeyChanged', 'unusedExpiry'))
 ) STRICT;
 
 CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
 
 -- Owner: Plan-015 (T6.6, the control plane's tokens)
 -- One row per live sign-in: a machine's, or a phone's or browser's. A trade is one compare-and-swap
--- on current_jti; a presented jti of a live family that is not current is spent, which is reuse.
+-- on current_jti. Only the previous token can recover a lost reply within 30 seconds.
 CREATE TABLE refresh_token_families (
   family_id        TEXT PRIMARY KEY,              -- a UUID
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  machine_id       TEXT,                          -- set at a machine sign-in so key replacement ends its old families
   cnf_jkt          TEXT NOT NULL,                 -- the thumbprint of the DPoP key the family is bound to
   current_jti      TEXT NOT NULL,                 -- the one refresh token of the family that may still be traded
   previous_jti     TEXT,                          -- the token the last trade replaced, traded again within 30 s of rotated_at for a copy of current_jti
@@ -154,6 +159,8 @@ CREATE INDEX idx_dpop_proof_jtis_expires ON dpop_proof_jtis(expires_at);
 -- Owner: Plan-015 (T5.4, the sign-in) — one row per pending sign-in, written by its pushed authorization request
 CREATE TABLE authorization_requests (
   request_uri          TEXT PRIMARY KEY,          -- the one-time request_uri the pushed authorization request answers with; the sign-in page opens on it
+  started_from         TEXT NOT NULL CHECK (started_from IN ('app', 'commandLine')),
+  source_address       TEXT NOT NULL,             -- address of the pushed request, shown on the approval page
   code_challenge       TEXT NOT NULL,             -- the PKCE S256 challenge; only the machine's service holds the verifier
   state                TEXT NOT NULL,             -- the value the redirect carries back for the service to check
   redirect_uri         TEXT NOT NULL,             -- http://127.0.0.1:<port>/callback, the service's one-time listener, or the relay's /signed-in/code for a pasted code
@@ -166,13 +173,16 @@ CREATE TABLE authorization_requests (
   service_version      TEXT NOT NULL,             -- the service's semver version
   expires_at           INTEGER NOT NULL,          -- the whole sign-in attempt's bound
   approved_user_id     TEXT REFERENCES users(id) ON DELETE CASCADE, -- set when the sign-in page approves the request
+  approved_prior_key   BLOB,                      -- enrollment seen at approval, checked again at replacement
   authorization_code   TEXT UNIQUE,               -- set at approval; redeemed once at the token route
   code_expires_at      INTEGER,                   -- the authorization code's own, shorter bound
   issued_family_id     TEXT,                      -- set when the code is redeemed: the refresh-token family it issued
   pending_identity_ref TEXT,                      -- `Create an account`: the user handle minted for the new account
   pending_display_name TEXT,                      -- `Create an account`: the typed `Name`
+  pending_credential   TEXT,                      -- the only credential that can answer the creation assertion
+  machine_added        TEXT,                      -- unsigned statement at issue, passkey-signed statement after approval
   first_passkey_proof  TEXT,                      -- `Create an account`: JSON of the first passkey's assertion over a challenge made from a nonce and the PKCE challenge, that nonce and the browser that made it, returned by the token route
-  challenge_nonce      TEXT,                      -- `Create an account`: the nonce of the first passkey's challenge, the latest issue replacing any earlier one
+  challenge_nonce      TEXT,                      -- nonce for the first passkey or machine statement challenge, replaced at each issue
   created_at           INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
@@ -288,6 +298,7 @@ The database has one writer. On the Workers relay it is the account object, a Du
 | Transaction | What it reads and writes in one step |
 | --- | --- |
 | WebAuthn ceremony verification (Plan-015 I-015-8) | The assertion is checked first, since the verifier awaits, against the challenge and the stored counter read without consuming either. Then one step consumes the challenge with its single `DELETE … RETURNING` (the single-use fence) and writes the counter's advance with an update that matches only while the passkey is still its user's and the stored value is below the presented one, or both are 0. Two replays of a cloned authenticator commit one after the other, so the second's update meets the first's advance and is refused |
-| Sign-in approval (Plan-015 T5.4) | Checks the passkey as the authentication verify leg does, consuming the challenge and advancing the counter, then sets the `authorization_requests` row's approved user and authorization code. `Create an account`'s arm refuses when `users` already holds a row, consumes both its challenges, the registration's and the first passkey's assertion's, inserts the user record and its first `webauthn_credentials` row, and then updates the same `authorization_requests` row. The first-passkey arm of the authentication options issue reads the request's row, records its challenge and writes the nonce to that row in one step |
-| Token route (Plan-015 T5.4) | Reads the request's row by its authorization code. When the row's `issued_family_id` is set, the code is presented again: it refuses with `invalid_grant` and revokes that family, deleting its `refresh_token_families` row and writing its `revoked_token_families` row. Otherwise it checks the PKCE verifier and the DPoP proof, writes the new `refresh_token_families` row and sets the request's row's `issued_family_id`, keeping the row until its `code_expires_at` passes |
+| Sign-in approval (Plan-015 T5.4) | Checks the passkey as the authentication verify leg does, consuming the challenge and advancing the counter, then records the approved user, prior machine key, authorization code and any signed statement or first passkey proof on the `authorization_requests` row. `Create an account`'s arm refuses when `users` already holds a row, consumes both its challenges, the registration's and the first passkey's assertion's, inserts the user record and its first `webauthn_credentials` row, and then updates the same `authorization_requests` row. The first-passkey arm of the authentication options issue reads the request's row, records its challenge and writes the nonce to that row in one step |
+| Token route (Plan-015 T5.4) | Reads the request's row by its authorization code. When the row's `issued_family_id` is set, the code is presented again: it refuses with `invalid_grant` and revokes that family, deleting its `refresh_token_families` row and writing its `revoked_token_families` row. Otherwise it checks the PKCE verifier and the DPoP proof, checks enrollment and any signed addition against the current chain head, appends that addition, ends the machine's earlier families on key replacement, writes the new `refresh_token_families` row and sets the request's row's `issued_family_id`, keeping the row until its `code_expires_at` passes |
+| Chain opening (Plan-015 T5.4) | Checks the enrolled machine and passkey still match the verified opening statements and writes both statements only while the chain remains empty |
 | Refresh trade (Plan-015 T5.4) | Reads the family's revoked row, then its live row; a gone account with neither answers `accountDeleted`; a family untraded for over 90 days is revoked as `unusedExpiry`; the presented `current_jti` moves to `previous_jti` with `rotated_at` and `last_traded_at` stamped; the presented `previous_jti` within 30 seconds of `rotated_at` gets a copy of the current token, nothing moved; any other presentation is reuse, which deletes the family's row and writes its `revoked_token_families` row |

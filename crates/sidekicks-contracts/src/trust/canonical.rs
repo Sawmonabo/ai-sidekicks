@@ -36,6 +36,11 @@ pub fn hash_canonical_bytes(bytes: &CanonicalBytes) -> TrustStatementHash {
 pub fn passkey_challenge(nonce: &[u8], statement_hash: &TrustStatementHash) -> WebAuthnChallenge {
     let hash = base16ct::lower::decode_vec(statement_hash.as_str())
         .expect("a statement hash is 64 lowercase hex digits");
+    bound_challenge(nonce, &hash)
+}
+
+/// A passkey challenge bound to a 32-byte nonce and a statement hash or decoded PKCE challenge.
+pub fn bound_challenge(nonce: &[u8], hash: &[u8]) -> WebAuthnChallenge {
     let challenge = Sha256::new()
         .chain_update(nonce)
         .chain_update(hash)

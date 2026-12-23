@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_with::serde_as;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_contracts::trust_statement::PasskeyId;
-use sidekicks_contracts::webauthn::ceremony::Transports;
+use sidekicks_contracts::trust_statement::{CoseAlgorithm, PasskeyId, PlatformDescription};
+use sidekicks_contracts::webauthn::ceremony::{Aaguid, Transports};
 use sidekicks_contracts::webauthn::credential::WebAuthnCredentialRevokeRequest;
 
 use crate::account::AccountRoutes;
@@ -27,6 +27,12 @@ pub(crate) struct StoredCredential {
     /// The COSE public key's bytes.
     #[serde_as(as = "serde_with::Bytes")]
     pub(crate) public_key: Vec<u8>,
+    /// The algorithm the verifier read from the key at registration.
+    pub(crate) cose_algorithm: CoseAlgorithm,
+    /// The authenticator's id.
+    pub(crate) aaguid: Aaguid,
+    /// The browser that registered the first passkey.
+    pub(crate) browser: Option<PlatformDescription>,
     /// The highest signature counter seen.
     pub(crate) signature_counter: i64,
 }
@@ -47,7 +53,8 @@ pub(crate) fn read_credential<S: AccountStore>(
 ) -> Result<Option<StoredCredential>, AccountStoreError> {
     Ok(store
         .query(
-            "SELECT user_id, public_key, signature_counter FROM webauthn_credentials \
+            "SELECT user_id, public_key, signature_counter, cose_algorithm, aaguid, browser \
+             FROM webauthn_credentials \
              WHERE credential_id = ?1",
             &[SqlValue::Text(credential_id.to_owned())],
         )?
@@ -73,6 +80,7 @@ pub(crate) fn insert_credential<S: AccountStore>(
     user_id: &str,
     passkey: &RegisteredPasskey,
     transports: Option<&Transports>,
+    browser: Option<&PlatformDescription>,
     now: Timestamp,
 ) -> Result<bool, AccountStoreError> {
     let transports = transports
@@ -80,7 +88,8 @@ pub(crate) fn insert_credential<S: AccountStore>(
         .transpose()?;
     let inserted: Vec<serde_json::Value> = store.query(
         "INSERT INTO webauthn_credentials (user_id, credential_id, public_key, aaguid, \
-         signature_counter, transports, registered_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         signature_counter, transports, registered_at, cose_algorithm, browser) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT(credential_id) DO NOTHING RETURNING credential_id",
         &[
             SqlValue::Text(user_id.to_owned()),
@@ -90,30 +99,35 @@ pub(crate) fn insert_credential<S: AccountStore>(
             SqlValue::Integer(i64::from(passkey.counter)),
             transports.map_or(SqlValue::Null, SqlValue::Text),
             SqlValue::Integer(now.as_second()),
+            SqlValue::Integer(passkey.public_key.cose_algorithm.number()),
+            browser.map_or(SqlValue::Null, |name| {
+                SqlValue::Text(name.as_str().to_owned())
+            }),
         ],
     )?;
     Ok(!inserted.is_empty())
 }
 
 /// Advances `credential_id`'s counter to `counter` and stamps its use at `now` inside the
-/// caller's step, only while it is still `user_id`'s and the stored counter is below `counter`,
-/// or both are 0 for an authenticator that keeps none; `false` when no row matched.
+/// caller's step. A changed owner or key, or a counter that failed to advance, refuses the use.
 pub(crate) fn advance_counter<S: AccountStore>(
     store: &S,
     credential_id: &str,
     user_id: &str,
+    public_key: &[u8],
     counter: u32,
     now: Timestamp,
 ) -> Result<bool, AccountStoreError> {
     let advanced: Vec<serde_json::Value> = store.query(
         "UPDATE webauthn_credentials SET signature_counter = ?2, last_used_at = ?3 \
-         WHERE credential_id = ?1 AND user_id = ?4 \
+         WHERE credential_id = ?1 AND user_id = ?4 AND public_key = ?5 \
          AND (signature_counter < ?2 OR (signature_counter = 0 AND ?2 = 0)) RETURNING user_id",
         &[
             SqlValue::Text(credential_id.to_owned()),
             SqlValue::Integer(i64::from(counter)),
             SqlValue::Integer(now.as_second()),
             SqlValue::Text(user_id.to_owned()),
+            SqlValue::Blob(public_key.to_vec()),
         ],
     )?;
     Ok(!advanced.is_empty())
@@ -191,7 +205,8 @@ mod tests {
             &store,
             &format!(
                 "INSERT INTO webauthn_credentials (user_id, credential_id, public_key, \
-                     aaguid, signature_counter) VALUES ('user', 'key', x'00', 'a', {stored})"
+                     aaguid, signature_counter, cose_algorithm) \
+                 VALUES ('user', 'key', x'00', 'a', {stored}, -7)"
             ),
             &[],
         )
@@ -200,12 +215,12 @@ mod tests {
 
         let answered = presented.map(|counter| {
             store
-                .write_step(|step| advance_counter(step, "key", "user", counter, now))
+                .write_step(|step| advance_counter(step, "key", "user", &[0], counter, now))
                 .unwrap()
         });
         assert_eq!(answered, advanced);
         assert!(
-            !advance_counter(&store, "key", "someone else", u32::MAX, now).unwrap(),
+            !advance_counter(&store, "key", "someone else", &[0], u32::MAX, now).unwrap(),
             "another user's passkey is never advanced"
         );
         let row: Vec<serde_json::Value> = store

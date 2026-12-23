@@ -1,0 +1,25 @@
+<form
+  id="request"
+  data-action="{action}"
+  data-register="{register}"
+  data-authenticate="{authenticate}"
+  data-code-page="{code_page}"
+  data-decline="{decline}"
+>
+  <h1>{title}</h1>
+  {warning}
+  <section>
+    <strong><bdi>{computer}</bdi> · <bdi>{platform}</bdi></strong>
+    <p><time data-created="{created}"></time> · <bdi>{source}</bdi></p>
+  </section>
+  <p>Continue only if you just ran a sign-in on this computer</p>
+  <fieldset>
+    {name}
+    <div class="actions">
+      <button type="submit">{approve}</button>
+      <button type="button" id="decline">Decline</button>
+    </div>
+  </fieldset>
+  <noscript>Enable JavaScript to use a passkey</noscript>
+</form>
+<a id="fallback" hidden>Show a code instead</a>

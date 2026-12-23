@@ -21,10 +21,11 @@ ignored = [
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-axum = { workspace = true, features = ["form"] }
+axum = { workspace = true, features = ["form", "query"] }
 base64.workspace = true
 garde.workspace = true
 getrandom.workspace = true
+html-escape.workspace = true
 jiff.workspace = true
 jwt-simple.workspace = true
 p256.workspace = true

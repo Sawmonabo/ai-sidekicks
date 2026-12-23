@@ -117,6 +117,12 @@ impl<'de, const MIN: usize, const MAX: usize> Deserialize<'de> for Base64Text<MI
 }
 
 impl<const MIN: usize, const MAX: usize> Base64Text<MIN, MAX> {
+    /// `bytes` as standard base64, or `None` when the text falls outside `MIN..=MAX` characters.
+    pub fn encode(bytes: &[u8]) -> Option<Self> {
+        let text = STANDARD_BASE64.encode(bytes);
+        is_within_length(&text, MIN, MAX).then_some(Self(text))
+    }
+
     /// The bytes the text holds.
     pub fn decode(&self) -> Vec<u8> {
         STANDARD_BASE64

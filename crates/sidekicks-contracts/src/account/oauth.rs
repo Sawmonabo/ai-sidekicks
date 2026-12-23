@@ -10,6 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::account::sign_in::AccountSignInSource;
 use crate::machine::id::MachineId;
 use crate::release_manifest::ReleaseVersion;
 use crate::session::id::UserId;
@@ -85,6 +86,8 @@ literal! {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[garde(allow_unvalidated)]
 pub struct OAuthPushedAuthorizationRequest {
+    /// The client where the person can paste the code.
+    pub started_from: AccountSignInSource,
     /// `sidekicks`.
     pub client_id: OAuthClientId,
     /// `code`.
@@ -192,7 +195,7 @@ pub struct OAuthAuthorizationCodeResponse {
     pub sidekicks_user_id: UserId,
     /// The account's display name.
     pub sidekicks_display_name: FreeFormText<{ usize::MAX }>,
-    /// A new account's first passkey; absent for an account that existed.
+    /// The first passkey proof while the chain has yet to open.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -200,7 +203,7 @@ pub struct OAuthAuthorizationCodeResponse {
     )]
     #[schemars(with = "OAuthFirstPasskey")]
     pub sidekicks_first_passkey: Option<OAuthFirstPasskey>,
-    /// A machine new to the account: its passkey-signed `machine.added`; absent otherwise.
+    /// A joining machine or a replacement key, approved by a passkey.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -14,16 +14,18 @@ use sidekicks_contracts::account::oauth::{
     OAuthErrorCode, OAuthPushedAuthorizationRequest, OAuthPushedAuthorizationResponse,
     OAuthRequestUri,
 };
+use sidekicks_contracts::account::sign_in::AccountSignInSource;
 use url::{Host, Url};
 
 use crate::account::AccountRoutes;
-use crate::account::oauth::OAUTH_PAR_PATH;
 use crate::account::oauth::refusal::{OAuthForm, OAuthRefusal, add_no_store, refuse_proof};
+use crate::account::oauth::{OAUTH_PAR_PATH, SIGNED_IN_CODE_PATH};
 use crate::account::token::dpop_proof::{
     CheckedProof, ProofForm, check_dpop_proof, record_proof_jti,
 };
+use crate::account::webauthn::challenge::read_random_bytes;
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
-use crate::server::router::RequestId;
+use crate::server::router::{RequestId, SourceAddress};
 
 /// How long a pushed request lives: the whole sign-in attempt's bound.
 const PUSHED_REQUEST_LIFETIME: SignedDuration = SignedDuration::from_secs(15 * 60);
@@ -31,13 +33,11 @@ const PUSHED_REQUEST_LIFETIME: SignedDuration = SignedDuration::from_secs(15 * 6
 /// The `request_uri` prefix RFC 9126 §2.2 names.
 const REQUEST_URI_PREFIX: &str = "urn:ietf:params:oauth:request_uri:";
 
-/// The path of the relay's own page a pasted code returns to.
-const SIGNED_IN_CODE_PATH: &str = "/signed-in/code";
-
 /// Records a machine's pushed sign-in request under its proof's key and answers its handle.
 pub(crate) async fn push_authorization_request<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
+    Extension(source): Extension<SourceAddress>,
     headers: HeaderMap,
     OAuthForm(form): OAuthForm<OAuthPushedAuthorizationRequest>,
 ) -> Result<Response, OAuthRefusal>
@@ -72,8 +72,7 @@ where
     if !is_admitted_redirect(form.redirect_uri.as_str(), &settings.origin) {
         return Err(OAuthRefusal::refuse(OAuthErrorCode::InvalidRequest));
     }
-    let mut handle = [0_u8; 32];
-    getrandom::fill(&mut handle).map_err(|error| internal(&error))?;
+    let handle = read_random_bytes().map_err(|error| internal(&error))?;
     let request_uri = OAuthRequestUri::new(format!(
         "{REQUEST_URI_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(handle)
@@ -85,7 +84,9 @@ where
     let row = request_uri.as_str().to_owned();
     let recorded = routes
         .store
-        .run_step(move |store| record_pushed_request(store, &proof, &form, &row, now, expires_at))
+        .run_step(move |store| {
+            record_pushed_request(store, &proof, &form, &row, now, expires_at, source)
+        })
         .await
         .map_err(|error| internal(&error))?;
     if !recorded {
@@ -137,6 +138,7 @@ fn record_pushed_request<S: AccountStore>(
     request_uri: &str,
     now: Timestamp,
     expires_at: Timestamp,
+    source: SourceAddress,
 ) -> Result<bool, AccountStoreError> {
     if !record_proof_jti(store, proof, now)? {
         return Ok(false);
@@ -149,7 +151,8 @@ fn record_pushed_request<S: AccountStore>(
     store.execute(
         "INSERT INTO authorization_requests (request_uri, code_challenge, state, redirect_uri, \
          dpop_jkt, machine_id, identity_public_key, channel_public_key, machine_name, platform, \
-         service_version, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         service_version, expires_at, started_from, source_address, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         &[
             SqlValue::Text(request_uri.to_owned()),
             SqlValue::Text(form.code_challenge.as_str().to_owned()),
@@ -163,6 +166,15 @@ fn record_pushed_request<S: AccountStore>(
             SqlValue::Text(form.platform.as_str().to_owned()),
             SqlValue::Text(form.service_version.as_str().to_owned()),
             SqlValue::Integer(expires_at.as_second()),
+            SqlValue::Text(
+                match form.started_from {
+                    AccountSignInSource::App => "app",
+                    AccountSignInSource::CommandLine => "commandLine",
+                }
+                .to_owned(),
+            ),
+            SqlValue::Text(source.0),
+            SqlValue::Integer(now.as_second()),
         ],
     )?;
     Ok(true)

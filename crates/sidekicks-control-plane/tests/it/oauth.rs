@@ -77,6 +77,7 @@ async fn push(
     let (identity_key, channel_key) = (make_machine_key(identity_seed), make_machine_key(0));
     let mut pairs = vec![
         ("client_id", "sidekicks"),
+        ("started_from", "commandLine"),
         ("response_type", "code"),
         ("redirect_uri", redirect_uri),
         ("code_challenge", challenge.as_str()),

@@ -4,7 +4,8 @@
 
 use jiff::Timestamp;
 use serde::Deserialize;
-use sidekicks_contracts::trust::canonical::passkey_challenge;
+use sidekicks_contracts::account::oauth::{OAuth32ByteValue, OAuthRequestUri};
+use sidekicks_contracts::trust::canonical::{bound_challenge, passkey_challenge};
 use sidekicks_contracts::trust_statement::{ChallengeNonce, TrustStatementHash};
 use sidekicks_contracts::webauthn::ceremony::{WebAuthnChallenge, WebAuthnTransactionId};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -50,28 +51,43 @@ pub(crate) enum ChallengeError {
     Random(#[source] getrandom::Error),
 }
 
-/// Issues a challenge for `ceremony`, for `user_id` when a signed-in user asks, inside the
-/// caller's step: rows already expired at `now` are deleted first, then one row is written that
-/// expires five minutes on. With `statement_hash` the challenge is the statement's passkey
-/// challenge over a fresh 32-byte nonce; without, 32 random bytes.
+/// A transaction belongs to exactly one page, signed-in user or independent authentication.
+#[derive(Clone, Copy)]
+pub(crate) enum ChallengeOwner<'a> {
+    /// A pushed sign-in, never redeemable at the token-issuing passkey route.
+    Page(&'a OAuthRequestUri),
+    /// The user adding a passkey.
+    User(&'a str),
+    /// A standalone sign-in.
+    Authentication,
+}
+
+/// The input an assertion binds in addition to its random nonce.
+pub(crate) enum ChallengeBinding<'a> {
+    /// The statement a passkey signs.
+    Statement(&'a TrustStatementHash),
+    /// The machine's S256 challenge for the first passkey.
+    FirstPasskey(&'a OAuth32ByteValue),
+}
+
+/// Issues a five-minute challenge. A page keeps only its newest issue of each ceremony.
 pub(crate) fn issue_challenge<S: AccountStore>(
     store: &S,
     ceremony: Ceremony,
-    user_id: Option<&str>,
-    statement_hash: Option<&TrustStatementHash>,
+    owner: ChallengeOwner<'_>,
+    binding: Option<ChallengeBinding<'_>>,
     now: Timestamp,
 ) -> Result<IssuedChallenge, ChallengeError> {
     let random = read_random_bytes()?;
-    let (challenge, nonce) = match statement_hash {
-        None => (
-            WebAuthnChallenge::encode(&random).expect("32 bytes are 43 characters"),
-            None,
-        ),
-        Some(hash) => (
-            passkey_challenge(&random, hash),
-            Some(ChallengeNonce::encode(&random).expect("32 bytes are 43 characters")),
-        ),
+    let nonce = binding
+        .as_ref()
+        .map(|_| ChallengeNonce::encode(&random).expect("32 bytes are 43 characters"));
+    let challenge = match binding {
+        None => WebAuthnChallenge::encode(&random).expect("32 bytes are 43 characters"),
+        Some(ChallengeBinding::Statement(hash)) => passkey_challenge(&random, hash),
+        Some(ChallengeBinding::FirstPasskey(code)) => bound_challenge(&random, &code.decode()),
     };
+    let [user, request] = owner.parameters();
     let transaction_id =
         WebAuthnTransactionId::try_from(mint_uuid_v7()).expect("a version 7 UUID is a UUID id");
 
@@ -81,14 +97,18 @@ pub(crate) fn issue_challenge<S: AccountStore>(
     )?;
     store.execute(
         "INSERT INTO webauthn_challenges (challenge, transaction_id, user_id, ceremony, \
-         expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         expires_at, created_at, request_uri) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(request_uri, ceremony) DO UPDATE SET challenge = excluded.challenge, \
+         transaction_id = excluded.transaction_id, expires_at = excluded.expires_at, \
+         created_at = excluded.created_at",
         &[
             SqlValue::Text(challenge.as_str().to_owned()),
             SqlValue::Text(transaction_id.text().as_str().to_owned()),
-            user_id.map_or(SqlValue::Null, |user_id| SqlValue::Text(user_id.to_owned())),
+            user,
             SqlValue::Text(ceremony.as_str().to_owned()),
             SqlValue::Integer(now.as_second() + CHALLENGE_LIFETIME_SECONDS),
             SqlValue::Integer(now.as_second()),
+            request,
         ],
     )?;
     Ok(IssuedChallenge {
@@ -98,42 +118,40 @@ pub(crate) fn issue_challenge<S: AccountStore>(
     })
 }
 
-/// Reads, without consuming, the live challenge of `transaction_id` for `ceremony` and
-/// `user_id` (`None` for a sign-in) at `now`: the challenge a response is verified against
-/// before the step that consumes it.
+/// Reads, without consuming, the live challenge of `transaction_id` for `ceremony` and `owner`.
 pub(crate) fn read_challenge<S: AccountStore>(
     store: &S,
     transaction_id: &WebAuthnTransactionId,
     ceremony: Ceremony,
-    user_id: Option<&str>,
+    owner: ChallengeOwner<'_>,
     now: Timestamp,
 ) -> Result<Option<String>, AccountStoreError> {
     Ok(store
         .query::<StoredChallenge>(
             "SELECT challenge FROM webauthn_challenges WHERE transaction_id = ?1 \
-             AND ceremony = ?2 AND user_id IS ?3 AND expires_at > ?4",
-            &challenge_key(transaction_id, ceremony, user_id, now),
+             AND ceremony = ?2 AND user_id IS ?3 AND request_uri IS ?4 AND expires_at > ?5",
+            &challenge_key(transaction_id, ceremony, owner, now),
         )?
         .pop()
         .map(|row| row.challenge))
 }
 
 /// Consumes `challenge` inside the caller's step when it is still the live challenge of
-/// `transaction_id` for `ceremony` and `user_id` at `now`; `false` when no row matched: unknown,
-/// expired, already consumed, or another transaction's, ceremony's or user's.
+/// `transaction_id` for `ceremony` and `owner` at `now`, returning whether it matched.
 pub(crate) fn consume_challenge<S: AccountStore>(
     store: &S,
     challenge: &str,
     transaction_id: &WebAuthnTransactionId,
     ceremony: Ceremony,
-    user_id: Option<&str>,
+    owner: ChallengeOwner<'_>,
     now: Timestamp,
 ) -> Result<bool, AccountStoreError> {
-    let mut parameters = challenge_key(transaction_id, ceremony, user_id, now).to_vec();
+    let mut parameters = challenge_key(transaction_id, ceremony, owner, now).to_vec();
     parameters.push(SqlValue::Text(challenge.to_owned()));
     let consumed: Vec<StoredChallenge> = store.query(
         "DELETE FROM webauthn_challenges WHERE transaction_id = ?1 AND ceremony = ?2 \
-         AND user_id IS ?3 AND expires_at > ?4 AND challenge = ?5 RETURNING challenge",
+         AND user_id IS ?3 AND request_uri IS ?4 AND expires_at > ?5 \
+         AND challenge = ?6 RETURNING challenge",
         &parameters,
     )?;
     Ok(!consumed.is_empty())
@@ -151,18 +169,31 @@ impl Ceremony {
 fn challenge_key(
     transaction_id: &WebAuthnTransactionId,
     ceremony: Ceremony,
-    user_id: Option<&str>,
+    owner: ChallengeOwner<'_>,
     now: Timestamp,
-) -> [SqlValue; 4] {
+) -> [SqlValue; 5] {
+    let [user, request] = owner.parameters();
     [
         SqlValue::Text(transaction_id.text().as_str().to_owned()),
         SqlValue::Text(ceremony.as_str().to_owned()),
-        user_id.map_or(SqlValue::Null, |user_id| SqlValue::Text(user_id.to_owned())),
+        user,
+        request,
         SqlValue::Integer(now.as_second()),
     ]
 }
 
-fn read_random_bytes() -> Result<[u8; 32], ChallengeError> {
+impl ChallengeOwner<'_> {
+    fn parameters(self) -> [SqlValue; 2] {
+        match self {
+            Self::Page(uri) => [SqlValue::Null, SqlValue::Text(uri.as_str().to_owned())],
+            Self::User(user) => [SqlValue::Text(user.to_owned()), SqlValue::Null],
+            Self::Authentication => [SqlValue::Null, SqlValue::Null],
+        }
+    }
+}
+
+/// Draws a fresh challenge, nonce, code or user handle from the system random source.
+pub(crate) fn read_random_bytes() -> Result<[u8; 32], ChallengeError> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(ChallengeError::Random)?;
     Ok(bytes)
@@ -172,7 +203,7 @@ fn read_random_bytes() -> Result<[u8; 32], ChallengeError> {
 mod tests {
     use jiff::Timestamp;
 
-    use super::{Ceremony, consume_challenge, issue_challenge, read_challenge};
+    use super::{Ceremony, ChallengeOwner, consume_challenge, issue_challenge, read_challenge};
     use crate::account_store::{AccountStore, open_account_file};
 
     fn at(second: i64) -> Timestamp {
@@ -185,7 +216,15 @@ mod tests {
         let store = open_account_file(&folder.path().join("account.sqlite")).unwrap();
         let issue = |ceremony| {
             store
-                .write_step(|step| issue_challenge(step, ceremony, None, None, at(1_000)))
+                .write_step(|step| {
+                    issue_challenge(
+                        step,
+                        ceremony,
+                        ChallengeOwner::Authentication,
+                        None,
+                        at(1_000),
+                    )
+                })
                 .unwrap()
         };
         let consume = |issued: &super::IssuedChallenge, ceremony, now| {
@@ -196,7 +235,7 @@ mod tests {
                         issued.challenge.as_str(),
                         &issued.transaction_id,
                         ceremony,
-                        None,
+                        ChallengeOwner::Authentication,
                         at(now),
                     )
                 })
@@ -227,7 +266,7 @@ mod tests {
                     step,
                     &first.transaction_id,
                     Ceremony::Authentication,
-                    None,
+                    ChallengeOwner::Authentication,
                     at(1_299)
                 ))
                 .unwrap()
@@ -257,7 +296,13 @@ mod tests {
             .unwrap();
         let issued = store
             .write_step(|step| {
-                issue_challenge(step, Ceremony::Registration, Some("first"), None, at(1_000))
+                issue_challenge(
+                    step,
+                    Ceremony::Registration,
+                    ChallengeOwner::User("first"),
+                    None,
+                    at(1_000),
+                )
             })
             .unwrap();
         let is_consumed_by = |user_id| {
@@ -268,7 +313,7 @@ mod tests {
                         issued.challenge.as_str(),
                         &issued.transaction_id,
                         Ceremony::Registration,
-                        Some(user_id),
+                        ChallengeOwner::User(user_id),
                         at(1_000),
                     )
                 })

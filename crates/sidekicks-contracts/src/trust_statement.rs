@@ -283,6 +283,58 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// The fields a signer hashes before it can supply the first signature. Only the signed
+/// statement has a wire schema.
+macro_rules! unsigned_statement {
+    ([] $($unused:tt)*) => {};
+    (
+        [$unsigned:ident] $name:ident $arm:ident $kind:ident,
+        $previous_hash:ty,
+        $($(#[doc = $doc:literal])+ $member:ident: $member_type:ty,)*
+    ) => {
+        /// The statement before signing, with the same canonical bytes as the signed statement.
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        pub struct $unsigned {
+            /// The statement's kind.
+            pub kind: $kind,
+            /// The hash of the statement before this one.
+            pub previous_hash: $previous_hash,
+            /// When the statement was issued.
+            pub issued_at: WireInstant,
+            $($(#[doc = $doc])+ pub $member: $member_type,)*
+        }
+
+        impl sealed::Sealed for $unsigned {}
+        impl ChainStatement for $unsigned {}
+
+        impl $unsigned {
+            /// Attaches the signer's signature over these canonical bytes.
+            pub fn sign(self, signature: TrustStatementSignature) -> $name {
+                $name {
+                    kind: self.kind,
+                    previous_hash: self.previous_hash,
+                    issued_at: self.issued_at,
+                    signatures: BoundedVec::new(vec![signature])
+                        .expect("one signature is in bounds"),
+                    $($member: self.$member,)*
+                }
+            }
+        }
+
+        impl From<$name> for TrustStatement {
+            fn from(statement: $name) -> Self {
+                Self::$arm {
+                    previous_hash: statement.previous_hash,
+                    issued_at: statement.issued_at,
+                    signatures: statement.signatures,
+                    $($member: statement.$member,)*
+                }
+            }
+        }
+    };
+}
+
 /// Declares the statements of the account's chain from one table: [`TrustStatementKind`], each
 /// statement's own type with its kind as a literal, and [`TrustStatement`], told apart by `kind`,
 /// so each kind is spelled once. Every statement carries the hash of the one before it, when it
@@ -292,6 +344,7 @@ macro_rules! statements {
         $(#[doc = $doc:literal])+
         $arm:ident = $kind:literal {
             statement: $name:ident,
+            $(unsigned: $unsigned:ident,)?
             kind: $kind_type:ident,
             $(#[$previous_hash_attribute:meta])*
             previous_hash: $previous_hash:ty,
@@ -343,6 +396,11 @@ macro_rules! statements {
             impl sealed::Sealed for $name {}
 
             impl ChainStatement for $name {}
+
+            unsigned_statement! {
+                [$($unsigned)?] $name $arm $kind_type, $previous_hash,
+                $($(#[doc = $member_doc])+ $member: $member_type,)*
+            }
         )+
 
         /// One statement of the account's chain, told apart by its `kind`.
@@ -418,6 +476,7 @@ statements! {
     /// A passkey joins, with the platform that holds it.
     AccountPasskeyAdded = "account.passkey.added" {
         statement: AccountPasskeyAddedStatement,
+        unsigned: UnsignedAccountPasskeyAddedStatement,
         kind: AccountPasskeyAddedKind,
         previous_hash: TrustStatementHash,
         /// The passkey's credential id.
@@ -440,6 +499,7 @@ statements! {
     /// is `null`; the key is still required.
     MachineAdded = "machine.added" {
         statement: MachineAddedStatement,
+        unsigned: UnsignedMachineAddedStatement,
         kind: MachineAddedKind,
         #[serde(deserialize_with = "wire::nullable")]
         #[schemars(with = "wire::NullableSchema<TrustStatementHash>")]

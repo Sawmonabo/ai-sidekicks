@@ -1,7 +1,6 @@
 //! The service's sign-in to the hosted account, as the window and the command line see it: start
 //! one, hand it a pasted code, cancel it, follow the newest state, sign out, and delete the
-//! account. The code, the PKCE verifier, `state`, the `DPoP` key and the tokens never leave the
-//! service; only the sign-in address and the state do.
+//! account. The PKCE verifier, the `DPoP` key and the tokens stay with the service.
 
 use std::fmt;
 
@@ -23,6 +22,30 @@ use crate::wire::instant::WireInstant;
 use crate::wire::text::FreeFormText;
 
 ts_constants! {
+    /// Days a sign-in can go unused before its next trade signs the machine out.
+    pub const UNUSED_SIGN_IN_DAYS: i64 = 90;
+    /// Explains a decline on the approval page.
+    pub const ACCOUNT_SIGN_IN_DECLINED: &str = "The sign-in was declined in the browser";
+    /// Explains a connection failure during sign-in.
+    pub const ACCOUNT_RELAY_UNREACHABLE: &str = "The relay cannot be reached";
+    /// Explains a refused request or code.
+    pub const ACCOUNT_SIGN_IN_REFUSED: &str = "The relay refused the sign-in";
+    /// Names the next step when the service cannot keep the sign-in.
+    pub const ACCOUNT_CREDENTIAL_STORE_UNAVAILABLE: &str =
+        "This computer's keychain is locked · Unlock it, then try again";
+    /// Explains a failed verification of the passkey's assertion.
+    pub const ACCOUNT_PASSKEY_NOT_VERIFIED: &str = "The passkey could not be checked";
+    /// Names the way to replace a changed key.
+    pub const ACCOUNT_MACHINE_KEY_CHANGED: &str =
+        "This computer's key changed · Sign in to replace it";
+    /// Explains why a timed-out attempt ended.
+    pub const ACCOUNT_SIGN_IN_EXPIRED: &str = "The sign-in page expired";
+    /// Heading for the reason a sign-in failed.
+    pub const ACCOUNT_SIGN_IN_UNFINISHED: &str = "Sign-in did not finish";
+    /// Explains why a pasted code left the attempt waiting.
+    pub const ACCOUNT_SIGN_IN_CODE_MISMATCHED: &str = "That code is from another sign-in";
+    /// Prompts for the waiting attempt's own code.
+    pub const ACCOUNT_SIGN_IN_CODE_RETRY: &str = "Paste the code the sign-in page showed";
     /// The longest sign-in address the service hands back.
     pub const ACCOUNT_SIGN_IN_ADDRESS_MAX_LEN: usize = 2048;
     /// The longest relay address the Devices page's `Relay address` field sends.
@@ -40,14 +63,24 @@ branded_uuid_id! {
 pub type AccountSignInAddress = HttpsAddress<ACCOUNT_SIGN_IN_ADDRESS_MAX_LEN>;
 
 /// How the sign-in comes back to the service: through a one-time loopback listener the browser is
-/// sent to, or as a code the person pastes into the command line.
+/// sent to, or as a code the person pastes where they started the sign-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum AccountSignInWay {
     /// The browser returns to a listener on this machine; a pasted code also completes it.
     Browser,
-    /// The relay's code page shows a code the person pastes into the command line.
+    /// The relay shows a code the person pastes where they started the sign-in.
     PastedCode,
+}
+
+/// Where a sign-in began, so the code page can name the place to paste the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountSignInSource {
+    /// The desktop app's sign-in field.
+    App,
+    /// The command line's sign-in prompt.
+    CommandLine,
 }
 
 /// Starts a sign-in to the hosted account.
@@ -55,6 +88,8 @@ pub enum AccountSignInWay {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct AccountSignInRequest {
+    /// The client that started the sign-in.
+    pub started_from: AccountSignInSource,
     /// How the sign-in comes back.
     pub way: AccountSignInWay,
     /// The relay to sign in at, sent only while the machine has none; the service checks it is a
@@ -68,18 +103,31 @@ pub struct AccountSignInRequest {
     pub relay_address: Option<FreeFormText<ACCOUNT_RELAY_ADDRESS_MAX_LEN>>,
 }
 
-/// The started sign-in: its id, the address to open, which holds no secret, and when it expires.
+/// A started sign-in or the relay's refusal before it issued a sign-in address.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 #[garde(allow_unvalidated)]
-pub struct AccountSignInResponse {
-    /// The attempt.
-    pub attempt_id: AccountSignInAttemptId,
-    /// `https://<relay>/oauth/authorize?client_id=…&request_uri=…`.
-    pub authorization_url: AccountSignInAddress,
-    /// When the attempt expires.
-    #[garde(dive)]
-    pub expires_at: WireInstant,
+pub enum AccountSignInResponse {
+    /// Open the returned address to continue.
+    Started {
+        /// The attempt.
+        attempt_id: AccountSignInAttemptId,
+        /// `https://<relay>/oauth/authorize?client_id=…&request_uri=…`.
+        authorization_url: AccountSignInAddress,
+        /// When the attempt expires.
+        #[garde(dive)]
+        expires_at: WireInstant,
+    },
+    /// The attempt ended before the browser opened.
+    Failed {
+        /// Why the sign-in failed.
+        reason: AccountSignInFailureReason,
+    },
 }
 
 /// Hands a pasted code to the attempt waiting for it. `Debug` prints only a marker for the code.
@@ -139,6 +187,8 @@ pub enum AccountSignInStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum AccountSignOutCause {
+    /// A new key replaced this computer's enrolled key.
+    MachineKeyChanged,
     /// The sign-in was used in two places, so the relay ended it.
     ReusedSignIn,
     /// The machine was removed from the account, or the account was deleted.
@@ -221,6 +271,8 @@ sign_in_state! {
         SignedIn {
             /// The account.
             user_id: UserId,
+            /// The name the account supplied at sign-in.
+            display_name: FreeFormText<{ usize::MAX }>,
         },
         /// A sign-in waits.
         SigningIn {
@@ -313,7 +365,7 @@ methods! {
             mutating: true,
             params: EmptyPayload,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [AccountNotSignedIn, RelayConnectionFailed, RelayRateLimited],
         },
     ];
 }
@@ -338,6 +390,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AccountSignInAttemptId>(),
         Definition::read::<AccountSignInWay>(),
         Definition::read::<AccountSignInRequest>(),
+        Definition::read::<AccountSignInSource>(),
         Definition::read::<AccountSignInResponse>(),
         Definition::read::<AccountSignInCodeSubmitRequest>(),
         Definition::read::<AccountSignInCodeSubmitResponse>(),

@@ -16,6 +16,10 @@ mod declaration;
 refusal_codes! {
     /// `account.signIn` on a machine already signed in to the hosted account; nothing starts.
     AccountAlreadySignedIn = "account.alreadySignedIn" (FailedPrecondition, 409);
+    /// A signed-in machine tried to open a chain that already holds statements.
+    AccountChainAlreadyOpen = "account.chain.alreadyOpen" (FailedPrecondition, 409);
+    /// The machine has no hosted account to delete.
+    AccountNotSignedIn = "account.notSignedIn" (FailedPrecondition, 409);
     /// The `WebAuthn` ceremony challenge presented at verification is unknown, already consumed, or
     /// expired.
     AccountPasskeyChallengeInvalid = "account.passkey.challengeInvalid" (InvalidArgument, 400);
@@ -264,6 +268,8 @@ refusal_codes! {
     /// `device.statement.list`'s `after` is no statement of the caller's chain the control plane
     /// keeps.
     DeviceStatementNotFound = "device.statement.notFound" (NotFound, 404);
+    /// A statement failed verification or does not extend the account's chain.
+    DeviceStatementRefused = "device.statement.refused" (InvalidArgument, 422);
     /// An expired preview, a live run or an unavailable checkout prevented a Git action.
     GitActionUnavailable = "git.action.unavailable" (FailedPrecondition, 409);
     /// A Generate, `git.commitMessage.generate` or `git.changeRequest.text.generate`, failed

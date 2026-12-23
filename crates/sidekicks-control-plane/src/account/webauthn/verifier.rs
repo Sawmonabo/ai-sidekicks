@@ -142,8 +142,16 @@ pub(crate) async fn check_authentication<V: PasskeyVerifier>(
         },
         require_user_verification: true,
     };
+    verify_assertion(verifier, &check).await
+}
+
+/// Runs the same verifier for a live assertion or a signature in the account's chain.
+pub(crate) async fn verify_assertion<V: PasskeyVerifier>(
+    verifier: &V,
+    check: &AuthenticationCheck<'_>,
+) -> Result<Option<VerifiedAssertion>, VerifierError> {
     let verdict = verifier
-        .verify_authentication(serde_json::to_string(&check)?)
+        .verify_authentication(serde_json::to_string(check)?)
         .await?;
     read_verdict(&verdict).map_err(VerifierError::Verdict)
 }

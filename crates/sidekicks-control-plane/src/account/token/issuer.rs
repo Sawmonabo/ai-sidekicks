@@ -134,6 +134,7 @@ pub(crate) fn issue_token_pair<S: AccountStore>(
     store: &S,
     keys: &TokenKeys,
     user_id: &str,
+    machine_id: Option<&str>,
     jkt: &str,
     now: Timestamp,
 ) -> Result<TokenPair, TokenIssueError> {
@@ -142,14 +143,15 @@ pub(crate) fn issue_token_pair<S: AccountStore>(
     let refresh_jti = mint_uuid_v7().to_string();
     let pair = mint_into_family(keys, user_id, jkt, &family_id, &refresh_jti, now)?;
     store.execute(
-        "INSERT INTO refresh_token_families (family_id, user_id, cnf_jkt, current_jti, issued_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO refresh_token_families (family_id, user_id, cnf_jkt, current_jti, \
+         issued_at, machine_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         &[
             SqlValue::Text(family_id.clone()),
             SqlValue::Text(user_id.to_owned()),
             SqlValue::Text(jkt.to_owned()),
             SqlValue::Text(refresh_jti),
             SqlValue::Integer(now.as_second()),
+            machine_id.map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())),
         ],
     )?;
     Ok(pair)
@@ -329,8 +331,15 @@ mod tests {
         .unwrap();
         let (signing, encryption) = generate_paserk_keys();
         let keys = TokenKeys::from_paserk(&signing, &encryption).unwrap();
-        let pair =
-            issue_token_pair(&store, &keys, "user", "thumb", read_wall_clock().unwrap()).unwrap();
+        let pair = issue_token_pair(
+            &store,
+            &keys,
+            "user",
+            None,
+            "thumb",
+            read_wall_clock().unwrap(),
+        )
+        .unwrap();
         let refresh = pair.refresh_token.as_str();
 
         let opened = open_refresh_token(&keys, refresh).unwrap();

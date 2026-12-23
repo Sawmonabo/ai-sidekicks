@@ -8,7 +8,9 @@ use std::future::Future;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_with::serde_as;
-use sidekicks_contracts::trust_statement::{TrustStatement, TrustStatementHash};
+use sidekicks_contracts::trust_statement::{
+    MachineIdentityKey, TrustStatement, TrustStatementHash,
+};
 
 /// The whole schema, every table the account keeps. Times are Unix seconds, except the sign-in
 /// routes' counted requests, whose window frees to the millisecond.
@@ -26,6 +28,8 @@ CREATE TABLE webauthn_credentials (
   user_id           TEXT NOT NULL REFERENCES users(id),
   credential_id     TEXT PRIMARY KEY,
   public_key        BLOB NOT NULL,
+  cose_algorithm    INTEGER NOT NULL,
+  browser           TEXT,
   aaguid            TEXT NOT NULL,
   signature_counter INTEGER NOT NULL DEFAULT 0,
   transports        TEXT,
@@ -39,9 +43,11 @@ CREATE TABLE webauthn_challenges (
   challenge       TEXT PRIMARY KEY,
   transaction_id  TEXT NOT NULL UNIQUE,
   user_id         TEXT REFERENCES users(id),
+  request_uri     TEXT REFERENCES authorization_requests(request_uri) ON DELETE CASCADE,
   ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication')),
   expires_at      INTEGER NOT NULL,
-  created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
+  UNIQUE(request_uri, ceremony)
 ) STRICT;
 
 CREATE INDEX idx_webauthn_challenges_expires ON webauthn_challenges(expires_at);
@@ -53,7 +59,7 @@ CREATE TABLE revoked_jtis (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'accountDeleted', 'unusedExpiry')),
+                                    'machineKeyChanged', 'unusedExpiry')),
   expires_at       INTEGER NOT NULL
 ) STRICT;
 
@@ -67,7 +73,7 @@ CREATE TABLE revoked_token_families (
   revoked_at       INTEGER NOT NULL DEFAULT (unixepoch()),
   reason           TEXT NOT NULL
                    CHECK(reason IN ('signOut', 'refreshReuse', 'codeReuse', 'deviceRevoked',
-                                    'accountDeleted', 'unusedExpiry'))
+                                    'machineKeyChanged', 'unusedExpiry'))
 ) STRICT;
 
 CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
@@ -75,6 +81,7 @@ CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
 CREATE TABLE refresh_token_families (
   family_id        TEXT PRIMARY KEY,
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  machine_id       TEXT,
   cnf_jkt          TEXT NOT NULL,
   current_jti      TEXT NOT NULL,
   previous_jti     TEXT,
@@ -94,6 +101,8 @@ CREATE INDEX idx_dpop_proof_jtis_expires ON dpop_proof_jtis(expires_at);
 
 CREATE TABLE authorization_requests (
   request_uri          TEXT PRIMARY KEY,
+  started_from         TEXT NOT NULL CHECK (started_from IN ('app', 'commandLine')),
+  source_address       TEXT NOT NULL,
   code_challenge       TEXT NOT NULL,
   state                TEXT NOT NULL,
   redirect_uri         TEXT NOT NULL,
@@ -106,11 +115,14 @@ CREATE TABLE authorization_requests (
   service_version      TEXT NOT NULL,
   expires_at           INTEGER NOT NULL,
   approved_user_id     TEXT REFERENCES users(id) ON DELETE CASCADE,
+  approved_prior_key   BLOB,
   authorization_code   TEXT UNIQUE,
   code_expires_at      INTEGER,
   issued_family_id     TEXT,
   pending_identity_ref TEXT,
   pending_display_name TEXT,
+  pending_credential   TEXT,
+  machine_added        TEXT,
   first_passkey_proof  TEXT,
   challenge_nonce      TEXT,
   created_at           INTEGER NOT NULL DEFAULT (unixepoch())
@@ -282,22 +294,28 @@ pub(crate) fn apply_schema<S: AccountStore>(store: &S) -> Result<(), AccountStor
     })
 }
 
-/// The newest statement of `user_id`'s chain, the last one the walk from its opening reaches, or
-/// `None` when the account's chain is not opened yet.
-#[expect(
-    dead_code,
-    reason = "the chain's write route and the code grant read the head before they append"
-)]
+/// The head and the identity key still trusted for the machine signing in.
+pub(crate) struct ChainHead {
+    /// The statement a new addition must follow.
+    pub(crate) hash: TrustStatementHash,
+    /// Absent before the first addition and after a removal.
+    pub(crate) machine_key: Option<MachineIdentityKey>,
+}
+
+/// Reads both the head and the machine's last addition or removal in one chain walk.
+/// An account whose first sign-in stopped before the opening has no head.
 pub(crate) fn read_chain_head<S: AccountStore>(
     store: &S,
     user_id: &str,
-) -> Result<Option<TrustStatementHash>, AccountStoreError> {
+    machine_id: &str,
+) -> Result<Option<ChainHead>, AccountStoreError> {
     #[derive(Deserialize)]
     struct Head {
         statement_hash: TrustStatementHash,
+        enrollment: Option<String>,
     }
 
-    let heads: Vec<Head> = store.query(
+    let mut heads: Vec<Head> = store.query(
         "WITH RECURSIVE chain(statement_hash, position) AS (\
            SELECT statement_hash, 0 FROM trust_statements \
            WHERE user_id = ?1 AND previous_hash IS NULL \
@@ -305,13 +323,34 @@ pub(crate) fn read_chain_head<S: AccountStore>(
            SELECT next.statement_hash, chain.position + 1 \
            FROM chain JOIN trust_statements AS next \
            ON next.user_id = ?1 AND next.previous_hash = chain.statement_hash) \
-         SELECT statement_hash FROM chain ORDER BY position DESC LIMIT 1",
-        &[SqlValue::Text(user_id.to_owned())],
+         SELECT statement_hash, (\
+           SELECT CAST(statement AS TEXT) FROM chain JOIN trust_statements USING (statement_hash) \
+           WHERE kind IN ('machine.added', 'machine.removed') \
+           AND json_extract(CAST(statement AS TEXT), '$.machineId') = ?2 \
+           ORDER BY position DESC LIMIT 1) AS enrollment \
+         FROM chain ORDER BY position DESC LIMIT 1",
+        &[
+            SqlValue::Text(user_id.to_owned()),
+            SqlValue::Text(machine_id.to_owned()),
+        ],
     )?;
-    Ok(heads
-        .into_iter()
-        .next()
-        .map(|Head { statement_hash }| statement_hash))
+    let Some(head) = heads.pop() else {
+        return Ok(None);
+    };
+    let enrollment = head
+        .enrollment
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    let machine_key = if let Some(TrustStatement::MachineAdded { identity_key, .. }) = enrollment {
+        Some(identity_key)
+    } else {
+        None
+    };
+    Ok(Some(ChainHead {
+        hash: head.statement_hash,
+        machine_key,
+    }))
 }
 
 /// Every statement of `user_id`'s chain in chain order, from its opening; empty when the chain is

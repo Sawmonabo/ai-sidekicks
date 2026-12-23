@@ -293,7 +293,23 @@ const repositoryConfig = defineConfig(
       },
     },
   },
-  // The control plane's JavaScript runs inside the Worker, whose runtime supplies `console`.
+  // The sign-in page runs in the person's browser.
+  {
+    files: ["crates/sidekicks-control-plane/js/sign-in/*.js"],
+    languageOptions: {
+      globals: {
+        document: "readonly",
+        navigator: "readonly",
+        location: "readonly",
+        history: "readonly",
+        PublicKeyCredential: "readonly",
+        fetch: "readonly",
+        URL: "readonly",
+        setTimeout: "readonly",
+      },
+    },
+  },
+  // The passkey verifier runs inside the Worker, whose runtime supplies `console`.
   {
     files: ["crates/sidekicks-control-plane/js/**/*.mjs"],
     languageOptions: {

@@ -159,8 +159,8 @@
       "entry": ["!index.js"]
     },
     "crates/sidekicks-control-plane/js": {
-      // The Rust passkey verifier imports this module through wasm-bindgen.
-      "entry": ["passkey.mjs"]
+      // Rust imports the verifier through wasm-bindgen and serves the browser script directly.
+      "entry": ["passkey.mjs", "sign-in/passkey.js"]
     },
     "crates/sidekicks-daemon/js": {
       // Each top-level engine is discovered by bundle.mjs and embedded in the daemon.

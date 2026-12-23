@@ -5,6 +5,7 @@
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use sidekicks_contracts::account::oauth::OAuthErrorDescription;
+use sidekicks_contracts::account::sign_in::UNUSED_SIGN_IN_DAYS;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use crate::account::token::issuer::{
@@ -14,7 +15,7 @@ use crate::account::user_record::read_user;
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
 
 /// How long a family may go untraded before its next presentation ends it.
-const UNUSED_FAMILY_LIMIT: SignedDuration = SignedDuration::from_hours(90 * 24);
+const UNUSED_FAMILY_LIMIT: SignedDuration = SignedDuration::from_hours(UNUSED_SIGN_IN_DAYS * 24);
 
 /// How long after a trade the token it replaced still answers, with a copy of the current one.
 const ROTATION_OVERLAP: SignedDuration = SignedDuration::from_secs(30);
@@ -31,8 +32,8 @@ pub(crate) enum FamilyRevokeReason {
     CodeReuse,
     /// A device or machine was removed from the account.
     DeviceRevoked,
-    /// The account was deleted.
-    AccountDeleted,
+    /// A passkey approved replacing this machine's old key.
+    MachineKeyChanged,
     /// The family went unused past its limit.
     UnusedExpiry,
 }
@@ -45,7 +46,7 @@ impl FamilyRevokeReason {
             Self::RefreshReuse => "refreshReuse",
             Self::CodeReuse => "codeReuse",
             Self::DeviceRevoked => "deviceRevoked",
-            Self::AccountDeleted => "accountDeleted",
+            Self::MachineKeyChanged => "machineKeyChanged",
             Self::UnusedExpiry => "unusedExpiry",
         }
     }
@@ -217,7 +218,7 @@ fn describe_revoke_reason(reason: FamilyRevokeReason) -> Option<OAuthErrorDescri
             Some(OAuthErrorDescription::ReusedSignIn)
         }
         FamilyRevokeReason::DeviceRevoked => Some(OAuthErrorDescription::MachineRemoved),
-        FamilyRevokeReason::AccountDeleted => Some(OAuthErrorDescription::AccountDeleted),
+        FamilyRevokeReason::MachineKeyChanged => Some(OAuthErrorDescription::MachineKeyChanged),
         FamilyRevokeReason::UnusedExpiry => Some(OAuthErrorDescription::UnusedSignIn),
     }
 }

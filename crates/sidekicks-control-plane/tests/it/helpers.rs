@@ -202,8 +202,8 @@ impl Relay {
         ));
         self.execute(&format!(
             "INSERT INTO webauthn_credentials (user_id, credential_id, public_key, aaguid, \
-             signature_counter) VALUES ('{id}', '{credential_id}', x'a5010203', \
-             '00000000-0000-0000-0000-000000000000', {counter})"
+             signature_counter, cose_algorithm) VALUES ('{id}', '{credential_id}', x'a5010203', \
+             '00000000-0000-0000-0000-000000000000', {counter}, -7)"
         ));
     }
 }
