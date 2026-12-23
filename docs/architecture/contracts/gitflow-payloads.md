@@ -67,6 +67,7 @@ interface GitDiffReadResponse {
   base: string;
   headCommitId?: string; // the full branch or request tip, even while viewing one commit
   requestUrl?: string; // the exact request that supplied the commits, on changeRequest
+  requestBaseCommitId?: string; // the host's base, even while viewing one commit
   baseCommitId?: string; // merge base or first parent used in the branch or request comparison
   files: Array<{
     path: string;
@@ -216,6 +217,7 @@ interface ChangeRequestDetail extends ChangeRequestSummary {
   headCommitId: string;
   author: string;
   viewerIsAuthor: boolean;
+  reviewContext: ReviewContext;
   description?: string;
   reviews: Array<{ reviewer: string; verdict: "commented" | "approved" | "changesRequested" }>;
   requestedReviewers: string[];
@@ -260,15 +262,34 @@ interface GitLabelListResponse {
 // PARTLY, and the reply says so per note: the notes that posted are recorded as sent and never offered
 // again, the ones behind a failure stay held, and a second press posts only what is still held. A
 // stranded note is never submitted and never appears in the reply.
+interface ReviewContext {
+  requestId: string;
+  viewerId: string;
+  baseBranch: string;
+  baseCommitId?: string;
+}
 interface GitReviewSubmitRequest {
   sessionId: SessionId;
   changeRequestNumber: number;
   requestUrl: string;
   headCommitId: string; // refuse if the request has advanced since the reader viewed it
+  reviewContext: ReviewContext;
+  clientIdempotencyKey: string;
   verdict: "comment" | "approve" | "requestChanges";
   body?: string;
 }
+interface PendingReview {
+  request: GitReviewSubmitRequest;
+  hostKind: "github" | "gitlab";
+  noteIds: string[];
+}
+interface GitReviewRecoverRequest {
+  sessionId: SessionId;
+  clientIdempotencyKey: string;
+  resolution?: { verdictPosted: boolean; summaryPosted: boolean; postedNoteIds: string[] };
+}
 interface GitReviewSubmitResponse {
+  summaryPosted: boolean;
   reviewUrl?: string;
   verdictFailure?: string; // comments can publish before the host refuses the verdict
   postedNoteIds: string[];
@@ -394,6 +415,7 @@ interface SessionReviewNoteSubscribeRequest {
   sessionId: SessionId;
 }
 interface ReviewNoteSet {
+  pendingReviews: PendingReview[];
   notes: ReviewNote[]; // caught up, then followed; `stranded` recomputed against each note's comparison
 }
 // git.settled payload (Spec-005 §Artifact and Diff Publication). ONE record for the five git acts
@@ -433,6 +455,7 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | `git.reviewer.list` | `query` | `GitReviewerListRequest` | `GitReviewerListResponse` |
 | `git.label.list` | `query` | `GitSessionRequest` | `GitLabelListResponse` |
 | `git.review.submit` | `mutation` | `GitReviewSubmitRequest` | `GitReviewSubmitResponse` |
+| `git.review.recover` | `mutation` | `GitReviewRecoverRequest` | `GitReviewSubmitResponse` |
 | `git.reviewThread.resolve` | `mutation` | `GitReviewThreadResolveRequest` | `GitReviewThreadResolveResponse` |
 | `git.reviewThread.reply` | `mutation` | `GitReviewThreadReplyRequest` | `GitReviewThreadReplyResponse` |
 | `git.checkLog.read` | `query` | `GitCheckLogReadRequest` | `GitCheckLogReadResponse` |
@@ -441,6 +464,8 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | `git.host.remove` | `mutation` | `GitHostRemoveRequest` | `GitHostRemoveResponse` |
 
 **One git-settlement record, whose cause names the act.** Committing, pushing, pulling, opening a change request and posting a review each settle into ONE durable record — `git.settled`, whose `cause` is one of `committed | pushed | pulled | pullRequestOpened | reviewPosted` and names which of the five it was — so those system messages survive a reload and the transcript says what left this machine and what came into it. The name and the taxonomy census are [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)'s; what is fixed here is that one record carries all five acts. A review posted with the comment verdict alone reads as a comment on the request. The record is what the flow renders; it is not a second copy of the hosting state, which `git.changeRequest.subscribe` keeps on its own. A result that arrives after the form it came from has closed, or after the pane has been pointed at another session, updates nothing on screen — and the record still lands, because the act happened.
+
+**Interrupted submissions.** The session saves a receipt before publishing, including for a verdict or summary without notes. A repeated submission key with the same request returns the recorded result once settled. While the outcome is unknown, the daemon refuses new submissions to that request and edits or removal of the selected notes. `git.review.recover` checks the original host identifiers and can discard unchanged unpublished drafts without posting a second review. If the host cannot establish the outcome, the reviewer checks the original request in a browser and supplies `resolution` to settle only the confirmed items locally.
 
 **The held-note store and its verbs.** A review note is a DRAFT the daemon holds, scoped to the session, in the same session-scoped store as the composer draft and its staged files, so a half-written review reaches the person's other devices; typed unsent text is never written to renderer-local storage. `session.reviewNote.add` adds a note located at a file and a line — its path (the old path on a renamed file), its side, its line or range of lines — with its own words and the `comparison` it was written against, which is what a press on the note walks back to; `session.reviewNote.update` edits a held note's words; `session.reviewNote.delete` takes `noteIds`, an array, because one press discards every note behind one question and a steer clears every note at once; and `session.reviewNote.subscribe` is the session's notes, live. A note leaves in exactly one of three ways — composed into the composer draft as a steer, posted as part of one review through `git.review.submit`, or discarded — and nothing else. The daemon checks each held note against the diff it points into and marks a note whose line no longer exists as stranded: it stays readable, editable and deletable, and is left out of a posted review, as is a note on uncommitted lines. Once a note is posted it stops being a held note and becomes a hosting thread, which takes `git.reviewThread.reply` and `git.reviewThread.resolve` and never the note's edit and delete. What is fixed here is the store — session-scoped, daemon-held, one home per note — and the `noteId` that `git.review.submit`'s result and the adapter's `submitReview` address a note by.
 

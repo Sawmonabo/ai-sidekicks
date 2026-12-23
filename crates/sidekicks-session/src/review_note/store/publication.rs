@@ -1,66 +1,385 @@
-//! Host identities belong to drafts until the session event retires them. A failed settlement
-//! leaves the identities in place for the next submission, including after a daemon restart.
+//! A session locks the original review through publication and records its result alongside the
+//! settlement event. A lost reply replays that result without creating a second review.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
-use sidekicks_contracts::review_note::ReviewNoteId;
-use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, json_list_binding, text_binding,
+use rusqlite::{OptionalExtension as _, params};
+use serde_json::json;
+use sidekicks_contracts::canonical_json::digest_canonical_json;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::git::hosting::{
+    GitReviewSubmitRequest, GitReviewSubmitResponse, ReviewNoteFailure,
 };
-use sidekicks_workspace::git::process::hosting::{HostDraft, HostingError, ReviewJournal};
+use sidekicks_contracts::git::local::GitSettledPayload;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::review_note::{
+    CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteScope,
+    ReviewNoteSide,
+};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
+use sidekicks_store::events::session::appender::{
+    SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
+};
+use sidekicks_workspace::git::process::hosting::{HostReview, HostingError, ReviewJournal};
 
-use super::{HeldReview, write_while_session_exists};
+use super::{
+    NoteLocation, ReviewNoteStoreError, SessionReviewNoteStore, note_of, session_exists,
+    write_while_session_exists,
+};
+
+type Publication = (GitReviewSubmitRequest, HostReview);
+
+/// A completed key replays its result without looking up the checkout.
+pub enum ReviewAttempt<'a> {
+    /// A new submission or an interrupted one to check.
+    Held(Box<HeldReview<'a>>),
+    /// Already settled in the session's event log.
+    Completed(GitReviewSubmitResponse),
+}
+
+/// One host submission. Its snapshot remains held against concurrent edits until settlement.
+pub struct HeldReview<'a> {
+    hold: KeyHold<'a, SessionId>,
+    request: GitReviewSubmitRequest,
+    pending: Option<HostReview>,
+    store: &'a SessionReviewNoteStore,
+    notes: Vec<ReviewNote>,
+}
+
+impl SessionReviewNoteStore {
+    /// Reserves the eligible notes for a new review or retrieves the original submission.
+    /// Refuses unknown sessions, a reused key with other input and overlapping publications.
+    pub async fn begin_review(
+        &self,
+        session: SessionId,
+        key: &ClientUuid,
+        new: Option<&GitReviewSubmitRequest>,
+    ) -> Result<ReviewAttempt<'_>, ReviewNoteStoreError> {
+        let hold = self.changes.acquire(session).await;
+        let lookup = key.clone();
+        let prior = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                if !session_exists(reader, &session)? {
+                    return Err(ReviewNoteStoreError::from(session_not_found(&session)));
+                }
+                Ok(reader
+                    .prepare_cached(
+                        "SELECT request_digest, result FROM session_review_submissions
+                         WHERE session_id=? AND client_idempotency_key=? AND result IS NOT NULL",
+                    )?
+                    .query_row(params![session.text().as_str(), lookup.as_str()], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            text_column(row, 1, |text| {
+                                serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                            })?,
+                        ))
+                    })
+                    .optional()?)
+            })
+            .await?;
+        if let Some((original, result)) = prior {
+            if new.is_some_and(|request| digest(request) != original) {
+                return Err(unavailable("This review key was already used."));
+            }
+            return Ok(ReviewAttempt::Completed(result));
+        }
+        let publications = self.pending_reviews(session).await?;
+        let stored = self.stored_notes(session).await?;
+        let (request, pending, notes) = if let Some(request) = new {
+            if publications.iter().any(|(prior, _)| {
+                prior.request_url == request.request_url || &prior.client_idempotency_key == key
+            }) {
+                return Err(unavailable(
+                    "Check the previous review before posting again.",
+                ));
+            }
+            let reserved: HashSet<_> = publications
+                .iter()
+                .flat_map(|(_, receipt)| receipt.note_ids())
+                .collect();
+            let eligible = stored
+                .into_iter()
+                .filter(|note| {
+                    if reserved.contains(&note.note_id) {
+                        return false;
+                    }
+                    let ReviewNoteComparison::Committed(comparison) = &note.comparison else {
+                        return false;
+                    };
+                    match comparison.scope {
+                        ReviewNoteScope::Changes => false,
+                        ReviewNoteScope::Branch => {
+                            comparison.request_number.is_none() && comparison.request_url.is_none()
+                        }
+                        ReviewNoteScope::ChangeRequest => {
+                            comparison.request_url.as_ref() == Some(&request.request_url)
+                                && comparison.request_number.is_some_and(|id| {
+                                    id.get() == request.change_request_number.get()
+                                })
+                        }
+                    }
+                })
+                .collect();
+            let mut notes = self.resolve_lines(session, eligible).await?;
+            notes.retain(|note| !note.stranded);
+            (request.clone(), None, notes)
+        } else {
+            let (request, receipt) = publications
+                .into_iter()
+                .find(|(prior, _)| &prior.client_idempotency_key == key)
+                .ok_or_else(|| unavailable("This review is no longer pending."))?;
+            let ids: HashSet<_> = receipt.note_ids().into_iter().collect();
+            let mut notes = Vec::with_capacity(ids.len());
+            for note in stored {
+                if ids.contains(&note.note_id) {
+                    notes.push(note_of(note, None).await?);
+                }
+            }
+            (request, Some(receipt), notes)
+        };
+        Ok(ReviewAttempt::Held(Box::new(HeldReview {
+            hold,
+            store: self,
+            request,
+            pending,
+            notes,
+        })))
+    }
+
+    pub(super) async fn pending_reviews(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<Publication>, ReviewNoteStoreError> {
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, ReviewNoteStoreError>(
+                    reader
+                        .prepare_cached(
+                            "SELECT publication FROM session_review_submissions
+                             WHERE session_id=? AND publication IS NOT NULL",
+                        )?
+                        .query_map([session.text().as_str()], |row| {
+                            text_column(row, 0, |text| {
+                                serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                            })
+                        })?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
+            })
+            .await
+    }
+
+    pub(super) async fn require_editable(
+        &self,
+        session: SessionId,
+        notes: &[ReviewNoteId],
+    ) -> Result<(), ReviewNoteStoreError> {
+        if self
+            .pending_reviews(session)
+            .await?
+            .iter()
+            .any(|(_, receipt)| receipt.note_ids().iter().any(|id| notes.contains(id)))
+        {
+            return Err(unavailable(
+                "Check the previous review before changing these notes.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 impl ReviewJournal for HeldReview<'_> {
-    fn pending(&self) -> &[(ReviewNoteId, HostDraft)] {
-        &self.pending
-    }
-
-    async fn remember(&self, drafts: &[(ReviewNoteId, HostDraft)]) -> Result<(), HostingError> {
-        let rows: Vec<_> = drafts
-            .iter()
-            .map(|(note, draft)| (note, (&self.request_url, draft)))
-            .collect();
-        self.write_publications(WriteStatement {
+    async fn remember(&self, review: &HostReview) -> Result<(), HostingError> {
+        let session = *self.hold.key();
+        let change = WriteStatement {
             sql: Cow::Borrowed(
-                "UPDATE session_review_notes SET publication=json_extract(d.value, '$[1]')
-                 FROM json_each(@drafts) d
-                 WHERE session_id=@sessionId AND note_id=json_extract(d.value, '$[0]')
-                   AND sent=0 AND publication IS NULL",
+                "INSERT INTO session_review_submissions
+                    (session_id, client_idempotency_key, request_digest, publication)
+                 VALUES (@sessionId, @key, @digest, @publication)
+                 ON CONFLICT (session_id, client_idempotency_key) DO UPDATE
+                    SET publication = excluded.publication
+                    WHERE result IS NULL AND request_digest = excluded.request_digest",
             ),
             bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", self.hold.key().text().as_str()),
-                json_list_binding("@drafts", &rows),
+                text_binding("@sessionId", session.text().as_str()),
+                text_binding("@key", self.request.client_idempotency_key.as_str()),
+                text_binding("@digest", &digest(&self.request)),
+                text_binding("@publication", &json!((&self.request, review)).to_string()),
             ]),
-            expected_row_count: Some(rows.len()),
-        })
-        .await
-    }
-
-    async fn release(&self, notes: &[ReviewNoteId]) -> Result<(), HostingError> {
-        self.write_publications(WriteStatement {
-            sql: Cow::Borrowed(
-                "UPDATE session_review_notes SET publication=NULL
-                 WHERE session_id=@sessionId AND sent=0
-                   AND note_id IN (SELECT value FROM json_each(@ids))",
-            ),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", self.hold.key().text().as_str()),
-                json_list_binding("@ids", &notes),
-            ]),
-            expected_row_count: Some(notes.len()),
-        })
-        .await
+            expected_row_count: Some(1),
+        };
+        write_while_session_exists(&self.store.writer, &session, change)
+            .await
+            .map_err(|error| HostingError::Journal(Box::new(error)))?;
+        Ok(())
     }
 }
 
 impl HeldReview<'_> {
-    async fn write_publications(&self, change: WriteStatement) -> Result<(), HostingError> {
-        if change.expected_row_count != Some(0) {
-            write_while_session_exists(&self.store.writer, self.hold.key(), change)
+    /// The original submission, also when recovery starts on another branch.
+    pub fn request(&self) -> &GitReviewSubmitRequest {
+        &self.request
+    }
+
+    /// The host identities to check, absent on a new submission.
+    pub fn pending(&self) -> Option<&HostReview> {
+        self.pending.as_ref()
+    }
+
+    /// The previous submission to check, or the eligible notes to post, oldest first.
+    pub fn notes(&self) -> &[ReviewNote] {
+        &self.notes
+    }
+
+    /// A different target branch can put different text under a removed line even at the
+    /// same head. Keep those drafts in the store and report them separately to the caller.
+    pub async fn check_removed_lines(
+        &mut self,
+        base: GitObjectId,
+        head: GitObjectId,
+    ) -> Result<Vec<ReviewNoteFailure>, ReviewNoteStoreError> {
+        let mut reader = self
+            .store
+            .folders
+            .open_line_reader(*self.hold.key())
+            .await?;
+        let comparison = ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
+            scope: ReviewNoteScope::ChangeRequest,
+            base: NonEmptyText::new(base.as_str().to_owned()).expect("a commit id"),
+            head_commit_id: head,
+            request_number: SafeInt::new(self.request.change_request_number.get()),
+            request_url: Some(self.request.request_url.clone()),
+        });
+        let mut failures = Vec::new();
+        for note in std::mem::take(&mut self.notes) {
+            if note.side == ReviewNoteSide::Removed {
+                let location = NoteLocation {
+                    comparison: &comparison,
+                    path: &note.path,
+                    old_path: note.old_path.as_ref(),
+                    side: note.side,
+                    line: note.line,
+                };
+                let text = match &mut reader {
+                    Some(reader) => reader.read(&location).await?,
+                    None => None,
+                };
+                if text.as_deref() != Some(note.quote.as_str()) {
+                    failures.push(ReviewNoteFailure {
+                        note_id: note.note_id,
+                        reason: NonEmptyText::new(
+                            "The removed line differs in this request.".to_owned(),
+                        )
+                        .expect("a nonempty explanation"),
+                    });
+                    continue;
+                }
+            }
+            self.notes.push(note);
+        }
+        Ok(failures)
+    }
+
+    /// A refusal before publication is final. A lost reply after saving a receipt instead
+    /// exposes the pending review so a check can settle the original submission.
+    pub async fn record_refusal(
+        self,
+        appender: &SessionEventAppender,
+        event: GitSettledPayload,
+    ) -> Result<(), HandlerError> {
+        let session = *self.hold.key();
+        self.store.followers.wake(session);
+        if !self
+            .store
+            .pending_reviews(session)
+            .await?
+            .iter()
+            .any(|(request, _)| {
+                request.client_idempotency_key == self.request.client_idempotency_key
+            })
+        {
+            let draft = SessionEventDraft::of_session(session, &SessionEvent::GitSettled(event))
+                .map_err(|error| HandlerError::Internal(error.into()))?;
+            appender
+                .append(draft, SessionEventLinkage::default())
                 .await
-                .map_err(|error| HostingError::Journal(Box::new(error)))?;
+                .map_err(|error| HandlerError::Internal(error.into()))?;
         }
         Ok(())
     }
+
+    /// Records the outcome and retires only accepted drafts in the same write. A failed append
+    /// leaves the drafts intact and returns the storage error.
+    pub async fn settle(
+        self,
+        appender: &SessionEventAppender,
+        event: GitSettledPayload,
+        result: &GitReviewSubmitResponse,
+    ) -> Result<(), SessionEventEmitError> {
+        let session = *self.hold.key();
+        let draft = SessionEventDraft::of_session(session, &SessionEvent::GitSettled(event))?;
+        let mut linkage = SessionEventLinkage::default();
+        let posted = &result.posted_note_ids;
+        linkage.transactional_prelude.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "INSERT INTO session_review_submissions
+                    (session_id, client_idempotency_key, request_digest, result)
+                 VALUES (@sessionId, @key, @digest, @result)
+                 ON CONFLICT (session_id, client_idempotency_key) DO UPDATE
+                    SET publication = NULL, result = excluded.result
+                    WHERE result IS NULL AND request_digest = excluded.request_digest",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session.text().as_str()),
+                text_binding("@key", self.request.client_idempotency_key.as_str()),
+                text_binding("@digest", &digest(&self.request)),
+                text_binding("@result", &json!(result).to_string()),
+            ]),
+            expected_row_count: Some(1),
+        });
+        if !posted.is_empty() {
+            // Keep the ids for idempotence and release the private draft text.
+            linkage.transactional_prelude.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE session_review_notes SET sent=1, body='', quote=''
+                    WHERE session_id=@sessionId AND sent=0
+                    AND note_id IN (SELECT value FROM json_each(@noteIds))",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@sessionId", session.text().as_str()),
+                    text_binding("@noteIds", &json!(posted).to_string()),
+                ]),
+                expected_row_count: Some(posted.len()),
+            });
+        }
+        let recorded = appender.append(draft, linkage).await;
+        self.store.followers.wake(session);
+        recorded?;
+        Ok(())
+    }
+}
+
+fn unavailable(message: &str) -> ReviewNoteStoreError {
+    DomainError::new(message, RefusalCode::GitActionUnavailable).into()
+}
+
+fn digest(request: &GitReviewSubmitRequest) -> String {
+    digest_canonical_json(&json!(request))
+        .expect("a review request has bounded nesting")
+        .as_str()
+        .to_owned()
 }

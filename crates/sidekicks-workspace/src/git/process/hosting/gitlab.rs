@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use sidekicks_contracts::git::hosting::{
     ChangeRequestCheck, ChangeRequestCheckStatus, ChangeRequestDetail, ChangeRequestReview,
-    ChangeRequestReviewDecision, GitCheckLogReadRequest, GitCheckLogReadResponse, ReviewerVerdict,
+    ChangeRequestReviewDecision, GitCheckLogReadRequest, GitCheckLogReadResponse, ReviewContext,
+    ReviewerVerdict,
 };
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -32,10 +33,12 @@ struct User {
 /// Merge request metadata shared by the diff and the review.
 #[derive(Deserialize)]
 pub(super) struct MergeRequest {
+    id: u64,
+    state: String,
     /// The branch carrying the change.
     pub(super) source_branch: String,
     /// The branch the change would merge into.
-    pub(super) target_branch: String,
+    pub(super) target_branch: NonEmptyText,
     author: User,
     description: Option<String>,
     /// The request address returned with the head and base.
@@ -108,6 +111,7 @@ pub(super) async fn details(
             jobs(host, request.head_pipeline.as_ref()),
         )?;
         let mut detail = ChangeRequestDetail {
+            review_context: request.context(viewer.id),
             number: summary.number,
             url: request.web_url,
             state: summary.state,
@@ -158,6 +162,17 @@ fn handle(id: u64) -> HostHandle {
 
 async fn reviewers(host: &GitHosting<'_>, path: &str) -> Result<Vec<Reviewer>, HostingError> {
     host.api_pages(&format!("{path}/reviewers")).await
+}
+
+impl MergeRequest {
+    fn context(&self, viewer: u64) -> ReviewContext {
+        ReviewContext {
+            request_id: handle(self.id),
+            viewer_id: handle(viewer),
+            base_branch: self.target_branch.clone(),
+            base_commit_id: self.diff_refs.as_ref().map(|refs| refs.base_sha.clone()),
+        }
+    }
 }
 
 impl Approvals {

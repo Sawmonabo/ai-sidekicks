@@ -15,6 +15,7 @@ use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_contracts::wire::text::NonEmptyText;
 
 use super::{DiffRefs, GitHosting, HostingError, User, handle, read, request_path};
 
@@ -66,6 +67,34 @@ pub(super) async fn threads(
         .collect()
 }
 
+/// The host does not return a summary id. An older or ambiguous match cannot confirm the send.
+pub(super) async fn confirm_summary(
+    host: &GitHosting<'_>,
+    path: &str,
+    viewer: u64,
+    body: &NonEmptyText,
+    after_note: u64,
+) -> Result<(), HostingError> {
+    let discussions: Vec<Discussion> = host.api_pages(&format!("{path}/discussions")).await?;
+    let mut summaries = discussions
+        .iter()
+        .filter(|discussion| discussion.individual_note)
+        .filter_map(|discussion| discussion.notes.first())
+        .filter(|post| {
+            !post.system
+                && post.author.id == viewer
+                && post.id > after_note
+                && post.position.is_none()
+                && post.body == body.as_str()
+        });
+    if summaries.next().is_none() || summaries.next().is_some() {
+        return Err(HostingError::Host(
+            "Couldn't confirm the summary. Check GitLab.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A vanished draft alone cannot confirm an interrupted write. Match each note to a distinct
 /// discussion opened by this account since the draft was written.
 pub(super) async fn confirm_posts(
@@ -74,12 +103,13 @@ pub(super) async fn confirm_posts(
     author: u64,
     notes: &[ReviewNote],
     uncertain: &[ReviewNoteId],
+    after_note: u64,
 ) -> Result<(), HostingError> {
     let discussions: Vec<Discussion> = host.api_pages(&format!("{path}/discussions")).await?;
     let mut posts: Vec<_> = discussions
         .into_iter()
         .filter_map(|discussion| discussion.notes.into_iter().next())
-        .filter(|post| !post.system && post.author.id == author)
+        .filter(|post| !post.system && post.author.id == author && post.id > after_note)
         .collect();
     for id in uncertain {
         let held = notes
@@ -88,7 +118,7 @@ pub(super) async fn confirm_posts(
             .ok_or(HostingError::Refused)?;
         let Some(index) = posts.iter().position(|post| post.matches_draft(held)) else {
             return Err(HostingError::Host(
-                "Couldn't verify a published comment. Your draft is still held. Check GitLab before retrying.".into()
+                "Couldn't verify a published comment. Check the review on GitLab.".into(),
             ));
         };
         posts.swap_remove(index);
@@ -218,11 +248,10 @@ impl Note {
             && position.refs.head_sha == comparison.head_commit_id
             && position.new_path.as_ref() == Some(&note.path)
             && line == Some(note.line)
-            && WireInstant::try_from(self.created_at.clone())
-                .ok()
-                .and_then(|created| created.timestamp())
-                .zip(note.updated_at.timestamp())
-                .is_some_and(|(created, written)| created >= written)
+            && note
+                .old_path
+                .as_ref()
+                .is_none_or(|old_path| position.old_path.as_ref() == Some(old_path))
     }
 
     fn into_comment(self) -> Result<ReviewThreadComment, HostingError> {

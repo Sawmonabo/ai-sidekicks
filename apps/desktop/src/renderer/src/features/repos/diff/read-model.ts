@@ -51,6 +51,7 @@ export function diffModelFromRead(
     ...comparedStates,
     headCommitId: response.headCommitId,
     requestUrl: response.requestUrl,
+    requestBaseCommitId: response.requestBaseCommitId,
     baseCommitId: response.baseCommitId,
     commits: response.commits,
     files: response.files.map((file) => ({

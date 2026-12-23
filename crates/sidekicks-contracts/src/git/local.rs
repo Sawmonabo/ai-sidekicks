@@ -458,6 +458,14 @@ pub struct GitDiffReadResponse {
     )]
     #[schemars(with = "GitObjectId")]
     pub head_commit_id: Option<GitObjectId>,
+    /// The host's base before resolving the merge base or selecting one commit.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "GitObjectId")]
+    pub request_base_commit_id: Option<GitObjectId>,
     /// The address of the change request whose patch was read.
     #[serde(
         default,

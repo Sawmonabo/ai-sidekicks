@@ -125,6 +125,7 @@ export interface DiffModel {
   /** The reviewed tip and address stay with the patch through host updates. */
   readonly headCommitId?: GitDiffReadResponse["headCommitId"];
   readonly requestUrl?: GitDiffReadResponse["requestUrl"];
+  readonly requestBaseCommitId?: GitDiffReadResponse["requestBaseCommitId"];
   readonly baseCommitId?: DiffCommit["commitId"] | undefined;
   readonly commits?: readonly DiffCommit[] | undefined;
   readonly baseRef: string;

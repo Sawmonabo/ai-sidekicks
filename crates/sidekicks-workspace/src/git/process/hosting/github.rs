@@ -3,12 +3,12 @@
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestMergeability, ChangeRequestReview,
-    ChangeRequestReviewDecision, ChangeRequestState, ChangeRequestSummary, DiffSide, ReviewThread,
-    ReviewThreadComment, ReviewThreadState, ReviewerVerdict,
+    ChangeRequestReviewDecision, ChangeRequestState, ChangeRequestSummary, DiffSide, ReviewContext,
+    ReviewThread, ReviewThreadComment, ReviewThreadState, ReviewerVerdict,
 };
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -17,6 +17,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
+use super::api::graph;
 use super::requests::Reviewer as Candidate;
 use super::{GitHosting, HostingError};
 
@@ -68,10 +69,17 @@ struct Detail {
     viewer_did_author: bool,
     body: String,
     head_ref_oid: GitObjectId,
+    base_ref_name: NonEmptyText,
+    base_ref_oid: GitObjectId,
     latest_reviews: Connection<Review>,
     review_requests: Connection<Asked>,
     review_threads: Connection<Thread>,
     status_check_rollup: Option<checks::Rollup>,
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: HostHandle,
 }
 
 #[derive(Deserialize)]
@@ -286,12 +294,13 @@ impl PullRequest {
         #[derive(Deserialize)]
         struct ResultData {
             node: Detail,
+            viewer: Id,
         }
         let thread_fields =
             format!("{THREADS} comments(first:20) {{ nodes {{ {COMMENTS} }} {PAGE} }}");
         let query = format!(
-            "query($id:ID!) {{ node(id:$id) {{ ... on PullRequest {{
-            author {{ login }} viewerDidAuthor body headRefOid
+            "query($id:ID!) {{ viewer {{ id }} node(id:$id) {{ ... on PullRequest {{
+            author {{ login }} viewerDidAuthor body headRefOid baseRefName baseRefOid
             latestReviews(first:100) {{ nodes {{ {REVIEWS} }} {PAGE} }}
             reviewRequests(first:100) {{ nodes {{ {REQUESTS} }} {PAGE} }}
             reviewThreads(first:50) {{ nodes {{ {thread_fields} }} {PAGE} }}
@@ -299,7 +308,7 @@ impl PullRequest {
         }} }} }}",
             checks::rollup()
         );
-        let ResultData { node } = graph(host, &query, json!({"id": self.id})).await?;
+        let ResultData { node, viewer } = graph(host, &query, json!({"id": self.id})).await?;
         let reviews = node
             .latest_reviews
             .all(host, &self.id, "PullRequest", "latestReviews", REVIEWS)
@@ -335,6 +344,12 @@ impl PullRequest {
             .into_iter()
             .map(checks::Check::into_wire)
             .collect();
+        let review_context = ReviewContext {
+            request_id: self.id.clone(),
+            viewer_id: viewer.id,
+            base_branch: node.base_ref_name,
+            base_commit_id: Some(node.base_ref_oid),
+        };
         let summary = self.summary()?;
         Ok(ChangeRequestDetail {
             number: summary.number,
@@ -345,6 +360,7 @@ impl PullRequest {
             review_decision: summary.review_decision,
             author: author_name(node.author),
             viewer_is_author: node.viewer_did_author,
+            review_context,
             description: NonEmptyText::new(node.body),
             head_commit_id: node.head_ref_oid,
             reviews,
@@ -469,18 +485,4 @@ fn project<'a>(host: &'a GitHosting<'_>) -> Result<(&'a str, &'a str), HostingEr
         .1
         .split_once('/')
         .ok_or(HostingError::NotAvailable)
-}
-
-async fn graph<T: DeserializeOwned>(
-    host: &GitHosting<'_>,
-    query: &str,
-    variables: Value,
-) -> Result<T, HostingError> {
-    #[derive(Deserialize)]
-    struct Response<T> {
-        data: T,
-    }
-    let input = json!({"query":query, "variables":variables});
-    let result: Response<T> = host.api("POST", "graphql", Some(&input)).await?;
-    Ok(result.data)
 }

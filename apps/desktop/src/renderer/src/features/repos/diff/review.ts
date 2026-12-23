@@ -36,7 +36,7 @@ export interface HostedReview extends ReviewSession {
 /** The request and tip the reviewer saw when the form opened. */
 export type ReviewTarget = Pick<
   GitReviewSubmitRequest,
-  "changeRequestNumber" | "requestUrl" | "headCommitId"
+  "changeRequestNumber" | "requestUrl" | "headCommitId" | "reviewContext"
 >;
 
 /** The facts at an editable checkout diff. Workflow and conversation comparisons omit these. */

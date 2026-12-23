@@ -4,10 +4,10 @@
 use crate::git::hosting::{
     ChangeRequestFrame, GitChangeRequestSubscribeRequest, GitCheckLogReadRequest,
     GitCheckLogReadResponse, GitHostAddRequest, GitHostAddResponse, GitHostListResponse,
-    GitHostRemoveRequest, GitHostRemoveResponse, GitLabelListResponse, GitReviewSubmitRequest,
-    GitReviewSubmitResponse, GitReviewThreadReplyRequest, GitReviewThreadReplyResponse,
-    GitReviewThreadResolveRequest, GitReviewThreadResolveResponse, GitReviewerListRequest,
-    GitReviewerListResponse, GitSessionRequest,
+    GitHostRemoveRequest, GitHostRemoveResponse, GitLabelListResponse, GitReviewRecoverRequest,
+    GitReviewSubmitRequest, GitReviewSubmitResponse, GitReviewThreadReplyRequest,
+    GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, GitReviewThreadResolveResponse,
+    GitReviewerListRequest, GitReviewerListResponse, GitSessionRequest,
 };
 use crate::git::local::{
     GitActFrame, GitActionExecuteRequest, GitActionExecuteResponse, GitActionPreviewRequest,
@@ -145,6 +145,13 @@ methods! {
         GitReviewSubmit = mutation "git.review.submit" {
             mutating: true,
             params: GitReviewSubmitRequest,
+            result: GitReviewSubmitResponse,
+            refusals: [SessionNotFound, GitActionUnavailable, GitReadFailed],
+        },
+        /// Checks a pending review or records what the person verified on the host.
+        GitReviewRecover = mutation "git.review.recover" {
+            mutating: true,
+            params: GitReviewRecoverRequest,
             result: GitReviewSubmitResponse,
             refusals: [SessionNotFound, GitActionUnavailable, GitReadFailed],
         },

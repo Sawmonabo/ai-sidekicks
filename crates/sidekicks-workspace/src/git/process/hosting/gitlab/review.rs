@@ -1,7 +1,7 @@
 //! Publish just this submission's drafts. An explicit review decision and publishing notes
 //! are different operations in GitLab, so a refused verdict must not requeue posted notes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use semver::Version;
 use serde::Deserialize;
@@ -9,15 +9,15 @@ use serde_json::json;
 use sidekicks_contracts::git::hosting::{
     GitReviewSubmitRequest, GitReviewSubmitResponse, ReviewNoteFailure, ReviewSubmitVerdict,
 };
-use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::{ReviewNote, ReviewNoteId};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_std::retry::read::read_with_one_retry;
 
-use super::super::{HostDraft, ReviewJournal};
+use super::super::api::graph;
+use super::super::{HostReview, ReviewJournal};
 use super::{
-    GitHosting, HEAD_CHANGED, HostingError, User, discussions, position, read, request_path,
-    reviewers,
+    Approvals, GitHosting, HEAD_CHANGED, HostingError, MergeRequest, User, discussions, handle,
+    position, read, request_path, reviewers,
 };
 
 #[derive(Deserialize)]
@@ -29,15 +29,27 @@ struct Server {
 struct Draft {
     id: u64,
     author_id: u64,
+    note: String,
 }
 
-struct Pending {
+type Selected = (ReviewNoteId, Option<u64>);
+
+#[derive(Deserialize)]
+struct Note {
     id: u64,
-    author: u64,
-    note_id: ReviewNoteId,
 }
 
-/// Submits eligible notes and one verdict. A failure after publication preserves the posted ids.
+#[derive(Deserialize)]
+struct Published {
+    author: User,
+}
+
+#[derive(Deserialize)]
+struct Discussion {
+    notes: Vec<Published>,
+}
+
+/// Submits eligible notes and one verdict. Only a known result retires the receipt.
 pub(in super::super) async fn submit(
     host: &GitHosting<'_>,
     request: &GitReviewSubmitRequest,
@@ -45,156 +57,202 @@ pub(in super::super) async fn submit(
     journal: &impl ReviewJournal,
 ) -> Result<GitReviewSubmitResponse, HostingError> {
     let path = request_path(host, request.change_request_number);
-    let merge_request = read(host, request.change_request_number).await?;
-    if merge_request.sha != request.head_commit_id || merge_request.web_url != request.request_url {
-        return Err(HostingError::Host(HEAD_CHANGED.into()));
+    let (merge_request, viewer) = current(host, request).await?;
+    let mut response = GitReviewSubmitResponse::default();
+    let mut positions =
+        position::prepare(host, &merge_request, notes, &mut response.failures).await;
+    let scoped = !positions.is_empty() && supports_draft_selection(host).await?;
+    let drafts = format!("{path}/draft_notes");
+    let mut selected = Vec::with_capacity(positions.len());
+    if scoped {
+        journal
+            .remember(&HostReview::Preparing {
+                kind: host.kind(),
+                notes: positions.iter().map(|(note, _)| note.note_id).collect(),
+            })
+            .await?;
+        for (note, position) in positions.drain(..) {
+            let input = json!({"note": note.body, "position": position});
+            match host.api::<Draft>("POST", &drafts, Some(&input)).await {
+                Ok(draft) if draft.author_id == viewer && draft.note == note.body.as_str() => {
+                    selected.push((note.note_id, Some(draft.id)));
+                }
+                Ok(_) => return Err(account_changed()),
+                Err(error @ HostingError::Host(_)) => response
+                    .failures
+                    .push(failure(note.note_id, &error.to_string())),
+                Err(error) => return Err(uncertain(&error)),
+            }
+        }
+    } else {
+        // Older hosts can publish unrelated drafts when a requested draft no longer exists.
+        selected.extend(positions.iter().map(|(note, _)| (note.note_id, None)));
     }
-    let mut response = GitReviewSubmitResponse {
-        review_url: None,
-        verdict_failure: None,
-        posted_note_ids: Vec::new(),
-        failures: Vec::new(),
-    };
-    let positions = position::prepare(host, &merge_request, notes, &mut response.failures).await;
-    let has_summary = request.body.is_some();
-    if positions.is_empty() && !has_summary && request.verdict == ReviewSubmitVerdict::Comment {
+    if selected.is_empty()
+        && request.body.is_none()
+        && request.verdict == ReviewSubmitVerdict::Comment
+    {
         if response.failures.is_empty() {
             return Err(HostingError::Host("There are no comments to post.".into()));
         }
         return Ok(response);
     }
 
-    let only_approval =
-        positions.is_empty() && !has_summary && request.verdict == ReviewSubmitVerdict::Approve;
-    let scoped = !only_approval && supports_draft_selection(host).await?;
-    let viewer = if request.verdict == ReviewSubmitVerdict::RequestChanges {
-        if !scoped {
-            return Err(HostingError::Host(
-                "This GitLab host can only request changes by publishing all your pending drafts."
-                    .into(),
-            ));
+    let (after_note, prior_verdict) = tokio::try_join!(
+        latest_note(host, &path, !selected.is_empty() || request.body.is_some()),
+        has_verdict(host, &path, viewer, request.verdict),
+    )?;
+    journal
+        .remember(&HostReview::Gitlab {
+            drafts: selected.clone(),
+            after_note,
+            prior_verdict,
+        })
+        .await?;
+    if scoped && !selected.is_empty() {
+        let pending = pending_drafts(host, &drafts).await?;
+        for &(note_id, draft) in &selected {
+            if !draft
+                .and_then(|id| pending.get(&id))
+                .is_some_and(|row| row.matches(note_id, notes, viewer))
+            {
+                return Err(changed_draft());
+            }
         }
-        Some(host.api::<User>("GET", "user", None).await?)
-    } else {
-        None
-    };
-
-    let drafts = format!("{path}/draft_notes");
-    let mut pending = Vec::with_capacity(positions.len());
-    for (note, position) in positions {
-        let input = json!({"note": note.body, "position": position});
-        match host.api::<Draft>("POST", &drafts, Some(&input)).await {
-            Ok(draft) => pending.push(Pending {
-                id: draft.id,
-                author: draft.author_id,
-                note_id: note.note_id,
-            }),
-            Err(error) => response
-                .failures
-                .push(failure(note.note_id, &error.to_string())),
+        current(host, request).await?;
+        let ids: Vec<_> = selected.iter().filter_map(|(_, id)| *id).collect();
+        let mut input = json!({"ids": ids});
+        if let Some(body) = &request.body {
+            input["note"] = json!(body);
         }
-    }
-
-    if !pending.is_empty() {
-        let receipts: Vec<_> = pending
-            .iter()
-            .map(|draft| {
-                (
-                    draft.note_id,
-                    HostDraft::Gitlab {
-                        id: draft.id,
-                        author: draft.author,
-                    },
-                )
-            })
-            .collect();
-        journal.remember(&receipts).await?;
-        let current = read(host, request.change_request_number).await?;
-        if current.sha != request.head_commit_id || current.web_url != request.request_url {
-            let unconfirmed = pending
-                .iter()
-                .map(|draft| (draft.note_id, HEAD_CHANGED.to_owned()))
-                .collect();
-            confirm(
-                host,
-                &path,
-                &pending,
-                notes,
-                journal,
-                unconfirmed,
-                &mut response,
-            )
-            .await?;
-            response.verdict_failure = Some(reason(HEAD_CHANGED));
-            return Ok(response);
+        // Sending "reviewed" here would clear a previous request for changes.
+        let published = host
+            .api_empty("POST", &format!("{drafts}/bulk_publish"), Some(&input))
+            .await;
+        if let Err(error) = &published {
+            if !matches!(error, HostingError::Host(_)) {
+                return Err(uncertain(error));
+            }
+            response.verdict_failure = Some(reason(&error.to_string()));
         }
-    }
-    let mut unconfirmed = HashMap::new();
-    let publication = if pending.is_empty() && !has_summary && viewer.is_none() {
-        Ok(())
-    } else if scoped {
-        let result = publish_review(host, &drafts, request, &pending).await;
-        if let Err(error) = &result {
-            unconfirmed.extend(
-                pending
-                    .iter()
-                    .map(|draft| (draft.note_id, error.to_string())),
-            );
-        }
-        result
-    } else {
-        publish_individually(
+        response.summary_posted = published.is_ok() && request.body.is_some();
+        confirm_drafts(
             host,
             &path,
-            &pending,
-            request.body.as_ref(),
-            &mut unconfirmed,
-        )
-        .await
-    };
-    if !pending.is_empty() {
-        confirm(
-            host,
-            &path,
-            &pending,
+            &selected,
             notes,
-            journal,
-            unconfirmed,
+            viewer,
+            after_note,
             &mut response,
         )
         .await?;
-    }
-    if let Err(error) = publication {
-        if response.posted_note_ids.is_empty() && response.failures.is_empty() {
-            return Err(error);
-        }
-        response.verdict_failure = Some(reason(&error.to_string()));
-        return Ok(response);
-    }
-
-    let verdict = match request.verdict {
-        ReviewSubmitVerdict::Approve => approve(host, &path, &merge_request.sha).await,
-        ReviewSubmitVerdict::RequestChanges => {
-            let viewer = viewer.expect("requesting changes read the signed-in identity");
-            check_changes_requested(host, &path, viewer.id).await
-        }
-        ReviewSubmitVerdict::Comment if !has_summary && response.posted_note_ids.is_empty() => {
-            return Ok(response);
-        }
-        ReviewSubmitVerdict::Comment => Ok(()),
-    };
-    if let Err(error) = verdict {
-        if response.posted_note_ids.is_empty() && !has_summary {
-            if response.failures.is_empty() {
-                return Err(error);
+    } else {
+        current(host, request).await?;
+        for (note, position) in positions {
+            let input = json!({"body": note.body, "position": position});
+            match host
+                .api::<Discussion>("POST", &format!("{path}/discussions"), Some(&input))
+                .await
+            {
+                Ok(post)
+                    if post
+                        .notes
+                        .first()
+                        .is_some_and(|row| row.author.id == viewer) =>
+                {
+                    response.posted_note_ids.push(note.note_id);
+                }
+                Ok(_) => return Err(account_changed()),
+                Err(error @ HostingError::Host(_)) => {
+                    response
+                        .failures
+                        .push(failure(note.note_id, &error.to_string()));
+                }
+                Err(error) => return Err(uncertain(&error)),
             }
-            response.verdict_failure = Some(reason(&error.to_string()));
-            return Ok(response);
         }
-        response.verdict_failure = Some(reason(&error.to_string()));
+        if let Some(body) = &request.body {
+            if !selected.is_empty() {
+                current(host, request).await?;
+            }
+            let input = json!({"body": body});
+            match host
+                .api::<Published>("POST", &format!("{path}/notes"), Some(&input))
+                .await
+            {
+                Ok(post) if post.author.id == viewer => response.summary_posted = true,
+                Ok(_) => return Err(account_changed()),
+                Err(error @ HostingError::Host(_)) => {
+                    response.verdict_failure = Some(reason(&error.to_string()));
+                }
+                Err(error) => return Err(uncertain(&error)),
+            }
+        }
     }
-    response.review_url = Some(merge_request.web_url);
+    if response.summary_posted || !response.posted_note_ids.is_empty() {
+        response.review_url = Some(merge_request.web_url);
+    }
+    if request.verdict != ReviewSubmitVerdict::Comment && response.verdict_failure.is_none() {
+        if !selected.is_empty() || request.body.is_some() {
+            current(host, request).await?;
+        }
+        match decide(host, request, &path, viewer).await {
+            Ok(()) => {
+                if request.verdict == ReviewSubmitVerdict::RequestChanges {
+                    current(host, request).await?;
+                    if !has_verdict(host, &path, viewer, request.verdict).await? {
+                        return Err(HostingError::Host(
+                            "GitLab couldn't confirm the request for changes.".into(),
+                        ));
+                    }
+                }
+                response.review_url = Some(request.request_url.clone());
+            }
+            Err(error @ HostingError::Host(_)) => {
+                response.verdict_failure = Some(reason(&error.to_string()));
+            }
+            Err(error) => return Err(uncertain(&error)),
+        }
+    }
     Ok(response)
+}
+
+async fn decide(
+    host: &GitHosting<'_>,
+    request: &GitReviewSubmitRequest,
+    path: &str,
+    viewer: u64,
+) -> Result<(), HostingError> {
+    if request.verdict == ReviewSubmitVerdict::Approve {
+        let input = json!({"sha": request.head_commit_id});
+        let result: Approvals = host
+            .api("POST", &format!("{path}/approve"), Some(&input))
+            .await?;
+        if !result.includes(viewer) {
+            return Err(HostingError::Refused);
+        }
+        return Ok(());
+    }
+    // Unlike bulk_publish, the dedicated mutation cannot downgrade the decision to a comment.
+    #[derive(Deserialize)]
+    struct Data {
+        result: Decision,
+    }
+    #[derive(Deserialize)]
+    struct Decision {
+        errors: Vec<String>,
+    }
+    let query = "mutation($input: MergeRequestRequestChangesInput!) {
+        result: mergeRequestRequestChanges(input: $input) { errors }
+    }";
+    let input = json!({"input": {
+        "projectPath": host.address().1, "iid": request.change_request_number.get().to_string(),
+    }});
+    let result: Data = graph(host, query, input).await?;
+    if !result.result.errors.is_empty() {
+        return Err(HostingError::Host(result.result.errors.join(" ")));
+    }
+    Ok(())
 }
 
 async fn supports_draft_selection(host: &GitHosting<'_>) -> Result<bool, HostingError> {
@@ -209,173 +267,195 @@ async fn supports_draft_selection(host: &GitHosting<'_>) -> Result<bool, Hosting
     Ok(version >= Version::new(19, 7, 0))
 }
 
-async fn publish_review(
+async fn current(
     host: &GitHosting<'_>,
-    path: &str,
     request: &GitReviewSubmitRequest,
-    pending: &[Pending],
-) -> Result<(), HostingError> {
-    let ids: Vec<_> = pending.iter().map(|draft| draft.id).collect();
-    let mut input = json!({"ids": ids});
-    if let Some(body) = &request.body {
-        input["note"] = json!(body);
+) -> Result<(MergeRequest, u64), HostingError> {
+    let (merge, viewer) = tokio::try_join!(
+        read(host, request.change_request_number),
+        host.api::<User>("GET", "user", None),
+    )?;
+    if handle(viewer.id) != request.review_context.viewer_id {
+        return Err(account_changed());
     }
-    // A "reviewed" state would clear a previous request for changes on a plain comment.
-    if request.verdict == ReviewSubmitVerdict::RequestChanges {
-        input["reviewer_state"] = json!("requested_changes");
+    if merge.state != "opened"
+        || merge.web_url != request.request_url
+        || merge.sha != request.head_commit_id
+        || merge.context(viewer.id) != request.review_context
+        || merge
+            .diff_refs
+            .as_ref()
+            .is_some_and(|refs| refs.head_sha != merge.sha)
+    {
+        return Err(HostingError::Host(HEAD_CHANGED.into()));
     }
-    host.api_empty("POST", &format!("{path}/bulk_publish"), Some(&input))
-        .await
+    Ok((merge, viewer.id))
 }
 
-async fn publish_individually(
+async fn latest_note(host: &GitHosting<'_>, path: &str, needed: bool) -> Result<u64, HostingError> {
+    if !needed {
+        return Ok(0);
+    }
+    let endpoint = format!("{path}/notes?order_by=created_at&sort=desc&per_page=1");
+    let notes: Vec<Note> = host.api("GET", &endpoint, None).await?;
+    Ok(notes.first().map_or(0, |note| note.id))
+}
+
+impl Approvals {
+    fn includes(&self, viewer: u64) -> bool {
+        self.approved_by.iter().any(|entry| entry.user.id == viewer)
+    }
+}
+
+async fn has_verdict(
     host: &GitHosting<'_>,
     path: &str,
-    pending: &[Pending],
-    summary: Option<&NonEmptyText>,
-    unconfirmed: &mut HashMap<ReviewNoteId, String>,
-) -> Result<(), HostingError> {
-    let drafts = format!("{path}/draft_notes");
-    for draft in pending {
-        let publish = format!("{drafts}/{}/publish", draft.id);
-        // Older servers can delete a draft without creating its discussion, even on a 204.
-        let detail = host.api_empty("PUT", &publish, None).await.map_or_else(
-            |error| error.to_string(),
-            |()| "GitLab left this note unpublished.".to_owned(),
-        );
-        unconfirmed.insert(draft.note_id, detail);
-    }
-    if let Some(body) = summary {
-        host.api_empty(
-            "POST",
-            &format!("{path}/notes"),
-            Some(&json!({"body": body})),
+    viewer: u64,
+    verdict: ReviewSubmitVerdict,
+) -> Result<bool, HostingError> {
+    match verdict {
+        ReviewSubmitVerdict::Comment => Ok(false),
+        ReviewSubmitVerdict::Approve => {
+            let endpoint = format!("{path}/approvals");
+            let approvals: Approvals = host.api("GET", &endpoint, None).await?;
+            Ok(approvals.includes(viewer))
+        }
+        ReviewSubmitVerdict::RequestChanges => Ok(read_with_one_retry(
+            || reviewers(host, path),
+            HostingError::is_retryable,
         )
-        .await?;
+        .await?
+        .iter()
+        .any(|row| row.user.id == viewer && row.state == "requested_changes")),
     }
-    Ok(())
 }
 
-/// Checks only the previous attempt, including partial publication on older servers.
+/// Recovery never submits a new decision. A preexisting state or a different tip cannot prove
+/// that GitLab accepted the previous submission.
 pub(in super::super) async fn reconcile(
     host: &GitHosting<'_>,
     request: &GitReviewSubmitRequest,
     notes: &[ReviewNote],
-    journal: &impl ReviewJournal,
-    response: &mut GitReviewSubmitResponse,
-) -> Result<(), HostingError> {
+    drafts: &[Selected],
+    after_note: u64,
+    prior_verdict: bool,
+) -> Result<GitReviewSubmitResponse, HostingError> {
     let path = request_path(host, request.change_request_number);
-    let mut pending = Vec::new();
-    let mut unconfirmed = HashMap::new();
-    for (note_id, draft) in journal.pending() {
-        let HostDraft::Gitlab { id, author } = *draft else {
-            return Err(HostingError::Refused);
-        };
-        pending.push(Pending {
-            id,
-            author,
-            note_id: *note_id,
-        });
-        unconfirmed.insert(*note_id, "GitLab did not publish this draft.".into());
+    let (_, viewer) = current(host, request).await?;
+    let mut response = GitReviewSubmitResponse::default();
+    if request.verdict != ReviewSubmitVerdict::Comment {
+        if prior_verdict || !has_verdict(host, &path, viewer, request.verdict).await? {
+            return Err(HostingError::Host(
+                "GitLab couldn't confirm the verdict. Check the merge request.".into(),
+            ));
+        }
+        response.review_url = Some(request.request_url.clone());
     }
-    confirm(host, &path, &pending, notes, journal, unconfirmed, response).await
+    if let Some(body) = &request.body {
+        discussions::confirm_summary(host, &path, viewer, body, after_note).await?;
+        response.summary_posted = true;
+    }
+    confirm_drafts(
+        host,
+        &path,
+        drafts,
+        notes,
+        viewer,
+        after_note,
+        &mut response,
+    )
+    .await?;
+    if response.summary_posted || !response.posted_note_ids.is_empty() {
+        response.review_url = Some(request.request_url.clone());
+    }
+    Ok(response)
 }
 
-// A failed summary can follow successful notes. Even a 204 can leave invalid drafts pending.
-async fn confirm(
+async fn confirm_drafts(
     host: &GitHosting<'_>,
     path: &str,
-    pending: &[Pending],
+    selected: &[Selected],
     notes: &[ReviewNote],
-    journal: &impl ReviewJournal,
-    mut unconfirmed: HashMap<ReviewNoteId, String>,
+    viewer: u64,
+    after_note: u64,
     response: &mut GitReviewSubmitResponse,
 ) -> Result<(), HostingError> {
-    let drafts = format!("{path}/draft_notes");
-    let viewer: User = host.api("GET", "user", None).await?;
-    if pending.iter().any(|draft| draft.author != viewer.id) {
-        return Err(HostingError::Host(
-            "Check the review with the GitLab account that submitted it.".into(),
-        ));
+    if selected.is_empty() {
+        return Ok(());
     }
-    let remaining: HashSet<_> = read_with_one_retry(
-        || host.api_pages::<Draft>(&drafts),
-        HostingError::is_retryable,
-    )
-    .await
-    .map_err(|error| {
-        HostingError::Host(format!(
-            "Couldn't confirm which comments posted. Submit again to check GitLab. {error}"
-        ))
-    })?
-    .into_iter()
-    .map(|draft| draft.id)
-    .collect();
-    let mut uncertain = Vec::new();
+    let drafts = format!("{path}/draft_notes");
+    let remaining: HashMap<_, _> = if selected.iter().any(|(_, id)| id.is_some()) {
+        pending_drafts(host, &drafts).await?
+    } else {
+        HashMap::new()
+    };
     let mut unpublished = Vec::new();
-    for draft in pending {
-        if remaining.contains(&draft.id) {
-            unpublished.push(draft);
-        } else if unconfirmed.contains_key(&draft.note_id) {
-            uncertain.push(draft.note_id);
+    for &(note_id, draft) in selected {
+        if let Some(draft) = draft.and_then(|id| remaining.get(&id)) {
+            if !draft.matches(note_id, notes, viewer) {
+                return Err(changed_draft());
+            }
+            unpublished.push((note_id, draft.id));
         } else {
-            response.posted_note_ids.push(draft.note_id);
+            response.posted_note_ids.push(note_id);
         }
     }
-    if !uncertain.is_empty() {
-        discussions::confirm_posts(host, path, viewer.id, notes, &uncertain).await?;
-        response.posted_note_ids.extend(uncertain);
+    if !response.posted_note_ids.is_empty() {
+        discussions::confirm_posts(
+            host,
+            path,
+            viewer,
+            notes,
+            &response.posted_note_ids,
+            after_note,
+        )
+        .await?;
     }
-    // A deletion that races publication must not release the held note for a second post.
-    for draft in unpublished {
-        let result = host
-            .api_empty("DELETE", &format!("{drafts}/{}", draft.id), None)
-            .await;
-        let detail = unconfirmed
-            .remove(&draft.note_id)
-            .unwrap_or_else(|| "GitLab left this note unpublished.".into());
-        let detail = match result {
-            Ok(()) => {
-                journal.release(&[draft.note_id]).await?;
-                detail
-            }
-            Err(error) => format!("{detail} Couldn't confirm draft removal. {error}"),
-        };
-        response.failures.push(failure(draft.note_id, &detail));
+    for (note_id, draft) in unpublished {
+        // A raced deletion cannot safely release the held note for another submission.
+        host.api_empty("DELETE", &format!("{drafts}/{draft}"), None)
+            .await?;
+        response
+            .failures
+            .push(failure(note_id, "GitLab left this note unpublished."));
     }
     Ok(())
 }
 
-async fn approve(
+async fn pending_drafts(
     host: &GitHosting<'_>,
     path: &str,
-    head: &GitObjectId,
-) -> Result<(), HostingError> {
-    host.api_empty(
-        "POST",
-        &format!("{path}/approve"),
-        Some(&json!({"sha": head})),
+) -> Result<HashMap<u64, Draft>, HostingError> {
+    Ok(
+        read_with_one_retry(|| host.api_pages::<Draft>(path), HostingError::is_retryable)
+            .await?
+            .into_iter()
+            .map(|draft| (draft.id, draft))
+            .collect(),
     )
-    .await
 }
 
-async fn check_changes_requested(
-    host: &GitHosting<'_>,
-    path: &str,
-    viewer: u64,
-) -> Result<(), HostingError> {
-    // GitLab records a comment instead if this reviewer cannot block the merge.
-    if read_with_one_retry(|| reviewers(host, path), HostingError::is_retryable)
-        .await?
-        .iter()
-        .any(|reviewer| reviewer.user.id == viewer && reviewer.state == "requested_changes")
-    {
-        Ok(())
-    } else {
-        Err(HostingError::Host(
-            "GitLab did not record a request for changes.".into(),
-        ))
+impl Draft {
+    fn matches(&self, id: ReviewNoteId, notes: &[ReviewNote], viewer: u64) -> bool {
+        self.author_id == viewer
+            && notes
+                .iter()
+                .any(|note| note.note_id == id && note.body.as_str() == self.note)
     }
+}
+
+fn changed_draft() -> HostingError {
+    HostingError::Host("A pending draft changed. Check GitLab.".into())
+}
+
+fn account_changed() -> HostingError {
+    HostingError::Host("Check the review with the GitLab account that submitted it.".into())
+}
+
+fn uncertain(error: &HostingError) -> HostingError {
+    HostingError::Host(format!(
+        "Couldn't confirm publication. Check the previous review. {error}"
+    ))
 }
 
 /// Associates the host's refusal with the held note that can be retried.

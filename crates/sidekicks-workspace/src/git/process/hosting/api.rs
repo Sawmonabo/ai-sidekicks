@@ -3,11 +3,27 @@
 
 use std::time::{Duration, SystemTime};
 
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sidekicks_contracts::git::hosting::GitHostKind;
 
 use super::{GitHosting, HostingError, Output, Request};
+
+/// Sends a GraphQL operation through this repository's signed-in CLI.
+pub(super) async fn graph<T: DeserializeOwned>(
+    host: &GitHosting<'_>,
+    query: &str,
+    variables: Value,
+) -> Result<T, HostingError> {
+    #[derive(Deserialize)]
+    struct Response<T> {
+        data: T,
+    }
+    let input = json!({"query":query, "variables":variables});
+    let result: Response<T> = host.api("POST", "graphql", Some(&input)).await?;
+    Ok(result.data)
+}
 
 struct Page {
     body: String,

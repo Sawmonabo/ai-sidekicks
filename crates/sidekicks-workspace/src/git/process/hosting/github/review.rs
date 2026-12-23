@@ -1,7 +1,7 @@
 //! Stage comments on a new pending review owned by this submission. A rejected comment stays
 //! held. A retry checks the same review before publishing anything else.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,17 +17,12 @@ use sidekicks_contracts::review_note::{
 };
 use sidekicks_contracts::wire::text::NonEmptyText;
 
-use super::super::{HostDraft, ReviewJournal};
-use super::{Connection, GitHosting, HostingError, graph, project};
+use super::super::{HostReview, ReviewJournal};
+use super::{Connection, GitHosting, HostingError, Id, graph, project};
 
 #[derive(Deserialize)]
 struct Mutation<T> {
     result: T,
-}
-
-#[derive(Deserialize)]
-struct Id {
-    id: HostHandle,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +32,7 @@ struct Pending {
 
 #[derive(Deserialize)]
 struct Submitted {
-    review: Link,
+    review: Review,
 }
 
 #[derive(Deserialize)]
@@ -56,22 +51,19 @@ pub(in super::super) async fn submit(
     #[derive(Deserialize)]
     struct Data {
         repository: Repository,
+        viewer: Id,
     }
     #[derive(Deserialize)]
     struct Repository {
-        pull: Pull,
+        pull: ReviewedPull,
     }
-    #[derive(Deserialize)]
-    struct Pull {
-        id: HostHandle,
-        head: GitObjectId,
-        url: HostingAddress,
-    }
-
     let (owner, name) = project(host)?;
     let query = "query($owner:String!, $name:String!, $number:Int!) {
+        viewer { id }
         repository(owner:$owner, name:$name) {
-            pull:pullRequest(number:$number) { id url head:headRefOid }
+            pull:pullRequest(number:$number) {
+                id state url head:headRefOid base:baseRefOid target:baseRefName
+            }
         }
     }";
     let data: Data = graph(
@@ -83,7 +75,10 @@ pub(in super::super) async fn submit(
     )
     .await?;
     let pull = data.repository.pull;
-    if pull.head != request.head_commit_id || pull.url != request.request_url {
+    if data.viewer.id != request.review_context.viewer_id {
+        return Err(account_changed());
+    }
+    if !pull.matches(request) {
         return Err(HostingError::Host("Pull request moved on — reload".into()));
     }
     if notes.is_empty() && request.body.is_none() && request.verdict == ReviewSubmitVerdict::Comment
@@ -102,45 +97,62 @@ pub(in super::super) async fn submit(
     )
     .await?;
     let id = pending.result.review.id;
+    if !notes.is_empty() {
+        journal
+            .remember(&HostReview::Preparing {
+                kind: host.kind(),
+                notes: notes.iter().map(|note| note.note_id).collect(),
+            })
+            .await?;
+    }
     let (drafts, failures) = stage(host, notes, &id, &pull.head).await?;
     let mut response = GitReviewSubmitResponse {
+        summary_posted: false,
         review_url: None,
         posted_note_ids: Vec::new(),
         failures,
         verdict_failure: None,
     };
-    journal.remember(&drafts).await?;
-    let review = inspect(host, request, &id, &drafts).await?;
+    journal
+        .remember(&HostReview::Github {
+            review: id.clone(),
+            comments: drafts.clone(),
+        })
+        .await?;
+    let review = inspect(host, request, &id, &drafts, notes).await?;
     if review.state != "PENDING" {
         return Err(HostingError::Refused);
     }
-    if review.pull.head != request.head_commit_id {
-        discard(host, journal, &id, &drafts).await?;
-        return Err(HostingError::Host("Pull request moved on — reload".into()));
+    if !review.pull.matches(request) {
+        discard(host, &id).await?;
+        response.verdict_failure = NonEmptyText::new("Pull request moved on — reload".into());
+        return Ok(response);
     }
     if drafts.is_empty()
         && request.body.is_none()
         && request.verdict == ReviewSubmitVerdict::Comment
     {
-        discard(host, journal, &id, &drafts).await?;
+        discard(host, &id).await?;
         return Ok(response);
     }
-    match publish(host, request, &id).await {
-        Ok(url) => response.review_url = Some(url),
+    let submitted = match publish(host, request, &id).await {
+        Ok(review) => review,
         Err(error) => {
-            let review = inspect(host, request, &id, &drafts).await?;
+            let review = inspect(host, request, &id, &drafts, notes).await?;
             if review.state == "PENDING" {
-                discard(host, journal, &id, &drafts).await?;
-                return Err(error);
+                discard(host, &id).await?;
+                response.verdict_failure =
+                    Some(NonEmptyText::new(error.to_string()).ok_or(HostingError::Refused)?);
+                return Ok(response);
             }
-            response.review_url = Some(review.url);
+            review
         }
-    }
-    response.posted_note_ids = drafts.iter().map(|(note, _)| *note).collect();
+    };
+    submitted.confirm(request, &id, &drafts, &mut response)?;
     Ok(response)
 }
 
-type Drafts = Vec<(ReviewNoteId, HostDraft)>;
+type Drafts = Vec<(ReviewNoteId, HostHandle)>;
 
 async fn stage(
     host: &GitHosting<'_>,
@@ -183,13 +195,7 @@ async fn stage(
         match graph::<Mutation<Added>>(host, add, json!({"input":input})).await {
             Ok(data) => {
                 let [comment] = data.result.thread.comments.nodes;
-                drafts.push((
-                    note.note_id,
-                    HostDraft::Github {
-                        review: id.clone(),
-                        comment: comment.id,
-                    },
-                ));
+                drafts.push((note.note_id, comment.id));
             }
             Err(HostingError::Host(reason)) => {
                 failures.push(ReviewNoteFailure {
@@ -206,64 +212,158 @@ async fn stage(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Review {
+    id: HostHandle,
     state: String,
+    body: String,
+    commit: Option<Commit>,
     viewer_did_author: bool,
     url: HostingAddress,
     pull: ReviewedPull,
 }
 
 #[derive(Deserialize)]
+struct Commit {
+    oid: GitObjectId,
+}
+
+#[derive(Deserialize)]
 struct ReviewedPull {
+    id: HostHandle,
+    state: String,
     head: GitObjectId,
+    base: GitObjectId,
+    target: NonEmptyText,
     url: HostingAddress,
 }
+
+impl ReviewedPull {
+    fn matches(&self, request: &GitReviewSubmitRequest) -> bool {
+        self.id == request.review_context.request_id
+            && self.url == request.request_url
+            && self.head == request.head_commit_id
+            && self.target == request.review_context.base_branch
+            && Some(&self.base) == request.review_context.base_commit_id.as_ref()
+            && self.state == "OPEN"
+    }
+}
+
+impl Review {
+    fn check_identity(
+        &self,
+        request: &GitReviewSubmitRequest,
+        id: &HostHandle,
+    ) -> Result<(), HostingError> {
+        if !self.viewer_did_author {
+            return Err(account_changed());
+        }
+        if &self.id != id
+            || self.pull.id != request.review_context.request_id
+            || self.pull.url != request.request_url
+            || self.commit.as_ref().map(|commit| &commit.oid) != Some(&request.head_commit_id)
+        {
+            return Err(HostingError::Host(
+                "The review belongs to a different request or commit. Check GitHub.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn confirm(
+        self,
+        request: &GitReviewSubmitRequest,
+        id: &HostHandle,
+        drafts: &[(ReviewNoteId, HostHandle)],
+        response: &mut GitReviewSubmitResponse,
+    ) -> Result<(), HostingError> {
+        self.check_identity(request, id)?;
+        if request.verdict == ReviewSubmitVerdict::Approve && !self.pull.matches(request) {
+            return Err(HostingError::Host(
+                "The pull request changed during submission. Check the approval on GitHub.".into(),
+            ));
+        }
+        let expected = match request.verdict {
+            ReviewSubmitVerdict::Approve => "APPROVED",
+            ReviewSubmitVerdict::Comment => "COMMENTED",
+            ReviewSubmitVerdict::RequestChanges => "CHANGES_REQUESTED",
+        };
+        if self.state != expected
+            || request
+                .body
+                .as_ref()
+                .is_some_and(|body| self.body != body.as_str())
+        {
+            return Err(HostingError::Host(
+                "The published review differs from your submission. Check GitHub.".into(),
+            ));
+        }
+        response.review_url = Some(self.url);
+        response.summary_posted = request.body.is_some();
+        response.posted_note_ids = drafts.iter().map(|(note, _)| *note).collect();
+        Ok(())
+    }
+}
+
+fn account_changed() -> HostingError {
+    HostingError::Host("The GitHub account changed. Check the account and reload.".into())
+}
+
+const REVIEW: &str = "id state body viewerDidAuthor url commit { oid }
+    pull:pullRequest { id state url head:headRefOid base:baseRefOid target:baseRefName }";
 
 // Comments added in a browser while staging must not go out with this review.
 async fn inspect(
     host: &GitHosting<'_>,
     request: &GitReviewSubmitRequest,
     id: &HostHandle,
-    drafts: &[(ReviewNoteId, HostDraft)],
+    drafts: &[(ReviewNoteId, HostHandle)],
+    notes: &[ReviewNote],
 ) -> Result<Review, HostingError> {
     #[derive(Deserialize)]
     struct Data {
+        viewer: Id,
         node: ReviewWithComments,
     }
     #[derive(Deserialize)]
     struct ReviewWithComments {
         #[serde(flatten)]
         review: Review,
-        comments: Connection<Id>,
+        comments: Connection<Comment>,
     }
-    let query = "query($id:ID!) {
-        node(id:$id) { ... on PullRequestReview {
-            state viewerDidAuthor url pull:pullRequest { url head:headRefOid }
-            comments(first:100) { nodes { id } pageInfo { hasNextPage endCursor } }
-        } }
-    }";
-    let data: Data = graph(host, query, json!({"id": id})).await?;
+    #[derive(Deserialize)]
+    struct Comment {
+        id: HostHandle,
+        body: String,
+    }
+    let query = format!(
+        "query($id:ID!) {{
+        viewer {{ id }}
+        node(id:$id) {{ ... on PullRequestReview {{
+            {REVIEW}
+            comments(first:100) {{ nodes {{ id body }} pageInfo {{ hasNextPage endCursor }} }}
+        }} }}
+    }}"
+    );
+    let data: Data = graph(host, &query, json!({"id": id})).await?;
+    if data.viewer.id != request.review_context.viewer_id {
+        return Err(account_changed());
+    }
     let review = data.node.review;
-    if review.pull.url != request.request_url
-        || !review.viewer_did_author
-        || !matches!(
-            review.state.as_str(),
-            "PENDING" | "COMMENTED" | "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
-        )
-    {
-        return Err(HostingError::Refused);
-    }
-    let comments: HashSet<_> = data
+    review.check_identity(request, id)?;
+    let comments: HashMap<_, _> = data
         .node
         .comments
-        .all(host, id, "PullRequestReview", "comments", "id")
+        .all(host, id, "PullRequestReview", "comments", "id body")
         .await?
         .into_iter()
-        .map(|row| row.id)
+        .map(|row| (row.id, row.body))
         .collect();
-    if (review.state == "PENDING" && comments.len() != drafts.len())
-        || !drafts.iter().all(|(_, draft)| {
-            matches!(draft, HostDraft::Github {review, comment}
-            if review == id && comments.contains(comment))
+    let bodies: HashMap<_, _> = notes
+        .iter()
+        .map(|note| (note.note_id, note.body.as_str()))
+        .collect();
+    if (review.state == "PENDING" && (!review.body.is_empty() || comments.len() != drafts.len()))
+        || drafts.iter().any(|(note, comment)| {
+            comments.get(comment).map(String::as_str) != bodies.get(note).copied()
         })
     {
         return Err(HostingError::Host(
@@ -273,67 +373,67 @@ async fn inspect(
     Ok(review)
 }
 
-async fn discard(
-    host: &GitHosting<'_>,
-    journal: &impl ReviewJournal,
-    id: &HostHandle,
-    drafts: &[(ReviewNoteId, HostDraft)],
-) -> Result<(), HostingError> {
+async fn discard(host: &GitHosting<'_>, id: &HostHandle) -> Result<(), HostingError> {
     let discard = "mutation($id:ID!) {
         result:deletePullRequestReview(input:{pullRequestReviewId:$id}) {
             review:pullRequestReview { id }
         }
     }";
     let _: Mutation<Pending> = graph(host, discard, json!({"id":id})).await?;
-    let ids: Vec<_> = drafts.iter().map(|(note, _)| *note).collect();
-    journal.release(&ids).await
+    Ok(())
 }
 
-/// A submitted review confirms its notes even after the daemon lost its response.
+/// A submitted review confirms the original verdict and notes even after a lost reply.
 pub(in super::super) async fn reconcile(
     host: &GitHosting<'_>,
     request: &GitReviewSubmitRequest,
-    journal: &impl ReviewJournal,
-    response: &mut GitReviewSubmitResponse,
-) -> Result<(), HostingError> {
-    let drafts = journal.pending();
-    let Some((_, HostDraft::Github { review: id, .. })) = drafts.first() else {
-        return Err(HostingError::Refused);
+    id: &HostHandle,
+    drafts: &[(ReviewNoteId, HostHandle)],
+    notes: &[ReviewNote],
+) -> Result<GitReviewSubmitResponse, HostingError> {
+    let review = inspect(host, request, id, drafts, notes).await?;
+    let mut response = GitReviewSubmitResponse {
+        summary_posted: false,
+        review_url: None,
+        verdict_failure: None,
+        posted_note_ids: Vec::new(),
+        failures: Vec::new(),
     };
-    let review = inspect(host, request, id, drafts).await?;
     if review.state == "PENDING" {
-        discard(host, journal, id, drafts).await?;
+        discard(host, id).await?;
         response.verdict_failure = NonEmptyText::new(
             "The previous review was not posted. Submit again to send it.".into(),
         );
     } else {
-        response.posted_note_ids = drafts.iter().map(|(note, _)| *note).collect();
+        review.confirm(request, id, drafts, &mut response)?;
     }
-    Ok(())
+    Ok(response)
 }
 
 async fn publish(
     host: &GitHosting<'_>,
     request: &GitReviewSubmitRequest,
     id: &HostHandle,
-) -> Result<HostingAddress, HostingError> {
+) -> Result<Review, HostingError> {
     let event = match request.verdict {
         ReviewSubmitVerdict::Approve => "APPROVE",
         ReviewSubmitVerdict::Comment => "COMMENT",
         ReviewSubmitVerdict::RequestChanges => "REQUEST_CHANGES",
     };
-    let submit = "mutation($input:SubmitPullRequestReviewInput!) {
-        result:submitPullRequestReview(input:$input) { review:pullRequestReview { id url } }
-    }";
+    let submit = format!(
+        "mutation($input:SubmitPullRequestReviewInput!) {{
+        result:submitPullRequestReview(input:$input) {{ review:pullRequestReview {{ {REVIEW} }} }}
+    }}"
+    );
     let submitted: Mutation<Submitted> = graph(
         host,
-        submit,
+        &submit,
         json!({
             "input":{"pullRequestReviewId":id,"event":event,"body":request.body}
         }),
     )
     .await?;
-    Ok(submitted.result.review.url)
+    Ok(submitted.result.review)
 }
 
 fn thread_input(note: &ReviewNote, id: &HostHandle) -> Value {

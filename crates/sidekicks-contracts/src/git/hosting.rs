@@ -15,6 +15,7 @@ use crate::repo::git_reads::GitObjectId;
 use crate::review_note::ReviewNoteId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
@@ -387,6 +388,8 @@ change_request! {
     pub struct ChangeRequestDetail {
         /// The address identifying this request across repository and host switches.
         pub url: HostingAddress,
+        /// The request identity, target and signed-in account at the time of this read.
+        pub review_context: ReviewContext,
         /// The author on the hosting service.
         pub author: NonEmptyText,
         /// Whether the person wrote it.
@@ -559,6 +562,26 @@ pub struct GitLabelListResponse {
     pub labels: Vec<LabelCandidate>,
 }
 
+/// The same head can be reviewed against another base or under another account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewContext {
+    /// The request's permanent host identity.
+    pub request_id: HostHandle,
+    /// The account the hosting tool is using.
+    pub viewer_id: HostHandle,
+    /// The branch the change would merge into.
+    pub base_branch: NonEmptyText,
+    /// The host's comparison base, absent while a new diff is being prepared.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "GitObjectId")]
+    pub base_commit_id: Option<GitObjectId>,
+}
+
 /// `git.review.submit`. The notes are the session's held notes, read from the daemon's own
 /// store, so no note text crosses the wire; `body` is the verdict's one free-standing summary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -573,6 +596,10 @@ pub struct GitReviewSubmitRequest {
     pub request_url: HostingAddress,
     /// The head the reader reviewed. A newer head requires a fresh review.
     pub head_commit_id: GitObjectId,
+    /// The request and account the person saw.
+    pub review_context: ReviewContext,
+    /// Resending this key returns the original result, even after a disconnect.
+    pub client_idempotency_key: ClientUuid,
     /// The verdict.
     pub verdict: ReviewSubmitVerdict,
     /// The summary.
@@ -583,6 +610,49 @@ pub struct GitReviewSubmitRequest {
     )]
     #[schemars(with = "NonEmptyText")]
     pub body: Option<NonEmptyText>,
+}
+
+/// The session keeps this review until its outcome can be confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingReview {
+    /// The submission to check, including the original account and summary.
+    pub request: GitReviewSubmitRequest,
+    /// The hosting service that received the submission.
+    pub host_kind: GitHostKind,
+    /// The held notes that may already have posted.
+    pub note_ids: Vec<ReviewNoteId>,
+}
+
+/// The person checked the host and identified exactly what was published.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewResolution {
+    /// Whether the approval or request for changes was recorded.
+    pub verdict_posted: bool,
+    /// Whether the host posted the summary.
+    pub summary_posted: bool,
+    /// Only these notes will leave the held set.
+    pub posted_note_ids: Vec<ReviewNoteId>,
+}
+
+/// Checks an earlier submission without posting. An explicit resolution needs no host access.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitReviewRecoverRequest {
+    /// The owning session.
+    pub session_id: SessionId,
+    /// The key of the original submission.
+    pub client_idempotency_key: ClientUuid,
+    /// What the person confirmed on the host. Omit to ask the host to check.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ReviewResolution")]
+    pub resolution: Option<ReviewResolution>,
 }
 
 /// A note the host refused to post, and why.
@@ -598,10 +668,14 @@ pub struct ReviewNoteFailure {
 /// The `git.review.submit` result. A review that fails part way says which notes posted and,
 /// for each that did not, the host's reason; notes behind a failure stay held, so a second press
 /// posts only what is still held.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct GitReviewSubmitResponse {
+    /// A summary can post independently of both line notes and the verdict.
+    pub summary_posted: bool,
     /// The review's address.
     #[serde(
         default,
@@ -767,7 +841,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<GitReviewerListResponse>(),
         Definition::read::<LabelCandidate>(),
         Definition::read::<GitLabelListResponse>(),
+        Definition::read::<ReviewContext>(),
         Definition::read::<GitReviewSubmitRequest>(),
+        Definition::read::<PendingReview>(),
+        Definition::read::<ReviewResolution>(),
+        Definition::read::<GitReviewRecoverRequest>(),
         Definition::read::<ReviewNoteFailure>(),
         Definition::read::<GitReviewSubmitResponse>(),
         Definition::read::<GitReviewThreadResolveRequest>(),

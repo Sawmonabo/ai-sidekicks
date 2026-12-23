@@ -16,6 +16,7 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 /** The composer's count and Review's cards always refer to the same held set. */
 export interface HeldReviewNotes {
   readonly notes: readonly ReviewNote[];
+  readonly pendingReviews: ReviewNoteSet["pendingReviews"];
   readonly failed: boolean;
   readonly ready: boolean;
   readonly retry: () => void;
@@ -38,7 +39,13 @@ export function useReviewNotes(
 }
 
 const NOTES = new HeldValueKey<ReviewNotes>();
-const EMPTY: HeldReviewNotes = { notes: [], ready: false, failed: false, retry: () => undefined };
+const EMPTY: HeldReviewNotes = {
+  notes: [],
+  pendingReviews: [],
+  ready: false,
+  failed: false,
+  retry: () => undefined,
+};
 
 function empty(): HeldReviewNotes {
   return EMPTY;
@@ -93,8 +100,8 @@ class ReviewNotes {
           deliver,
           ended,
         ),
-      onFrame: ({ notes }) => {
-        this.#held = { notes, failed: false, ready: true, retry };
+      onFrame: ({ notes, pendingReviews }) => {
+        this.#held = { notes, pendingReviews, failed: false, ready: true, retry };
         this.#changes.emit();
       },
       onReopenRefusal: (refusal) => {

@@ -36,7 +36,7 @@ mod log;
 mod publication;
 mod requests;
 
-pub use publication::{HostDraft, ReviewJournal};
+pub use publication::{HostReview, ReviewJournal};
 pub use requests::SummaryCache;
 
 /// Why the hosting operation could not be completed.
@@ -451,12 +451,37 @@ impl<'repo> GitHosting<'repo> {
         notes: &[ReviewNote],
         journal: &impl ReviewJournal,
     ) -> Result<GitReviewSubmitResponse, HostingError> {
-        if !journal.pending().is_empty() {
-            return publication::reconcile(self, request, notes, journal).await;
-        }
         match self.kind {
             GitHostKind::Github => github::submit(self, request, notes, journal).await,
             GitHostKind::Gitlab => gitlab::submit(self, request, notes, journal).await,
+        }
+    }
+
+    /// Checks a saved review without posting again, including after a branch switch.
+    pub async fn recover(
+        &self,
+        request: &GitReviewSubmitRequest,
+        notes: &[ReviewNote],
+        receipt: &HostReview,
+    ) -> Result<GitReviewSubmitResponse, HostingError> {
+        if self.kind != receipt.kind() {
+            return Err(HostingError::Host(
+                "The hosting service changed. Check the original request.".into(),
+            ));
+        }
+        match receipt {
+            HostReview::Preparing { .. } => Err(HostingError::Host(
+                "Draft creation was interrupted. Check the unfinished review in your browser."
+                    .into(),
+            )),
+            HostReview::Github { review, comments } => {
+                github::reconcile(self, request, review, comments, notes).await
+            }
+            HostReview::Gitlab {
+                drafts,
+                after_note,
+                prior_verdict,
+            } => gitlab::reconcile(self, request, notes, drafts, *after_note, *prior_verdict).await,
         }
     }
 
@@ -545,7 +570,7 @@ impl<'repo> GitHosting<'repo> {
                         commit: refs.head_sha,
                     },
                     base: ComparisonEnd {
-                        name: request.target_branch,
+                        name: request.target_branch.into_string(),
                         commit: refs.base_sha,
                     },
                 }

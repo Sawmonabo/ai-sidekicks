@@ -94,6 +94,21 @@ CREATE TABLE session_staged_attachments (
 CREATE INDEX idx_session_staged_attachments_staging_id
   ON session_staged_attachments(session_id, client_staging_id);
 
+-- A pending receipt owns the selected note ids and the original request until settlement.
+-- Only the request digest and response are retained for an idempotent replay.
+CREATE TABLE session_review_submissions (
+  session_id              TEXT NOT NULL,
+  client_idempotency_key  TEXT NOT NULL,
+  request_digest          TEXT NOT NULL,
+  publication             TEXT,
+  result                  TEXT,
+  PRIMARY KEY (session_id, client_idempotency_key),
+  CHECK ((publication IS NULL) <> (result IS NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX idx_session_review_pending ON session_review_submissions(session_id)
+  WHERE publication IS NOT NULL;
+
 -- Each note is held until it is sent as a steer, posted with a review or
 -- discarded. The client mints its id, so a resent add is one note. Whether its
 -- line is still in that side's file is read from git on each read, never stored.
@@ -113,7 +128,6 @@ CREATE TABLE session_review_notes (
   line                  INTEGER NOT NULL CHECK (line >= 1),
   start_line            INTEGER CHECK (start_line IS NULL OR start_line BETWEEN 1 AND line),
   sent                  INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
-  publication           TEXT,                   -- JSON identifying a host submission to reconcile
   quote                 TEXT NOT NULL,          -- the line's text when the note was added
   body                  TEXT NOT NULL,
   created_at            TEXT NOT NULL,          -- RFC 3339 UTC, ms precision

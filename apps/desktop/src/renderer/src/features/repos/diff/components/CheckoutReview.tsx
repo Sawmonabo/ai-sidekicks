@@ -34,6 +34,7 @@ import { CommitPicker } from "./CommitPicker.js";
 import { ComparisonChanges } from "./ComparisonChanges.js";
 import { HeldNote } from "./HeldNote.js";
 import { HostedRequest } from "./HostedRequest.js";
+import { ReviewRecovery, type RecoveredReview } from "./ReviewRecovery.js";
 import { ReviewSend, SteerWithNotes } from "./ReviewSend.js";
 
 /** The session's pinned comparison, held notes and independently refreshed Git facts. */
@@ -68,7 +69,12 @@ export function CheckoutReview({
   const branch = useBranchContext(bridge, session, sessionId, Boolean(repoMountId));
   const context = branch.state.kind === "loaded" ? branch.state.value : undefined;
   const held = useReviewNotes(session, bridge);
-  const { notes } = held;
+  const { notes, pendingReviews } = held;
+  const { value: recovered, publish: record } = useSubjectScopedState<RecoveredReview | undefined>(
+    session,
+    sessionId,
+    () => undefined,
+  );
   const checkout = useCheckoutDiff(review, branch.change);
   const { select, comparison, state, showNotes } = checkout;
   const diff = state.kind === "loaded" ? state.value : undefined;
@@ -113,12 +119,40 @@ export function CheckoutReview({
     anchor.requestUrl !== diff?.requestUrl;
   const moved =
     request &&
-    (target?.requestUrl !== request.url ||
-      target?.headCommitId !== request.headCommitId ||
+    (target === undefined ||
+      target.requestUrl !== request.url ||
+      target.headCommitId !== request.headCommitId ||
+      target.reviewContext.requestId !== request.reviewContext.requestId ||
+      target.reviewContext.viewerId !== request.reviewContext.viewerId ||
+      target.reviewContext.baseBranch !== request.reviewContext.baseBranch ||
+      target.reviewContext.baseCommitId !== request.reviewContext.baseCommitId ||
       (patch !== undefined &&
         (patch.requestUrl !== request.url ||
           patch.headCommitId !== request.headCommitId ||
+          patch.requestBaseCommitId !== request.reviewContext.baseCommitId ||
+          patch.baseRef !== request.reviewContext.baseBranch ||
           wrongRequest)));
+  const form = (showNotes || showingRequest) && target ? reviewForm(target) : undefined;
+  const { value: draft, publish: revise } = useSubjectScopedState(session, form, () => ({
+    summary: "",
+    revision: "",
+  }));
+  function checked(outcome: RecoveredReview): void {
+    record(outcome);
+    if (form === reviewForm(outcome.request)) {
+      revise({
+        summary: outcome.response.summaryPosted ? "" : (outcome.request.body ?? ""),
+        revision: outcome.request.clientIdempotencyKey,
+      });
+    }
+  }
+  const hasPendingReview = pendingReviews.some(
+    (submission) => submission.request.requestUrl === target?.requestUrl,
+  );
+  const reviewingOlderCommit =
+    sameRequest &&
+    comparison.commitId !== undefined &&
+    comparison.commitId !== request?.headCommitId;
   const ready = sameRequest ? checkout.isCurrent : showNotes;
   const reason = moved
     ? `${words.name} moved on — reload`
@@ -229,6 +263,13 @@ export function CheckoutReview({
         )}
       </div>
       <div className="meridian-review__facts" data-notes={showNotes}>
+        <ReviewRecovery
+          review={review}
+          submissions={pendingReviews}
+          notes={notes}
+          recovered={recovered}
+          record={checked}
+        />
         {moved && <div>{words.name} moved on — reload before submitting a review.</div>}
         {held.failed && (
           <div>
@@ -303,7 +344,9 @@ export function CheckoutReview({
             {notes.map((note) => (
               <HeldNote key={note.noteId} note={note} review={review} jump={checkout.openNote} />
             ))}
-            {held.ready && <SteerWithNotes review={review} notes={notes} />}
+            {held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
+              <SteerWithNotes review={review} notes={notes} />
+            )}
           </>
         ) : (
           showingRequest &&
@@ -319,12 +362,15 @@ export function CheckoutReview({
         )}
         {(showNotes || showingRequest) && hosted?.request.state === "open" && target && (
           <ReviewSend
-            key={`send:${target.requestUrl}`}
+            key={JSON.stringify([sessionId, form, draft.revision])}
+            initialSummary={draft.summary}
+            awaitingConfirmation={hasPendingReview}
             review={hosted}
             notes={notes}
             kind={kind}
             target={target}
             enabled={held.ready && !host.failed && !moved && ready}
+            olderCommit={reviewingOlderCommit}
             posted={() => openRequest(hosted.request.number)}
           />
         )}
@@ -346,7 +392,7 @@ export function CheckoutReview({
       )}
       {repoMountId && (
         <ShipStrip
-          key={repoMountId}
+          key={JSON.stringify([sessionId, repoMountId])}
           bridge={bridge}
           sessionId={sessionId}
           repoMountId={repoMountId}
@@ -358,9 +404,18 @@ export function CheckoutReview({
   );
 }
 
+function reviewForm(target: ReviewTarget): string {
+  return JSON.stringify([
+    target.requestUrl,
+    target.reviewContext.requestId,
+    target.reviewContext.viewerId,
+  ]);
+}
+
 function reviewTarget(request: HostedReview["request"], patch?: DiffModel): ReviewTarget {
   return {
     changeRequestNumber: request.number,
+    reviewContext: request.reviewContext,
     requestUrl: patch?.requestUrl ?? request.url,
     headCommitId: patch?.headCommitId ?? request.headCommitId,
   };

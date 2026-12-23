@@ -19,16 +19,13 @@ use futures::future::BoxFuture;
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use serde_json::json;
-use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::git::hosting::{GitReviewSubmitRequest, ReviewNoteFailure};
-use sidekicks_contracts::git::local::GitSettledPayload;
-use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
+use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::{
-    CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteScope,
-    ReviewNoteSet, ReviewNoteSide, SessionReviewNoteAddRequest, SessionReviewNoteDeleteRequest,
+    CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteSet,
+    ReviewNoteSide, SessionReviewNoteAddRequest, SessionReviewNoteDeleteRequest,
     SessionReviewNoteDeleteResponse, SessionReviewNoteResponse, SessionReviewNoteUpdateRequest,
     WorkingTreeReviewNoteComparison,
 };
@@ -40,7 +37,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
-use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -48,14 +45,10 @@ use sidekicks_store::database::statement::{
     StatementBindings, StatementResult, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    StoredJsonFault, closed_word, optional_safe_int_column, optional_text_column, returned_parsed,
-    safe_int_column, text_column,
+    closed_word, optional_safe_int_column, optional_text_column, returned_parsed, safe_int_column,
+    text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use sidekicks_store::events::session::appender::{
-    SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
-};
-use sidekicks_workspace::git::process::hosting::HostDraft;
 
 use crate::directory::lookups::{
     SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, session_exists, write_while_session_exists,
@@ -65,9 +58,11 @@ use crate::review_note::diff_line::{NoteLocation, NotedLineError, NotedLineReade
 
 mod publication;
 
+pub use publication::{HeldReview, ReviewAttempt};
+
 /// The statements the store's reads prepare on a read connection: the session's notes, one note,
-/// and whether the session has a row.
-pub const REVIEW_NOTE_STORE_STATEMENT_CAPACITY: usize = 3;
+/// pending submissions, a settled receipt and whether the session has a row.
+pub const REVIEW_NOTE_STORE_STATEMENT_CAPACITY: usize = 5;
 
 // The note columns every read takes, in the order `stored_note_of` reads them.
 macro_rules! select_notes {
@@ -75,7 +70,7 @@ macro_rules! select_notes {
         concat!(
             "SELECT note_id, scope, base, head_commit_id, working_tree_blob_id, request_number,
                     path, old_path, side, line, start_line, quote, body, created_at, updated_at,
-                    request_url, publication
+                    request_url
                FROM session_review_notes ",
             $rest
         )
@@ -182,7 +177,6 @@ impl FollowerReadFailure for ReviewNoteStoreError {
 
 /// One stored note, its line not yet looked up.
 struct StoredNote {
-    publication: Option<(HostingAddress, HostDraft)>,
     note_id: ReviewNoteId,
     comparison: ReviewNoteComparison,
     path: FilesystemPath,
@@ -288,17 +282,7 @@ impl SessionReviewNoteStore {
             body,
         } = request;
         let _change = self.changes.acquire(session_id).await;
-        if self
-            .read_note(session_id, note_id)
-            .await?
-            .is_some_and(|note| note.publication.is_some())
-        {
-            return Err(DomainError::new(
-                "Check the previous submission with Submit review before editing this note.",
-                RefusalCode::GitActionUnavailable,
-            )
-            .into());
-        }
+        self.require_editable(session_id, &[note_id]).await?;
         let updated_at = WireInstant::now();
         let change = WriteStatement {
             sql: Cow::Borrowed(UPDATE_BODY_SQL),
@@ -329,7 +313,7 @@ impl SessionReviewNoteStore {
     }
 
     /// Discards the named notes in one write and answers the ids it discarded; an id the session
-    /// does not hold is passed over. Refused `session.notFound` for an unknown session; fails when
+    /// does not hold is passed over. Refuses pending notes and unknown sessions. Fails when
     /// the write is not kept or a discarded id does not read.
     pub async fn delete(
         &self,
@@ -337,6 +321,8 @@ impl SessionReviewNoteStore {
     ) -> Result<SessionReviewNoteDeleteResponse, ReviewNoteStoreError> {
         let session_id = request.session_id;
         let _change = self.changes.acquire(session_id).await;
+        self.require_editable(session_id, request.note_ids.as_slice())
+            .await?;
         let note_ids: Vec<String> = request
             .note_ids
             .as_slice()
@@ -361,60 +347,6 @@ impl SessionReviewNoteStore {
             .map(|row| returned_parsed(row, 0, ReviewNoteId::new))
             .collect::<rusqlite::Result<_>>()?;
         Ok(SessionReviewNoteDeleteResponse { removed_note_ids })
-    }
-
-    /// Reserves this session's drafts until the host answers. Only committed, unstranded notes
-    /// belonging to this request are eligible. Fails if the draft read fails.
-    pub async fn begin_review(
-        &self,
-        request: &GitReviewSubmitRequest,
-    ) -> Result<HeldReview<'_>, ReviewNoteStoreError> {
-        let session_id = request.session_id;
-        let number = request.change_request_number;
-        let hold = self.changes.acquire(session_id).await;
-        let mut pending = Vec::new();
-        let mut held = Vec::new();
-        let stored = self.stored_notes(session_id).await?;
-        let mut eligible = Vec::new();
-        for mut note in stored {
-            if let Some((url, draft)) = note.publication.take() {
-                if url == request.request_url {
-                    pending.push((note.note_id, draft));
-                    held.push(note_of(note, None).await?);
-                }
-                continue;
-            }
-            let ReviewNoteComparison::Committed(comparison) = &note.comparison else {
-                continue;
-            };
-            let matches = match comparison.scope {
-                ReviewNoteScope::Changes => false,
-                ReviewNoteScope::Branch => {
-                    comparison.request_number.is_none() && comparison.request_url.is_none()
-                }
-                ReviewNoteScope::ChangeRequest => {
-                    comparison.request_url.as_ref() == Some(&request.request_url)
-                        && comparison
-                            .request_number
-                            .is_some_and(|id| id.get() == number.get())
-                }
-            };
-            if matches {
-                eligible.push(note);
-            }
-        }
-        if pending.is_empty() {
-            held = self.resolve_lines(session_id, eligible).await?.notes;
-            held.retain(|note| !note.stranded);
-        }
-        Ok(HeldReview {
-            hold,
-            number,
-            request_url: request.request_url.clone(),
-            pending,
-            store: self,
-            notes: held,
-        })
     }
 
     /// Sends the session's notes through `outlet` now, then again after each note change and each
@@ -478,7 +410,22 @@ impl SessionReviewNoteStore {
         session_id: SessionId,
     ) -> Result<ReviewNoteSet, ReviewNoteStoreError> {
         let stored = self.stored_notes(session_id).await?;
-        self.resolve_lines(session_id, stored).await
+        let pending_reviews = self
+            .pending_reviews(session_id)
+            .await?
+            .into_iter()
+            .map(
+                |(request, receipt)| sidekicks_contracts::git::hosting::PendingReview {
+                    host_kind: receipt.kind(),
+                    note_ids: receipt.note_ids(),
+                    request,
+                },
+            )
+            .collect();
+        Ok(ReviewNoteSet {
+            pending_reviews,
+            notes: self.resolve_lines(session_id, stored).await?,
+        })
     }
 
     async fn stored_notes(
@@ -496,16 +443,16 @@ impl SessionReviewNoteStore {
         &self,
         session_id: SessionId,
         stored: Vec<StoredNote>,
-    ) -> Result<ReviewNoteSet, ReviewNoteStoreError> {
+    ) -> Result<Vec<ReviewNote>, ReviewNoteStoreError> {
         if stored.is_empty() {
-            return Ok(ReviewNoteSet { notes: Vec::new() });
+            return Ok(Vec::new());
         }
         let mut line_reader = self.folders.open_line_reader(session_id).await?;
         let mut notes = Vec::with_capacity(stored.len());
         for note in stored {
             notes.push(note_of(note, line_reader.as_mut()).await?);
         }
-        Ok(ReviewNoteSet { notes })
+        Ok(notes)
     }
 
     // The note `note_id` of the session, `None` when it holds none.
@@ -541,110 +488,6 @@ impl SessionReviewNoteStore {
         let result = write_while_session_exists(&self.writer, &session_id, change).await?;
         self.followers.wake(session_id);
         Ok(result)
-    }
-}
-
-/// One host submission. Its snapshot remains held against concurrent edits until settlement.
-pub struct HeldReview<'a> {
-    hold: KeyHold<'a, SessionId>,
-    number: ChangeRequestNumber,
-    request_url: HostingAddress,
-    pending: Vec<(ReviewNoteId, HostDraft)>,
-    store: &'a SessionReviewNoteStore,
-    notes: Vec<ReviewNote>,
-}
-
-impl HeldReview<'_> {
-    /// Whether a previous submission needs reconciliation before any further writes.
-    pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    /// The previous submission to check, or the eligible notes to post, oldest first.
-    pub fn notes(&self) -> &[ReviewNote] {
-        &self.notes
-    }
-
-    /// A different target branch can put different text under a removed line even at the
-    /// same head. Keep those drafts in the store and report them separately to the caller.
-    pub async fn check_removed_lines(
-        &mut self,
-        base: GitObjectId,
-        head: GitObjectId,
-    ) -> Result<Vec<ReviewNoteFailure>, ReviewNoteStoreError> {
-        let mut reader = self
-            .store
-            .folders
-            .open_line_reader(*self.hold.key())
-            .await?;
-        let comparison = ReviewNoteComparison::Committed(CommittedReviewNoteComparison {
-            scope: ReviewNoteScope::ChangeRequest,
-            base: NonEmptyText::new(base.as_str().to_owned()).expect("a commit id"),
-            head_commit_id: head,
-            request_number: SafeInt::new(self.number.get()),
-            request_url: Some(self.request_url.clone()),
-        });
-        let mut failures = Vec::new();
-        for note in std::mem::take(&mut self.notes) {
-            if note.side == ReviewNoteSide::Removed {
-                let location = NoteLocation {
-                    comparison: &comparison,
-                    path: &note.path,
-                    old_path: note.old_path.as_ref(),
-                    side: note.side,
-                    line: note.line,
-                };
-                let text = match &mut reader {
-                    Some(reader) => reader.read(&location).await?,
-                    None => None,
-                };
-                if text.as_deref() != Some(note.quote.as_str()) {
-                    failures.push(ReviewNoteFailure {
-                        note_id: note.note_id,
-                        reason: NonEmptyText::new(
-                            "The removed line differs in this request.".to_owned(),
-                        )
-                        .expect("a nonempty explanation"),
-                    });
-                    continue;
-                }
-            }
-            self.notes.push(note);
-        }
-        Ok(failures)
-    }
-
-    /// Records the outcome and retires only accepted drafts in the same write. A failed append
-    /// leaves the drafts intact and returns the storage error.
-    pub async fn settle(
-        self,
-        appender: &SessionEventAppender,
-        event: GitSettledPayload,
-        posted: &[ReviewNoteId],
-    ) -> Result<(), SessionEventEmitError> {
-        let session = *self.hold.key();
-        let draft = SessionEventDraft::of_session(session, &SessionEvent::GitSettled(event))?;
-        let mut linkage = SessionEventLinkage::default();
-        if !posted.is_empty() {
-            // Keep the ids for idempotence and release the private draft text.
-            linkage.transactional_prelude.push(WriteStatement {
-                sql: Cow::Borrowed(
-                    "UPDATE session_review_notes SET sent=1, body='', quote='', publication=NULL
-                    WHERE session_id=@sessionId AND sent=0
-                    AND note_id IN (SELECT value FROM json_each(@noteIds))",
-                ),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@sessionId", session.text().as_str()),
-                    text_binding("@noteIds", &json!(posted).to_string()),
-                ]),
-                expected_row_count: Some(posted.len()),
-            });
-        }
-        appender.append(draft, linkage).await?;
-        if !posted.is_empty() {
-            self.store.followers.wake(session);
-        }
-        Ok(())
     }
 }
 
@@ -806,9 +649,6 @@ fn stored_note_of(row: &Row<'_>) -> rusqlite::Result<StoredNote> {
         }
     };
     Ok(StoredNote {
-        publication: optional_text_column(row, 16, |text| {
-            serde_json::from_str(&text).map_err(StoredJsonFault::from)
-        })?,
         note_id: text_column(row, 0, |text| ReviewNoteId::new(&text))?,
         comparison,
         path: text_column(row, 6, FilesystemPath::new)?,

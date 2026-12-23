@@ -254,6 +254,21 @@ The number is carried onto a spawn through `runtime_bindings.spawn_config` and c
 
 ```sql
 -- Owner: Plan-008
+-- A pending receipt owns the selected note ids and the original request until settlement.
+-- Only the request digest and response are retained for an idempotent replay.
+CREATE TABLE session_review_submissions (
+  session_id              TEXT NOT NULL,
+  client_idempotency_key  TEXT NOT NULL,
+  request_digest          TEXT NOT NULL,
+  publication             TEXT,
+  result                  TEXT,
+  PRIMARY KEY (session_id, client_idempotency_key),
+  CHECK ((publication IS NULL) <> (result IS NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX idx_session_review_pending ON session_review_submissions(session_id)
+  WHERE publication IS NOT NULL;
+
 CREATE TABLE session_review_notes (
   session_id            TEXT NOT NULL,
   note_id               TEXT NOT NULL,
@@ -270,7 +285,6 @@ CREATE TABLE session_review_notes (
   line                  INTEGER NOT NULL CHECK (line >= 1),
   start_line            INTEGER CHECK (start_line IS NULL OR start_line BETWEEN 1 AND line),
   sent                  INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
-  publication           TEXT,                   -- JSON identifying a host submission to reconcile
   quote                 TEXT NOT NULL,          -- the line's text when the note was added
   body                  TEXT NOT NULL,
   created_at            TEXT NOT NULL,          -- RFC 3339 UTC, ms precision
@@ -280,7 +294,7 @@ CREATE TABLE session_review_notes (
 ) STRICT, WITHOUT ROWID;
 ```
 
-A note is held here until it is composed into the draft as a steer, posted with a review or discarded. Whether its line is still there (`stranded`) is read from git on each read and never stored: `quote` is taken from that side's file at the note's comparison, and the note reads stranded once that line is gone from the file or no longer says what `quote` holds. Before publishing, the daemon records the request address and the host’s pending review or draft id for each note. A retry checks these ids first. Confirmed posts clear the receipt, quote and body in the same write as the session event, retaining the id to prevent a repeated add. The session’s purge deletes its notes in the same write as its other rows.
+A note is held here until it is composed into the draft as a steer, posted with a review or discarded. Whether its line is still there (`stranded`) is read from git on each read and never stored: `quote` is taken from that side's file at the note's comparison, and the note reads stranded once that line is gone from the file or no longer says what `quote` holds. Before publishing, the daemon records the original request and host identifiers under the client’s submission key, even for a summary or verdict alone. The session event, the recorded result and removal of the pending payload share a transaction with clearing each confirmed note’s quote and body. The note id prevents a repeated add and the key returns the recorded result on a retry. The session’s purge deletes its notes and submissions in the same write as its other rows.
 
 ---
 

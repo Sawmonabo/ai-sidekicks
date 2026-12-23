@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::git::hosting::{
-    GitCheckLogReadRequest, GitReviewSubmitRequest, GitReviewSubmitResponse,
-    GitReviewThreadReplyRequest, GitReviewThreadResolveRequest, ReviewSubmitVerdict,
+    GitCheckLogReadRequest, GitHostKind, GitReviewRecoverRequest, GitReviewSubmitRequest,
+    GitReviewSubmitResponse, GitReviewThreadReplyRequest, GitReviewThreadResolveRequest,
+    ReviewSubmitVerdict,
 };
 use sidekicks_contracts::git::local::GitSettledPayload;
 use sidekicks_contracts::git::methods::{
-    GitCheckLogRead, GitReviewSubmit, GitReviewThreadReply, GitReviewThreadResolve,
+    GitCheckLogRead, GitReviewRecover, GitReviewSubmit, GitReviewThreadReply,
+    GitReviewThreadResolve,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::review_note::ReviewNoteSide;
@@ -18,7 +20,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_session::review_note::store::SessionReviewNoteStore;
+use sidekicks_session::review_note::store::{HeldReview, ReviewAttempt, SessionReviewNoteStore};
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_workspace::git::process::hosting::HostingError;
 
@@ -88,6 +90,20 @@ pub(super) fn register(
         },
     )?;
     let service = Arc::clone(actions);
+    let recovering = Arc::clone(&notes);
+    builder.register::<GitReviewRecover, _>(
+        move |request: GitReviewRecoverRequest, _: HandlerContext| {
+            let service = Arc::clone(&service);
+            let notes = Arc::clone(&recovering);
+            async move {
+                tokio::spawn(async move { recover(&service, &notes, request).await })
+                    .await
+                    .map_err(|error| HandlerError::Internal(error.into()))?
+            }
+            .boxed()
+        },
+    )?;
+    let service = Arc::clone(actions);
     builder.register::<GitReviewSubmit, _>(
         move |request: GitReviewSubmitRequest, _: HandlerContext| {
             let service = Arc::clone(&service);
@@ -109,17 +125,22 @@ async fn submit(
 ) -> Result<GitReviewSubmitResponse, HandlerError> {
     let session_id = request.session_id;
     let number = request.change_request_number;
-    let mut held = notes.begin_review(request).await?;
+    let mut held = match notes
+        .begin_review(session_id, &request.client_idempotency_key, Some(request))
+        .await?
+    {
+        ReviewAttempt::Held(held) => held,
+        ReviewAttempt::Completed(result) => return Ok(result),
+    };
     let checkout = actions.checkout(session_id).await?;
     let host = checkout.hosting().await.map_err(read_failure)?;
     host.require_request(number, &request.request_url)
         .await
         .map_err(refusal)?;
-    let failures = if !held.has_pending()
-        && held
-            .notes()
-            .iter()
-            .any(|note| note.side == ReviewNoteSide::Removed)
+    let failures = if held
+        .notes()
+        .iter()
+        .any(|note| note.side == ReviewNoteSide::Removed)
     {
         let pair = host.comparison(number).await.map_err(read_failure)?;
         held.check_removed_lines(pair.base.commit, pair.head.commit)
@@ -134,45 +155,86 @@ async fn submit(
     {
         Ok(GitReviewSubmitResponse {
             posted_note_ids: Vec::new(),
-            review_url: None,
-            verdict_failure: None,
             failures,
+            ..GitReviewSubmitResponse::default()
         })
     } else {
-        host.submit(request, held.notes(), &held)
+        host.submit(request, held.notes(), &*held)
             .await
             .map(|mut result| {
                 result.failures.extend(failures);
                 result
             })
     };
-    let (outcome, posted) = match &response {
-        Ok(result) => {
-            let event = if result.posted_note_ids.is_empty() && result.review_url.is_none() {
-                let detail = result
-                    .verdict_failure
-                    .as_ref()
-                    .or_else(|| result.failures.first().map(|item| &item.reason))
-                    .expect("a review without a post reports why");
-                failure(request, detail.as_str().to_owned())
-            } else {
-                GitSettledPayload::ReviewPosted {
-                    session_id,
-                    host_kind: host.kind(),
-                    request_number: number,
-                    verdict: if result.verdict_failure.is_some() {
-                        ReviewSubmitVerdict::Comment
-                    } else {
-                        request.verdict
-                    },
-                }
-            };
-            (event, result.posted_note_ids.as_slice())
-        }
-        Err(error) => (failure(request, error.to_string()), &[][..]),
-    };
     actions.requests.refresh(checkout.folder());
-    held.settle(&actions.appender, outcome, posted)
+    match response {
+        Ok(response) => settle(actions, *held, host.kind(), response).await,
+        Err(error) => {
+            held.record_refusal(&actions.appender, failure(request, error.to_string()))
+                .await?;
+            Err(refusal(error))
+        }
+    }
+}
+
+async fn recover(
+    actions: &Actions,
+    notes: &SessionReviewNoteStore,
+    request: GitReviewRecoverRequest,
+) -> Result<GitReviewSubmitResponse, HandlerError> {
+    let held = match notes
+        .begin_review(request.session_id, &request.client_idempotency_key, None)
+        .await?
+    {
+        ReviewAttempt::Held(held) => held,
+        ReviewAttempt::Completed(result) => return Ok(result),
+    };
+    let receipt = held.pending().expect("recovery only opens a saved review");
+    let kind = receipt.kind();
+    let response = if let Some(resolution) = request.resolution {
+        receipt
+            .resolve(held.request(), resolution)
+            .map_err(refusal)?
+    } else {
+        let checkout = actions.checkout(request.session_id).await?;
+        let host = checkout.hosting().await.map_err(read_failure)?;
+        let recovered = host
+            .recover(held.request(), held.notes(), receipt)
+            .await
+            .map_err(refusal)?;
+        actions.requests.refresh(checkout.folder());
+        recovered
+    };
+    settle(actions, *held, kind, response).await
+}
+
+async fn settle(
+    actions: &Actions,
+    held: HeldReview<'_>,
+    host_kind: GitHostKind,
+    result: GitReviewSubmitResponse,
+) -> Result<GitReviewSubmitResponse, HandlerError> {
+    let request = held.request();
+    let outcome = if result.posted_note_ids.is_empty() && result.review_url.is_none() {
+        let detail = result
+            .verdict_failure
+            .as_ref()
+            .or_else(|| result.failures.first().map(|item| &item.reason))
+            .map_or("The review was not posted.", |detail| detail.as_str());
+        failure(request, detail.to_owned())
+    } else {
+        GitSettledPayload::ReviewPosted {
+            session_id: request.session_id,
+            host_kind,
+            request_number: request.change_request_number,
+            verdict: if result.verdict_failure.is_some() {
+                ReviewSubmitVerdict::Comment
+            } else {
+                request.verdict
+            },
+        }
+    };
+    held.settle(&actions.appender, outcome, &result)
         .await
         .map_err(|error| {
             DomainError::new(
@@ -181,7 +243,7 @@ async fn submit(
             )
             .with_source(error)
         })?;
-    response.map_err(refusal)
+    Ok(result)
 }
 
 fn failure(request: &GitReviewSubmitRequest, detail: String) -> GitSettledPayload {

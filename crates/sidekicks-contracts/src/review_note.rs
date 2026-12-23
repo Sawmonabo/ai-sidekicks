@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::free_form_string::FilesystemPath;
+use crate::git::hosting::PendingReview;
 use crate::git::shared::HostingAddress;
 use crate::internal::branded::branded_uuid_id;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
@@ -268,6 +269,9 @@ pub struct SessionReviewNoteDeleteResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewNoteSet {
+    /// Interrupted submissions, including reviews without line notes.
+    #[garde(skip)]
+    pub pending_reviews: Vec<PendingReview>,
     /// The notes.
     #[garde(dive)]
     pub notes: Vec<ReviewNote>,
@@ -305,7 +309,7 @@ methods! {
             mutating: true,
             params: SessionReviewNoteDeleteRequest,
             result: SessionReviewNoteDeleteResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitActionUnavailable],
         },
         /// Follows the session's held notes.
         SessionReviewNoteSubscribe = subscription "session.reviewNote.subscribe" {

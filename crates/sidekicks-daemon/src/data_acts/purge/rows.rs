@@ -292,6 +292,7 @@ const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
     "DELETE FROM session_context_readings WHERE session_id = @sessionId",
     "DELETE FROM session_kept_schedules WHERE session_id = @sessionId",
     "DELETE FROM session_review_notes WHERE session_id = @sessionId",
+    "DELETE FROM session_review_submissions WHERE session_id = @sessionId",
     "DELETE FROM cloud_tasks WHERE session_id = @sessionId",
     "DELETE FROM workflow_gate_resolutions WHERE approval_request_id IN
        (SELECT id FROM approval_requests WHERE session_id = @sessionId)",
