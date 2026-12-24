@@ -206,7 +206,13 @@ if (process.platform === "win32") {
     runPnpm("build");
     const distribution = path.resolve(".cache/windows/desktop/electron");
     cpSync("apps/desktop/node_modules/electron/dist", distribution, { recursive: true });
-    runPnpm("--filter", "@ai-sidekicks/desktop", "windows:electron", distribution);
+    runPnpm(
+      "--filter",
+      "@ai-sidekicks/desktop",
+      "windows:electron",
+      distribution,
+      path.resolve("apps/desktop"),
+    );
   }
 } else {
   run(

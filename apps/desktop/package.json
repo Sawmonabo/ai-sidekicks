@@ -1,6 +1,7 @@
 {
   "name": "@ai-sidekicks/desktop",
   "productName": "AI Sidekicks",
+  "desktopName": "io.github.sawmonabo.ai-sidekicks.development.desktop",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -23,6 +24,8 @@
   "scripts": {
     "postinstall": "node --experimental-strip-types scripts/materialize-electron.ts",
     "dev": "electron-vite dev",
+    "linux:electron": "node --experimental-strip-types scripts/linux-electron.ts",
+    "mac:electron": "node --experimental-strip-types scripts/mac-electron.ts",
     "windows:electron": "node --experimental-strip-types scripts/windows-electron.ts",
     "build": "electron-vite build",
     "build:smoke": "electron-vite build --mode=smoke",
@@ -70,6 +73,7 @@
     "@testing-library/react": "^16.3.3",
     "@types/ini": "4.1.1",
     "@types/mdast": "4.0.4",
+    "@types/pngjs": "6.0.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitest/browser-playwright": "catalog:testing",
@@ -108,6 +112,7 @@
     "overlayscrollbars": "2.16.0",
     "perfect-freehand": "1.2.3",
     "playwright": "1.64.0",
+    "pngjs": "7.0.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "remend": "1.4.0",

@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 
 import { APP_BUNDLE_IDENTIFIER } from "@ai-sidekicks/contracts/app-identity";
 import { build, Platform } from "electron-builder";
+import { writeLauncherIcon } from "./launcher-icon.ts";
 
 /** The desktop package's root, where electron-builder reads its configuration. */
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
@@ -96,5 +97,10 @@ await build({
   targets,
   // A packaged Mac app the daemon cannot admit by its signature never connects, so a name that
   // matches no identity fails the build rather than leaving the app unsigned.
-  config: { appId: APP_BUNDLE_IDENTIFIER, forceCodeSigning: process.platform === "darwin" },
+  config: {
+    appId: APP_BUNDLE_IDENTIFIER,
+    forceCodeSigning: process.platform === "darwin",
+    extraMetadata: { desktopName: `${APP_BUNDLE_IDENTIFIER}.desktop` },
+    ...(process.platform === "darwin" ? {} : { icon: await writeLauncherIcon() }),
+  },
 });

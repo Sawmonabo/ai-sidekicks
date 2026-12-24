@@ -35,7 +35,14 @@ The shortcut opens this build with its app folder argument. To open the Linux de
 
 For the native Windows app, electron-builder writes the AI Sidekicks name and icon into the development copy for Task Manager's **Processes** tab. **Details** still lists `electron.exe`. [Electron uses that filename](https://github.com/electron/electron/blob/v44.7.0/shell/browser/api/electron_api_app.cc) to distinguish development from an installed app, which has its own profile and service. WSLg runs the app as a Linux process.
 
-For hot reload on a Windows checkout, set `$env:ELECTRON_EXEC_PATH = (Resolve-Path .\.cache\windows\desktop\electron\electron.exe).Path` in PowerShell before running `pnpm --filter @ai-sidekicks/desktop dev`.
+Pin the running AI Sidekicks window to the taskbar. Windows receives the app path when it creates the pin. The staged executable also opens this checkout when launched alone. For hot reload on a Windows checkout, set `$env:ELECTRON_EXEC_PATH = (Resolve-Path .\.cache\windows\desktop\electron\electron.exe).Path` in PowerShell before running `pnpm --filter @ai-sidekicks/desktop dev`.
+
+### Linux and macOS development launchers
+
+Run `pnpm build` first. These launchers reopen the built app from the same checkout and use its development profile.
+
+- **Linux** — Run `pnpm --filter @ai-sidekicks/desktop linux:electron`. Install the printed file with `desktop-file-install --dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications" <file>` and pin AI Sidekicks from the application list. For a packaged Linux directory, pass the absolute path to its `ai-sidekicks` executable after `linux:electron`. That entry opens the installed profile.
+- **macOS** — Run `pnpm --filter @ai-sidekicks/desktop mac:electron`, then `open '.cache/mac/AI Sidekicks.app'`. Choose **Options → Keep in Dock** on that app. This local bundle uses an ad hoc signature. Regenerate it after upgrading Electron.
 
 ## Local service files
 

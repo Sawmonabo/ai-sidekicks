@@ -5,6 +5,8 @@
 # time; everything the bundles carry is a devDependency.
 files:
   - out/**
+  # Build input for Windows and Linux launchers.
+  - "!out/launcher.png"
   # The renderer's type-check output, which the app never loads.
   - "!out/tsc-renderer/**"
   # The hidden source maps, read only to symbolicate a crash report off the machine.
@@ -79,7 +81,6 @@ mac:
   icon: build/icon.icon
 # The About panel's icon.
 win:
-  icon: resources/dock-icon.png
   extraResources:
     - from: resources
       to: .
@@ -88,7 +89,7 @@ win:
 nsis:
   createStartMenuShortcut: true
 linux:
-  icon: resources/dock-icon.png
+  syncDesktopName: true
   executableName: ai-sidekicks
   extraResources:
     - from: resources

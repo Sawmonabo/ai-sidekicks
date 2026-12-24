@@ -5,10 +5,13 @@ import { copyFile, mkdtemp, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
 import { Arch, Packager, Platform, WinPackager } from "electron-builder";
+import { writeLauncherIcon } from "../build/launcher-icon.ts";
+import { writeCheckoutLauncher } from "./checkout.ts";
 
 const distribution = process.argv[2];
-if (!distribution || !path.isAbsolute(distribution)) {
-  throw new Error("Pass the absolute path of the staged Windows Electron folder.");
+const checkout = process.argv[3];
+if (!distribution || !path.isAbsolute(distribution) || !checkout || !path.isAbsolute(checkout)) {
+  throw new Error("Pass absolute paths to Windows Electron and the desktop app.");
 }
 const executable = path.join(distribution, "electron.exe");
 const shortcutIcon = path.join(distribution, "icon.ico");
@@ -31,9 +34,15 @@ const output = await mkdtemp(path.join(distribution, "resources-"));
 try {
   await new Packager({
     targets: Platform.WINDOWS.createTarget("dir", Arch.x64),
-    config: { electronDist: distribution, directories: { output }, win: { signExecutable: false } },
+    config: {
+      electronDist: distribution,
+      directories: { output },
+      win: { icon: await writeLauncherIcon(), signExecutable: false },
+    },
     platformPackagerFactory: (info) => new DevelopmentPackager(info),
   }).build();
+  const resources = path.join(distribution, "resources");
+  await writeCheckoutLauncher(resources, path.relative(path.join(resources, "app"), checkout));
 } finally {
   await rm(output, { recursive: true, force: true });
 }

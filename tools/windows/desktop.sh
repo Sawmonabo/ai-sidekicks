@@ -54,7 +54,7 @@ if [[ ! -s "$installed/electron.exe" || ! -f "$installed/checksum" ||
 fi
 cp -al "$installed" "$stage/electron"
 rm "$stage/electron/checksum"
-pnpm --filter @ai-sidekicks/desktop windows:electron "$stage/electron"
+pnpm --filter @ai-sidekicks/desktop windows:electron "$stage/electron" "$app"
 cp tools/windows/shortcut.ps1 "$stage/"
 if [[ -d "$cache/desktop" ]]; then mv "$cache/desktop" "$scratch/old-desktop"; fi
 mv "$stage" "$cache/desktop"

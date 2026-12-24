@@ -23,6 +23,16 @@ export const WINDOWS_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   ...pcMainOperatingSystem((run) => new WindowsInstalledEditors(run)),
   platform: "win32",
   configureWindowRendering: (window, contents) => {
+    // A pin made from a development window needs the checkout argument to reopen this app.
+    if (!desktop.isPackaged) {
+      const executable = desktop.getPath("exe");
+      window.setAppDetails({
+        appId: APP_BUNDLE_IDENTIFIER,
+        appIconPath: executable,
+        relaunchCommand: `"${executable}" "${desktop.getAppPath()}"`,
+        relaunchDisplayName: APP_DISPLAY_NAME,
+      });
+    }
     // Chromium can mark a focused window as occluded and stop delivering frames.
     // Minimizing a window on Windows does not always take focus away.
     const updateThrottling = (): void => {
