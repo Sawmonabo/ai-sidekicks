@@ -26,22 +26,22 @@ It checks four things (see [`references/preflight.md`](references/preflight.md))
 ## Roles ([`references/roles.md`](references/roles.md))
 
 - **plan-analyst** turns the phase section into a task list: task, files, done-when. No YAML, no ids.
-- **implementer** builds one task, runs that package's tests, proposes a commit message. Subagents do not run git; the orchestrator commits.
+- **implementer** writes one assigned change and proposes a commit message. Subagents do not run git; the orchestrator commits.
 - **code-reviewer** reviews the diff of one task and reports every finding with a severity. The orchestrator fixes every finding, nitpicks included. Trivial or docs-only tasks skip review.
 
-Dispatch one implementer per task. Tasks that touch disjoint files can run in parallel; tasks that share a file run in order.
+Dispatch one implementer per task. Follow the [assignment rules](../../../docs/operations/development/review.md#assignment). Order work by ownership, interface and file dependencies. Pass the current phase and user constraints to every role.
 
 ## Loop
 
-For each task: implement → tests green → review → fix every finding → commit.
+Write and review each change, reconcile shared paths, fix all findings and commit with hooks. Review the integrated result even after clean merges.
 
-After the last task:
+Once the reviewed source is integrated, follow [combined validation](../../../docs/operations/development/review.md#validation). Use the following aggregate only if every included case and subprocess is authorized. Otherwise select the permitted checks separately.
 
 ```bash
 pnpm typecheck && pnpm lint && pnpm test
 ```
 
-Then push and open the PR. If the run was long, one fresh-context reviewer over the whole diff is allowed; three are not.
+Repair failures, verify the affected cases and arrange one fresh review of the integrated PR. Push and open the PR within the user’s authorization.
 
 Commit messages follow the repo convention: `type(scope): subject`, one commit per task, no governance identifiers in product code.
 

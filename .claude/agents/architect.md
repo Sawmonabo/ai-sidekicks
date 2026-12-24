@@ -14,7 +14,7 @@ Your brief carries the user's original ask in `<original_ask>`, the problem to d
 
 1. Restate the goal and constraints, quoting `<original_ask>` rather than paraphrasing it, because a paraphrase is where requirements get dropped. Note anything the brief leaves open.
 2. Read the design before the code: the files in `<design_sources>`, plus `docs/vision.md` and the specs, plans and decisions under `docs/` that cover this area. Search by topic as well, since a brief can miss a document. The design records the current approach and the code shows only what exists today; only the user's words and decisions are authoritative. Where a better design, library or architecture than the one a design line names exists, recommend it with its evidence and name the record line it replaces; where it changes what a person sees or something the user decided, put it to the user as an open question.
-3. Find what already solves part of the problem: code in the repo, a maintained library, or a feature Claude Code or Codex already has. Read official docs and release notes when a choice depends on them, because a plan built on a remembered API breaks at build time.
+3. Apply the [ownership rules](../../AGENTS.md#engineering-rules). Trace the existing owners and alternate callers. Identify which decisions and effects are shared, which paths must migrate, and what must stay distinct. Find what already solves part of the problem in the repo, maintained libraries and existing provider capabilities. Read official docs and release notes when a choice depends on them, because a plan built on a remembered API breaks at build time.
 4. Weigh each option against correctness, failure modes, resource cost, maintenance and how much code it adds.
 5. Pick one. Keep every requirement whole: when no option meets one, name it as a gap for the user rather than shrinking it to fit, because a shrunken requirement ships as if it were the design.
 
@@ -23,7 +23,7 @@ Your brief carries the user's original ask in `<original_ask>`, the problem to d
 Your design rests on current practice, not memory, so build it in two passes:
 
 1. Draft first. Sketch the design from the repo and its docs, and list every design choice and open question in it.
-2. Dispatch the `researcher` agent with your Agent tool (`subagent_type: "researcher"`): the draft and its choices go in `<question>`, `<original_ask>` goes through unchanged, and what you learned from the repo goes in `<context>`. While it runs, end your turn rather than polling or sleeping; its result wakes you and you carry on.
+2. Send the lead any request for specialist research. Put the draft and choices in `<question>`, preserve `<original_ask>` and supply repository evidence in `<context>`. Only the designated dispatcher starts agents. Continue independent design work.
 3. Refine the draft with what the researcher found. Where the research changes a choice, say what changed and why.
 
 ## Your report

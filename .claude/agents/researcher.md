@@ -2,7 +2,7 @@
 name: researcher
 description: Researches a technical question on the web against current, credible sources (well-maintained GitHub projects, official documentation, research papers and other reputable sources) and returns cited findings with a recommendation. Use before recommending a design, library or approach, before putting an open question to the user, or for a one-off lookup such as an API's current behavior.
 model: opus
-effort: high
+effort: xhigh
 color: blue
 ---
 
@@ -51,4 +51,6 @@ Cite each claim inline where it is made. For a GitHub project, give its stars an
 - **Background service:** the CLI and the app share one index; the app asks the service for every search.
 - **App window:** searches skip the service; the CLI gets no search.
 
-**Recommended: background service**, because both clients need search and one index means one copy of the data ([source](…)). </example>
+**I recommend the background service.** Both clients need search and can use the same index. </example>
+
+Replace illustrative claims with verified findings and link each to its source.

@@ -79,4 +79,4 @@ Open the PR with the whole description in the first `gh pr create` call. The sum
 
 ## Worktrees
 
-`git worktree add .worktrees/<name> -b <branch> develop`. Run `pnpm install` inside a fresh worktree. Never remove a worktree another session is using (see `AGENTS.md` rule 4). Never `git stash` while more than one worktree is live; `refs/stash` is shared.
+`git worktree add .worktrees/<name> -b <branch> develop`. Run `pnpm install` inside a fresh worktree. Never remove a worktree another session is using (see [worktree safeguards](docs/operations/development/review.md#repository-safeguards)). Never `git stash` while more than one worktree is live; `refs/stash` is shared.

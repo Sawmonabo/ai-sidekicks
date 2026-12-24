@@ -179,8 +179,7 @@ export const TIME_READING_EXEMPT_FILES = ["src/renderer/src/lib/instant.test.ts"
  * are lifted for the negative controls above, and this one is lifted for nothing.
  */
 export const EXPORTED_COLLECTION_SELECTOR = {
-  // A collection a module exports, which the State and views rules in `apps/desktop/AGENTS.md`
-  // reject and no other gate can see: a `ReadonlySet` or `ReadonlyMap`
+  // The desktop state rules prohibit exporting mutable collections. A `ReadonlySet` or `ReadonlyMap`
   // annotation hides `add` and `set` from a reader and from nothing at runtime, so an exported one
   // is a single object every importer in the window shares and any of them can grow.
   // `Object.freeze` cannot close it (freezing a `Set` leaves `Set.prototype.add` working), so the
@@ -219,7 +218,7 @@ export const EXPORTED_COLLECTION_SELECTOR = {
  * (`const { <name> } = window;`, which performs no member read).
  *
  * An alias (`const w = window; w.desktopBridge`) is not closable by a selector, since esquery
- * cannot know what `w` holds; `apps/desktop/AGENTS.md` states it beside the rule.
+ * cannot know what `w` holds. Reviewers check aliases against the same rule.
  */
 export const BRIDGE_GLOBAL_READ = {
   selector:

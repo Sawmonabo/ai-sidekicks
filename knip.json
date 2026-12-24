@@ -13,7 +13,7 @@
   //
   // The per-symbol dead-code lever: knip reads JSDoc/TSDoc tags off an export, and `-consumedBy`
   // excludes every export carrying `@consumedBy` from the report (the documented `tags` option,
-  // which root `AGENTS.md` engineering rule 13 binds to a plain-word reason). It is per symbol,
+  // which the removal rules linked from `AGENTS.md` require a reason for). It is per symbol,
   // unlike `ignore` (file globs), which is not used here: exempting a hand-written file would
   // exempt every export it ever grows. `ignoreIssues` (issue types per file pattern) is used only
   // for the contracts generator's folder, whose files export every wire type the Rust contracts
@@ -94,8 +94,8 @@
       // specifiers from the unresolved report and `@iconify-json/*` from the dependency one. The
       // icon sets are reached only through those virtual specifiers, so without the plugin
       // `@iconify-json/tabler` is an unused dependency that in fact supplies the renderer's glyphs,
-      // and the only other way to say so would be an `ignoreDependencies` entry, which root
-      // `AGENTS.md` engineering rule 13 admits only for a library no code imports yet.
+      // and the only other way to say so would be an `ignoreDependencies` entry, which the
+      // removal rules linked from `AGENTS.md` reserve for a library awaiting its first import.
       "unplugin-icons": true,
 
       // The Vitest plugin reads the config and treats every project's `include` globs as entries,
