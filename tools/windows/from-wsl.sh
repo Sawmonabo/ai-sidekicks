@@ -72,15 +72,12 @@ for tool in clang-cl lld-link llvm-ar llvm-rc llvm-lib nasm cmake ninja cargo-xw
   command -v "$tool" >/dev/null || { echo "Missing Windows build tool $tool" >&2; exit 1; }
 done
 
-# The exported Cargo flags cannot encode spaces within a single library search path.
-export XWIN_CACHE_DIR="$cache/sdk" XWIN_ARCH=x86_64
-if [[ $XWIN_CACHE_DIR == *" "* ]]; then
-  XWIN_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ai-sidekicks/windows/$(printf %s "$PWD" | sha256sum | cut -d' ' -f1)"
-  if [[ $XWIN_CACHE_DIR == *" "* ]]; then
-    echo 'Set XDG_CACHE_HOME to a private directory with no spaces for the Windows SDK.' >&2
-    exit 1
-  fi
-  echo "Windows SDK cache for this checkout: $XWIN_CACHE_DIR"
+# Let cargo-xwin manage its shared cache. Its exported flags need a space-free library path.
+export XWIN_ARCH=x86_64
+xwin_cache=${XWIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin}
+if [[ $xwin_cache == *" "* ]]; then
+  echo 'Set XWIN_CACHE_DIR to a private directory with no spaces for the Windows SDK.' >&2
+  exit 1
 fi
 cargo-xwin env --target "$target" >"$scratch/toolchain.sh"
 # Keep the compiler flags scoped to Windows. Cargo itself still runs through mbx.
@@ -90,8 +87,8 @@ cargo-xwin env --target "$target" >"$scratch/toolchain.sh"
   lld-link --version
   for file in crt/include/vcruntime.h crt/lib/x86_64/vcruntime.lib sdk/include/um/windows.h \
               sdk/lib/um/x86_64/kernel32.lib sdk/lib/ucrt/x86_64/ucrt.lib; do
-    if [[ ! -s "$XWIN_CACHE_DIR/xwin/$file" ]]; then
-      echo "Incomplete SDK ($file). Clear $XWIN_CACHE_DIR and run setup again." >&2
+    if [[ ! -s "$xwin_cache/xwin/$file" ]]; then
+      echo "Missing Windows toolchain file: $xwin_cache/xwin/$file" >&2
       exit 1
     fi
   done
