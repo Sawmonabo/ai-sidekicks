@@ -96,7 +96,7 @@ export function NewSessionChoices(
             >
               <Glyph name="repo" size={GLYPH_SIZE_CHROME} />
               <span className="meridian-new-session__row-title">
-                <WireFigure value={project.name} hoverLabel={project.name} truncate />
+                <WireFigure value={project.name} truncate />
                 {typeof project.place === "object" ? (
                   <span className="meridian-new-session__row-detail">
                     <WireFigure value={placedPath(project.folderPath, project.place)} truncate />

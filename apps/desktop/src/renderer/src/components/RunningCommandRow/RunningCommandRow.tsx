@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AnnouncedLine } from "../AnnouncedLine/AnnouncedLine.js";
 import { BackgroundMark } from "../BackgroundMark/BackgroundMark.js";
 import { Glyph } from "../Glyph/Glyph.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
@@ -36,20 +37,15 @@ export function RunningCommandRow(props: {
     <div className="meridian-running-command" data-list={isList || undefined}>
       <div className="meridian-running-command__line">
         {!isList ? <span className="meridian-running-command__word">Command</span> : null}
-        {isList && command.toolCallId !== undefined ? (
-          <button
-            type="button"
-            className="meridian-running-command__name"
-            title={command.name}
-            onClick={onShow}
-          >
-            {name}
-          </button>
-        ) : (
-          <span className="meridian-running-command__name" title={command.name}>
-            {name}
-          </span>
-        )}
+        <HoverLabel text={command.name} textRole="visible-text">
+          {isList && command.toolCallId !== undefined ? (
+            <button type="button" className="meridian-running-command__name" onClick={onShow}>
+              {name}
+            </button>
+          ) : (
+            <span className="meridian-running-command__name">{name}</span>
+          )}
+        </HoverLabel>
         {started === undefined ? null : (
           <span className="meridian-running-command__elapsed">
             {formatToolDuration(Math.max(0, now - started), locale)}

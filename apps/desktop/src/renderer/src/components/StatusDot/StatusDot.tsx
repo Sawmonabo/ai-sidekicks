@@ -21,7 +21,7 @@ export const STATUS_DOT_WORDS: Readonly<Record<SessionActivity, string>> = {
  */
 export function StatusDot(props: { readonly state: SessionActivity }): React.JSX.Element {
   return (
-    <HoverLabel text={STATUS_DOT_WORDS[props.state]} textRole="visible-text">
+    <HoverLabel text={STATUS_DOT_WORDS[props.state]} textRole="spoken">
       <span
         className={`meridian-status-dot meridian-status-dot--${props.state}`}
         aria-hidden="true"

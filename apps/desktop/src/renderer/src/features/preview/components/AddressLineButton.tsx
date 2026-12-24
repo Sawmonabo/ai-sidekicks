@@ -24,7 +24,10 @@ export function AddressLineButton(props: {
 }): React.JSX.Element {
   const isUnavailable = props.unavailableReason !== undefined;
   return (
-    <HoverLabel text={props.unavailableReason ?? props.label} textRole="description">
+    <HoverLabel
+      text={props.unavailableReason ?? (props.glyph === undefined ? undefined : props.label)}
+      textRole={isUnavailable ? "description" : "spoken"}
+    >
       <button
         type="button"
         className="meridian-preview-action"

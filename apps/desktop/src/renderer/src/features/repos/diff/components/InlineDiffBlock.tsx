@@ -19,6 +19,7 @@
 
 // The rows' own sheet, shared with Review's renderer so a change reads the same in both, then the
 // block's and the flow's look.
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import "./DiffRenderer.css";
 import "./InlineDiffBlock.css";
 
@@ -220,14 +221,11 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
           {openInReview ? (
             <>
               <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                className="meridian-link-button"
-                title={props.file.path}
-                onClick={openInReview}
-              >
-                Open in Review <span aria-hidden="true">→</span>
-              </button>
+              <HoverLabel text={props.file.path} textRole="description">
+                <button type="button" className="meridian-link-button" onClick={openInReview}>
+                  Open in Review <span aria-hidden="true">→</span>
+                </button>
+              </HoverLabel>
             </>
           ) : null}
         </div>

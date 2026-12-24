@@ -3,6 +3,7 @@
 // be picked come from the platform. The row never decides whether a setting may change; `value`
 // and `isPending` come from the page.
 
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useId, type ReactNode } from "react";
 
 import type { SettingsControl } from "../types.js";
@@ -63,29 +64,29 @@ export function PreferenceChoiceRow(props: PreferenceChoiceRowProps): React.JSX.
           : { defaultDescription: `${props.defaultOption.label} by default` }
       }
       renderControl={(describedBy) => (
-        <select
-          id={selectId}
-          title={props.tooltip}
-          aria-description={props.tooltip}
-          className="meridian-form__input meridian-settings-row__choice"
-          aria-describedby={describedBy}
-          value={props.value}
-          disabled={props.isPending ?? false}
-          onChange={(event) => {
-            props.onChoose(event.currentTarget.value);
-          }}
-        >
-          {props.options.map((entry, index) =>
-            "options" in entry ? (
-              // Keyed by place, since two groups may read alike.
-              <optgroup key={`group:${index}`} label={entry.label}>
-                {entry.options.map(choiceOptionElement)}
-              </optgroup>
-            ) : (
-              choiceOptionElement(entry)
-            ),
-          )}
-        </select>
+        <HoverLabel text={props.tooltip} textRole="description">
+          <select
+            id={selectId}
+            className="meridian-form__input meridian-settings-row__choice"
+            aria-describedby={describedBy}
+            value={props.value}
+            disabled={props.isPending ?? false}
+            onChange={(event) => {
+              props.onChoose(event.currentTarget.value);
+            }}
+          >
+            {props.options.map((entry, index) =>
+              "options" in entry ? (
+                // Keyed by place, since two groups may read alike.
+                <optgroup key={`group:${index}`} label={entry.label}>
+                  {entry.options.map(choiceOptionElement)}
+                </optgroup>
+              ) : (
+                choiceOptionElement(entry)
+              ),
+            )}
+          </select>
+        </HoverLabel>
       )}
     />
   );

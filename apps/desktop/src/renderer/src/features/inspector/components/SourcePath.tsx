@@ -37,7 +37,7 @@ export function SourcePath({
   }
   return (
     <div className="meridian-inspection__source">
-      <WireFigure value={path} hoverLabel={path} truncate />
+      <WireFigure value={path} truncate />
       <button
         type="button"
         className="meridian-clickable-word"

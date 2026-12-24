@@ -1,3 +1,4 @@
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import type { SessionDisplayTitle } from "#renderer/store/session/directory/display-title.js";
 
@@ -8,8 +9,10 @@ export function SessionTitle({
   readonly title: SessionDisplayTitle;
 }): React.JSX.Element {
   return (
-    <span className="meridian-session-header__session-title" data-untitled={title.isUntitled}>
-      {title.isUntitled ? title.text : <WireFigure value={title.text} />}
-    </span>
+    <HoverLabel text={title.text} textRole="visible-text">
+      <span className="meridian-session-header__session-title" data-untitled={title.isUntitled}>
+        {title.isUntitled ? title.text : <WireFigure value={title.text} />}
+      </span>
+    </HoverLabel>
   );
 }

@@ -7,7 +7,7 @@
   align-items: center;
   padding-block: var(--meridian-rail-inset, env(titlebar-area-height, var(--meridian-space-3)))
     var(--meridian-space-3);
-  border-right: 1px solid var(--meridian-edge);
+  border-right: var(--meridian-rail-divider) solid var(--meridian-edge);
   background: var(--meridian-surface-sunken);
   app-region: drag;
 }

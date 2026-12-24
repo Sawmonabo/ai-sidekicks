@@ -504,7 +504,10 @@ function Choice(props: {
   readonly choose: () => void;
 }): React.JSX.Element {
   return (
-    <HoverLabel text={props.hover} textRole="description">
+    <HoverLabel
+      text={props.hover}
+      textRole={props.hover === props.note ? "visible-text" : "description"}
+    >
       <Menu.RadioItem
         className="meridian-lead-controls__choice"
         label={props.word}
@@ -516,7 +519,9 @@ function Choice(props: {
         <span>
           {props.word}
           {props.note === undefined ? null : (
-            <span className="meridian-lead-controls__note">{props.note}</span>
+            <span className="meridian-lead-controls__note" data-hover-label-overflow="">
+              {props.note}
+            </span>
           )}
           {props.hasWaitingChange ? (
             <span className="meridian-lead-controls__note">{WAITING_CHANGE_LINE}</span>

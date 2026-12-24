@@ -184,19 +184,25 @@ function renderNode(
     case "linkReference": {
       const address = node.type === "link" ? node.url : context.linkAddresses?.get(node.identifier);
       const label = renderChildren(node.children, { ...context, isLinkLabel: true });
+      if (address === undefined || context.isReasoning || context.isLinkLabel) {
+        return <span className="meridian-markdown__link--inert">{label}</span>;
+      }
+      const labelText = linkLabelTextOf(node);
       if (
         address &&
         context.isSettled &&
-        !context.isReasoning &&
-        !context.isLinkLabel &&
         (!URL.canParse(address) || /^[a-z]:[\\/]/iu.test(address))
       ) {
-        return <WorkspaceFile path={address}>{label}</WorkspaceFile>;
+        return (
+          <WorkspaceFile path={address} isNamed={labelText !== address}>
+            {label}
+          </WorkspaceFile>
+        );
       }
-      return address === undefined || context.isReasoning || context.isLinkLabel ? (
-        <span className="meridian-markdown__link--inert">{label}</span>
-      ) : (
-        <WebLink address={address}>{label}</WebLink>
+      return (
+        <WebLink address={address} labelText={labelText}>
+          {label}
+        </WebLink>
       );
     }
     case "image":
@@ -235,6 +241,13 @@ function renderNode(
       // An unknown type is likelier a container than a leaf; dropping it would delete words.
       return renderChildren(childrenOf(node), context);
   }
+}
+
+// Formatting a destination as code or emphasis still leaves it visible in the link.
+function linkLabelTextOf(node: PhrasingContent): string {
+  if ("children" in node) return node.children.map(linkLabelTextOf).join("");
+  if ("value" in node) return node.value;
+  return "alt" in node ? (node.alt ?? "") : "";
 }
 
 /** A term and its colon-led definitions share a paragraph in the parser's tree. */

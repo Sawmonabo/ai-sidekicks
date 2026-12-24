@@ -52,8 +52,6 @@ export interface AppShellProps {
   >;
   /** The chord a command holds now, or `undefined` while it holds none. */
   readonly readBoundChord: (commandId: string) => string | undefined;
-  /** Steps this window's color scheme to the next in its cycle. */
-  readonly onCycleColorScheme: () => void;
   /** Whether an update is staged and waiting for the restart. */
   readonly isUpdateStaged: boolean;
   /** Whether the boot cover lies over the window, which leaves the frame under it inert. */
@@ -148,7 +146,6 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           ...(reading.phase === "read" ? { count: reading.summary.waiting.length } : {}),
           onToggle: toggleNotifications,
         },
-        onCycleColorScheme: props.onCycleColorScheme,
         isUpdateStaged: props.isUpdateStaged,
       }}
       sessionsTrack={

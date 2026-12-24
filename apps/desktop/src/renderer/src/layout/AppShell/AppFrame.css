@@ -7,6 +7,7 @@
    starts the content at `env(titlebar-area-x)`; the offset is zero when the controls sit on the
    right, and absent in fullscreen. */
 :root {
+  --meridian-rail-divider: 1px;
   --meridian-frame-rail-track: max(var(--meridian-rail-width), env(titlebar-area-x, 0px));
   --meridian-window-width-floor: calc(
     var(--meridian-conversation-floor) + var(--meridian-pane-floor-widest)

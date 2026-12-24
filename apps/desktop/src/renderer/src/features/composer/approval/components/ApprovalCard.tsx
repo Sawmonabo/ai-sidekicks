@@ -162,7 +162,10 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
     >
       <div className="meridian-approval-card__details">
         <header className="meridian-composer-prompt__heading">
-          <HoverLabel text={APPROVAL_STATE_LABELS[record.state]} textRole="description">
+          <HoverLabel
+            text={record.state === "pending" ? APPROVAL_STATE_LABELS[record.state] : undefined}
+            textRole="description"
+          >
             <span className="meridian-composer-prompt__eyebrow">Approval</span>
           </HoverLabel>
           {props.position === undefined ? null : (
@@ -285,14 +288,14 @@ function approvalTitle(record: ApprovalProjectionRow): React.ReactNode {
     if (command !== undefined)
       return (
         <>
-          Run <WireFigure value={command} truncate hoverLabel={command} />
+          Run <WireFigure value={command} truncate />
         </>
       );
   }
   if (action?.kind === "network")
     return (
       <>
-        Reach <WireFigure value={record.subject} truncate hoverLabel={record.subject} />
+        Reach <WireFigure value={record.subject} truncate />
       </>
     );
   return APPROVAL_CATEGORY_LABELS[record.category];

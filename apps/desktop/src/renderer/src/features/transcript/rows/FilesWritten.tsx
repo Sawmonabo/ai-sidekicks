@@ -27,7 +27,7 @@ export function FilesWritten(): React.JSX.Element | null {
         {files.map((file) => (
           <li key={file.manifest.id}>
             <button type="button" onClick={() => list.open(file)}>
-              <WireFigure value={file.path} hoverLabel={file.path} truncate />
+              <WireFigure value={file.path} truncate />
             </button>
           </li>
         ))}

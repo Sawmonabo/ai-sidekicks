@@ -29,9 +29,12 @@
 // under the pointer changes.
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { isElement } from "@floating-ui/utils/dom";
+import { getComputedStyle, isElement } from "@floating-ui/utils/dom";
 
+import { clipsItsContents } from "#renderer/lib/clipping-ancestors.js";
+import { watchElementsResize, type ElementResizeWatch } from "#renderer/lib/element-resize.js";
 import {
+  HOVER_LABEL_CLIPPED_ATTRIBUTE,
   HOVER_LABEL_SIDE_ATTRIBUTE,
   HOVER_LABEL_SIDES,
   HOVER_LABEL_TEXT_ATTRIBUTE,
@@ -60,11 +63,23 @@ export function useShownHoverLabel(
   labelBoxRef: RefObject<Element | null>,
 ): ShownHoverLabelReading {
   const trackedRef = useRef<TrackedElements>({});
+  const resize = useRef<ElementResizeWatch | undefined>(undefined);
+  const observed = useRef(new Set<Element>());
   const [shown, setShown] = useState<ShownHoverLabel | undefined>(undefined);
 
   // Reads the label off the tracked elements, keeping the state as it was when nothing changed.
   const readShown = useCallback(() => {
-    const next = shownOf(trackedRef.current);
+    const boxes = new Set<Element>();
+    const next = shownOf(trackedRef.current, boxes);
+    // Watch only the text competing for this window's label, including text that currently fits.
+    for (const element of observed.current) {
+      if (!boxes.has(element)) resize.current?.unobserve(element);
+    }
+    for (const element of boxes) {
+      if (!observed.current.has(element)) resize.current?.observe(element);
+    }
+    observed.current = boxes;
+    trackedRef.current.shown = next?.anchor;
     setShown((current) => (isSameLabel(current, next) ? current : next));
   }, []);
 
@@ -72,20 +87,21 @@ export function useShownHoverLabel(
   // until the pointer leaves, so the focused control's label then comes back.
   const close = useCallback(() => {
     const tracked = trackedRef.current;
-    const anchor = shownOf(tracked)?.anchor;
+    const anchor = tracked.shown;
     if (anchor === undefined) {
       return;
     }
-    if (anchor === tracked.pressed) {
+    if (anchor.contains(tracked.pressed ?? null)) {
       tracked.pressed = undefined;
     }
     const focusTrigger = triggerOf(tracked.focus);
-    const isPointerLabel = anchor === triggerOf(tracked.pointer);
+    const pointerTrigger = triggerOf(tracked.pointer);
+    const isPointerLabel = pointerTrigger !== undefined && anchor.contains(pointerTrigger);
     if (isPointerLabel) {
-      tracked.dismissedPointer = anchor;
+      tracked.dismissedPointer = pointerTrigger;
     }
     tracked.dismissedFocus = focusTrigger;
-    tracked.isFocusHeldByPointer = isPointerLabel && focusTrigger !== anchor;
+    tracked.isFocusHeldByPointer = isPointerLabel && !anchor.contains(focusTrigger ?? null);
     readShown();
   }, [readShown]);
 
@@ -137,7 +153,7 @@ export function useShownHoverLabel(
     };
     // Captured on the document, ahead of the page's own handlers and the tooltip's.
     const onKeyDown = (event: KeyboardEvent): void => {
-      const anchor = shownOf(tracked)?.anchor;
+      const anchor = tracked.shown;
       if (
         !isBareEscape(event) ||
         // Escape mid-composition cancels the composition; the label keeps it from no one.
@@ -148,7 +164,7 @@ export function useShownHoverLabel(
       ) {
         return;
       }
-      if (anchor === triggerOf(tracked.focus)) {
+      if (anchor.contains(tracked.focus ?? null)) {
         event.preventDefault();
         event.stopImmediatePropagation();
       }
@@ -211,6 +227,7 @@ export function useShownHoverLabel(
     // lifts first or a held-touch menu answers it; the lift that ends that hold runs nothing.
     // Told from pointer events, since iOS raises no context menu event on a held touch.
     const view = ownerDocument.defaultView;
+    if (view) resize.current = watchElementsResize(view, readShown);
     let hold: { timer: number; x: number; y: number } | undefined;
     let isLiftAfterHold = false;
     const endHold = (): void => {
@@ -242,6 +259,7 @@ export function useShownHoverLabel(
         y: event.clientY,
         timer: view.setTimeout(() => {
           hold = undefined;
+          if (!labelAnchor(trigger)) return;
           isLiftAfterHold = true;
           tracked.pressed = trigger;
           readShown();
@@ -288,11 +306,13 @@ export function useShownHoverLabel(
     // A label can appear on any element above the pointer, which no listener has seen, so one
     // observer watches the document's label attributes for the hook's whole life.
     const observer = new MutationObserver((records) => {
-      const { pointer, focus } = tracked;
+      const { pointer, focus, pressed } = tracked;
       if (
         records.some(
           (record) =>
-            record.target.contains(focus ?? null) || record.target.contains(pointer ?? null),
+            record.target.contains(focus ?? null) ||
+            record.target.contains(pointer ?? null) ||
+            record.target.contains(pressed ?? null),
         )
       ) {
         readShown();
@@ -300,7 +320,11 @@ export function useShownHoverLabel(
     });
     observer.observe(ownerDocument, {
       subtree: true,
-      attributeFilter: [HOVER_LABEL_TEXT_ATTRIBUTE, HOVER_LABEL_SIDE_ATTRIBUTE],
+      attributeFilter: [
+        HOVER_LABEL_TEXT_ATTRIBUTE,
+        HOVER_LABEL_SIDE_ATTRIBUTE,
+        HOVER_LABEL_CLIPPED_ATTRIBUTE,
+      ],
     });
     const root = ownerDocument.documentElement;
     ownerDocument.addEventListener("pointerover", onPointerOver);
@@ -318,6 +342,8 @@ export function useShownHoverLabel(
     ownerDocument.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
       observer.disconnect();
+      resize.current?.disconnect();
+      observed.current.clear();
       ownerDocument.removeEventListener("pointerover", onPointerOver);
       root.removeEventListener("pointerleave", onPointerLeave);
       ownerDocument.removeEventListener("focusin", onFocusIn);
@@ -344,6 +370,7 @@ export function useShownHoverLabel(
  * whether the focused trigger's label was put away only along with the pointer's.
  */
 interface TrackedElements {
+  shown?: Element | undefined;
   pressed?: Element | undefined;
   pointer?: Element | undefined;
   focus?: Element | undefined;
@@ -389,13 +416,48 @@ function grayedTriggerOf(element: Element): Element | undefined {
   return grayed !== null && trigger !== undefined && grayed.contains(trigger) ? trigger : undefined;
 }
 
-function shownOf(tracked: TrackedElements): ShownHoverLabel | undefined {
+function isClipped(box: Element): boolean {
+  const horizontal = box.scrollWidth > box.clientWidth;
+  const vertical = box.scrollHeight > box.clientHeight;
+  if (!horizontal && !vertical) return false;
+  const style = getComputedStyle(box);
+  return (
+    (horizontal && clipsItsContents(style.overflowX)) ||
+    (vertical && clipsItsContents(style.overflowY))
+  );
+}
+
+function hasLabel(trigger: Element, boxes?: Set<Element>): boolean {
+  if (!trigger.isConnected) return false;
+  if (!trigger.hasAttribute(HOVER_LABEL_CLIPPED_ATTRIBUTE)) return true;
+  boxes?.add(trigger);
+  let clipped = isClipped(trigger);
+  for (const part of trigger.querySelectorAll("[data-hover-label-overflow]")) {
+    boxes?.add(part);
+    clipped ||= isClipped(part);
+  }
+  return clipped;
+}
+
+// A short note inside a button can fit even when the button's path is clipped.
+function labelAnchor(trigger: Element | undefined, boxes?: Set<Element>): Element | undefined {
+  while (trigger !== undefined) {
+    if (hasLabel(trigger, boxes)) return trigger;
+    if (trigger.matches(PRESS_TARGETS)) break;
+    trigger = triggerOf(trigger.parentElement ?? undefined);
+  }
+  return undefined;
+}
+
+function shownOf(tracked: TrackedElements, boxes: Set<Element>): ShownHoverLabel | undefined {
   const pointerTrigger = triggerOf(tracked.pointer);
   const focusTrigger = triggerOf(tracked.focus);
   const anchor =
-    triggerOf(tracked.pressed) ??
-    (pointerTrigger === tracked.dismissedPointer ? undefined : pointerTrigger) ??
-    (focusTrigger === tracked.dismissedFocus ? undefined : focusTrigger);
+    labelAnchor(triggerOf(tracked.pressed), boxes) ??
+    (pointerTrigger === tracked.dismissedPointer
+      ? undefined
+      : labelAnchor(pointerTrigger, boxes)) ??
+    (focusTrigger === tracked.dismissedFocus ? undefined : labelAnchor(focusTrigger, boxes));
   if (anchor === undefined) {
     return undefined;
   }

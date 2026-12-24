@@ -20,7 +20,6 @@ import SkillsFace from "~icons/tabler/book";
 // The attention control; Tabler's bell is curves and a half-arc clapper, with no corner radius.
 import BellFace from "~icons/tabler/bell";
 // The color-scheme control; a crescent of two arcs.
-import MoonFace from "~icons/tabler/moon";
 // Rail destination; sliders rather than the gear the set rejects, drawn as rules and handles.
 import SettingsFace from "~icons/tabler/adjustments-horizontal";
 
@@ -143,7 +142,6 @@ export const GLYPH_ICONS: Readonly<Record<GlyphName, GlyphIcon>> = {
   sessions: SessionsFace,
   skills: SkillsFace,
   bell: BellFace,
-  moon: MoonFace,
   settings: SettingsFace,
   agent: AgentFace,
   run: RunFace,

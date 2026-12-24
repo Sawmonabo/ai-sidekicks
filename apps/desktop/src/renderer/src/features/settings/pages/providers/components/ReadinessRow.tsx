@@ -1,3 +1,4 @@
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import type { ProviderReadiness } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ReactNode } from "react";
@@ -37,20 +38,24 @@ export function ReadinessRow({
         {installationWords(state)}
       </span>
       {" · "}
-      <span
-        className={
-          hasAccounts && readiness?.state !== "authenticated"
-            ? "meridian-settings-provider__attention"
-            : undefined
-        }
-        title={
+      <HoverLabel
+        textRole="description"
+        text={
           readiness?.observedAt === undefined
             ? undefined
             : `Last checked ${formatZonedDateTime(readiness.observedAt, clockLocale)}`
         }
       >
-        {status}
-      </span>
+        <span
+          className={
+            hasAccounts && readiness?.state !== "authenticated"
+              ? "meridian-settings-provider__attention"
+              : undefined
+          }
+        >
+          {status}
+        </span>
+      </HoverLabel>
       {state === "installed" && !section.availableForNewSessions && " · Off for new sessions"}
     </div>
   );

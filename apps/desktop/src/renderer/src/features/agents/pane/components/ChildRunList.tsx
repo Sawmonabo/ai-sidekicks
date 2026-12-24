@@ -3,6 +3,7 @@ import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { BackgroundMark } from "#renderer/components/BackgroundMark/BackgroundMark.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
@@ -182,37 +183,50 @@ function ChildRunRow(props: {
         </p>
       ) : null}
       {props.onToggle === undefined ? null : (
-        <button
-          type="button"
-          className="meridian-clickable-word meridian-child-runs__fold"
-          aria-label={
-            head.agentName === null ? "Nested sidekicks" : `Sidekicks under ${head.agentName}`
-          }
-          aria-expanded={props.preview === undefined}
-          onClick={props.onToggle}
+        <HoverLabel
+          text={head.agentName === null ? "Nested sidekicks" : `Sidekicks under ${head.agentName}`}
+          textRole="name"
         >
-          <Glyph
-            name={props.preview === undefined ? "chevron-down" : "chevron-right"}
-            size={GLYPH_SIZE_ROW}
-          />
-        </button>
+          <button
+            type="button"
+            className="meridian-clickable-word meridian-child-runs__fold"
+            aria-expanded={props.preview === undefined}
+            onClick={props.onToggle}
+          >
+            <Glyph
+              name={props.preview === undefined ? "chevron-down" : "chevron-right"}
+              size={GLYPH_SIZE_ROW}
+            />
+          </button>
+        </HoverLabel>
       )}
       <Row className={className} data-state={state} data-depth={depth} {...action}>
         <span className="meridian-child-runs__line">
           <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
           {head.agentName === null ? null : (
-            <span className="meridian-child-runs__name" title={head.nickname}>
-              {head.agentName}
-            </span>
+            <HoverLabel
+              text={head.nickname ?? head.agentName}
+              textRole={
+                head.nickname === undefined || head.nickname === head.agentName
+                  ? "visible-text"
+                  : "description"
+              }
+            >
+              <span className="meridian-child-runs__name">{head.agentName}</span>
+            </HoverLabel>
           )}
           {head.ask === null ? null : (
-            <span className="meridian-child-runs__task" title={head.ask}>
-              {head.ask}
-            </span>
+            <HoverLabel text={head.ask} textRole="visible-text">
+              <span className="meridian-child-runs__task">{head.ask}</span>
+            </HoverLabel>
           )}
           <span className="meridian-child-runs__tuning">{tuning}</span>
           {state === "completed" ? (
-            <Glyph name="check" size={GLYPH_SIZE_ROW} title="Completed" />
+            <HoverLabel text="Completed" textRole="name">
+              <span role="img">
+                <Glyph name="check" size={GLYPH_SIZE_ROW} />
+              </span>
+            </HoverLabel>
           ) : isSettled || inBackground || isWaiting ? null : (
             <>
               <WorkingIndicator isPaused={state === "paused"} />
@@ -256,14 +270,16 @@ function ChildRunRow(props: {
         </span>
       </Row>
       {props.preview === undefined ? null : (
-        <button
-          type="button"
-          className="meridian-clickable-word meridian-child-runs__preview"
-          onClick={props.onToggle}
-        >
-          <span aria-hidden>└ </span>
-          {props.preview}
-        </button>
+        <HoverLabel text={props.preview} textRole="visible-text">
+          <button
+            type="button"
+            className="meridian-clickable-word meridian-child-runs__preview"
+            onClick={props.onToggle}
+          >
+            <span aria-hidden>└ </span>
+            {props.preview}
+          </button>
+        </HoverLabel>
       )}
     </li>
   );

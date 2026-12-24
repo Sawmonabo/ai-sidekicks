@@ -10,10 +10,7 @@ export function RouteLink({
   navigation,
   route,
   ...props
-}: Pick<
-  React.ComponentPropsWithoutRef<"a">,
-  "aria-current" | "children" | "className" | "title"
-> & {
+}: Pick<React.ComponentPropsWithoutRef<"a">, "aria-current" | "children" | "className"> & {
   readonly navigation: RouteNavigation;
   readonly route: AppRoute;
 }): React.JSX.Element {

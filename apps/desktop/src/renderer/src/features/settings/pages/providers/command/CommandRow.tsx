@@ -1,3 +1,4 @@
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useMemo, useState, type ReactNode } from "react";
 import {
   PROVIDER_COMMAND_PATH_NOT_RUNNABLE_CODE,
@@ -107,16 +108,20 @@ export function CommandRow({
           (version?.value === lastUpdate.version && installation.latestVersion === undefined));
   const checkLabel = checkedAt === null ? "Check" : "Check again";
   const check = !unavailable && (
-    <button
-      type="button"
-      className="meridian-settings-page__action meridian-action-button"
-      title={isStopped && distro !== undefined ? `Checking starts ${distro}.` : undefined}
-      disabled={isBusy || checking}
-      aria-busy={checking}
-      onClick={() => void run(changed ? "save" : "check")}
+    <HoverLabel
+      text={isStopped && distro !== undefined ? `Checking starts ${distro}.` : undefined}
+      textRole="description"
     >
-      {checking ? "Checking…" : changed ? "Save" : checkLabel}
-    </button>
+      <button
+        type="button"
+        className="meridian-settings-page__action meridian-action-button"
+        disabled={isBusy || checking}
+        aria-busy={checking}
+        onClick={() => void run(changed ? "save" : "check")}
+      >
+        {checking ? "Checking…" : changed ? "Save" : checkLabel}
+      </button>
+    </HoverLabel>
   );
   const path = !unavailable && (
     <input
@@ -168,7 +173,6 @@ export function CommandRow({
       className="meridian-settings-page__action meridian-action-button"
       disabled={isBusy || changed}
       aria-label={installLabel}
-      title={installLabel}
       onClick={() => void run("install")}
     >
       Install

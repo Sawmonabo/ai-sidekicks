@@ -75,7 +75,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
           {body}
         </OutputHeightCut>
       )}
-      {fullRequest === "" ? null : <ToolInput name={word} input={fullRequest} />}
+      {fullRequest === "" ? null : <ToolInput input={fullRequest} />}
       {files.length === 0 ? null : (
         <div className="meridian-transcript-session-tool__files">
           {files.map((path, index) => (

@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 
 /** The session checks only names visible in the conversation. */
 export interface WorkspaceFileLinks {
@@ -17,6 +18,7 @@ export const WorkspaceFiles: React.Context<WorkspaceFileLinks | undefined> = cre
 /** Keep the label verbatim while the workspace answers or if the candidate is not a file. */
 export function WorkspaceFile(props: {
   readonly path: string;
+  readonly isNamed?: boolean;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const links = useContext(WorkspaceFiles);
@@ -33,12 +35,12 @@ export function WorkspaceFile(props: {
   const read = (): TranscriptFile | undefined => links?.file(path);
   const file = useSyncExternalStore(subscribe, read, read);
   if (!links || !file) return <>{props.children}</>;
-  return (
+  const action = `Open ${path}`;
+  const button = (
     <button
       type="button"
       className="meridian-web-link"
-      title={path}
-      aria-label={`Open ${path}`}
+      aria-label={props.isNamed ? undefined : action}
       onClick={(event) => {
         event.stopPropagation();
         void links.open(file);
@@ -46,6 +48,13 @@ export function WorkspaceFile(props: {
     >
       {props.children}
     </button>
+  );
+  return props.isNamed ? (
+    <HoverLabel text={action} textRole="name">
+      {button}
+    </HoverLabel>
+  ) : (
+    button
   );
 }
 

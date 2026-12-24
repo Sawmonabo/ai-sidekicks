@@ -71,6 +71,7 @@
 }
 
 .meridian-new-session__row-title .meridian-new-session__row-detail {
+  display: flex;
   margin-inline-start: 0;
   overflow: hidden;
 }

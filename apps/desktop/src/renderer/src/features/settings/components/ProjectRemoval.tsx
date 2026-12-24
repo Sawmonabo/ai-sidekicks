@@ -49,7 +49,7 @@ export function ProjectRemoval(props: {
           This cannot be undone.
         </FolderRemovalConfirm>
       ) : (
-        <HoverLabel text={isBusy ? busy(runningSessionId) : label} textRole="description">
+        <HoverLabel text={isBusy ? busy(runningSessionId) : undefined} textRole="description">
           <button
             type="button"
             className="meridian-clickable-word"

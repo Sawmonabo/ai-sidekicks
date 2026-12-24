@@ -89,7 +89,7 @@ export function InspectedEntity({
         <>
           <Fact label="Path">
             {displayPath ? (
-              <WireFigure value={displayPath} hoverLabel={displayPath} truncate />
+              <WireFigure value={displayPath} truncate />
             ) : (
               <span>{checkout.workspace.lastError ?? "Preparing folder…"}</span>
             )}
@@ -174,11 +174,7 @@ function Address({
   return (
     <Fact label="Address">
       <span className="meridian-inspector__row">
-        <WireFigure
-          value={showPlace ? label + " · " + address : address}
-          hoverLabel={address}
-          truncate
-        />
+        <WireFigure value={showPlace ? label + " · " + address : address} truncate />
         <CopyButton label="Copy address" clipboardCopy={copy} />
       </span>
     </Fact>
@@ -207,11 +203,11 @@ function BranchFacts({
   return (
     <>
       <Fact label="Branch">
-        <WireFigure value={headBranch} hoverLabel={headBranch} truncate />
+        <WireFigure value={headBranch} truncate />
       </Fact>
       <Fact label="Against base">
         <span className="meridian-inspector__row">
-          <WireFigure value={baseBranch} hoverLabel={baseBranch} truncate />
+          <WireFigure value={baseBranch} truncate />
           <WireFigure
             value={"↑ " + formatCount(aheadOfBase) + " ↓ " + formatCount(behindBase)}
             hoverLabel={

@@ -450,7 +450,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                           ? "Remove"
                           : busyWords(row.runningSessionId)
                       }
-                      textRole="description"
+                      textRole={row.runningSessionId === undefined ? "spoken" : "description"}
                     >
                       <button
                         type="button"

@@ -14,7 +14,7 @@
 
 /* The title bar uses the artwork's silhouette in the active theme's contrasting ink. */
 .meridian-logo-mark[data-variant="caption"] {
-  inline-size: var(--meridian-space-8);
+  inline-size: 100%;
   block-size: 100%;
   background-color: var(--meridian-accent-text);
 }

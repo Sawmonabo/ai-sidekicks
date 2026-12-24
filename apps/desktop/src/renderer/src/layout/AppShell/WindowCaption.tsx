@@ -1,10 +1,9 @@
 import { useCallback, useEffect } from "react";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LogoMark } from "#renderer/components/LogoMark/LogoMark.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import "./WindowCaption.css";
 
 /** The application menu and the focused view's title beside the native window controls. */
@@ -59,17 +58,16 @@ export function WindowCaption({
 
   return (
     <div className="meridian-caption">
-      <button
-        type="button"
-        className="meridian-caption__brand"
-        aria-label={`${appTitle} menu`}
-        aria-haspopup="menu"
-        onClick={showMenu}
-      >
-        <LogoMark variant="caption" />
-        <span className="meridian-caption__name">{appTitle}</span>
-        <Glyph name="chevron-down" size={GLYPH_SIZE_ROW} />
-      </button>
+      <HoverLabel text={`${appTitle} menu`} textRole="name" side="bottom">
+        <button
+          type="button"
+          className="meridian-caption__brand"
+          aria-haspopup="menu"
+          onClick={showMenu}
+        >
+          <LogoMark variant="caption" />
+        </button>
+      </HoverLabel>
       {title === appTitle ? null : (
         <span className="meridian-caption__title" aria-hidden="true">
           {title}

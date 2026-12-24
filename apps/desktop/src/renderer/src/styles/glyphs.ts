@@ -70,7 +70,6 @@ export const GLYPH_NAMES = [
   "sessions",
   "skills",
   "bell",
-  "moon",
   "settings",
   // --- Entity and pane kinds.
   "agent",

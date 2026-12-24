@@ -376,24 +376,24 @@ function PlaceSwitch({
   const reading = placeReading(section, place);
   const installation = reading?.installation;
   const canToggle = installation?.state === "installed";
-  const where =
-    place === undefined ? "" : place === "windows" ? " on Windows" : ` in ${place.distro}`;
-  const missing = !reading?.isChecking && installation?.state === "notInstalled";
-  const title = missing
-    ? `${section.name} is not installed${where}.`
-    : canToggle
-      ? undefined
-      : installationWords(reading?.isChecking ? "checking" : installation?.state);
-  const why = missing && place !== undefined ? installationWords(installation.state) : title;
+  const why = canToggle
+    ? undefined
+    : installationWords(reading?.isChecking ? "checking" : installation?.state);
+  const reasonId = useId();
   return (
-    <div className="meridian-provider-command__switch" title={title}>
+    <div className="meridian-provider-command__switch">
       <label htmlFor={switchId}>
         <span className="meridian-visually-hidden">{rowLabel} </span>
         {label}
       </label>
-      {why !== undefined && <span className="meridian-settings-page__aside">{why}</span>}
+      {why !== undefined && (
+        <span id={reasonId} className="meridian-settings-page__aside">
+          {why}
+        </span>
+      )}
       <Switch
         id={switchId}
+        aria-describedby={why === undefined ? undefined : reasonId}
         checked={checked}
         disabled={!canToggle || disabled || saving}
         onCheckedChange={onChange}

@@ -13,7 +13,7 @@ export function WorkspaceChip(props: {
       {projectName === undefined ? (
         "Session workspace"
       ) : (
-        <WireFigure value={projectName} hoverLabel={projectName} truncate />
+        <WireFigure value={projectName} truncate />
       )}
     </span>
   );

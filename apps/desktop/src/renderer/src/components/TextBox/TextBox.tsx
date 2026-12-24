@@ -13,6 +13,7 @@ import "./TextBox.css";
 import { useRef } from "react";
 
 import {
+  HOVER_LABEL_CLIPPED_ATTRIBUTE,
   HOVER_LABEL_SIDE_ATTRIBUTE,
   HOVER_LABEL_TEXT_ATTRIBUTE,
   type HoverLabelTriggerProps,
@@ -59,6 +60,7 @@ export function TextBox(props: TextBoxProps): React.JSX.Element {
     scrollerRef,
     [HOVER_LABEL_TEXT_ATTRIBUTE]: hoverLabel,
     [HOVER_LABEL_SIDE_ATTRIBUTE]: hoverLabelSide,
+    [HOVER_LABEL_CLIPPED_ATTRIBUTE]: whenClipped,
     ...fieldProps
   } = props;
   const ownFieldRef = useRef<HTMLTextAreaElement | null>(null);
@@ -69,6 +71,7 @@ export function TextBox(props: TextBoxProps): React.JSX.Element {
   const frameHoverLabel: TextBoxHoverLabelProps = {
     [HOVER_LABEL_TEXT_ATTRIBUTE]: hoverLabel,
     [HOVER_LABEL_SIDE_ATTRIBUTE]: hoverLabelSide,
+    [HOVER_LABEL_CLIPPED_ATTRIBUTE]: whenClipped,
   };
   const sizeClassName = maxRows === undefined ? "" : " meridian-text-box--grows";
   const lines: TextBoxLines = {
@@ -116,7 +119,9 @@ export function TextBox(props: TextBoxProps): React.JSX.Element {
  */
 type TextBoxHoverLabelProps = Pick<
   HoverLabelTriggerProps,
-  typeof HOVER_LABEL_TEXT_ATTRIBUTE | typeof HOVER_LABEL_SIDE_ATTRIBUTE
+  | typeof HOVER_LABEL_TEXT_ATTRIBUTE
+  | typeof HOVER_LABEL_SIDE_ATTRIBUTE
+  | typeof HOVER_LABEL_CLIPPED_ATTRIBUTE
 >;
 
 /** Carries the box's line counts into its sheet. */

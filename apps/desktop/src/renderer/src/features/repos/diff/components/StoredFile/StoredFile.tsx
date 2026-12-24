@@ -53,7 +53,7 @@ export function StoredFile({
   return (
     <div className="meridian-stored-file">
       <div className="meridian-stored-file__path">
-        {title && <WireFigure value={title} hoverLabel={title} truncate />}
+        {title && <WireFigure value={title} truncate />}
         {file?.path && <FileActions path={file.path} sessionId={sessionId} line={line} />}
       </div>
       {version && (

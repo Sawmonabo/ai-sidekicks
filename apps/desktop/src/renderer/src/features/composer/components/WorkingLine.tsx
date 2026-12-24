@@ -209,14 +209,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         {start === undefined ? null : (
           <span className="meridian-composer-readings">
             <Elapsed start={start} stopped={stopped} stoppedAt={props.stoppedAt} />
-            {isChild ? null : (
-              <HoverLabel text={formatCount(tokens, locale)} textRole="description">
-                <span>
-                  <span className="meridian-working-line__arrow">↓</span>{" "}
-                  {formatCompactCount(tokens, locale).toLowerCase()}
-                </span>
-              </HoverLabel>
-            )}
+            {isChild ? null : <TokenCount tokens={tokens} locale={locale} />}
           </span>
         )}
         {props.isThinking && !props.switchingTo ? <span>Thinking</span> : null}
@@ -306,6 +299,24 @@ interface WorkingLineProps {
   readonly children?: React.ReactNode;
 }
 
+function TokenCount({
+  tokens,
+  locale,
+}: {
+  readonly tokens: number;
+  readonly locale: string;
+}): React.JSX.Element {
+  const compact = formatCompactCount(tokens, locale).toLowerCase();
+  const exact = formatCount(tokens, locale);
+  return (
+    <HoverLabel text={exact === compact ? undefined : exact} textRole="description">
+      <span>
+        <span className="meridian-working-line__arrow">↓</span> {compact}
+      </span>
+    </HoverLabel>
+  );
+}
+
 function RunControls(props: {
   readonly controls: WorkingLineProps["controls"];
   readonly paused: boolean;
@@ -317,7 +328,7 @@ function RunControls(props: {
         control === "interrupt" ? (
           <HoverLabel
             key={control}
-            text={chord && "Interrupt · " + formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)}
+            text={chord && formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)}
             textRole="description"
           >
             <button

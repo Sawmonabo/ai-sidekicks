@@ -1,7 +1,5 @@
-// The icon rail: the destinations, a spacer, the attention and color-scheme controls, then Settings
-// at the foot, always in the same place, so a person builds muscle memory. It renders exactly the
-// entries it is handed and has no availability flag: an unreachable destination is absent, not
-// disabled. Sessions and the bell each open and shut a list in the sessions track rather than
+// The rail keeps notifications and Settings at the foot, below the destinations and a spacer.
+// Only reachable destinations are handed to it. Sessions and the bell each toggle a list instead of
 // navigating. The rail carries no color except the accent on the current destination and on a
 // button while its list is open, and two marks: the attention pip and the Settings dot. Each
 // control has one string, its hover label and its spoken name at once.
@@ -11,7 +9,6 @@ import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import type { RailDestination } from "#renderer/routing/readers.js";
-import { RAIL_CONTROL_LABELS } from "./control-labels.js";
 import { useRailNames } from "./hooks/useRailNames.js";
 
 import "./NavigationRail.css";
@@ -63,8 +60,6 @@ export interface NavigationRailProps {
   /** The Sessions button's act: the sessions list it shows and hides. */
   readonly sessionsList: RailListControl;
   readonly attention: RailAttentionControl;
-  /** Steps the color scheme to the next in its cycle. */
-  readonly onCycleColorScheme: () => void;
   /** Whether an update is staged and waiting for the restart, which marks Settings with a dot. */
   readonly isUpdateStaged: boolean;
 }
@@ -104,17 +99,6 @@ export function NavigationRail(props: NavigationRailProps): React.JSX.Element {
                   <DerivedFigure text={names.pipFigure} />
                 </span>
               )}
-            </button>
-          </HoverLabel>
-        </li>
-        <li className="meridian-rail__item">
-          <HoverLabel text={RAIL_CONTROL_LABELS.colorScheme} textRole="name" side="right">
-            <button
-              type="button"
-              className="meridian-rail__button"
-              onClick={props.onCycleColorScheme}
-            >
-              <Glyph size={GLYPH_SIZE_NAVIGATION} name="moon" />
             </button>
           </HoverLabel>
         </li>

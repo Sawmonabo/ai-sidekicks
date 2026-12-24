@@ -107,12 +107,7 @@ export function AccountUsageControls({
                   : "Turn on Keep this account fresh to start windows automatically.",
               ]}
             />
-            <div
-              className="meridian-accounts__nested"
-              title={
-                canStart ? undefined : "The switch above is off, so nothing wakes this computer."
-              }
-            >
+            <div className="meridian-accounts__nested">
               <PreferenceToggleRow
                 control={{ id: `wake-${account.accountId}`, label: "Wake this computer for it" }}
                 checked={canWake}
@@ -122,7 +117,9 @@ export function AccountUsageControls({
                   void change({ wakeForWindowStartEnabled })
                 }
                 descriptionLines={[
-                  "Wakes this computer for a reset so the new window starts on time.",
+                  canStart
+                    ? "Wakes this computer for a reset so the new window starts on time."
+                    : "Turn on automatic window starts to wake this computer.",
                   ...(bridge.app.platform === "win32"
                     ? []
                     : [

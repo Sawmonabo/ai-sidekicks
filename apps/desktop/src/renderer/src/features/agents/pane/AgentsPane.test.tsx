@@ -15,6 +15,7 @@ import type {
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { AgentChildRunStopAllRequest } from "@ai-sidekicks/contracts/run/children";
 
+import { HOVER_LABEL_TEXT_ATTRIBUTE } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { ManualClock } from "#renderer/lib/clock.js";
 import { REFRESH_MAX_WAIT_MS } from "#renderer/lib/reads/refresh/caps.js";
@@ -38,7 +39,7 @@ describe("the Sidekicks pane's list view", () => {
     const { container, requests } = await renderPane(recordingCalls().calls);
 
     const workerName = screen.getByText("worker");
-    expect(workerName.getAttribute("title")).toBe("Euler");
+    expect(workerName.getAttribute(HOVER_LABEL_TEXT_ATTRIBUTE)).toBe("Euler");
     expect(container.textContent).not.toContain("Euler");
     expect(container.textContent).toContain("Fix parser");
 
@@ -47,7 +48,7 @@ describe("the Sidekicks pane's list view", () => {
       await crossMacrotaskBoundary();
     });
     fireEvent.click(screen.getByRole("button", { name: "All" }));
-    expect(screen.getByText("worker").getAttribute("title")).toBe("Euler");
+    expect(screen.getByText("worker").getAttribute(HOVER_LABEL_TEXT_ATTRIBUTE)).toBe("Euler");
     fireEvent.click(screen.getByText("worker"));
     expect(requests).toEqual([
       { method: "agent.definition.list", params: {} },

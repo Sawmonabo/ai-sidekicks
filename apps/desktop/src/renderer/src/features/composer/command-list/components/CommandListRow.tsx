@@ -1,4 +1,5 @@
 import { AgentIdentity } from "#renderer/components/AgentIdentity/AgentIdentity.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
@@ -45,12 +46,17 @@ export function CommandListRow(props: {
             <span className="meridian-command-discovery__origin">{origin}</span>
           )}
           {entry.source === "skill" && entry.hint !== undefined ? (
-            <span title={entry.skill.folderPath} className="meridian-command-discovery__hint">
-              {entry.hint}
-            </span>
+            <HoverLabel
+              text={entry.skill.folderPath}
+              textRole={entry.skill.folderPath === entry.hint ? "visible-text" : "description"}
+            >
+              <span className="meridian-command-discovery__hint">{entry.hint}</span>
+            </HoverLabel>
           ) : null}
           {!disabled && entry.description !== undefined ? (
-            <span className="meridian-command-discovery__description">{entry.description}</span>
+            <HoverLabel text={entry.description} textRole="visible-text">
+              <span className="meridian-command-discovery__description">{entry.description}</span>
+            </HoverLabel>
           ) : null}
         </>
       )}

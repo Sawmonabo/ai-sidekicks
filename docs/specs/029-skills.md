@@ -78,7 +78,7 @@ The consequence this spec is built on: **a skill authored once can be made avail
 - **Rail.** As above: five destinations, Skills current, the open book.
 - **Header.** The title `Skills`, the count of folders, one search field, `Browse plugins` and `New skill`. No view strip and no tabs. `Browse plugins` opens `#/sidekicks/plugins`. While a folder is open the header carries the skill's name in place of the title, and the count, the search field, `Browse plugins` and `New skill` are put away until the folder is closed.
 - **Body.** The list and the open folder; exactly one is drawn at a time and the other is emptied.
-- **Shared layout.** The collapsed sessions track, the bell with its list and the color-scheme control are the console's shared layout and this screen carries them unchanged.
+- **Shared layout.** The collapsed sessions track and the bell with its list are the console's shared layout and this screen carries them unchanged.
 
 ### The list
 

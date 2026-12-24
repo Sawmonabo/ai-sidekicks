@@ -1,4 +1,4 @@
-/** The labels of the rail's two controls, which their palette rows share. */
+/** Command names, shared with the rail where the action has a button. */
 export const RAIL_CONTROL_LABELS = {
   notifications: "Notifications",
   colorScheme: "Color scheme",

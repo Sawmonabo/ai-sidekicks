@@ -39,7 +39,6 @@ const RAIL: NavigationRailProps = {
     controlsId: "frame-fixture-notifications",
     onToggle: () => undefined,
   },
-  onCycleColorScheme: () => undefined,
   isUpdateStaged: false,
 };
 

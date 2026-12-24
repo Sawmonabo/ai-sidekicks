@@ -128,7 +128,10 @@ function PaneButton({
   readonly children: ReactNode;
 }): React.JSX.Element {
   return (
-    <HoverLabel textRole="description" text={control.reason ?? hint ?? label}>
+    <HoverLabel
+      textRole={control.reason || hint ? "description" : "spoken"}
+      text={control.reason ?? hint ?? label}
+    >
       <button
         type="button"
         aria-label={label}

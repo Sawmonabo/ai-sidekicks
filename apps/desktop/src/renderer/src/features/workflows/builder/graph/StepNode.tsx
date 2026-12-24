@@ -14,6 +14,7 @@ import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { ItemCount } from "../../canvas/ItemCount.js";
@@ -146,19 +147,25 @@ export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.
             );
             const input = side === "inputs";
             const tool = handle.type === "tool";
+            const showLabel = tool || peers.length > 1;
             return (
-              <Handle
+              <HoverLabel
                 key={handle.id}
-                id={handle.id}
-                type={input ? "target" : "source"}
-                isConnectableStart={!input || handles.category !== "trigger"}
-                position={position}
-                title={handle.label}
-                data-tool={tool}
-                style={style}
+                text={showLabel ? undefined : handle.label}
+                textRole="spoken"
               >
-                {(tool || peers.length > 1) && <span>{handle.label}</span>}
-              </Handle>
+                <Handle
+                  aria-label={handle.label}
+                  id={handle.id}
+                  type={input ? "target" : "source"}
+                  isConnectableStart={!input || handles.category !== "trigger"}
+                  position={position}
+                  data-tool={tool}
+                  style={style}
+                >
+                  {showLabel && <span>{handle.label}</span>}
+                </Handle>
+              </HoverLabel>
             );
           }),
         )}

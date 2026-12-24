@@ -15,7 +15,8 @@
   inset-inline-start: env(titlebar-area-x, 0px);
   inline-size: env(titlebar-area-width, 100%);
   block-size: env(titlebar-area-height, 0px);
-  display: flex;
+  display: grid;
+  grid-template-columns: var(--meridian-rail-width) minmax(0, 1fr);
   align-items: center;
   overflow: clip;
   container-type: size;
@@ -28,18 +29,14 @@
 }
 
 .meridian-caption__brand {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--meridian-space-1);
-  margin-inline-start: var(--meridian-space-2);
+  justify-self: center;
+  margin-inline-end: var(--meridian-rail-divider);
+  inline-size: var(--meridian-rail-button-size);
   block-size: calc(100% - var(--meridian-space-1));
-  padding: 0 var(--meridian-space-2) 0 0;
-  color: var(--meridian-text);
+  padding: 0;
   border: 0;
   border-radius: var(--meridian-radius-md);
   background: transparent;
-  font: inherit;
-  font-weight: 600;
   app-region: no-drag;
 }
 
@@ -48,7 +45,8 @@
 }
 
 .meridian-caption__title {
-  flex: 1 1 0;
+  /* Balance the native controls on the right while leaving room in a narrow pane. */
+  margin-inline-start: clamp(0px, 100vw - 100cqw - var(--meridian-rail-width), 25cqw);
   min-inline-size: 0;
   padding-inline: var(--meridian-space-3);
   overflow: hidden;
@@ -60,13 +58,6 @@
 /* Keep the menu button out of the tab order when fullscreen hides the window controls. */
 @container (block-size: 0px) {
   .meridian-caption__brand {
-    display: none;
-  }
-}
-
-/* A detached pane can fit the menu mark and a short title, but not the wordmark. */
-@container (inline-size < 22rem) {
-  .meridian-caption__name {
     display: none;
   }
 }

@@ -1,3 +1,4 @@
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useCallback, useState, type ReactNode } from "react";
 import type {
   ProviderProtectedPath,
@@ -126,13 +127,15 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
           {paths.value.entries.map((entry) => (
             <div key={JSON.stringify(entry)}>
               <code>{placedPath(entry.pattern, "place" in entry ? entry.place : undefined)}</code>
-              <span
-                className="meridian-settings-page__aside"
-                title={"sourcePath" in entry ? entry.sourcePath : undefined}
+              <HoverLabel
+                text={"sourcePath" in entry ? entry.sourcePath : undefined}
+                textRole="description"
               >
-                {" · "}
-                {pathSources[entry.source]}
-              </span>
+                <span className="meridian-settings-page__aside">
+                  {" · "}
+                  {pathSources[entry.source]}
+                </span>
+              </HoverLabel>
             </div>
           ))}
         </>

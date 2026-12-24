@@ -2,6 +2,7 @@ import { useContext, useSyncExternalStore } from "react";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
 import { RunningCommandRow } from "#renderer/components/RunningCommandRow/RunningCommandRow.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -51,6 +52,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const { row, liveText } = props;
   const heading = toolRowHeadingOf(row);
   const { word, file, argument, patchCall, failed, exit, outcome } = heading;
+  const originalName = heading.originalName === word ? undefined : heading.originalName;
   const inputOnly = holdsToolInput(row);
   const input = inputOnly ? row.content : row.toolResult?.arguments;
   const hasOutput =
@@ -108,13 +110,14 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       {exit === undefined ? null : <span className="meridian-transcript-tool__exit">{exit}</span>}
       {exit && summary ? " " : null}
       {summary ? (
-        <span
-          className="meridian-transcript-tool__summary"
-          data-complete={(open && (short || !hasOutput)) || undefined}
-          title={summary}
-        >
-          {summary}
-        </span>
+        <HoverLabel text={summary} textRole="visible-text">
+          <span
+            className="meridian-transcript-tool__summary"
+            data-complete={(open && (short || !hasOutput)) || undefined}
+          >
+            {summary}
+          </span>
+        </HoverLabel>
       ) : null}
     </div>
   ) : null;
@@ -122,7 +125,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
     <ToolLine
       word={word}
       server={heading.server}
-      originalName={heading.originalName}
+      originalName={originalName}
       subject={file ? <ToolFile file={file} label={argument} /> : argument}
       subjectTitle={argument}
       changes={
@@ -144,7 +147,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       {canCopy || moreInput ? (
         <div className="meridian-transcript-tool__actions">
           {canCopy ? <CopyButton look="action" label="Copy output" clipboardCopy={copy} /> : null}
-          {moreInput ? <ToolInput name={heading.originalName ?? word} input={moreInput} /> : null}
+          {moreInput ? <ToolInput name={originalName} input={moreInput} /> : null}
         </div>
       ) : null}
     </ToolLine>
@@ -168,7 +171,7 @@ function ToolFile({
   const separator = Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\")) + 1;
   const path = (
     <>
-      <bdi dir="rtl" className="meridian-tool-card__directory">
+      <bdi dir="rtl" className="meridian-tool-card__directory" data-hover-label-overflow="">
         <bdi dir="ltr">{label.slice(0, separator)}</bdi>
       </bdi>
       <bdi className="meridian-tool-card__filename">{label.slice(separator)}</bdi>
@@ -178,7 +181,6 @@ function ToolFile({
     <button
       className="meridian-tool-card__path"
       type="button"
-      title={label}
       data-copy-as-text=""
       aria-label={`Open ${label}`}
       onClick={(event) => {

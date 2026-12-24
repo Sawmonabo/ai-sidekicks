@@ -18,9 +18,10 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
  * What a hover label's words are to assistive technology: `name`, the trigger's accessible name,
  * which the label writes as its `aria-label`; `description`, words the trigger does not say, such
  * as an exact figure under a formatted one; `visible-text`, the trigger's own text again, such as
- * a truncated path.
+ * a path. Only clipped visible text needs a label. Use `spoken` for a hint already included in
+ * the accessible name, such as the state a dot represents.
  */
-export type HoverLabelTextRole = "name" | "description" | "visible-text";
+export type HoverLabelTextRole = "name" | "description" | "visible-text" | "spoken";
 
 /** The sides of its trigger a hover label can prefer. */
 export const HOVER_LABEL_SIDES = ["top", "right", "bottom", "left"] as const;
@@ -33,6 +34,9 @@ export const HOVER_LABEL_TEXT_ATTRIBUTE = "data-hover-label";
 
 /** The trigger attribute holding the side a hover label prefers. */
 export const HOVER_LABEL_SIDE_ATTRIBUTE = "data-hover-label-side";
+
+/** The trigger repeats its text only when it or a marked part of it is clipped. */
+export const HOVER_LABEL_CLIPPED_ATTRIBUTE = "data-hover-label-when-clipped";
 
 /** Props for `HoverLabel`. */
 export type HoverLabelProps = HoverLabelWords & {
@@ -49,11 +53,15 @@ export type HoverLabelProps = HoverLabelWords & {
 export interface HoverLabelTriggerProps {
   readonly [HOVER_LABEL_TEXT_ATTRIBUTE]?: string | undefined;
   readonly [HOVER_LABEL_SIDE_ATTRIBUTE]?: HoverLabelSide | undefined;
+  readonly [HOVER_LABEL_CLIPPED_ATTRIBUTE]?: "" | undefined;
   readonly "aria-label"?: string | undefined;
   readonly "aria-describedby"?: string | undefined;
 }
 
-/** Draws `children` with the app's hover label of `text`, spoken once as `textRole` says. */
+/**
+ * A visible-text label measures its trigger. Mark any separately clipped text inside it with
+ * `data-hover-label-overflow=""`, for example the folder in a path with a fixed file name.
+ */
 export function HoverLabel(props: HoverLabelProps): React.JSX.Element {
   const ownerWindow = useOwnerWindow();
   const descriptionId = useId();
@@ -67,9 +75,16 @@ export function HoverLabel(props: HoverLabelProps): React.JSX.Element {
       ? {}
       : {
           [HOVER_LABEL_TEXT_ATTRIBUTE]: text,
+          ...(props.textRole === "visible-text" ? { [HOVER_LABEL_CLIPPED_ATTRIBUTE]: "" } : {}),
           ...(props.side === undefined ? {} : { [HOVER_LABEL_SIDE_ATTRIBUTE]: props.side }),
           ...(props.textRole === "name" ? { "aria-label": text } : {}),
-          ...(isDescription ? { "aria-describedby": descriptionId } : {}),
+          ...(isDescription
+            ? {
+                "aria-describedby": [props.children.props["aria-describedby"], descriptionId]
+                  .filter(Boolean)
+                  .join(" "),
+              }
+            : {}),
         };
   return (
     <>

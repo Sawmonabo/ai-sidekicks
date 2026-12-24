@@ -57,8 +57,10 @@ function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
     </>
   ) : (
     <>
-      <span className="meridian-diff-files__path">
-        <bdi className="meridian-diff-files__folder">{entry.path.slice(0, split)}</bdi>
+      <span className="meridian-diff-files__path" data-hover-label-overflow="">
+        <bdi className="meridian-diff-files__folder" data-hover-label-overflow="">
+          {entry.path.slice(0, split)}
+        </bdi>
         <bdi>{entry.path.slice(split)}</bdi>
       </span>
       {entry.newestTurn === undefined ? null : <span>turn {formatCount(entry.newestTurn)}</span>}

@@ -9,7 +9,6 @@
 // Everything below reads the window it is in from `OwnerWindowProvider`, and runs its frame work
 // on that window's own paint through `WindowClockProvider`.
 
-import { useCallback } from "react";
 import { createPortal } from "react-dom";
 
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
@@ -180,10 +179,6 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
     canTakeChords: hasServiceAnswered,
   });
 
-  const cycleColorScheme = useCallback(() => {
-    appearance.chooseNextScheme();
-  }, [appearance]);
-
   // The window's one reading of the updater, which the rail's Settings dot and Settings › General
   // read.
   const clock = useClock();
@@ -258,7 +253,6 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
                 lastSettingsPage={appStores.lastSettingsPage}
                 palette={palette}
                 readBoundChord={readBoundChord}
-                onCycleColorScheme={cycleColorScheme}
                 isUpdateStaged={isUpdateStaged(updateReading.reading)}
                 isUnderBootCover={!hasServiceAnswered}
                 onWindowFloorChange={(floor) => {

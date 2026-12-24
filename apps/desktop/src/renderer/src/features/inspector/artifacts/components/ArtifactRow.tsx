@@ -19,7 +19,7 @@ export function ArtifactRow({
   return (
     <button type="button" className="meridian-inspector-artifact" onClick={() => open(row)}>
       <Chip label={row.kind === "plan" ? "Plan" : "File"} />
-      <WireFigure value={name} hoverLabel={name} truncate />
+      <WireFigure value={name} truncate />
       <span className="meridian-inspector-artifact__stamp">
         <WireFigure
           value={formatClockTime(createdAt, locale)}

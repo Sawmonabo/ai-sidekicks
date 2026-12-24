@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
@@ -125,45 +126,58 @@ export function ChildRunView(props: {
       <header>
         <div className="meridian-child-runs__line">
           <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
-          {name === null ? null : <span title={head.nickname}>{name}</span>}
+          {name === null ? null : (
+            <HoverLabel
+              text={head.nickname ?? name}
+              textRole={
+                head.nickname === undefined || head.nickname === name
+                  ? "visible-text"
+                  : "description"
+              }
+            >
+              <span className="meridian-child-runs__name">{name}</span>
+            </HoverLabel>
+          )}
         </div>
         {head.ask === null ? null : (
-          <div className="meridian-child-runs__task" title={head.ask}>
-            {head.ask}
-          </div>
+          <HoverLabel text={head.ask} textRole="visible-text">
+            <div className="meridian-child-runs__task">{head.ask}</div>
+          </HoverLabel>
         )}
-        <div
-          className="meridian-child-runs__foot"
-          title={formatZonedDateTime(head.startedAt, locale)}
-        >
+        <div className="meridian-child-runs__foot">
           {[
             provider,
             head.modelId,
             head.effort === undefined ? undefined : effortWord(head.effort),
             formatCompactCount(head.tokens, locale) + (head.tokens === 1 ? " token" : " tokens"),
             formatUsdMicros(head.spendUsdMicros),
-            started === undefined
-              ? undefined
-              : "started " + dateTimeFormatFor("clockMinute", locale).format(started),
           ]
             .filter((part) => part !== undefined)
             .join(" · ")}
+          {started === undefined ? null : (
+            <>
+              {" · "}
+              <HoverLabel text={formatZonedDateTime(head.startedAt, locale)} textRole="description">
+                <span>started {dateTimeFormatFor("clockMinute", locale).format(started)}</span>
+              </HoverLabel>
+            </>
+          )}
         </div>
         <nav aria-label="Ancestry" className="meridian-child-runs__bar">
           {head.ancestry.map((member, index) => {
             const ancestor = ancestors.get(index);
             if (ancestor === undefined && (index > 0 || member.kind !== "agent")) return null;
             const key = ancestor?.childRunId ?? memberKeyOf(member);
-            return (
-              <button
-                key={key}
-                type="button"
-                aria-label={ancestor?.head.agentName === null ? "Open parent sidekick" : undefined}
-                onClick={() => onOpen(ancestor)}
-              >
-                {ancestor === undefined
-                  ? "Lead"
-                  : (ancestor.head.agentName ?? <Glyph name="agent" />)}
+            const label = ancestor === undefined ? "Lead" : ancestor.head.agentName;
+            return label === null ? (
+              <HoverLabel key={key} text="Open parent sidekick" textRole="name">
+                <button type="button" onClick={() => onOpen(ancestor)}>
+                  <Glyph name="agent" />
+                </button>
+              </HoverLabel>
+            ) : (
+              <button key={key} type="button" onClick={() => onOpen(ancestor)}>
+                {label}
               </button>
             );
           })}

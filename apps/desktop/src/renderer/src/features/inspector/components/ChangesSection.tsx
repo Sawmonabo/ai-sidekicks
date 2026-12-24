@@ -57,7 +57,7 @@ export function ChangesSection({
                   className="meridian-inspector__row"
                   onClick={() => open(file.path)}
                 >
-                  <WireFigure value={file.path} hoverLabel={file.path} truncate />
+                  <WireFigure value={file.path} truncate />
                   <Counts {...file} />
                 </button>
               </li>

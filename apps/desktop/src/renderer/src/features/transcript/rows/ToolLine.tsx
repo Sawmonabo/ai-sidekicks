@@ -1,5 +1,6 @@
 import { useContext, useRef } from "react";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { TranscriptRowLayout } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
@@ -10,6 +11,7 @@ import "./ToolLine.css";
 /** The word and input share one line. The result and its details start under the word. */
 export function ToolLine(props: ToolLineProps): React.JSX.Element {
   const { word, open, onToggle } = props;
+  const name = props.server === undefined ? word : `${word} · ${props.server}`;
   const selection = useContext(ViewportSelectionTrackerContext);
   const clearsSelection = useRef(false);
   const mark = toolMark(props.isSession ? "Session" : word);
@@ -44,19 +46,22 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
             <Glyph name={mark.glyph} size={GLYPH_SIZE_CHROME} />
           </span>
           <div className="meridian-transcript-tool__line">
-            <span className="meridian-tool-card__name" title={props.originalName}>
-              {word}
-              {props.server === undefined ? null : ` · ${props.server}`}
-            </span>
-            {props.subject ? " " : null}
-            <span
-              ref={props.subjectRef}
-              className="meridian-tool-card__subject"
-              title={props.subjectTitle}
-              data-has-changes={props.changes ? true : undefined}
+            <HoverLabel
+              text={props.originalName ?? name}
+              textRole={props.originalName === undefined ? "visible-text" : "description"}
             >
-              {props.subject}
-            </span>
+              <span className="meridian-tool-card__name">{name}</span>
+            </HoverLabel>
+            {props.subject ? " " : null}
+            <HoverLabel text={props.subjectTitle} textRole="visible-text">
+              <span
+                ref={props.subjectRef}
+                className="meridian-tool-card__subject"
+                data-has-changes={props.changes ? true : undefined}
+              >
+                {props.subject}
+              </span>
+            </HoverLabel>
             {props.changes ? " " : null}
             {props.changes}
             {props.failed ? " " : null}

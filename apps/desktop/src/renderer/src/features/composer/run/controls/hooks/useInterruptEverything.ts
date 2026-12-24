@@ -24,7 +24,7 @@ export function useInterruptEverything(
 ): {
   readonly stop: () => Promise<void>;
   readonly busy: boolean;
-  readonly title: string;
+  readonly title: string | undefined;
   readonly failures: readonly SessionInterruptOutcome[];
 } {
   const stops = stopsFor(session);
@@ -34,8 +34,7 @@ export function useInterruptEverything(
     (binding) => binding.commandId === INTERRUPT_EVERYTHING_COMMAND_ID,
   )?.chord;
   const title =
-    "Interrupt everything" +
-    (chord === undefined ? "" : " · " + formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION));
+    chord === undefined ? undefined : formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION);
   const stop = useCallback(
     () =>
       stops.stop(() =>

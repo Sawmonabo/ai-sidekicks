@@ -104,13 +104,13 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               }}
             >
               <StatusDot state={activity} />
-              <HoverLabel text={label} textRole="visible-text">
+              <HoverLabel text={label} textRole={detail === undefined ? "visible-text" : "spoken"}>
                 <span className="meridian-session-row__title" data-untitled={isUntitled}>
                   {text}
                 </span>
               </HoverLabel>
               {row.muted ? (
-                <HoverLabel text="Notifications muted" textRole="visible-text">
+                <HoverLabel text="Notifications muted" textRole="spoken">
                   <span className="meridian-session-row__muted">
                     <Glyph name="bell-off" size={GLYPH_SIZE_CHROME} />
                   </span>

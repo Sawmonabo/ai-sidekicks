@@ -192,12 +192,21 @@ function SettingPicker<Value extends string>(props: {
   const fullName = [props.name, label === props.name ? undefined : label, selected?.detail]
     .filter(Boolean)
     .join(" · ");
+  const visible = props.showName && label !== props.name ? `${props.name} · ${label}` : label;
   return (
     <Menu.Root>
-      <HoverLabel text={fullName} textRole="name" side="bottom">
-        <Menu.Trigger className="meridian-workflow-setting" disabled={props.disabled}>
+      <HoverLabel
+        text={fullName}
+        textRole={fullName === visible ? "visible-text" : "spoken"}
+        side="bottom"
+      >
+        <Menu.Trigger
+          className="meridian-workflow-setting"
+          aria-label={fullName}
+          disabled={props.disabled}
+        >
           <Glyph name={props.glyph} size={GLYPH_SIZE_ROW} />
-          {props.showName === true ? `${props.name} · ${label}` : label}
+          {visible}
         </Menu.Trigger>
       </HoverLabel>
       <OverlayMenuPopup className="meridian-workflow-popup meridian-workflows-actions">

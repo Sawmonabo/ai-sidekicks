@@ -24,7 +24,7 @@ export interface WireFigureProps {
   readonly hoverLabel?: string | undefined;
   /**
    * Truncates at the measure inside a row too narrow for the value; use this instead of restyling
-   * `.meridian-figure--wire`. The `hoverLabel` should still carry the whole value.
+   * `.meridian-figure--wire`. A clipped figure reveals its full value automatically.
    */
   readonly truncate?: boolean;
 }
@@ -37,11 +37,11 @@ export function WireFigure(props: WireFigureProps): React.JSX.Element {
   const className = props.truncate
     ? "meridian-figure meridian-figure--wire meridian-figure--truncate"
     : "meridian-figure meridian-figure--wire";
-  // A label repeating the value keeps a truncated value whole, which the text already speaks.
+  const detail = props.hoverLabel === props.value ? undefined : props.hoverLabel;
   return (
     <HoverLabel
-      text={props.hoverLabel}
-      textRole={props.hoverLabel === props.value ? "visible-text" : "description"}
+      text={detail ?? (props.truncate ? props.value : undefined)}
+      textRole={detail === undefined ? "visible-text" : "description"}
     >
       <span className={className}>{formatWireString(props.value)}</span>
     </HoverLabel>

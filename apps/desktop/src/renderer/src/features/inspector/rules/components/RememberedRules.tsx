@@ -69,8 +69,7 @@ export function RememberedRules(
 function RuleLine({ scope }: { readonly scope: RememberedScope }): React.JSX.Element {
   return (
     <span className="meridian-remembered-rules__line">
-      {RULE_SENSE_LABELS[scope.sense]}{" "}
-      <WireFigure value={scope.pattern} hoverLabel={scope.pattern} truncate />
+      {RULE_SENSE_LABELS[scope.sense]} <WireFigure value={scope.pattern} truncate />
       {" · "}
       {RULE_SCOPE_LABELS[scope.kind]}
     </span>

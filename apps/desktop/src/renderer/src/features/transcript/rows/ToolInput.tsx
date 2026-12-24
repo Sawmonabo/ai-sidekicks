@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { byteFigurePart } from "#renderer/lib/figure-sentence.js";
 import type { PublishedText } from "#renderer/lib/text/published.js";
 import { FullBody } from "./bodies/FullBody.js";
@@ -10,7 +11,7 @@ export function ToolInput({
   name,
   input,
 }: {
-  readonly name: string;
+  readonly name?: string | undefined;
   readonly input:
     | PublishedText
     | string
@@ -23,13 +24,15 @@ export function ToolInput({
       className="meridian-tool-card__arguments"
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary data-copy-excluded="" title={name}>
-        {large ? (
-          <FigureSentence parts={["Input (", byteFigurePart("wire", input.contentLength), ")"]} />
-        ) : (
-          "Input"
-        )}
-      </summary>
+      <HoverLabel text={name} textRole="description">
+        <summary data-copy-excluded="">
+          {large ? (
+            <FigureSentence parts={["Input (", byteFigurePart("wire", input.contentLength), ")"]} />
+          ) : (
+            "Input"
+          )}
+        </summary>
+      </HoverLabel>
       {!open ? null : large ? (
         <FullBody rowId={input.rowId} name="input">
           {(text) => <pre>{text}</pre>}

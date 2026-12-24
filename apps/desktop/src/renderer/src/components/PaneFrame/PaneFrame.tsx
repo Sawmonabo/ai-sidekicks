@@ -115,11 +115,10 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
           <span className="meridian-pane__controls">
             {props.actions}
             {hostControls?.window ? (
-              <HoverLabel text={hostControls.window.label} textRole="visible-text">
+              <HoverLabel text={hostControls.window.label} textRole="name">
                 <button
                   type="button"
                   className="meridian-pane__control"
-                  aria-label={hostControls.window.label}
                   onClick={hostControls.window.toggle}
                 >
                   <Glyph name="copy" size={GLYPH_SIZE_CHROME} />
@@ -131,7 +130,7 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
               // title flips, and while held its words are spoken as the description.
               <HoverLabel
                 text={fullWidth.isHeld ? "Back to the side (Esc)" : "Full width"}
-                textRole={fullWidth.isHeld ? "description" : "visible-text"}
+                textRole={fullWidth.isHeld ? "description" : "spoken"}
               >
                 <button
                   type="button"
@@ -145,14 +144,11 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
               </HoverLabel>
             )}
             {onClose === undefined ? null : (
-              <button
-                type="button"
-                className="meridian-pane__control"
-                onClick={onClose}
-                aria-label="Close this pane"
-              >
-                <Glyph name="close" size={GLYPH_SIZE_CHROME} />
-              </button>
+              <HoverLabel text="Close this pane" textRole="name">
+                <button type="button" className="meridian-pane__control" onClick={onClose}>
+                  <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+                </button>
+              </HoverLabel>
             )}
           </span>
         </header>

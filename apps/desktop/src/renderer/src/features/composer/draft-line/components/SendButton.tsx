@@ -10,8 +10,6 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { refusalCause, refusedActCause } from "#renderer/lib/code-words.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 
 import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
@@ -82,18 +80,9 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
         }}
       />
       {commandRefusal === undefined ? null : (
-        // Cut to the row, so its whole words are the hover label of the line they draw.
-        <HoverLabel
-          text={
-            refusedActCause(commandRefusal) ??
-            refusalCause(commandRefusal.code, commandRefusal.reason, commandRefusal.detail)
-          }
-          textRole="visible-text"
-        >
-          <div className="meridian-composer__send-refusal meridian-composer__send-refusal--late">
-            <RefusalWithRemedy refusal={commandRefusal} />
-          </div>
-        </HoverLabel>
+        <div className="meridian-composer__send-refusal meridian-composer__send-refusal--late">
+          <RefusalWithRemedy refusal={commandRefusal} />
+        </div>
       )}
       {commandRefusal !== undefined || refusal === undefined ? null : (
         // Through the remedy join: a refusal such as `session.notFound` has a next move the

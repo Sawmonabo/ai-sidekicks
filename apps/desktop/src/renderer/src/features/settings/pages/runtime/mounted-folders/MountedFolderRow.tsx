@@ -89,7 +89,7 @@ export function WorktreeRemoval(props: {
         />
       ) : (
         <HoverLabel
-          text={runningSessionId === null ? "Remove" : busy(runningSessionId)}
+          text={runningSessionId === null ? undefined : busy(runningSessionId)}
           textRole="description"
         >
           <button

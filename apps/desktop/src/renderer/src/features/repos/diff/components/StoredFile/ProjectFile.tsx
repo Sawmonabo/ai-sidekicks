@@ -42,7 +42,7 @@ export function ProjectFile({
   return (
     <div className="meridian-stored-file">
       <div className="meridian-review__line meridian-stored-file__path">
-        <WireFigure value={path} hoverLabel={path} truncate />
+        <WireFigure value={path} truncate />
         {showChanges && (
           <button type="button" className="meridian-clickable-word" onClick={showChanges}>
             Show changes
