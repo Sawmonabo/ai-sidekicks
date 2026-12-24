@@ -64,6 +64,7 @@ const LOG = {
 
 beforeEach(() => {
   logged.length = 0;
+  electronMock.netFetch.mockReset();
 });
 
 beforeAll(async () => {
@@ -76,10 +77,6 @@ beforeAll(async () => {
   await writeFile(path.join(rendererRoot, "index.html"), CONSOLE_DOCUMENT, "utf8");
   await writeFile(path.join(rendererRoot, "about.html"), CONSOLE_DOCUMENT, "utf8");
   await mkdir(path.join(rendererRoot, "assets"));
-  await writeFile(path.join(rendererRoot, "assets", "diagram-worker-Ab_1-x.js"), "", "utf8");
-  await writeFile(path.join(rendererRoot, "assets", "markdown-worker-Cd_2-y.js"), "", "utf8");
-  await writeFile(path.join(rendererRoot, "assets", "png-worker-Ab_1-x.js"), "", "utf8");
-  await writeFile(path.join(rendererRoot, "assets", "entry-Ab_1-x.js"), "", "utf8");
 });
 
 afterAll(async () => {
@@ -124,26 +121,19 @@ describe("the locked response policy", () => {
       return response.headers.get("content-security-policy");
     };
 
-    expect(await policyOf("sidekicks-renderer://app/assets/diagram-worker-Ab_1-x.js")).toBe(
-      WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY,
-    );
-    expect(await policyOf("sidekicks-renderer://app/assets/markdown-worker-Cd_2-y.js")).toBe(
-      WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY,
-    );
-    expect(await policyOf("sidekicks-renderer://app/assets/stretch-processor-Ef_3-z.js")).toBe(
-      WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY,
-    );
-    expect(await policyOf("sidekicks-renderer://app/assets/speech-output-Ab_1-x.js")).toBe(
-      RENDERER_CONTENT_SECURITY_POLICY,
-    );
+    for (const [file, policy] of [
+      ["diagram-worker-Ab_1-x.js", WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY],
+      ["markdown-worker-Cd_2-y.js", WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY],
+      ["stretch-processor-Ef_3-z.js", WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY],
+      ["speech-output-Ab_1-x.js", RENDERER_CONTENT_SECURITY_POLICY],
+      ["entry-Ab_1-x.js", RENDERER_CONTENT_SECURITY_POLICY],
+      ["png-worker-Ab_1-x.js", RENDERER_CONTENT_SECURITY_POLICY],
+    ] as const) {
+      await writeFile(path.join(rendererRoot, "assets", file), "");
+      expect(await policyOf(`sidekicks-renderer://app/assets/${file}`), file).toBe(policy);
+    }
     expect(WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY).toContain(
       "script-src 'self' 'wasm-unsafe-eval';",
-    );
-    expect(await policyOf("sidekicks-renderer://app/assets/entry-Ab_1-x.js")).toBe(
-      RENDERER_CONTENT_SECURITY_POLICY,
-    );
-    expect(await policyOf("sidekicks-renderer://app/assets/png-worker-Ab_1-x.js")).toBe(
-      RENDERER_CONTENT_SECURITY_POLICY,
     );
     expect(await policyOf("sidekicks-renderer://app/index.html")).toBe(
       RENDERER_CONTENT_SECURITY_POLICY,

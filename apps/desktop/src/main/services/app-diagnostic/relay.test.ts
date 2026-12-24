@@ -49,13 +49,6 @@ function logLinesAt(level: string): string[] {
     .map((entry) => `${entry.source} ${entry.message}`);
 }
 
-/** Settles the calls under way and the scripted answers to them. */
-async function settle(): Promise<void> {
-  for (let tick = 0; tick < 10; tick++) {
-    await Promise.resolve();
-  }
-}
-
 let log: { readonly write: Mock<MainDiagnosticLog["write"]> };
 
 beforeEach(() => {
@@ -82,7 +75,7 @@ describe("the app diagnostic relay", () => {
     for (let error = 0; error < all; error++) {
       relay.reportFromMain(new Error(`error ${String(error)}`), "uncaughtError");
     }
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     const written = [
       ...Array<string>(perRecord).fill("the row is gone"),
       ...Array.from({ length: all - perRecord }, (_unused, error) => `error ${String(error)}`),
@@ -95,11 +88,11 @@ describe("the app diagnostic relay", () => {
     );
 
     vi.advanceTimersByTime(windowMs);
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     // Two repeats and three errors past the thirty.
     expect(recordsOn(connection).slice(all)).toStrictEqual(["5 pastRate"]);
     relay.reportFromMain(new Error("the row is gone"), "uncaughtError");
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(recordsOn(connection).slice(all + 1)).toStrictEqual(["the row is gone"]);
   });
 
@@ -115,7 +108,7 @@ describe("the app diagnostic relay", () => {
       relay.reportFromWindow([{ kind: "heldBack", cause: "windowBufferFull", count: 5 }]);
     }
     vi.advanceTimersByTime(windowMs);
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(recordsOn(connection)).toStrictEqual([
       ...Array<string>(perRecord).fill("5 windowBufferFull"),
@@ -141,7 +134,7 @@ describe("the app diagnostic relay", () => {
     const connection = scriptedDaemon(() => answer);
     const back = await linkOver(connection);
     link.attach(back.client!, back.state);
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(recordsOn(connection)).toStrictEqual([
       ...Array.from({ length: all }, (_unused, error) => `first minute ${String(error)}`),
       ...Array.from(
@@ -155,14 +148,14 @@ describe("the app diagnostic relay", () => {
     answer = REFUSED;
     relay.reportFromMain(new Error("refused 1"), "uncaughtError");
     relay.reportFromMain(new Error("refused 2"), "uncaughtError");
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(logLinesAt("warning")).toHaveLength(1);
     expect(logLinesAt("warning")[0]).toMatch(/^main\/app-diagnostic The background service/);
 
     // The next record it takes brings the count with it.
     answer = TAKEN;
     relay.reportFromMain(new Error("taken"), "uncaughtError");
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     expect(recordsOn(connection).slice(-2)).toStrictEqual(["taken", "2 serviceRefused"]);
   });
 });
