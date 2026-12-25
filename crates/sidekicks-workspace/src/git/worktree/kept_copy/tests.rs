@@ -22,7 +22,7 @@ use crate::git::worktree::removed_store::kept_folder_for;
 use crate::git::worktree::removed_store::test_fixture::KeptCopyFixture;
 
 // The argument of the `cat-file` call that reads the tree's HEAD before anything is copied.
-const HEAD_READ_ARGUMENT: &str = "--batch-check=%(objectname) %(objecttype)";
+const HEAD_READ_ARGUMENT: &str = "--batch-check";
 
 // How long the row writes wait for the head read to show in git's trace.
 const TRACE_WAIT: Duration = Duration::from_secs(60);

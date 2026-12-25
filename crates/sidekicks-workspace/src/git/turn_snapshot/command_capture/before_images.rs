@@ -11,26 +11,19 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 
 use super::CommandCaptureService;
 use crate::git::cat_file::{
-    BatchRecord, CatFileAnswerError, ObjectAnswer, check_answered, object_lines,
-    read_batch_check_answers, read_batch_records,
+    BlobRequest, CatFileAnswerError, LONGEST_BLOB_FRAME_BYTES, ObjectAnswer, ObjectType,
+    object_lines, read_batch_check_answers, read_blob_batch,
 };
 use crate::git::process::{GitCall, GitError, GitRunner};
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::turn_snapshot::repack::CapturedCommit;
 
-/// The type word git gives a file's object.
-const BLOB_TYPE: &str = "blob";
-
 /// The most of the blobs' bytes one group's answer holds.
 const READ_GROUP_CONTENT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The longest frame git puts around a blob's bytes: a 64-digit id, the type word, a 20-digit
-/// size, two separators and two line ends.
-const LONGEST_RECORD_FRAME_BYTES: u64 = 64 + BLOB_TYPE.len() as u64 + 20 + 2 + 2;
-
 /// The most one group's answer holds; a blob whose answer alone passes it is never read.
-const READ_GROUP_BYTES: u64 = READ_GROUP_CONTENT_BYTES + LONGEST_RECORD_FRAME_BYTES;
+const READ_GROUP_BYTES: u64 = READ_GROUP_CONTENT_BYTES + LONGEST_BLOB_FRAME_BYTES as u64;
 
 /// What a file held before the command, as its blob in the before-capture reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,11 +93,11 @@ impl CommandCaptureService {
         };
         for (id, answer) in blobs.iter().zip(&answers) {
             if let ObjectAnswer::Found { object_type, .. } = answer
-                && object_type != BLOB_TYPE
+                && *object_type != ObjectType::Blob
             {
                 return Err(BeforeImageReadError::NotABlob {
                     id: id.clone(),
-                    object_type: object_type.clone(),
+                    object_type: object_type.to_string(),
                 });
             }
         }
@@ -131,27 +124,23 @@ impl BeforeImages<'_> {
             return Ok(None);
         };
         let entries = &self.answers[group];
-        let asked: Vec<&GitObjectId> = entries
+        let asked: Vec<BlobRequest<'_>> = entries
             .iter()
-            .filter(|(id, answer)| read_bytes(id, answer, READ_GROUP_BYTES).is_some())
-            .map(|(id, _)| id)
+            .filter_map(|(id, answer)| {
+                let ObjectAnswer::Found { size, .. } = *answer else {
+                    return None;
+                };
+                read_bytes(id, answer, READ_GROUP_BYTES).map(|_| BlobRequest { id, size })
+            })
             .collect();
         let answer = if asked.is_empty() {
             Bytes::new()
         } else {
-            let ids = object_lines(asked.iter().copied());
+            let ids = object_lines(asked.iter().map(|blob| blob.id));
             let call = cat_file_call(self.capture_folder, "--batch", ids);
             Bytes::from(self.git.run(self.place, call).await?.stdout)
         };
-        let records = read_batch_records(&answer)?;
-        if records.len() != asked.len() {
-            return Err(CatFileAnswerError::OtherCount {
-                asked: asked.len(),
-                answered: records.len(),
-            }
-            .into());
-        }
-        let mut records = records.into_iter();
+        let mut records = read_blob_batch(&answer, &asked)?.into_iter();
         let mut images = Vec::with_capacity(entries.len());
         for (id, object_answer) in entries {
             let image = match object_answer {
@@ -162,24 +151,11 @@ impl BeforeImages<'_> {
                     BeforeImage::OverBound { size: *size }
                 }
                 ObjectAnswer::Found { .. } => {
-                    let record = records
-                        .next()
-                        .expect("one record per id asked, the count checked above");
-                    check_answered(id, record.id())?;
-                    match record {
+                    let contents = records.next().expect("one record per requested blob");
+                    match contents {
                         // Gone since it was sized, as a gc in the repository can take it.
-                        BatchRecord::Missing { .. } => BeforeImage::Missing,
-                        BatchRecord::Found {
-                            object_type: BLOB_TYPE,
-                            contents,
-                            ..
-                        } => BeforeImage::Read(answer.slice_ref(contents)),
-                        BatchRecord::Found { object_type, .. } => {
-                            return Err(BeforeImageReadError::NotABlob {
-                                id: id.clone(),
-                                object_type: object_type.to_owned(),
-                            });
-                        }
+                        None => BeforeImage::Missing,
+                        Some(bytes) => BeforeImage::Read(answer.slice_ref(bytes)),
                     }
                 }
             };
@@ -227,12 +203,11 @@ fn plan_batches(answers: &[(GitObjectId, ObjectAnswer)], bound: u64) -> Vec<Rang
 // The bytes `--batch` answers a found blob in, its header and its line ends counted, or `None` when
 // it is missing or that passes `bound`, so it is not read.
 fn read_bytes(id: &GitObjectId, answer: &ObjectAnswer, bound: u64) -> Option<u64> {
-    let ObjectAnswer::Found { object_type, size } = answer else {
+    let ObjectAnswer::Found { size, .. } = answer else {
         return None;
     };
-    let digits = u64::from(size.checked_ilog10().unwrap_or(0) + 1);
-    let frame = id.as_str().len() as u64 + object_type.len() as u64 + digits + 2 + 2;
-    Some(size.saturating_add(frame)).filter(|&bytes| bytes <= bound)
+    let bytes = BlobRequest { id, size: *size }.reply_bytes();
+    (bytes <= bound).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -244,7 +219,7 @@ mod tests {
     use sidekicks_std::keyed_lock::KeyedLock;
 
     use super::{BeforeImage, BeforeImageReadError, BeforeImages, plan_batches};
-    use crate::git::cat_file::ObjectAnswer;
+    use crate::git::cat_file::{ObjectAnswer, ObjectType};
     use crate::git::process::test_git_runner;
     use crate::git::process::test_repository::{git_in, make_test_repository};
     use crate::git::turn_snapshot::capture::GitFloorReports;
@@ -278,7 +253,7 @@ mod tests {
             .map(|size| {
                 let answer = match size {
                     Some(size) => ObjectAnswer::Found {
-                        object_type: "blob".to_owned(),
+                        object_type: ObjectType::Blob,
                         size,
                     },
                     None => ObjectAnswer::Missing,

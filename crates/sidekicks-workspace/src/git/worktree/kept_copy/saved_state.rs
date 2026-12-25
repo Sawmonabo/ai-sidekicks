@@ -7,6 +7,7 @@
 //! a put-back's record name.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,20 +22,30 @@ use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use tokio::task::JoinError;
 
 use crate::git::GITLINK_MODE;
-use crate::git::cat_file::{BatchRecord, CatFileAnswerError, object_lines, read_batch_records};
+use crate::git::cat_file::{
+    BlobRequest, CatFileAnswerError, LONGEST_BLOB_FRAME_BYTES, ObjectAnswer, ObjectType,
+    object_lines, read_batch_check_answers, read_blob_batch, read_commit_refs,
+};
 use crate::git::index_objects::read_stage_entry;
 use crate::git::operations::{MERGE_HEAD, REBASE_FOLDER_NAMES};
-use crate::git::process::{CONFIG_UNSET_EXIT_CODE, GitCall, GitError, GitRunner, background_read};
+use crate::git::process::{
+    CONFIG_UNSET_EXIT_CODE, GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read,
+};
+use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::worktree::kept_copy::pins::{KeptPin, KeptWorktreePins};
 use crate::git::worktree::kept_copy::{KEPT_LFS_ENTRY, KEPT_REF_STORE_ENTRY};
 use crate::git::worktree::reads::{LINKED_RECORDS_FOLDER_NAME, read_current_branch};
 
 // A git LFS pointer is a small text blob; anything larger is never one.
-const LFS_POINTER_MAX_BYTES: u64 = 1024;
+const LFS_POINTER_MAX_BYTES: usize = 1024;
+// Even a batch of the largest possible pointers has to fit in one Git reply.
+const LFS_POINTERS_PER_BATCH: usize =
+    GIT_OUTPUT_MAX_BYTES / (LFS_POINTER_MAX_BYTES + LONGEST_BLOB_FRAME_BYTES);
 const LFS_POINTER_VERSION_LINE: &str = "version https://git-lfs.github.com/spec/v1";
 const LFS_POINTER_OID_PREFIX: &str = "oid sha256:";
 const LFS_OBJECT_ID_LENGTH: usize = 64;
 
+const STAGED_CHANGE_UNEXPECTED: &str = "git diff-index answered a change in an unexpected form";
 const CONFLICT_STAGE_UNEXPECTED: &str =
     "git ls-files answered a conflict stage in an unexpected form";
 
@@ -110,6 +121,13 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> SavedStateError {
     move |source| SavedStateError::File { path, source }
 }
 
+// A replace ref must not substitute another object for the one the kept index needs.
+fn frozen_object_read(folder: &Path, arguments: &[&str]) -> Vec<OsString> {
+    let mut call = background_read(folder, &USE_REPLACE_REFS_PIN);
+    call.extend(arguments.iter().map(OsString::from));
+    call
+}
+
 /// HEAD's commit and branch, and `ORIG_HEAD`, as git reads them in the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HeadRefs {
@@ -122,18 +140,18 @@ pub(crate) struct HeadRefs {
 }
 
 /// Reads HEAD's commit and branch and `ORIG_HEAD` in `tree_folder`, two git reads side by side.
-/// Fails with git's failures, or `Unexpected` when git names no commit for HEAD.
+/// Fails on a Git error, a malformed reply or a missing HEAD.
 pub(crate) async fn read_head_refs(
     git: &GitRunner,
     place: Option<&Place>,
     tree_folder: &Path,
 ) -> Result<HeadRefs, SavedStateError> {
-    // One `<object> <type>` line per name in the order asked, or `<name> missing`.
-    let objects = GitCall::read(background_read(
+    let refs = ["HEAD", "ORIG_HEAD"];
+    let objects = GitCall::read(frozen_object_read(
         tree_folder,
-        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        &["cat-file", "--batch-check"],
     ))
-    .with_input(b"HEAD\nORIG_HEAD\n".to_vec());
+    .with_input(format!("{}\n", refs.join("\n")).into_bytes());
     let (objects, branch) = settle_all(
         tokio::join!(
             git.run(place, objects),
@@ -141,24 +159,15 @@ pub(crate) async fn read_head_refs(
         ),
         "reading the tree's HEAD",
     )?;
-    let mut lines = objects.stdout.split(|byte| *byte == b'\n').map(commit_of);
-    let commit = lines.next().flatten().ok_or(SavedStateError::Unexpected(
+    let [commit, orig_head] = read_commit_refs(&objects.stdout, refs)?;
+    let commit = commit.ok_or(SavedStateError::Unexpected(
         "git names no commit for the tree's HEAD",
     ))?;
     Ok(HeadRefs {
         commit,
         branch,
-        orig_head: lines.next().flatten(),
+        orig_head,
     })
-}
-
-// The commit a `--batch-check` line names, when it names one.
-fn commit_of(line: &[u8]) -> Option<GitObjectId> {
-    let line = std::str::from_utf8(line).ok()?;
-    let (object, object_type) = line.split_once(' ')?;
-    (object_type == "commit")
-        .then(|| GitObjectId::new(object.to_owned()))
-        .flatten()
 }
 
 /// The objects the index of `tree_folder` names that HEAD's tree does not: the new side of every
@@ -173,7 +182,7 @@ pub(crate) async fn list_index_objects_missing_from_head(
     let staged = git
         .run(
             place,
-            GitCall::read(background_read(
+            GitCall::read(frozen_object_read(
                 tree_folder,
                 &["diff-index", "--cached", "--no-renames", "-z", "HEAD"],
             )),
@@ -183,11 +192,13 @@ pub(crate) async fn list_index_objects_missing_from_head(
     let mut has_conflict = false;
     // With renames off each change is two fields, `:<old mode> <new mode> <old object> <new
     // object> <status>` and its path, which may itself start with `:`; the output ends with a NUL.
-    let fields: Vec<&[u8]> = staged.stdout.split(|byte| *byte == 0).collect();
-    for change in fields.as_chunks::<2>().0.iter().map(|pair| pair[0]) {
-        let unexpected =
-            SavedStateError::Unexpected("git diff-index answered a change in an unexpected form");
-        let Some(change) = std::str::from_utf8(change)
+    let mut fields = nul_fields(&staged.stdout, STAGED_CHANGE_UNEXPECTED);
+    while let Some(change) = fields.next() {
+        let _path = fields
+            .next()
+            .ok_or(SavedStateError::Unexpected(STAGED_CHANGE_UNEXPECTED))??;
+        let unexpected = SavedStateError::Unexpected(STAGED_CHANGE_UNEXPECTED);
+        let Some(change) = std::str::from_utf8(change?)
             .ok()
             .and_then(|change| change.strip_prefix(':'))
         else {
@@ -212,6 +223,19 @@ pub(crate) async fn list_index_objects_missing_from_head(
     Ok(missing.into_iter().collect())
 }
 
+// A partial listing could leave a staged object out of the pack.
+fn nul_fields<'a>(
+    output: &'a [u8],
+    unexpected: &'static str,
+) -> impl Iterator<Item = Result<&'a [u8], SavedStateError>> {
+    output.split_inclusive(|&byte| byte == 0).map(move |field| {
+        field
+            .strip_suffix(b"\0")
+            .filter(|field| !field.is_empty())
+            .ok_or(SavedStateError::Unexpected(unexpected))
+    })
+}
+
 // The object id git prints for a side that has none, such as a deleted or unmerged path.
 fn is_no_object(object: &str) -> bool {
     !object.is_empty() && object.bytes().all(|byte| byte == b'0')
@@ -231,11 +255,9 @@ async fn list_conflict_stage_objects(
         )
         .await?;
     let mut objects = Vec::new();
-    for entry in unmerged.stdout.split(|byte| *byte == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let entry = read_stage_entry(entry)
+    for entry in nul_fields(&unmerged.stdout, CONFLICT_STAGE_UNEXPECTED) {
+        let entry = read_stage_entry(entry?)
+            .filter(|entry| !entry.path.is_empty())
             .ok_or(SavedStateError::Unexpected(CONFLICT_STAGE_UNEXPECTED))?;
         if entry.mode != GITLINK_MODE {
             objects.push(entry.object);
@@ -261,7 +283,7 @@ pub(crate) async fn pack_objects(
         .await
         .map_err(at(objects_folder))?;
     // `pack-objects <base>` writes `<base>-<hash>.pack` and its index.
-    let mut arguments = background_read(tree_folder, &["pack-objects", "-q"]);
+    let mut arguments = frozen_object_read(tree_folder, &["pack-objects", "-q"]);
     arguments.push(objects_folder.join("pack").into_os_string());
     git.run(
         place,
@@ -446,7 +468,7 @@ fn record_name_of(record_folder: &Path) -> Result<&str, SavedStateError> {
 
 /// Keeps in `kept_folder` the LFS object each staged pointer among `objects` names, from the
 /// repository of `tree_folder`, whose store is `lfs_store`; an object the store lacks is an
-/// alternate's to keep. Fails with git's failure or a copy's.
+/// alternate's to keep. Fails on a Git or copy error, an invalid reply or a blob lost after sizing.
 pub(crate) async fn keep_lfs_objects(
     git: &GitRunner,
     place: Option<&Place>,
@@ -458,46 +480,40 @@ pub(crate) async fn keep_lfs_objects(
     if objects.is_empty() {
         return Ok(());
     }
-    let sizes = git
-        .run(
-            place,
-            GitCall::read(background_read(
-                tree_folder,
-                &[
-                    "cat-file",
-                    "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-                ],
-            ))
-            .with_input(object_lines(objects)),
-        )
-        .await?;
-    let small_blobs: Vec<GitObjectId> = sizes
-        .stdout
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| {
-            let line = std::str::from_utf8(line).ok()?;
-            let mut parts = line.split(' ');
-            let (object, object_type, size) = (parts.next()?, parts.next()?, parts.next()?);
-            let is_small_blob = object_type == "blob"
-                && size
-                    .parse::<u64>()
-                    .is_ok_and(|size| size <= LFS_POINTER_MAX_BYTES);
-            is_small_blob
-                .then(|| GitObjectId::new(object.to_owned()))
-                .flatten()
-        })
-        .collect();
-    if small_blobs.is_empty() {
-        return Ok(());
+    let check = GitCall::read(frozen_object_read(
+        tree_folder,
+        &["cat-file", "--batch-check"],
+    ))
+    .with_input(object_lines(objects));
+    let checked = git.run(place, check).await?;
+    let ids: Vec<_> = objects.iter().collect();
+    let answers = read_batch_check_answers(&checked.stdout, &ids)?;
+    drop(checked);
+    let mut small_blobs = Vec::new();
+    for (id, answer) in ids.into_iter().zip(answers) {
+        if let ObjectAnswer::Found {
+            object_type: ObjectType::Blob,
+            size,
+        } = answer
+            && size <= LFS_POINTER_MAX_BYTES as u64
+        {
+            small_blobs.push(BlobRequest { id, size });
+        }
     }
-    let blobs = git
-        .run(
-            place,
-            GitCall::read(background_read(tree_folder, &["cat-file", "--batch"]))
-                .with_input(object_lines(&small_blobs)),
-        )
-        .await?;
-    let lfs_object_ids = read_pointed_lfs_objects(&blobs.stdout)?;
+    let mut lfs_object_ids = BTreeSet::new();
+    for batch in small_blobs.chunks(LFS_POINTERS_PER_BATCH) {
+        let read = GitCall::read(frozen_object_read(tree_folder, &["cat-file", "--batch"]))
+            .with_input(object_lines(batch.iter().map(|blob| blob.id)));
+        let blobs = git.run(place, read).await?;
+        for contents in read_blob_batch(&blobs.stdout, batch)? {
+            let contents = contents.ok_or(SavedStateError::Unexpected(
+                "git cat-file answered a blob it lacks",
+            ))?;
+            if let Some(lfs_object_id) = pointed_lfs_object(contents) {
+                lfs_object_ids.insert(lfs_object_id);
+            }
+        }
+    }
     if lfs_object_ids.is_empty() {
         return Ok(());
     }
@@ -515,23 +531,6 @@ pub(crate) async fn keep_lfs_objects(
         Ok(())
     })
     .await
-}
-
-// The LFS object ids the pointers among `cat-file --batch`'s blobs name, each once; a record that
-// does not read fails with its reason, and one naming an object git lacks is unexpected.
-fn read_pointed_lfs_objects(batch: &[u8]) -> Result<BTreeSet<String>, SavedStateError> {
-    let mut lfs_object_ids = BTreeSet::new();
-    for record in read_batch_records(batch)? {
-        let BatchRecord::Found { contents, .. } = record else {
-            return Err(SavedStateError::Unexpected(
-                "git cat-file answered a blob it lacks",
-            ));
-        };
-        if let Some(lfs_object_id) = pointed_lfs_object(contents) {
-            lfs_object_ids.insert(lfs_object_id);
-        }
-    }
-    Ok(lfs_object_ids)
 }
 
 // The LFS object a pointer blob names: a blob that starts with git-lfs's version line and holds
@@ -597,7 +596,7 @@ pub(crate) async fn read_tree_head_commit(
     let output = git
         .run(
             place,
-            GitCall::read(background_read(
+            GitCall::read(frozen_object_read(
                 tree_folder,
                 &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
             )),

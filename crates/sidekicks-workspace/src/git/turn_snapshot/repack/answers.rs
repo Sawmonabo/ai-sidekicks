@@ -6,7 +6,9 @@
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 
 use super::{PackingError, SnapshotPoint};
-use crate::git::cat_file::{CatFileAnswerError, ObjectAnswer, read_batch_check_answers};
+use crate::git::cat_file::{
+    CatFileAnswerError, ObjectAnswer, ObjectType, read_batch_check_answers,
+};
 
 /// What `count-objects -v` reports of a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,10 +134,13 @@ pub(super) fn read_bases_present(
         .into_iter()
         .map(|answer| match answer {
             ObjectAnswer::Missing => BasePresence::Missing,
-            ObjectAnswer::Found { object_type, .. } if object_type == "commit" => {
-                BasePresence::Commit
+            ObjectAnswer::Found {
+                object_type: ObjectType::Commit,
+                ..
+            } => BasePresence::Commit,
+            ObjectAnswer::Found { object_type, .. } => {
+                BasePresence::NotACommit(object_type.to_string())
             }
-            ObjectAnswer::Found { object_type, .. } => BasePresence::NotACommit(object_type),
         })
         .collect())
 }
