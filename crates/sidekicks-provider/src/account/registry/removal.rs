@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::io;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use rusqlite::OptionalExtension;
@@ -184,6 +185,21 @@ pub enum ProviderAccountRemovalError {
     },
 }
 
+/// Verify the minted account and exact stored path before acting on a token.
+/// Fails on an alias even when the account's local folder is missing.
+pub(in crate::account) fn require_token_owner(
+    data: &Path,
+    account: &ProviderAccountId,
+    stored: &Path,
+) -> Result<(), ProviderAccountRegistryError> {
+    if !is_minted_id(account) || home_path(data, account).as_os_str() != stored.as_os_str() {
+        return Err(ProviderAccountRegistryError::CredentialHome(
+            io::ErrorKind::InvalidData.into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ProviderAccountRegistry {
     /// Removes `account_id` holding its home in `home_lock` throughout, so no sign-in or renewal
     /// writes there meanwhile: refused while `live_turns` names a session on it, then its intent
@@ -307,13 +323,7 @@ impl ProviderAccountRegistry {
                         ProviderAccountId::new(text).ok_or(StoredValueRefused("account id"))
                     })?;
                     let stored = row.get::<_, String>(2)?;
-                    if !is_minted_id(&account_id)
-                        || home_path(&data, &account_id).to_str() != Some(stored.as_str())
-                    {
-                        return Err(ProviderAccountRegistryError::CredentialHome(
-                            io::ErrorKind::InvalidData.into(),
-                        ));
-                    }
+                    require_token_owner(&data, &account_id, Path::new(&stored))?;
                     if row.get::<_, bool>(1)? {
                         ids.marked.push(account_id);
                     } else {

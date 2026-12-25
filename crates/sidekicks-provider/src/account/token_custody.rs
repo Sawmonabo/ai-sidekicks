@@ -21,8 +21,10 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 
-use crate::account::credential_home::make_missing_credential_home;
 use crate::account::credential_home::marks::is_minted_id;
+use crate::account::credential_home::{
+    ACCOUNT_SIGN_OUT_BOUND, complete_sign_out, make_missing_credential_home,
+};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::registry::removal::ProviderAccountRemovalError;
 use crate::account::registry::{
@@ -283,9 +285,9 @@ impl ProviderTokenCustody {
             .map_err(TokenCustodyError::Destroying)
     }
 
-    /// Before serving requests, retry marked removals and destroy unregistered
-    /// items. If one service cannot release its account, keep the mark for
-    /// the next start and still attempt the other withdrawals.
+    /// Before serving requests, finish interrupted sign-outs, retry marked removals
+    /// and destroy unregistered items. Keep unresolved marks for the next start
+    /// and attempt every independent withdrawal.
     pub async fn sweep(&self, drivers: &ProviderRegistry) -> Result<(), ProviderTokenSweepError> {
         let mut pending = Vec::new();
         self.sweep_accounts(drivers, &mut pending)
@@ -324,10 +326,11 @@ impl ProviderTokenCustody {
         let result = self.finish_removals(drivers, pending).await;
         let registered = accounts
             .registered
-            .into_iter()
+            .iter()
             .map(|id| id.as_str().to_owned())
             .collect();
         let unconfirmed: HashSet<_> = pending.iter().cloned().collect();
+        let (listed, mut inventory) = tokio::sync::oneshot::channel();
         let cleanup = self
             .keychain
             .cleanup_accounts(
@@ -336,11 +339,52 @@ impl ProviderTokenCustody {
                     ProviderAccountId::new(name.to_owned())
                         .is_some_and(|id| is_minted_id(&id) && !unconfirmed.contains(&id))
                 }),
+                Box::new(move |unlisted| listed.send(unlisted).unwrap_or_else(drop)),
             )
             .await
             .map_err(TokenCustodyError::Sweep)
             .map_err(ProviderAccountRemovalError::from);
-        result.and(cleanup)
+        // Listing precedes independent cleanup. Even if an orphan failed,
+        // reconcile any interrupted resets seen in that same inventory.
+        let mut result = result.and(cleanup);
+        if let Ok(unlisted) = inventory.try_recv() {
+            for id in accounts.registered {
+                if unlisted.contains(id.as_str()) {
+                    result = result.and(self.recover_sign_out(drivers, id).await);
+                }
+            }
+        }
+        result
+    }
+
+    // A shutdown can interrupt sign-out after the deletion but before the
+    // health write. Never infer deletion from an incomplete listing or a
+    // refused read. Startup still excludes new admissions and replacements.
+    async fn recover_sign_out(
+        &self,
+        drivers: &ProviderRegistry,
+        id: ProviderAccountId,
+    ) -> Result<(), ProviderAccountRemovalError> {
+        let account = self.registry.read(id).await?;
+        if !account.has_pasted_credential()
+            || account
+                .health
+                .as_ref()
+                .is_some_and(|health| health.state == ProviderAccountHealthState::ReauthRequired)
+            || read_sealed_token(self.keychain.as_ref(), &account.account_id)
+                .await
+                .map_err(TokenCustodyError::Unsealing)?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let driver = drivers
+            .lookup(&account.provider)
+            .map_err(DriverError::from)?;
+        let deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
+        let (_, cleanup) =
+            complete_sign_out(&self.registry, driver.as_ref(), &account, deadline).await?;
+        cleanup.map_err(ProviderAccountRemovalError::from)
     }
 
     fn status_legs(

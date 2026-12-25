@@ -75,7 +75,9 @@ use crate::credential_store::os::{
 use crate::credential_store::place;
 use crate::credential_store::seal::SecretSeal;
 use crate::credential_store::service::KeychainService;
-use crate::credential_store::{KeychainRefusal, SecretKeychain, holds_value};
+use crate::credential_store::{
+    KeychainRefusal, SecretKeychain, StoredItems, holds_value, tracked_removal,
+};
 
 mod erase;
 mod place_move;
@@ -245,9 +247,7 @@ impl SecretItems {
     async fn serve<'call, Answer: Send>(
         self: &'call Arc<Self>,
         keychain: &'call ItemsKeychain,
-        call: impl FnOnce(
-            &'call dyn SecretKeychain,
-        ) -> BoxFuture<'call, Result<Answer, KeychainRefusal>>
+        call: impl FnOnce(&'call dyn StoredItems) -> BoxFuture<'call, Result<Answer, KeychainRefusal>>
         + Send,
     ) -> Result<Answer, KeychainRefusal> {
         let answer = async {
@@ -648,7 +648,7 @@ impl SecretItems {
 impl ItemsKeychain {
     // The service's keychain in `place`. Fails with [`KeychainRefusal`] where this machine does
     // not offer the place.
-    fn at(&self, place: SecretsPlace) -> Result<&dyn SecretKeychain, KeychainRefusal> {
+    fn at(&self, place: SecretsPlace) -> Result<&dyn StoredItems, KeychainRefusal> {
         Ok(match place {
             SecretsPlace::OperatingSystem => self.os.as_ref().ok_or_else(not_offered)?,
             SecretsPlace::SealedFile => self.sealed.as_ref().ok_or_else(not_offered)?,
@@ -683,10 +683,11 @@ impl SecretKeychain for ItemsKeychain {
         &'call self,
         account: &'call str,
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        Box::pin(
-            self.items
-                .serve(self, move |keychain| keychain.remove(account)),
-        )
+        tracked_removal(move |absent| {
+            Box::pin(self.items.serve(self, move |keychain| {
+                keychain.remove_confirming(account, absent)
+            }))
+        })
     }
 
     fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
@@ -697,9 +698,10 @@ impl SecretKeychain for ItemsKeychain {
         &self,
         registered: HashSet<String>,
         can_remove: Box<dyn Fn(&str) -> bool + Send>,
+        unlisted: Box<dyn FnOnce(HashSet<String>) + Send>,
     ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
         Box::pin(self.items.serve(self, move |keychain| {
-            keychain.cleanup_accounts(registered, can_remove)
+            keychain.cleanup_accounts(registered, can_remove, unlisted)
         }))
     }
 }

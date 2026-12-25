@@ -39,6 +39,7 @@ use crate::account::home_lock::AccountHomeLock;
 use crate::account::homes::{
     AccountHomesReadError, HeldAccountHome, homes_to_erase, query_account_homes,
 };
+use crate::account::registry::removal::require_token_owner;
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::account::resolver::credential_home_folders;
 use crate::account::token_custody::{ProviderTokenCustody, TokenCustodyError};
@@ -91,6 +92,9 @@ pub enum CredentialHomeResetError {
     /// The keychain refused to delete the pasted credential.
     #[error(transparent)]
     TokenCustody(#[from] TokenCustodyError),
+    /// The usable credential is gone, but the keychain did not confirm full cleanup.
+    #[error(transparent)]
+    TokenCleanup(TokenCustodyError),
     /// The credential was destroyed and the new health recorded, but a service failed to stop.
     #[error("the signed-out account's services could not be stopped")]
     Cleanup(#[source] DriverError),
@@ -461,20 +465,43 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
 }
 
 /// Ends the account's login without removing its settings, sessions or imported memory.
-/// A failed logout leaves health unchanged, while a failed stop is reported after recording it.
+/// A refused logout leaves health unchanged. Once the usable credential is gone,
+/// record the reset even if subsequent cleanup fails. Report a keychain failure
+/// through `unanswered` while retaining the home through the actual result.
 pub async fn reset_credential_home(
     registry: &ProviderAccountRegistry,
     home_lock: &AccountHomeLock,
     driver: &dyn ProviderDriver,
     account_id: ProviderAccountId,
     token_custody: &ProviderTokenCustody,
+    unanswered: impl FnOnce(TokenCustodyError),
 ) -> Result<CredentialGeneration, CredentialHomeResetError> {
     let hold = home_lock.hold(account_id.clone()).await;
     let account = registry.read(account_id.clone()).await?;
-    let deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
+    let mut deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
     let timed_out = |error| Err(DriverError::Internal(Box::new(error)));
+    let mut token_cleanup = None;
     if account.has_pasted_credential() {
-        token_custody.destroy_token(&account_id).await?;
+        require_token_owner(
+            registry.data_folder(),
+            &account_id,
+            account.credential_home.path(),
+        )?;
+        if let Err(mut failure) = token_custody.destroy_token(&account_id).await {
+            let TokenCustodyError::Destroying(refusal) = &mut failure else {
+                return Err(failure.into());
+            };
+            if !refusal
+                .removal_confirmed(|early| unanswered(TokenCustodyError::Destroying(early)))
+                .await
+            {
+                return Err(failure.into());
+            }
+            token_cleanup = Some(failure);
+        }
+        // The store owns its timeout. A late deletion still needs a full
+        // service stop before a new login can be admitted on this account.
+        deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
     } else {
         let home = make_missing_credential_home(registry, &account, &hold).await?;
         let folders =
@@ -486,15 +513,36 @@ pub async fn reset_credential_home(
             .unwrap_or_else(timed_out)
             .map_err(CredentialHomeResetError::SignOut)?;
     }
-    let withdrawal = driver.forget_account(&account_id, Some(account.provider));
-    let cleanup = tokio::time::timeout_at(deadline, withdrawal)
-        .await
-        .unwrap_or_else(timed_out);
-    let generation = registry
-        .record_home_reset(&account_id, &WireInstant::now())
-        .await?;
+    let (generation, cleanup) = complete_sign_out(registry, driver, &account, deadline).await?;
+    if let Some(failure) = token_cleanup {
+        if let Err(error) = cleanup {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the signed-out account also failed to stop its services"
+            );
+        }
+        return Err(CredentialHomeResetError::TokenCleanup(failure));
+    }
     cleanup.map_err(CredentialHomeResetError::Cleanup)?;
     Ok(generation)
+}
+
+/// Retire services and record a confirmed logout, including one recovered at
+/// startup. Return any cleanup failure separately from a failed health write.
+pub(super) async fn complete_sign_out(
+    registry: &ProviderAccountRegistry,
+    driver: &dyn ProviderDriver,
+    account: &RegisteredAccount,
+    deadline: tokio::time::Instant,
+) -> Result<(CredentialGeneration, Result<(), DriverError>), ProviderAccountRegistryError> {
+    let withdrawal = driver.forget_account(&account.account_id, Some(account.provider.clone()));
+    let cleanup = tokio::time::timeout_at(deadline, withdrawal)
+        .await
+        .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))));
+    let generation = registry
+        .record_home_reset(&account.account_id, &WireInstant::now())
+        .await?;
+    Ok((generation, cleanup))
 }
 
 /// Checks the path as the guest sees it, where a link or a bind mount can hide the host's home.
@@ -765,7 +813,8 @@ impl From<CredentialHomeResetError> for HandlerError {
         match error {
             CredentialHomeResetError::SignOut(failure)
             | CredentialHomeResetError::Cleanup(failure) => failure.into(),
-            CredentialHomeResetError::TokenCustody(failure) => failure.into(),
+            CredentialHomeResetError::TokenCustody(failure)
+            | CredentialHomeResetError::TokenCleanup(failure) => failure.into(),
             CredentialHomeResetError::Registry(failure) => failure.into(),
         }
     }

@@ -71,7 +71,7 @@ mod tests {
 
         impl Drop for EntryRemoval<'_> {
             fn drop(&mut self) {
-                let removed = self.store.remove(SERVICE, ACCOUNT);
+                let removed = self.store.remove(SERVICE, ACCOUNT, || {});
                 // A second panic while unwinding would abort the run and hide the first.
                 if !std::thread::panicking() {
                     assert!(removed.expect("the entry is removed"));

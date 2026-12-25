@@ -17,6 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_std::keyed_lock::HeldWorkEnd;
 use subtle::ConstantTimeEq as _;
+use tokio::sync::oneshot;
 
 pub(crate) mod file;
 pub use file::ITEMS_FILE_NAME;
@@ -58,15 +59,24 @@ pub trait SecretKeychain: Send + Sync {
     /// Remove entries authorized for cleanup. Registered accounts retain
     /// their current credential. A store that splits large items can also
     /// retire their unpublished pieces. Reports the first listing or removal
-    /// failure after attempting the independent items.
+    /// failure after attempting the independent items. A successful list
+    /// reports registered names without a listed value to `unlisted` before
+    /// cleanup. Confirm absence with a separate read before changing state.
     fn cleanup_accounts(
         &self,
         registered: HashSet<String>,
         can_remove: Box<dyn Fn(&str) -> bool + Send>,
+        unlisted: Box<dyn FnOnce(HashSet<String>) + Send>,
     ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
         Box::pin(async move {
+            let listed = self.accounts().await?;
+            let mut missing = registered.clone();
+            for account in &listed {
+                missing.remove(account);
+            }
+            unlisted(missing);
             let mut result = Ok(());
-            for account in self.accounts().await? {
+            for account in listed {
                 if !registered.contains(&account) && can_remove(&account) {
                     result = result.and(self.remove(&account).await.map(drop));
                 }
@@ -98,6 +108,32 @@ pub trait SecretKeychain: Send + Sync {
     }
 }
 
+// A store publishes the disappearance of the credential from inside the
+// mutation that owns it, even if a timeout has already answered the caller.
+trait StoredItems: SecretKeychain {
+    fn remove_confirming<'call>(
+        &'call self,
+        account: &'call str,
+        absent: oneshot::Sender<()>,
+    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>>;
+}
+
+// The receipt must surround the outermost timeout, including the items
+// file's bound while it serves a call in a selected place.
+fn tracked_removal<'call>(
+    remove: impl FnOnce(oneshot::Sender<()>) -> BoxFuture<'call, Result<bool, KeychainRefusal>>
+    + Send
+    + 'call,
+) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
+    Box::pin(async move {
+        let (absent, receipt) = oneshot::channel();
+        remove(absent).await.map_err(|failure| KeychainRefusal {
+            removal: Some(receipt),
+            ..failure
+        })
+    })
+}
+
 /// The keychain could not be used: it is locked, or the machine has none the daemon can use. It
 /// carries the keychain's own failure and never a secret value, and names no feature: each caller
 /// refuses with its own code and this cause.
@@ -114,6 +150,8 @@ pub struct KeychainRefusal {
     /// Whether the refusal came from the sealed secrets file not opening, which the status read
     /// names on its own.
     is_secrets_file_unopened: bool,
+    // Sent once the credential is gone, before any remaining pieces are cleaned up.
+    removal: Option<oneshot::Receiver<()>>,
 }
 
 impl From<HeldWorkEnd> for KeychainRefusal {
@@ -140,6 +178,7 @@ impl KeychainRefusal {
             reason: reason.into(),
             failure: None,
             is_secrets_file_unopened: false,
+            removal: None,
         }
     }
 
@@ -164,6 +203,27 @@ impl KeychainRefusal {
         Self {
             failure: Some(failure.into()),
             ..self
+        }
+    }
+
+    /// Whether the refused removal nevertheless made the credential unavailable.
+    /// Report the keychain failure promptly while a removal is still pending
+    /// or its confirmed result needs further cleanup by the caller. The
+    /// owner must retain its reservation until that work is settled.
+    pub async fn removal_confirmed(&mut self, pending: impl FnOnce(Self)) -> bool {
+        let Some(mut receipt) = self.removal.take() else {
+            return false;
+        };
+        match receipt.try_recv() {
+            Ok(()) => {
+                pending(Self::new(self.cause, self.reason.clone()));
+                true
+            }
+            Err(oneshot::error::TryRecvError::Closed) => false,
+            Err(oneshot::error::TryRecvError::Empty) => {
+                pending(Self::new(self.cause, self.reason.clone()));
+                receipt.await.is_ok()
+            }
         }
     }
 

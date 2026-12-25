@@ -107,6 +107,7 @@ async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
         &hanging,
         account.account_id.clone(),
         &custody,
+        drop,
     )
     .await
     .expect_err("a logout that never answers times out");
@@ -138,6 +139,7 @@ async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
         &driver,
         account.account_id.clone(),
         &custody,
+        drop,
     )
     .await
     .expect("the account signs out");

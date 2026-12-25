@@ -68,7 +68,7 @@ export function AccountActions({
       const reply = await callDaemon(bridge, "provider.account.credentialHome.reset", {
         accountId,
       });
-      // A service can fail to retire after the credential has already changed.
+      // Cleanup can fail or time out after the credential has already changed.
       onChanged();
       return reply;
     });
@@ -136,11 +136,7 @@ export function AccountActions({
             <InlineRefusal
               isQuiet
               code={signOutRefusal.code}
-              detail={
-                wasCleared
-                  ? "Signed out, but the account’s background service could not be stopped."
-                  : signOutFailure(signOutRefusal)
-              }
+              detail={signOutFailure(signOutRefusal, wasCleared)}
               attempt={signOutRefusal}
             />
           )}
@@ -150,13 +146,17 @@ export function AccountActions({
   );
 }
 
-function signOutFailure(refusal: ExtendedRefusal): string {
-  if (refusal.code !== PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE) {
-    return refusedActWords("sign out", refusal);
+function signOutFailure(refusal: ExtendedRefusal, wasCleared: boolean): string {
+  if (refusal.code === PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE) {
+    const action = wasCleared
+      ? "Couldn't confirm keychain cleanup"
+      : "Couldn't clear the credential";
+    return refusal.cause === "locked"
+      ? `${action} · Unlock the keychain and try again`
+      : `${action} · Check Settings › Runtime`;
   }
-  return refusal.cause === "locked"
-    ? "Couldn't clear the credential. Unlock the keychain, then try again."
-    : "Couldn't clear the credential. Secrets cannot be used right now. See Settings › Runtime.";
+  // Another window can advance the generation while this request is refused.
+  return refusedActWords("sign out", refusal);
 }
 
 function MemoryReceipt({

@@ -287,11 +287,17 @@ impl CredentialStore {
         }
     }
 
-    /// Removes the value under `service` and `account`, its head and every piece; `false` when
-    /// none was held. Fails with [`CredentialStoreError`] when the store is locked or cannot be
-    /// used.
-    pub fn remove(&self, service: &str, account: &str) -> Result<bool, CredentialStoreError> {
+    /// Removes the value and all its pieces, returning false when no value was held.
+    /// Signals `absent` as soon as the value can no longer be read. The store may
+    /// refuse either the deletion or subsequent cleanup of unused pieces.
+    pub fn remove(
+        &self,
+        service: &str,
+        account: &str,
+        absent: impl FnOnce(),
+    ) -> Result<bool, CredentialStoreError> {
         let is_removed = remove_entry(&self.entry(service, account)?)?;
+        absent();
         self.remove_pieces(service, account, None)?;
         Ok(is_removed)
     }
@@ -307,14 +313,17 @@ impl CredentialStore {
 
     /// Remove entries under this exact service authorized by `can_remove`.
     /// For registered owners, discard only pieces outside the verified current
-    /// generation. Run in one store turn so a concurrent write cannot still be
-    /// preparing its head. A failed read protects that owner's pieces. Reports
-    /// the first failure after processing every independent item.
+    /// generation. Report registered names absent from the inventory before
+    /// cleanup, so a failed deletion cannot hide a missing item. Run in one
+    /// store turn so a concurrent write cannot still be preparing its head.
+    /// A failed read protects that owner's pieces. Reports the first failure
+    /// after processing every independent item.
     pub fn cleanup_accounts(
         &self,
         service: &str,
         registered: &HashSet<String, impl BuildHasher>,
         can_remove: impl Fn(&str) -> bool,
+        unlisted: impl FnOnce(HashSet<String>),
     ) -> Result<(), CredentialStoreError> {
         let mut items = BTreeMap::<String, Vec<_>>::new();
         for item in self.entries(service)? {
@@ -331,6 +340,17 @@ impl CredentialStore {
                 .push((generation, item));
         }
 
+        unlisted(
+            registered
+                .iter()
+                .filter(|owner| {
+                    !items
+                        .get(*owner)
+                        .is_some_and(|entries| entries.iter().any(|(piece, _)| piece.is_none()))
+                })
+                .cloned()
+                .collect(),
+        );
         let mut result = Ok(());
         for (owner, entries) in items {
             let registered = registered.contains(&owner);

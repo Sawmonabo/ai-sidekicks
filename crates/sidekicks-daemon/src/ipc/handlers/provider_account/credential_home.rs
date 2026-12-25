@@ -17,6 +17,7 @@ use sidekicks_provider::account::credential_home::{
     CredentialHomeResetError, reset_credential_home,
 };
 use sidekicks_provider::account::sign_in::ProviderSignInError;
+use tokio::sync::oneshot;
 
 use super::ProviderAccountMethodSources;
 
@@ -42,23 +43,44 @@ pub(super) fn register_provider_account_credential_home_reset(
                     .accounts_in_flight
                     .begin(account.account_id.clone())
                     .ok_or(ProviderSignInError::InFlight)?;
-                tokio::spawn(async move {
+                let (unanswered, pending) = oneshot::channel();
+                let reset = tokio::spawn(async move {
                     let _change = change;
                     let _in_flight = in_flight;
                     let driver = sources
                         .providers
                         .lookup(&account.provider)
                         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                    // A caller may have received the timed-out keychain refusal
+                    // already. Keep any later registry failure observable too.
+                    let report = |error: &(dyn std::error::Error + 'static)| {
+                        tracing::warn!(error, method, "the account reset could not be recorded");
+                    };
                     let result = reset_credential_home(
                         &sources.accounts,
                         &sources.home_lock,
                         driver.as_ref(),
                         account.account_id.clone(),
                         &sources.token_custody,
+                        move |failure| {
+                            let _gone = unanswered.send(failure);
+                        },
                     )
                     .await;
-                    if matches!(result, Ok(_) | Err(CredentialHomeResetError::Cleanup(_))) {
-                        let reset = sources.accounts.read(account.account_id.clone()).await?;
+                    if let Err(CredentialHomeResetError::Registry(error)) = &result {
+                        report(error);
+                    }
+                    if matches!(
+                        result,
+                        Ok(_)
+                            | Err(CredentialHomeResetError::Cleanup(_)
+                                | CredentialHomeResetError::TokenCleanup(_))
+                    ) {
+                        let reset = sources
+                            .accounts
+                            .read(account.account_id.clone())
+                            .await
+                            .inspect_err(|error| report(error))?;
                         sources.publish_change(method, &device, &reset);
                         if reset.has_pasted_credential() {
                             sources.observer.forget(&reset.account_id);
@@ -71,9 +93,14 @@ pub(super) fn register_provider_account_credential_home_reset(
                         credential_generation: result?,
                         health_state: ProviderAccountHealthState::ReauthRequired,
                     })
-                })
-                .await
-                .map_err(|error| HandlerError::Internal(Box::new(error)))?
+                });
+                // A keychain failure answers the caller promptly. The registered
+                // change still owns the account through confirmed cleanup.
+                tokio::select! {
+                    biased;
+                    Ok(failure) = pending => Err(failure.into()),
+                    done = reset => done.map_err(|error| HandlerError::Internal(Box::new(error)))?,
+                }
             }
             .boxed()
         },

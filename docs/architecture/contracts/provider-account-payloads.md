@@ -460,7 +460,8 @@ interface ProviderAccountCurrentUpdateResponse {
 }
 
 // Signs out using the provider's own logout or by deleting a pasted token or API key from
-// the keychain. A refusal leaves the account unchanged. A keychain refusal returns
+// the keychain. A refusal before deletion leaves the account unchanged. Confirmed deletion
+// ends the login even if cleanup fails or confirmation comes after a timeout. Both return
 // `provider.account.credentialDestroyRefused`. A sign-in, switch, session start, token replacement,
 // reset or removal in progress on this account returns `provider.account.signInInFlight`.
 // The account keeps its identity, settings, conversations, imported memories and spend history.

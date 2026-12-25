@@ -478,6 +478,7 @@ async fn signing_out_destroys_the_pasted_credential_and_allows_resupply(
         &driver,
         account_id.clone(),
         &fixture.custody,
+        drop,
     )
     .await
     .expect("the pasted credential is destroyed");

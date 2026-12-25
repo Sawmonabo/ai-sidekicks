@@ -30,7 +30,7 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
 use crate::credential_store::seal::SecretSeal;
-use crate::credential_store::{KeychainRefusal, SecretKeychain};
+use crate::credential_store::{KeychainRefusal, SecretKeychain, StoredItems, tracked_removal};
 
 /// How long one keychain call may take from its turn at the store, a prompt included; the
 /// platform's keychain tool is ended past it too, so it lives with the platform's store.
@@ -378,6 +378,22 @@ pub(crate) struct OsSecretKeychain {
     service: String,
 }
 
+impl StoredItems for OsSecretKeychain {
+    fn remove_confirming<'call>(
+        &'call self,
+        account: &'call str,
+        absent: oneshot::Sender<()>,
+    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
+        Box::pin(self.store.call(
+            &self.service,
+            account,
+            move |credentials, service, account| {
+                credentials.remove(service, account, || absent.send(()).unwrap_or(()))
+            },
+        ))
+    }
+}
+
 impl SecretKeychain for OsSecretKeychain {
     fn write<'call>(
         &'call self,
@@ -406,21 +422,19 @@ impl SecretKeychain for OsSecretKeychain {
         &'call self,
         account: &'call str,
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        Box::pin(
-            self.store
-                .call(&self.service, account, CredentialStore::remove),
-        )
+        tracked_removal(move |absent| self.remove_confirming(account, absent))
     }
 
     fn cleanup_accounts(
         &self,
         registered: HashSet<String>,
         can_remove: Box<dyn Fn(&str) -> bool + Send>,
+        unlisted: Box<dyn FnOnce(HashSet<String>) + Send>,
     ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
         Box::pin(
             self.store
                 .call(&self.service, "", move |credentials, service, _| {
-                    credentials.cleanup_accounts(service, &registered, can_remove)
+                    credentials.cleanup_accounts(service, &registered, can_remove, unlisted)
                 }),
         )
     }

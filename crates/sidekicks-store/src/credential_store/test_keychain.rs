@@ -153,7 +153,9 @@ impl SecretKeychain for CountingKeychain {
         &self,
         registered: HashSet<String>,
         can_remove: Box<dyn Fn(&str) -> bool + Send>,
+        unlisted: Box<dyn FnOnce(HashSet<String>) + Send>,
     ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
-        self.inner.cleanup_accounts(registered, can_remove)
+        self.inner
+            .cleanup_accounts(registered, can_remove, unlisted)
     }
 }

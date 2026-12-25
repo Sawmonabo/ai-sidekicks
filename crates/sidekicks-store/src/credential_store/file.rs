@@ -37,14 +37,16 @@ use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_platforms::{SealFailure, SealHeader, SealKey};
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::file::atomic_write::write_file_atomically;
+use sidekicks_std::file::atomic_write::{
+    AtomicWriteError, remove_file_durably, write_file_atomically,
+};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::MissingEntry;
 use tokio::sync::{Mutex, MutexGuard, oneshot};
 use zeroize::Zeroizing;
 
 use crate::credential_store::seal::SecretSeal;
-use crate::credential_store::{KeychainRefusal, SecretKeychain};
+use crate::credential_store::{KeychainRefusal, SecretKeychain, StoredItems, tracked_removal};
 
 /// The file holding this installation's credential-store items in file mode.
 pub const ITEMS_FILE_NAME: &str = "secrets.json";
@@ -385,7 +387,7 @@ impl SecretItemsFile {
         if !is_changed && text.form == ItemsForm::Sealed {
             return Ok(SealPass::Unchanged);
         }
-        self.write_items(&sealed, ItemsForm::Sealed).await?;
+        self.write_items(&sealed, ItemsForm::Sealed, None).await?;
         Ok(SealPass::Sealed)
     }
 
@@ -435,7 +437,17 @@ impl SecretItemsFile {
     // Replaces the file with `items` in `form` at once, written from a buffer sized before it is
     // filled so no partial copy of a value is left behind by its growth; with no item left the
     // file is deleted.
-    async fn write_items(&self, items: &Items, form: ItemsForm) -> Result<(), KeychainRefusal> {
+    async fn write_items(
+        &self,
+        items: &Items,
+        form: ItemsForm,
+        absent: Option<oneshot::Sender<()>>,
+    ) -> Result<(), KeychainRefusal> {
+        let confirm = || {
+            if let Some(absent) = absent {
+                absent.send(()).unwrap_or(());
+            }
+        };
         let exposed: BTreeMap<&str, BTreeMap<&str, &str>> = items
             .iter()
             .filter(|(_, entries)| !entries.is_empty())
@@ -448,11 +460,14 @@ impl SecretItemsFile {
             })
             .collect();
         if exposed.is_empty() {
-            return tokio::fs::remove_file(&self.file_path)
-                .await
-                .none_if_missing()
-                .map(drop)
-                .map_err(file_failure);
+            let removed = remove_file_durably(&self.file_path).await;
+            // A refused flush can follow a successful unlink. Check the same
+            // file under the store lock before reporting the refusal.
+            if removed.is_ok() || matches!(tokio::fs::try_exists(&self.file_path).await, Ok(false))
+            {
+                confirm();
+            }
+            return removed.map_err(file_failure);
         }
         let written = ItemsTextWritten {
             form,
@@ -461,9 +476,11 @@ impl SecretItemsFile {
         let length = json_utf8_byte_length(&written).map_err(file_failure)?;
         let mut text = Zeroizing::new(Vec::with_capacity(length));
         serde_json::to_writer(&mut *text, &written).map_err(file_failure)?;
-        write_file_atomically(&self.file_path, text, ITEMS_FILE_MODE)
-            .await
-            .map_err(file_failure)
+        let written = write_file_atomically(&self.file_path, text, ITEMS_FILE_MODE).await;
+        if matches!(written, Ok(()) | Err(AtomicWriteError::FlushFolder { .. })) {
+            confirm();
+        }
+        written.map_err(file_failure)
     }
 
     // Keeps `value` under `service` and `account`: sealed first through `seal`, outside the file's
@@ -490,7 +507,7 @@ impl SecretItemsFile {
             .entry(service.to_owned())
             .or_default()
             .insert(account.to_owned(), stored);
-        self.write_items(&items, form).await
+        self.write_items(&items, form, None).await
     }
 
     // Removes the item under `service` and `account` from the file in `form`; `false` when none
@@ -500,6 +517,7 @@ impl SecretItemsFile {
         service: &str,
         account: &str,
         form: ItemsForm,
+        absent: oneshot::Sender<()>,
     ) -> Result<bool, KeychainRefusal> {
         let _held = self.hold().await?;
         let mut items = self.read_items(form).await?;
@@ -507,7 +525,9 @@ impl SecretItemsFile {
             .get_mut(service)
             .is_some_and(|entries| entries.remove(account).is_some());
         if was_held {
-            self.write_items(&items, form).await?;
+            self.write_items(&items, form, Some(absent)).await?;
+        } else {
+            absent.send(()).unwrap_or(());
         }
         Ok(was_held)
     }
@@ -568,6 +588,26 @@ impl SealedItem {
     }
 }
 
+impl StoredItems for FileSecretKeychain {
+    fn remove_confirming<'call>(
+        &'call self,
+        account: &'call str,
+        absent: oneshot::Sender<()>,
+    ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
+        let items_file = Arc::clone(&self.items_file);
+        let (service, account_owned, form) =
+            (self.service.clone(), account.to_owned(), self.form());
+        Box::pin(
+            self.items_file
+                .change_item(&self.service, account, async move {
+                    items_file
+                        .remove_item(&service, &account_owned, form, absent)
+                        .await
+                }),
+        )
+    }
+}
+
 impl SecretKeychain for FileSecretKeychain {
     fn write<'call>(
         &'call self,
@@ -621,15 +661,7 @@ impl SecretKeychain for FileSecretKeychain {
         &'call self,
         account: &'call str,
     ) -> BoxFuture<'call, Result<bool, KeychainRefusal>> {
-        let items_file = Arc::clone(&self.items_file);
-        let (service, account_owned, form) =
-            (self.service.clone(), account.to_owned(), self.form());
-        Box::pin(
-            self.items_file
-                .change_item(&self.service, account, async move {
-                    items_file.remove_item(&service, &account_owned, form).await
-                }),
-        )
+        tracked_removal(move |absent| self.remove_confirming(account, absent))
     }
 
     fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {

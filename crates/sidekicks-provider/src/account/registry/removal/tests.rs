@@ -282,6 +282,7 @@ async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
         &stopping,
         fixture.account_id().clone(),
         &fixture.custody,
+        drop,
     )
     .await
     .expect_err("a service stop timeout is reported");

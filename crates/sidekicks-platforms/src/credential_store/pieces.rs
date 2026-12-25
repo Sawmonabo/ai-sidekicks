@@ -222,7 +222,11 @@ mod tests {
             .count();
         assert_eq!(pieces, 2);
 
-        assert!(store.remove(SERVICE, ACCOUNT).expect("the item is removed"));
+        assert!(
+            store
+                .remove(SERVICE, ACCOUNT, || {})
+                .expect("the item is removed")
+        );
         assert_eq!(held_accounts(&store), Vec::<String>::new());
         assert_eq!(read_text(&store), None);
     }
