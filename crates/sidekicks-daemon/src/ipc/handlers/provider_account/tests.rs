@@ -361,6 +361,7 @@ async fn an_account_signing_in_is_not_reset() {
     let minted = inputs
         .accounts
         .mint(first_provider())
+        .await
         .expect("the account is minted");
     let account_id = inputs
         .accounts

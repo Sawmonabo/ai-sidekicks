@@ -18,6 +18,7 @@ import {
   PROVIDER_ACCOUNT_IN_USE_CODE,
   PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
   PROVIDER_ACCOUNT_NOT_REGISTERED_CODE,
+  PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import type {
   ProviderCredentialRemedy,
@@ -46,7 +47,7 @@ export type AccountPlaneRefusalCode = Extract<
   | "provider.account.permissionDenied"
   | "provider.account.current.conflict"
   | "provider.account.signInUnsupported"
-  | "provider.account.signInInFlight"
+  | typeof PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE
   | typeof PROVIDER_ACCOUNT_CREDENTIAL_SEAL_REFUSED_CODE
   | typeof PROVIDER_ACCOUNT_TOKEN_NOT_ACCEPTED_CODE
   | typeof PROVIDER_ACCOUNT_DISPLAY_LABEL_TAKEN_CODE
@@ -91,8 +92,8 @@ const ACCOUNT_PLANE_HANDOFFS: Readonly<
     section: "providers",
     remedyKind: CARRIED_BY_REFUSAL,
   },
-  // A reset of a busy home cannot be fixed by another sign-in.
-  "provider.account.signInInFlight": null,
+  // A reset or removal can retry once the current operation releases the account.
+  [PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE]: null,
   // The account cannot run this flow.
   "provider.account.signInUnsupported": null,
   // No Providers act closes these: an account reference the registry no longer carries is

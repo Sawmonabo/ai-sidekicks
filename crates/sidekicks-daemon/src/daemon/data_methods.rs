@@ -150,9 +150,9 @@ fn unknown_export() -> HandlerError {
 fn erase_failure(failure: DataEraseFailure) -> HandlerError {
     match failure {
         DataEraseFailure::Refused(refusal) => erase_refusal(refusal),
-        ended @ (DataEraseFailure::Ended | DataEraseFailure::Storage(_)) => {
-            HandlerError::Internal(Box::new(ended))
-        }
+        ended @ (DataEraseFailure::Ended
+        | DataEraseFailure::Storage(_)
+        | DataEraseFailure::AccountsBusy) => HandlerError::Internal(Box::new(ended)),
     }
 }
 

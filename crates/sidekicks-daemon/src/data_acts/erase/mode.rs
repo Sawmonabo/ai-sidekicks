@@ -432,7 +432,9 @@ mod tests {
     async fn the_offline_erase_signs_every_account_out_before_it_deletes() {
         let root = tempfile::tempdir().expect("a scratch folder is made");
         let data = root.path().join("data");
-        let homes = ["account-1", "account-2", "account-3", "account-4"]
+        let removed = "c".repeat(32);
+        let unfinished = "d".repeat(32);
+        let homes = ["account-1", "account-2", &removed, &unfinished]
             .map(|account| data.join("accounts").join(account));
         tokio::fs::create_dir_all(&data)
             .await
@@ -452,7 +454,7 @@ mod tests {
                 .expect("the home holds a file");
         }
         let claude = ProviderId::new("claude".to_owned()).expect("the Claude Code provider id");
-        let marked = ["account-3", "account-4"]
+        let marked = [removed.as_str(), unfinished.as_str()]
             .map(|account| ProviderAccountId::new(account.to_owned()).expect("a test account id"));
         mark_removed(&data, &marked[0], &claude).expect("the removed account is marked");
         mark_minted(&data, &marked[1], &claude).expect("the unfinished sign-in is marked");
@@ -488,7 +490,7 @@ mod tests {
                 "#!/bin/sh\nif [ -e \"$CLAUDE_CONFIG_DIR/.credentials.json\" ]; then held=whole; \
                  else held=gone; fi\nflag=$1; shift 2\nprintf '%s|%s %s|%s\\n' \
                  \"$CLAUDE_CONFIG_DIR\" \"$flag\" \"$*\" \"$held\" >> '{}'\n\
-                 case \"$CLAUDE_CONFIG_DIR\" in */account-2|*/account-3|*/account-4) exit 1;; \
+                 case \"$CLAUDE_CONFIG_DIR\" in */account-2|*/{removed}|*/{unfinished}) exit 1;; \
                  esac\n",
                 record.display()
             ),
@@ -555,12 +557,14 @@ mod tests {
             panic!("an erase that left an account signed in answered success");
         };
         for left in [
-            "the Claude Code account account-2 was left signed in",
-            "the Claude Code account account-3, removed from the list, was left signed in",
-            "the Claude Code account account-4 from a sign-in that did not finish was left \
-             signed in",
+            "the Claude Code account account-2 was left signed in".to_owned(),
+            format!("the Claude Code account {removed}, removed from the list, was left signed in"),
+            format!(
+                "the Claude Code account {unfinished} from a sign-in that did not finish was left \
+                 signed in"
+            ),
         ] {
-            assert!(failure.message.contains(left), "{}", failure.message);
+            assert!(failure.message.contains(&left), "{}", failure.message);
         }
     }
 

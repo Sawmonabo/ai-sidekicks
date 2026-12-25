@@ -108,7 +108,7 @@ pub(super) fn build_data_methods(start: DataMethodsStart<'_>) -> DataMethodsDeps
             }),
             end_sign_ins: Arc::new(move || {
                 let sign_ins = Arc::clone(&erase_sign_ins);
-                async move { sign_ins.stop(ACCOUNT_SIGN_OUT_BOUND).await }.boxed()
+                async move { sign_ins.prepare_erase(ACCOUNT_SIGN_OUT_BOUND).await }.boxed()
             }),
             close_data_folder,
             end_process: Arc::new(move || accept_stop(DaemonStopReason::Erase)),

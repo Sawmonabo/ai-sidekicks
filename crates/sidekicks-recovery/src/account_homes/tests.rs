@@ -41,12 +41,15 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
     .await;
     let stranded = registry
         .mint(first_provider())
+        .await
         .expect("a stranded account is minted");
     let refused = registry
         .mint(first_provider())
+        .await
         .expect("a refused account is minted");
     let removed = registry
         .mint(first_provider())
+        .await
         .expect("a removed account is minted");
     clear_minted_mark(data_folder.path(), removed.account_id())
         .expect("the removed account carries no minted mark");
@@ -54,10 +57,12 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
         .expect("the removed account carries a removed mark");
     let unmade = registry
         .mint(first_provider())
+        .await
         .expect("an account whose home a stop left unmade");
     std::fs::remove_dir_all(unmade.home().path()).expect("the home is taken away");
     let admitted_mint = registry
         .mint(first_provider())
+        .await
         .expect("an admitted account is minted");
     let admitted = registry
         .admit(

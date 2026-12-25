@@ -78,8 +78,8 @@ pub(crate) struct DataEraseDeps {
     pub(crate) sign_out_accounts: AccountsSignOut,
     /// Sends the hosted sign-in's outstanding and live revokes before the store is erased.
     pub(crate) revoke_hosted_account: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
-    /// Ends every sign-in under way, its new account's home signed out and removed, before the
-    /// homes are read, answering whether every one settled.
+    /// Ends sign-ins and drains account changes, including the startup sweep, before
+    /// reading the homes. A timeout refuses this erase and lets accounts resume.
     pub(crate) end_sign_ins: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
     /// Stops every run and shell and transfers the daemon's exclusive hold to the erase.
     pub(crate) stop_work: EraseStep<DataFolderLock>,
@@ -110,6 +110,9 @@ pub(crate) enum DataEraseFailure {
     /// A project, backup or mount could be lost, or ownership could not be checked.
     #[error("service storage could not be erased safely")]
     Storage(#[source] io::Error),
+    /// The account inventory was unsafe to take. A later erase may retry.
+    #[error("Account changes are still in progress. Try again shortly.")]
+    AccountsBusy,
     /// The erase ended before it answered, as when a provider's sign-out panicked: a failure
     /// inside the service. Sign-ins stay ended until the service restarts, and another erase
     /// start finishes the job.
@@ -191,10 +194,11 @@ impl DataErase {
     /// erase stops the work; a locked store raises its unlock prompt while the person is at the
     /// screen. Fails with [`DataEraseRefusal::Running`] while an erase runs, and with
     /// [`DataEraseRefusal::Keychain`] when the store is locked or cannot be used; this call then
-    /// starts nothing. Fails with [`DataEraseFailure::Ended`] when the erase ends before it
-    /// answers, and lets the next erase start, which finishes the job; the sign-ins the erase ended
-    /// stay ended until the service restarts. An erase once started runs to its end even when its
-    /// caller stops waiting for the answer.
+    /// starts nothing. [`DataEraseFailure::AccountsBusy`] leaves the inventory untouched
+    /// when account changes outlast their deadline. [`DataEraseFailure::Ended`] means
+    /// the erase ended before it answered. A later erase may finish it. Sign-ins
+    /// then stay ended until the service restarts. Once started, the erase runs
+    /// to its end even if its caller stops waiting for the answer.
     pub(crate) async fn begin(
         self: &Arc<Self>,
     ) -> Result<DaemonDataEraseResponse, DataEraseFailure> {
@@ -238,7 +242,14 @@ impl DataErase {
             return;
         }
         if !(self.deps.end_sign_ins)().await {
-            tracing::warn!("a sign-in under way did not settle before the erase");
+            self.is_running.store(false, Ordering::Release);
+            if let Err(Err(failure)) = answer.send(Err(DataEraseFailure::AccountsBusy)) {
+                tracing::warn!(
+                    error = &failure as &dyn Error,
+                    "the caller left before the erase could report outstanding account changes"
+                );
+            }
+            return;
         }
         let mut response = self.sign_out_accounts().await;
         (self.deps.revoke_hosted_account)().await;

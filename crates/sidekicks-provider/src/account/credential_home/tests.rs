@@ -44,6 +44,7 @@ use crate::driver::{ProviderAccountFolders, ProviderDescriptorLookup};
 async fn admit_signed_in(registry: &ProviderAccountRegistry) -> RegisteredAccount {
     let minted = registry
         .mint(first_provider())
+        .await
         .expect("the account is minted");
     registry
         .admit(
@@ -218,8 +219,9 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         .expect("the row goes");
     let unfinished = registry
         .mint(first_provider())
+        .await
         .expect("an account is minted");
-    let gone = ProviderAccountId::new("account-gone".to_owned()).expect("a test account id");
+    let gone = ProviderAccountId::new("f".repeat(32)).expect("a test account id");
     mark_removed(data_folder.path(), &gone, &first_provider())
         .expect("a home with no folder is marked");
     writer

@@ -319,10 +319,9 @@ impl ProviderAccountRegistry {
         Arc::clone(&self.observed_auth_modes)
     }
 
-    /// Mints a new `provider` account's id, marks it as minted until a row takes it, and makes its
-    /// home, writing no row. Fails when the system gives no random bytes or the mark or the home
-    /// cannot be made.
-    pub fn mint(
+    /// Assign a fresh id and make the home and recovery mark before registration.
+    /// Fails if randomness, the mark, or the home is unavailable.
+    pub async fn mint(
         &self,
         provider: ProviderId,
     ) -> Result<MintedAccount, ProviderAccountRegistryError> {
@@ -330,24 +329,31 @@ impl ProviderAccountRegistry {
             random_hex(ACCOUNT_ID_BYTES).map_err(ProviderAccountRegistryError::Mint)?,
         )
         .expect("a hexadecimal id of a fixed length is an account id");
-        // Marked before its home is made, so a stop at any point leaves no home the start's sweep
-        // cannot tell from a removed account's.
-        mark_minted(&self.data_folder, &account_id, &provider)
-            .map_err(ProviderAccountRegistryError::CredentialHome)?;
+        let data_folder = self.data_folder.clone();
         let descriptor = self.provider_descriptor(&provider);
-        let home = match create_credential_home(&self.data_folder, descriptor, &account_id) {
-            Ok(home) => home,
-            Err(error) => {
-                clear_minted_mark(&self.data_folder, &account_id)
-                    .map_err(ProviderAccountRegistryError::CredentialHome)?;
-                return Err(ProviderAccountRegistryError::CredentialHome(error));
-            }
-        };
-        Ok(MintedAccount {
-            account_id,
-            provider,
-            home,
+        run_on_blocking_thread(move || {
+            // Mark first so a stopped start never leaves an unidentifiable home.
+            mark_minted(&data_folder, &account_id, &provider)?;
+            let home = match create_credential_home(&data_folder, descriptor, &account_id) {
+                Ok(home) => home,
+                Err(error) => {
+                    if let Err(cleanup) = clear_minted_mark(&data_folder, &account_id) {
+                        tracing::warn!(
+                            error = &cleanup as &(dyn std::error::Error + 'static),
+                            "the mark of a failed home creation remains for recovery"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            Ok(MintedAccount {
+                account_id,
+                provider,
+                home,
+            })
         })
+        .await
+        .map_err(ProviderAccountRegistryError::from)
     }
 
     /// Admits a test account and reads the row for the fixture.
@@ -418,7 +424,11 @@ impl ProviderAccountRegistry {
             .await
             .map_err(label_refusal_or_failure)?;
         // The row names the home now, so a start's sweep keeps it with its mark or without.
-        if let Err(error) = clear_minted_mark(&self.data_folder, &minted.account_id) {
+        let data_folder = self.data_folder.clone();
+        let account_id = minted.account_id.clone();
+        if let Err(error) =
+            run_on_blocking_thread(move || clear_minted_mark(&data_folder, &account_id)).await
+        {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
                 "an admitted account's home kept its minted mark; the next start clears it"
@@ -787,6 +797,15 @@ impl MintedAccount {
     pub fn home(&self) -> &CredentialHome {
         &self.home
     }
+}
+
+/// Check the exact registry spelling so recovery cannot delete through an alias.
+pub(super) fn is_minted_id(account: &ProviderAccountId) -> bool {
+    let id = account.as_str();
+    id.len() == ACCOUNT_ID_BYTES * 2
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 // A statement that matched no registered account, or the write's own failure.

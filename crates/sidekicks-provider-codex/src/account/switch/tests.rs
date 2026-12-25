@@ -77,6 +77,7 @@ impl Fixture {
         .await;
         let minted = registry
             .mint(DESCRIPTOR.provider_id())
+            .await
             .expect("the account is minted");
         let to = minted.account_id().clone();
         registry

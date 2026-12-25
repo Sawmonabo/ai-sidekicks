@@ -123,15 +123,16 @@ impl Fixture {
         *lock(&self.status_legs.answer) = answer;
     }
 
-    fn mint(&self) -> MintedAccount {
+    async fn mint(&self) -> MintedAccount {
         self.registry
             .mint(first_provider())
+            .await
             .expect("the account is minted")
     }
 
     // Registers a fresh account on `token`, the status read accepting it.
     async fn register(&self, name: &str, token: &str) -> ProviderAccountId {
-        let minted = self.mint();
+        let minted = self.mint().await;
         self.custody
             .register(
                 &minted,
@@ -270,7 +271,7 @@ async fn the_start_sweep_finishes_every_crash_point() {
     let mut abandoned = Vec::new();
 
     for (label, has_item) in [("Pending removal", true), ("Token removed", false)] {
-        let minted = fixture.mint();
+        let minted = fixture.mint().await;
         let account_id = minted.account_id().clone();
         fixture
             .custody
@@ -295,7 +296,7 @@ async fn the_start_sweep_finishes_every_crash_point() {
         abandoned.push((account_id, minted.home().path().to_owned()));
     }
 
-    let minted = fixture.mint();
+    let minted = fixture.mint().await;
     let account_id = minted.account_id().clone();
     abandoned.push((account_id.clone(), minted.home().path().to_owned()));
     fixture.answer(StatusAnswer::NeverAnswers);
@@ -369,7 +370,7 @@ async fn the_start_sweep_finishes_every_crash_point() {
 #[tokio::test]
 async fn a_refused_seal_answers_its_cause_and_writes_nothing(#[case] cause: KeychainRefusalCause) {
     let fixture = Fixture::new().await;
-    let minted = fixture.mint();
+    let minted = fixture.mint().await;
     let before = snapshot(fixture.data_folder.path());
     fixture.keychain.set_write_refusal(Some(cause));
 
@@ -420,7 +421,7 @@ async fn a_refused_seal_answers_its_cause_and_writes_nothing(#[case] cause: Keyc
 #[tokio::test]
 async fn a_resupply_of_an_account_that_signs_in_another_way_is_refused() {
     let fixture = Fixture::new().await;
-    let minted = fixture.mint();
+    let minted = fixture.mint().await;
     let signed_in = fixture
         .registry
         .admit(
@@ -569,7 +570,7 @@ async fn signing_out_destroys_the_pasted_credential_and_allows_resupply(
 #[tokio::test]
 async fn replace_hands_the_new_token_once_it_is_sealed() {
     let fixture = Fixture::new().await;
-    let minted = fixture.mint();
+    let minted = fixture.mint().await;
     let home_before = snapshot(minted.home().path());
     fixture
         .custody

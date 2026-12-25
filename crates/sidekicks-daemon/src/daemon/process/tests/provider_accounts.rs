@@ -25,6 +25,7 @@ use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAM
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_envelope};
 use sidekicks_store::events::session::followers::CommittedEvent;
 use tokio::runtime::Handle;
+use tokio_util::task::TaskTracker;
 
 use crate::daemon::process::provider_accounts::{follow_usage_event, start_minted_home_sweep};
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
@@ -54,6 +55,7 @@ async fn a_start_goes_on_while_the_sign_outs_of_new_accounts_homes_hang() {
     for _ in 0..2 {
         registry
             .mint(provider.clone())
+            .await
             .expect("a new account is minted");
     }
     let legs = Arc::new(RecordedSignOuts::hanging());
@@ -65,6 +67,7 @@ async fn a_start_goes_on_while_the_sign_outs_of_new_accounts_homes_hang() {
             &HashMap::from([(provider, Arc::clone(&legs) as Arc<dyn ProviderAccountLegs>)]),
             data_folder.path().to_path_buf(),
             ACCOUNT_SIGN_OUT_BOUND,
+            TaskTracker::new().token(),
         ),
     )
     .await

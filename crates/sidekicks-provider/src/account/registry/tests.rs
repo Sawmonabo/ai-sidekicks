@@ -53,7 +53,10 @@ pub(crate) async fn register(
     registry: &ProviderAccountRegistry,
     provider: ProviderId,
 ) -> RegisteredAccount {
-    let minted = registry.mint(provider).expect("the account is minted");
+    let minted = registry
+        .mint(provider)
+        .await
+        .expect("the account is minted");
     registry
         .admit(
             &minted,
@@ -308,6 +311,7 @@ async fn no_refusal_or_printed_account_carries_a_home_path() {
         .into_owned();
     let minted = registry
         .mint(first_provider())
+        .await
         .expect("a second account is minted");
     let minted_home = minted.home().path().to_string_lossy().into_owned();
 
@@ -326,6 +330,7 @@ async fn no_refusal_or_printed_account_carries_a_home_path() {
     .await;
     let unmade = blocked
         .mint(first_provider())
+        .await
         .expect_err("a home under a file cannot be made");
     assert!(matches!(
         unmade,
@@ -380,13 +385,15 @@ async fn a_new_account_s_home_is_signed_out_before_it_goes_and_kept_when_refused
         Arc::new(stand_in_descriptor_of),
     )
     .await;
-    let [signed_out, refused, unsigned] = [(); 3].map(|()| {
+    let mint = || async {
         let minted = registry
             .mint(first_provider())
+            .await
             .expect("the account is minted");
         fs::write(minted.home().path().join("settings.json"), "{}").expect("a file in the home");
         minted
-    });
+    };
+    let [signed_out, refused, unsigned] = [mint().await, mint().await, mint().await];
     let sign_outs = Arc::new(RecordedSignOuts::refusing([refused.account_id().clone()]));
     let legs = HashMap::from([(
         first_provider(),

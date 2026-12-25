@@ -69,6 +69,7 @@ use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::{DaemonStopFailure, end_start_tasks};
@@ -276,13 +277,6 @@ pub(crate) async fn build_provider_account_plane(
         home_setup_legs,
         project_changes,
     ));
-    let minted_home_sweep = start_minted_home_sweep(
-        &registry,
-        &account_legs,
-        data_folder.to_path_buf(),
-        ACCOUNT_SIGN_OUT_BOUND,
-    )
-    .await;
     let home_lock = Arc::new(AccountHomeLock::default());
     let accounts_in_flight = Arc::new(AccountsInFlight::default());
     let live_turns: Arc<dyn AccountLiveTurns> = Arc::clone(&binding_cursors) as _;
@@ -315,6 +309,17 @@ pub(crate) async fn build_provider_account_plane(
         Arc::clone(&home_lock),
         Arc::clone(&accounts_in_flight),
     ));
+    let sweep = sign_in
+        .begin_account_change()
+        .expect("the new sign-in broker has not been shared or stopped");
+    let minted_home_sweep = start_minted_home_sweep(
+        &registry,
+        &account_legs,
+        data_folder.to_path_buf(),
+        ACCOUNT_SIGN_OUT_BOUND,
+        sweep,
+    )
+    .await;
     let account_switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
         accounts: Arc::clone(&registry),
         accounts_in_flight: Arc::clone(&accounts_in_flight),
@@ -389,10 +394,14 @@ pub(super) async fn start_minted_home_sweep(
     account_legs: &HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
     data_folder: PathBuf,
     bound: Duration,
+    sweep: TaskTrackerToken,
 ) -> JoinHandle<()> {
     let leftovers = LeftoverMintedHomes::read(registry, data_folder).await;
     let account_legs = account_legs.clone();
-    tokio::spawn(async move { leftovers.remove_unadmitted(&account_legs, bound).await })
+    tokio::spawn(async move {
+        let _sweep = sweep;
+        leftovers.remove_unadmitted(&account_legs, bound).await;
+    })
 }
 
 /// Asks each driver in `providers` for its account legs and for each act they offer.

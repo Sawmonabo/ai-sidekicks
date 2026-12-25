@@ -51,6 +51,8 @@ ts_constants! {
     /// A run bound to the account is live, or a workflow step waits on it, so it is not removed;
     /// the refusal names the sessions or the workflow runs.
     PROVIDER_ACCOUNT_IN_USE_CODE = RefusalCode::ProviderAccountInUse;
+    /// A reset or removal cannot begin while another operation holds this account.
+    PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE = RefusalCode::ProviderAccountSignInInFlight;
     /// The keychain refused to delete a pasted credential. Sign-out can be retried, and a
     /// removal already marked in the registry finishes at the next start.
     PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE =
@@ -545,6 +547,7 @@ methods! {
                 ProviderAccountPermissionDenied,
                 ProviderAccountNotFound,
                 ProviderAccountInUse,
+                ProviderAccountSignInInFlight,
                 ProviderAccountCredentialDestroyRefused,
             ],
         },

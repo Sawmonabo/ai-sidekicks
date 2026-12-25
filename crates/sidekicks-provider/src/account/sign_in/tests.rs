@@ -273,6 +273,7 @@ async fn register_with_kind(
 ) -> RegisteredAccount {
     let minted = registry
         .mint(first_provider())
+        .await
         .expect("the account is minted");
     let admission = AccountAdmission {
         display_label: None,

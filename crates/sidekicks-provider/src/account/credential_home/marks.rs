@@ -17,7 +17,8 @@ use sidekicks_platforms::{
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 
-use super::{CredentialHome, account_name, has_folder, home_path};
+use super::{CredentialHome, has_folder, home_path};
+use crate::account::registry::is_minted_id;
 
 /// The folder of minted marks under the data folder, one file per minted account.
 pub const MINTED_MARKS_FOLDER_NAME: &str = "minted-accounts";
@@ -63,7 +64,7 @@ pub fn clear_minted_mark(data_folder: &Path, account_id: &ProviderAccountId) -> 
     if !check_marks_folder(data_folder, MINTED_MARKS_FOLDER_NAME)? {
         return Ok(());
     }
-    let mark = Path::new(MINTED_MARKS_FOLDER_NAME).join(account_name(account_id)?);
+    let mark = Path::new(MINTED_MARKS_FOLDER_NAME).join(mark_name(account_id)?);
     remove_regular_file(data_folder, &mark)
         .none_if_missing()
         .map(drop)?;
@@ -76,14 +77,14 @@ pub fn has_removed_mark(data_folder: &Path, account: &ProviderAccountId) -> io::
     if !check_marks_folder(data_folder, REMOVED_MARKS_FOLDER_NAME)? {
         return Ok(false);
     }
-    let mark = Path::new(REMOVED_MARKS_FOLDER_NAME).join(account_name(account)?);
+    let mark = Path::new(REMOVED_MARKS_FOLDER_NAME).join(mark_name(account)?);
     Ok(!matches!(
         open_regular_file(data_folder, &mark)?,
         RegularFileOpen::Gone
     ))
 }
 
-/// Every account marked minted under `data_folder`, a mark whose name is no account id or whose
+/// Every account marked minted under `data_folder`, a mark whose name is no minted id or whose
 /// contents are not UTF-8 or name no provider id left out, as no mint wrote it. Reads on the
 /// calling thread. Fails with the system's error, none where the folder of marks is missing.
 pub fn read_minted_homes(data_folder: &Path) -> io::Result<Vec<MarkedHome>> {
@@ -102,6 +103,9 @@ pub async fn removed_provider(
     data_folder: &Path,
     account_id: &ProviderAccountId,
 ) -> io::Result<Option<ProviderId>> {
+    if !is_minted_id(account_id) {
+        return Ok(None);
+    }
     let data = data_folder.to_owned();
     let account = account_id.clone();
     tokio::task::spawn_blocking(move || {
@@ -111,6 +115,13 @@ pub async fn removed_provider(
         read_mark(&data, REMOVED_MARKS_FOLDER_NAME, &account)
     })
     .await?
+}
+
+// A mark can authorize a later removal. Reject aliases even for a typed, opaque id.
+fn mark_name(account: &ProviderAccountId) -> io::Result<&str> {
+    is_minted_id(account)
+        .then_some(account.as_str())
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 // A redirected marker directory cannot vouch for the provider that owns a home.
@@ -132,7 +143,7 @@ fn write_mark(
     account_id: &ProviderAccountId,
     provider: &ProviderId,
 ) -> io::Result<()> {
-    let mark = Path::new(account_name(account_id)?);
+    let mark = Path::new(mark_name(account_id)?);
     let root = data_folder.join(marks_folder_name);
     has_folder(data_folder)?;
     create_missing_private_folders(&root)?;
@@ -172,7 +183,7 @@ fn read_mark(
     if !check_marks_folder(data, folder)? {
         return Ok(None);
     }
-    let mark = Path::new(folder).join(account_name(account)?);
+    let mark = Path::new(folder).join(mark_name(account)?);
     match open_regular_file(data, &mark)? {
         RegularFileOpen::Opened(file) => {
             let facts = file_facts_of(&file)?;
@@ -212,7 +223,7 @@ fn read_marks(marks_folder_name: &str, data_folder: &Path) -> io::Result<Vec<Mar
         if is_regular_write_stage(&name) {
             continue;
         }
-        let Some(account_id) = ProviderAccountId::new(name) else {
+        let Some(account_id) = ProviderAccountId::new(name).filter(is_minted_id) else {
             continue;
         };
         let Some(provider) = read_mark(data_folder, marks_folder_name, &account_id)? else {

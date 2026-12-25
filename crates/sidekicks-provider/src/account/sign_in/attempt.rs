@@ -69,8 +69,8 @@ impl Reservation {
     // makes a registered account's home again where it went missing and notes its credential
     // generation, starts the flow on `arm` in it, lets the home go and answers `answer` whether the
     // flow started, then runs the attempt to its end. A caller that stopped waiting before the home
-    // was free, or the broker's stop meanwhile, starts nothing; a caller that stopped after leaves
-    // the started flow to run to its end.
+    // was free, or the broker's stop meanwhile, starts nothing. If the caller disappears
+    // before the opening reply, cancel the flow and wait for its actual end.
     pub(super) async fn run_attempt(
         mut self,
         legs: Arc<dyn ProviderSignInLegs>,
@@ -113,6 +113,10 @@ impl Reservation {
                 }
             }
         }
+        if answer.is_closed() || stopping.is_cancelled() {
+            self.release().await;
+            return;
+        }
         let started = legs
             .start_sign_in(self.account_id.clone(), self.home.clone(), arm)
             .await;
@@ -138,20 +142,26 @@ impl Reservation {
         let input: Arc<dyn ProviderSignInInput> = Arc::from(input);
         let (attempt, is_cancel_asked) = self.open(Arc::clone(&input));
         let publisher = Arc::clone(&attempt.reservation.services.publisher);
-        let _unheard = answer.send(Ok(ProviderAccountSignInResponse {
-            attempt_id: attempt.reservation.attempt_id.clone(),
-            verification_uri,
-            user_code,
-            expires_at,
-            is_browser_opened_by_provider,
-        }));
-        if is_cancel_asked && let Err(error) = input.cancel().await {
+        let unheard = answer
+            .send(Ok(ProviderAccountSignInResponse {
+                attempt_id: attempt.reservation.attempt_id.clone(),
+                verification_uri,
+                user_code,
+                expires_at,
+                is_browser_opened_by_provider,
+            }))
+            .is_err();
+        if (is_cancel_asked || unheard)
+            && let Err(error) = input.cancel().await
+        {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "a sign-in canceled while it started was not canceled"
             );
         }
-        let ended = attempt.run(legs, input, code_prompts, completion).await;
+        let ended = attempt
+            .run(legs, input, code_prompts, completion, unheard)
+            .await;
         publisher.publish(ended);
     }
 
@@ -197,6 +207,7 @@ impl Attempt {
         input: Arc<dyn ProviderSignInInput>,
         mut code_prompts: BoxStream<'static, ()>,
         mut completion: BoxFuture<'static, ProviderSignInEnd>,
+        unheard: bool,
     ) -> ProviderAccountNotification {
         let stopping = self.reservation.services.stopping.clone();
         let mut is_stop_sent = false;
@@ -230,6 +241,14 @@ impl Attempt {
             attempt.stage = AttemptStage::Settling;
             // The person's own cancel wins over a replacement asked beside it.
             attempt.is_replaced && !attempt.is_canceled_by_person
+        };
+        // A provider may finish before cancel arrives. Keep a registered account's
+        // actual state, but never admit a new account whose opening reply failed.
+        let end = match end {
+            ProviderSignInEnd::Finished if unheard && self.reservation.minted.is_some() => {
+                ProviderSignInEnd::Canceled
+            }
+            end => end,
         };
         let (outcome, failure_reason) = self.settle(legs.as_ref(), end, is_replaced).await;
         let Self { reservation } = self;

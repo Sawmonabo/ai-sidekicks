@@ -21,8 +21,8 @@ use sidekicks_provider::account::sign_in::ProviderSignInError;
 use super::ProviderAccountMethodSources;
 
 /// Registers `provider.account.credentialHome.reset`: refused as the registry and the reset refuse,
-/// and `provider.account.signInInFlight` while the account has a sign-in, a switch, a session's
-/// start or another reset in flight; a sign-in, a switch or a start asked meanwhile waits until
+/// and `provider.account.signInInFlight` while the account is held by another operation.
+/// A sign-in, a switch or a start asked meanwhile waits until
 /// the reset ends. The reset retains the hold even if the caller disconnects. Fails the
 /// start when the method is already registered.
 pub(super) fn register_provider_account_credential_home_reset(
@@ -36,12 +36,14 @@ pub(super) fn register_provider_account_credential_home_reset(
             async move {
                 let method = ProviderAccountCredentialHomeReset::DESCRIPTOR.method;
                 let device = context.calling_device(method)?;
+                let change = sources.sign_in.begin_account_change()?;
                 let account = sources.accounts.read(request.account_id).await?;
                 let in_flight = sources
                     .accounts_in_flight
                     .begin(account.account_id.clone())
                     .ok_or(ProviderSignInError::InFlight)?;
                 tokio::spawn(async move {
+                    let _change = change;
                     let _in_flight = in_flight;
                     let driver = sources
                         .providers

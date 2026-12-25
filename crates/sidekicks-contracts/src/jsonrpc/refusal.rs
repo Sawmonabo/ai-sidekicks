@@ -443,12 +443,9 @@ refusal_codes! {
     /// The caller is neither this machine's own client nor a linked device: a session asked for a
     /// registry verb.
     ProviderAccountPermissionDenied = "provider.account.permissionDenied" (PermissionDenied, 403);
-    /// `provider.account.update` carried `displayLabel` for an account that carries no typed name:
-    /// only an account added from a pasted token or API key is named by the person, and every other
-    /// account is named by the identity its provider reports.
+    /// Only accounts added with a pasted key or token can have a user-supplied name.
     ProviderAccountRenameRefused = "provider.account.renameRefused" (FailedPrecondition, 409);
-    /// A credential-home reset met a sign-in, a switch or another reset in flight on the account;
-    /// or the provider's sign-in callback port is held by a program the app does not run.
+    /// A reset or removal cannot begin while another operation holds this account.
     ProviderAccountSignInInFlight = "provider.account.signInInFlight" (FailedPrecondition, 409);
     /// Brokered sign-in was requested for a provider whose pinned flow emits neither an
     /// authorization URL nor a device code, so there is nothing the person could act on.

@@ -606,6 +606,7 @@ impl Fixture {
         let minted = self
             .accounts
             .mint(first_provider())
+            .await
             .expect("the account mints");
         self.accounts
             .admit(

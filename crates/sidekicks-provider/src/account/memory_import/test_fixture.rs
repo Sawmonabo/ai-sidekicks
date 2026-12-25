@@ -60,7 +60,11 @@ impl Fixture {
     /// A registered `provider` account, its home minted in the data folder.
     pub async fn account(&self, provider: &str) -> RegisteredAccount {
         let provider = ProviderId::new(provider.to_owned()).expect("a provider id");
-        let minted = self.registry.mint(provider).expect("the account is minted");
+        let minted = self
+            .registry
+            .mint(provider)
+            .await
+            .expect("the account is minted");
         self.registry
             .admit(
                 &minted,

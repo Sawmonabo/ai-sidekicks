@@ -254,7 +254,11 @@ impl Fixture {
         provider: ProviderId,
         observed_auth_mode: Option<ProviderAuthMode>,
     ) -> RegisteredAccount {
-        let minted = self.registry.mint(provider).expect("the account is minted");
+        let minted = self
+            .registry
+            .mint(provider)
+            .await
+            .expect("the account is minted");
         self.registry
             .admit(
                 &minted,

@@ -50,6 +50,7 @@ use sidekicks_std::random_hex::random_hex;
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use self::arm::resolve_sign_in_arm;
 use self::attempt::{Reservation, abandon};
@@ -99,11 +100,11 @@ pub trait SignedInAccountWatcher: Send + Sync {
     fn watch_signed_in(&self, account: &RegisteredAccount);
 }
 
-/// The accounts with a sign-in, a switch onto them, a session's start on them or a home's reset in
-/// flight, each from its start until it settles, one act per account at a time but for switches
+/// The accounts with a sign-in, switch, session start, token replacement, reset or removal
+/// in flight from start through settlement, one act per account at a time but for switches
 /// and starts, which share one hold: each begins in the same step that finds the account free, so
-/// none of them starts in a home another is using, and the observer reads none of them. A
-/// sign-in, a switch and a start wait for an account held to be let go; a reset is refused.
+/// none of them starts in a home another is using, and the observer reads none of them.
+/// A reset or removal is refused while the account is held. Other operations wait.
 #[derive(Default)]
 pub struct AccountsInFlight {
     // The accounts held.
@@ -123,9 +124,8 @@ pub struct InFlightGuard {
 /// row and no minted home behind.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderSignInError {
-    /// The account has a sign-in, a switch onto it, a session's start on it or another reset in
-    /// flight, which its home's reset does not wait out.
-    #[error("a sign-in, a switch, a start or a reset is already in flight for the account")]
+    /// The account is in use, so a reset or removal cannot begin.
+    #[error("another operation is using this account")]
     InFlight,
     /// No sign-in legs are registered for the provider.
     #[error("the provider's sign-in cannot be brokered")]
@@ -157,6 +157,9 @@ pub enum ProviderSignInError {
 /// one, and the daemon's stop ends them through [`Self::stop`].
 pub struct ProviderSignInBroker {
     attempt: AttemptServices,
+    // Cancel the current group before erase. A refused erase can open a new group
+    // while the permanent service stop still cancels them all.
+    starts: Mutex<CancellationToken>,
     legs: HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>,
 }
 
@@ -181,6 +184,21 @@ struct AttemptServices {
 #[derive(Default)]
 struct LiveAttempts {
     attempts: HashMap<AttemptId, LiveAttempt>,
+    waiting: Vec<WaitingAttempt>,
+}
+
+/// A start reserves its order before the first account read or home creation.
+struct WaitingAttempt {
+    id: AttemptId,
+    account: Option<ProviderAccountId>,
+    browser: bool,
+}
+
+/// Releases a start's place on cancellation, failure, or successful reservation.
+struct StartPlace {
+    attempts: Arc<Mutex<LiveAttempts>>,
+    accounts: Arc<AccountsInFlight>,
+    id: AttemptId,
 }
 
 /// An attempt listed until settlement. A device-code attempt occupies only its account.
@@ -190,6 +208,12 @@ struct LiveAttempt {
     is_replaced: bool,
     is_canceled_by_person: bool,
     stage: AttemptStage,
+}
+
+/// The account a tracked sign-in start will reserve after making any new home.
+enum StartingHome {
+    Registered(ProviderAccountId, CredentialHome),
+    New(ProviderId),
 }
 
 /// An attempt awaiting its account and, for an interactive browser login, the machine's browser.
@@ -246,7 +270,9 @@ impl ProviderSignInBroker {
         home_lock: Arc<AccountHomeLock>,
         accounts_in_flight: Arc<AccountsInFlight>,
     ) -> Self {
+        let stopping = CancellationToken::new();
         Self {
+            starts: Mutex::new(stopping.child_token()),
             attempt: AttemptServices {
                 registry,
                 account_legs: Arc::new(account_legs),
@@ -256,7 +282,7 @@ impl ProviderSignInBroker {
                 accounts_in_flight,
                 attempts: Arc::new(Mutex::new(LiveAttempts::default())),
                 tasks: TaskTracker::new(),
-                stopping: CancellationToken::new(),
+                stopping,
             },
             legs,
         }
@@ -277,60 +303,86 @@ impl ProviderSignInBroker {
     /// an account not registered or a home that cannot be made, the driver's where the flow does
     /// not start, and [`ProviderSignInError::StartEnded`], before anything is read or minted, once
     /// the broker has stopped, where it stops while the start waits, or where the attempt's task
-    /// ended first; a failed start, or one whose caller stopped waiting, leaves no minted home.
+    /// ended first. If the opening reply cannot reach its caller, the broker cancels the
+    /// provider flow and signs out any new home. Failed cleanups remain marked for recovery.
     pub async fn start(
         &self,
         request: ProviderAccountSignInRequest,
         origin: SignInOrigin,
     ) -> Result<ProviderAccountSignInResponse, ProviderSignInError> {
-        if self.has_stopped() {
-            return Err(ProviderSignInError::StartEnded);
-        }
-        let requested_arm = match &request {
-            ProviderAccountSignInRequest::Registered(registered) => registered.arm,
-            ProviderAccountSignInRequest::New(new) => new.arm,
+        let reading = self.begin_account_change()?;
+        let mut services = self.attempt.clone();
+        services.stopping = lock(&self.starts).clone();
+        let (requested_arm, account) = match &request {
+            ProviderAccountSignInRequest::Registered(registered) => {
+                (registered.arm, Some(registered.account_id.clone()))
+            }
+            ProviderAccountSignInRequest::New(new) => (new.arm, None),
         };
         let arm = resolve_sign_in_arm(requested_arm, origin)?;
         let attempt_id = mint_attempt_id()?;
-        let (legs, starting) = match request {
+        let place = StartPlace {
+            attempts: Arc::clone(&services.attempts),
+            accounts: Arc::clone(&services.accounts_in_flight),
+            id: attempt_id.clone(),
+        };
+        lock(&place.attempts).waiting.push(WaitingAttempt {
+            id: attempt_id.clone(),
+            account,
+            browser: arm == ProviderSignInArm::Browser,
+        });
+        let (legs, home) = match request {
             ProviderAccountSignInRequest::Registered(registered) => {
                 let account = self.attempt.registry.read(registered.account_id).await?;
                 if account.has_pasted_credential() {
                     return Err(ProviderSignInError::PastedCredential);
                 }
                 let legs = self.legs_of(&account.provider)?;
-                let starting = StartingAttempt {
-                    attempt_id,
-                    holds_browser: arm == ProviderSignInArm::Browser,
-                    account_id: account.account_id,
-                    home: account.credential_home,
-                    minted: None,
-                };
-                (legs, starting)
+                (
+                    legs,
+                    StartingHome::Registered(account.account_id, account.credential_home),
+                )
             }
-            ProviderAccountSignInRequest::New(new) => {
-                let legs = self.legs_of(&new.provider)?;
-                // Minted before anything in the way is ended, so a start that cannot make its home
-                // ends no open attempt.
-                let minted = self.attempt.registry.mint(new.provider)?;
-                let starting = StartingAttempt {
-                    attempt_id,
-                    holds_browser: arm == ProviderSignInArm::Browser,
-                    account_id: minted.account_id().clone(),
-                    home: minted.home().clone(),
-                    minted: Some(minted),
-                };
-                (legs, starting)
-            }
+            ProviderAccountSignInRequest::New(new) => (
+                self.legs_of(&new.provider)?,
+                StartingHome::New(new.provider),
+            ),
         };
         let (mut answer, answered) = oneshot::channel();
-        let services = self.attempt.clone();
-        // The wait runs on the broker's own task, which removes a minted home whatever ends it.
+        // Keep ownership from the first disk operation through cleanup if the caller leaves.
         self.attempt.tasks.spawn(async move {
-            if let Some(reservation) = services.reserve(starting, &mut answer).await {
+            if services.stopping.is_cancelled() || answer.is_closed() {
+                return;
+            }
+            let (account_id, home, minted) = match home {
+                StartingHome::Registered(id, home) => (id, home, None),
+                // Mint before replacing an attempt so a failed creation ends no open attempt.
+                StartingHome::New(provider) => match services.registry.mint(provider).await {
+                    Ok(minted) => (
+                        minted.account_id().clone(),
+                        minted.home().clone(),
+                        Some(minted),
+                    ),
+                    Err(error) => {
+                        let _unheard = answer.send(Err(error.into()));
+                        return;
+                    }
+                },
+            };
+            let starting = StartingAttempt {
+                attempt_id,
+                holds_browser: arm == ProviderSignInArm::Browser,
+                account_id,
+                home,
+                minted,
+            };
+            let reserved = services.reserve(starting, &mut answer).await;
+            drop(place);
+            if let Some(reservation) = reserved {
                 reservation.run_attempt(legs, arm, answer).await;
             }
         });
+        drop(reading);
         answered
             .await
             .map_err(|_ended| ProviderSignInError::StartEnded)?
@@ -396,15 +448,37 @@ impl ProviderSignInBroker {
     /// whether all did. Every later start is refused.
     pub async fn stop(&self, bound: Duration) -> bool {
         self.attempt.stopping.cancel();
+        self.wait_for_accounts(bound).await
+    }
+
+    /// Drain account activity before the erase takes its inventory. Only a timeout
+    /// before that inventory lets later starts through, unless the daemon has stopped.
+    pub async fn prepare_erase(&self, bound: Duration) -> bool {
+        lock(&self.starts).cancel();
+        if self.wait_for_accounts(bound).await {
+            return true;
+        }
+        *lock(&self.starts) = self.attempt.stopping.child_token();
+        false
+    }
+
+    async fn wait_for_accounts(&self, bound: Duration) -> bool {
+        // Closing enables the empty notification. The tracker still counts work
+        // admitted after a refused erase, including a subsequent shutdown.
         self.attempt.tasks.close();
         tokio::time::timeout(bound, self.attempt.tasks.wait())
             .await
             .is_ok()
     }
 
-    /// Whether [`Self::stop`] has run, after which nothing may mint a new account's home.
-    pub fn has_stopped(&self) -> bool {
-        self.attempt.stopping.is_cancelled()
+    /// Keep shutdown waiting while changing account homes or credentials.
+    /// Fails with [`ProviderSignInError::StartEnded`] while erasing or shutting down.
+    pub fn begin_account_change(&self) -> Result<TaskTrackerToken, ProviderSignInError> {
+        let held = self.attempt.tasks.token();
+        if lock(&self.starts).is_cancelled() {
+            return Err(ProviderSignInError::StartEnded);
+        }
+        Ok(held)
     }
 
     fn legs_of(
@@ -419,14 +493,12 @@ impl ProviderSignInBroker {
 }
 
 impl AccountsInFlight {
-    /// Whether `account_id` has a sign-in, a switch onto it, a session's start on it or its home's
-    /// reset in flight.
+    /// Whether an operation holds `account_id`.
     pub fn is_in_flight(&self, account_id: &ProviderAccountId) -> bool {
         lock(&self.accounts).contains(account_id)
     }
 
-    /// Puts `account_id` in flight until the answered guard is dropped; `None` where it is in
-    /// flight already, by a sign-in, a switch onto it, a session's start on it or its home's reset.
+    /// Hold `account_id` until the guard is dropped. Returns `None` while the account is held.
     pub fn begin(self: &Arc<Self>, account_id: ProviderAccountId) -> Option<InFlightGuard> {
         if !lock(&self.accounts).insert(account_id.clone()) {
             return None;
@@ -461,7 +533,7 @@ impl Drop for InFlightGuard {
 }
 
 impl From<ProviderSignInError> for HandlerError {
-    /// A sign-in, a switch, a session's start or another reset in flight refuses a home's reset
+    /// An account already in use refuses a reset or removal with
     /// `provider.account.signInInFlight`; a provider with no legs, the browser arm from another
     /// device and an account with a pasted key or token refuse
     /// `provider.account.signInUnsupported`; the registry's and the driver's failures answer as
@@ -469,8 +541,7 @@ impl From<ProviderSignInError> for HandlerError {
     fn from(error: ProviderSignInError) -> Self {
         match error {
             ProviderSignInError::InFlight => Self::Refused(DomainError::new(
-                "A sign-in, a switch, a start or a reset is already in flight for the provider \
-                 account",
+                "Another operation is using this account",
                 RefusalCode::ProviderAccountSignInInFlight,
             )),
             ProviderSignInError::Unsupported => Self::Refused(DomainError::new(
@@ -549,6 +620,18 @@ impl AttemptServices {
     // is ended for a start that cannot yet take its account.
     fn reserve_or_replace(&self, starting: &StartingAttempt) -> Option<InFlightGuard> {
         let mut live = lock(&self.attempts);
+        // Two starts woken by the same release must reserve in request order.
+        // Device-code starts on unrelated accounts proceed independently.
+        for earlier in &live.waiting {
+            if earlier.id == starting.attempt_id {
+                break;
+            }
+            if (earlier.browser && starting.holds_browser)
+                || earlier.account.as_ref() == Some(&starting.account_id)
+            {
+                return None;
+            }
+        }
         let is_held_by_attempt = live
             .attempts
             .values()
@@ -588,6 +671,15 @@ impl AttemptServices {
             },
         );
         Some(in_flight_guard)
+    }
+}
+
+impl Drop for StartPlace {
+    fn drop(&mut self) {
+        lock(&self.attempts)
+            .waiting
+            .retain(|start| start.id != self.id);
+        self.accounts.freed.notify_waiters();
     }
 }
 

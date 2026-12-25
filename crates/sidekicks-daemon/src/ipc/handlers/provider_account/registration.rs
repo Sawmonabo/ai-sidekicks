@@ -64,7 +64,8 @@ pub(super) const WAKE_HELPER_REMOVED_REASON: &str =
 /// Registers the three verbs. `register` refuses an unknown provider `provider.notFound`, a
 /// re-supply naming an account not registered under its provider `provider.account.notFound`, and
 /// otherwise as the registry and the token custody refuse; `update` refuses a rename of an account
-/// the person did not name `provider.account.renameRefused`; `delete` refuses as the removal does.
+/// the person did not name `provider.account.renameRefused`. Removal refuses
+/// `provider.account.signInInFlight` while another operation holds the account.
 /// Fails the start when a verb is already registered.
 pub(super) fn register_provider_account_registration(
     registry: &mut MethodRegistryBuilder,
@@ -79,6 +80,7 @@ pub(super) fn register_provider_account_registration(
                 let device = context.calling_device(method)?;
                 // Finish sealing and handing off a credential even if the caller disconnects.
                 tokio::spawn(async move {
+                    let _change = sources.sign_in.begin_account_change()?;
                     let (account, left) = register_account(&sources, request, &device).await?;
                     if let Some(left) = &left {
                         sources.publish_change(method, &device, left);
@@ -117,35 +119,45 @@ pub(super) fn register_provider_account_registration(
             async move {
                 let method = ProviderAccountDelete::DESCRIPTOR.method;
                 let device = context.calling_device(method)?;
-                let removal = sources
-                    .accounts
-                    .remove_account(
-                        &request.account_id,
-                        sources.live_turns.as_ref(),
-                        &sources.token_custody,
-                        &sources.providers,
-                        &sources.home_lock,
-                    )
-                    .await;
-                let marked = match removal {
-                    Ok(marked) => marked,
-                    // The removal's first write, which moved any mark and took the account off
-                    // every list, stands.
-                    Err(ProviderAccountRemovalError::Unfinished { marked, cause }) => {
-                        sources.observer.forget(&request.account_id);
-                        sources.publish_removal(method, &device, &request.account_id);
-                        follow_marked_removal(&sources, method, &device, marked).await;
-                        return Err((*cause).into());
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                sources.observer.forget(&request.account_id);
-                sources.publish_removal(method, &device, &request.account_id);
-                follow_marked_removal(&sources, method, &device, marked).await;
-                Ok(ProviderAccountDeleteResponse {
-                    account_id: request.account_id,
-                    removed: True::default(),
+                // The removal and its mark must finish even if the caller disconnects.
+                tokio::spawn(async move {
+                    let _change = sources.sign_in.begin_account_change()?;
+                    let _in_flight = sources
+                        .accounts_in_flight
+                        .begin(request.account_id.clone())
+                        .ok_or(ProviderSignInError::InFlight)?;
+                    let removal = sources
+                        .accounts
+                        .remove_account(
+                            &request.account_id,
+                            sources.live_turns.as_ref(),
+                            &sources.token_custody,
+                            &sources.providers,
+                            &sources.home_lock,
+                        )
+                        .await;
+                    let marked = match removal {
+                        Ok(marked) => marked,
+                        // The removal's first write, which moved any mark and took the account off
+                        // every list, stands.
+                        Err(ProviderAccountRemovalError::Unfinished { marked, cause }) => {
+                            sources.observer.forget(&request.account_id);
+                            sources.publish_removal(method, &device, &request.account_id);
+                            follow_marked_removal(&sources, method, &device, marked).await;
+                            return Err((*cause).into());
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    sources.observer.forget(&request.account_id);
+                    sources.publish_removal(method, &device, &request.account_id);
+                    follow_marked_removal(&sources, method, &device, marked).await;
+                    Ok::<_, HandlerError>(ProviderAccountDeleteResponse {
+                        account_id: request.account_id,
+                        removed: True::default(),
+                    })
                 })
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?
             }
             .boxed()
         },
@@ -191,7 +203,7 @@ async fn register_account(
 ) -> Result<(RegisteredAccount, Option<RegisteredAccount>), HandlerError> {
     let (account, make_default) = match request {
         ProviderAccountRegisterRequest::SignIn(registration) => {
-            let minted = mint(sources, &registration.provider)?;
+            let minted = mint(sources, &registration.provider).await?;
             let admission = AccountAdmission {
                 display_label: None,
                 billing_mode: registration.billing_mode,
@@ -206,7 +218,7 @@ async fn register_account(
             (account, registration.make_default)
         }
         ProviderAccountRegisterRequest::Token(registration) => {
-            let minted = mint(sources, &registration.provider)?;
+            let minted = mint(sources, &registration.provider).await?;
             let descriptor = sources.accounts.provider_descriptor(minted.provider());
             let folders = credential_home_folders(descriptor, minted.home());
             let token = registration.non_interactive_token.into_secret();
@@ -259,18 +271,13 @@ async fn register_account(
     Ok((made.account, made.left))
 }
 
-// A new account's id and home, for a provider the daemon runs. Once the sign-in broker has stopped
-// it answers the sign-in's ended error (`StartEnded`), borrowed since no refusal names a stopping
-// service, so nothing is minted into a data folder an erase reads.
-fn mint(
+// A new home for a provider the service runs.
+async fn mint(
     sources: &ProviderAccountMethodSources,
     provider: &ProviderId,
 ) -> Result<MintedAccount, HandlerError> {
-    if sources.sign_in.has_stopped() {
-        return Err(ProviderSignInError::StartEnded.into());
-    }
     sources.providers.lookup(provider)?;
-    Ok(sources.accounts.mint(provider.clone())?)
+    Ok(sources.accounts.mint(provider.clone()).await?)
 }
 
 // The account legs a token registration's refused home is signed out through: none where the
@@ -549,7 +556,10 @@ mod tests {
             provider.clone(),
             Arc::clone(&recorded) as Arc<dyn ProviderAccountLegs>,
         )]);
-        let minted = registry.mint(provider).expect("a new account is minted");
+        let minted = registry
+            .mint(provider)
+            .await
+            .expect("a new account is minted");
         let home = minted.home().path().to_path_buf();
         let admitted: Result<(), TokenCustodyError> = Err(refusal);
 

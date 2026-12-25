@@ -380,7 +380,8 @@ interface ProviderAccountUpdateResponse {
 // the provider's earliest-registered account left, which is published as `accountChanged`; with
 // none left the provider has no account and no mark. After any removal, every unpinned running
 // session of that provider standing on another account than the current one moves onto it, after
-// the reply.
+// the reply. If another operation holds the account, `provider.account.signInInFlight`
+// leaves the registration and its home unchanged.
 interface ProviderAccountDeleteRequest {
   accountId: ProviderAccountId;
 }
@@ -460,8 +461,8 @@ interface ProviderAccountCurrentUpdateResponse {
 
 // Signs out using the provider's own logout or by deleting a pasted token or API key from
 // the keychain. A refusal leaves the account unchanged. A keychain refusal returns
-// `provider.account.credentialDestroyRefused`. A sign-in, switch, session start or another
-// reset in flight on this account returns `provider.account.signInInFlight`.
+// `provider.account.credentialDestroyRefused`. A sign-in, switch, session start, token replacement,
+// reset or removal in progress on this account returns `provider.account.signInInFlight`.
 // The account keeps its identity, settings, conversations, imported memories and spend history.
 // Earlier quota readings become stale when the generation advances. A failure stopping services
 // after logout is reported after publishing the new health.

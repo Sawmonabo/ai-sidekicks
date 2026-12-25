@@ -21,7 +21,10 @@ import {
   CONNECTION_UNAVAILABLE_CODE,
   type ConnectionUnavailableReason,
 } from "@ai-sidekicks/contracts/jsonrpc/message";
-import { PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
+import {
+  PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE,
+  PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE,
+} from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import {
   AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
@@ -88,6 +91,7 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [WORKFLOW_STEP_THREAD_FAILED_CODE]: "Step thread failed",
   [CONNECTION_UNAVAILABLE_CODE]: "Connection lost",
   [PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE]: "Login expired",
+  [PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE]: "Another operation is using this account",
   [PROVIDER_TIMEOUT_CODE]: "Provider timed out",
   [PROVIDER_UNAVAILABLE_CODE]: "Provider unavailable",
   "intervention-unconfirmed": "No confirmation",
