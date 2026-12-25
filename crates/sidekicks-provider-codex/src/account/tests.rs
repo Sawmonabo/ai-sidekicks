@@ -13,21 +13,10 @@ use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::{CodexServiceRegistry, OneHome};
 use crate::service::supervisor::CodexProgramResolver;
 use crate::service::supervisor::test_service::{
-    CODEX_HOME_NAME, CodexServiceScript, LAUNCH_ARGUMENTS_FILE, TestCodexProgram, UnheardEvents,
-    serve_as_codex_service_stand_in, test_codex_service_dependencies, write_codex_service_script,
+    APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, LAUNCH_ARGUMENTS_FILE,
+    TestCodexProgram, UnheardEvents, test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::session::errors::CodexError;
-
-/// The stand-in Codex service: this test program, run by the script the transient service starts
-/// as Codex.
-const APP_SERVER_STAND_IN: &str = "account::tests::an_app_server_stand_in";
-
-// Listens as Codex does, answering the daemon's start. Skips unless a test's script started it.
-#[tokio::test]
-#[ignore = "run only as a transient service's Codex"]
-async fn an_app_server_stand_in() {
-    serve_as_codex_service_stand_in().await;
-}
 
 /// Legs whose services run this test program as Codex through a script in `folder`, resolved
 /// through what `program` makes of it, on `codex_home` with `environment` added; answered with

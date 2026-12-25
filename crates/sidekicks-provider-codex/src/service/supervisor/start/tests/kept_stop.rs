@@ -6,11 +6,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use interprocess::local_socket::tokio::Listener;
-use interprocess::local_socket::traits::tokio::Listener as _;
 use sidekicks_platforms::{
-    CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, LeftoverSweep, POSIX_SHELL, create_file_atomically,
-    pin_child_process, shell_line_command,
+    CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, POSIX_SHELL,
+    pin_child_process, shell_line_command, short_socket_folder,
 };
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
@@ -32,15 +30,15 @@ use crate::service::supervisor::start::take_start_lock;
 use crate::service::supervisor::start::terminal::launch_terminal_service;
 use crate::service::supervisor::start::{StartFailure, compose_launch};
 use crate::service::supervisor::test_service::{
-    STAND_IN_CODEX, StandInReplies, TestCodexProgram, UnheardEvents, answer_as_codex_service,
-    bind_test_listener, test_codex_service_dependencies,
+    APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, TestCodexProgram, UnheardEvents,
+    test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexService, CodexServiceSocket};
 use crate::service::telemetry_switches::CodexLaunchTelemetry;
 
 // A terminal service on `home_socket` under `folder`, set to launch beside it on a socket of its
-// own, its listener bound and handed back for the test to answer, with the home socket's record
-// keeping a running stand-in and named the service's, as a former start left it.
+// own. The launched process owns the listener. The home's record keeps another stand-in
+// alive as a former start left it.
 struct BesideLaunch {
     service: Arc<CodexService>,
     // Taken by the one launch the set-up is for.
@@ -48,7 +46,7 @@ struct BesideLaunch {
     executable: ResolvedProviderExecutable,
     log_file: PathBuf,
     own_socket: PathBuf,
-    listener: Listener,
+    _script: CodexServiceScript,
     data_folder: PathBuf,
     home_record: LastingServiceRecordFile,
     beside_record: LastingServiceRecordFile,
@@ -58,20 +56,18 @@ struct BesideLaunch {
 // Sets up a launch beside the home's under `folder`; `None` where the system binds no listener.
 async fn prepare_beside_launch(folder: &Path, home_socket: PathBuf) -> Option<BesideLaunch> {
     let own_socket = folder.join("own.sock");
-    let listener = bind_test_listener(&own_socket)?;
-    let program = folder.join("codex");
-    create_file_atomically(
-        &program,
-        STAND_IN_CODEX.as_bytes(),
-        0o755,
-        LeftoverSweep::Unswept,
-    )
-    .expect("the stand-in is written");
+    if !CAN_BIND_A_SOCKET_LISTENER {
+        return None;
+    }
+    let script = write_codex_service_script(folder, APP_SERVER_STAND_IN, None);
     let dependencies = test_codex_service_dependencies(
         folder,
         Arc::new(TestCodexProgram {
-            program,
-            environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            program: script.path().to_owned(),
+            environment: vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                (CODEX_HOME_NAME.to_owned(), folder.display().to_string()),
+            ],
         }),
         Arc::new(UnheardEvents),
         Arc::new(UnrecordedChildren),
@@ -122,7 +118,7 @@ async fn prepare_beside_launch(folder: &Path, home_socket: PathBuf) -> Option<Be
         executable,
         log_file,
         own_socket,
-        listener,
+        _script: script,
         data_folder,
         home_record,
         beside_record,
@@ -182,7 +178,7 @@ async fn a_daemon_stop_leaves_a_launch_beside_published_after_it_began_to_its_su
     if !CAN_SIGNAL_A_STOP {
         return;
     }
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
+    let folder = short_socket_folder().expect("a scratch folder is made");
     let Some(mut beside) =
         prepare_beside_launch(folder.path(), folder.path().join("home.sock")).await
     else {
@@ -207,15 +203,6 @@ async fn a_daemon_stop_leaves_a_launch_beside_published_after_it_began_to_its_su
     // Lets the stop list the folder and wait on its lock before the launch publishes.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let launching = spawn_beside_launch(&mut beside, &locked, &CancellationToken::new());
-    let stream = timeout(Duration::from_secs(10), beside.listener.accept())
-        .await
-        .expect("the launch dials within its wait")
-        .expect("the dial is accepted");
-    tokio::spawn(answer_as_codex_service(
-        stream,
-        StandInReplies::default(),
-        |_request| {},
-    ));
     let launched = timeout(Duration::from_secs(10), launching)
         .await
         .expect("the launch ends")
@@ -264,7 +251,7 @@ async fn a_start_failing_after_its_launch_leaves_the_retire_to_the_home_socket_s
     if !CAN_SIGNAL_A_STOP || !CAN_LINK_A_SOCKET {
         return;
     }
-    let folder = tempfile::tempdir().expect("a scratch folder is made");
+    let folder = short_socket_folder().expect("a scratch folder is made");
     // The home's socket in a folder that is not there, so the move of its link fails.
     let home_socket = folder.path().join("gone").join("home.sock");
     let Some(beside) = prepare_beside_launch(folder.path(), home_socket).await else {
@@ -277,31 +264,23 @@ async fn a_start_failing_after_its_launch_leaves_the_retire_to_the_home_socket_s
         .await
         .unwrap_or_else(|failure| panic!("Codex's start lock is taken: {:?}", failure.error));
     let cancel = CancellationToken::new();
-    let (started, ()) = tokio::join!(
-        launch_terminal_service(
-            &beside.service,
-            1,
-            &cancel,
-            &beside.executable,
-            start_lock,
-            &locked,
-            &beside.own_socket,
-        ),
-        async {
-            let stream = timeout(Duration::from_secs(10), beside.listener.accept())
-                .await
-                .expect("the launch dials within its wait")
-                .expect("the dial is accepted");
-            tokio::spawn(answer_as_codex_service(
-                stream,
-                StandInReplies::default(),
-                |_request| {},
-            ));
-        },
-    );
+    let started = launch_terminal_service(
+        &beside.service,
+        1,
+        &cancel,
+        &beside.executable,
+        start_lock,
+        &locked,
+        &beside.own_socket,
+    )
+    .await;
     let Err(failure) = started else {
         panic!("the start moved the home's link into a folder that is not there");
     };
+    let answered = locked
+        .read()
+        .expect("the beside record reads")
+        .is_some_and(|record| record.physical_socket.is_some());
     drop(locked);
 
     // The teardown: the launched process retired under its own record's name, then the name before
@@ -327,6 +306,7 @@ async fn a_start_failing_after_its_launch_leaves_the_retire_to_the_home_socket_s
     );
     end_recorded_stand_ins(beside.data_folder).await;
 
+    assert!(answered, "the beside service never answered the launch");
     assert_eq!(beside_kept, None, "the teardown left the launched record");
     assert_eq!(
         home_kept, None,

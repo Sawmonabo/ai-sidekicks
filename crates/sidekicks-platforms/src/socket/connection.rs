@@ -4,6 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(unix)]
+use interprocess::local_socket::traits::StreamCommon as _;
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher as _};
 use tokio::sync::watch;
 
@@ -43,9 +45,17 @@ impl PinnedUnixDomainStream {
         #[cfg(unix)]
         {
             // The kernel supplies the original peer directly for both purposes.
-            let _ = purpose;
             let stream = crate::connect_unix_domain_socket(path).await?;
             tokio::task::spawn_blocking(move || {
+                if purpose == SocketUse::Service
+                    && stream.peer_creds().map_err(peer_read_error)?.euid()
+                        != Some(nix::unistd::geteuid().as_raw())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "the listener belongs to another account",
+                    ));
+                }
                 let process = crate::read_peer_process(&stream).map_err(peer_read_error)?;
                 Ok(process.map(|peer| Self { stream, peer }))
             })
@@ -198,9 +208,8 @@ struct SocketPaths {
 
 fn socket_folders(path: &Path) -> io::Result<SocketPaths> {
     let mut paths = SocketPaths::default();
-    let advertised = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let target = match crate::read_socket_link(path) {
-        Ok(link) => link.map(|link| advertised.join(link)),
+        Ok(link) => link,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };

@@ -10,9 +10,9 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use tokio::time::Instant;
 
 use super::stand_in::{
-    CRASH_WAIT, StandInServices, account_home, cut_short_planned_restart, home_record_file,
-    is_running, send_signal, services_on, stand_in_services, this_daemon,
-    wait_for_end_and_record_removal, wait_until_gone,
+    CRASH_WAIT, StandInServices, account_home, another_daemon, cut_short_planned_restart,
+    home_record_file, is_running, per_home_services, send_signal, services_on, stand_in_services,
+    this_daemon, wait_for_end_and_record_removal, wait_until_gone,
 };
 use crate::service::home::CodexHomeKind;
 use crate::service::record::{LastingServiceRecord, LastingServiceRecordFile};
@@ -67,23 +67,35 @@ async fn a_restart_cut_short_whose_socket_link_holder_died_points_the_link_back_
     assert_eq!(link, first_socket);
 }
 
-// Fails when a join the former service fails, here one stopped so it never answers, hands its
+// Fails when a join to a managed account process that never answers hands its
 // process back to nothing, which leaves it running in its record, joined again and failed by
 // every later start, so the folder's service never starts.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_former_service_that_never_answers_its_join_is_stopped_and_the_next_start_launches() {
+async fn an_unresponsive_former_account_service_is_stopped_so_the_next_start_launches() {
     if !CAN_LINK_A_SOCKET || !CAN_BIND_A_SOCKET_LISTENER {
         return;
     }
-    let mut services = stand_in_services(|program| Arc::new(program));
-    let (first_process, second_process, _first_socket) = cut_short_planned_restart(&services).await;
+    let mut services = per_home_services(CodexHomeKind::Account(test_provider_account_id()));
+    let former = another_daemon(&services);
+    let first = former
+        .service_for(&test_provider_account_id())
+        .await
+        .expect("the account home resolves");
+    first
+        .ensure_started(services.dependencies.startup_timeout)
+        .await
+        .expect("the managed service starts");
+    let first_process = first
+        .process_id()
+        .expect("the managed service has a process");
+    former
+        .shutdown(DaemonStopIntent::Restart, daemon_stop_deadline())
+        .await;
     // The join fails only once its start bound runs out, so the test's daemon takes a short one.
     Arc::get_mut(&mut services.dependencies)
         .expect("no daemon holds the test's dependencies yet")
         .startup_timeout = JOIN_START_BOUND;
     let startup_timeout = services.dependencies.startup_timeout;
-    let is_second_killed = send_signal(second_process, "-KILL");
-    let is_second_gone = wait_until_gone(second_process).await;
     let is_first_stopped = send_signal(first_process, "-STOP");
 
     let daemon = this_daemon(&services);
@@ -105,7 +117,7 @@ async fn a_former_service_that_never_answers_its_join_is_stopped_and_the_next_st
         send_signal(first_process, "-KILL");
     }
 
-    assert!(is_second_killed && is_second_gone && is_first_stopped);
+    assert!(is_first_stopped);
     assert!(
         joined.is_err(),
         "the join of a service that never answers succeeded"
@@ -116,8 +128,7 @@ async fn a_former_service_that_never_answers_its_join_is_stopped_and_the_next_st
     );
     assert!(launched.is_ok(), "{launched:?}");
     assert!(
-        launched_process
-            .is_some_and(|process| process != first_process && process != second_process),
+        launched_process.is_some_and(|process| process != first_process),
         "the next start did not launch a service of its own"
     );
 }

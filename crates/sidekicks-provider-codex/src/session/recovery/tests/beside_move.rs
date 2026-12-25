@@ -22,7 +22,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::service::supervisor::test_service::{
-    CODEX_HOME_NAME, RESUMED_TURN_NAME, TestCodexProgram, serve_as_codex_service_stand_in,
+    APP_SERVER_STAND_IN, CODEX_HOME_NAME, RESUMED_TURN_NAME, TestCodexProgram,
     start_scripted_account_service_in, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexService, CodexServiceId};
@@ -33,10 +33,6 @@ use crate::session::recovery::build_move::CodexServiceRestart;
 use crate::session::test_fixture::relaunches::{RefusedRelaunchStep, TakenRelaunches};
 use crate::session::test_fixture::{TestCodexSession, test_session_queue};
 use crate::transport::connection::scripted_service::ScriptedService;
-
-/// The stand-in Codex service: this test program, run by the script the second service starts as
-/// Codex.
-const APP_SERVER_STAND_IN: &str = "session::recovery::tests::beside_move::an_app_server_stand_in";
 
 /// The conversation the session whose turn runs is on.
 const BUSY_THREAD: &str = "thread-busy";
@@ -162,14 +158,6 @@ async fn a_session_busy_through_two_build_moves_moves_to_the_newest_service_once
             .any(|attached| attached.session_id() == busy_session_id),
         "the busy session is left on the first service"
     );
-}
-
-// Listens as Codex does, answering the second service's start. Skips unless the test's script
-// started it.
-#[tokio::test]
-#[ignore = "run only as the build move test's Codex service"]
-async fn an_app_server_stand_in() {
-    serve_as_codex_service_stand_in().await;
 }
 
 // Waits until the run engine took a session notice of a build move from `from_version` to

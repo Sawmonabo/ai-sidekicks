@@ -45,6 +45,11 @@ use crate::service::registry::{
 #[cfg(test)]
 use crate::service::supervisor::CodexProgramResolver;
 
+/// The executable test entry the stand-in script starts for this crate's own services.
+#[cfg(test)]
+pub(crate) const APP_SERVER_STAND_IN: &str =
+    "service::supervisor::test_service::stand_in::an_app_server_stand_in";
+
 /// The Codex home a stand-in service serves, as Codex reads it.
 pub(crate) const CODEX_HOME_NAME: &str = "CODEX_HOME";
 
@@ -748,4 +753,12 @@ async fn start_process(registry: &CodexServiceRegistry) -> u32 {
         .process_identity()
         .expect("the service runs a process of its own")
         .process_id
+}
+
+// Listens as Codex does, answering the daemon's start. Skips unless a test's script started it.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "run only as a local Codex service"]
+async fn an_app_server_stand_in() {
+    serve_as_codex_service_stand_in().await;
 }

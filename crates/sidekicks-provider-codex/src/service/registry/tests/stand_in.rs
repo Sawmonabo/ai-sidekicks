@@ -20,17 +20,13 @@ use crate::service::record::LastingServiceRecordFile;
 use crate::service::registry::OneHome;
 use crate::service::registry::{CodexServiceRegistry, home_socket_path};
 use crate::service::supervisor::test_service::{
-    CODEX_HOME_NAME, CodexServiceScript, ExitsHeard, LAUNCH_ARGUMENTS_FILE, ProgramPerHome,
-    StandInLaunch, TestCodexProgram, UnheardEvents, request_record,
-    serve_as_codex_service_stand_in, test_codex_service_dependencies, write_codex_service_script,
+    APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, ExitsHeard, LAUNCH_ARGUMENTS_FILE,
+    ProgramPerHome, StandInLaunch, TestCodexProgram, UnheardEvents, request_record,
+    test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexProgramResolver, CodexServiceDependencies};
 
 mod end;
-
-/// The stand-in Codex service: this test program, run by the script the registry's services
-/// start as Codex.
-const APP_SERVER_STAND_IN: &str = "service::registry::tests::stand_in::an_app_server_stand_in";
 
 /// How long a test waits on a crash, a recovery or a process's end to be heard.
 pub(super) const CRASH_WAIT: Duration = Duration::from_secs(10);
@@ -50,13 +46,6 @@ pub(super) struct StandInServices {
     /// The folder the data, logs and home sit in; declared after the script, so its launches are
     /// read before the folder is removed.
     pub(super) folder: TempDir,
-}
-
-// Listens as Codex does, answering the daemon's start. Skips unless a test's script started it.
-#[tokio::test]
-#[ignore = "run only as a registry test's Codex service"]
-async fn an_app_server_stand_in() {
-    serve_as_codex_service_stand_in().await;
 }
 
 impl StandInServices {

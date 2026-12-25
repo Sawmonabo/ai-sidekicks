@@ -17,11 +17,10 @@ use super::{
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::registry::{CodexServiceRegistry, OneHome, home_socket_path};
 use crate::service::supervisor::test_service::{
-    CODEX_HOME_NAME, CodexServiceScript, RESUMED_TURN_NAME, STOP_IGNORED_NAME,
-    ScriptedCodexService, StandInLaunches, TestCodexProgram, UnheardEvents, bind_test_listener,
-    next_socket_request, script_codex_service, send_on_socket, serve_as_codex_service_stand_in,
-    start_scripted_joined_service, start_scripted_terminal_service,
-    test_codex_service_dependencies, write_codex_service_script,
+    APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, RESUMED_TURN_NAME, STOP_IGNORED_NAME,
+    ScriptedCodexService, TestCodexProgram, UnheardEvents, bind_test_listener, next_socket_request,
+    script_codex_service, send_on_socket, start_scripted_joined_service,
+    start_scripted_terminal_service, test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexServiceSocket};
 use crate::session::side_questions::test_copies::accept_copy;
@@ -47,10 +46,6 @@ const QUIET: Duration = Duration::from_millis(200);
 
 /// How long the test waits before it counts a step as stuck.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(10);
-
-/// The stand-in Codex service: this test program, run by the script a service of the daemon's own
-/// starts as Codex.
-const STAND_IN: &str = "terminal_session::tests::a_codex_service_stand_in";
 
 /// Codex's notice on the stored turn a service of the daemon's own lists.
 const STORED_FAILURE: &str = "The model refused the request.";
@@ -169,14 +164,6 @@ async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_d
         launches, 1,
         "both waits read on one service of the daemon's own"
     );
-}
-
-// Listens as Codex does, answering the daemon's start and listing the stored turn its test
-// program gives. Skips unless a test's script started it.
-#[tokio::test]
-#[ignore = "run only as a service of the daemon's own's Codex"]
-async fn a_codex_service_stand_in() {
-    serve_as_codex_service_stand_in().await;
 }
 
 // Answers the conversation's stored turn list with `turn` alone on it, asserting it is the first
@@ -404,7 +391,7 @@ fn stand_in_folder(
         kind: CodexHomeKind::PersonalFolder,
     };
     std::fs::create_dir_all(&home.codex_home).expect("the person's folder is made");
-    let script = write_codex_service_script(folder, STAND_IN, None);
+    let script = write_codex_service_script(folder, APP_SERVER_STAND_IN, None);
     let mut environment = vec![
         (
             CODEX_HOME_NAME.to_owned(),
@@ -439,8 +426,7 @@ fn stored_failed_turn() -> Value {
 // daemon's own started.
 async fn read_past_a_silent_joined_service() -> (Vec<Vec<SessionMessageReading>>, usize) {
     let folder = short_socket_folder().expect("a scratch folder is made");
-    let (home, _script, dependencies) =
-        stand_in_folder(folder.path(), &stored_failed_turn(), false);
+    let (home, script, dependencies) = stand_in_folder(folder.path(), &stored_failed_turn(), false);
     let socket = home_socket_path(&home.codex_home);
     let (joined, mut joined_script) = script_codex_service(
         home.clone(),
@@ -476,9 +462,7 @@ async fn read_past_a_silent_joined_service() -> (Vec<Vec<SessionMessageReading>>
         asked.is_none(),
         "nothing more reaches the joined service: {asked:?}"
     );
-    let launches = StandInLaunches::in_folder(folder.path())
-        .read()
-        .expect("the launches read");
+    let launches = script.launches().read().expect("the launches read");
     (readings, launches.len())
 }
 

@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 
 use crate::posix::file_system::rename_replacing;
 
-/// The socket the link at `link` names, or `None` when `link` is missing or not a link. Fails with
-/// the read's other errors.
+/// The socket a link names, resolving a relative target from the link's directory. Returns
+/// `None` for a missing or non-link entry. Fails on other read errors.
 pub fn read_socket_link(link: &Path) -> io::Result<Option<PathBuf>> {
     match std::fs::symlink_metadata(link) {
-        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::read_link(link).map(Some),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let parent = link.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            Ok(Some(parent.join(std::fs::read_link(link)?)))
+        }
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
