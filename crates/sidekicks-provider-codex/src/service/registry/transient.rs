@@ -21,7 +21,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{PathRules, create_private_folder};
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -193,11 +193,16 @@ impl CodexServiceRegistry {
         Arc::clone(&self.lock().shared_transients.made)
     }
 
-    // Starts `service`, a transient one held by a read or an account act, its socket's folder made
-    // first. Fails as the folder cannot be made and as the start fails.
+    // A first native write may need a home. Codex creates its own control directory with
+    // its required access list. A distribution's home was prepared inside that distribution.
     pub(super) async fn start_transient(&self, service: &CodexService) -> Result<(), CodexError> {
         if service.dependencies().guest.is_none() {
-            make_socket_folder(service)?;
+            tokio::fs::create_dir_all(&service.home().codex_home)
+                .await
+                .map_err(|error| CodexError::Transport {
+                    detail: "The Codex home folder could not be created.".to_owned(),
+                    cause: Some(Box::new(error)),
+                })?;
         }
         service
             .ensure_started(self.dependencies.startup_timeout)
@@ -348,20 +353,4 @@ fn withdrawn_refusal() -> CodexError {
         detail: "The Codex service on a removed account's home was stopped.".to_owned(),
         cause: None,
     }
-}
-
-// Makes the folder of `service`'s own socket, which Codex listens in, readable by its owner alone,
-// the home above it made first as Codex makes its home on first use, so a write to an absent
-// folder of the person's leaves it as Codex would.
-fn make_socket_folder(service: &CodexService) -> Result<(), CodexError> {
-    let folder = service
-        .socket_path()
-        .parent()
-        .expect("a socket of its own sits in the home's control socket folder");
-    let made = std::fs::create_dir_all(&service.home().codex_home)
-        .and_then(|()| create_private_folder(folder));
-    made.map_err(|error| CodexError::Transport {
-        detail: "The folder of a Codex transient service's socket could not be made.".to_owned(),
-        cause: Some(Box::new(error)),
-    })
 }

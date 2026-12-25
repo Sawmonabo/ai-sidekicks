@@ -10,7 +10,7 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
-use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_platforms::{PathRules, PinnedUnixDomainStream, Spawner};
 use tokio::io::AsyncReadExt as _;
 
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
@@ -274,16 +274,21 @@ pub async fn serve(
             wait_for_listener,
         } => {
             let provider = descriptor(&provider)?;
-            let service = if wait_for_listener {
-                socket::dial_when_listening(&socket, &mut stream).await?
-            } else {
-                sidekicks_platforms::PinnedUnixDomainStream::connect(&socket).await?
-            };
-            let (mut service, _hold) =
+            let connect = async {
+                let service = if wait_for_listener {
+                    PinnedUnixDomainStream::connect_when_listening(&socket).await?
+                } else {
+                    PinnedUnixDomainStream::connect(&socket).await?
+                };
                 sidekicks_ipc::caller_process::provider_services::guest_services()
                     .hold_serving(provider.id, service)
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(io::Error::other)
+            };
+            let (mut service, _hold) = tokio::select! {
+                result = connect => result?,
+                result = wait_for_end(&mut stream) => return result,
+            };
             stream.reply(&()).await?;
             tokio::io::copy_bidirectional(&mut stream, &mut service).await?;
             Ok(())

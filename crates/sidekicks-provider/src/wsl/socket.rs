@@ -1,83 +1,10 @@
 //! Dial a service socket on the disk where the provider publishes its alias.
 
-use notify::{RecursiveMode, Watcher as _};
-use sidekicks_platforms::wsl::WslStream;
-use sidekicks_platforms::{
-    PinnedUnixDomainStream, connect_unix_domain_socket, create_private_folder, found_no_listener,
-};
 use std::io;
 use std::path::Path;
-use tokio::io::AsyncReadExt as _;
-use tokio::sync::watch;
 
-/// Watches the socket and its alias before dialing so the first listen cannot be missed.
-pub(super) async fn dial_when_listening(
-    socket: &Path,
-    stream: &mut WslStream,
-) -> io::Result<Option<PinnedUnixDomainStream>> {
-    let folder = socket
-        .parent()
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .to_owned();
-    let (changes, mut changed) = watch::channel(Ok(()));
-    let mut watcher = tokio::task::spawn_blocking(move || {
-        create_private_folder(&folder)?;
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                changes.send_modify(|change| {
-                    if let Err(error) = event {
-                        *change = Err(error.to_string());
-                    }
-                });
-            })
-            .map_err(io::Error::other)?;
-        watcher
-            .watch(&folder, RecursiveMode::NonRecursive)
-            .map_err(io::Error::other)?;
-        Ok::<_, io::Error>(watcher)
-    })
-    .await??;
-    let mut target: Option<std::path::PathBuf> = None;
-    loop {
-        if let Err(error) = &*changed.borrow_and_update() {
-            return Err(io::Error::other(error.clone()));
-        }
-        let path = match tokio::fs::read_link(socket).await {
-            Ok(alias) => socket
-                .parent()
-                .expect("socket folder was watched")
-                .join(alias),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
-                ) =>
-            {
-                socket.to_owned()
-            }
-            Err(error) => return Err(error),
-        };
-        if path != socket && target.as_deref() != path.parent() {
-            if let Some(folder) = target.take() {
-                watcher.unwatch(&folder).map_err(io::Error::other)?;
-            }
-            let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            watcher
-                .watch(folder, RecursiveMode::NonRecursive)
-                .map_err(io::Error::other)?;
-            target = Some(folder.to_owned());
-        }
-        match PinnedUnixDomainStream::connect(&path).await {
-            Ok(connection) => return Ok(connection),
-            Err(error) if found_no_listener(&error) => {}
-            Err(error) => return Err(error),
-        }
-        tokio::select! {
-            result = changed.changed() => result.map_err(io::Error::other)?,
-            _ = stream.read_u8() => return Err(io::ErrorKind::ConnectionAborted.into()),
-        }
-    }
-}
+use sidekicks_platforms::wsl::WslStream;
+use sidekicks_platforms::{connect_unix_domain_socket, found_no_listener};
 
 /// Holds the guest's own lock across launch. A bare check never changes anything on disk.
 pub(super) async fn inspect(

@@ -28,6 +28,7 @@ keepawake.workspace = true
 keyring-core.workspace = true
 # Interface events after wake, with no poll or network probe.
 netwatcher.workspace = true
+notify.workspace = true
 polling.workspace = true
 process-wrap.workspace = true
 process-wrap.features = ["creation-flags", "job-object", "kill-on-drop", "process-group"]
@@ -57,7 +58,6 @@ tree-sitter.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # Maps the background browser's pipe to descriptors 3 and 4 on Linux.
 command-fds.workspace = true
-notify.workspace = true
 procfs-core.workspace = true
 zbus.workspace = true
 

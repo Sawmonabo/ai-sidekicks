@@ -1,26 +1,16 @@
 //! The WebSocket a Codex service is reached over, on the `AF_UNIX` socket the service listens on.
-//! The advertised socket path is a link to the real socket, and macOS refuses a socket path past
-//! 104 bytes, so the link's target is dialed, and the process serving it is held for the daemon's
-//! caller check while the socket lives. A service the daemon just started is dialed once it
-//! listens, on a watch of the socket's folder rather than a poll.
+//! The platform waits for the advertised address of a newly started service. The process serving
+//! it is held for the daemon's caller check while the socket lives.
 
 use std::error::Error;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
-use sidekicks_ipc::caller_process::provider_services::{
-    ProviderServiceHold, ProviderServiceProcesses,
-};
-use sidekicks_platforms::{
-    PinnedUnixDomainStream, ProcessRecord, create_private_folder, found_no_listener, real_path,
-};
-use sidekicks_std::error_description::describe_error;
+use sidekicks_ipc::caller_process::provider_services::ProviderServiceHold;
+use sidekicks_platforms::{PinnedUnixDomainStream, ProcessRecord, found_no_listener};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
@@ -89,29 +79,6 @@ pub(crate) struct CodexServiceSocketReceiver {
     _hold: Option<Arc<ProviderServiceHold>>,
 }
 
-/// Why one try at a service's socket failed.
-enum DialAttemptError {
-    /// No socket is there yet, or one a killed service left that nothing listens on.
-    NotListening(io::Error),
-    /// Any other failure, which ends the dial.
-    Failed(CodexError),
-}
-
-/// The changes seen in the watched folders, counted so a change during a dial is never missed,
-/// and the watch's failure, which ends the wait.
-#[derive(Default)]
-struct FolderChanges {
-    count: u64,
-    failure: Option<String>,
-}
-
-/// The watch of a dial's socket folders; each folder is watched once, until this drops.
-struct SocketFolderChanges {
-    watcher: RecommendedWatcher,
-    watched_folders: Vec<PathBuf>,
-    changes: watch::Receiver<FolderChanges>,
-}
-
 impl CodexServiceSocketSender {
     /// The largest message the service takes, in UTF-8 bytes, as it named it when the socket
     /// opened, or 16 MiB when it named none.
@@ -158,13 +125,31 @@ pub(crate) async fn dial_service(
 ) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
     let dial = async {
         let Some(guest) = &dependencies.guest else {
-            let services = &dependencies.provider_services;
-            return match wait {
-                CodexSocketWait::UntilListening => dial_when_listening(socket, services).await,
-                CodexSocketWait::Never => dial_once(socket, services, None)
-                    .await
-                    .map_err(DialAttemptError::into_codex_error),
-            };
+            let connection = match wait {
+                CodexSocketWait::UntilListening => {
+                    PinnedUnixDomainStream::connect_when_listening(socket).await
+                }
+                CodexSocketWait::Never => PinnedUnixDomainStream::connect(socket).await,
+            }
+            .map_err(|error| {
+                let what = if found_no_listener(&error) {
+                    "nothing listens on the Codex service's socket"
+                } else {
+                    "the Codex service's socket could not be reached"
+                };
+                transport_failure(what, error)
+            })?;
+            let (stream, hold) = dependencies
+                .provider_services
+                .hold_serving(crate::DESCRIPTOR.id, connection)
+                .await
+                .map_err(|error| {
+                    transport_failure(
+                        "the process serving the Codex service's socket could not be held",
+                        error,
+                    )
+                })?;
+            return upgrade(Box::new(stream), Some(Arc::new(hold))).await;
         };
         let stream = sidekicks_provider::wsl::connect(
             &dependencies.spawner,
@@ -187,99 +172,6 @@ pub(crate) async fn dial_service(
     }
 }
 
-impl DialAttemptError {
-    fn into_codex_error(self) -> CodexError {
-        match self {
-            Self::NotListening(error) => {
-                transport_failure("nothing listens on the Codex service's socket", error)
-            }
-            Self::Failed(error) => error,
-        }
-    }
-}
-
-// Dials a service the daemon just started once it listens. The socket's folder is watched, and the
-// real socket's where the path is a link to it, and each change there tries again; a dial refused
-// because nothing listens yet waits for the next change.
-async fn dial_when_listening(
-    socket_path: &Path,
-    provider_services: &ProviderServiceProcesses,
-) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
-    let socket_folder = socket_path
-        .parent()
-        .ok_or_else(|| CodexError::Transport {
-            detail: format!(
-                "the Codex service's socket path {} names no folder",
-                socket_path.display()
-            ),
-            cause: None,
-        })?
-        .to_path_buf();
-    // Watched before the service makes it, so the folder is made here, the daemon's own.
-    let folder = socket_folder.clone();
-    tokio::task::spawn_blocking(move || create_private_folder(&folder))
-        .await
-        .map_err(|error| {
-            transport_failure("the Codex service's socket folder could not be made", error)
-        })?
-        .map_err(|error| {
-            transport_failure("the Codex service's socket folder could not be made", error)
-        })?;
-    let mut changes = SocketFolderChanges::new()?;
-    changes.watch_folder(&socket_folder)?;
-    loop {
-        let changes_seen = changes.count();
-        match dial_once(socket_path, provider_services, Some(&mut changes)).await {
-            Ok(halves) => return Ok(halves),
-            // Nothing listens yet: the next change in a watched folder tries again.
-            Err(DialAttemptError::NotListening(_)) => {}
-            Err(DialAttemptError::Failed(error)) => return Err(error),
-        }
-        changes.wait_for_change_after(changes_seen).await?;
-    }
-}
-
-// One try at the socket: the link resolved, the real socket's folder watched when the dial waits,
-// the socket connected, its serving process held, then the WebSocket upgrade.
-async fn dial_once(
-    socket_path: &Path,
-    provider_services: &ProviderServiceProcesses,
-    changes: Option<&mut SocketFolderChanges>,
-) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), DialAttemptError> {
-    let link = socket_path.to_path_buf();
-    let real_socket_path = tokio::task::spawn_blocking(move || real_path(&link))
-        .await
-        .map_err(|error| {
-            DialAttemptError::Failed(transport_failure(
-                "the Codex service's socket path could not be resolved",
-                error,
-            ))
-        })?
-        .map_err(classify_dial_failure)?;
-    if let Some(changes) = changes
-        && let Some(real_socket_folder) = real_socket_path.parent()
-    {
-        changes
-            .watch_folder(real_socket_folder)
-            .map_err(DialAttemptError::Failed)?;
-    }
-    let connection = PinnedUnixDomainStream::connect(&real_socket_path)
-        .await
-        .map_err(classify_dial_failure)?;
-    let (stream, hold) = provider_services
-        .hold_serving(crate::DESCRIPTOR.id, connection)
-        .await
-        .map_err(|error| {
-            DialAttemptError::Failed(transport_failure(
-                "the process serving the Codex service's socket could not be held",
-                error,
-            ))
-        })?;
-    upgrade(Box::new(stream), Some(Arc::new(hold)))
-        .await
-        .map_err(DialAttemptError::Failed)
-}
-
 async fn upgrade(
     stream: Box<dyn ServiceStream>,
     hold: Option<Arc<ProviderServiceHold>>,
@@ -296,17 +188,6 @@ async fn upgrade(
             frames,
             _hold: hold,
         },
-    ))
-}
-
-// A resolve or connect failure: not listening yet when no socket or no listener is there.
-fn classify_dial_failure(error: io::Error) -> DialAttemptError {
-    if found_no_listener(&error) {
-        return DialAttemptError::NotListening(error);
-    }
-    DialAttemptError::Failed(transport_failure(
-        "the Codex service's socket could not be reached",
-        error,
     ))
 }
 
@@ -403,67 +284,6 @@ fn transport_failure(what: &str, error: impl Into<Box<dyn Error + Send + Sync>>)
     CodexError::Transport {
         detail: what.to_owned(),
         cause: Some(error.into()),
-    }
-}
-
-impl SocketFolderChanges {
-    fn new() -> Result<Self, CodexError> {
-        let (sender, changes) = watch::channel(FolderChanges::default());
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            sender.send_modify(|seen| match event {
-                Ok(_) => seen.count += 1,
-                Err(error) => seen.failure = Some(describe_error(&error)),
-            });
-        })
-        .map_err(|error| {
-            transport_failure(
-                "the Codex service's socket folder could not be watched",
-                error,
-            )
-        })?;
-        Ok(Self {
-            watcher,
-            watched_folders: Vec::new(),
-            changes,
-        })
-    }
-
-    fn watch_folder(&mut self, folder: &Path) -> Result<(), CodexError> {
-        if self.watched_folders.iter().any(|watched| watched == folder) {
-            return Ok(());
-        }
-        self.watcher
-            .watch(folder, RecursiveMode::NonRecursive)
-            .map_err(|error| {
-                transport_failure(
-                    "the Codex service's socket folder could not be watched",
-                    error,
-                )
-            })?;
-        self.watched_folders.push(folder.to_path_buf());
-        Ok(())
-    }
-
-    fn count(&self) -> u64 {
-        self.changes.borrow().count
-    }
-
-    // Returns once a change past the `changes_seen`th arrived; fails when the watch failed.
-    async fn wait_for_change_after(&mut self, changes_seen: u64) -> Result<(), CodexError> {
-        let seen = self
-            .changes
-            .wait_for(|seen| seen.count > changes_seen || seen.failure.is_some())
-            .await
-            .map_err(|error| {
-                transport_failure("the Codex service's socket folder watch ended", error)
-            })?;
-        match &seen.failure {
-            Some(failure) => Err(CodexError::Transport {
-                detail: format!("the Codex service's socket folder watch failed: {failure}"),
-                cause: None,
-            }),
-            None => Ok(()),
-        }
     }
 }
 
