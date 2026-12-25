@@ -198,7 +198,7 @@ impl ClaudeDriver {
         let name = folder
             .repository
             .as_ref()
-            .filter(|repo| repo.is_project)
+            .filter(|repo| repo.is_project())
             .and_then(|repo| repo.repository_root.file_name())
             .and_then(|name| name.to_str());
         Ok(Some(Connection {

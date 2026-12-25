@@ -48,7 +48,7 @@ use sidekicks_workspace::git::worktree::service::{WorktreeService, WorktreeServi
 use sidekicks_workspace::git::worktree::watch::{
     SLOW_TICK_INTERVAL, WorkingFolderWatcher, WorkingFolderWatcherDeps,
 };
-use sidekicks_workspace::managed::service::ManagedWorkspaceService;
+use sidekicks_workspace::managed::service::{ManagedWorkspaceService, ManagedWorkspaceSignals};
 use sidekicks_workspace::managed::write_watcher::ManagedWorkspaceReport;
 use sidekicks_workspace::repo::mount::health::{RepoMountHealthReprobe, ReprobeError};
 use sidekicks_workspace::repo::mount::service::RepoMountService;
@@ -209,15 +209,6 @@ pub(crate) fn build_repo_services(
         occupancy.clone(),
     ));
     let (writes, workspace_writes) = mpsc::channel(MANAGED_WORKSPACE_WRITE_CAPACITY);
-    let workspaces = Arc::new(ManagedWorkspaceService::new(
-        &home_folder,
-        sidekicks_workspace::wsl::native_place(),
-        Arc::clone(&mounts),
-        git.clone(),
-        writes,
-        list_feed,
-        missed_since,
-    ));
     let askpass = askpass_or_unavailable(
         AskpassBroker::start(&run_folder, git_askpass_program_path(&program_link_folder)),
         &run_folder,
@@ -233,6 +224,18 @@ pub(crate) fn build_repo_services(
         read_watch_ceiling: inotify_watch_ceiling,
         slow_tick_interval: SLOW_TICK_INTERVAL,
     }));
+    let workspaces = Arc::new(ManagedWorkspaceService::new(
+        &home_folder,
+        sidekicks_workspace::wsl::native_place(),
+        Arc::clone(&mounts),
+        git.clone(),
+        writes,
+        ManagedWorkspaceSignals {
+            list_feed,
+            folder_watch: Arc::downgrade(&folder_watch),
+        },
+        missed_since,
+    ));
     let fetch = Arc::new(BackgroundFetch::new(BackgroundFetchDeps {
         git: git.clone(),
         writer: Arc::clone(&writer),

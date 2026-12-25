@@ -15,7 +15,7 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
@@ -38,6 +38,7 @@ use tokio_util::task::AbortOnDropHandle;
 use super::{Task, watch_distributions};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
+use crate::git::worktree::watch::WorkingFolderWatcher;
 use crate::managed::write_watcher::{ManagedWorkspaceReport, ManagedWorkspaceWriteWatcher};
 use crate::repo::mount::service::{RepoMountService, RepoMountServiceError};
 use crate::wsl::distribution_place;
@@ -52,6 +53,15 @@ const GIT_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub trait SessionListRefresh: Send + Sync {
     /// Names a session whose listed facts changed, once the write that changed them committed.
     fn refresh_session(&self, session_id: SessionId);
+}
+
+/// Consumers of the shared managed-folder watch on this machine and its distributions.
+#[derive(Clone)]
+pub struct ManagedWorkspaceSignals {
+    /// Refresh every chat whose displayed document count changed.
+    pub list_feed: Arc<dyn SessionListRefresh>,
+    /// Notify open file readers without keeping the working-folder service alive.
+    pub folder_watch: Weak<WorkingFolderWatcher>,
 }
 
 /// A chat's managed workspace as its create made it.
@@ -127,15 +137,15 @@ impl ManagedWorkspaceService {
     /// every write since `missed_since` (the instant [`Self::whole_since`] named at the last clean
     /// stop, or the one the reader of `reports` kept once it had recorded every write a walk sent
     /// ahead of it), and the task that recounts a chat folder's files on each change and names
-    /// every chat holding the folder to `list_feed` when its count moved. Dropping the service ends
-    /// both.
+    /// every chat holding the folder to `signals` when its count moved. Dropping the service
+    /// ends both.
     pub fn new(
         home_folder: &Path,
         place: Option<Place>,
         repo_mounts: Arc<RepoMountService>,
         git: GitRunner,
         reports: mpsc::Sender<ManagedWorkspaceReport>,
-        list_feed: Arc<dyn SessionListRefresh>,
+        signals: ManagedWorkspaceSignals,
         missed_since: SystemTime,
     ) -> Self {
         let workspaces_folder = managed_workspaces_folder(home_folder);
@@ -150,7 +160,7 @@ impl ManagedWorkspaceService {
         );
         let counts = DocumentCounts {
             repo_mounts: Arc::clone(&repo_mounts),
-            list_feed,
+            signals,
         };
         let background = {
             let workspaces_folder = workspaces_folder.clone();
@@ -426,17 +436,21 @@ impl WriteWatch {
 #[derive(Clone)]
 pub(super) struct DocumentCounts {
     repo_mounts: Arc<RepoMountService>,
-    list_feed: Arc<dyn SessionListRefresh>,
+    signals: ManagedWorkspaceSignals,
 }
 
 impl DocumentCounts {
-    /// Publishes a new count only to sessions whose managed mount changed.
+    /// A rename or replacement can leave the count unchanged. Tell readers on every batch,
+    /// and update the sessions list only when a stored count changed.
     pub(super) async fn store(
         &self,
         session_id: SessionId,
         place: Option<&Place>,
         count: u64,
     ) -> bool {
+        if let Some(watch) = self.signals.folder_watch.upgrade() {
+            watch.managed_change(session_id, place);
+        }
         match self
             .repo_mounts
             .record_document_count(session_id, place, count)
@@ -444,7 +458,7 @@ impl DocumentCounts {
         {
             Ok(holders) => {
                 for holder in holders {
-                    self.list_feed.refresh_session(holder);
+                    self.signals.list_feed.refresh_session(holder);
                 }
             }
             Err(error) => tracing::warn!(

@@ -25,7 +25,6 @@ use strum::VariantArray;
 
 use crate::projector::is_probe_bearing;
 use crate::row_guards::CHECKOUT_ROOT_METADATA_PATH;
-use crate::schema::MountOrigin;
 
 /// The own environment rows of the project a mount serves.
 const PROJECT_ENVIRONMENT_ROWS_SQL: &str = "SELECT project.environment_rows
@@ -46,7 +45,7 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
         "SELECT sessions.shape, workspace.fs_root, sessions.place,
-         mount.id, mount.canonical_root, mount.origin, mount.lineage_id, mount.vcs_type,
+         mount.id, mount.canonical_root, mount.managed_session_id, mount.lineage_id, mount.vcs_type,
          json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
          workspace.id, workspace.updated_at
     FROM sessions
@@ -90,8 +89,8 @@ pub struct WorkingFolderRepository {
     pub repo_mount_id: RepoMountId,
     /// The repository's own checkout, resolved at attach.
     pub repository_root: PathBuf,
-    /// Whether the mount is a project's folder, whose repository is fetched; a chat's is not.
-    pub is_project: bool,
+    /// The owner of a managed folder. Other chats can share this same mount.
+    pub managed_session_id: Option<SessionId>,
     /// The mount's lineage, which the folder's capture folder is named for.
     pub lineage_id: RepoMountId,
     /// Whether Git owns this folder or it is a plain project.
@@ -101,6 +100,11 @@ pub struct WorkingFolderRepository {
 }
 
 impl WorkingFolderRepository {
+    /// The mount table requires an owning chat exactly for managed mounts.
+    pub fn is_project(&self) -> bool {
+        self.managed_session_id.is_none()
+    }
+
     /// The session's own checkout, falling back to the mount for an in-place workspace.
     pub fn checkout(&self) -> &std::path::Path {
         self.checkout_root
@@ -138,8 +142,9 @@ pub fn read_working_folder(
                     Some(repo_mount_id) => Some(WorkingFolderRepository {
                         repo_mount_id,
                         repository_root: PathBuf::from(row.get::<_, String>(4)?),
-                        is_project: text_column(row, 5, closed_word::<MountOrigin>)?
-                            == MountOrigin::Attached,
+                        managed_session_id: optional_text_column(row, 5, |text| {
+                            SessionId::new(&text)
+                        })?,
                         lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
                         vcs_type: text_column(row, 7, closed_word)?,
                         checkout_root: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
@@ -176,7 +181,7 @@ pub fn read_project_environment_rows(
     let Some(repository) = folder
         .repository
         .as_ref()
-        .filter(|repository| repository.is_project)
+        .filter(|repository| repository.is_project())
     else {
         return Ok(Vec::new());
     };

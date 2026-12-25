@@ -1,27 +1,25 @@
 import "./StoredFile.css";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
-import { formatCount, formatDateTime } from "#renderer/lib/wire/figures.js";
+import { formatCount, formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { WorkerPort } from "#renderer/lib/worker-port.js";
 import { readArtifactPayload } from "#renderer/services/artifacts/payload-read.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { useSavedFilePresence } from "../../hooks/useSavedFilePresence.js";
 import type { LineComparison, VersionPair } from "./comparison.js";
 import { FileLines, type FileComparison } from "./FileLines.js";
 import { FileActions } from "../FileActions.js";
@@ -63,6 +61,7 @@ export function StoredFile({
         {file?.path &&
           (session ? (
             <SavedPathActions
+              key={file.id}
               bridge={bridge}
               session={session}
               path={file.path}
@@ -94,7 +93,12 @@ export function StoredFile({
           >
             ›
           </button>
-          {file && <WireFigure value={formatDateTime(file.createdAt, locale)} />}
+          {file && (
+            <WireFigure
+              value={formatDateTime(file.createdAt, locale)}
+              hoverLabel={formatZonedDateTime(file.createdAt, locale)}
+            />
+          )}
           {version.number > 1 && (
             <button
               type="button"
@@ -155,40 +159,24 @@ function SavedPathActions({
   readonly path: string;
   readonly id: ArtifactId;
 }): React.JSX.Element {
-  const shape = useSessionStore(session, selectSessionShape);
-  const { value: attempt, publish } = useSubjectScopedState(
-    session,
-    JSON.stringify([id, path, shape]),
-    () => 0,
-  );
-  const retry = (): void => publish((previous) => previous + 1);
-  const read = useMemo(() => {
-    if (shape !== "chat") return undefined;
-    return (signal: AbortSignal) =>
-      callDaemon(
-        bridge,
-        "transcript.path.resolve",
-        {
-          sessionId: heldIdAsWireId(session.sessionId),
-          path,
-          artifactId: id,
-          ...(attempt > 0 && { retry: true as const }),
-        },
-        { signal },
-      );
-  }, [bridge, session, shape, path, id, attempt]);
-  const { reply } = useDaemonRead(read);
-  const checked = reply?.status === "served" ? reply : undefined;
-  const absolute = checked?.value.paths[0]?.file?.openFile?.path;
-  const fileRef = absolute === undefined ? undefined : checked?.fileRefs?.[absolute];
+  const { current, retry } = useSavedFilePresence(bridge, session, id, path);
+  const fileRef = current?.kind === "current" ? current.fileRef : undefined;
+  const status = current === undefined ? undefined : current.kind === "deleted" ? "Deleted" : null;
+  useAnnounceWhenChanged(status, "polite", { isReadSettlement: true });
   return (
     <>
+      {status && <span>{status}</span>}
+      {current?.kind === "changed" && (
+        <button type="button" className="meridian-clickable-word" onClick={retry}>
+          Reload
+        </button>
+      )}
       <FileActions path={path} fileRef={fileRef} line={line} reload={retry} />
-      {reply?.status === "refused" && (
+      {current?.kind === "failed" && (
         <InlineRefusal
-          code={reply.refusal.code}
+          code={current.refusal.code}
           detail="Couldn’t check the file in the chat folder."
-          attempt={reply.refusal}
+          attempt={current.refusal}
           onTryAgain={retry}
         />
       )}
@@ -258,15 +246,11 @@ function CompareVersions({
       const previousName = result.value.path ?? result.value.name;
       if (previous === undefined || signal.aborted) return { status: "served", value: undefined };
       return new Promise((resolve) => {
-        const worker: WorkerPort<VersionPair, LineComparison> = new ComparisonScript();
+        let worker: WorkerPort<VersionPair, LineComparison> | undefined;
         const stop = (): void => {
           signal.removeEventListener("abort", stop);
-          worker.terminate();
-        };
-        signal.addEventListener("abort", stop, { once: true });
-        worker.onmessage = ({ data }) => {
-          stop();
-          resolve({ status: "served", value: { previous, previousName, ...data } });
+          worker?.terminate();
+          worker = undefined;
         };
         const failed = (): void => {
           stop();
@@ -275,9 +259,19 @@ function CompareVersions({
             refusal: refuse("artifacts", "comparison-failed", "Couldn't compare these versions."),
           });
         };
-        worker.onerror = failed;
-        worker.onmessageerror = failed;
-        worker.postMessage({ current, previous });
+        try {
+          worker = new ComparisonScript();
+          signal.addEventListener("abort", stop, { once: true });
+          worker.onmessage = ({ data }) => {
+            stop();
+            resolve({ status: "served", value: { previous, previousName, ...data } });
+          };
+          worker.onerror = failed;
+          worker.onmessageerror = failed;
+          worker.postMessage({ current, previous });
+        } catch {
+          failed();
+        }
       });
     },
     [bridge, artifactId, current, previousNumber],

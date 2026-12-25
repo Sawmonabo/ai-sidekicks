@@ -488,12 +488,20 @@ type TranscriptPathResolveRequest =
   | {
       sessionId: SessionId;
       paths: string[]; // 1 to TRANSCRIPT_PATH_BATCH names, as written
-      literal?: true; // tool names keep any leading @ and trailing :digits
+      // Tool presses keep any leading @ and trailing :digits. Without literal, a
+      // visible link candidate can be checked only in an already running distribution.
+      literal?: true;
     }
   // Only the open saved version can offer an editor action. Its literal name and original
   // managed mount must match. A converted project cannot inherit the saved file's grant.
-  // Only the person's explicit retry may start a sleeping distribution.
-  | { sessionId: SessionId; artifactId: ArtifactId; path: string; retry?: true };
+  // Only a person's retry may start a sleeping distribution. A folder change checks
+  // presence on an already available disk without issuing another offer.
+  | {
+      sessionId: SessionId;
+      artifactId: ArtifactId;
+      path: string;
+      action: "offer" | "retry" | "presence";
+    };
 interface TranscriptPathResolveResponse {
   checkout: ReviewCheckout; // see Gitflow Payload Contracts, required on follow-up Review reads
   // One entry per requested path, in request order. `file` is null unless the path, normalized and
@@ -502,10 +510,14 @@ interface TranscriptPathResolveResponse {
   paths: Array<{
     path: string;
     file: { path: string; line?: number; column?: number; openFile?: ReviewFileOffer } | null;
-    // A literal name without an editor offer can identify a missing file or a symlink
+    // A literal tool name can identify a missing file or a symlink
     // whose target differs. Match the exact checkout-relative name against Changes.
     // This candidate never authorizes a file read, a link or an editor grant.
     changeCandidate?: string;
+    // A saved version reports deletion only for verified absence. A passive check of a
+    // present file returns its entry identity with file null. Retain the previous token
+    // only for the same checkout and entry. A blocked read proves neither state.
+    presence?: { kind: "deleted" } | { kind: "present"; entry: Sha256Hex };
   }>;
 }
 

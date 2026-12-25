@@ -32,12 +32,9 @@ impl Generate {
     ) -> Result<Comparison, HandlerError> {
         let repository = folder
             .repository
-            .filter(|repo| repo.is_project && repo.vcs_type == VcsType::Git)
+            .filter(|repo| repo.is_project() && repo.vcs_type == VcsType::Git)
             .ok_or_else(|| failed("The session’s Git working folder is unavailable."))?;
-        let root = repository
-            .checkout_root
-            .as_deref()
-            .unwrap_or(&repository.repository_root);
+        let root = repository.checkout();
         let place = folder.place.as_ref();
         let changes = read_changes(&self.git, place, root, None)
             .await

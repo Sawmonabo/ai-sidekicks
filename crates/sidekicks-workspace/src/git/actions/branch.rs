@@ -66,7 +66,7 @@ impl Checkout {
             let folder = read_working_folder(reader, &session)?;
             let repo = folder
                 .repository
-                .filter(|repo| repo.is_project && repo.vcs_type == VcsType::Git)
+                .filter(|repo| repo.is_project() && repo.vcs_type == VcsType::Git)
                 .ok_or(ActionError::Unavailable)?;
             let base = reader
                 .query_row(
@@ -83,9 +83,7 @@ impl Checkout {
                 git,
                 session,
                 pool: reads,
-                root: repo
-                    .checkout_root
-                    .unwrap_or_else(|| repo.repository_root.clone()),
+                root: repo.checkout().to_owned(),
                 main: repo.repository_root,
                 place: folder.place,
                 base,

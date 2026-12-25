@@ -17,8 +17,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use notify::Watcher;
-use sidekicks_contracts::repo::git_reads::{WorkingTreeChange, WorkingTreeChangeMode};
-use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::repo::git_reads::WorkingTreeChangeMode;
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
 use tokio::sync::{Notify, watch};
 
@@ -782,24 +781,12 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     // Sends one change to each subscriber on the folder and to the folder-change receivers.
     fn send_change(&mut self) {
         self.is_raise_pending = false;
-        let listeners: Vec<_> = {
+        let listeners = {
             let mut state = self.shared.lock_state();
             self.announce_mode(&mut state);
-            state
-                .subscriptions
-                .values()
-                .filter(|subscription| subscription.folder.as_ref() == Some(&self.folder))
-                .map(|subscription| (subscription.session_id, Arc::clone(&subscription.on_change)))
-                .collect()
+            state.project_listeners(&self.folder)
         };
-        let changed_at = WireInstant::now();
-        for (session_id, on_change) in listeners {
-            on_change(WorkingTreeChange {
-                session_id,
-                changed_at: changed_at.clone(),
-                mode: self.mode,
-            });
-        }
+        listeners.send(self.mode);
     }
 
     // Records how the folder's tree is followed and tells the folder-change receivers that the

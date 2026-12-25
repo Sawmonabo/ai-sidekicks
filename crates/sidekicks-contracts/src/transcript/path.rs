@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::artifacts::id::ArtifactId;
 use crate::free_form_string::FilesystemPath;
+use crate::release_manifest::Sha256Hex;
 use crate::repo::git_reads::{ReviewCheckout, ReviewFileOffer};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -45,14 +46,33 @@ pub enum TranscriptPathResolveRequest {
         artifact_id: ArtifactId,
         /// Its literal workspace path.
         path: FilesystemPath,
-        /// Only an explicit retry may start a stopped distribution.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "True")]
-        retry: Option<True>,
+        /// Whether the open view needs an offer or only a fresh presence check.
+        action: SavedPathAction,
+    },
+}
+
+/// Why a saved version is checking its original path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SavedPathAction {
+    /// Opening a saved version can offer a file on an available disk.
+    Offer,
+    /// Only a person's retry may start a stopped distribution.
+    Retry,
+    /// A watch refresh never asks for an editor grant.
+    Presence,
+}
+
+/// Only a verified absence on the owning disk may mark a saved path deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SavedPathPresence {
+    /// Nothing remains at the saved path.
+    Deleted,
+    /// Check a retained grant against this entry without issuing another.
+    Present {
+        /// The same file identity that an active read binds to its offer.
+        entry: Sha256Hex,
     },
 }
 
@@ -116,6 +136,14 @@ pub struct TranscriptPath {
     )]
     #[schemars(with = "FilesystemPath")]
     pub change_candidate: Option<FilesystemPath>,
+    /// A verified deletion or a passive recheck of a saved file. Never grants access.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SavedPathPresence")]
+    pub presence: Option<SavedPathPresence>,
 }
 
 /// One answer per candidate, in request order.
@@ -134,6 +162,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "transcript/path",
     doc: "Workspace files named in conversation.",
     definitions: &[
+        Definition::read::<SavedPathAction>(),
+        Definition::read::<SavedPathPresence>(),
         Definition::read::<TranscriptPathResolveRequest>(),
         Definition::read::<TranscriptFile>(),
         Definition::read::<TranscriptPath>(),

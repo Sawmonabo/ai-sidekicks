@@ -61,7 +61,7 @@ use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
-use sidekicks_workspace::managed::service::ManagedWorkspaceService;
+use sidekicks_workspace::managed::service::{ManagedWorkspaceService, ManagedWorkspaceSignals};
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
 use sidekicks_workspace::project::test_doubles::FoldersThere;
@@ -212,7 +212,10 @@ pub(crate) async fn test_purge(
         repo_mounts,
         test_git_runner(),
         writes,
-        list_feed.clone(),
+        ManagedWorkspaceSignals {
+            list_feed: list_feed.clone(),
+            folder_watch: std::sync::Weak::new(),
+        },
         SystemTime::now(),
     ));
     let appender = Arc::new(SessionEventAppender::new(

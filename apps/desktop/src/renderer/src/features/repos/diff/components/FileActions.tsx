@@ -53,7 +53,14 @@ export function FileActions({ path, fileRef, line, reload }: FileActionsProps): 
           attempt={state}
           action={
             reload && (
-              <button type="button" className="meridian-clickable-word" onClick={reload}>
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                onClick={() => {
+                  publish("idle");
+                  reload();
+                }}
+              >
                 Reload
               </button>
             )

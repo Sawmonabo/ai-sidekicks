@@ -255,7 +255,7 @@ impl Review {
             artifact_id, path, ..
         }) = &request
         {
-            if repository.is_project {
+            if repository.is_project() {
                 return Err(ReviewError::Unavailable);
             }
             let artifact_id = *artifact_id;
@@ -325,7 +325,7 @@ impl Review {
     ) -> Result<Project<'_>, ReviewError> {
         let repository = folder
             .repository
-            .filter(|repo| repo.is_project)
+            .filter(|repo| repo.is_project())
             .ok_or(ReviewError::Unavailable)?;
         Ok(Project {
             root: repository.checkout().to_owned(),

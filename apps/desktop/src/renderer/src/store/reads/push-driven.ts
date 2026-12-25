@@ -57,10 +57,10 @@ export interface PushDrivenReadOptions<TValue> {
    * Performs the read. Rejections become the `failed` arm, never a silent empty.
    *
    * The signal is the round's: it aborts when a newer read supersedes this one and when the
-   * model is disposed. A read that forwards it to the daemon call stops costing anything once
-   * its view goes; one that ignores it still has its answer discarded.
+   * model is disposed. The scheduler's reasons distinguish an explicit user request from
+   * automatic refreshes even when both arrived in the same batch.
    */
-  readonly read: (signal: AbortSignal) => Promise<TValue>;
+  readonly read: (signal: AbortSignal, reasons: readonly RefreshReason[]) => Promise<TValue>;
   /**
    * Opens the change subscription. Called before the first read is requested. The callback
    * takes no payload on purpose: a push is answered with a fresh read.
@@ -235,7 +235,7 @@ export class PushDrivenRead<TValue> {
 
   async #performRead(reasons: readonly RefreshReason[], round: ReadRound): Promise<void> {
     try {
-      const value = await this.#options.read(round.signal);
+      const value = await this.#options.read(round.signal, reasons);
       // The round, not `#disposed` alone: disposal aborts the round, and so does a newer read.
       if (round.signal.aborted) {
         return;

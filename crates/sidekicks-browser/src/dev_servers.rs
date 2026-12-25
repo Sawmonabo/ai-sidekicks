@@ -239,7 +239,10 @@ impl Discovery {
             Some(Place::Windows(_)) | None => None,
         };
         let mut folders = Vec::new();
-        if let Some(project) = folder.repository.filter(|repository| repository.is_project) {
+        if let Some(project) = folder
+            .repository
+            .filter(|repository| repository.is_project())
+        {
             folders.push(project.repository_root);
             folders.extend(project.checkout_root);
             folders.extend(folder.working_folder);

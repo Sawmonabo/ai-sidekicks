@@ -11,7 +11,6 @@
   gap: var(--meridian-space-2);
   flex-wrap: wrap;
   padding: var(--meridian-space-3);
-  font-family: var(--meridian-font-mono);
 }
 .meridian-stored-file__versions {
   display: flex;

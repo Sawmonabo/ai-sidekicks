@@ -1,8 +1,8 @@
 //! The working-folder watch: tells each subscriber on a folder when the tree there changed, and
 //! writes a branch changed outside the app back to every session standing in the folder.
 //!
-//! - One watch per folder, keyed by [`folder_key`] and shared by every hold and every
-//!   subscriber; it starts with the first and stops with the last.
+//! - Project watches use [`folder_key`] and run from the first hold or subscriber to the last.
+//!   Managed subscriptions share the chat write watch, even in a sleeping distribution.
 //! - A folder takes two watches: its tree, less what git ignores and less its git folder, and its
 //!   own git folder for its HEAD and its index, since a linked tree's git folder sits inside the
 //!   repository's, out of the tree watch's reach.
@@ -46,23 +46,23 @@ use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_store::database::writer::DatabaseWriter;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use self::held_tree::{HeldTree, TreeLocation, locate_tree};
+use self::subscription::Subscription;
 use crate::file_watch::FileWatchError;
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::git::worktree::occupancy::MountOccupancyReader;
-use crate::working_folder::{WorkingFolderReadError, read_working_folder};
+use crate::working_folder::WorkingFolderReadError;
 
 mod branch_write_back;
 mod folder;
@@ -70,6 +70,7 @@ mod held_tree;
 pub(crate) mod ignored_paths;
 mod merged;
 pub(crate) mod slow_tick;
+mod subscription;
 mod tree_state;
 
 /// How often a folder too large to watch is checked, and the mount-health re-probe's own tick:
@@ -234,6 +235,8 @@ pub struct WorkingFolderWatcher<W = RecommendedWatcher> {
 // What the watcher, its holds, its subscriptions and its folders' tasks share.
 struct WatcherShared {
     deps: WorkingFolderWatcherDeps,
+    // A move and a new subscription must finish attaching in session order.
+    attachments: KeyedLock<SessionId>,
     state: Mutex<WatcherState>,
     repository_changes: broadcast::Sender<PathBuf>,
     tree_moves: broadcast::Sender<MovedTree>,
@@ -285,13 +288,6 @@ struct FolderSignals {
     close: CancellationToken,
 }
 
-struct Subscription {
-    session_id: SessionId,
-    // The folder it is on, `None` while its session works in none.
-    folder: Option<FolderKey>,
-    on_change: WorkingTreeChangeListener,
-}
-
 // A folder's key and the id of the folder entry under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FolderKey {
@@ -317,6 +313,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         Self {
             shared: Arc::new(WatcherShared {
                 deps,
+                attachments: KeyedLock::new(),
                 state: Mutex::new(WatcherState::default()),
                 repository_changes: broadcast::channel(REPOSITORY_CHANGE_CAPACITY).0,
                 tree_moves: broadcast::channel(TREE_MOVE_CAPACITY).0,
@@ -344,95 +341,6 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         };
         wait_for_start(started).await?;
         Ok(hold)
-    }
-
-    /// Calls `on_change` with each change of the folder `session_id` works in until the returned
-    /// subscription drops, following the session when it moves; a session that works in no folder
-    /// yet is followed once it is in one. Fails with `session.notFound` for a session this daemon
-    /// holds no row for, and as [`hold`](Self::hold) does.
-    pub async fn subscribe(
-        &self,
-        session_id: &SessionId,
-        on_change: WorkingTreeChangeListener,
-    ) -> Result<WatchSubscription, WorkingFolderError> {
-        let target = self.read_target(session_id).await?;
-        let subscription_id = {
-            let mut state = self.shared.lock_state();
-            if state.is_stopped {
-                return Err(WorkingFolderError::Stopped);
-            }
-            let subscription_id = state.take_id();
-            state.subscriptions.insert(
-                subscription_id,
-                Subscription {
-                    session_id: *session_id,
-                    folder: None,
-                    on_change,
-                },
-            );
-            subscription_id
-        };
-        let subscription = WatchSubscription {
-            shared: Arc::downgrade(&self.shared),
-            subscription_id,
-        };
-        if let Some(target) = target {
-            let key = folder_key(&self.shared.deps.git, target.place.as_ref(), &target.folder)
-                .await
-                .map_err(WorkingFolderError::Folder)?;
-            self.attach(subscription_id, key, &target).await?;
-        }
-        Ok(subscription)
-    }
-
-    /// Moves `session_id`'s subscriptions to the folder it works in now, or parks them while it
-    /// works in none; run after the session moves. Fails as [`subscribe`](Self::subscribe) does.
-    pub async fn follow(&self, session_id: &SessionId) -> Result<(), WorkingFolderError> {
-        let target = self.read_target(session_id).await?;
-        let key = match &target {
-            Some(target) => Some(
-                folder_key(&self.shared.deps.git, target.place.as_ref(), &target.folder)
-                    .await
-                    .map_err(WorkingFolderError::Folder)?,
-            ),
-            None => None,
-        };
-        let moving: Vec<u64> = self
-            .shared
-            .lock_state()
-            .subscriptions
-            .iter()
-            .filter(|(_, subscription)| {
-                subscription.session_id == *session_id
-                    && subscription.folder.as_ref().map(|folder| &folder.key) != key.as_ref()
-            })
-            .map(|(subscription_id, _)| *subscription_id)
-            .collect();
-        for subscription_id in moving {
-            match (&target, &key) {
-                (Some(target), Some(key)) => {
-                    self.attach(subscription_id, key.clone(), target).await?;
-                }
-                (None, _) | (_, None) => self.shared.park(subscription_id),
-            }
-        }
-        Ok(())
-    }
-
-    /// Marks the folder `session_id` works in as changed for every subscriber on it, once; an
-    /// allowed approval raises it, since work the person has not seen may land there. A session
-    /// whose folder is not watched raises nothing. Fails as [`subscribe`](Self::subscribe) does.
-    pub async fn raise_staleness(&self, session_id: &SessionId) -> Result<(), WorkingFolderError> {
-        let Some(target) = self.read_target(session_id).await? else {
-            return Ok(());
-        };
-        let key = folder_key(&self.shared.deps.git, target.place.as_ref(), &target.folder)
-            .await
-            .map_err(WorkingFolderError::Folder)?;
-        if let Some(entry) = self.shared.lock_state().folders.get(&key) {
-            entry.signals.raise.notify_one();
-        }
-        Ok(())
     }
 
     /// Watches `folder` again once a tree stands there after its root went: its git folders and
@@ -538,31 +446,6 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         self.shared.tasks.wait().await;
     }
 
-    // The folder `session_id` works in now, `None` while it works in none on an attached mount.
-    async fn read_target(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Option<WatchTarget>, WorkingFolderError> {
-        let session = *session_id;
-        let working = self
-            .shared
-            .deps
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                read_working_folder(connection, &session).map_err(WorkingFolderError::Read)
-            })
-            .await?;
-        Ok(working
-            .working_folder
-            .zip(working.repository)
-            .map(|(folder, repository)| WatchTarget {
-                folder,
-                repo_mount_id: repository.repo_mount_id,
-                vcs_type: repository.vcs_type,
-                place: working.place,
-            }))
-    }
-
     // Takes one hold on the folder at `key`, starting its task when none is watched there.
     fn acquire(
         &self,
@@ -611,38 +494,6 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             started_sender,
         ));
         Ok((folder, started))
-    }
-
-    // Puts the subscription on the folder at `key`, releasing the one it was on, and waits for the
-    // folder's start; a failed start parks it again.
-    async fn attach(
-        &self,
-        subscription_id: u64,
-        key: PathBuf,
-        target: &WatchTarget,
-    ) -> Result<(), WorkingFolderError> {
-        let (folder, started) = self.acquire(key, target)?;
-        let previous = {
-            let mut state = self.shared.lock_state();
-            match state.subscriptions.get_mut(&subscription_id) {
-                Some(subscription) => Ok(subscription.folder.replace(folder.clone())),
-                // Detached while the folder's key was read.
-                None => Err(()),
-            }
-        };
-        match previous {
-            Ok(Some(previous)) => self.shared.release(&previous),
-            Ok(None) => {}
-            Err(()) => {
-                self.shared.release(&folder);
-                return Ok(());
-            }
-        }
-        if let Err(error) = wait_for_start(started).await {
-            self.shared.park(subscription_id);
-            return Err(error);
-        }
-        Ok(())
     }
 }
 
@@ -743,26 +594,6 @@ impl WatcherShared {
         // No receiver is listening when nothing keeps what it read of a folder.
         if self.folder_changes.send(change).is_err() {
             tracing::debug!("a working folder changed with no receiver listening");
-        }
-    }
-
-    // Moves the subscription off its folder, keeping it until its session is followed again.
-    fn park(&self, subscription_id: u64) {
-        let previous = self
-            .lock_state()
-            .subscriptions
-            .get_mut(&subscription_id)
-            .and_then(|subscription| subscription.folder.take());
-        if let Some(previous) = previous {
-            self.release(&previous);
-        }
-    }
-
-    // Drops the subscription and its hold on its folder.
-    fn detach(&self, subscription_id: u64) {
-        let removed = self.lock_state().subscriptions.remove(&subscription_id);
-        if let Some(folder) = removed.and_then(|subscription| subscription.folder) {
-            self.release(&folder);
         }
     }
 }

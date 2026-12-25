@@ -8,6 +8,8 @@
 //!   sync; a session is due at most once, and its syncs run one at a time.
 //! - A sync that fails is logged and the session keeps what it held; its next syncing event tries
 //!   again.
+//! - The shared managed write watch already follows chats on the host and in running
+//!   distributions. Saved versions need no separate project watch.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -241,9 +243,11 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
                 read_live_folder(connection, &session)
             })
             .await?;
-        let Some(live) = live else {
+        let Some(live) = live.filter(|live| live.project.is_some()) else {
             let released = self.lock_held().remove(session_id);
             drop(released);
+            // Move open views to their managed watch or park them when a root is lost.
+            self.deps.watcher.follow(session_id).await?;
             return Ok(());
         };
         let folder = canonical_folder_path(&live.target.folder)
@@ -256,12 +260,12 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
             .get(session_id)
             .is_some_and(|held| held.folder == folder && held.plain_mount == plain_mount)
         {
+            self.deps.watcher.follow(session_id).await?;
             return Ok(());
         }
         // The new folder is held before the old one goes, so what both share keeps running.
         let watch = self.deps.watcher.hold(&live.target).await?;
-        let is_git_project = live.project.is_some() && live.target.vcs_type == VcsType::Git;
-        let fetch = is_git_project.then(|| {
+        let fetch = (live.target.vcs_type == VcsType::Git).then(|| {
             self.deps.fetch.keep_fresh(FetchedRepository {
                 repo_mount_id: live.target.repo_mount_id,
                 repository_root: live.repository_root,
@@ -418,7 +422,7 @@ fn live_folder_of(working: SessionWorkingFolder) -> Option<LiveFolder> {
             place: working.place,
         },
         project: repository
-            .is_project
+            .is_project()
             .then(|| (repository.checkout().to_owned(), repository.lineage_id)),
         repository_root: repository.repository_root,
     })

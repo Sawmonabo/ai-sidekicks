@@ -55,7 +55,7 @@ export function createMcpInventoryRead(options: {
   return new PushDrivenRead<McpInventory>({
     clock,
     origin: MCP_INVENTORY_READ_ORIGIN,
-    read: listInventory,
+    read: (signal) => listInventory(signal),
     subscribe: subscribeInventoryChanges,
     shouldRetryFailedReads: true,
     // A reply naming a failed provider or root is drawn and still read again by itself.

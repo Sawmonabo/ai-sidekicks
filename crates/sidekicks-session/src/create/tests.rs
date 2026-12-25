@@ -53,7 +53,9 @@ use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::process::test_repository::make_test_repository;
 use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
-use sidekicks_workspace::managed::service::{ManagedWorkspaceService, SessionListRefresh};
+use sidekicks_workspace::managed::service::{
+    ManagedWorkspaceService, ManagedWorkspaceSignals, SessionListRefresh,
+};
 use sidekicks_workspace::repo::mount::service::RepoMountService;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 use sidekicks_workspace::service::{WorkspaceService, WorkspaceServiceDeps};
@@ -202,7 +204,10 @@ impl Fixture {
             mounts,
             test_git_runner(),
             writes_sender,
-            Arc::new(UnreadList),
+            ManagedWorkspaceSignals {
+                list_feed: Arc::new(UnreadList),
+                folder_watch: std::sync::Weak::new(),
+            },
             std::time::SystemTime::now(),
         ));
         let mut driver = MockProviderDriver::new();

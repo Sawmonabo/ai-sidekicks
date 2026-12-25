@@ -17,7 +17,8 @@ use sidekicks_contracts::repo::git_reads::{
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::path::{
-    TranscriptFile, TranscriptPath, TranscriptPathResolveRequest, TranscriptPathResolveResponse,
+    SavedPathAction, SavedPathPresence, TranscriptFile, TranscriptPath,
+    TranscriptPathResolveRequest, TranscriptPathResolveResponse,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::wsl::{self, WslStream};
@@ -27,7 +28,9 @@ use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::DiffError;
-use super::editor::{creation_time, file_offer, open_checkout_file};
+use super::editor::{
+    CheckoutEntry, checkout_entry, creation_time, file_entry, file_offer, open_checkout_file,
+};
 use crate::git::is_checkout_path;
 use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
 use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
@@ -46,13 +49,17 @@ pub async fn resolve_paths(
 ) -> io::Result<Option<TranscriptPathResolveResponse>> {
     let root = repository.checkout();
     let checked = if let Some(distribution) = distribution_place(place) {
-        let saved = matches!(
+        let passive = matches!(
             request,
-            Some(TranscriptPathResolveRequest::Artifact { retry: None, .. })
+            Some(TranscriptPathResolveRequest::Paths { literal: None, .. })
+                | Some(TranscriptPathResolveRequest::Artifact {
+                    action: SavedPathAction::Offer | SavedPathAction::Presence,
+                    ..
+                })
         );
         let work = Request(Work::ReplyPaths(root.to_owned(), folder, request));
-        if saved {
-            // Displaying a saved version never needs to start a distribution.
+        if passive {
+            // Rendering prose or a saved version never needs to start a distribution.
             wsl::request_if_running(git.spawner(), distribution, &work)
                 .await?
                 .flatten()
@@ -87,7 +94,7 @@ fn workspace_revision(
         repository.workspace_updated_at,
         repository.repo_mount_id,
         repository.lineage_id,
-        repository.is_project,
+        repository.managed_session_id,
         repository.vcs_type,
     ]))
     .map_err(io::Error::other)
@@ -119,7 +126,7 @@ impl ReviewTarget {
             .filter(|repo| repo.workspace_id == expected.checkout.workspace_id)
             .ok_or_else(stale_target)?;
         if expected.version.commit.is_some()
-            && (!repository.is_project || repository.vcs_type != VcsType::Git)
+            && (!repository.is_project() || repository.vcs_type != VcsType::Git)
         {
             return Err(stale_target());
         }
@@ -203,11 +210,13 @@ pub(crate) async fn local_paths(
         let Some(request) = request else {
             return Ok(Some((disk, Vec::new())));
         };
-        let (paths, literal, offer) = match request {
+        let (paths, literal, saved) = match request {
             TranscriptPathResolveRequest::Paths { paths, literal, .. } => {
-                (paths.into_vec(), literal.is_some(), false)
+                (paths.into_vec(), literal.is_some(), None)
             }
-            TranscriptPathResolveRequest::Artifact { path, .. } => (vec![path], true, true),
+            TranscriptPathResolveRequest::Artifact { path, action, .. } => {
+                (vec![path], true, Some(action))
+            }
         };
         let paths = paths
             .into_iter()
@@ -216,8 +225,9 @@ pub(crate) async fn local_paths(
                     path,
                     file: None,
                     change_candidate: None,
+                    presence: None,
                 };
-                resolve_one(root, &folder, target, literal, offer)
+                resolve_one(root, &folder, target, literal, saved)
             })
             .collect::<io::Result<_>>();
         match checkout_identity(root, &folder) {
@@ -266,7 +276,7 @@ fn resolve_one(
     folder: &Path,
     mut target: TranscriptPath,
     literal: bool,
-    offer: bool,
+    saved: Option<SavedPathAction>,
 ) -> io::Result<TranscriptPath> {
     let candidate = target.path.as_str();
     let (text, line, column) = if literal {
@@ -288,8 +298,40 @@ fn resolve_one(
     if !is_checkout_path(relative) {
         return Ok(target);
     }
-    target.file = checked_file(root, &joined, line, column, offer)?;
-    if literal && !offer {
+    if let Some(action) = saved {
+        match checkout_entry(root, &joined) {
+            Ok(CheckoutEntry::Missing) => target.presence = Some(SavedPathPresence::Deleted),
+            Ok(CheckoutEntry::File(file)) => {
+                let Some(path) = checkout_name(relative) else {
+                    return Ok(target);
+                };
+                let Some(absolute) = joined
+                    .to_str()
+                    .and_then(|name| FilesystemPath::new(name.to_owned()).ok())
+                else {
+                    return Ok(target);
+                };
+                if action == SavedPathAction::Presence {
+                    target.presence = Some(SavedPathPresence::Present {
+                        entry: file_entry(&absolute, &file)?,
+                    });
+                } else {
+                    target.file = Some(TranscriptFile {
+                        path,
+                        line: None,
+                        column: None,
+                        open_file: Some(file_offer(absolute, &file)?),
+                    });
+                }
+            }
+            Ok(CheckoutEntry::Unavailable) => {}
+            Err(error) if unavailable(&error) => {}
+            Err(error) => return Err(error),
+        }
+        return Ok(target);
+    }
+    target.file = checked_file(root, &joined, line, column)?;
+    if literal {
         // Keep only the supplied name in checkout coordinates. A missing file, a link
         // outside the checkout and a denied read all give the same lexical answer.
         target.change_candidate = checkout_name(relative)
@@ -303,19 +345,15 @@ fn checked_file(
     joined: &Path,
     line: Option<SafeInt<1>>,
     column: Option<SafeInt<1>>,
-    offer: bool,
 ) -> io::Result<Option<TranscriptFile>> {
     let path = match real_path(joined) {
         Ok(path) => path,
         Err(error) if unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    if offer && path != joined {
-        return Ok(None);
-    }
-    let file = match open_checkout_file(root, &path) {
+    match open_checkout_file(root, &path) {
         Ok(None) => return Ok(None),
-        Ok(Some(file)) => file,
+        Ok(Some(_)) => {}
         Err(error) if unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -325,19 +363,11 @@ fn checked_file(
     let Some(relative) = checkout_name(relative) else {
         return Ok(None);
     };
-    let open_file = if offer {
-        path.to_str()
-            .and_then(|name| FilesystemPath::new(name.to_owned()).ok())
-            .map(|name| file_offer(name, &file))
-            .transpose()?
-    } else {
-        None
-    };
     Ok(Some(TranscriptFile {
         path: relative,
         line,
         column,
-        open_file,
+        open_file: None,
     }))
 }
 
