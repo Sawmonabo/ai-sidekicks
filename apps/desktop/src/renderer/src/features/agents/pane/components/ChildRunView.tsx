@@ -29,6 +29,7 @@ import {
 } from "../child-run-tree.js";
 import { useChildTranscript } from "../hooks/useChildTranscript.js";
 import { openAgentsPane } from "../navigation.js";
+import { HelperMoveFailure } from "./ChildRunList.js";
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 
 /** One child in the Sidekicks pane, with its own conversation, controls and ancestry. */
@@ -144,6 +145,7 @@ export function ChildRunView(props: {
             <div className="meridian-child-runs__task">{head.ask}</div>
           </HoverLabel>
         )}
+        <HelperMoveFailure child={child} />
         <div className="meridian-child-runs__foot">
           {[
             provider,

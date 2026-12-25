@@ -7,10 +7,14 @@ import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
 import { useSessionDismissals } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
 import { closesPane } from "../acts.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
+import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { PANE_WIDTH_RULE_BY_KIND } from "../widths.js";
+import { RunningCommands } from "../../components/RunningCommands.js";
+import { canEditSession } from "../../rows/lifecycle.js";
 import { PaneBody } from "./PaneBody.js";
 
 /** A pane in its own window keeps the session binding even after its view closes. */
@@ -26,6 +30,9 @@ export function DetachedPane({
   readonly onReturn: () => void;
 }): React.JSX.Element {
   const { bridge, frameStore, sessionStore, uiStateStore, draftStore, paneRegistry } = context;
+  const { directory } = useAttention();
+  const entry = sessionStore && listedSessionOf(directory, sessionStore.sessionId);
+  const showCommands = address.kind === "agents" && (!entry || canEditSession(entry));
   const returning = useWindowStore(frameStore, (state) => state.isReturningPane);
   const sizes = useKeptPaneSizes(uiStateStore);
   const pane = useRef<HTMLDivElement>(null);
@@ -77,19 +84,21 @@ export function DetachedPane({
         }}
       >
         <ViewDismissalsContext value={dismissals.view}>
-          <PaneBody
-            descriptor={descriptor}
-            context={{
-              ...address,
-              paneId: windowId,
-              bridge,
-              frameStore,
-              sessionStore,
-              uiStateStore,
-              draftStore,
-            }}
-            isSessionOpen={sessionStore !== undefined}
-          />
+          <RunningCommands bridge={bridge} sessionStore={showCommands ? sessionStore : undefined}>
+            <PaneBody
+              descriptor={descriptor}
+              context={{
+                ...address,
+                paneId: windowId,
+                bridge,
+                frameStore,
+                sessionStore,
+                uiStateStore,
+                draftStore,
+              }}
+              isSessionOpen={sessionStore !== undefined}
+            />
+          </RunningCommands>
         </ViewDismissalsContext>
       </PaneControlsContext>
     </div>

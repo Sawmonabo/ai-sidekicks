@@ -50,8 +50,9 @@ use crate::session::state::{ClaudeSessionRoutingBand, ClaudeToolCallThread, Live
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeBackgroundTasksReply, ClaudeControlRequest, ClaudeInterruptReceipt,
+    ClaudeBackgroundTasksReply, ClaudeControlRequest, ClaudeControlSubtype, ClaudeInterruptReceipt,
 };
+use crate::session::transport::inbound::read_object;
 
 mod held_steers;
 mod steers;
@@ -506,7 +507,7 @@ impl ClaudeInterventions {
                 .calls_awaited_by(&live.provider_session_id)
         });
         let moves = tool_use_ids.into_iter().map(|tool_use_id| async move {
-            let moved = background_claude_task(live, &tool_use_id).await;
+            let moved = request_claude_background_task(&*live.channel, &tool_use_id).await;
             if let Err(error) = &moved {
                 tracing::warn!(
                     session_id = %live.session_id,
@@ -566,23 +567,8 @@ impl ClaudeInterventions {
     }
 }
 
-/// Moves the foreground work one tool call started (a command, a helper) to the background, and
-/// answers whether any moved: `false` when the call matched no foreground work. Fails as the
-/// request fails, refused where background tasks are turned off; a request cut mid-write stops
-/// the process first.
-pub(crate) async fn background_claude_task(
-    live: &LiveClaudeSession,
-    tool_use_id: &str,
-) -> Result<bool, ClaudeSessionError> {
-    let moved = request_claude_background_task(&*live.channel, tool_use_id).await;
-    if let Err(error) = &moved {
-        stop_on_cut_write(&*live.channel, error).await;
-    }
-    moved
-}
-
-/// Asks the process on `channel` to move the foreground work the tool call `tool_use_id` started
-/// to the background, and answers whether any moved. Fails as the request fails.
+/// Ask the process running this call to move it to the background. Only a boolean receipt
+/// confirms the outcome. A cut write stops this process before another request can follow.
 pub(crate) async fn request_claude_background_task(
     channel: &dyn ClaudeProcessChannel,
     tool_use_id: &str,
@@ -591,13 +577,18 @@ pub(crate) async fn request_claude_background_task(
         .send_control_request(ClaudeControlRequest::BackgroundTasks {
             tool_use_id: Some(tool_use_id.to_owned()),
         })
-        .await?;
-    let reply: ClaudeBackgroundTasksReply = answer
+        .await;
+    if let Err(error) = &answer {
+        stop_on_cut_write(channel, error).await;
+    }
+    answer?
         .response
-        .and_then(|response| serde_json::from_str(response.get()).ok())
-        .unwrap_or_default();
-    // A build that does not say moved it.
-    Ok(reply.backgrounded.unwrap_or(true))
+        .and_then(|response| read_object::<ClaudeBackgroundTasksReply>(response.get()))
+        .and_then(|reply| reply.backgrounded)
+        .ok_or(ClaudeSessionError::Unanswered {
+            subtype: ClaudeControlSubtype::BackgroundTasks,
+            cause: ClaudeUnansweredCause::MalformedReply,
+        })
 }
 
 // Whether `error` is a request cut mid-write, which leaves the process's input mid-frame, so no

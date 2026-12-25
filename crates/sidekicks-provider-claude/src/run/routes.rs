@@ -19,7 +19,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -60,6 +60,8 @@ pub(crate) struct ClaudeChildRunRoute {
     pub(crate) is_refused: bool,
     /// Whether the effort the helper's own hook reported is recorded on the run, done once.
     pub(crate) is_effort_reported: bool,
+    /// This invocation's background event, retained for outstanding move requests.
+    pub(crate) backgrounded: Arc<OnceLock<()>>,
 }
 
 /// A run and the runtime binding its deliveries are attributed on.

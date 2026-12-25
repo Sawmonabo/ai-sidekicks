@@ -315,12 +315,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   return isReadOnly || composer === undefined || wireSessionId === undefined ? (
     screen
   ) : (
-    <RunningCommands
-      key={wireSessionId}
-      sessionId={wireSessionId}
-      bridge={props.bridge}
-      isSessionOpen={sessionStore !== undefined}
-    >
+    <RunningCommands key={wireSessionId} bridge={props.bridge} sessionStore={sessionStore}>
       {createElement(composer.approvals, {
         bridge: props.bridge,
         sessionStore,

@@ -89,7 +89,7 @@ use crate::driver::session_messages::{
 };
 use crate::driver::task_list::{TaskListChange, ToolCallRecord};
 use crate::port::running_command_publisher::{
-    RunningCommandParams, StopCommandParams, WriteCommandInputParams,
+    RunningCommandStart, StopCommandParams, WriteCommandInputParams,
 };
 use crate::pricing::receiver::TelemetryExportReader;
 use crate::pricing::rule::RequestPricer;
@@ -641,7 +641,7 @@ pub trait ProviderDriver:
     /// where the provider moves none.
     fn move_command_to_background(
         &self,
-        params: RunningCommandParams,
+        params: RunningCommandStart,
     ) -> BoxFuture<'_, Result<bool, DriverError>>;
 
     /// Moves a helper of the provider's own that a thread of the session waits on to the

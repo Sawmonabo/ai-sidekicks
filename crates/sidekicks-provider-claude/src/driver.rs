@@ -89,7 +89,7 @@ use sidekicks_provider::driver::session_messages::{
 };
 use sidekicks_provider::driver::task_list::{TaskListChange, ToolCallRecord};
 use sidekicks_provider::port::running_command_publisher::{
-    RunningCommandParams, StopCommandParams, WriteCommandInputParams,
+    RunningCommandStart, StopCommandParams, WriteCommandInputParams,
 };
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
@@ -638,7 +638,7 @@ impl ProviderDriver for ClaudeDriver {
         params: StopCommandParams,
     ) -> BoxFuture<'_, Result<StoppedCommandParties, DriverError>> {
         async move {
-            self.command_parts(&params.command)?
+            self.command_parts(params.command.session_id, &params.command.binding_id)?
                 .run_controls
                 .stop_command(&params)
                 .await
@@ -648,10 +648,10 @@ impl ProviderDriver for ClaudeDriver {
 
     fn move_command_to_background(
         &self,
-        params: RunningCommandParams,
+        params: RunningCommandStart,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
         async move {
-            self.command_parts(&params)?
+            self.command_parts(params.session_id, &params.binding_id)?
                 .run_controls
                 .move_command_to_background(&params)
                 .await

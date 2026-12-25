@@ -182,6 +182,9 @@ impl PendingControlRequest {
         };
         match received {
             Ok(ClaudeControlOutcome::Success(answer)) => Ok(answer),
+            Ok(ClaudeControlOutcome::Malformed) => {
+                Err(self.unanswered(ClaudeUnansweredCause::MalformedReply))
+            }
             Ok(ClaudeControlOutcome::Refused { error }) => {
                 Err(ClaudeSessionError::ControlRequestRefused {
                     subtype: self.subtype,

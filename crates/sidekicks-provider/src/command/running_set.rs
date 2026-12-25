@@ -137,6 +137,8 @@ struct SessionCommands {
 }
 
 struct CommandRow {
+    // A provider can reuse a command id while a request for the old row is in flight.
+    identity: Arc<()>,
     shell: Option<shell::ShellJob>,
     start: CommandStart,
     started: Instant,
@@ -276,7 +278,7 @@ impl RunningCommandSets {
         session_id: SessionId,
         command_id: &CommandId,
     ) -> Result<(), HandlerError> {
-        let shell = {
+        let (shell, identity, start) = {
             let sessions = self.lock();
             let row = sessions
                 .get(&session_id)
@@ -286,21 +288,26 @@ impl RunningCommandSets {
             if !row.start.can_move_to_background {
                 return Err(command_act_unsupported(command_id).into());
             }
-            row.shell.as_ref().map(|job| Arc::clone(&job.control))
+            let shell = row.shell.as_ref().map(|job| Arc::clone(&job.control));
+            (
+                shell,
+                Arc::clone(&row.identity),
+                RunningCommandStart::from(&row.start),
+            )
         };
         if let Some(shell) = shell {
             shell.background();
-        } else {
-            let params = self.command_params(session_id, command_id)?;
-            if !driver.move_command_to_background(params).await? {
-                return Err(not_in_foreground(command_id).into());
-            }
+        } else if !driver.move_command_to_background(start).await? {
+            return Err(not_in_foreground(command_id).into());
         }
-        self.update_row(session_id, command_id, |row| {
-            if row.state == RowState::Foreground {
-                row.state = RowState::Background;
-            }
-        });
+        let mut sessions = self.lock();
+        if let Some(commands) = sessions.get_mut(&session_id)
+            && let Some(row) = commands.row_mut(command_id)
+            && Arc::ptr_eq(&identity, &row.identity)
+            && row.move_to_background()
+        {
+            commands.publish_commands();
+        }
         Ok(())
     }
 
@@ -359,12 +366,7 @@ impl RunningCommandSets {
                 commands
                     .rows
                     .iter()
-                    .map(|row| RunningCommandStart {
-                        command_id: row.start.command_id.clone(),
-                        run_id: row.start.run_id,
-                        tool_call_id: row.start.tool_call_id.clone(),
-                        started_at: row.start.started_at.clone(),
-                    })
+                    .map(|row| RunningCommandStart::from(&row.start))
                     .collect()
             })
     }
@@ -488,6 +490,7 @@ impl RunningCommandSets {
 impl CommandRow {
     fn new(start: CommandStart, state: RowState) -> Self {
         Self {
+            identity: Arc::new(()),
             shell: None,
             start,
             started: Instant::now(),
@@ -501,6 +504,21 @@ impl CommandRow {
 
     fn is_started(&self) -> bool {
         self.shell.as_ref().is_none_or(shell::ShellJob::is_started)
+    }
+
+    // A listing may lack the call id that a later start supplies. Two known, different calls
+    // cannot update one another even if the provider reused a command id.
+    fn accepts_update(&self, start: &CommandStart) -> bool {
+        self.shell.is_none()
+            && self.start.session_id == start.session_id
+            && self.start.run_id == start.run_id
+            && self.start.binding_id == start.binding_id
+            && self
+                .start
+                .tool_call_id
+                .as_ref()
+                .zip(start.tool_call_id.as_ref())
+                .is_none_or(|(held, supplied)| held == supplied)
     }
 
     // Moves the row to the background, a stop under way included so a refused stop leaves it
@@ -592,24 +610,29 @@ impl RunningCommandPublisher for RunningCommandSets {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
         if let Some(index) = commands.index(&start.command_id) {
-            if commands.rows[index].shell.is_some() {
+            if !commands.rows[index].accepts_update(&start) {
                 return;
             }
             // A row the background list showed first takes what only the start names: its line
             // and process, so its wrapper can pair with it, and its call, which its ending names.
             // The set is sent again only when the row changed.
             let mut row = commands.rows.remove(index);
+            let is_linked = row.start.tool_call_id.is_none() && start.tool_call_id.is_some();
             let is_filled = (row.start.line.is_none() && start.line.is_some())
                 || (row.start.process_id.is_none() && start.process_id.is_some())
-                || (row.start.tool_call_id.is_none() && start.tool_call_id.is_some());
+                || is_linked;
             row.start.line = row.start.line.take().or(start.line);
             row.start.process_id = row.start.process_id.take().or(start.process_id);
-            row.start.tool_call_id = row.start.tool_call_id.take().or(start.tool_call_id);
+            if is_linked {
+                row.start.tool_call_id = start.tool_call_id;
+                row.start.can_move_to_background = start.can_move_to_background;
+            }
+            let is_moved = start.is_backgrounded && row.move_to_background();
             let was_waiting = row.wrapper == RowWrapper::Waiting;
             commands.pair_waiting_wrapper(&mut row);
             let is_paired = was_waiting && row.wrapper != RowWrapper::Waiting;
             commands.rows.insert(index, row);
-            if is_filled || is_paired {
+            if is_filled || is_paired || is_moved {
                 commands.publish_commands();
             }
             return;
@@ -626,7 +649,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         let mut sessions = self.lock();
         let commands = sessions.entry(start.session_id).or_default();
         match commands.row_mut(&start.command_id) {
-            Some(row) if row.shell.is_some() => {}
+            Some(row) if !row.accepts_update(&start) => {}
             Some(row) => {
                 if row.move_to_background() {
                     commands.publish_commands();
@@ -681,7 +704,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         }
         for start in listed {
             match commands.row_mut(&start.command_id) {
-                Some(row) if row.shell.is_some() => {}
+                Some(row) if !row.accepts_update(&start) => {}
                 // A list of the background commands puts a listed one the agent waited on there.
                 Some(row) => {
                     let is_linked =

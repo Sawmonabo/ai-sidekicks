@@ -1,6 +1,9 @@
 import { useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
 
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
@@ -39,13 +42,17 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const canMoveHelpers = useCanMoveHelpers(bridge, sessionId, child.head.providerName);
   const commands = useContext(RunningCommandsContext);
   const moveHelper = commands?.moveHelper;
-  const backgroundFailure = commands?.helperFailures.get(child.childRunId);
+  const { isCommandTarget } = useSessionViews();
+  const isWindowFocused = useWindowStore(
+    props.context.frameStore,
+    (state) => state.isWindowFocused,
+  );
   useLayoutEffect(() => {
-    if (!isFocused) return undefined;
-    return focusChildBackground(child, canMoveHelpers, (target) => {
+    if (!isFocused || !isCommandTarget || !isWindowFocused) return undefined;
+    return focusChildBackground(child, canMoveHelpers && moveHelper !== undefined, (target) => {
       moveHelper?.(child.childRunId, target);
     });
-  }, [child, moveHelper, isFocused, canMoveHelpers]);
+  }, [child, moveHelper, isFocused, isCommandTarget, isWindowFocused, canMoveHelpers]);
   const control = useCallback(
     async (act: PaletteRunControl, deliverFirst?: string): Promise<void> => {
       const runId = child.kind === "run" ? child.childRunId : child.runId;
@@ -138,10 +145,13 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           press: () => press(act),
         }))}
       />
-      {backgroundFailure === undefined && failure === undefined && !lostHold ? null : (
-        <div className="meridian-run-composer__failure">
-          {backgroundFailure ?? failure ?? "Couldn't resume · the pause was lost"}
-        </div>
+      {failure === undefined && !lostHold ? null : (
+        <AnnouncedLine
+          element="div"
+          className="meridian-run-composer__failure"
+          politeness="assertive"
+          words={failure ?? "Couldn't resume · the pause was lost"}
+        />
       )}
       <PendingApprovals runId={child.childRunId} />
       {!child.head.canSteer ? null : (

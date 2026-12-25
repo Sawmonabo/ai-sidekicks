@@ -232,6 +232,7 @@ impl ClaudeDeliveryStream {
                     binding_id: carrier.binding_id.clone(),
                     is_refused: refusal.is_some(),
                     is_effort_reported: false,
+                    backgrounded: Default::default(),
                 },
             );
             // Its new own run clears a stop that is not final; refused again, it is stopped
@@ -258,20 +259,14 @@ impl ClaudeDeliveryStream {
         }
         let child_run_id =
             run_id.or_else(|| routes.child_run_for(session.session_id, &emission.subagent_id));
-        self.send_lifecycle_row(
-            session,
-            &carrier,
-            emission,
-            subagent_id.clone(),
-            child_run_id,
-        )
-        .await;
+        self.send_lifecycle_row(session, &carrier, emission, subagent_id, child_run_id)
+            .await;
         // A helper started in the background is there from its start.
-        if let Some(run_id) = run_id
+        if run_id.is_some()
             && !is_refused
             && signal.and_then(|signal| signal.is_backgrounded) == Some(true)
         {
-            self.send_backgrounded_row(session, &carrier, subagent_id, run_id)
+            self.send_backgrounded_row(session, &emission.subagent_id)
                 .await;
         }
         run_id.map(|run_id| (run_id, carrier))
@@ -287,6 +282,11 @@ impl ClaudeDeliveryStream {
         helper_id: &str,
     ) {
         self.flush_parked_start(session, helper_id).await;
+        self.send_backgrounded_row(session, helper_id).await;
+    }
+
+    // The first background report for this invocation also confirms any outstanding move.
+    async fn send_backgrounded_row(&self, session: &ClaudeSessionStream, helper_id: &str) {
         let Some((child_run_id, route)) = self
             .dependencies
             .routes
@@ -295,26 +295,17 @@ impl ClaudeDeliveryStream {
         else {
             return;
         };
+        if route.backgrounded.set(()).is_err() {
+            return;
+        }
         let carrier = ClaudeBoundRun {
             run_id: route.parent_run_id,
             binding_id: route.binding_id,
         };
-        self.send_backgrounded_row(session, &carrier, route.agent_id, child_run_id)
-            .await;
-    }
-
-    // The helper's move to the background as a row on `carrier`, naming its child run.
-    async fn send_backgrounded_row(
-        &self,
-        session: &ClaudeSessionStream,
-        carrier: &ClaudeBoundRun,
-        subagent_id: SubagentId,
-        child_run_id: RunId,
-    ) {
-        let payload = subagent_payload(session, carrier, subagent_id, Some(child_run_id), None);
+        let payload = subagent_payload(session, &carrier, route.agent_id, Some(child_run_id), None);
         self.send_row(
             session,
-            carrier,
+            &carrier,
             LateAppendableRow::AgentSubagentBackgrounded(payload),
             "system/task_updated",
         )

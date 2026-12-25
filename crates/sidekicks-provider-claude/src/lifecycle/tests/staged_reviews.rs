@@ -13,7 +13,7 @@ use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::port::running_command_publisher::{
-    CommandStopCause, RunningCommandParams, StopCommandParams,
+    CommandStopCause, RunningCommandParams, RunningCommandStart, StopCommandParams,
 };
 use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
 use sidekicks_workspace::git::process::test_git_runner;
@@ -23,7 +23,7 @@ use super::session_controls::{one_turn_outcome, one_turn_reply, opus_spend};
 use super::start_params;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::scripted::binding_id;
-use crate::session::scripted::channel::ScriptedChannel;
+use crate::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::session::scripted::driver::ScriptedDriver;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::declarations::ClaudeHandshakeDeclaration;
@@ -125,6 +125,10 @@ async fn a_staged_reviews_command_is_stopped_and_moved_on_the_reviews_own_proces
     let review_channel = review_channel.expect("the review has a channel of its own");
     let review = review_channel.apart_run().expect("the review's commands");
     let review_process = Arc::new(ScriptedChannel::default());
+    review_process.answer(
+        "background_tasks",
+        ScriptedAnswer::Reply(json!({"backgrounded": true})),
+    );
     review.serve(Arc::clone(&review_process) as Arc<dyn ClaudeProcessChannel>);
     review.read_frame(
         "assistant",
@@ -147,9 +151,14 @@ async fn a_staged_reviews_command_is_stopped_and_moved_on_the_reviews_own_proces
         command_id: CommandId::new(task_id.to_owned()).expect("a command id"),
     };
 
+    let held = parts
+        .run_controls
+        .command_channels
+        .apart_command(session_id, "task-1", |_| true)
+        .expect("the review holds the foreground task");
     let moved = parts
         .run_controls
-        .move_command_to_background(&command("task-1"))
+        .move_command_to_background(&RunningCommandStart::from(&held.command.start))
         .await
         .expect("the move is answered");
     parts

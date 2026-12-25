@@ -457,6 +457,7 @@ impl ScriptedSession {
                 binding_id: binding_id("helper"),
                 is_refused: false,
                 is_effort_reported: false,
+                backgrounded: Default::default(),
             },
         );
         run_id

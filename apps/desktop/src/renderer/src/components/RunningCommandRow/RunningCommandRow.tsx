@@ -1,5 +1,4 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { AnnouncedLine } from "../AnnouncedLine/AnnouncedLine.js";
 import { BackgroundMark } from "../BackgroundMark/BackgroundMark.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
@@ -91,12 +90,7 @@ export function RunningCommandRow(props: {
         <CommandInput key={command.prompt?.text} row={row} />
       ) : null}
       {row.failure === undefined ? null : (
-        <AnnouncedLine
-          element="div"
-          className="meridian-running-command__failure"
-          words={row.failure}
-          politeness="assertive"
-        />
+        <div className="meridian-running-command__failure">{row.failure}</div>
       )}
     </div>
   );

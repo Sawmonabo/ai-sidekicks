@@ -1,133 +1,354 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { AgentCommandBackgroundTarget, CommandId } from "@ai-sidekicks/contracts/command";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import type {
+  AgentCommandBackgroundTarget,
+  CommandId,
+  RunningCommand,
+} from "@ai-sidekicks/contracts/command";
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { onNextAct } from "#renderer/lib/next-act-events.js";
+import type { Clock } from "#renderer/lib/clock.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { onNextAct } from "#renderer/lib/next-act-events.js";
+import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
+import { isRunSettled } from "#renderer/lib/run-state.js";
 import { CommandTail, type LiveCommand } from "#renderer/lib/running-command.js";
+import { BridgeFeeds } from "#renderer/services/daemon/bridge-feeds.js";
+import {
+  createChildRunLinks,
+  readChildRunLinks,
+} from "#renderer/services/daemon/child-run-links.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { followRunningCommands } from "#renderer/services/daemon/running-commands.js";
+import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { RunningCommandsContext, type ShowCommand } from "#renderer/store/session/commands.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import {
+  sessionChildRunLinks,
+  type SessionChildRunLinksRead,
+} from "#renderer/store/session/child-run-links.js";
+import {
+  RunningCommandsContext,
+  type RunningCommandsReading,
+  type ShowCommand,
+} from "#renderer/store/session/commands.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 
-/** One set for the session, shared by its transcript, working line and open children. */
+/** A session and its detached Sidekicks pane share the stream, tails and pending controls. */
 export function RunningCommands(props: {
   readonly bridge: PlatformBridge;
-  readonly sessionId: SessionId;
-  readonly isSessionOpen: boolean;
+  readonly sessionStore: SessionStore | undefined;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
-  const { bridge, sessionId, isSessionOpen } = props;
-  const ownerDocument = useOwnerWindow().document;
-  const [helperFailures, setHelperFailures] = useState<ReadonlyMap<string, string>>(
-    () => new Map(),
-  );
-  const helperAttempts = useMemo(() => new Map<string, Promise<DaemonReply<unknown>>>(), []);
-  const moveHelper = useCallback(
-    (childRunId: string, target: Extract<AgentCommandBackgroundTarget, { kind: "helper" }>) => {
-      const request = callDaemon(bridge, "agent.command.background", { sessionId, target });
-      helperAttempts.set(childRunId, request);
-      void request.then((reply) => {
-        if (helperAttempts.get(childRunId) !== request) return;
-        helperAttempts.delete(childRunId);
-        if (
-          reply.status === "served" ||
-          reply.refusal.code === "agent.command.notInForeground" ||
-          reply.refusal.code === "agent.childRun.notFound"
-        ) {
-          return;
-        }
-        const failure = refusedActWords("move to background", reply.refusal);
-        setHelperFailures((held) => new Map(held).set(childRunId, failure));
-      });
-    },
-    [bridge, helperAttempts, sessionId],
-  );
-  const [show] = useState(() => new Emitter<ShowCommand>("show running command"));
-  const [rows, setRows] = useState<readonly LiveCommand[]>([]);
-  useEffect(() => {
-    if (!isSessionOpen) return;
-    const tails = new Map<CommandId, CommandTail>();
-    const attempts = new Map<CommandTail, Promise<DaemonReply<unknown>>>();
-    return followRunningCommands(bridge, sessionId, (frame) => {
-      if (frame.kind === "output") {
-        tails.get(frame.commandId)?.append(frame.data);
-        return;
-      }
-      const commands = frame.kind === "commands" ? frame.commands : [];
-      const live = new Set(commands.map((command) => command.commandId));
-      for (const [id, tail] of tails) {
-        if (!live.has(id)) {
-          tails.delete(id);
-          attempts.delete(tail);
-        }
-      }
-      const next = commands.map((command): LiveCommand => {
-        const { commandId } = command;
-        const tail = tails.get(commandId) ?? new CommandTail();
-        tails.set(commandId, tail);
-        const target = { sessionId, commandId };
-        const perform = (action: string, request: Promise<DaemonReply<unknown>>): void => {
-          attempts.set(tail, request);
-          setRows((current) =>
-            current.map((row) =>
-              row.tail === tail && row.failure !== undefined ? { ...row, failure: undefined } : row,
-            ),
-          );
-          void request.then((reply) => {
-            if (attempts.get(tail) !== request) return;
-            attempts.delete(tail);
-            if (reply.status === "served" || reply.refusal.code === "agent.command.notInForeground")
-              return;
-            const failure = refusedActWords(action, reply.refusal);
-            setRows((current) =>
-              current.map((row) => (row.tail === tail ? { ...row, failure } : row)),
-            );
-          });
-        };
-        return {
-          command,
-          tail,
-          stop: () => perform("stop", callDaemon(bridge, "agent.command.stop", target)),
-          move: () =>
-            perform(
-              "move to background",
-              callDaemon(bridge, "agent.command.background", {
-                sessionId,
-                target: { kind: "command", commandId },
-              }),
-            ),
-          write: (input) =>
-            perform(
-              "send input",
-              callDaemon(bridge, "agent.command.write", { ...target, ...input }),
-            ),
-        };
-      });
-      setRows((current) => {
-        const failures = new Map(current.map((held) => [held.tail, held.failure]));
-        return next.map((row) => ({ ...row, failure: failures.get(row.tail) }));
-      });
-    });
-  }, [bridge, sessionId, isSessionOpen]);
-  const hasFailures = helperFailures.size > 0 || rows.some((row) => row.failure !== undefined);
-  useEffect(() => {
-    if (!hasFailures) return;
-    return onNextAct(ownerDocument, () => {
-      setHelperFailures(new Map());
-      setRows((held) =>
-        held.map((row) => (row.failure === undefined ? row : { ...row, failure: undefined })),
-      );
-    });
-  }, [hasFailures, ownerDocument]);
-  const reading = useMemo(
-    () => ({ rows, show, moveHelper, helperFailures }),
-    [rows, show, moveHelper, helperFailures],
-  );
+  const reading = useRunningCommands(props.bridge, props.sessionStore);
   return (
-    <RunningCommandsContext value={isSessionOpen ? reading : undefined}>
+    <RunningCommandsContext value={reading}>
+      {reading?.announcements.map(({ key, failure }) => (
+        <CommandAnnouncement key={key} failure={failure} />
+      ))}
       {props.children}
     </RunningCommandsContext>
+  );
+}
+
+// Speak once at the origin, even if the matching row is off screen or drawn in several views.
+function CommandAnnouncement({ failure }: { readonly failure: CommandFailure }): null {
+  useAnnounceWhenChanged(failure.words, "assertive", { attempt: failure });
+  return null;
+}
+
+type HelperTarget = Extract<AgentCommandBackgroundTarget, { kind: "helper" }>;
+
+interface CommandFailure {
+  readonly source: object;
+  readonly action: string;
+  readonly words: string;
+}
+
+interface HelperMove {
+  readonly target: HelperTarget;
+  failure?: CommandFailure;
+}
+
+interface CommandEntry {
+  command: RunningCommand;
+  readonly tail: CommandTail;
+  failure?: CommandFailure;
+}
+
+interface CommandsInView extends RunningCommandsReading {
+  readonly announcements: readonly { readonly key: string; readonly failure: CommandFailure }[];
+  readonly hasFailures: boolean;
+}
+
+const MOVE = "move to background";
+const commandsByBridge = new BridgeFeeds(() => new WeakMap<SessionStore, SessionCommands>());
+
+function useRunningCommands(
+  bridge: PlatformBridge,
+  sessionStore: SessionStore | undefined,
+): CommandsInView | undefined {
+  const clock = useClock();
+  const ownerDocument = useOwnerWindow().document;
+  const [source] = useState(() => ({}));
+  const sessionId = sessionStore && readSessionId(sessionStore.sessionId);
+  let commands: SessionCommands | undefined;
+  if (sessionStore && sessionId) {
+    const sessions = commandsByBridge.feedFor(bridge);
+    commands = sessions.get(sessionStore);
+    if (!commands) {
+      commands = new SessionCommands(bridge, sessionStore, sessionId, clock);
+      sessions.set(sessionStore, commands);
+    }
+  }
+  const snapshot = useCallback(() => commands?.read(source), [commands, source]);
+  const reading = useSyncExternalStore(commands?.subscribe ?? closedSession, snapshot);
+  useEffect(() => {
+    if (reading?.hasFailures && commands) return onNextAct(ownerDocument, commands.clearFailures);
+    return undefined;
+  }, [reading?.hasFailures, ownerDocument, commands]);
+  return reading;
+}
+
+function closedSession(): () => void {
+  return () => undefined;
+}
+
+class SessionCommands {
+  readonly #bridge: PlatformBridge;
+  readonly #session: SessionStore;
+  readonly #sessionId: SessionId;
+  readonly #clock: Clock;
+  readonly #show = new Emitter<ShowCommand>("show running command");
+  readonly #changes = new Emitter<void>("running commands");
+  readonly #attempts = new GenerationLatch();
+  readonly #helpers = new Map<string, HelperMove>();
+  #entries = new Map<CommandId, CommandEntry>();
+  #views = new WeakMap<object, CommandsInView>();
+  #links: SessionChildRunLinksRead | undefined;
+  #stop: (() => void) | undefined;
+
+  public readonly subscribe = (listener: () => void): (() => void) => {
+    const release = this.#changes.subscribe(listener);
+    this.#stop ??= this.#follow();
+    return () => {
+      release();
+      if (!this.#changes.hasSinks) {
+        this.#stop?.();
+        this.#stop = undefined;
+      }
+    };
+  };
+
+  public readonly clearFailures = (): void => {
+    for (const [id, move] of this.#helpers) {
+      if (move.failure !== undefined) this.#helpers.delete(id);
+    }
+    for (const entry of this.#entries.values()) delete entry.failure;
+    this.#publish();
+  };
+
+  public constructor(
+    bridge: PlatformBridge,
+    session: SessionStore,
+    sessionId: SessionId,
+    clock: Clock,
+  ) {
+    this.#bridge = bridge;
+    this.#session = session;
+    this.#sessionId = sessionId;
+    this.#clock = clock;
+  }
+
+  public read(source: object): CommandsInView {
+    const held = this.#views.get(source);
+    if (held) return held;
+    const announcements: { key: string; failure: CommandFailure }[] = [];
+    const rows = Array.from(this.#entries.values(), (entry) => {
+      if (entry.failure?.source === source) {
+        announcements.push({ key: "command-" + entry.command.commandId, failure: entry.failure });
+      }
+      return this.#row(entry, source);
+    });
+    const failures = new Map<string, HelperMove>();
+    for (const [id, move] of this.#helpers) {
+      if (move.failure === undefined) continue;
+      if (move.failure.source === source) {
+        announcements.push({ key: "helper-" + id, failure: move.failure });
+      }
+      failures.set(id, move);
+    }
+    const view: CommandsInView = {
+      rows,
+      announcements,
+      show: this.#show,
+      links: this.#links,
+      moveHelper: (id, target) => this.#moveHelper(id, target, source),
+      hasFailures: failures.size > 0 || rows.some((row) => row.failure !== undefined),
+      helperFailure: (child) => {
+        const move = failures.get(child.childRunId);
+        return move && isForegroundHelper(child, move.target) ? move.failure?.words : undefined;
+      },
+    };
+    this.#views.set(source, view);
+    return view;
+  }
+
+  #follow(): () => void {
+    const lease = sessionChildRunLinks.acquire(this.#session, () =>
+      createChildRunLinks(this.#bridge, this.#session, this.#clock, readChildRunLinks),
+    );
+    this.#links = lease.read;
+    const retireHelpers = lease.read.onChange(() => {
+      const state = lease.read.state;
+      if (state.kind === "loaded") this.#updateHelpers(state.value.children);
+    });
+    lease.read.start();
+    this.#views = new WeakMap();
+    const stop = followRunningCommands(this.#bridge, this.#sessionId, (frame) => {
+      if (frame.kind === "output") {
+        this.#entries.get(frame.commandId)?.tail.append(frame.data);
+        return;
+      }
+      const next = new Map<CommandId, CommandEntry>();
+      for (const command of frame.kind === "commands" ? frame.commands : []) {
+        const held = this.#entries.get(command.commandId);
+        if (
+          held === undefined ||
+          held.command.runId !== command.runId ||
+          held.command.startedAt !== command.startedAt
+        ) {
+          next.set(command.commandId, { command, tail: new CommandTail() });
+          continue;
+        }
+        held.command = command;
+        if (!command.waitingInForeground) {
+          this.#attempts.supersede(held, MOVE);
+          if (held.failure?.action === MOVE) delete held.failure;
+        }
+        next.set(command.commandId, held);
+      }
+      this.#entries = next;
+      this.#publish();
+    });
+    return () => {
+      stop();
+      retireHelpers();
+      lease.release();
+      this.#links = undefined;
+      this.#helpers.clear();
+      this.#entries.clear();
+      this.#attempts.supersedeAll();
+      this.#views = new WeakMap();
+    };
+  }
+
+  #moveHelper(childRunId: string, target: HelperTarget, source: object): void {
+    const state = this.#links?.state;
+    if (state?.kind !== "loaded") return;
+    const child = state.value.children.find((link) => link.childRunId === childRunId);
+    if (!isForegroundHelper(child, target)) return;
+    const held = this.#helpers.get(childRunId);
+    if (held && held.failure === undefined) return;
+    const move: HelperMove = { target };
+    this.#helpers.set(childRunId, move);
+    if (held) this.#publish();
+    void this.#move(target).then((reply) => {
+      if (this.#helpers.get(childRunId) !== move) return;
+      if (reply.status === "served" || momentPassed(reply.refusal.code)) {
+        // A helper can start a fresh wait before the tree reports its previous move.
+        this.#helpers.delete(childRunId);
+        return;
+      }
+      move.failure = { source, action: MOVE, words: refusedActWords(MOVE, reply.refusal) };
+      this.#publish();
+    });
+  }
+
+  #updateHelpers(children: readonly ChildRunLink[]): void {
+    if (!this.#helpers.size) return;
+    const live = new Map<string, ChildRunLink>(children.map((child) => [child.childRunId, child]));
+    let changed = false;
+    for (const [id, move] of this.#helpers) {
+      if (!isForegroundHelper(live.get(id), move.target)) {
+        this.#helpers.delete(id);
+        changed ||= move.failure !== undefined;
+      }
+    }
+    if (changed) this.#publish();
+  }
+
+  #move(target: AgentCommandBackgroundTarget): Promise<DaemonReply<unknown>> {
+    return callDaemon(this.#bridge, "agent.command.background", {
+      sessionId: this.#sessionId,
+      target,
+    });
+  }
+
+  #publish(): void {
+    this.#views = new WeakMap();
+    this.#changes.emit();
+  }
+
+  #row(entry: CommandEntry, source: object): LiveCommand {
+    const { command, tail } = entry;
+    const { commandId } = command;
+    const target = { sessionId: this.#sessionId, commandId };
+    const perform = (action: string, send: () => Promise<DaemonReply<unknown>>): void => {
+      if (this.#entries.get(commandId) !== entry) return;
+      const move = action === MOVE ? this.#attempts.claim(entry, MOVE) : undefined;
+      if (action === MOVE && (!move || !entry.command.canMoveToBackground)) {
+        move?.release();
+        return;
+      }
+      const latest = this.#attempts.supersedeAndClaim(entry, "latest");
+      if (entry.failure !== undefined) {
+        delete entry.failure;
+        this.#publish();
+      }
+      void send().then((reply) => {
+        // A positive receipt holds off repeated presses until the row moves or ends.
+        if (reply.status === "refused") {
+          if (
+            !momentPassed(reply.refusal.code) &&
+            latest.isCurrent &&
+            (!move || move.isCurrent) &&
+            this.#entries.get(commandId) === entry
+          ) {
+            entry.failure = { action, source, words: refusedActWords(action, reply.refusal) };
+            this.#publish();
+          }
+          move?.release();
+        }
+        latest.release();
+      });
+    };
+    return {
+      command,
+      tail,
+      failure: entry.failure?.words,
+      stop: () => perform("stop", () => callDaemon(this.#bridge, "agent.command.stop", target)),
+      move: () => perform(MOVE, () => this.#move({ kind: "command", commandId })),
+      write: (input) =>
+        perform("send input", () =>
+          callDaemon(this.#bridge, "agent.command.write", { ...target, ...input }),
+        ),
+    };
+  }
+}
+
+function momentPassed(code: string): boolean {
+  return code === "agent.command.notInForeground" || code === "agent.childRun.notFound";
+}
+
+function isForegroundHelper(child: ChildRunLink | undefined, target: HelperTarget): boolean {
+  return (
+    child?.kind === "providerChild" &&
+    child.childHandle === target.childHandle &&
+    child.runId === target.runId &&
+    !child.isInBackground &&
+    !isRunSettled(child.state)
   );
 }

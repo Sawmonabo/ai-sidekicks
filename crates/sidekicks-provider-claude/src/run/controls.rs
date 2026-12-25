@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use futures::future::try_join_all;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -26,7 +27,7 @@ use sidekicks_provider::lenient_object;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
 use sidekicks_provider::port::running_command_publisher::{
-    CommandStopCause, RunningCommandParams, StopCommandParams,
+    CommandStopCause, RunningCommandStart, StopCommandParams,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -43,13 +44,12 @@ use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::intervention::{
-    ClaudeInterventions, background_claude_task, interrupt_claude_turn,
-    request_claude_background_task, stop_on_cut_write,
+    ClaudeInterventions, interrupt_claude_turn, request_claude_background_task, stop_on_cut_write,
 };
 use crate::run::routes::{ClaudeRunRoute, ClaudeTurnOpener};
 use crate::run::start::{ClaudeRunStart, claude_attachment_failure, claude_session_unavailable};
 use crate::session::errors::{
-    ClaudeSessionError, ClaudeSessionUnavailableReason, is_unavailable_for,
+    ClaudeSessionError, ClaudeSessionUnavailableReason, ClaudeUnansweredCause, is_unavailable_for,
     record_unheard_claude_failure,
 };
 use crate::session::establishment::resume::ClaudeContinuedTurn;
@@ -118,6 +118,25 @@ pub(crate) struct ClaudeRunControls {
 }
 
 lenient_object!(CancelAsyncMessageReply);
+
+// An event for the original task can confirm a move independently of a missing receipt.
+// A refusal, explicit negative result or failed write still reaches the caller.
+fn confirmed_move(
+    receipt: Result<bool, ClaudeSessionError>,
+    has_backgrounded: impl FnOnce() -> bool,
+) -> Result<bool, DriverError> {
+    if matches!(
+        receipt,
+        Err(ClaudeSessionError::Unanswered {
+            cause: ClaudeUnansweredCause::MalformedReply | ClaudeUnansweredCause::Deadline,
+            ..
+        })
+    ) && has_backgrounded()
+    {
+        return Ok(true);
+    }
+    receipt.map_err(DriverError::from)
+}
 
 /// Takes back `message_uuid`, a message written onto `live`'s process that Claude Code has not
 /// read yet; answers whether it was taken back, `false` once Claude Code had read it. Fails as the
@@ -547,7 +566,7 @@ impl ClaudeRunControls {
         };
         let apart = self
             .command_channels
-            .apart_command(command.session_id, task_id);
+            .apart_command(command.session_id, task_id, |_| true);
         let told = if let Some(apart) = apart {
             if let Err(error) = apart.process.send_control_request(stop()).await {
                 stop_on_cut_write(&*apart.process, &error).await;
@@ -584,53 +603,82 @@ impl ClaudeRunControls {
         Ok(parties)
     }
 
-    /// Moves a running command to the background through the tool call that started it, on the
-    /// process that runs it, and answers whether it moved: `false` for a command whose call
-    /// Claude Code never named. Fails as `background_task` fails.
+    /// Move a foreground command through the process running its tool call. A provider task
+    /// update can confirm a missing receipt only while that exact command is still running.
     pub(crate) async fn move_command_to_background(
         &self,
-        params: &RunningCommandParams,
+        params: &RunningCommandStart,
     ) -> Result<bool, DriverError> {
         let task_id = params.command_id.as_str();
-        if let Some(apart) = self
-            .command_channels
-            .apart_command(params.session_id, task_id)
-        {
-            let Some(tool_use_id) = apart.command.tool_use_id else {
-                return Ok(false);
-            };
-            return Ok(request_claude_background_task(&*apart.process, &tool_use_id).await?);
-        }
-        let tool_use_id = self
-            .start
-            .streams
-            .get(params.session_id)
-            .and_then(|stream| stream.held_command(task_id))
-            .and_then(|held| held.tool_use_id);
-        let Some(tool_use_id) = tool_use_id else {
+        let matches_start =
+            |held: &ClaudeHeldCommand| RunningCommandStart::from(&held.start) == *params;
+        let target = || {
+            if let Some(apart) =
+                self.command_channels
+                    .apart_command(params.session_id, task_id, matches_start)
+            {
+                return Some((apart.process, apart.command));
+            }
+            let live = self.start.slots.live_session(params.session_id)?;
+            let held = self
+                .start
+                .streams
+                .get(params.session_id)?
+                .held_command(task_id)
+                .filter(matches_start)?;
+            self.start
+                .is_live(&live)
+                .then(|| (Arc::clone(&live.channel), held))
+        };
+        let Some((process, command)) = target() else {
             return Ok(false);
         };
-        Ok(self
-            .background_task(params.session_id, &tool_use_id)
-            .await?)
+        let Some(call) = command.start.tool_call_id.as_ref() else {
+            return Ok(false);
+        };
+        if !command.start.can_move_to_background {
+            return Ok(false);
+        }
+        let moved = request_claude_background_task(&*process, call.as_str()).await;
+        confirmed_move(moved, || {
+            target().is_some_and(|(current, held)| {
+                Arc::ptr_eq(&process, &current) && command.moved(&held)
+            })
+        })
     }
 
     /// Moves a helper a thread of the session waits on to the background through the tool call that
     /// started it, and answers whether it moved: `false` for a helper no thread waits on, already
-    /// in the background or finished. Fails as `background_task` fails.
+    /// in the background or finished. A replacement helper cannot receive the original request.
     pub(crate) async fn move_helper_to_background(
         &self,
         params: &HelperBackgroundParams,
     ) -> Result<bool, DriverError> {
-        let Some(tool_use_id) = self
-            .interventions
-            .awaited_helper_call(params.session_id, params.subagent_id.as_str())
-        else {
+        let session = params.session_id;
+        let helper = params.subagent_id.as_str();
+        let live = self.start.live_session(session)?;
+        let routes = &self.start.routes;
+        let Some((child_run, route)) = routes.child_route_for(session, helper) else {
             return Ok(false);
         };
-        Ok(self
-            .background_task(params.session_id, &tool_use_id)
-            .await?)
+        if route.is_refused || route.parent_run_id != params.run_id {
+            return Ok(false);
+        }
+        let Some(tool_use_id) = self.interventions.awaited_helper_call(session, helper) else {
+            return Ok(false);
+        };
+        let Some((current_run, current)) = routes.child_route_for(session, helper) else {
+            return Ok(false);
+        };
+        if !self.start.is_live(&live)
+            || current_run != child_run
+            || current.parent_run_id != params.run_id
+            || !Arc::ptr_eq(&current.backgrounded, &route.backgrounded)
+        {
+            return Ok(false);
+        }
+        let moved = request_claude_background_task(&*live.channel, &tool_use_id).await;
+        confirmed_move(moved, || route.backgrounded.get().is_some())
     }
 
     // Tells the run that started the stopped `command` that the person stopped it, in the daemon's
@@ -698,18 +746,6 @@ impl ClaudeRunControls {
         }
     }
 
-    /// Moves the foreground work one tool call started (a command, a helper) to the background
-    /// and answers whether any moved: `false` when the call matched no foreground work. Fails
-    /// `NoLiveSession` and as the request fails, refused where background tasks are turned off.
-    pub(crate) async fn background_task(
-        &self,
-        session_id: SessionId,
-        tool_use_id: &str,
-    ) -> Result<bool, ClaudeSessionError> {
-        let live = self.start.live_session(session_id)?;
-        background_claude_task(&live, tool_use_id).await
-    }
-
     /// Writes one message for `run_id`, a steer into its running turn or not, recorded before the
     /// write since Claude Code may report it taken first; a write that never left is dropped again,
     /// a run carried over for it let go, and fails `provider.unavailable`, and one that may have
@@ -752,11 +788,11 @@ impl ClaudeDriver {
     /// The command channel follows its binding, independent of the lead's live process.
     pub(crate) fn command_parts(
         &self,
-        command: &RunningCommandParams,
+        session_id: SessionId,
+        binding_id: &RuntimeBindingId,
     ) -> Result<Arc<crate::lifecycle::ClaudeSessionParts>, DriverError> {
-        let session_id = command.session_id;
         self.agents
-            .for_binding(&command.binding_id)
+            .for_binding(binding_id)
             .or_else(|| self.composed_parts().cloned())
             .ok_or_else(|| {
                 claude_session_unavailable(

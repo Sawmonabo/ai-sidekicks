@@ -20,8 +20,8 @@ import { isRunSettled } from "#renderer/lib/run-state.js";
 export interface LeadForeground {
   /** The session's running commands. */
   readonly commands: readonly RunningCommand[];
-  /** The session's agent tree. */
-  readonly children: readonly ChildRunLink[];
+  /** An empty tree confirms no child runs. A failed or pending read leaves ownership unknown. */
+  readonly children: readonly ChildRunLink[] | undefined;
   /** Whether the lead's provider reports that it moves a helper of its own. */
   readonly canMoveHelpers: boolean;
 }
@@ -89,12 +89,12 @@ type HelperLink = Extract<ChildRunLink, { kind: "providerChild" }>;
 /**
  * The lead's movable commands, then its own helpers still live and not in the background. A
  * command or helper inside a child run is that child's, and a helper under another helper is
- * waited on by that helper, so none of them holds the lead's turn. Until the tree is read no run
- * is known to be a child's, so every movable command counts as the lead's.
+ * waited on by that helper. Wait for the tree before attributing any command to the lead.
  */
 function findForegroundTargets(
   foreground: LeadForeground,
 ): readonly AgentCommandBackgroundTarget[] {
+  if (foreground.children === undefined) return [];
   const childRunIds = new Set(foreground.children.map((link) => link.childRunId));
   const commands = foreground.commands
     .filter((command) => command.canMoveToBackground && !childRunIds.has(command.runId))

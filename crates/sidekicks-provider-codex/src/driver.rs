@@ -93,7 +93,7 @@ use sidekicks_provider::driver::session_messages::{
 };
 use sidekicks_provider::driver::task_list::{TaskListChange, ToolCallRecord};
 use sidekicks_provider::port::running_command_publisher::{
-    RunningCommandParams, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
+    RunningCommandStart, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
 };
 use sidekicks_provider::port::session_inbox_address::SessionInboxProvider;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
@@ -620,7 +620,7 @@ impl ProviderDriver for CodexDriver {
 
     fn move_command_to_background(
         &self,
-        params: RunningCommandParams,
+        params: RunningCommandStart,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
         std::future::ready(Err(command_act_unsupported(&params.command_id).into())).boxed()
     }

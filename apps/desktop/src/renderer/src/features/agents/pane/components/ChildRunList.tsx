@@ -38,7 +38,6 @@ export function ChildRunList(props: {
   readonly onToggle?: (key: string) => void;
 }): React.JSX.Element {
   const { rows, folded, onToggle, sessionStore } = props;
-  const failures = useContext(RunningCommandsContext)?.helperFailures;
   const members = useMemo(
     () =>
       folded === undefined ? new Set(rows.map((row) => linkMemberKeyOf(row.link))) : undefined,
@@ -65,12 +64,19 @@ export function ChildRunList(props: {
               ? undefined
               : props.stopFailures?.get(linkMemberKeyOf(row.link))
           }
-          backgroundFailure={failures?.get(row.link.childRunId)}
           isDispatcherMissing={members !== undefined && isDispatcherMissing(row, members)}
           nowEpochMilliseconds={now}
         />
       ))}
     </ul>
+  );
+}
+
+/** The same refused move on the dispatch row and the selected Sidekick's details. */
+export function HelperMoveFailure({ child }: { readonly child: ChildRunLink }): React.ReactNode {
+  const failure = useContext(RunningCommandsContext)?.helperFailure(child);
+  return failure === undefined ? null : (
+    <span className="meridian-child-runs__failed">{failure}</span>
   );
 }
 
@@ -128,7 +134,6 @@ function visibleRows(
  * under them; a failed child's reason; and its figures. A press opens its view where available.
  */
 function ChildRunRow(props: {
-  readonly backgroundFailure: string | undefined;
   readonly onToggle: (() => void) | undefined;
   readonly preview: string | undefined;
   readonly row: ChildRunTreeRow;
@@ -257,9 +262,7 @@ function ChildRunRow(props: {
         {props.stopFailure === undefined ? null : (
           <span className="meridian-child-runs__failed">{`Couldn't stop · ${props.stopFailure}`}</span>
         )}
-        {props.backgroundFailure === undefined ? null : (
-          <span className="meridian-child-runs__failed">{props.backgroundFailure}</span>
-        )}
+        <HelperMoveFailure child={link} />
         <span className="meridian-child-runs__foot">
           {[
             `${formatCompactCount(head.toolCount, clockLocale)} ${head.toolCount === 1 ? "tool" : "tools"}`,

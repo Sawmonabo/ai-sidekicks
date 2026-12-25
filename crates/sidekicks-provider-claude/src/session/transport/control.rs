@@ -207,8 +207,8 @@ pub(crate) enum ClaudeControlRequest {
     NegativeControl {},
 }
 
-/// One in-process tool server's settings in `initialize`. It carries no `disableAutoBackground`,
-/// so a call held past two minutes moves to Claude Code's background.
+/// One in-process tool server's settings in `initialize`. Claude Code decides which calls
+/// qualify for automatic backgrounding under the user's settings and policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ClaudeSdkMcpServerConfig {
     /// How long one call may run, in milliseconds.
@@ -436,8 +436,8 @@ pub(crate) struct ClaudeInterruptReceipt {
     pub(crate) cancelled: Option<LenientList<String>>,
 }
 
-/// A `background_tasks` answer: whether any work moved.
-#[derive(Debug, Default, Deserialize)]
+/// A `background_tasks` answer. Only an explicit boolean confirms the result.
+#[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeBackgroundTasksReply {
     /// Whether work moved; absent from a build that does not say.
     #[serde(default, deserialize_with = "read_lenient")]

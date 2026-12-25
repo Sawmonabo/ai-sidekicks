@@ -124,10 +124,14 @@ pub struct StopCommandParams {
     pub cause: CommandStopCause,
 }
 
-/// A running command as a reader of the set sees it: its id, the run and tool call that started
-/// it, and when it started.
+/// The identity of one running command. A move must still address this start on its original
+/// binding, even when another run now owns the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningCommandStart {
+    /// The session.
+    pub session_id: SessionId,
+    /// The runtime binding of the run that started it.
+    pub binding_id: RuntimeBindingId,
     /// The provider's own id for the command.
     pub command_id: CommandId,
     /// The run that started it.
@@ -136,6 +140,19 @@ pub struct RunningCommandStart {
     pub tool_call_id: Option<ToolCallId>,
     /// When it started.
     pub started_at: WireInstant,
+}
+
+impl From<&CommandStart> for RunningCommandStart {
+    fn from(start: &CommandStart) -> Self {
+        Self {
+            session_id: start.session_id,
+            binding_id: start.binding_id.clone(),
+            command_id: start.command_id.clone(),
+            run_id: start.run_id,
+            tool_call_id: start.tool_call_id.clone(),
+            started_at: start.started_at.clone(),
+        }
+    }
 }
 
 /// Params of the person's write to a running command: the command, the typed text and whether the

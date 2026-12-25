@@ -181,11 +181,13 @@ pub(crate) struct ClaudeControlResponse {
     pub(crate) outcome: ClaudeControlOutcome,
 }
 
-/// A control request's answer: success with its payload, or Claude Code's refusal in its words.
+/// A control request's answer. A malformed reply proves neither success nor refusal.
 #[derive(Debug)]
 pub(crate) enum ClaudeControlOutcome {
     /// The request was carried out.
     Success(ClaudeControlAnswer),
+    /// The response names our request but does not report a recognized outcome.
+    Malformed,
     /// Claude Code refused it; a consumer classifies the refusal by the request's subtype and
     /// never by these words.
     Refused {
@@ -237,8 +239,8 @@ struct ControlResponseBody {
     request_id: Option<String>,
     #[serde(default)]
     response: Option<Box<RawValue>>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    error: Option<String>,
+    #[serde(default)]
+    error: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "read_lenient")]
     pending_user_dialog_requests: Option<LenientList<PendingRequest>>,
 }
@@ -341,12 +343,13 @@ impl ClaudeControlFrameReader {
             self.report_malformed("control_response");
             return None;
         };
-        let outcome = if body.subtype.as_deref() == Some("error") {
-            ClaudeControlOutcome::Refused {
-                error: body.error.unwrap_or_default(),
-            }
-        } else {
-            ClaudeControlOutcome::Success(ClaudeControlAnswer {
+        // An error of the wrong type must not disappear from a contradictory success.
+        let error = body
+            .error
+            .map(|raw| serde_json::from_str::<String>(raw.get()));
+        let outcome = match (body.subtype.as_deref(), error) {
+            (Some("error"), Some(Ok(error))) => ClaudeControlOutcome::Refused { error },
+            (Some("success"), None) => ClaudeControlOutcome::Success(ClaudeControlAnswer {
                 response: body.response,
                 pending_user_dialog_requests: body.pending_user_dialog_requests.map(|pending| {
                     pending
@@ -355,7 +358,15 @@ impl ClaudeControlFrameReader {
                         .filter_map(|entry| entry.request_id)
                         .collect()
                 }),
-            })
+            }),
+            _ => {
+                emit_driver_diagnostic(&self.record(
+                    DriverDiagnosticKind::ControlFrameMalformed,
+                    "control_response".to_owned(),
+                    "a control response did not identify a valid outcome",
+                ));
+                ClaudeControlOutcome::Malformed
+            }
         };
         Some(ClaudeControlResponse {
             request_id,
@@ -410,8 +421,8 @@ fn read_body<Body: Lenient>(
     read_object::<Body>(request.get()).map(arm)
 }
 
-// `text`, provider JSON, read as `Shape` when it is an object; `None` for anything else.
-fn read_object<Shape: Lenient>(text: &str) -> Option<Shape> {
+/// Reads exactly one provider object, excluding positional arrays accepted by serde structs.
+pub(crate) fn read_object<Shape: Lenient>(text: &str) -> Option<Shape> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     Shape::read(&mut deserializer)
         .ok()

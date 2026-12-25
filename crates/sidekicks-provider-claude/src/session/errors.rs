@@ -81,6 +81,8 @@ pub(crate) enum ClaudeSessionSlotState {
 pub(crate) enum ClaudeUnansweredCause {
     /// Its deadline passed.
     Deadline,
+    /// A reply arrived without a usable outcome.
+    MalformedReply,
     /// The process exited.
     ProcessExited,
     /// Its write failed after some bytes, so the process may have read it whole.
@@ -239,7 +241,8 @@ impl From<ClaudeSessionError> for DriverError {
     /// answer is `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable`
     /// otherwise; a refused `cancel_async_message`, `mcp_set_servers` or `rewind_conversation`
     /// means the build lacks it, answered `provider.capability.unsupported` on the steer,
-    /// tool-server or rollback flag with Claude Code's words; a model refused at the start answers
+    /// tool-server or rollback flag with Claude Code's words. A refused background request keeps
+    /// its provider reason under `provider.unavailable`. A model refused at the start answers
     /// `agent.providerAxisInvalid` naming the agent and the model; every other refusal and a held
     /// slot are internal failures, a refusal carrying Claude Code's words as
     /// [`ProviderFailureWords`].
@@ -268,6 +271,10 @@ impl From<ClaudeSessionError> for DriverError {
                         "The Claude Code process did not answer in time",
                         RefusalCode::ProviderTimeout,
                     ),
+                    ClaudeUnansweredCause::MalformedReply => (
+                        "Claude Code did not confirm the result",
+                        RefusalCode::ProviderUnavailable,
+                    ),
                     ClaudeUnansweredCause::ProcessExited | ClaudeUnansweredCause::WriteCut => (
                         "The Claude Code process ended before it answered",
                         RefusalCode::ProviderUnavailable,
@@ -282,7 +289,15 @@ impl From<ClaudeSessionError> for DriverError {
                 provider_error,
             } => {
                 let words = provider_error.clone();
-                if let Some(flag) = missing_capability(*subtype) {
+                if *subtype == ClaudeControlSubtype::BackgroundTasks {
+                    Self::from(provider_failure_refusal(
+                        &provider,
+                        "Claude Code refused the move to the background",
+                        RefusalCode::ProviderUnavailable,
+                        Some(&words),
+                        error,
+                    ))
+                } else if let Some(flag) = missing_capability(*subtype) {
                     let detail = read_provider_words(&words);
                     Self::from(
                         provider_capability_refused(&provider, flag, detail.as_ref())

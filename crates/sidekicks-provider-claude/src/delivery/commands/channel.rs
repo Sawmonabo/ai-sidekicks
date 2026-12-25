@@ -1,6 +1,6 @@
 //! Command wrapper and askpass channels opened for a session or one of its reviews.
 
-use super::ClaudeApartCommand;
+use super::{ClaudeApartCommand, ClaudeHeldCommand};
 use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::run::routes::ClaudeBoundRun;
 use sidekicks_contracts::session::id::SessionId;
@@ -153,12 +153,13 @@ impl ClaudeCommandChannels {
         Ok(opened)
     }
 
-    /// The running command `task_id` of a process of `session_id` apart from its own, with the
-    /// process it runs in; `None` where no such process runs it.
+    /// The requested command and its process. Concurrent reviews can use the same task id,
+    /// so match the start before choosing a process.
     pub(crate) fn apart_command(
         &self,
         session_id: SessionId,
         task_id: &str,
+        matches_start: impl Fn(&ClaudeHeldCommand) -> bool,
     ) -> Option<ClaudeApartCommand> {
         let channels: Vec<_> = lock(&self.apart)
             .get(&session_id)?
@@ -168,7 +169,8 @@ impl ClaudeCommandChannels {
         channels
             .iter()
             .filter_map(|channel| channel.apart_run.as_ref())
-            .find_map(|apart_run| apart_run.held_command(task_id))
+            .filter_map(|apart_run| apart_run.held_command(task_id))
+            .find(|held| matches_start(&held.command))
     }
 
     // A channel for a process of `session_id`, reading its task frames onto `apart_run` where it
