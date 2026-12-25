@@ -1,10 +1,12 @@
 //! File-trigger attribution over just the running commands and the last second of captured writes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -15,6 +17,7 @@ use sidekicks_store::database::statement::json_list_value;
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::turn_snapshot::command_capture::TreeChange;
+use sidekicks_workspace::trust_envelope::{checkout_path, is_contained_at};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -56,11 +59,13 @@ struct Command {
 
 enum Source {
     Edit,
-    Process { checkout: Option<PathBuf> },
+    Process {
+        checkout: Option<(Option<Place>, PathBuf)>,
+    },
 }
 
 enum Comparison {
-    Changed(HashSet<PathBuf>),
+    Changed(HashSet<OsString>),
     Unrun,
     Uncovered,
 }
@@ -99,8 +104,13 @@ impl WorkflowFileWrites {
     }
 
     /// Opens the window for a command of an agent or one of its children.
-    pub fn agent_command(&self, run_id: RunId, checkout: PathBuf) -> CommandWrites {
-        self.begin(run_id.to_string(), Some(checkout))
+    pub fn agent_command(
+        &self,
+        run_id: RunId,
+        place: Option<Place>,
+        checkout: PathBuf,
+    ) -> CommandWrites {
+        self.begin(run_id.to_string(), Some((place, checkout)))
     }
 
     /// Registers a write made directly by the step.
@@ -109,7 +119,8 @@ impl WorkflowFileWrites {
     }
 
     fn record(&self, writer: String, path: PathBuf) {
-        let (_, changed) = watch::channel(Some(Comparison::Changed(HashSet::from([path]))));
+        let paths = HashSet::from([path.into_os_string()]);
+        let (_, changed) = watch::channel(Some(Comparison::Changed(paths)));
         self.remember(Arc::new(Command {
             writer,
             source: Source::Edit,
@@ -118,11 +129,15 @@ impl WorkflowFileWrites {
     }
 
     /// Opens a window for a daemon-launched process or a tool call.
-    pub fn step_process(&self, run_id: WorkflowRunId, checkout: Option<PathBuf>) -> CommandWrites {
+    pub fn step_process(
+        &self,
+        run_id: WorkflowRunId,
+        checkout: Option<(Option<Place>, PathBuf)>,
+    ) -> CommandWrites {
         self.begin(run_id.to_string(), checkout)
     }
 
-    fn begin(&self, writer: String, checkout: Option<PathBuf>) -> CommandWrites {
+    fn begin(&self, writer: String, checkout: Option<(Option<Place>, PathBuf)>) -> CommandWrites {
         let (changed, receiver) = watch::channel(None);
         let command = Arc::new(Command {
             writer,
@@ -191,24 +206,27 @@ impl CommandWrites {
     /// Releases in-checkout events with the paths in the two-tree comparison.
     pub async fn finish(
         &self,
-        root: &Path,
         changes: &[TreeChange],
         node: Option<&WorkflowNodeId>,
     ) -> Result<(), PortError> {
+        let Source::Process {
+            checkout: Some((place, root)),
+        } = &self.command.source
+        else {
+            return Err("The command's checkout is unavailable.".into());
+        };
         let paths = changes
             .iter()
             .map(|change| {
-                let path = match change {
-                    TreeChange::Added { path, .. }
-                    | TreeChange::Deleted { path, .. }
-                    | TreeChange::Modified { path, .. }
-                    | TreeChange::TypeChanged { path, .. } => path,
-                };
-                root.join(path)
+                checkout_path(place.as_ref(), root, change.path())
+                    .ok_or("The command's changed file name is unreadable.")
             })
-            .collect::<Vec<_>>();
-        self.changed
-            .send_replace(Some(Comparison::Changed(paths.iter().cloned().collect())));
+            .collect::<Result<Vec<_>, _>>()?;
+        let names = paths
+            .iter()
+            .map(|path| path.as_os_str().to_owned())
+            .collect();
+        self.changed.send_replace(Some(Comparison::Changed(names)));
         // Start the one-second interval at capture, before persisting marks or repacking.
         self.writes.remember(Arc::clone(&self.command));
         self.writes.save(&self.command.writer, node, &paths).await
@@ -232,12 +250,14 @@ impl Command {
             return Some(false);
         }
         if let Source::Process { checkout } = &self.source
-            && checkout.as_ref().is_none_or(|root| !path.starts_with(root))
+            && checkout
+                .as_ref()
+                .is_none_or(|(place, root)| !is_contained_at(place.as_ref(), path, root))
         {
             return Some(true);
         }
         changed.as_ref().map(|comparison| match comparison {
-            Comparison::Changed(paths) => paths.contains(path),
+            Comparison::Changed(paths) => paths.contains(path.as_os_str()),
             Comparison::Uncovered => true,
             Comparison::Unrun => false,
         })

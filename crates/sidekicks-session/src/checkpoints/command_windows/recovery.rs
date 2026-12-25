@@ -102,33 +102,31 @@ impl CommandWindows {
                 place,
                 Inspection {
                     source: checkout.source,
+                    before: compared.before.clone(),
+                    evidence: compared.evidence,
                     linked: Vec::new(),
-                    absent_before: HashSet::new(),
+                    first: HashMap::new(),
+                    absent_before: Vec::new(),
+                    turn_exclusions: compared.excluded,
+                    digests: recorder
+                        .after_digests(place, &compared.objects, &compared.changes)
+                        .await?,
                     changes: compared.changes,
-                    after_left_out: Vec::new(),
-                    recorded: HashSet::new(),
+                    large: Vec::new(),
+                    unread: Vec::new(),
                 },
             )
             .await?;
-        let mut reading = report.reading;
+        let reading = report.reading;
         plan.after_images = report.after_images;
-        if !reading.unnamable.is_empty() {
+        if reading.has_unverified_paths {
             return Err(PutBackError::Checkout(std::io::Error::other(
-                "The turn contains a path this machine cannot name",
+                "Some file changes in this turn could not be verified.",
             )));
         }
-        for version in &mut reading.versions {
-            let path = Path::new(version.path.as_str());
-            if compared.branch_moved {
-                plan.branch_moved.insert(version.path.clone());
-            }
-            if let Ok(relative) = path.strip_prefix(&compared.root)
-                && relative
-                    .ancestors()
-                    .any(|part| compared.excluded.contains(part))
-            {
-                version.content = super::versions::PlannedContent::NotKept(NotKeptReason::TooLarge);
-            }
+        if compared.branch_moved {
+            plan.branch_moved
+                .extend(reading.versions.iter().map(|version| version.path.clone()));
         }
         let kept = recorder
             .keep_before_images(
@@ -144,7 +142,7 @@ impl CommandWindows {
         let counts = HashMap::new();
         let mut paths = Vec::new();
         for (index, planned) in reading.versions.into_iter().enumerate() {
-            let content = kept_content(&planned.content, &kept, &counts);
+            let content = kept_content(&planned, &compared.before, &kept, &counts);
             if matches!(
                 content,
                 CheckpointVersionContent::NotKept {

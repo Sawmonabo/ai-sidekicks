@@ -58,7 +58,6 @@ use sidekicks_workspace::git::turn_snapshot::service::run_refs::RunDiffError;
 use sidekicks_workspace::working_folder::{
     SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
 };
-use sidekicks_workspace::wsl;
 
 /// The recorded branch, newest checkpoint by path, run's owning session and pinned definition.
 pub(crate) const GIT_DIFF_STATEMENT_CAPACITY: usize = 4;
@@ -467,21 +466,15 @@ impl Review {
                   ORDER BY v.recorded_at DESC,checkpoint.message_sequence DESC LIMIT 1",
                 )?;
                 let mut files = Vec::with_capacity(patches.len());
-                let guest = wsl::distribution_place(project.place.as_ref()).is_some();
                 for file in patches {
                     // The checkpoint key uses the separators of the checkout's own system.
-                    let path = if guest {
-                        Some(wsl::join(project.place.as_ref(), &project.root, &file.path))
-                    } else {
-                        checkout_path(&project.root, Path::new(&file.path))
-                            .map(|path| PathBuf::from(path.as_str()))
-                    };
+                    let path =
+                        checkout_path(project.place.as_ref(), &project.root, Path::new(&file.path));
                     let turn = if let Some(path) = path {
                         newest
-                            .query_row(
-                                params![session_id.text().as_str(), path.to_string_lossy()],
-                                |row| unsigned_integer_column(row, 0),
-                            )
+                            .query_row(params![session_id.text().as_str(), path.as_str()], |row| {
+                                unsigned_integer_column(row, 0)
+                            })
                             .optional()?
                     } else {
                         None
@@ -575,12 +568,12 @@ impl Review {
             .patches
             .into_iter()
             .map(|file| {
-                let path = wsl::join(
+                let path = sidekicks_workspace::trust_envelope::checkout_path(
                     checkout.place.as_ref(),
                     &checkout.source.checkout_root,
-                    &file.path,
+                    Path::new(&file.path),
                 );
-                let step = steps.remove(&path);
+                let step = path.and_then(|path| steps.remove(path.as_os_str()));
                 file.into_file(None, step)
             })
             .collect::<Result<_, _>>()?;

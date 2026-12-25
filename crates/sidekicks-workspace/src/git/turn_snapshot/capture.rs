@@ -115,8 +115,8 @@ pub struct CheckoutCaptureInput {
 pub struct LargeFile {
     /// The file's path within the checkout, as git listed it.
     pub path: PathBuf,
-    /// Its size in bytes when the capture read it.
-    pub size: u64,
+    /// Size and identity when the capture left the file out of the tree.
+    pub facts: sidekicks_platforms::FileFacts,
 }
 
 /// A listed path whose size could not be read, so the capture left it out rather than hash a file
@@ -138,9 +138,11 @@ pub(crate) struct SizePartition {
     pub(crate) staged_listing: Vec<u8>,
     /// The regular files over [`LARGE_FILE_BYTES`].
     pub(crate) large_files: Vec<LargeFile>,
+    /// Permissions and unfiltered sizes from the same observation.
+    pub(crate) evidence: super::command_capture::evidence::FileEvidence,
     /// The paths whose size could not be read.
     pub(crate) unread_paths: Vec<UnreadPath>,
-    /// The large files' entries as the listing held them, in the order of `large_files`.
+    /// Entries over the size bound in listing order, including those that became unreadable.
     pub(crate) large_entries: Vec<Vec<u8>>,
     /// Every left-out entry's bytes as the listing held them, for the `Left-Out-Paths:` trailer.
     pub(crate) left_out_entries: Vec<Vec<u8>>,

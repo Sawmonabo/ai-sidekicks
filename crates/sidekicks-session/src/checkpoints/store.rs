@@ -33,7 +33,7 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::checkpoints::schema::{
-    CheckpointVersionContent, CheckpointVersionKind, CheckpointVersionLeg, CopyMode, NotKeptReason,
+    CheckpointVersionContent, CheckpointVersionKind, CheckpointVersionLeg, NotKeptReason,
 };
 use crate::checkpoints::store::shadows::ShadowId;
 
@@ -74,12 +74,12 @@ static INSERT_TURN_START_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // The version takes the checkpoint's next sequence, so the order recorded is the order kept.
 const INSERT_VERSION_SQL: &str = "INSERT INTO checkpoint_versions
-  (checkpoint_id, sequence, path, leg, kind, copy_hash, is_executable, permissions,
+  (checkpoint_id, sequence, path, leg, kind, copy_hash, permissions,
    not_kept_reason, parent_real_path, window_id, shadow_id, tool_call_id, line_count)
   VALUES (@checkpointId,
           (SELECT COALESCE(MAX(sequence) + 1, 0) FROM checkpoint_versions
             WHERE checkpoint_id = @checkpointId),
-          @path, @leg, @kind, @copyHash, @isExecutable, @permissions, @notKeptReason,
+          @path, @leg, @kind, @copyHash, @permissions, @notKeptReason,
           @parentRealPath, @windowId, @shadowId, @toolCallId, @lineCount)";
 
 static OPEN_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -167,18 +167,11 @@ macro_rules! reached_order {
     };
 }
 
-const RECORDED_PATHS_SQL: &str =
-    "SELECT DISTINCT path FROM checkpoint_versions WHERE checkpoint_id = @checkpointId";
-
-// One probe of the checkpoint's versions by path, on their index.
-const HOLDS_PATH_SQL: &str = "SELECT EXISTS (SELECT 1 FROM checkpoint_versions
-  WHERE checkpoint_id = @checkpointId AND path = @path)";
-
 // Per path, the earliest version of the checkpoints after the point: the earliest checkpoint, then
 // the earliest sequence in it. Every kind is kept, so a path with no copy is still named.
 const VERSIONS_AFTER_SQL: &str = concat!(
     "SELECT checkpoint_id, sequence, path, leg, kind, copy_hash,
-       not_kept_reason, parent_real_path, window_id, shadow_id, is_executable, permissions,
+       not_kept_reason, parent_real_path, window_id, shadow_id, permissions,
        tool_call_id, line_count
   FROM (SELECT versions.*,
                ROW_NUMBER() OVER (PARTITION BY versions.path
@@ -518,11 +511,7 @@ pub fn insert_version_statement(
     };
     let kind = CheckpointVersionKind::from(&version.content);
     let window_id = version.window_id.as_ref().map(CommandWindowId::text);
-    let (is_executable, permissions) = match copy.map(|(_, mode)| mode) {
-        Some(CopyMode::Executable(is_executable)) => (Some(i64::from(is_executable)), None),
-        Some(CopyMode::Permissions(permissions)) => (None, Some(i64::from(permissions))),
-        None => (None, None),
-    };
+    let permissions = copy.map(|(_, mode)| i64::from(mode));
     WriteStatement {
         sql: Cow::Borrowed(INSERT_VERSION_SQL),
         bindings: StatementBindings::Named(vec![
@@ -536,10 +525,6 @@ pub fn insert_version_statement(
                 SqlValue::from(
                     line_count.map(|lines| i64::try_from(lines).expect("a file fits on disk")),
                 ),
-            ),
-            (
-                Cow::Borrowed("@isExecutable"),
-                SqlValue::from(is_executable),
             ),
             (Cow::Borrowed("@permissions"), SqlValue::from(permissions)),
             nullable_text_binding("@notKeptReason", not_kept_reason),
@@ -738,36 +723,6 @@ pub fn newest_checkpoint(
         .optional()
 }
 
-/// Every path a version of `checkpoint_id` names. Fails as SQLite does, or when a stored path does
-/// not read.
-pub fn recorded_paths(
-    connection: &Connection,
-    checkpoint_id: &SnapshotId,
-) -> rusqlite::Result<HashSet<FilesystemPath>> {
-    connection
-        .prepare_cached(RECORDED_PATHS_SQL)?
-        .query_map(
-            named_params! { "@checkpointId": checkpoint_id.as_str() },
-            |row| text_column(row, 0, FilesystemPath::new),
-        )?
-        .collect()
-}
-
-/// Whether a version of `checkpoint_id` names `path`. Fails as SQLite does.
-pub fn holds_path(
-    connection: &Connection,
-    checkpoint_id: &SnapshotId,
-    path: &FilesystemPath,
-) -> rusqlite::Result<bool> {
-    connection.prepare_cached(HOLDS_PATH_SQL)?.query_row(
-        named_params! {
-            "@checkpointId": checkpoint_id.as_str(),
-            "@path": path.as_str(),
-        },
-        |row| row.get(0),
-    )
-}
-
 /// The hash of every copy a version of `session_id` names, as each copy's file is named. Fails as
 /// SQLite does.
 pub fn copy_hashes(
@@ -862,11 +817,8 @@ fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpointVersion>
             hash: text_column(row, 5, |text| {
                 Sha256Hex::new(text).ok_or(StoredCheckpointMemberInvalid("copy hash"))
             })?,
-            line_count: unsigned_integer_column(row, 13)?,
-            mode: match row.get::<_, Option<bool>>(10)? {
-                Some(is_executable) => CopyMode::Executable(is_executable),
-                None => CopyMode::Permissions(row.get(11)?),
-            },
+            line_count: unsigned_integer_column(row, 12)?,
+            mode: row.get(10)?,
         },
         CheckpointVersionKind::Created => CheckpointVersionContent::Created,
         CheckpointVersionKind::NotKept => CheckpointVersionContent::NotKept {
@@ -874,8 +826,8 @@ fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpointVersion>
         },
         CheckpointVersionKind::Shadow => CheckpointVersionContent::Shadow {
             line_count: row
-                .get::<_, Option<i64>>(13)?
-                .map(|_| unsigned_integer_column(row, 13))
+                .get::<_, Option<i64>>(12)?
+                .map(|_| unsigned_integer_column(row, 12))
                 .transpose()?,
             shadow_id: text_column(row, 9, |text| ShadowId::parse(&text))?,
         },
@@ -889,7 +841,7 @@ fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpointVersion>
             content,
             parent_real_path: text_column(row, 7, FilesystemPath::new)?,
             window_id: optional_text_column(row, 8, |text| CommandWindowId::parse(&text))?,
-            tool_call_id: optional_text_column(row, 12, ToolCallId::new)?,
+            tool_call_id: optional_text_column(row, 11, ToolCallId::new)?,
         },
     })
 }

@@ -37,6 +37,10 @@ const INSERT_CURRENT_SHADOW_SQL: &str = "INSERT INTO checkpoint_shadows
 const RETIRE_CURRENT_SHADOW_SQL: &str = "UPDATE checkpoint_shadows SET is_current = 0
   WHERE session_id = @sessionId AND path = @path AND is_current = 1";
 
+const RETIRE_WINDOW_SHADOWS_SQL: &str = "UPDATE checkpoint_shadows SET is_current = 0
+  WHERE session_id = @sessionId AND is_current = 1
+    AND shadow_id IN (SELECT shadow_id FROM checkpoint_window_shadows WHERE window_id = @windowId)";
+
 /// The condition a shadow row, named `shadows`, meets while it is retired, linked to no window and
 /// named by no version.
 macro_rules! unused_shadow {
@@ -266,6 +270,22 @@ pub fn retire_current_shadow_statement(
     }
 }
 
+/// A failed scan or abandoned window may leave temporary closing clones. Retire only
+/// the linked IDs in this session, preserving any newer shadow of the same path.
+pub(in crate::checkpoints) fn retire_window_shadows_statement(
+    session_id: SessionId,
+    window_id: CommandWindowId,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(RETIRE_WINDOW_SHADOWS_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@windowId", window_id.text().as_str()),
+        ]),
+        expected_row_count: None,
+    }
+}
+
 /// The delete of the row of `shadow_id` while it is retired, linked to no window and named by no
 /// version; refused otherwise, as when the shadow became used since it was read.
 pub fn delete_unused_shadow_statement(shadow_id: ShadowId) -> WriteStatement {
@@ -279,8 +299,8 @@ pub fn delete_unused_shadow_statement(shadow_id: ShadowId) -> WriteStatement {
     }
 }
 
-/// The link of an open window to a shadow its before-capture stood on. Refused by SQLite when the
-/// window or the shadow has no row, or the link is already kept.
+/// Retain an opening shadow or a verified closing clone. SQLite refuses a
+/// missing window or shadow, or an existing link.
 pub fn link_window_shadow_statement(
     window_id: CommandWindowId,
     shadow_id: ShadowId,
@@ -389,7 +409,7 @@ pub(super) fn read_shadow(
         )
 }
 
-/// The shadows `window_id`'s before-capture stood on, current or retired since, by path. Fails as
+/// The shadows retained by `window_id`, current or retired since, by path. Fails as
 /// SQLite does, or when a stored column does not read.
 pub fn window_shadows(
     connection: &Connection,

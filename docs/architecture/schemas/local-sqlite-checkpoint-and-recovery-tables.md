@@ -15,11 +15,17 @@ CREATE TABLE session_checkpoints (
   session_id        TEXT NOT NULL,
   message_sequence  INTEGER NOT NULL CHECK(message_sequence >= 0), -- the prompt's place in the log
   run_id            TEXT NOT NULL,
+  turn_number       INTEGER NOT NULL CHECK(turn_number >= 1),
+  turn_opening_id   TEXT,                      -- queue item when no prompt opened the turn
   epoch             INTEGER NOT NULL CHECK(epoch >= 0),     -- the run's execution epoch
   position          INTEGER NOT NULL CHECK(position >= 0),  -- the prompt's run position
   created_at        TEXT NOT NULL,
   UNIQUE (session_id, message_sequence)
 ) STRICT;
+
+CREATE INDEX idx_session_checkpoints_turn ON session_checkpoints(run_id, turn_number, position);
+CREATE INDEX idx_session_checkpoints_run_position
+  ON session_checkpoints(session_id, run_id, epoch, position);
 
 -- One row per command window: the captures before and after a command the agent ran, and
 -- whether its before-capture was taken before it ran.
@@ -76,16 +82,18 @@ CREATE TABLE checkpoint_uncaptured_turns (
   turn_number    INTEGER NOT NULL CHECK(turn_number >= 1),
   checkpoint_id  TEXT NOT NULL REFERENCES session_checkpoints(checkpoint_id),
   cause          TEXT NOT NULL CHECK(cause IN ('checkoutUnread', 'stepFailed', 'serviceStopped',
-                   'captureUnchecked')),
+                   'captureUnchecked', 'leftBehind')),
   failed_step    TEXT CHECK(failed_step IN ('gitFloor', 'verifyCheckoutRoot', 'openCaptureFolder',
                    'prepareScratchIndex', 'openKeptIndex', 'resolveBase', 'detectSparseRoot',
                    'seedIndex', 'listPaths', 'listIgnoredPaths', 'checkSparseRules',
                    'readPathSizes', 'stagePaths', 'normalizeEmbeddedRepositories',
                    'removeLargePaths', 'writeTree', 'commitTree', 'writeRef', 'diffTrees')),
                                                 -- exactly on a failed step
-  ended_at       TEXT NOT NULL,                 -- when the turn ended
+  left_in        TEXT,                          -- former project root after a move
+  ended_at       TEXT NOT NULL,                 -- when the turn ended or the project moved
   PRIMARY KEY (run_id, turn_number),
-  CHECK((cause = 'stepFailed') = (failed_step IS NOT NULL))
+  CHECK((cause = 'stepFailed') = (failed_step IS NOT NULL)),
+  CHECK((cause = 'leftBehind') = (left_in IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX idx_checkpoint_uncaptured_turns_checkpoint
@@ -110,7 +118,8 @@ CREATE TABLE checkpoint_shadows (
   path             TEXT NOT NULL,               -- the listed path under the checkout's real path
   clone_path       TEXT,                        -- NULL when no clone was kept
   volume_id        TEXT,                        -- set only for a clone outside the capture folder
-  not_kept_reason  TEXT CHECK(not_kept_reason IN ('tooLarge', 'noPlaceOnVolume', 'failed')),
+  not_kept_reason  TEXT CHECK(not_kept_reason IN ('tooLarge', 'noPlaceOnVolume',
+                   'symbolicLink', 'notARegularFile', 'failed')),
   -- The file's facts, all NULL together when the read failed; times in nanoseconds since the epoch.
   identity         TEXT,
   size             INTEGER CHECK(size >= 0),
@@ -131,9 +140,11 @@ CREATE UNIQUE INDEX idx_checkpoint_shadows_current ON checkpoint_shadows(session
   WHERE is_current = 1;
 CREATE INDEX idx_checkpoint_shadows_session ON checkpoint_shadows(session_id);
 
--- The shadows an open window's before-capture stood on.
+-- An open window retains its before-images. A close exchanges those links for the
+-- clones needed to verify large files before undo. Retiring the window
+-- releases those links so the shadow sweep can reclaim unused clones.
 CREATE TABLE checkpoint_window_shadows (
-  window_id  TEXT NOT NULL REFERENCES checkpoint_commands(window_id),
+  window_id  TEXT NOT NULL REFERENCES checkpoint_commands(window_id) ON DELETE CASCADE,
   shadow_id  TEXT NOT NULL REFERENCES checkpoint_shadows(shadow_id),
   PRIMARY KEY (window_id, shadow_id)
 ) STRICT;
@@ -153,31 +164,40 @@ CREATE TABLE checkpoint_volume_folders (
 -- which deletes its row.
 CREATE TABLE checkpoint_owed_folders (
   folder     TEXT PRIMARY KEY,   -- `<user folder>/<session id>`, as the session's row held it
-  volume_id  TEXT NOT NULL
+  volume_id  TEXT NOT NULL,
+  place      TEXT
 ) STRICT;
 
--- One row per change a turn recorded to a path, in the order recorded. Per path an undo puts back
--- the earliest version after its point.
+-- Keep one row per write, even for repeated edits in the same checkpoint. Undo reads
+-- the first original and checks continuity through every subsequent result.
 CREATE TABLE checkpoint_versions (
   checkpoint_id     TEXT NOT NULL REFERENCES session_checkpoints(checkpoint_id),
   sequence          INTEGER NOT NULL CHECK(sequence >= 0), -- its order in the checkpoint
   path              TEXT NOT NULL,
-  leg               TEXT NOT NULL CHECK(leg IN ('edit', 'command')),
+  leg               TEXT NOT NULL CHECK(leg IN ('edit', 'command', 'bringBack')),
   kind              TEXT NOT NULL CHECK(kind IN ('copy', 'created', 'notKept', 'shadow')),
-  copy_hash         TEXT,                       -- the copy's SHA-256, present exactly on a copy
-  mode              INTEGER CHECK(mode BETWEEN 0 AND 4095), -- the file's permission bits, on a copy
-  not_kept_reason   TEXT CHECK(not_kept_reason IN ('tooLarge', 'noPlaceOnVolume', 'failed')),
-  parent_real_path  TEXT NOT NULL,              -- the parent folder's real path when recorded
-  window_id         TEXT REFERENCES checkpoint_commands(window_id), -- NULL on an edit
-  shadow_id         TEXT REFERENCES checkpoint_shadows(shadow_id), -- present exactly on a shadow
+  recorded_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  after_image       TEXT, -- verified outcome or Unverified, NULL without a confirmed result
+  line_count        INTEGER CHECK(line_count >= 0),
+  copy_hash         TEXT, -- the copy's SHA-256
+  permissions       INTEGER CHECK(permissions BETWEEN 0 AND 4095),
+  not_kept_reason   TEXT CHECK(not_kept_reason IN ('tooLarge', 'noPlaceOnVolume',
+                    'symbolicLink', 'notARegularFile', 'failed')),
+  parent_real_path  TEXT NOT NULL,
+  window_id         TEXT REFERENCES checkpoint_commands(window_id),
+  shadow_id         TEXT REFERENCES checkpoint_shadows(shadow_id),
+  tool_call_id      TEXT,
   PRIMARY KEY (checkpoint_id, sequence),
   CHECK((kind = 'copy') = (copy_hash IS NOT NULL)),
-  CHECK((kind = 'copy') = (mode IS NOT NULL)),
+  CHECK(kind = 'shadow' OR (kind = 'copy') = (line_count IS NOT NULL)),
+  CHECK((kind = 'copy') = (permissions IS NOT NULL)),
+  CHECK(window_id IS NULL OR tool_call_id IS NULL),
   CHECK((kind = 'notKept') = (not_kept_reason IS NOT NULL)),
   CHECK((kind = 'shadow') = (shadow_id IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX idx_checkpoint_versions_path ON checkpoint_versions(checkpoint_id, path, sequence);
+CREATE INDEX idx_checkpoint_versions_changed ON checkpoint_versions(path, recorded_at);
 CREATE INDEX idx_checkpoint_versions_shadow ON checkpoint_versions(shadow_id);
 
 -- One row per undo request: a second request in the session with the same key reads the first's
@@ -187,6 +207,30 @@ CREATE TABLE session_restores (
   client_idempotency_key  TEXT NOT NULL,
   outcome                 TEXT NOT NULL,        -- JSON: the undo's result as the wire carries it
   created_at              TEXT NOT NULL,
+  PRIMARY KEY (session_id, client_idempotency_key)
+) STRICT;
+
+-- A retry resumes the file restore and resend at the same conversation cut.
+CREATE TABLE session_restore_cuts (
+  session_id              TEXT NOT NULL,
+  client_idempotency_key  TEXT NOT NULL,
+  checkpoint              TEXT NOT NULL,        -- saved point including its turn boundary
+  draft                   TEXT NOT NULL,
+  resend                  TEXT,
+  files_outcome           TEXT,
+  cut_sequence            INTEGER NOT NULL,
+  created_at              TEXT NOT NULL,
+  PRIMARY KEY (session_id, client_idempotency_key)
+) STRICT;
+
+-- Startup returns an interrupted resend to the draft and records the return
+-- so a later retry cannot send the same words again.
+CREATE TABLE session_restore_resends (
+  session_id              TEXT NOT NULL,
+  client_idempotency_key  TEXT NOT NULL,
+  resend                  TEXT NOT NULL,
+  created_at              TEXT NOT NULL,
+  returned_at             TEXT,
   PRIMARY KEY (session_id, client_idempotency_key)
 ) STRICT;
 ```

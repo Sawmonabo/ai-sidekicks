@@ -1,15 +1,16 @@
 //! The checkout selected before a capture. Released runs keep their original
 //! observations, including the record of a personal linked tree. Plain folders
-//! use the disk's directory identities. When the filesystem has neither birth
-//! times nor persistent handles, an immediately reused inode is indistinguishable.
+//! need a stable directory identity. An ambiguous directory number alone
+//! can never authorize a capture or restore.
 
+use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
-use sidekicks_platforms::DirectoryIdentity;
+use sidekicks_platforms::{DirectoryIdentity, FileFacts};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
@@ -20,7 +21,7 @@ use super::distribution::{Task, request};
 use super::held_checkout::{read_live_top_level, resolve_symlinks};
 use crate::git::process::{GitRunner, read_git_common_folder};
 use crate::git::worktree::tree_records::ownership::{
-    RegistrationRead, TreeRegistration, read_registration,
+    RegistrationRead, TreeRegistration, observe_config, read_registration,
 };
 use crate::trust_envelope::same_location;
 use crate::wsl::distribution_place;
@@ -76,6 +77,13 @@ enum CheckoutRoot {
 struct FolderIdentity {
     checkout: DirectoryIdentity,
     common: Option<DirectoryIdentity>,
+    config: Option<FileFacts>,
+}
+
+impl FolderIdentity {
+    fn needs_anchor(&self) -> bool {
+        self.checkout.is_ambiguous() || self.common.is_some_and(DirectoryIdentity::is_ambiguous)
+    }
 }
 
 impl CheckoutIdentity {
@@ -110,21 +118,32 @@ impl CheckoutIdentity {
         checkout: &Path,
         common: Option<&Path>,
     ) -> io::Result<Self> {
+        Self::observe(git, execution, checkout, common, RegistrationRead::Register).await
+    }
+
+    async fn observe(
+        git: &GitRunner,
+        execution: &Path,
+        checkout: &Path,
+        common: Option<&Path>,
+        purpose: RegistrationRead,
+    ) -> io::Result<Self> {
         let linked = if common.is_some() {
-            read_registration(git, None, checkout, RegistrationRead::Check)
+            read_registration(git, None, checkout, purpose)
                 .await
                 .map_err(io::Error::other)?
         } else {
             None
         };
         let nested = (execution != checkout).then(|| execution.to_owned());
-        let common = common.map(PathBuf::from);
-        read_within_ceiling(checkout, move |path| {
+        let named = common.map(PathBuf::from);
+        let mut reading = read_within_ceiling(checkout, move |path| {
             let root = match linked {
                 Some(owner) => CheckoutRoot::Linked(Box::new(owner)),
                 None => CheckoutRoot::Folder(Box::new(FolderIdentity {
                     checkout: DirectoryIdentity::read(path)?,
-                    common: common.as_deref().map(DirectoryIdentity::read).transpose()?,
+                    common: named.as_deref().map(DirectoryIdentity::read).transpose()?,
+                    config: None,
                 })),
             };
             Ok(Self {
@@ -132,7 +151,36 @@ impl CheckoutIdentity {
                 nested: nested.as_deref().map(DirectoryIdentity::read).transpose()?,
             })
         })
-        .await
+        .await?;
+        // Only a main checkout containing its own Git directory can use its
+        // config as a second identity. Leave an opaque directory usable for
+        // ordinary work, with the capture explicitly unavailable.
+        if let CheckoutRoot::Folder(folder) = &mut reading.root
+            && folder.needs_anchor()
+            && let Some(common) = common
+            && common == checkout.join(crate::git::GIT_ENTRY_NAME)
+        {
+            folder.config = observe_config(common, purpose)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "no independent checkout evidence was available"
+                    );
+                    None
+                });
+        }
+        Ok(reading)
+    }
+
+    fn allows_capture(&self) -> bool {
+        if self.nested.is_some_and(DirectoryIdentity::is_ambiguous) {
+            return false;
+        }
+        match &self.root {
+            CheckoutRoot::Linked(_) => true,
+            CheckoutRoot::Folder(folder) => !folder.needs_anchor() || folder.config.is_some(),
+        }
     }
 
     /// The observation recorded on the run, including on plain projects.
@@ -165,7 +213,7 @@ impl CheckoutIdentity {
 
     /// A checkout move may renew the linked pair but never the execution directory.
     pub(crate) fn same_execution_folder(&self, other: &Self) -> bool {
-        self.nested == other.nested
+        self.nested == other.nested && !self.nested.is_some_and(DirectoryIdentity::is_ambiguous)
     }
 }
 
@@ -177,6 +225,51 @@ impl CheckoutSource {
             checkout_root: root.into(),
             repository: Repository::UnboundGit,
         }
+    }
+
+    /// Bind a managed chat on the owning disk before the process starts. A
+    /// close must receive the original observation, never take a new one.
+    pub(super) async fn bind_command(
+        &mut self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        opening: bool,
+    ) -> Result<(), CaptureStepError> {
+        if matches!(self.repository, Repository::UnboundGit) {
+            if !opening {
+                return Err(CaptureStepError::CheckoutMismatch);
+            }
+            let named = read_git_common_folder(git, place, &self.checkout_root, None).await?;
+            let common = resolve_symlinks(named).await?;
+            let identity = CheckoutIdentity::sample_here(
+                git,
+                &self.execution_root,
+                &self.checkout_root,
+                Some(&common),
+            )
+            .await
+            .map_err(CaptureStepError::CheckoutUnresolved)?;
+            self.repository = Repository::Project {
+                common: Some(common),
+                worktree_id: None,
+                identity: Box::new(identity),
+            };
+        }
+        Ok(())
+    }
+
+    /// A guest may supply a managed folder's initial proof. It may never
+    /// substitute a new checkout or change the selected guest names.
+    pub(super) fn accepts(&self, answer: &Self, opening: bool) -> bool {
+        self.execution_root.as_os_str() == answer.execution_root.as_os_str()
+            && self.checkout_root.as_os_str() == answer.checkout_root.as_os_str()
+            && match self.repository {
+                Repository::UnboundGit => opening && answer.common().is_some(),
+                Repository::Project { .. } => {
+                    self.common().map(Path::as_os_str) == answer.common().map(Path::as_os_str)
+                        && self.repository == answer.repository
+                }
+            }
     }
 
     /// The paths and exact observation verified before admission.
@@ -223,6 +316,13 @@ impl CheckoutSource {
         }
     }
 
+    /// A bare directory number can be recycled. Ordinary work can continue
+    /// even when this filesystem cannot establish a restorable identity.
+    pub(crate) fn is_ambiguous(&self) -> bool {
+        matches!(&self.repository, Repository::Project { identity, .. }
+            if !identity.allows_capture())
+    }
+
     /// Check a batch of undo evidence on its own disk. Refuse to publish
     /// any images if the checkout changed while they were being read.
     pub async fn read_checked<T>(
@@ -248,7 +348,7 @@ impl CheckoutSource {
     ) -> Result<Option<PathBuf>, CaptureStepError> {
         let mismatch = CaptureStepError::CheckoutMismatch;
         let root = &self.checkout_root;
-        if !root.is_absolute() || !self.execution_root.is_absolute() {
+        if !root.is_absolute() || !self.execution_root.is_absolute() || self.is_ambiguous() {
             return Err(mismatch);
         }
         if resolve_symlinks(root.clone()).await? != *root {
@@ -273,10 +373,15 @@ impl CheckoutSource {
             } else if worktree_id.is_some() {
                 return Err(mismatch);
             }
-            let sampled =
-                CheckoutIdentity::sample_here(git, &self.execution_root, root, common.as_deref())
-                    .await
-                    .map_err(CaptureStepError::CheckoutUnresolved)?;
+            let sampled = CheckoutIdentity::observe(
+                git,
+                &self.execution_root,
+                root,
+                common.as_deref(),
+                RegistrationRead::Check,
+            )
+            .await
+            .map_err(CaptureStepError::CheckoutUnresolved)?;
             if &sampled != identity.as_ref() {
                 return Err(mismatch);
             }

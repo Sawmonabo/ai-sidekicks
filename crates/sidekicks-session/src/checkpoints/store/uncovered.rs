@@ -73,18 +73,18 @@ macro_rules! reached_checkpoint_ids {
 // at the same instant, then in the order written. Each arm reads its table on its checkpoint index.
 const UNCOVERED_WORK_SQL: &str = concat!(
     "SELECT work.window_id, work.command, work.tool_call_id, work.run_id, work.turn_number,
-       work.cause, work.failed_step, work.at, work.left_in
+       work.cause, work.failed_step, work.at, work.left_in, work.unfinished
   FROM session_checkpoints AS checkpoints
   JOIN (SELECT checkpoint_id, window_id, command, tool_call_id, NULL AS run_id,
                NULL AS turn_number, NULL AS cause, NULL AS failed_step, started_at AS at,
-               rowid AS written, NULL AS left_in
+               rowid AS written, NULL AS left_in, ended_at IS NULL AS unfinished
           FROM checkpoint_commands
-         WHERE covered = 0 AND checkpoint_id IN ",
+         WHERE covered IS NOT 1 AND checkpoint_id IN ",
     reached_checkpoint_ids!(),
     "
         UNION ALL
         SELECT checkpoint_id, NULL, NULL, NULL, run_id, turn_number, cause, failed_step,
-               ended_at, rowid, left_in
+               ended_at, rowid, left_in, 0
           FROM checkpoint_uncaptured_turns
          WHERE checkpoint_id IN ",
     reached_checkpoint_ids!(),
@@ -110,6 +110,9 @@ pub enum UncoveredWork {
 pub struct UncoveredCommand {
     /// Its window.
     pub window_id: CommandWindowId,
+    /// A live owner may still be completing this capture. Without one the
+    /// close failed before it could even record the uncovered result.
+    pub unfinished: bool,
     /// The command's text.
     pub command: String,
     /// The provider's tool call that ran it, `None` when no tool call did.
@@ -204,7 +207,7 @@ pub fn settle_unchecked_turn_statement(
     }
 }
 
-/// Every command that closed without its before-capture and every turn end no capture took, of
+/// Every command without confirmed coverage and every turn end no capture took, of
 /// `session_id` in the checkpoints an undo to `point` that also cuts the later lead runs
 /// `later_run_ids` cuts, in the order they ran, read once the start's pass over the turn ends the
 /// last run left was waited for, as `_last_run` proves. Fails as SQLite does, or when a stored
@@ -224,6 +227,7 @@ pub fn uncovered_work(
             Ok(match window_id {
                 Some(window_id) => UncoveredWork::Command(UncoveredCommand {
                     window_id,
+                    unfinished: row.get(9)?,
                     command: row.get(1)?,
                     tool_call_id: optional_text_column(row, 2, ToolCallId::new)?,
                     started_at: text_column(row, 7, WireInstant::try_from)?,

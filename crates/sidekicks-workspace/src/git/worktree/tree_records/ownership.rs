@@ -499,10 +499,6 @@ async fn wait_for_distinct_time(registration: &TreeRegistration) -> io::Result<(
     {
         return Ok(());
     }
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let now = i128::try_from(since_epoch.as_nanos()).map_err(io::Error::other)?;
     let latest = registration
         .pointer
         .iter()
@@ -510,6 +506,34 @@ async fn wait_for_distinct_time(registration: &TreeRegistration) -> io::Result<(
         .fold(record.commondir.changed, |latest, file| {
             latest.max(file.changed)
         });
+    wait_for_file_time(latest).await
+}
+
+/// On a disk without directory generations, an ordinary Git checkout can use
+/// its config file as secondary evidence for a read. Keep the handle through
+/// the timestamp interval when first recording it. A missing anchor gives no
+/// proof for a capture. A later config edit invalidates the observation.
+pub(crate) async fn observe_config(
+    common: &Path,
+    purpose: RegistrationRead,
+) -> io::Result<Option<FileFacts>> {
+    let Some((handle, facts)) =
+        read_within_ceiling(common, |folder| open_link(folder, REPOSITORY_CONFIG)).await?
+    else {
+        return Ok(None);
+    };
+    if purpose == RegistrationRead::Register {
+        wait_for_file_time(facts.changed).await?;
+    }
+    drop(handle);
+    Ok(Some(facts))
+}
+
+async fn wait_for_file_time(latest: i128) -> io::Result<()> {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let now = i128::try_from(since_epoch.as_nanos()).map_err(io::Error::other)?;
     let elapsed = now.checked_sub(latest).ok_or_else(changed)?;
     let elapsed = u64::try_from(elapsed).map_err(io::Error::other)?;
     if let Some(wait) = COARSEST_TIME_PRECISION.checked_sub(Duration::from_nanos(elapsed)) {

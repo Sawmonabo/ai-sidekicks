@@ -409,7 +409,8 @@ pub use posix::error_codes::{
 };
 #[cfg(unix)]
 pub use posix::file_facts::{
-    allocated_file_bytes, entry_changed_at, file_facts, file_facts_of, file_mode_of,
+    allocated_file_bytes, entry_changed_at, file_facts, file_facts_of, file_mode_from_metadata,
+    file_mode_of,
 };
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::file_system::DOES_HELD_FILE_REFUSE_RENAME;
@@ -695,7 +696,8 @@ pub use windows::error_codes::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::file_facts::{
-    allocated_file_bytes, entry_changed_at, file_facts, file_facts_of, file_mode_of,
+    allocated_file_bytes, entry_changed_at, file_facts, file_facts_of, file_mode_from_metadata,
+    file_mode_of,
 };
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::file_system::DOES_HELD_FILE_REFUSE_RENAME;

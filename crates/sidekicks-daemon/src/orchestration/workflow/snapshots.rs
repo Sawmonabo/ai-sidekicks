@@ -187,25 +187,27 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                 .capture_before(place.as_ref(), &input)
                 .await
                 .map_err(|step| format!("Could not capture files before the step ({step:?})."))?;
-            let window = writes.step_process(run_id, Some(before.checkout_real_path.clone()));
+            input.source = before.source.clone();
+            let window = writes.step_process(
+                run_id,
+                Some((place.clone(), input.source.checkout_root.clone())),
+            );
             let captures = Arc::clone(&self.captures);
             let packing = Arc::clone(&self.packing);
             let finish: FinishProcessCapture = Box::new(move || {
                 Box::pin(async move {
                     input.captured_at = Timestamp::now();
                     let after = captures
-                        .capture_after(place.as_ref(), &input, &before.tree)
+                        .capture_after(
+                            place.as_ref(),
+                            &input,
+                            &before.tree,
+                            &before.evidence,
+                            before.shadow_paths(),
+                        )
                         .await;
                     let recorded = match &after {
-                        Ok(after) => {
-                            window
-                                .finish(
-                                    &after.capture.checkout_real_path,
-                                    &after.changes,
-                                    Some(&step.node_id),
-                                )
-                                .await
-                        }
+                        Ok(after) => window.finish(&after.changes, Some(&step.node_id)).await,
                         Err(_) => Ok(()),
                     };
                     drop(window);

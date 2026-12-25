@@ -21,7 +21,7 @@ use sidekicks_platforms::path_from_program_output;
 use sidekicks_std::keyed_lock::KeyedLock;
 
 use crate::git::index_objects::{is_zero_object, read_git_mode};
-use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
+use crate::git::process::{GitCall, GitError, GitRunner};
 use crate::git::turn_snapshot::capture::{
     COMMAND_CAPTURE_SUBJECT, CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE,
     GitFloorReports, LargeFile, SparseListingPartition, UnreadPath, join_nul_terminated_listing,
@@ -34,17 +34,22 @@ use crate::git::turn_snapshot::capture_steps::{
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep, CommandCapturePhase};
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, hold_checkout};
 use crate::git::turn_snapshot::kept_index::{KeptIndex, open_kept_index};
-use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
+use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::git::{GITLINK_MODE, is_checkout_path};
 
 pub mod before_images;
+pub mod evidence;
+
+use self::evidence::FileEvidence;
 
 /// One capture of a command's checkout, committed into the owner's capture folder.
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct CommandCapture {
     /// The tree of the checkout's project state.
     pub tree: GitObjectId,
+    /// The observed worktree sizes, permissions and conversion checks.
+    pub evidence: FileEvidence,
     /// The repository's HEAD the capture stood on, both its kept index's base and its commit's
     /// parent; `None` in a repository with no commit yet.
     pub head: Option<GitObjectId>,
@@ -59,10 +64,21 @@ pub struct CommandCapture {
     pub skipped_embedded_repositories: Vec<String>,
     /// The capture's commit and its base, for packing what the capture borrows.
     pub objects: CapturedCommit,
-    /// The checkout's top level, its links resolved.
-    pub checkout_real_path: PathBuf,
+    /// The checked checkout. A later capture must use this same proof.
+    pub source: CheckoutSource,
     /// The repository's common directory, or the capture store itself for a plain folder.
     pub common_folder: PathBuf,
+}
+
+impl CommandCapture {
+    /// Names tracked by shadows instead of regular file blobs.
+    pub fn shadow_paths(&self) -> Vec<PathBuf> {
+        self.large_files
+            .iter()
+            .map(|file| file.path.clone())
+            .chain(self.unread_paths.iter().map(|path| path.path.clone()))
+            .collect()
+    }
 }
 
 /// The capture taken after a command, with what changed since the one taken before it.
@@ -70,8 +86,8 @@ pub struct CommandCapture {
 pub struct CommandCaptureAfter {
     /// The after-capture.
     pub capture: CommandCapture,
-    /// Each path whose entry differs between the before tree and this capture's tree, in git's
-    /// path order; empty when the trees are one.
+    /// Changed entries in Git's path order, including worktree changes hidden by Git's
+    /// mode or content conversions.
     pub changes: Vec<TreeChange>,
 }
 
@@ -85,6 +101,11 @@ pub struct TreeEntry {
 }
 
 impl TreeEntry {
+    /// A file whose original blob and permissions may be restored.
+    pub fn is_regular_file(&self) -> bool {
+        matches!(self.mode, 0o100_644 | 0o100_755)
+    }
+
     /// Whether this entry names a submodule commit in a separate repository.
     pub fn is_gitlink(&self) -> bool {
         self.mode == u32::from_str_radix(GITLINK_MODE, 8).expect("git's gitlink mode is octal")
@@ -128,6 +149,18 @@ pub enum TreeChange {
     },
 }
 
+impl TreeChange {
+    /// The checkout-relative name shared by both sides of this change.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Added { path, .. }
+            | Self::Deleted { path, .. }
+            | Self::Modified { path, .. }
+            | Self::TypeChanged { path, .. } => path,
+        }
+    }
+}
+
 /// Takes a command's two captures. Keeps nothing between calls; the old gits it meets go in the
 /// daemon run's shared record.
 pub struct CommandCaptureService {
@@ -169,12 +202,13 @@ impl CommandCaptureService {
         place: Option<&Place>,
         input: &CheckoutCaptureInput,
     ) -> Result<CommandCapture, CaptureStep> {
-        let (capture, _) = self.capture(place, input, None).await?;
+        let (capture, _) = self.capture(place, input, None, Vec::new()).await?;
         Ok(capture)
     }
 
     /// Captures the checkout after a command ended and reads what changed since `before_tree`, the
-    /// before-capture's tree, running git for the project at `place`. Fails as
+    /// before-capture's tree, including permission changes Git cannot represent. Recheck
+    /// `shadows` for omitted files deleted since. Fails as
     /// [`capture_before`](Self::capture_before) does, or with `DiffTrees` when the change listing
     /// fails or does not read.
     pub async fn capture_after(
@@ -182,20 +216,25 @@ impl CommandCaptureService {
         place: Option<&Place>,
         input: &CheckoutCaptureInput,
         before_tree: &GitObjectId,
+        before_files: &FileEvidence,
+        shadows: Vec<PathBuf>,
     ) -> Result<CommandCaptureAfter, CaptureStep> {
-        let (capture, changes) = self.capture(place, input, Some(before_tree)).await?;
+        let (capture, changes) = self
+            .capture(place, input, Some((before_tree, before_files)), shadows)
+            .await?;
         Ok(CommandCaptureAfter { capture, changes })
     }
 
-    // One capture and, at the after-capture (`before_tree` given), the changes since the before
+    // One capture and, at the after-capture (`before` given), the changes since the before
     // tree, read once the checkout is released; each failure logged once with its phase.
     pub(super) async fn capture(
         &self,
         place: Option<&Place>,
         input: &CheckoutCaptureInput,
-        before_tree: Option<&GitObjectId>,
+        before: Option<(&GitObjectId, &FileEvidence)>,
+        shadows: Vec<PathBuf>,
     ) -> Result<(CommandCapture, Vec<TreeChange>), CaptureStep> {
-        let phase = if before_tree.is_some() {
+        let phase = if before.is_some() {
             CommandCapturePhase::After
         } else {
             CommandCapturePhase::Before
@@ -205,7 +244,10 @@ impl CommandCaptureService {
                 .request_capture(
                     distribution,
                     input,
-                    super::distribution::Capture::Command(before_tree.cloned()),
+                    super::distribution::Capture::Command(
+                        before.map(|(tree, files)| (tree.clone(), Box::new(files.clone()))),
+                        shadows,
+                    ),
                 )
                 .await
                 .unwrap_or_else(|failure| {
@@ -216,12 +258,26 @@ impl CommandCaptureService {
                     ))
                 });
             let (mut capture, changes) = response?;
+            if !input.source.accepts(&capture.source, before.is_none()) {
+                return Err(report_failure(
+                    phase,
+                    CaptureStep::VerifyCheckoutRoot,
+                    CaptureStepError::CheckoutMismatch,
+                ));
+            }
             if input.source.is_plain() {
                 // Windows groups plain-folder windows with their owner's local capture store.
                 capture.common_folder = plain_capture_folder(&input.owner_folder, input.lineage_id);
             }
             return Ok((capture, changes));
         }
+        let mut bound = input.clone();
+        bound
+            .source
+            .bind_command(&self.git, place, before.is_none())
+            .await
+            .map_err(|failure| report_failure(phase, CaptureStep::VerifyCheckoutRoot, failure))?;
+        let input = &bound;
         let started = hold_checkout(
             &self.git,
             place,
@@ -247,25 +303,36 @@ impl CommandCaptureService {
             COMMAND_CAPTURE_SUBJECT,
         )
         .await;
-        let captured = captured.map_err(|(step, failure)| report_failure(phase, step, failure))?;
+        let mut captured =
+            captured.map_err(|(step, failure)| report_failure(phase, step, failure))?;
+        captured
+            .evidence
+            .check_absences(checkout.root, shadows)
+            .await
+            .map_err(|error| {
+                report_failure(
+                    phase,
+                    CaptureStep::ReadPathSizes,
+                    CaptureStepError::PathSizes(error),
+                )
+            })?;
 
         held.recheck(&self.git, place, input)
             .await
             .map_err(|failure| report_failure(phase, CaptureStep::VerifyCheckoutRoot, failure))?;
         drop(held.hold);
 
-        let changes = match before_tree {
-            Some(before_tree) if *before_tree != captured.tree => read_tree_changes(
-                &self.git,
+        let changes = match before {
+            Some(before) => SnapshotCheckout {
+                git: &self.git,
                 place,
-                &held.root,
-                &held.capture_folder,
-                before_tree,
-                &captured.tree,
-            )
+                root: &held.root,
+                capture_folder: &held.capture_folder,
+            }
+            .file_changes(before, (&captured.tree, &captured.evidence))
             .await
             .map_err(|failure| report_failure(phase, CaptureStep::DiffTrees, failure))?,
-            Some(_) | None => Vec::new(),
+            None => Vec::new(),
         };
         let objects = CapturedCommit::new(
             held.capture_folder,
@@ -275,13 +342,14 @@ impl CommandCaptureService {
         );
         let capture = CommandCapture {
             tree: captured.tree,
+            evidence: captured.evidence,
             head: captured.head,
             large_files: captured.large_files,
             unread_paths: captured.unread_paths,
             ignored_folders: captured.ignored_folders,
             skipped_embedded_repositories: captured.skipped_embedded_repositories,
             objects,
-            checkout_real_path: held.root,
+            source: bound.source,
             common_folder: held.common_folder,
         };
         Ok((capture, changes))
@@ -295,6 +363,8 @@ type StepFailure = (CaptureStep, CaptureStepError);
 pub(super) struct CheckoutCapture {
     /// The capture's tree.
     pub(super) tree: GitObjectId,
+    /// The regular files as the listing found them.
+    pub(super) evidence: FileEvidence,
     /// The HEAD the kept index was opened at.
     pub(super) head: Option<GitObjectId>,
     /// The capture's commit.
@@ -349,19 +419,7 @@ pub(super) async fn capture_checkout(
                 &["ls-files", "-co", EXCLUDE_PER_DIRECTORY_GITIGNORE, "-z"],
                 Step::ListPaths,
             ),
-            list_on_kept_index(
-                checkout,
-                &kept,
-                &[
-                    "ls-files",
-                    "-o",
-                    "-i",
-                    "--directory",
-                    EXCLUDE_PER_DIRECTORY_GITIGNORE,
-                    "-z"
-                ],
-                Step::ListIgnoredPaths,
-            ),
+            ignored_on_index(checkout, kept.path()),
         )?
     };
     let ignored = read_ignored_listing(&ignored_listing);
@@ -389,10 +447,21 @@ pub(super) async fn capture_checkout(
             out_of_cone_entries: Vec::new(),
         }
     };
-    let sizes = checkout
+    let mut sizes = checkout
         .partition_listing_by_size(&partition.in_cone_listing)
         .await
         .map_err(at(Step::ReadPathSizes))?;
+    sizes
+        .verify_filters(checkout, kept.path())
+        .await
+        .map_err(at(Step::ReadPathSizes))?;
+    sizes.protect_omitted(
+        ignored
+            .folders
+            .iter()
+            .chain(&partition.out_of_cone_entries)
+            .copied(),
+    );
     checkout
         .stage_listing(kept.path(), &sizes.staged_listing)
         .await
@@ -428,6 +497,7 @@ pub(super) async fn capture_checkout(
             &skipped,
             sparse_boundary_paths.as_deref(),
             &sizes.left_out_entries,
+            &sizes.evidence,
             captured_at,
         )
         .await
@@ -441,10 +511,33 @@ pub(super) async fn capture_checkout(
         head: kept.head().cloned(),
         commit,
         large_files: sizes.large_files,
+        evidence: sizes.evidence,
         unread_paths: sizes.unread_paths,
         ignored_folders,
         skipped_embedded_repositories,
     })
+}
+
+/// Ignored paths for a command or turn, under the checkout's own rules.
+pub(super) async fn ignored_on_index(
+    checkout: &SnapshotCheckout<'_>,
+    index: &Path,
+) -> Result<Vec<u8>, StepFailure> {
+    let arguments = checkout.on_index_copy(&[
+        "ls-files",
+        "-o",
+        "-i",
+        "--directory",
+        EXCLUDE_PER_DIRECTORY_GITIGNORE,
+        "-z",
+    ]);
+    let call = GitCall::read(arguments).with_environment("GIT_INDEX_FILE", index);
+    let output = checkout
+        .git
+        .run(checkout.place, call)
+        .await
+        .map_err(at(CaptureStep::ListIgnoredPaths))?;
+    Ok(output.stdout)
 }
 
 // The `-z` listing `arguments` print on the kept index, failing as `step`.
@@ -491,27 +584,23 @@ pub(crate) async fn read_tree_changes(
     before_tree: &GitObjectId,
     after_tree: &GitObjectId,
 ) -> Result<Vec<TreeChange>, CaptureStepError> {
-    // Replace refs pinned off, so a replaced tree never stands in for a capture's.
-    let [pin_flag, pin_setting] = USE_REPLACE_REFS_PIN;
-    let arguments = in_folder(
+    let checkout = SnapshotCheckout {
+        git,
+        place,
         root,
-        &[
-            pin_flag,
-            pin_setting,
+        capture_folder,
+    };
+    let output = checkout
+        .tree_output(&[
             "diff-tree",
             "-r",
             "-z",
             "--no-renames",
             before_tree.as_str(),
             after_tree.as_str(),
-        ],
-    );
-    let mut call = GitCall::read(arguments);
-    for (name, value) in capture_folder.read_environment() {
-        call = call.with_environment(name, value);
-    }
-    let output = git.run(place, call).await?;
-    Ok(read_diff_tree_records(&output.stdout)?)
+        ])
+        .await?;
+    Ok(read_diff_tree_records(&output)?)
 }
 
 // Splits git's ignored listing: an entry ending in `/` is an ignored folder only when no other

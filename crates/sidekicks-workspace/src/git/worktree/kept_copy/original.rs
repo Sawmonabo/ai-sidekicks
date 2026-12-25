@@ -4,7 +4,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -783,27 +783,14 @@ impl VerifiedEntry {
 /// Compares two optional Git files with bounded buffers and no link traversal.
 /// Blocks and fails on a read error. Two missing names agree.
 pub(in super::super) fn same_file(live: &Path, kept: &Path, name: &Path) -> io::Result<bool> {
-    let (mut left, mut right) = match (
+    match (
         open_regular_file(live, name)?,
         open_regular_file(kept, name)?,
     ) {
-        (RegularFileOpen::Gone, RegularFileOpen::Gone) => return Ok(true),
+        (RegularFileOpen::Gone, RegularFileOpen::Gone) => Ok(true),
         (RegularFileOpen::Opened(left), RegularFileOpen::Opened(right)) => {
-            (BufReader::new(left), BufReader::new(right))
+            sidekicks_std::file::same_contents(&left, &right)
         }
-        _ => return Ok(false),
-    };
-    loop {
-        let a = left.fill_buf()?;
-        let b = right.fill_buf()?;
-        let count = a.len().min(b.len());
-        if count == 0 {
-            return Ok(a.is_empty() && b.is_empty());
-        }
-        if a[..count] != b[..count] {
-            return Ok(false);
-        }
-        left.consume(count);
-        right.consume(count);
+        _ => Ok(false),
     }
 }

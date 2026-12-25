@@ -1,22 +1,34 @@
 //! Reads a window's paths and shadow evidence where the checkout lives.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
-use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, file_facts};
-use sidekicks_std::missing_entry::is_gone;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_platforms::{
+    FILE_CHANGE_TIMES_MAY_MISS_WRITES, RegularFileOpen, file_facts_of, open_regular_file,
+};
+use sidekicks_workspace::git::turn_snapshot::capture::LargeFile;
 use sidekicks_workspace::git::turn_snapshot::command_capture::TreeChange;
+use sidekicks_workspace::git::turn_snapshot::command_capture::before_images::BeforeImage;
+use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::FileEvidence;
+use sidekicks_workspace::git::turn_snapshot::repack::CapturedCommit;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::wsl::distribution_place;
 
 use super::WindowRecorder;
-use super::versions::{PlannedContent, WindowChanges, WindowReading, read_window_changes};
-use crate::checkpoints::after_images::{AfterImage, read_images};
+use super::large::ClosingObservation;
+use super::versions::{
+    PlannedContent, WindowChanges, WindowReading, after_file, checkout_path, read_window_changes,
+};
+use crate::checkpoints::after_images::{AfterImage, read_images, read_path};
 use crate::checkpoints::put_back::clone_lines;
+use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::shadows::{ShadowComparison, compare_shadow, compare_shadow_prefix};
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId};
 
@@ -28,10 +40,15 @@ const SHADOW_EVIDENCE_BYTES: usize = 64 * 1024;
 pub(in crate::checkpoints) struct Inspection {
     pub(in crate::checkpoints) source: CheckoutSource,
     pub(super) linked: Vec<Shadow>,
-    pub(super) absent_before: HashSet<PathBuf>,
+    pub(super) first: HashMap<FilesystemPath, ClosingObservation>,
+    pub(super) absent_before: Vec<PathBuf>,
+    pub(super) turn_exclusions: Vec<PathBuf>,
     pub(super) changes: Vec<TreeChange>,
-    pub(super) after_left_out: Vec<PathBuf>,
-    pub(super) recorded: HashSet<FilesystemPath>,
+    pub(super) large: Vec<LargeFile>,
+    pub(super) unread: Vec<PathBuf>,
+    pub(super) before: FileEvidence,
+    pub(super) evidence: FileEvidence,
+    pub(super) digests: HashMap<GitObjectId, (String, u64)>,
 }
 
 /// The changes within the session's subtree and line counts for its changed clones.
@@ -43,6 +60,44 @@ pub(in crate::checkpoints) struct Report {
 }
 
 impl WindowRecorder {
+    /// Read the captured blobs in bounded batches. Never take the first
+    /// observation of the command's result from a later editor's save.
+    pub(super) async fn after_digests(
+        &self,
+        place: Option<&Place>,
+        objects: &CapturedCommit,
+        changes: &[TreeChange],
+    ) -> io::Result<HashMap<GitObjectId, (String, u64)>> {
+        let ids: HashSet<_> = changes.iter().filter_map(after_file).cloned().collect();
+        let mut blobs = self
+            .captures
+            .read_before_images(place, objects, ids.into_iter().collect())
+            .await
+            .map_err(io::Error::other)?;
+        let mut digests = HashMap::new();
+        while let Some(batch) = blobs.next_batch().await.map_err(io::Error::other)? {
+            let hashed = self
+                .packing
+                .folder_work()
+                .run_blocking(move || {
+                    batch
+                        .into_iter()
+                        .filter_map(|(id, image)| {
+                            let BeforeImage::Read(bytes) = image else {
+                                return None;
+                            };
+                            let size = bytes.len() as u64;
+                            let digest = base16ct::lower::encode_string(&Sha256::digest(bytes));
+                            Some((id, (digest, size)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await?;
+            digests.extend(hashed);
+        }
+        Ok(digests)
+    }
+
     pub(super) async fn inspect(
         &self,
         place: Option<&Place>,
@@ -77,62 +132,198 @@ impl Inspection {
             .linked
             .into_iter()
             .map(|shadow| {
-                let now = match file_facts(Path::new(shadow.path.as_str())) {
-                    Ok(facts) => Some(facts),
-                    Err(error) if is_gone(&error) => None,
+                let Ok(relative) = Path::new(shadow.path.as_str()).strip_prefix(&checkout) else {
+                    return (shadow, ShadowComparison::Unverified);
+                };
+                // A chmod can leave all the other facts unchanged in the same clock tick.
+                if let Some(ClosingObservation {
+                    image: AfterImage::Large { mode, .. },
+                    ..
+                }) = self.first.get(&shadow.path)
+                    && self
+                        .before
+                        .mode(shadow.path.as_str())
+                        .is_some_and(|old| old != *mode)
+                {
+                    return (shadow, ShadowComparison::Changed);
+                }
+                let current =
+                    open_regular_file(&checkout, relative).and_then(|entry| match entry {
+                        RegularFileOpen::Gone => Ok(None),
+                        RegularFileOpen::Opened(file) => file_facts_of(&file).map(Some),
+                        RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(
+                            io::Error::other("The large file is no longer a regular file"),
+                        ),
+                    });
+                let now = match current {
+                    Ok(facts) => facts,
                     Err(error) => {
                         tracing::warn!(
-                            %error,
+                            error = &error as &(dyn Error + 'static),
                             "a shadow's current file facts could not be read"
                         );
                         return (shadow, ShadowComparison::Unverified);
                     }
                 };
                 let comparison = match compare_shadow(&shadow, now) {
-                    ShadowComparison::Unchanged
-                        if FILE_CHANGE_TIMES_MAY_MISS_WRITES
-                            && matches!(&shadow.content, ShadowContent::NotKept { .. }) =>
-                    {
-                        ShadowComparison::Unverified
+                    ShadowComparison::Changed => ShadowComparison::Changed,
+                    ShadowComparison::Unchanged if !FILE_CHANGE_TIMES_MAY_MISS_WRITES => {
+                        ShadowComparison::Unchanged
                     }
-                    ShadowComparison::Unverified => compare_shadow_prefix(
-                        &shadow,
-                        &checkout,
-                        &mut remaining_bytes,
-                    )
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(%error, "a shadow's byte evidence could not be read");
-                        ShadowComparison::Unverified
-                    }),
-                    comparison @ (ShadowComparison::Unchanged | ShadowComparison::Changed) => {
-                        comparison
+                    ShadowComparison::Unchanged | ShadowComparison::Unverified => {
+                        compare_shadow_prefix(&shadow, &checkout, &mut remaining_bytes)
+                            .unwrap_or_else(|error| {
+                                tracing::warn!(
+                                    error = &error as &(dyn Error + 'static),
+                                    "a shadow's byte evidence could not be read"
+                                );
+                                ShadowComparison::Unverified
+                            })
                     }
                 };
                 (shadow, comparison)
             })
             .collect::<Vec<(Shadow, ShadowComparison)>>();
+        // Only form path sets on the checkout's own filesystem. A Windows host
+        // would otherwise merge Linux names containing literal backslashes.
+        let absent_before = self.absent_before.into_iter().collect();
+        let turn_exclusions: HashSet<_> = self.turn_exclusions.into_iter().collect();
+        let omitted: Vec<_> = self
+            .large
+            .iter()
+            .map(|file| &file.path)
+            .chain(&self.unread)
+            .chain(&turn_exclusions)
+            .cloned()
+            .collect();
         let mut reading = read_window_changes(&WindowChanges {
             checkout_real_path: &checkout,
             linked_shadows: &linked,
-            absent_before: &self.absent_before,
+            absent_before: &absent_before,
             changes: &self.changes,
-            after_left_out: &self.after_left_out,
+            after_left_out: &omitted,
         });
+        // Known paths already have a closing observation. Never replace it with a later save.
+        reading.fresh_shadows.retain(|relative| {
+            !checkout_path(None, &checkout, relative)
+                .is_some_and(|path| self.first.contains_key(&path))
+        });
+        reading.has_unverified_paths |= self.before.has_unrecorded_changes(
+            &self.evidence,
+            reading.versions.iter().map(|version| version.path.as_str()),
+        );
         let root = self.source.execution_root;
         if root != checkout {
             reading
                 .versions
                 .retain(|version| Path::new(version.path.as_str()).starts_with(&root));
         }
-        let after_images = read_images(
+        // A provider-only turn has no opening clones. Equal size and mode cannot prove
+        // an omitted file was untouched, even when Git reports no change at all.
+        let mut skipped = HashSet::new();
+        for version in &mut reading.versions {
+            let path = version.path.as_str();
+            if let Ok(relative) = Path::new(path).strip_prefix(&checkout)
+                && relative
+                    .ancestors()
+                    .any(|part| turn_exclusions.contains(part))
+            {
+                if self.before.is_large(path) || self.evidence.is_large(path) {
+                    version.content = PlannedContent::NotKept(NotKeptReason::TooLarge);
+                    skipped.insert(version.path.clone());
+                } else {
+                    reading.has_unverified_paths = true;
+                }
+            }
+        }
+        // A change in ignore rules can expose a pre-existing file as
+        // "added". Neither that nor a vanished embedded repo is evidence
+        // of what stood there when the command began.
+        let listed = reading.versions.len();
+        reading.versions.retain(|version| {
+            let path = version.path.as_str();
+            !self.before.excludes(path) && !self.evidence.excludes(path)
+        });
+        reading.has_unverified_paths |= listed != reading.versions.len();
+        let mut after_images = read_images(
             &checkout,
-            reading.versions.iter().map(|version| version.path.clone()),
+            reading
+                .versions
+                .iter()
+                .filter(|version| !skipped.contains(&version.path))
+                .map(|version| version.path.clone()),
         );
-        // A second change in one checkpoint changes the expected result but keeps
-        // the first before-image.
-        reading
-            .versions
-            .retain(|version| !self.recorded.contains(&version.path));
+        // A large file also appears as a deletion if the index held an
+        // earlier small blob. Its own capture facts take precedence.
+        let large: HashMap<_, _> = self
+            .large
+            .iter()
+            .map(|file| (file.path.as_path(), &file.facts))
+            .collect();
+        let unread: HashSet<_> = self.unread.iter().map(PathBuf::as_path).collect();
+        let changes: HashMap<_, _> = self
+            .changes
+            .iter()
+            .map(|change| (change.path(), change))
+            .collect();
+        reading.has_unverified_paths |= !unread.is_empty();
+        // A file can revert to its opening state during Git's scan and leave no
+        // version. An earlier observation that disagrees still invalidates coverage.
+        for (path, first) in &self.first {
+            if !after_images.contains_key(path) {
+                let relative = Path::new(path.as_str())
+                    .strip_prefix(&checkout)
+                    .map_err(io::Error::other)?;
+                let agrees = match &first.image {
+                    AfterImage::Gone => self.evidence.missing(path.as_str()),
+                    AfterImage::Large { facts, mode, .. } => {
+                        large.get(relative).copied() == Some(facts)
+                            && self.evidence.mode(path.as_str()) == Some(*mode)
+                    }
+                    AfterImage::Regular { .. } | AfterImage::Unverified => false,
+                };
+                if !agrees || read_path(&checkout, path) != first.image {
+                    reading.has_unverified_paths = true;
+                    reading.retired_shadows.extend(first.result);
+                }
+            }
+        }
+        for (path, image) in &mut after_images {
+            let relative = Path::new(path.as_str())
+                .strip_prefix(&checkout)
+                .map_err(io::Error::other)?;
+            let verified = if unread.contains(relative)
+                || self
+                    .first
+                    .get(path)
+                    .is_some_and(|first| first.image != *image)
+            {
+                false
+            } else if let Some(expected) = large.get(relative) {
+                matches!(&*image, AfterImage::Large { facts, mode, .. }
+                    if facts == *expected && self.evidence.mode(path.as_str()) == Some(*mode))
+            } else {
+                match (changes.get(relative), &*image) {
+                    (Some(TreeChange::Deleted { .. }), AfterImage::Gone) => true,
+                    (_, AfterImage::Gone) => self.evidence.missing(path.as_str()),
+                    (Some(change), AfterImage::Regular { digest, mode }) => after_file(change)
+                        .and_then(|object| self.digests.get(object))
+                        .is_some_and(|(expected, size)| {
+                            digest == expected
+                                && self.evidence.permissions(path.as_str(), *size, digest)
+                                    == Some(*mode)
+                        }),
+                    _ => false,
+                }
+            };
+            if !verified {
+                *image = AfterImage::Unverified;
+                reading.has_unverified_paths = true;
+                reading
+                    .retired_shadows
+                    .extend(self.first.get(path).and_then(|first| first.result));
+            }
+        }
         let changed: HashSet<_> = reading
             .versions
             .iter()
@@ -161,7 +352,10 @@ impl Inspection {
             .filter_map(|(id, path)| match clone_lines(&path, id) {
                 Ok(lines) => Some((id, lines)),
                 Err(error) => {
-                    tracing::warn!(%error, "the preview could not count a clone's lines");
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the preview could not count a clone's lines"
+                    );
                     None
                 }
             })

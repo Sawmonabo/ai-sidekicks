@@ -195,6 +195,7 @@ impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W
                 .require_attached_mount(repo_mount_id)
                 .await
                 .map_err(std::io::Error::other)?;
+            let converting = matches!(&start, SessionStart::Conversion(_));
             let source = match start {
                 SessionStart::Run(source) => source,
                 SessionStart::Conversion(folder) => {
@@ -227,6 +228,17 @@ impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W
                 || source.is_plain() != (mount.vcs_type == VcsType::None)
             {
                 return Err(std::io::Error::other("The session's repository changed."));
+            }
+            if source.is_ambiguous() {
+                // A conversion must save the old project before copying into it.
+                // A normal turn can still run without restorable snapshots.
+                if converting {
+                    return Err(std::io::Error::other(
+                        "The project folder's identity could not be verified.",
+                    ));
+                }
+                tracing::warn!("the session's initial files have no stable checkout identity");
+                return Ok(());
             }
             let checkout = CheckoutCaptureInput {
                 owner_folder: session_storage_folder(&self.data_folder, &session_id),

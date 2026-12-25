@@ -35,7 +35,7 @@ use super::after_images::AfterImage;
 use super::command_windows::{CommandWindowSettleError, CommandWindows};
 use super::copies::{COPIES_LOCK, copies_folder};
 use super::restore_cuts::FilesPutBack;
-use super::schema::{CheckpointVersionContent, CopyMode};
+use super::schema::CheckpointVersionContent;
 use super::shadows::large_folder;
 use super::store::files::{FilePlan, read_file_plan};
 use super::store::shadows::{ShadowContent, ShadowId};
@@ -44,7 +44,7 @@ use super::volume_folders::{VolumeFolderState, read_volume_folder_state, restore
 use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
-pub const RESTORE_STATEMENT_CAPACITY: usize = 19;
+pub const RESTORE_STATEMENT_CAPACITY: usize = 20;
 
 /// Counts complete lines and the final unterminated line across chunks of one image.
 #[derive(Default)]
@@ -146,8 +146,6 @@ impl CheckpointFiles {
             let version = &stored.version;
             if let Some(reason) = plan.skip(version) {
                 counts.skip(version, reason);
-            } else if plan.after_images.get(&version.path) == Some(&AfterImage::Unverified) {
-                counts.skip(version, SessionRestoreSkipReason::ChangedSinceCapture);
             } else {
                 match &version.content {
                     CheckpointVersionContent::Copy { line_count, .. } => {
@@ -215,8 +213,10 @@ impl CheckpointFiles {
                 .await;
         }
         let point = point.clone();
+        let windows = Arc::clone(&self.windows);
         self.reads
             .read(ReadLength::Long, move |reader| {
+                let preview = preview.map(|(settled, bound)| (settled, bound, windows.as_ref()));
                 read_file_plan(reader, &point, preview)
             })
             .await
@@ -352,6 +352,12 @@ impl FilePlan {
         if let CheckpointVersionContent::NotKept { reason } = version.content {
             return reason.skip_reason();
         }
+        if matches!(
+            self.after_images.get(&version.path),
+            None | Some(AfterImage::Unverified | AfterImage::Large { shadow: None, .. })
+        ) {
+            return Some(SessionRestoreSkipReason::ChangedSinceCapture);
+        }
         None
     }
 
@@ -451,13 +457,26 @@ impl FilePlan {
                 (AfterImage::of(&file)?, Some((file, facts)))
             }
         };
-        if current == AfterImage::Unverified
-            || (source == target && self.after_images.get(&version.path) != Some(&current))
-        {
-            return Ok(PathResult::Skipped(
-                SessionRestoreSkipReason::ChangedSinceCapture,
-            ));
-        }
+        let owner = session_storage_folder(data_folder, &self.session_id);
+        let changed = PathResult::Skipped(SessionRestoreSkipReason::ChangedSinceCapture);
+        let expected = self.after_images.get(&version.path);
+        let proof = match (&current, expected) {
+            (AfterImage::Unverified, _) => return Ok(changed),
+            (
+                AfterImage::Large { facts, mode, .. },
+                Some(AfterImage::Large {
+                    facts: seen,
+                    mode: permissions,
+                    shadow: Some(id),
+                }),
+            ) if facts == seen && mode == permissions && source == target => {
+                Some(self.open_clone(data_folder, &owner, *id)?)
+            }
+            // A fresh fork has no saved clone of its own current large file.
+            (AfterImage::Large { .. }, _) => return Ok(changed),
+            _ if source == target && expected != Some(&current) => return Ok(changed),
+            _ => None,
+        };
         // Opening and copying a saved image can take time. Check the target again
         // before removing it or committing the replacement.
         let was_present = current != AfterImage::Gone;
@@ -467,15 +486,19 @@ impl FilePlan {
                 (RegularFileOpen::Opened(file), Some((held, facts)))
                     if file_facts_of(&file)? == facts
                         && AfterImage::of(&file)? == current
-                        && file_facts_of(&held)? == facts =>
+                        && match &proof {
+                            Some(clone) => sidekicks_std::file::same_contents(&file, clone)?,
+                            None => true,
+                        }
+                        && file_facts_of(&held)? == facts
+                        && matches!(open_regular_file(target, relative)?,
+                            RegularFileOpen::Opened(named) if file_facts_of(&named)? == facts) =>
                 {
                     Ok(RegularFileChange::Replace)
                 }
                 _ => Ok(RegularFileChange::Skip),
             }
         };
-        let changed = PathResult::Skipped(SessionRestoreSkipReason::ChangedSinceCapture);
-        let owner = session_storage_folder(data_folder, &self.session_id);
         let lines = match &version.content {
             CheckpointVersionContent::Created => {
                 if check_current()? == RegularFileChange::Skip {
@@ -495,15 +518,10 @@ impl FilePlan {
                 line_count,
             } => {
                 let mut copy = open_image(&copies_folder(&owner), hash.as_str())?;
-                let permissions = match mode {
-                    CopyMode::Permissions(bits) => *bits,
-                    CopyMode::Executable(true) => 0o755,
-                    CopyMode::Executable(false) => 0o644,
-                };
                 if !replace_regular_file_while(
                     target,
                     relative,
-                    ReplacementMode::Exact(permissions),
+                    ReplacementMode::Exact(*mode),
                     |file| {
                         let digest = copy_with_sha256(&mut copy, file, |_| {})?;
                         if base16ct::lower::encode_string(&digest) != hash.as_str() {

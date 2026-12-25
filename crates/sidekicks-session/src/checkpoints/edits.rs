@@ -1,7 +1,5 @@
-//! The copy kept before an agent's edit tool writes a file: the file as it stood, copied into the
-//! session's copies folder and recorded under the session's newest checkpoint, once per path in
-//! that checkpoint. A copy that fails is recorded as failed, named by the edit's tool call, so the
-//! hook that holds the edit is answered either way.
+//! Each edit tool call keeps the file as it stood before that write, including repeated edits
+//! under the same checkpoint. A failed copy is recorded against the call that requested it.
 
 use std::error::Error;
 use std::io;
@@ -30,17 +28,12 @@ use tokio::task::JoinError;
 use crate::checkpoints::copies::{
     COPIES_LOCK, CopyStore, FileCopyError, FileCopyOutcome, mark_unnamed_keep_session,
 };
-use crate::checkpoints::schema::{
-    CheckpointVersionContent, CheckpointVersionLeg, CopyMode, NotKeptReason,
-};
+use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::shadows::recorded_path;
-use crate::checkpoints::store::{
-    CheckpointVersion, holds_path, insert_version_statement, newest_checkpoint,
-};
+use crate::checkpoints::store::{CheckpointVersion, insert_version_statement, newest_checkpoint};
 
-/// The statements an edit's copy prepares on a pooled connection: the session place, its newest
-/// checkpoint and the probe of whether it already holds the path.
-pub const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 3;
+/// The session's place and newest checkpoint.
+pub const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 2;
 
 /// Why the checkpoint an edit falls under could not be read; that edit is not recorded.
 #[derive(Debug, thiserror::Error)]
@@ -48,11 +41,8 @@ enum EditCheckpointReadError {
     /// The read pool did not run the read.
     #[error("the read pool did not run the edit's read")]
     Pool(#[from] DatabaseReadError),
-    /// A later write could not invalidate this path's previous result.
-    #[error("the edit's previous file state could not be cleared")]
-    Write(#[from] sidekicks_store::database::writer::WriteError),
     /// SQLite refused a read, or a stored column does not read as its type.
-    #[error("the session's newest checkpoint or its versions of the path could not be read")]
+    #[error("the session's place or newest checkpoint could not be read")]
     Read(#[from] rusqlite::Error),
 }
 
@@ -100,7 +90,7 @@ pub struct EditCheckpoints {
     spawner: Spawner,
     /// The paths shared with file triggers, including repeat edits in one turn.
     pub file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
-    /// The pool the newest checkpoint and the probe are read through.
+    /// The pool the session's place and newest checkpoint are read through.
     reads: Arc<DatabaseReadPool>,
     /// The writer each version is recorded through.
     writer: Arc<DatabaseWriter>,
@@ -131,8 +121,8 @@ impl EditCheckpoints {
         }
     }
 
-    // Records what stands at the request's path under the session's newest checkpoint, unless the
-    // checkpoint already holds the path; every failure is logged, and none reaches the caller.
+    // Keep every edit's own before-image. Undo selects the first one but checks
+    // continuity through later writes, including a failed capture of the same path.
     async fn record(&self, request: EditCheckpointRequest, copy: EditCopy) {
         let EditCheckpointRequest {
             session_id,
@@ -151,21 +141,21 @@ impl EditCheckpoints {
             );
             return;
         };
-        let (checkpoint_id, place) =
-            match self.checkpoint_without(session_id, &edited.recorded).await {
-                Ok(Some(checkpoint_id)) => checkpoint_id,
-                Ok(None) => return,
-                Err(error) => {
-                    tracing::error!(
-                        %session_id,
-                        tool_call_id = tool_call,
-                        path = %path.display(),
-                        error = &error as &(dyn Error + 'static),
-                        "an edit's checkpoint could not be read, so the edit was not recorded"
-                    );
-                    return;
-                }
-            };
+        let (checkpoint_id, place) = match self.edit_checkpoint(session_id, &edited.recorded).await
+        {
+            Ok(Some(checkpoint_id)) => checkpoint_id,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::error!(
+                    %session_id,
+                    tool_call_id = tool_call,
+                    path = %path.display(),
+                    error = &error as &(dyn Error + 'static),
+                    "an edit's checkpoint could not be read, so the edit was not recorded"
+                );
+                return;
+            }
+        };
         let distribution = sidekicks_workspace::wsl::distribution_place(place.as_ref());
         if distribution.is_none() && !path.is_absolute() {
             tracing::warn!(%session_id,path=%path.display(),"an edit path is not absolute in this session");
@@ -283,14 +273,11 @@ impl EditCheckpoints {
         Ok(content_of(copied))
     }
 
-    // The session's newest checkpoint where it does not hold `path` yet; `None` where it does, or
-    // where the session has none, which is logged.
-    async fn checkpoint_without(
+    async fn edit_checkpoint(
         &self,
         session_id: SessionId,
         path: &FilesystemPath,
     ) -> Result<Option<(SnapshotId, Option<Place>)>, EditCheckpointReadError> {
-        let probed = path.clone();
         let newest = self
             .reads
             .read(ReadLength::Short, move |reader| {
@@ -299,16 +286,14 @@ impl EditCheckpoints {
                 };
                 let run_id = newest.checkpoint.run_id;
                 let checkpoint_id = newest.checkpoint.checkpoint_id;
-                let is_held = holds_path(reader, &checkpoint_id, &probed)?;
                 Ok(Some((
                     checkpoint_id,
-                    is_held,
                     run_id,
                     read_session_place(reader, &session_id)?,
                 )))
             })
             .await?;
-        let Some((checkpoint_id, is_held, run_id, place)) = newest else {
+        let Some((checkpoint_id, run_id, place)) = newest else {
             // An edit runs inside a turn whose prompt wrote a checkpoint.
             tracing::warn!(
                 %session_id,
@@ -322,16 +307,6 @@ impl EditCheckpoints {
             .await
         {
             tracing::warn!(%session_id, %error, "could not record the edit for workflow review");
-        }
-        if is_held {
-            self.writer
-                .write(vec![super::after_images::record(
-                    &checkpoint_id,
-                    path,
-                    None,
-                )])
-                .await?;
-            return Ok(None);
         }
         Ok(Some((checkpoint_id, place)))
     }
@@ -356,7 +331,7 @@ fn content_of(copied: FileCopyOutcome) -> CheckpointVersionContent {
         } => CheckpointVersionContent::Copy {
             hash,
             line_count,
-            mode: CopyMode::Permissions(mode),
+            mode,
         },
         FileCopyOutcome::Gone => CheckpointVersionContent::Created,
         FileCopyOutcome::Link => CheckpointVersionContent::NotKept {

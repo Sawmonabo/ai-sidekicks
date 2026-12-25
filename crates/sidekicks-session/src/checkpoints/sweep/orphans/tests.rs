@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::checkpoints::command_windows::test_fixture::{Fixture, utf8};
 use crate::checkpoints::copies::copies_folder;
-use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, CopyMode};
+use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg};
 use crate::checkpoints::shadows::large_folder;
 use crate::checkpoints::store::shadows::{
     Shadow, ShadowContent, ShadowId, VolumeFolder, insert_current_shadow_statement,
@@ -188,7 +188,7 @@ fn copy_version(fixture: &Fixture, name: &str) -> WriteStatement {
             content: CheckpointVersionContent::Copy {
                 line_count: 1,
                 hash: Sha256Hex::new(name.to_owned()).expect("a copy's hash"),
-                mode: CopyMode::Permissions(0o644),
+                mode: 0o644,
             },
             parent_real_path: FilesystemPath::new(utf8(&checkout).to_owned())
                 .expect("a recorded folder"),

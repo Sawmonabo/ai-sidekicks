@@ -34,13 +34,15 @@ use super::distribution::Capture;
 use crate::git::process::{GitCall, GitRunner};
 use crate::git::turn_snapshot::capture::{
     CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE, GitFloorReports, SparseListingPartition,
-    TURN_SNAPSHOT_SUBJECT, WORKFLOW_RUN_SNAPSHOT_SUBJECT,
+    TURN_SNAPSHOT_SUBJECT, WORKFLOW_RUN_SNAPSHOT_SUBJECT, split_nul_terminated_listing_bytes,
 };
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, plain_capture_folder};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, at, index_lock_path, joined,
 };
-use crate::git::turn_snapshot::command_capture::{CommandCaptureService, capture_checkout};
+use crate::git::turn_snapshot::command_capture::{
+    CommandCaptureService, capture_checkout, ignored_on_index,
+};
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep};
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, HeldCheckout, hold_checkout};
 use crate::git::turn_snapshot::refs::{
@@ -675,10 +677,23 @@ impl CommandCaptureService {
                 out_of_cone_entries: Vec::new(),
             }
         };
-        let sizes = checkout
+        let mut sizes = checkout
             .partition_listing_by_size(&partition.in_cone_listing)
             .await
             .map_err(at(Step::ReadPathSizes))?;
+        if subject == TURN_SNAPSHOT_SUBJECT {
+            let (ignored, ()) =
+                tokio::try_join!(ignored_on_index(checkout, scratch_index), async {
+                    sizes
+                        .verify_filters(checkout, scratch_index)
+                        .await
+                        .map_err(at(Step::ReadPathSizes))
+                },)?;
+            sizes.protect_omitted(
+                split_nul_terminated_listing_bytes(&ignored)
+                    .chain(partition.out_of_cone_entries.iter().copied()),
+            );
+        }
         let listing: &[u8] = &sizes.staged_listing;
 
         checkout
@@ -717,6 +732,7 @@ impl CommandCaptureService {
                 &skipped_embedded_repositories,
                 sparse_boundary_paths.as_deref(),
                 &sizes.left_out_entries,
+                &sizes.evidence,
                 captured_at,
             )
             .await

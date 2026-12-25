@@ -28,10 +28,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::event::envelope::EventCategory;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::transcript::turn_attribution::{
     EpochPosition, TURN_END_EVENT_TYPES, TURN_STARTED_EVENT_TYPE,
 };
@@ -71,9 +69,9 @@ pub use self::last_run::LastRunReadError;
 use self::last_run::log_marks_unwritten;
 
 /// The statements a turn end's capture prepares on a pooled connection: the run's checkout and
-/// place, the turn's pending edits and start sequence, the rollbacks, starts and steers
+/// place, the turn's start sequence, the rollbacks, starts and steers
 /// behind its standing, and the turn ends past each run's mark.
-pub const TURN_CAPTURE_STATEMENT_CAPACITY: usize = 6;
+pub const TURN_CAPTURE_STATEMENT_CAPACITY: usize = 5;
 
 // The sequence of the run's start of the turn, spelled as the unique index on turn starts spells
 // its predicate.
@@ -164,7 +162,6 @@ struct TurnEnding {
 struct TurnCheckout {
     checkout: RunCheckout,
     turn: EpochPosition,
-    edits: Vec<(SnapshotId, FilesystemPath)>,
 }
 
 // Where one run's turn ends stand in this service's run: those taken and not yet settled, the
@@ -471,18 +468,8 @@ impl TurnCapture {
                 return;
             }
         };
-        if !checkout.edits.is_empty() {
-            let writes = crate::checkpoints::after_images::capture_writes(
-                self.snapshots.packing().git(),
-                checkout.checkout.place.as_ref(),
-                checkout.checkout.source.clone(),
-                checkout.edits,
-            )
-            .await;
-            if let Err(error) = self.writer.write(writes).await {
-                tracing::warn!(%error, "could not record a turn's final edits for undo");
-            }
-        }
+        // A turn end is too late to attribute a file's current state to an
+        // individual tool. The file may have been saved independently since.
         let input = TurnSnapshotCaptureInput {
             checkout: checkout.checkout.capture(
                 session_storage_folder(&self.data_folder, &ending.session_id),
@@ -738,13 +725,7 @@ fn read_turn_checkout(
         &ending.run_id,
         turn_start + 1,
     )?;
-    let edits =
-        crate::checkpoints::store::files::pending_edits(reader, ending.run_id, ending.turn_number)?;
-    Ok(Some(TurnCheckout {
-        checkout,
-        turn,
-        edits,
-    }))
+    Ok(Some(TurnCheckout { checkout, turn }))
 }
 
 #[cfg(test)]

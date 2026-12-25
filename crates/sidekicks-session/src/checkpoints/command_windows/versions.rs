@@ -8,18 +8,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_workspace::git::turn_snapshot::command_capture::{TreeChange, TreeEntry};
 
 use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::shadows::{ShadowComparison, recorded_path};
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId};
-
-/// The git mode of a regular file.
-const REGULAR_FILE_MODE: u32 = 0o100_644;
-
-/// The git mode of an executable file.
-const EXECUTABLE_FILE_MODE: u32 = 0o100_755;
 
 /// The git mode of a symbolic link.
 const SYMBOLIC_LINK_MODE: u32 = 0o120_000;
@@ -44,12 +39,10 @@ pub struct WindowChanges<'window> {
 /// What a version keeps of its path's content before the command, before any copy is made.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum PlannedContent {
-    /// The before tree's blob, which the caller copies, put back with its executable bit.
+    /// The before tree's blob. Permissions come from the file listing.
     BeforeImage {
         /// The blob.
         blob: GitObjectId,
-        /// Whether the before entry was executable.
-        is_executable: bool,
     },
     /// The path was absent before the command, so an undo removes it.
     Created,
@@ -84,18 +77,20 @@ pub struct WindowReading {
     /// The paths no row can name, not UTF-8 or past the length bound, and a linked shadow's path
     /// that lies outside the checkout; none records anything.
     pub unnamable: Vec<PathBuf>,
-    /// Whether a linked shadow left a path's change unverified.
+    /// Whether a change went unnamed or its evidence could not be verified.
     pub has_unverified_paths: bool,
 }
 
 /// `relative` named under the checkout's real path, its components pushed one at a time so the
 /// separators are the system's. `None` when no row can hold it: not UTF-8, or past the length
 /// bound.
-pub fn checkout_path(checkout_real_path: &Path, relative: &Path) -> Option<FilesystemPath> {
-    let mut path = checkout_real_path.to_path_buf();
-    for component in relative.components() {
-        path.push(component);
-    }
+pub fn checkout_path(
+    place: Option<&Place>,
+    checkout_real_path: &Path,
+    relative: &Path,
+) -> Option<FilesystemPath> {
+    let path =
+        sidekicks_workspace::trust_envelope::checkout_path(place, checkout_real_path, relative)?;
     recorded_path(&path).ok()
 }
 
@@ -114,7 +109,7 @@ pub fn read_window_changes(changes: &WindowChanges<'_>) -> WindowReading {
         }
     }
     for change in changes.changes {
-        by_path.entry(changed_path(change)).or_default().change = Some(change);
+        by_path.entry(change.path()).or_default().change = Some(change);
     }
     for left_out in changes.after_left_out {
         by_path.entry(left_out).or_default().is_left_out_after = true;
@@ -123,8 +118,8 @@ pub fn read_window_changes(changes: &WindowChanges<'_>) -> WindowReading {
         // A path with no parent sits at the checkout's top.
         let parent = relative.parent().unwrap_or_else(|| Path::new(""));
         let (Some(path), Some(parent_real_path)) = (
-            checkout_path(changes.checkout_real_path, relative),
-            checkout_path(changes.checkout_real_path, parent),
+            checkout_path(None, changes.checkout_real_path, relative),
+            checkout_path(None, changes.checkout_real_path, parent),
         ) else {
             reading.unnamable.push(relative.to_path_buf());
             continue;
@@ -146,6 +141,7 @@ pub fn read_window_changes(changes: &WindowChanges<'_>) -> WindowReading {
             });
         }
     }
+    reading.has_unverified_paths |= !reading.unnamable.is_empty();
     reading
 }
 
@@ -229,13 +225,14 @@ fn read_path(
 
 // The content a path's before entry keeps.
 fn before_image(before: &TreeEntry) -> PlannedContent {
-    match before.mode {
-        REGULAR_FILE_MODE | EXECUTABLE_FILE_MODE => PlannedContent::BeforeImage {
+    if before.is_regular_file() {
+        PlannedContent::BeforeImage {
             blob: before.object.clone(),
-            is_executable: before.mode == EXECUTABLE_FILE_MODE,
-        },
-        SYMBOLIC_LINK_MODE => PlannedContent::NotKept(NotKeptReason::SymbolicLink),
-        _ => PlannedContent::NotKept(NotKeptReason::Failed),
+        }
+    } else if before.mode == SYMBOLIC_LINK_MODE {
+        PlannedContent::NotKept(NotKeptReason::SymbolicLink)
+    } else {
+        PlannedContent::NotKept(NotKeptReason::Failed)
     }
 }
 
@@ -251,11 +248,13 @@ fn is_gitlink_change(change: &TreeChange) -> bool {
     }
 }
 
-fn changed_path(change: &TreeChange) -> &Path {
-    match change {
-        TreeChange::Added { path, .. }
-        | TreeChange::Deleted { path, .. }
-        | TreeChange::Modified { path, .. }
-        | TreeChange::TypeChanged { path, .. } => path,
-    }
+/// The blob an ordinary file has in the captured after-tree.
+pub(super) fn after_file(change: &TreeChange) -> Option<&GitObjectId> {
+    let after = match change {
+        TreeChange::Added { after, .. }
+        | TreeChange::Modified { after, .. }
+        | TreeChange::TypeChanged { after, .. } => after,
+        TreeChange::Deleted { .. } => return None,
+    };
+    after.is_regular_file().then_some(&after.object)
 }

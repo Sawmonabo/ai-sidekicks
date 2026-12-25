@@ -73,11 +73,16 @@ pub fn file_facts_of(file: &File) -> io::Result<FileFacts> {
 /// else `0o666`, the only permission Windows keeps on a file's own attributes. Fails with the
 /// system's error from the read.
 pub fn file_mode_of(file: &File) -> io::Result<u32> {
-    Ok(if file.metadata()?.permissions().readonly() {
+    Ok(file_mode_from_metadata(&file.metadata()?))
+}
+
+/// Read-only or writable permissions from the same listing as the size.
+pub fn file_mode_from_metadata(metadata: &Metadata) -> u32 {
+    if metadata.permissions().readonly() {
         READ_ONLY_MODE
     } else {
         WRITABLE_MODE
-    })
+    }
 }
 
 /// When the entry `metadata` was read from last changed: the newer of its last write time and its

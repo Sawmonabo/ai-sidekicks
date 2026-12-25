@@ -37,7 +37,12 @@ pub fn file_facts_of(file: &File) -> io::Result<FileFacts> {
 /// with the owner's, group's and others' read, write and run), from one `fstat` of its descriptor.
 /// Fails with the stat's error.
 pub fn file_mode_of(file: &File) -> io::Result<u32> {
-    Ok(file.metadata()?.mode() & PERMISSION_BITS)
+    Ok(file_mode_from_metadata(&file.metadata()?))
+}
+
+/// The permission bits recorded in a file listing, including special bits.
+pub fn file_mode_from_metadata(metadata: &Metadata) -> u32 {
+    metadata.mode() & PERMISSION_BITS
 }
 
 // The facts one stat read: `st_dev` and `st_ino`, `st_size`, `st_nlink`, `st_mtime` and `st_ctime`.

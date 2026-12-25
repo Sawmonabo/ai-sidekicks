@@ -331,12 +331,10 @@ async fn stage_and_check_out(
     let mut written = Vec::new();
     let mut removed = Vec::new();
     for change in changes {
+        if is_kept(&kept, change.path()) {
+            continue;
+        }
         match change {
-            TreeChange::Deleted { path, .. }
-            | TreeChange::Added { path, .. }
-            | TreeChange::Modified { path, .. }
-            | TreeChange::TypeChanged { path, .. }
-                if is_kept(&kept, path) => {}
             TreeChange::Deleted { path, before } if !before.is_gitlink() => {
                 let root = tree.to_path_buf();
                 let relative = path.clone();

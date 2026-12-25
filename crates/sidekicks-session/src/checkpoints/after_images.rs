@@ -2,8 +2,9 @@
 //! removing each file, so a later editor's work survives even when the name stayed the same.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::fs::File;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_platforms::{
     FileFacts, RegularFileOpen, file_facts_of, file_mode_of, open_regular_file,
 };
-use sidekicks_std::file::hashing_copy::copy_with_sha256;
+use sidekicks_std::file::checked_file_digest;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
@@ -24,14 +25,24 @@ use sidekicks_workspace::git::turn_snapshot::capture::LARGE_FILE_BYTES;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::wsl::distribution_place;
 
+use super::schema::CheckpointVersionLeg;
+use super::store::CommandWindowId;
+use super::store::shadows::ShadowId;
+
 /// Small files are checked by contents and mode. Large files keep the same bounded
 /// evidence as the shadows used for their before-images.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum AfterImage {
     Gone,
-    Regular { digest: String, mode: u32 },
-    Large(FileFacts),
-    Pending,
+    Regular {
+        digest: String,
+        mode: u32,
+    },
+    Large {
+        facts: FileFacts,
+        mode: u32,
+        shadow: Option<ShadowId>,
+    },
     Unverified,
 }
 
@@ -46,22 +57,33 @@ impl AfterImage {
     /// Reads through the checked handle, rejecting changes during the read itself.
     pub(super) fn of(file: &File) -> io::Result<Self> {
         let facts = file_facts_of(file)?;
-        if facts.size > LARGE_FILE_BYTES {
-            return Ok(Self::Large(facts));
-        }
         let mode = file_mode_of(file)?;
-        let digest = copy_with_sha256(&mut file.take(facts.size + 1), &mut io::sink(), |_| {})?;
-        if file_facts_of(file)? != facts {
-            return Ok(Self::Unverified);
+        if facts.size > LARGE_FILE_BYTES {
+            return Ok(Self::Large {
+                facts,
+                mode,
+                shadow: None,
+            });
         }
-        Ok(Self::Regular {
-            digest: base16ct::lower::encode_string(&digest),
-            mode,
+        Ok(match checked_file_digest(file, facts, mode)? {
+            Some(digest) => Self::Regular { digest, mode },
+            None => Self::Unverified,
         })
     }
 }
 
-fn read_path(root: &Path, path: &FilesystemPath) -> io::Result<AfterImage> {
+/// An absent file is a result. An inaccessible file never authorizes a restore.
+pub(super) fn read_path(root: &Path, path: &FilesystemPath) -> AfterImage {
+    try_read_path(root, path).unwrap_or_else(|error| {
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "could not check a file after writing it"
+        );
+        AfterImage::Unverified
+    })
+}
+
+fn try_read_path(root: &Path, path: &FilesystemPath) -> io::Result<AfterImage> {
     let Ok(relative) = Path::new(path.as_str()).strip_prefix(root) else {
         return Ok(AfterImage::Unverified);
     };
@@ -80,10 +102,7 @@ pub(super) fn read_images(
     paths
         .into_iter()
         .map(|path| {
-            let image = read_path(root, &path).unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not check a file after writing it");
-                AfterImage::Unverified
-            });
+            let image = read_path(root, &path);
             (path, image)
         })
         .collect()
@@ -105,28 +124,43 @@ pub(super) async fn checked_images(
         .await
 }
 
-/// Saves the last observed state without changing which before-image the checkpoint restores.
-/// A repeated tool edit clears the state until its turn finishes.
+/// Attach a result to its own window or patch, never to an earlier edit of
+/// the same name. Undo compares each result to the next write's original.
 pub(super) fn record(
     point: &SnapshotId,
     path: &FilesystemPath,
-    image: Option<&AfterImage>,
+    window: Option<CommandWindowId>,
+    image: &AfterImage,
 ) -> WriteStatement {
-    let value = image.map(|image| serde_json::to_string(image).expect("a file image is JSON"));
+    let leg = match window {
+        Some(_) => CheckpointVersionLeg::Command,
+        None => CheckpointVersionLeg::BringBack,
+    };
+    let value = serde_json::to_string(image).expect("a file image is JSON");
     WriteStatement {
         sql: "UPDATE checkpoint_versions SET after_image = @image
-              WHERE checkpoint_id = @point AND path = @path"
+              WHERE checkpoint_id = @point AND path = @path AND leg = @leg
+                AND window_id IS @window AND after_image IS NULL"
             .into(),
         bindings: StatementBindings::Named(vec![
             text_binding("@point", point.as_str()),
             text_binding("@path", path.as_str()),
-            nullable_text_binding("@image", value.as_deref()),
+            text_binding("@leg", leg.into()),
+            nullable_text_binding(
+                "@window",
+                window
+                    .as_ref()
+                    .map(|id| id.text())
+                    .as_ref()
+                    .map(|text| text.as_str()),
+            ),
+            text_binding("@image", &value),
         ]),
-        expected_row_count: None,
+        expected_row_count: Some(1),
     }
 }
 
-/// Captures the files an edit or an applied patch left behind. Include the statements in the
+/// Captures the files an applied patch left behind. Include the statements in the
 /// write that records completion. A failed read never grants permission to overwrite a file.
 pub async fn capture_writes(
     git: &GitRunner,
@@ -146,7 +180,10 @@ pub async fn capture_writes(
     .unwrap_or_else(|error| {
         // A failed check after a successful patch must not invite a second application.
         // The unverified rows tell the preview to report each affected path as skipped.
-        tracing::warn!(%error, "could not verify the final files for undo");
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "could not verify the final files for undo"
+        );
         HashMap::new()
     });
     writes
@@ -155,7 +192,8 @@ pub async fn capture_writes(
             record(
                 point,
                 path,
-                Some(images.get(path).unwrap_or(&AfterImage::Unverified)),
+                None,
+                images.get(path).unwrap_or(&AfterImage::Unverified),
             )
         })
         .collect()

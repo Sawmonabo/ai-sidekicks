@@ -33,6 +33,7 @@ use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
+use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::FileEvidence;
 use sidekicks_workspace::git::turn_snapshot::command_capture::{
     CommandCapture as CheckoutCapture, CommandCaptureService,
 };
@@ -49,7 +50,8 @@ use crate::checkpoints::command_windows::versions::checkout_path;
 use crate::checkpoints::shadows::{ShadowPlaces, recorded_path};
 use crate::checkpoints::store::shadows::{
     Shadow, VolumeFolder, current_shadows, insert_current_shadow_statement,
-    insert_volume_folder_statement, link_window_shadow_statement, unlink_window_shadows_statement,
+    insert_volume_folder_statement, link_window_shadow_statement, retire_window_shadows_statement,
+    unlink_window_shadows_statement,
 };
 use crate::checkpoints::store::{
     CommandWindowClosing, CommandWindowId, CommandWindowOpening, close_command_window_statement,
@@ -69,10 +71,10 @@ pub mod versions;
 pub(crate) mod test_fixture;
 
 /// The statements the command windows prepare on a pooled connection: the run's checkout, the
-/// session's working folder, its newest checkpoint, the paths a checkpoint records, the session's
+/// session's working folder, its newest checkpoint, the session's
 /// current shadows, a window's shadows, the session's unused shadows, its folders on other volumes,
 /// the windows still open and the session's permission level.
-pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 10;
+pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 9;
 
 /// What [`CommandWindows`] is built from.
 pub struct CommandWindowsDeps {
@@ -169,7 +171,7 @@ struct OpenWindow {
     /// `None` when the before-capture failed.
     before: Option<BeforeCapture>,
     /// The listed large or unread paths whose shadow's take found no file.
-    absent_before: HashSet<PathBuf>,
+    absent_before: Vec<PathBuf>,
     /// Whether the command began covered, once told.
     began: Option<bool>,
 }
@@ -177,9 +179,10 @@ struct OpenWindow {
 /// What a close needs of a before-capture.
 struct BeforeCapture {
     tree: GitObjectId,
-    head: Option<GitObjectId>,
+    evidence: FileEvidence,
+    shadows: Vec<PathBuf>,
     objects: CapturedCommit,
-    checkout_real_path: PathBuf,
+    has_unverified_paths: bool,
 }
 
 /// Where a window's command runs, or why no window opens.
@@ -267,7 +270,7 @@ impl CommandWindows {
             let Some(id) = pending else {
                 return Ok(());
             };
-            if lock(&self.recorder.open_windows).contains_key(&id) {
+            if self.owns_window(&id) {
                 unowned = None;
                 tokio::select! {
                     () = closed => {}
@@ -283,6 +286,11 @@ impl CommandWindows {
                 unowned = Some(id);
             }
         }
+    }
+
+    /// Whether this daemon still owns the opening, command or closing write.
+    pub(super) fn owns_window(&self, id: &CommandWindowId) -> bool {
+        lock(&self.recorder.open_windows).contains_key(id)
     }
 
     /// Whether `session_id`'s last capture failed so badly that its command could not even be
@@ -308,7 +316,7 @@ impl CommandWindows {
         }
         let statements = open
             .iter()
-            .flat_map(|&(window_id, _)| uncovered_close_statements(window_id, false))
+            .flat_map(|&(window_id, session)| uncovered_close_statements(window_id, session, false))
             .collect();
         self.recorder.writer.write(statements).await?;
         Ok(open.len())
@@ -442,7 +450,7 @@ impl WindowRecorder {
                 read_window_place(reader, session_id, apart_run)
             })
             .await;
-        let (checkpoint_id, checkout, run_id, main_checkout) = match found {
+        let (checkpoint_id, mut checkout, run_id, main_checkout) = match found {
             Ok(WindowPlace::Found {
                 main_checkout,
                 checkpoint_id,
@@ -474,6 +482,7 @@ impl WindowRecorder {
         };
         let written = match &captured {
             Some(capture) => {
+                checkout.source = capture.source.clone();
                 self.write_covered_open(session_id, &opening, &checkout, capture, input.captured_at)
                     .await
             }
@@ -481,11 +490,11 @@ impl WindowRecorder {
                 .writer
                 .write(vec![open_command_window_statement(&opening)])
                 .await
-                .map(|_| HashSet::new())
+                .map(|_| (Vec::new(), true))
                 .map_err(WindowFailure::from),
         };
-        let absent_before = match written {
-            Ok(absent_before) => absent_before,
+        let (absent_before, has_unverified_paths) = match written {
+            Ok(evidence) => evidence,
             Err(failure) => {
                 self.write_run_uncovered(session_id, &opening).await;
                 return Err(capture_failed(failure));
@@ -501,10 +510,11 @@ impl WindowRecorder {
                 packing.pack(place.as_ref(), &objects).await;
             });
             BeforeCapture {
+                shadows: capture.shadow_paths(),
                 tree: capture.tree,
-                head: capture.head,
+                evidence: capture.evidence,
                 objects: capture.objects,
-                checkout_real_path: capture.checkout_real_path,
+                has_unverified_paths,
             }
         });
         let observed = self
@@ -515,9 +525,11 @@ impl WindowRecorder {
             window_id,
             Some(OpenWindow {
                 observed,
-                writes: self
-                    .file_writes
-                    .agent_command(run_id, checkout.source.checkout_root.clone()),
+                writes: self.file_writes.agent_command(
+                    run_id,
+                    checkout.place.clone(),
+                    checkout.source.checkout_root.clone(),
+                ),
                 session_id,
                 checkpoint_id,
                 checkout,
@@ -584,7 +596,7 @@ impl WindowRecorder {
 
     // Writes the open of `session_id`'s window whose before-capture `capture` was taken at
     // `captured_at` in `checkout`, with the session's large-file shadows brought up
-    // to date and linked, under its shadow lock; answers the listed paths whose take found no file.
+    // to date and linked under its shadow lock. Keep any gap through the close.
     async fn write_covered_open(
         &self,
         session_id: SessionId,
@@ -592,26 +604,14 @@ impl WindowRecorder {
         checkout: &RunCheckout,
         capture: &CheckoutCapture,
         captured_at: Timestamp,
-    ) -> Result<HashSet<PathBuf>, WindowFailure> {
-        let checkout_real_path = &capture.checkout_real_path;
+    ) -> Result<(Vec<PathBuf>, bool), WindowFailure> {
+        let checkout_real_path = &capture.source.checkout_root;
         let mut unnamable = 0;
         let ignored_folders = capture
             .ignored_folders
             .iter()
             .filter_map(|folder| {
-                let place = checkout.place.as_ref();
-                let named = if sidekicks_workspace::wsl::distribution_place(place).is_some() {
-                    folder.to_str().and_then(|name| {
-                        recorded_path(&sidekicks_workspace::wsl::join(
-                            place,
-                            checkout_real_path,
-                            name,
-                        ))
-                        .ok()
-                    })
-                } else {
-                    checkout_path(checkout_real_path, folder)
-                };
+                let named = checkout_path(checkout.place.as_ref(), checkout_real_path, folder);
                 unnamable += usize::from(named.is_none());
                 named
             })
@@ -627,12 +627,7 @@ impl WindowRecorder {
             repo_mount_id: Some(checkout.repo_mount_id),
             ..opening.clone()
         };
-        let listed: Vec<_> = capture
-            .large_files
-            .iter()
-            .map(|file| file.path.clone())
-            .chain(capture.unread_paths.iter().map(|path| path.path.clone()))
-            .collect();
+        let listed = capture.shadow_paths();
         let hold = self.shadow_lock.acquire(session_id).await;
         let shadows = if listed.is_empty() {
             UpdatedShadows::default()
@@ -645,7 +640,7 @@ impl WindowRecorder {
                     listed,
                     current: self.current_shadows(session_id).await?,
                     taken_at: captured_at,
-                    link_unchanged: true,
+                    take: large::Take::Open,
                 },
             )
             .await?
@@ -668,7 +663,10 @@ impl WindowRecorder {
                 "a command window's listed paths no row can name were left out of it"
             );
         }
-        Ok(shadows.absent_before)
+        let incomplete = unnamable != 0
+            || !capture.unread_paths.is_empty()
+            || !capture.skipped_embedded_repositories.is_empty();
+        Ok((shadows.absent_before, incomplete))
     }
 
     // `session_id`'s current shadows by path, read under its shadow lock.
@@ -805,12 +803,21 @@ fn uncovered_closing(window_id: CommandWindowId, is_covered: bool) -> CommandWin
     }
 }
 
-// The close of `window_id` with no after-capture and the removal of its links to shadows.
-fn uncovered_close_statements(window_id: CommandWindowId, is_covered: bool) -> [WriteStatement; 2] {
-    [
-        close_command_window_statement(&uncovered_closing(window_id, is_covered)),
-        unlink_window_shadows_statement(window_id),
-    ]
+// A failed close discards provisional results in the same transaction as the links.
+// An unrun command has only its opening shadows and can leave them current.
+fn uncovered_close_statements(
+    window_id: CommandWindowId,
+    session: SessionId,
+    is_covered: bool,
+) -> Vec<WriteStatement> {
+    let mut statements = vec![close_command_window_statement(&uncovered_closing(
+        window_id, is_covered,
+    ))];
+    if !is_covered {
+        statements.push(retire_window_shadows_statement(session, window_id));
+    }
+    statements.push(unlink_window_shadows_statement(window_id));
+    statements
 }
 
 // The rows of a shadow just taken: its session's folder on another volume where the take named

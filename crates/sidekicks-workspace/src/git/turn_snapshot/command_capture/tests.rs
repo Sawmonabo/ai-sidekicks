@@ -107,11 +107,14 @@ async fn a_before_capture_stages_ignored_files_outside_ignored_folders_and_leave
         captured.ignored_folders,
         [PathBuf::from("build/"), PathBuf::from("emptyign/")]
     );
+    let facts = sidekicks_platforms::file_facts(&repository.join("big.bin"))
+        .expect("the large file's facts read");
+    assert_eq!(facts.size, ELEVEN_MIB);
     assert_eq!(
         captured.large_files,
         [LargeFile {
             path: PathBuf::from("big.bin"),
-            size: ELEVEN_MIB,
+            facts,
         }]
     );
     let TurnSnapshotCaptureOutcome::Captured {
@@ -195,7 +198,7 @@ async fn an_after_capture_reads_a_path_past_the_size_bound_as_deleted() {
         Arc::new(CapturePacking::new(git.clone(), Arc::default())),
         Arc::new(GitFloorReports::default()),
     );
-    let input = command_in(&repository, &owner);
+    let mut input = command_in(&repository, &owner);
 
     let before = service
         .capture_before(None, &input)
@@ -211,8 +214,15 @@ async fn an_after_capture_reads_a_path_past_the_size_bound_as_deleted() {
     );
     std::fs::remove_file(repository.join("gone.bin")).expect("the file is removed");
     write_sized(&repository.join("made.bin"), ELEVEN_MIB + 3);
+    input.source = before.source.clone();
     let after = service
-        .capture_after(None, &input, &before.tree)
+        .capture_after(
+            None,
+            &input,
+            &before.tree,
+            &before.evidence,
+            before.shadow_paths(),
+        )
         .await
         .expect("the after-capture is taken");
 

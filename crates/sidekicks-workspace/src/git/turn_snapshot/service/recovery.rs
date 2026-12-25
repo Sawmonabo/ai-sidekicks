@@ -2,7 +2,7 @@
 //! with the same rules to the last turn both sides recorded. No new ref or checkout edit results.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -14,7 +14,9 @@ use crate::git::turn_snapshot::capture::{
     LEFT_OUT_PATHS_TRAILER, SKIPPED_EMBEDDED_REPOSITORIES_TRAILER, SPARSE_BOUNDARY_PATHS_TRAILER,
 };
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
-use crate::git::turn_snapshot::command_capture::{TreeChange, read_tree_changes};
+use crate::git::turn_snapshot::capture_steps::SnapshotCheckout;
+use crate::git::turn_snapshot::command_capture::TreeChange;
+use crate::git::turn_snapshot::command_capture::evidence::{EVIDENCE_TRAILER, FileEvidence};
 use crate::git::turn_snapshot::refs::{
     USE_REPLACE_REFS_PIN, build_session_start_ref, build_snapshot_ref,
 };
@@ -23,14 +25,18 @@ use crate::git::turn_snapshot::repack::CapturedCommit;
 /// File changes after a turn, with the object store holding their original bytes.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct TurnChanges {
+    /// The raw file facts at the saved turn and at this comparison.
+    pub before: FileEvidence,
+    /// Current facts, read before staging any blobs.
+    pub evidence: FileEvidence,
     /// The checkout's real root for resolving tree paths.
     pub root: PathBuf,
     /// The capture folder from which changed files can be read in batches.
     pub objects: CapturedCommit,
     /// Differences in checkout order.
     pub changes: Vec<TreeChange>,
-    /// Paths excluded at either capture, which may never be replaced or removed.
-    pub excluded: HashSet<PathBuf>,
+    /// Paths excluded at either capture. Keep the checkout's exact spellings in transit.
+    pub excluded: Vec<PathBuf>,
     /// A changed base prevents the restore from reversing new commits.
     pub branch_moved: bool,
 }
@@ -62,6 +68,7 @@ pub enum TurnChangesError {
 }
 
 struct Snapshot {
+    evidence: FileEvidence,
     tree: GitObjectId,
     parent: Option<GitObjectId>,
 }
@@ -129,19 +136,42 @@ impl super::CommandCaptureService {
         let folder = objects.capture_folder();
         let mut excluded = HashSet::new();
         let before = self
-            .snapshot(place, folder, &snapshot_ref, &mut excluded)
+            .snapshot(place, folder, &root, &snapshot_ref, &mut excluded)
             .await?;
         let after = self
-            .snapshot(place, folder, objects.commit().as_str(), &mut excluded)
+            .snapshot(
+                place,
+                folder,
+                &root,
+                objects.commit().as_str(),
+                &mut excluded,
+            )
             .await?;
-        let changes = read_tree_changes(&self.git, place, &root, folder, &before.tree, &after.tree)
-            .await
-            .map_err(|error| TurnChangesError::Compare(error.to_string()))?;
+        if excluded
+            .iter()
+            .any(|path| !crate::git::is_checkout_path(path))
+        {
+            return Err(TurnChangesError::Invalid);
+        }
+        let changes = SnapshotCheckout {
+            git: &self.git,
+            place,
+            root: &root,
+            capture_folder: folder,
+        }
+        .file_changes(
+            (&before.tree, &before.evidence),
+            (&after.tree, &after.evidence),
+        )
+        .await
+        .map_err(|error| TurnChangesError::Compare(error.to_string()))?;
         Ok(TurnChanges {
+            before: before.evidence,
+            evidence: after.evidence,
             root,
             objects,
             changes,
-            excluded,
+            excluded: excluded.into_iter().collect(),
             branch_moved: before.parent != after.parent,
         })
     }
@@ -150,6 +180,7 @@ impl super::CommandCaptureService {
         &self,
         place: Option<&Place>,
         folder: &CaptureFolder,
+        root: &Path,
         revision: &str,
         excluded: &mut HashSet<PathBuf>,
     ) -> Result<Snapshot, TurnChangesError> {
@@ -170,8 +201,14 @@ impl super::CommandCaptureService {
             Some(line) => Some(GitObjectId::new(line.to_owned()).ok_or(TurnChangesError::Invalid)?),
             None => return Err(TurnChangesError::Invalid),
         };
+        let mut evidence = None;
         for line in lines {
-            if let Some(paths) = line.strip_prefix(SKIPPED_EMBEDDED_REPOSITORIES_TRAILER) {
+            if let Some(saved) = line.strip_prefix(EVIDENCE_TRAILER) {
+                if evidence.is_some() {
+                    return Err(TurnChangesError::Invalid);
+                }
+                evidence = Some(FileEvidence::from_trailer(root, saved)?);
+            } else if let Some(paths) = line.strip_prefix(SKIPPED_EMBEDDED_REPOSITORIES_TRAILER) {
                 excluded.extend(serde_json::from_str::<Vec<PathBuf>>(paths)?);
             } else if let Some(paths) = line
                 .strip_prefix(LEFT_OUT_PATHS_TRAILER)
@@ -186,6 +223,10 @@ impl super::CommandCaptureService {
                 }
             }
         }
-        Ok(Snapshot { tree, parent })
+        Ok(Snapshot {
+            tree,
+            parent,
+            evidence: evidence.ok_or(TurnChangesError::Invalid)?,
+        })
     }
 }

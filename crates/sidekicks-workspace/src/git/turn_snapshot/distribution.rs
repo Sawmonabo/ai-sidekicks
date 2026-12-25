@@ -17,6 +17,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use super::capture::{CheckoutCaptureInput, GitFloorReports};
 use super::capture_folder::{CaptureFolder, plain_capture_folder};
 use super::command_capture::CommandCaptureService;
+use super::command_capture::evidence::FileEvidence;
 use super::refs::RunSnapshotPoint;
 use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SnapshotPoint};
 use super::retention::RunContextKey;
@@ -38,7 +39,7 @@ pub(crate) enum Capture {
     /// Compare the files to a previous turn or the session start.
     Compare(RunSnapshotPoint, bool),
     /// Capture before or after one command.
-    Command(Option<GitObjectId>),
+    Command(Option<(GitObjectId, Box<FileEvidence>)>, Vec<PathBuf>),
 }
 
 /// The owner's relative storage path and the repository whose objects it borrows.
@@ -269,9 +270,10 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                         .reply(&recorder.capture_checkout_tree(None, id, &checkout).await)
                         .await
                 }
-                Capture::Command(before) => {
+                Capture::Command(before, shadows) => {
+                    let before = before.as_ref().map(|(tree, files)| (tree, files.as_ref()));
                     stream
-                        .reply(&recorder.capture(None, &checkout, before.as_ref()).await)
+                        .reply(&recorder.capture(None, &checkout, before, shadows).await)
                         .await
                 }
                 Capture::Compare(point, start) => {

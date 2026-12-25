@@ -25,7 +25,8 @@ use jiff::Timestamp;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{
-    NULL_DEVICE_PATH, create_new_file, entry_identity, open_file_identity, path_from_program_output,
+    FileFacts, NULL_DEVICE_PATH, RegularFileOpen, create_new_file, entry_identity, file_facts_of,
+    open_file_identity, open_regular_file, path_from_program_output,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
@@ -292,6 +293,21 @@ impl SnapshotCheckout<'_> {
         })
     }
 
+    /// Read a private tree in the same checkout as its writer. A replacement ref must
+    /// never substitute another tree for a saved capture.
+    pub(super) async fn tree_output(
+        &self,
+        arguments: &[&str],
+    ) -> Result<Vec<u8>, CaptureStepError> {
+        let mut args = USE_REPLACE_REFS_PIN.to_vec();
+        args.extend_from_slice(arguments);
+        let mut call = GitCall::read(self.in_checkout(&args));
+        for (name, value) in self.capture_folder.read_environment() {
+            call = call.with_environment(name, value);
+        }
+        Ok(self.git.run(self.place, call).await?.stdout)
+    }
+
     /// The out-of-cone entries the snapshot tree `tree` does not hold, compared byte for byte
     /// against the tree read back: untracked and intent-to-add paths, which `write-tree` omits
     /// (git 2.50.1). Fails as git does.
@@ -300,26 +316,12 @@ impl SnapshotCheckout<'_> {
         tree: &GitObjectId,
         out_of_cone_entries: &[&'listing [u8]],
     ) -> Result<Vec<&'listing [u8]>, CaptureStepError> {
-        // Replace refs pinned off: a changed path set would change the trailer, an input to the id.
-        let [pin_flag, pin_setting] = USE_REPLACE_REFS_PIN;
-        let arguments = self.in_checkout(&[
-            pin_flag,
-            pin_setting,
-            "ls-tree",
-            "-r",
-            "--name-only",
-            "-z",
-            tree.as_str(),
-        ]);
-        let mut call = GitCall::read(arguments);
-        for (name, value) in self.capture_folder.read_environment() {
-            call = call.with_environment(name, value);
-        }
-        let tree_listing = self.git.run(self.place, call).await?;
+        let tree_listing = self
+            .tree_output(&["ls-tree", "-r", "--name-only", "-z", tree.as_str()])
+            .await?;
         // Byte keys: decoded names would map distinct non-UTF-8 paths to one string and subtract a
         // boundary path away.
-        let recorded: HashSet<&[u8]> =
-            split_nul_terminated_listing_bytes(&tree_listing.stdout).collect();
+        let recorded: HashSet<&[u8]> = split_nul_terminated_listing_bytes(&tree_listing).collect();
         Ok(out_of_cone_entries
             .iter()
             .copied()
@@ -349,32 +351,38 @@ impl SnapshotCheckout<'_> {
         scratch_index: &Path,
         listing: &[u8],
     ) -> Result<(), CaptureStepError> {
+        let operation = ["update-index", "--add", "--remove", "-z", "--stdin"];
+        let call = self.attribute_call(scratch_index, &operation, listing);
+        self.git.run(self.place, call).await?;
+        Ok(())
+    }
+
+    /// Check conversions and stage files under the same effective attributes.
+    pub(crate) fn attribute_call(
+        &self,
+        scratch_index: &Path,
+        operation: &[&str],
+        listing: &[u8],
+    ) -> GitCall {
         // A host `core.autocrlf` changes blob ids, a host `core.safecrlf=true` fails staging on
         // CRLF bytes under `*.txt text` (git 2.50.1), and the person's and the system's attribute
         // files must not steer conversion. `core.fileMode` is not pinned: true would replace each
         // tracked file's recorded mode with the stat mode, since the scratch index carries no stat
         // data.
         let attributes_file = format!("core.attributesFile={NULL_DEVICE_PATH}");
-        let arguments = self.write_in_checkout(&[
+        let mut arguments = self.write_in_checkout(&[
             "-c",
             "core.autocrlf=false",
             "-c",
             "core.safecrlf=false",
             "-c",
             &attributes_file,
-            "update-index",
-            "--add",
-            "--remove",
-            "-z",
-            "--stdin",
         ]);
-        let call = self
-            .writing_capture_objects(GitCall::read(arguments))
+        arguments.extend(operation.iter().map(OsString::from));
+        self.writing_capture_objects(GitCall::read(arguments))
             .with_environment("GIT_INDEX_FILE", scratch_index)
             .with_environment("GIT_ATTR_NOSYSTEM", "1")
-            .with_input(listing.to_vec());
-        self.git.run(self.place, call).await?;
-        Ok(())
+            .with_input(listing.to_vec())
     }
 
     /// Writes the tree of `scratch_index` into the capture folder and returns its id. Fails as git
@@ -472,6 +480,7 @@ impl SnapshotCheckout<'_> {
         skipped_embedded_repositories: &[&[u8]],
         sparse_boundary_paths: Option<&[&[u8]]>,
         left_out_paths: &[Vec<u8>],
+        evidence: &super::command_capture::evidence::FileEvidence,
         captured_at: Timestamp,
     ) -> Result<GitObjectId, CaptureStepError> {
         let date = to_raw_git_date(captured_at);
@@ -496,6 +505,7 @@ impl SnapshotCheckout<'_> {
             sparse_boundary_paths,
             left_out_paths,
         );
+        evidence.append_trailer(&mut message, subject);
         if subject == WORKFLOW_RUN_SNAPSHOT_SUBJECT {
             message.push('\n');
             message.push_str(CAPTURE_TIME_TRAILER);
@@ -713,6 +723,7 @@ fn partition_by_size(root: &Path, listing: &[u8]) -> SizePartition {
     let mut partition = SizePartition {
         staged_listing: Vec::with_capacity(listing.len()),
         large_files: Vec::new(),
+        evidence: Default::default(),
         unread_paths: Vec::new(),
         large_entries: Vec::new(),
         left_out_entries: Vec::new(),
@@ -727,10 +738,16 @@ fn partition_by_size(root: &Path, listing: &[u8]) -> SizePartition {
                 continue;
             }
         };
-        match std::fs::symlink_metadata(root.join(&path)) {
+        let metadata = std::fs::symlink_metadata(root.join(&path));
+        if let Ok(facts) = &metadata {
+            partition.evidence.observe(&path, facts);
+        }
+        match metadata {
             Ok(metadata) if metadata.is_file() && metadata.len() > LARGE_FILE_BYTES => {
-                let size = metadata.len();
-                partition.large_files.push(LargeFile { path, size });
+                match large_file_facts(root, &path, metadata.len()) {
+                    Ok(facts) => partition.large_files.push(LargeFile { path, facts }),
+                    Err(error) => partition.unread_paths.push(UnreadPath { path, error }),
+                }
                 partition.large_entries.push(entry.to_vec());
                 partition.left_out_entries.push(entry.to_vec());
             }
@@ -746,6 +763,17 @@ fn partition_by_size(root: &Path, listing: &[u8]) -> SizePartition {
         }
     }
     partition
+}
+
+// A later read during inspection must not become the original large-file observation.
+fn large_file_facts(root: &Path, path: &Path, size: u64) -> io::Result<FileFacts> {
+    if let RegularFileOpen::Opened(file) = open_regular_file(root, path)? {
+        let facts = file_facts_of(&file)?;
+        if facts.size == size {
+            return Ok(facts);
+        }
+    }
+    Err(io::Error::other("a large file changed during capture"))
 }
 
 // Appends `entry` to the NUL-terminated `listing`.

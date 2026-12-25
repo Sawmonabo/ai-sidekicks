@@ -23,6 +23,7 @@ use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders
 use super::uncovered::{UncoveredWork, uncovered_work};
 use super::{Checkpoint, ReachedBindings, StoredCheckpointVersion, failed_edits, versions_after};
 use crate::checkpoints::after_images::AfterImage;
+use crate::checkpoints::command_windows::CommandWindows;
 use crate::checkpoints::put_back::PutBackError;
 use crate::checkpoints::schema::{
     CheckpointVersionContent, CheckpointVersionKind, UncapturedTurnCause,
@@ -104,7 +105,8 @@ const WRITES: &str = concat!(
         WHERE ",
     available_checkpoints!(),
     ")
-    SELECT NULL AS session_id, path, after_image, written, kind, copy_hash, permissions, shadow_id FROM own
+    SELECT NULL AS session_id, path, after_image, written, kind, copy_hash, permissions, shadow_id
+    FROM own
     UNION ALL
     SELECT other.session_id, changes.path, changes.after_image, changes.rowid,
            changes.kind, changes.copy_hash, changes.permissions, changes.shadow_id
@@ -182,7 +184,7 @@ pub(in crate::checkpoints) fn first_open_window(
 pub(in crate::checkpoints) fn read_file_plan(
     reader: &Connection,
     point: &Checkpoint,
-    preview: Option<(LastRunSettled, i64)>,
+    preview: Option<(LastRunSettled, i64, &CommandWindows)>,
 ) -> Result<FilePlan, PutBackError> {
     let snapshot = reader.unchecked_transaction()?;
     let session_id = point.session_id;
@@ -254,22 +256,34 @@ pub(in crate::checkpoints) fn read_file_plan(
         let continuous = match (after_images.get(&path), kind) {
             (None, _) | (Some(AfterImage::Gone), CheckpointVersionKind::Created) => true,
             (Some(AfterImage::Regular { digest, mode }), CheckpointVersionKind::Copy) => {
-                hash.as_ref() == Some(digest) && permissions.is_none_or(|bits| bits == *mode)
+                hash.as_ref() == Some(digest) && permissions == Some(*mode)
             }
-            (Some(AfterImage::Large(facts)), CheckpointVersionKind::Shadow) => {
+            (
+                Some(AfterImage::Large {
+                    facts,
+                    shadow: Some(expected),
+                    ..
+                }),
+                CheckpointVersionKind::Shadow,
+            ) => {
                 let shadow = read_shadow(
                     &snapshot,
                     other.unwrap_or(session_id),
                     shadow.expect("a shadow version names a shadow"),
                 )?;
-                shadow.facts.as_ref() == Some(facts)
+                // Reusing the very same clone links both observations. Raw
+                // timestamp equality alone cannot establish continuity.
+                shadow.shadow_id == *expected && shadow.facts.as_ref() == Some(facts)
             }
             _ => false,
         };
+        // This restore holds only its own session's storage and volumes. A
+        // different session can reclaim its clone even after this preview.
+        let foreign_clone = other.is_some() && matches!(image, Some(AfterImage::Large { .. }));
         after_images.insert(
             path,
-            if continuous {
-                image.unwrap_or(AfterImage::Pending)
+            if continuous && !foreign_clone {
+                image.unwrap_or(AfterImage::Unverified)
             } else {
                 AfterImage::Unverified
             },
@@ -285,9 +299,10 @@ pub(in crate::checkpoints) fn read_file_plan(
     let mut commands_ran_after_point = false;
     let mut ignored = BTreeSet::new();
     let mut uncovered = Vec::new();
+    let mut unfinished = Vec::new();
     let mut shadows = HashMap::new();
     let mut volumes = Vec::new();
-    if let Some((settled, bound)) = preview {
+    if let Some((settled, bound, windows)) = preview {
         for entry in snapshot
             .prepare_cached(WINDOWS)?
             .query_map(bindings.params().as_slice(), |row| {
@@ -301,10 +316,20 @@ pub(in crate::checkpoints) fn read_file_plan(
         }
         for work in uncovered_work(&snapshot, settled, session_id, point, &later)? {
             uncovered.push(match work {
-                UncoveredWork::Command(command) => SessionRestoreUncoveredWork::Command {
-                    command: command.command,
-                    tool_call_id: command.tool_call_id,
-                },
+                UncoveredWork::Command(command)
+                    if command.unfinished && windows.owns_window(&command.window_id) =>
+                {
+                    continue;
+                }
+                UncoveredWork::Command(command) => {
+                    if command.unfinished {
+                        unfinished.push((uncovered.len(), command.window_id));
+                    }
+                    SessionRestoreUncoveredWork::Command {
+                        command: command.command,
+                        tool_call_id: command.tool_call_id,
+                    }
+                }
                 UncoveredWork::TurnEnd(turn) => SessionRestoreUncoveredWork::Turn {
                     opening_words: opening_words(&snapshot, turn.run_id, turn.turn_number, bound)?,
                     left_in: turn.left_in,
@@ -332,8 +357,30 @@ pub(in crate::checkpoints) fn read_file_plan(
                 );
             }
         }
+        for image in after_images.values() {
+            if let AfterImage::Large {
+                shadow: Some(id), ..
+            } = image
+            {
+                shadows.entry(*id).or_insert_with(|| {
+                    read_shadow(&snapshot, session_id, *id).map_err(|error| error.to_string())
+                });
+            }
+        }
         if !shadows.is_empty() {
             volumes = volume_folders(&snapshot, session_id)?;
+        }
+    }
+    drop(snapshot);
+    // The snapshot may predate a close that released its reservation
+    // while we were reading. Only show genuinely abandoned windows.
+    if !unfinished.is_empty() {
+        let mut confirmed = reader
+            .prepare_cached("SELECT covered IS 1 FROM checkpoint_commands WHERE window_id = ?1")?;
+        for (index, id) in unfinished.into_iter().rev() {
+            if confirmed.query_row([id.text().as_str()], |row| row.get::<_, bool>(0))? {
+                uncovered.remove(index);
+            }
         }
     }
     Ok(FilePlan {
@@ -354,29 +401,4 @@ pub(in crate::checkpoints) fn read_file_plan(
         ignored_folders: ignored.into_iter().collect(),
         uncovered,
     })
-}
-
-/// Paths written by file tools since the last command close, including later steers.
-pub(crate) fn pending_edits(
-    reader: &Connection,
-    run: RunId,
-    turn: SafeInt<1>,
-) -> rusqlite::Result<Vec<(SnapshotId, FilesystemPath)>> {
-    reader
-        .prepare_cached(
-            "SELECT DISTINCT point.checkpoint_id, version.path
-           FROM session_checkpoints AS point
-           JOIN checkpoint_versions AS version ON version.checkpoint_id = point.checkpoint_id
-          WHERE point.run_id = ?1 AND point.turn_number = ?2 AND version.after_image IS NULL",
-        )?
-        .query_map(
-            rusqlite::params![run.text().as_str(), i64::from(turn)],
-            |row| {
-                Ok((
-                    text_column(row, 0, super::snapshot_id)?,
-                    text_column(row, 1, FilesystemPath::new)?,
-                ))
-            },
-        )?
-        .collect()
 }

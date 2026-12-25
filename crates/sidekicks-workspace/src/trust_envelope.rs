@@ -14,6 +14,7 @@ use std::error::Error;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::RepoMountOutsideTrustEnvelopeReason;
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_platforms::PathRules;
@@ -139,14 +140,32 @@ pub(crate) fn linux_suffix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Test resolved checkout paths on the filesystem that owns their spelling.
+pub fn is_contained_at(place: Option<&Place>, path: &Path, root: &Path) -> bool {
+    if crate::wsl::distribution_place(place).is_some() {
+        return path
+            .to_str()
+            .zip(root.to_str())
+            .is_some_and(|(path, root)| linux_suffix(path, root).is_some());
+    }
+    is_contained_within(path, root)
+}
+
+/// Join a checkout-relative Git name for attribution. Use native separators locally
+/// and preserve every character of a guest name, including literal backslashes.
+pub fn checkout_path(place: Option<&Place>, root: &Path, relative: &Path) -> Option<PathBuf> {
+    if crate::wsl::distribution_place(place).is_some() {
+        return Some(crate::wsl::join(place, root, relative.to_str()?));
+    }
+    let mut path = root.to_path_buf();
+    path.extend(relative.components());
+    Some(path)
+}
+
 /// A distribution's resolved paths compare exactly, even on a Windows host.
-pub(crate) fn same_location(
-    place: Option<&sidekicks_contracts::place::Place>,
-    left: &Path,
-    right: &Path,
-) -> bool {
+pub(crate) fn same_location(place: Option<&Place>, left: &Path, right: &Path) -> bool {
     match place {
-        Some(sidekicks_contracts::place::Place::Wsl(_)) => left.as_os_str() == right.as_os_str(),
+        Some(Place::Wsl(_)) => left.as_os_str() == right.as_os_str(),
         _ => components_equal(left, right),
     }
 }

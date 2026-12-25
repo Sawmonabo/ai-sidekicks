@@ -33,7 +33,7 @@ use super::{
     versions_after,
 };
 use crate::checkpoints::schema::{
-    CheckpointVersionContent, CheckpointVersionLeg, CopyMode, NotKeptReason, schema_parts,
+    CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason, schema_parts,
 };
 
 /// A database on the checkpoint schema, the writer every write of the test goes through, which
@@ -121,31 +121,13 @@ impl Fixture {
 async fn an_undo_puts_back_the_earliest_version_after_the_point() {
     let fixture = Fixture::new().await;
     fixture
-        .record(
-            2,
-            &[version(
-                "/repo/a.txt",
-                copy('a', CopyMode::Executable(false)),
-            )],
-        )
+        .record(2, &[version("/repo/a.txt", copy('a', 0o644))])
         .await;
     let second = fixture
-        .record(
-            6,
-            &[version(
-                "/repo/a.txt",
-                copy('b', CopyMode::Executable(false)),
-            )],
-        )
+        .record(6, &[version("/repo/a.txt", copy('b', 0o644))])
         .await;
     fixture
-        .record(
-            10,
-            &[version(
-                "/repo/a.txt",
-                copy('c', CopyMode::Executable(false)),
-            )],
-        )
+        .record(10, &[version("/repo/a.txt", copy('c', 0o644))])
         .await;
     let reader = fixture.database.reader();
 
@@ -160,10 +142,7 @@ async fn an_undo_puts_back_the_earliest_version_after_the_point() {
         .expect("the versions read");
         assert_eq!(versions.len(), 1, "one version per path");
         assert_eq!(versions[0].checkpoint_id, second);
-        assert_eq!(
-            versions[0].version.content,
-            copy('b', CopyMode::Executable(false))
-        );
+        assert_eq!(versions[0].version.content, copy('b', 0o644));
     }
 }
 
@@ -406,7 +385,7 @@ fn failed() -> ShadowContent {
 }
 
 /// A copy whose hash is `digit` repeated, put back with `mode`.
-fn copy(digit: char, mode: CopyMode) -> CheckpointVersionContent {
+fn copy(digit: char, mode: u32) -> CheckpointVersionContent {
     CheckpointVersionContent::Copy {
         line_count: 1,
         hash: Sha256Hex::new(digit.to_string().repeat(64)).expect("a test hash"),

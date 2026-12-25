@@ -4,9 +4,11 @@
 //! the folder of a fetched program's versions, and a file-system step, a tree's removal among them,
 //! run off the runtime's threads.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, BufRead as _, BufReader, Read as _};
 use std::path::Path;
 
+use sidekicks_platforms::{FileFacts, file_facts_of, file_mode_of};
 use tokio::task::JoinError;
 
 use crate::scheduler::budget::run_blocking;
@@ -33,6 +35,49 @@ pub enum BlockingStepError {
     /// The step's task ended before it answered: the step panicked, or the runtime stopped.
     #[error("a blocking file-system step ended before it answered")]
     Ended(#[source] JoinError),
+}
+
+/// Hash a freshly opened file whose size is within the caller's limit. Return no
+/// digest if the read is short or its size, identity, timestamps or mode changed.
+pub fn checked_file_digest(file: &File, facts: FileFacts, mode: u32) -> io::Result<Option<String>> {
+    let mut read = 0;
+    let digest = hashing_copy::copy_with_sha256(
+        &mut file.take(facts.size.saturating_add(1)),
+        &mut io::sink(),
+        |bytes| read += bytes.len() as u64,
+    )?;
+    if read != facts.size || file_facts_of(file)? != facts || file_mode_of(file)? != mode {
+        return Ok(None);
+    }
+    Ok(Some(base16ct::lower::encode_string(&digest)))
+}
+
+/// Compare two freshly opened regular files from their current positions.
+/// Blocks, uses fixed buffers and rejects growth or truncation during the read.
+/// Callers retain both handles to recheck ownership before acting on the result.
+pub fn same_contents(left: &File, right: &File) -> io::Result<bool> {
+    let size = left.metadata()?.len();
+    if size != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let bound = size.saturating_add(1);
+    let mut left = BufReader::new(left.take(bound));
+    let mut right = BufReader::new(right.take(bound));
+    let mut compared = 0;
+    loop {
+        let a = left.fill_buf()?;
+        let b = right.fill_buf()?;
+        let count = a.len().min(b.len());
+        if count == 0 {
+            return Ok(a.is_empty() && b.is_empty() && compared == size);
+        }
+        if a[..count] != b[..count] {
+            return Ok(false);
+        }
+        compared += count as u64;
+        left.consume(count);
+        right.consume(count);
+    }
 }
 
 /// Runs `step`, a blocking file-system step, on tokio's blocking threads and answers its result,

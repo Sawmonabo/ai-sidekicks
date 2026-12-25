@@ -25,9 +25,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::cloud::ProviderCloudTasks;
 use sidekicks_session::checkpoints::copies::{COPIES_LOCK, CopyStore, FileCopyOutcome};
-use sidekicks_session::checkpoints::schema::{
-    CheckpointVersionContent, CheckpointVersionLeg, CopyMode,
-};
+use sidekicks_session::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg};
 use sidekicks_session::checkpoints::store::{
     CheckpointVersion, insert_anchor_checkpoint_statement, insert_version_statement,
 };
@@ -265,7 +263,7 @@ impl CloudMethods {
                     line_count,
                 } => CheckpointVersionContent::Copy {
                     hash,
-                    mode: CopyMode::Permissions(mode),
+                    mode,
                     line_count,
                 },
                 FileCopyOutcome::Link | FileCopyOutcome::SpecialFile => {

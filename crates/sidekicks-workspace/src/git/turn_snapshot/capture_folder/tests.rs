@@ -87,6 +87,7 @@ async fn a_capture_writes_into_its_folder_and_leaves_the_repository_as_it_was() 
             &[],
             None,
             &[],
+            &Default::default(),
             Timestamp::from_second(1_800_000_000).expect("the instant is in range"),
         )
         .await
@@ -198,7 +199,13 @@ async fn plain_folder_capture_and_undo() {
     packing.pack(None, &before.objects).await;
     std::fs::write(&file, "changed\n").expect("the file changes");
     let after = captures
-        .capture_after(None, &input, &before.tree)
+        .capture_after(
+            None,
+            &input,
+            &before.tree,
+            &before.evidence,
+            before.shadow_paths(),
+        )
         .await
         .expect("the change is captured");
     packing.pack(None, &after.capture.objects).await;

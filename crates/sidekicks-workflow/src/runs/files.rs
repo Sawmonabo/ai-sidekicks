@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, params};
@@ -71,7 +72,7 @@ pub fn read_step_files(
     run_id: WorkflowRunId,
     from: Option<&WireInstant>,
     through: Option<&WireInstant>,
-) -> rusqlite::Result<HashMap<PathBuf, DiffFileStep>> {
+) -> rusqlite::Result<HashMap<OsString, DiffFileStep>> {
     let mut statement = connection.prepare_cached(
         "WITH latest AS MATERIALIZED (
             SELECT path, node_id, workflow_version_id, MAX(changed_at)
@@ -93,7 +94,7 @@ pub fn read_step_files(
             ],
             |row| {
                 Ok((
-                    PathBuf::from(row.get::<_, String>(0)?),
+                    OsString::from(row.get::<_, String>(0)?),
                     DiffFileStep {
                         node_id: text_column(row, 1, closed_word)?,
                         node_name: text_column(row, 2, closed_word)?,

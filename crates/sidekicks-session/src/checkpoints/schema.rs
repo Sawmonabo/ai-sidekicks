@@ -112,7 +112,7 @@ pub enum CheckpointVersionContent {
         hash: Sha256Hex,
         /// The mode an undo puts back with the bytes: copies of one content are shared, so the
         /// copy's own mode is the first copier's.
-        mode: CopyMode,
+        mode: u32,
         /// Lines in the saved image, counted while copying so a preview reads only rows.
         line_count: u64,
     },
@@ -131,17 +131,6 @@ pub enum CheckpointVersionContent {
         /// The clone's lines when the closing window could still read it.
         line_count: Option<u64>,
     },
-}
-
-/// The mode a copy is put back with: the executable bit alone, all a command's capture tree holds,
-/// or the permission bits (`mode & 0o7777`) an edit's copy reads from the file. An undo puts either
-/// back with the bytes.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CopyMode {
-    /// Whether the file was executable, as git keeps it.
-    Executable(bool),
-    /// The file's permission bits.
-    Permissions(u32),
 }
 
 /// The runs' list and the checkpoint tables' own part.
@@ -288,9 +277,11 @@ CREATE UNIQUE INDEX idx_checkpoint_shadows_current ON checkpoint_shadows(session
   WHERE is_current = 1;
 CREATE INDEX idx_checkpoint_shadows_session ON checkpoint_shadows(session_id);
 
--- The shadows an open window's before-capture stood on.
+-- An open window retains its before-images. A close exchanges those links for the
+-- clones needed to verify large files before undo. Retiring the window
+-- releases those links so the shadow sweep can reclaim unused clones.
 CREATE TABLE checkpoint_window_shadows (
-  window_id  TEXT NOT NULL REFERENCES checkpoint_commands(window_id),
+  window_id  TEXT NOT NULL REFERENCES checkpoint_commands(window_id) ON DELETE CASCADE,
   shadow_id  TEXT NOT NULL REFERENCES checkpoint_shadows(shadow_id),
   PRIMARY KEY (window_id, shadow_id)
 ) STRICT;
@@ -313,8 +304,8 @@ CREATE TABLE checkpoint_owed_folders (
   place      TEXT
 ) STRICT;
 
--- One row per change a turn recorded to a path, in the order recorded. Per path an undo puts back
--- the earliest version after its point.
+-- Keep one row per write, even for repeated edits in the same checkpoint. Undo reads
+-- the first original and checks continuity through every subsequent result.
 CREATE TABLE checkpoint_versions (
   checkpoint_id     TEXT NOT NULL REFERENCES session_checkpoints(checkpoint_id),
   sequence          INTEGER NOT NULL CHECK(sequence >= 0), -- its order in the checkpoint
@@ -322,12 +313,9 @@ CREATE TABLE checkpoint_versions (
   leg               TEXT NOT NULL CHECK(leg IN ({legs})),
   kind              TEXT NOT NULL CHECK(kind IN ({kinds})),
   recorded_at       TEXT NOT NULL DEFAULT ({DATABASE_NOW_SQL}),
-  after_image       TEXT, -- the last file the work left, NULL while an edit is in progress
+  after_image       TEXT, -- verified outcome or Unverified, NULL without a confirmed result
   line_count        INTEGER CHECK(line_count >= 0),
   copy_hash         TEXT,                       -- the copy's SHA-256, present exactly on a copy
-  -- A copy's mode, exactly one of the two: the executable bit a command's capture tree holds, or
-  -- the permission bits an edit's copy read.
-  is_executable     INTEGER CHECK(is_executable IN (0, 1)),
   permissions       INTEGER CHECK(permissions BETWEEN 0 AND 4095),
   not_kept_reason   TEXT CHECK(not_kept_reason IN ({not_kept_reasons})),
   parent_real_path  TEXT NOT NULL,              -- the parent folder's real path when recorded
@@ -338,8 +326,7 @@ CREATE TABLE checkpoint_versions (
   PRIMARY KEY (checkpoint_id, sequence),
   CHECK((kind = '{copy}') = (copy_hash IS NOT NULL)),
   CHECK(kind = '{shadow}' OR (kind = '{copy}') = (line_count IS NOT NULL)),
-  CHECK(CASE WHEN kind = '{copy}' THEN (is_executable IS NULL) <> (permissions IS NULL)
-             ELSE is_executable IS NULL AND permissions IS NULL END),
+  CHECK((kind = '{copy}') = (permissions IS NOT NULL)),
   CHECK(window_id IS NULL OR tool_call_id IS NULL),
   CHECK((kind = '{not_kept}') = (not_kept_reason IS NOT NULL)),
   CHECK((kind = '{shadow}') = (shadow_id IS NOT NULL))
