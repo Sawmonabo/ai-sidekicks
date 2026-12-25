@@ -12,4 +12,5 @@ export { registerSessionsScreen } from "./contributions/screens.js";
 export { useIsFocusInPane } from "./pane-layout/hooks/useIsFocusInPane.js";
 export { paneWindowWidthsPx } from "./pane-layout/widths.js";
 export { SessionScreen } from "./SessionScreen.js";
+export { RunningCommands } from "./components/RunningCommands.js";
 export { DetachedPane } from "./pane-layout/components/DetachedPane.js";

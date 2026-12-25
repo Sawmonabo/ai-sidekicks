@@ -41,6 +41,7 @@ import {
   registerPaneLayoutCommands,
   registerSessionSearch,
   registerSessionsScreen,
+  RunningCommands,
   SessionScreen,
 } from "#renderer/features/sessions/index.js";
 import { registerSettingsScreen } from "#renderer/features/settings/index.js";
@@ -110,7 +111,7 @@ export function registerFeatureContributions(registries: ContributionRegistries)
   registerPreviewPanes(panes);
   registerTerminalPane(panes);
 
-  registerComposerView();
+  registerComposerView(RunningCommands);
   registerComposerInlineCards(inlineCards);
   registerReposInlineCards(inlineCards);
   registerInspectorInlineCards(inlineCards);

@@ -61,11 +61,16 @@
 }
 
 .meridian-approval-card__asked-target {
+  --meridian-text-box-height-cap: min(var(--meridian-enumeration-max-height), 25vh);
   margin: 0;
   font-family: var(--meridian-font-mono);
   font-size: var(--meridian-text-xs);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.meridian-approval-card__asked:focus-within {
+  border-color: var(--meridian-accent);
 }
 
 .meridian-approval-card__answer {

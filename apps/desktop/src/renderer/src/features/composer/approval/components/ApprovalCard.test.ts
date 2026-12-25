@@ -100,7 +100,7 @@ describe("Decline's why not line", () => {
     const cardFor = (id: string): React.ReactElement =>
       createElement(ApprovalCard, {
         record: pendingRecord({ id }),
-        decline: answers.declineFor(id),
+        draft: answers.draftFor(id),
         isResolving: false,
         refusal: undefined,
         onResolve: (request: ApprovalResolveRequest) => requests.push(request),

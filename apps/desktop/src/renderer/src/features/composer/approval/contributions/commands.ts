@@ -10,7 +10,8 @@ import type {
 } from "@ai-sidekicks/contracts/approval";
 
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
-import { approvalAnswer, isApprovalAnswerable } from "../offer.js";
+import type { ApprovalDraft } from "../answers.js";
+import { approvalAnswer, canApproveOnce, isApprovalAnswerable } from "../offer.js";
 
 /** The owner these rows are contributed under. */
 export const APPROVAL_COMMAND_OWNER = "approval-card";
@@ -40,7 +41,7 @@ export interface ApprovalCommandInput {
    */
   readonly resolveRefusalByApprovalId: ReadonlyMap<string, Refusal>;
   readonly resolve: (request: ApprovalResolveRequest) => Promise<void> | void;
-  readonly declineReason?: (id: string) => string | undefined;
+  readonly draftFor?: (id: string) => ApprovalDraft;
 }
 
 /** A stable id for one answer on one ask. */
@@ -58,7 +59,10 @@ export function approvalCommandRows(input: ApprovalCommandInput): readonly Appro
     if (!offersAnAnswer(record, input)) {
       continue;
     }
-    rows.push(answerRow("approve", "Approve once", record), answerRow("reject", "Decline", record));
+    if (canApproveOnce(input.draftFor?.(record.id).read())) {
+      rows.push(answerRow("approve", "Approve once", record));
+    }
+    rows.push(answerRow("reject", "Decline", record));
   }
   return rows;
 }
@@ -77,14 +81,13 @@ export function performApprovalCommand(
   if (live === undefined || !offersAnAnswer(live, input)) {
     return;
   }
-  return input.resolve(
-    approvalAnswer(
-      live,
-      row.kind === "approve" ? "approved" : "rejected",
-      undefined,
-      input.declineReason?.(live.id),
-    ),
+  const request = approvalAnswer(
+    live,
+    row.kind === "approve" ? "approved" : "rejected",
+    undefined,
+    input.draftFor?.(live.id).read(),
   );
+  if (request !== undefined) return input.resolve(request);
 }
 
 function answerRow(

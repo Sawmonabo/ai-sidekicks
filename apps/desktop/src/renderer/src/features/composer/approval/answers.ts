@@ -13,21 +13,47 @@ import type { WaitingOnPersonRecords } from "#renderer/store/session/waiting-on-
 import { approvalRequestKey } from "#renderer/store/session/waiting-on-person/states.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { isSettledAnswer } from "./offer.js";
+import { canApproveOnce, isSettledAnswer, type AnswerText } from "./offer.js";
 
 const ANSWERS = new HeldValueKey<ApprovalAnswers>();
 
-/** The optional explanation belongs to the ask, including while a list read is unavailable. */
-export class DeclineLine {
-  readonly #changes = new Emitter<void>("approval decline");
-  #text: string | undefined;
+/** The answer text belongs to the ask, including while a list read is unavailable. */
+export class ApprovalDraft {
+  readonly #changes = new Emitter<void>("approval draft");
+  readonly #offerChanged: (() => void) | undefined;
+  #text: AnswerText = {};
+  #revision = 0;
 
-  public read = (): string | undefined => this.#text;
+  public read = (): AnswerText => this.#text;
+
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
+  public constructor(offerChanged?: () => void) {
+    this.#offerChanged = offerChanged;
+  }
 
-  public edit(text: string): void {
+  /** The palette captures this answer revision without copying the person's words. */
+  public get id(): string {
+    return String(this.#revision);
+  }
+
+  public explain(declineReason: string): void {
+    this.#update({ ...this.#text, declineReason });
+  }
+
+  public correct(original: string, value: string): void {
+    const { declineReason } = this.#text;
+    this.#update({
+      ...(declineReason !== undefined && { declineReason }),
+      ...(value !== original && { editedAction: value }),
+    });
+  }
+
+  #update(text: AnswerText): void {
+    const wasAllowed = canApproveOnce(this.#text);
     this.#text = text;
+    this.#revision += 1;
     this.#changes.emit();
+    if (wasAllowed !== canApproveOnce(text)) this.#offerChanged?.();
   }
 }
 
@@ -46,7 +72,7 @@ interface Answers {
 
 class ApprovalAnswers {
   readonly #session: SessionStore | undefined;
-  readonly #declines = new Map<string, DeclineLine>();
+  readonly #drafts = new Map<string, ApprovalDraft>();
   readonly #announced = new Set<string>();
   readonly #commandFailures = new Map<string, () => void>();
   readonly #withdrawn = new Set<string>();
@@ -74,13 +100,17 @@ class ApprovalAnswers {
   public subscribeToProjection = (listener: () => void): (() => void) =>
     this.#session?.readable.subscribe(listener) ?? (() => undefined);
 
-  public declineFor = (id: string): DeclineLine => {
-    let line = this.#declines.get(id);
-    if (!line) {
-      line = new DeclineLine();
-      this.#declines.set(id, line);
+  public draftFor = (id: string): ApprovalDraft => {
+    let draft = this.#drafts.get(id);
+    if (!draft) {
+      draft = new ApprovalDraft(() => {
+        // The palette only needs to redraw when its Approve once row changes.
+        this.#answers = { ...this.#answers };
+        this.#changes.emit();
+      });
+      this.#drafts.set(id, draft);
     }
-    return line;
+    return draft;
   };
 
   /** Keep tracking a failed palette answer even when its card leaves the screen. */
@@ -118,7 +148,7 @@ class ApprovalAnswers {
     for (const id of this.#announced) {
       if (!live(id)) this.#retire(id);
     }
-    for (const id of this.#declines.keys()) {
+    for (const id of this.#drafts.keys()) {
       if (!live(id)) this.#retire(id);
     }
     for (const id of this.#commandFailures.keys()) {
@@ -192,7 +222,7 @@ class ApprovalAnswers {
 
   #retire(id: string): void {
     this.#announced.delete(id);
-    this.#declines.delete(id);
+    this.#drafts.delete(id);
     this.#clearCommand(id);
   }
 

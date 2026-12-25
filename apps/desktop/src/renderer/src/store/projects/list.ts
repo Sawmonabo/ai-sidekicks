@@ -51,6 +51,16 @@ export function canUseProjectFolder(project: ProjectListEntry): boolean {
   );
 }
 
+/** The same available Git worktree names the switcher and the approval's scope. */
+export function sessionWorktreeName(
+  session: SessionListEntry | undefined,
+  project: ProjectListEntry | undefined,
+): string | undefined {
+  return session?.shape === "project" && project?.vcsType === "git" && canUseProjectFolder(project)
+    ? (session.worktreeName ?? session.branch ?? project.name)
+    : undefined;
+}
+
 /** A plain folder is identified by the folder itself, even if the project has a custom name. */
 export function projectFolderLabel(
   project: Pick<ProjectListEntry, "name" | "folderPath" | "vcsType">,

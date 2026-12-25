@@ -32,9 +32,12 @@ export function useApprovalCommands(input: ApprovalCommandInput): void {
   const next = rows.map((row) => {
     const id = approvalCommandId(row.record.id, row.kind);
     const current = kept.get(id);
-    return current?.title === row.title && current.feedback?.sessionId === input.sessionId
+    const target = input.draftFor?.(row.record.id);
+    return current?.title === row.title &&
+      current.feedback?.sessionId === input.sessionId &&
+      current.target === target
       ? current
-      : buildApprovalCommand(id, row, inputRef, input.sessionId, input.holdFailure);
+      : buildApprovalCommand(id, row, inputRef, input, target);
   });
   if (next.length !== commands.length || next.some((command, i) => command !== commands[i])) {
     setCommands(next);
@@ -48,8 +51,8 @@ function buildApprovalCommand(
   id: string,
   row: ApprovalCommandRow,
   inputRef: React.RefObject<ApprovalCommandInput>,
-  sessionId: string | undefined,
-  holdFailure: ApprovalCommandInput["holdFailure"],
+  { sessionId, holdFailure }: ApprovalCommandInput,
+  target: CommandDefinition["target"],
 ): CommandDefinition {
   const recordId = row.record.id;
   return {
@@ -57,6 +60,7 @@ function buildApprovalCommand(
     title: row.title,
     name: row.name,
     group: APPROVAL_COMMAND_GROUP,
+    ...(target && { target }),
     feedback: {
       sessionId,
       ...(holdFailure && { holdFailure: (dismiss: () => void) => holdFailure(recordId, dismiss) }),

@@ -20,6 +20,7 @@ import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { agentNameOf, findSessionLead } from "#renderer/store/agents/list.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
+import { sessionWorktreeName } from "#renderer/store/projects/list.js";
 import type { ApprovalCommandInput } from "../contributions/commands.js";
 import type { ApprovalPlace } from "../summary.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -30,7 +31,7 @@ import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { approvalAnswersFor, type DeclineLine } from "../answers.js";
+import { approvalAnswersFor, type ApprovalDraft } from "../answers.js";
 import { useApprovalCommands } from "../hooks/useApprovalCommands.js";
 import { usePendingApprovals } from "../hooks/usePendingApprovals.js";
 import { useApprovalArrivalAnnouncement } from "../hooks/useApprovalArrivalAnnouncement.js";
@@ -41,7 +42,7 @@ import { ApprovalCard } from "./ApprovalCard.js";
 const NO_APPROVALS: readonly ApprovalProjectionRow[] = [];
 
 interface ApprovalReading extends ApprovalCommandInput {
-  readonly declineFor: (id: string) => DeclineLine;
+  readonly draftFor: (id: string) => ApprovalDraft;
   readonly takeArrival: (id: string) => boolean;
   readonly refusal: Refusal | undefined;
   readonly retry: (() => void) | undefined;
@@ -68,13 +69,13 @@ export function ApprovalProvider(props: {
     projectListFeedFor(bridge),
     sessionId,
   );
-  const branch = session?.shape === "project" ? (session.branch ?? project?.name) : undefined;
+  const worktree = sessionWorktreeName(session, project);
   const place: ApprovalPlace | undefined =
     session?.shape === "chat"
       ? { kind: "chatWorkspace" }
-      : branch === undefined
+      : worktree === undefined
         ? undefined
-        : { kind: "worktree", name: branch };
+        : { kind: "worktree", name: worktree };
   const requester = (record: ApprovalProjectionRow, includeLead = false): string | undefined =>
     record.holder.kind === "wait"
       ? "the " + record.requestedBy + " run"
@@ -115,7 +116,7 @@ export function ApprovalProvider(props: {
   const reading: ApprovalReading = {
     pending,
     takeArrival: answers.takeArrival,
-    declineFor: answers.declineFor,
+    draftFor: answers.draftFor,
     resolvingApprovalIds,
     resolveRefusalByApprovalId,
     resolve: (request) => {
@@ -131,7 +132,6 @@ export function ApprovalProvider(props: {
     ...reading,
     sessionId,
     ...(list && { holdFailure: list.holdFailure }),
-    declineReason: (id) => answers.declineFor(id).read(),
     resolve: (request) => resolve(request, "command"),
     pending: pending.filter(({ holder }) => holder.kind !== "wait" || holder.nodeId !== undefined),
   });
@@ -207,7 +207,7 @@ export function PendingApprovals(props: {
           <ApprovalCard
             key={record.id}
             record={record}
-            decline={reading.declineFor(record.id)}
+            draft={reading.draftFor(record.id)}
             position={
               shown.length > 1
                 ? `${formatCount(index + 1)} of ${formatCount(shown.length)}`

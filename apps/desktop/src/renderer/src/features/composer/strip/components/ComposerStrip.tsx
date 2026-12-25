@@ -9,7 +9,7 @@ import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
-import { canUseProjectFolder, projectFolderLabel } from "#renderer/store/projects/list.js";
+import { projectFolderLabel, sessionWorktreeName } from "#renderer/store/projects/list.js";
 import {
   listedSessionName,
   sessionNotesLabel,
@@ -43,6 +43,7 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
     projectListFeedFor(props.bridge),
     props.sessionId,
   );
+  const worktree = sessionWorktreeName(session, project);
   const [isConverting, setIsConverting] = useState(false);
   return (
     <>
@@ -59,14 +60,14 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
         {session?.shape === "project" && project !== undefined ? (
           <div className="meridian-composer-strip__project">
             <WorkspaceChip projectName={projectFolderLabel(project)} />
-            {project.vcsType === "git" && canUseProjectFolder(project) ? (
+            {worktree !== undefined ? (
               <WorktreeSwitcher
                 key={`${project.projectId}:${props.sessionId}`}
                 bridge={props.bridge}
                 sessionId={props.sessionId}
                 sessionStore={props.sessionStore}
                 project={project}
-                currentName={session.worktreeName ?? session.branch ?? project.name}
+                currentName={worktree}
                 currentBase={session.worktreeBase}
                 sessionNameOf={(id) => listedSessionName(directory, id)}
                 openDetails={props.openDetails}

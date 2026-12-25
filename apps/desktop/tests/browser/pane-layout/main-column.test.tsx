@@ -12,7 +12,7 @@ import { userEvent } from "vitest/browser";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { registerComposerView } from "#renderer/features/composer/index.js";
-import { registerPaneLayoutCommands } from "#renderer/features/sessions/index.js";
+import { registerPaneLayoutCommands, RunningCommands } from "#renderer/features/sessions/index.js";
 import {
   SESSION_ID,
   memoryStore,
@@ -37,7 +37,7 @@ const BODY_HEIGHT_PX = 3000;
 const WHEEL_TRAVEL_PX = 200;
 
 beforeAll(() => {
-  registerComposerView();
+  registerComposerView(RunningCommands);
 });
 
 afterEach(() => {

@@ -2,12 +2,13 @@
 // importing the file (a test, a graph walk) never fills the registry and collides with the real
 // owner; the composition calls it.
 
-import { createElement } from "react";
+import { createElement, type ComponentType } from "react";
 
 import {
   draftConversation,
   registerComposer,
   scratchControls,
+  type ScratchControlProps,
 } from "#renderer/registries/composer/registry.js";
 import { ConvertToProjectForm } from "../strip/components/ConvertToProjectForm.js";
 import { QuestionOptions } from "../question-card/QueuedQuestions.js";
@@ -22,11 +23,21 @@ import { DraftComposer, MessageComposer } from "../Composer.js";
 import { ComposerRestingSpace } from "../components/ComposerRestingSpace.js";
 
 /** Fill the composer registry. The owner string appears in duplicate-claim errors. */
-export function registerComposerView(): void {
+export function registerComposerView(
+  runningCommands: ComponentType<
+    Pick<ScratchControlProps, "bridge" | "sessionStore"> & { readonly children: React.ReactNode }
+  >,
+): void {
   scratchControls.register({
     owner: "composer",
     render: {
-      open: (props) => createElement(MessageComposer, { ...props, scratch: props }),
+      open: (props) =>
+        createElement(runningCommands, {
+          key: props.sessionStore.sessionId,
+          bridge: props.bridge,
+          sessionStore: props.sessionStore,
+          children: createElement(MessageComposer, { ...props, scratch: props }),
+        }),
       goalCommand,
     },
   });

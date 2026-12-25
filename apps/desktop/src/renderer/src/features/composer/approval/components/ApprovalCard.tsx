@@ -16,17 +16,19 @@ import type {
   ApprovalResolveRequest,
   RememberedScope,
 } from "@ai-sidekicks/contracts/approval";
-import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useId, useRef, useState, useSyncExternalStore } from "react";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { clampedRowIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
-import { approvalAnswer, isApprovalAnswerable } from "../offer.js";
-import type { DeclineLine } from "../answers.js";
+import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import { approvalAnswer, canApproveOnce, editableTarget, isApprovalAnswerable } from "../offer.js";
+import type { ApprovalDraft } from "../answers.js";
 import { approvalSummaryLine, type ApprovalPlace } from "../summary.js";
 import {
   APPROVAL_ACTION_BLOCK_LABELS,
@@ -46,7 +48,7 @@ import "./ApprovalCard.css";
 /** One approval record, whether its answer is in flight, and how the last one was refused. */
 export interface ApprovalCardProps {
   readonly record: ApprovalProjectionRow;
-  readonly decline: DeclineLine;
+  readonly draft: ApprovalDraft;
   /** The position beside the heading when several approvals are waiting. */
   readonly position?: string | undefined;
   /** True while this record's own resolve call is in flight. */
@@ -102,7 +104,7 @@ export function findApprovalCardAction(
 
 /** One approval request: what it asks for, its state, and the controls that answer it. */
 export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
-  const { record, onResolve, decline } = props;
+  const { record, onResolve, draft } = props;
   const titleId = useId();
   const actionRowRef = useRef<HTMLDivElement>(null);
 
@@ -111,14 +113,18 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
   const answerable = isApprovalAnswerable(record, props.refusal);
   const [standingRefusal] = useState(props.refusal);
 
-  const declineReason = useSyncExternalStore(decline.subscribe, decline.read);
+  const text = useSyncExternalStore(draft.subscribe, draft.read);
+  const { declineReason, editedAction } = text;
+  const target = answerable ? editableTarget(record) : undefined;
+  const canApprove = canApproveOnce(text);
   const requestedFocus = useRef(false);
 
   const answer = useCallback<ApprovalAnswerPress>(
     (decision, remembered) => {
-      onResolve(approvalAnswer(record, decision, remembered, decline.read()));
+      const request = approvalAnswer(record, decision, remembered, draft.read());
+      if (request !== undefined) onResolve(request);
     },
-    [onResolve, record, decline],
+    [onResolve, record, draft],
   );
 
   // Only the view whose Decline button opened the shared line takes focus.
@@ -136,8 +142,9 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
     }
     // The faces alone are walked; an arrow beside a face, and its open menu, keep their keys.
     const faces = [
-      ...(actionRowRef.current?.querySelectorAll<HTMLElement>(`.${APPROVAL_CARD_ACTION_CLASS}`) ??
-        []),
+      ...(actionRowRef.current?.querySelectorAll<HTMLElement>(
+        `.${APPROVAL_CARD_ACTION_CLASS}:enabled`,
+      ) ?? []),
     ];
     const focusedAt = faces.findIndex((face) => face === face.ownerDocument.activeElement);
     if (focusedAt < 0) {
@@ -172,7 +179,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
             className="meridian-composer-prompt__title meridian-approval-card__title"
             id={titleId}
           >
-            {approvalTitle(record)}
+            {approvalTitle(record, editedAction)}
           </h3>
           {record.state === "pending" ? null : (
             <Chip
@@ -192,6 +199,22 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
           <AskedAbout
             label={APPROVAL_ACTION_BLOCK_LABELS[record.action.kind]}
             targets={record.action.targets}
+            editor={
+              target === undefined ? undefined : (
+                <TextBox
+                  className="meridian-approval-card__asked-target"
+                  aria-label={record.action.kind === "command" ? "Command" : "Path"}
+                  aria-invalid={!canApprove}
+                  spellCheck={false}
+                  autoComplete="off"
+                  rows={1}
+                  maxRows={6}
+                  readOnly={props.isResolving}
+                  value={editedAction ?? target}
+                  onChange={(event) => draft.correct(target, event.currentTarget.value)}
+                />
+              )
+            }
           />
         )}
 
@@ -215,18 +238,18 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               onPress={() => {
                 if (declineReason === undefined) {
                   requestedFocus.current = true;
-                  decline.edit("");
+                  draft.explain("");
                   return;
                 }
                 answer("rejected", undefined);
               }}
               arrow={declineArrowFor(record, answer)}
             />
-            {record.standingAllowOffered ? (
+            {record.standingAllowOffered && record.action?.kind !== "commandInput" ? (
               <ScopedAnswer
                 label={allowLabelFor(record)}
                 faceClassName={`${ANSWER_FACE_CLASS} meridian-action-button--outline`}
-                isDisabled={props.isResolving}
+                isDisabled={props.isResolving || editedAction !== undefined}
                 onPress={() => {
                   answer("approved", ruleFor(record, "session", "allow"));
                 }}
@@ -237,7 +260,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               label="Approve once"
               faceClassName={`${ANSWER_FACE_CLASS} meridian-accent-fill`}
               answerName="approve-once"
-              isDisabled={props.isResolving}
+              isDisabled={props.isResolving || !canApprove}
               onPress={() => {
                 answer("approved", undefined);
               }}
@@ -255,7 +278,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               value={declineReason}
               disabled={props.isResolving}
               onChange={(event) => {
-                decline.edit(event.target.value);
+                draft.explain(event.target.value);
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter" || event.nativeEvent.isComposing) {
@@ -284,10 +307,11 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
 }
 
 // The standing rule can cover a shorter prefix. The title identifies the actual command.
-function approvalTitle(record: ApprovalProjectionRow): React.ReactNode {
+function approvalTitle(record: ApprovalProjectionRow, editedAction?: string): React.ReactNode {
   const action = record.action;
+  if (action?.kind === "commandInput") return <InputTitle record={record} />;
   if (action?.kind === "command" && record.category === "toolExecution") {
-    const command = action.targets[0];
+    const command = editedAction ?? action.targets[0];
     if (command !== undefined)
       return (
         <>
@@ -304,6 +328,27 @@ function approvalTitle(record: ApprovalProjectionRow): React.ReactNode {
   return APPROVAL_CATEGORY_LABELS[record.category];
 }
 
+// The provider can reuse a call id in another run. A command name is evidence
+// only when exactly one of this session's live commands matches both ids.
+function InputTitle({ record }: { readonly record: ApprovalProjectionRow }): React.ReactNode {
+  const commands = useContext(RunningCommandsContext);
+  const { holder, toolCallId } = record;
+  const matches =
+    holder.kind === "run" && toolCallId !== undefined
+      ? commands?.rows.filter(
+          ({ command }) => command.runId === holder.runId && command.toolCallId === toolCallId,
+        )
+      : undefined;
+  const only = matches?.length === 1 ? matches[0] : undefined;
+  return only === undefined ? (
+    "Send input"
+  ) : (
+    <>
+      Send input to <WireFigure value={only.command.name} truncate />
+    </>
+  );
+}
+
 /**
  * What the ask is about, each target whole in its own fixed-width run, under its label where its
  * kind has one.
@@ -311,6 +356,7 @@ function approvalTitle(record: ApprovalProjectionRow): React.ReactNode {
 function AskedAbout(props: {
   readonly label: string | undefined;
   readonly targets: readonly string[];
+  readonly editor: React.JSX.Element | undefined;
 }): React.JSX.Element {
   return (
     <section className="meridian-approval-card__asked" aria-label={props.label}>
@@ -318,12 +364,16 @@ function AskedAbout(props: {
         <span className="meridian-approval-card__asked-label">{props.label}</span>
       )}
       <div className="meridian-approval-card__asked-targets">
-        {props.targets.map((target, index) => (
-          // A file change may name the same path twice; the order is the only stable key.
-          <pre className="meridian-approval-card__asked-target" key={index}>
-            {target}
-          </pre>
-        ))}
+        {props.targets.map((target, index) =>
+          props.editor && index === props.targets.length - 1 ? (
+            <div key={index}>{props.editor}</div>
+          ) : (
+            // A file change may name the same path twice; the order is the only stable key.
+            <pre className="meridian-approval-card__asked-target" key={index}>
+              {target}
+            </pre>
+          ),
+        )}
       </div>
     </section>
   );
