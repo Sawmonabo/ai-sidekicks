@@ -21,13 +21,13 @@
 //! until every in-flight request finishes, in `held`.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use secrecy::SecretString;
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -47,6 +47,7 @@ use crate::account::auth_file::{CodexAuthTokens, is_same_token, read_codex_auth_
 use crate::account::login::CodexLoginAccountParams;
 use crate::account::token_refresh::CodexTokenRenewer;
 use crate::app_server_protocol::{ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD};
+use crate::service::home::{CodexHomeKind, resolve_codex_account_home};
 use crate::service::supervisor::CodexService;
 use crate::service::switching::hand_back::{FirstRequestWatch, HandBackWindows, WatchedSession};
 use crate::session::errors::CodexError;
@@ -94,7 +95,7 @@ pub(crate) struct CodexSwitchingAccount {
     // Held by each hand from its tokens' read through its login's answer.
     hands: tokio::sync::Mutex<()>,
     // Attached once the account legs are built; a refresh before then is refused.
-    renewer: OnceLock<CodexTokenRenewer>,
+    renewer: Arc<OnceLock<CodexTokenRenewer>>,
     // Shared with the hook a switch's answer runs, which opens it, and with its check's task.
     windows: Arc<HandBackWindows>,
     // The one switch waiting for outstanding answers, which a newer one joins.
@@ -134,12 +135,8 @@ impl CarriedAccount {
 
 // The sign-in a carried account was handed.
 enum CarriedSignIn {
-    // `ChatGPT` tokens: the access token last handed, and the token its home could not renew,
-    // which every later refresh for it is refused on at once.
-    Tokens {
-        access_token: SecretString,
-        dead_token: Option<SecretString>,
-    },
+    // The last access token handed for a ChatGPT sign-in.
+    Tokens { access_token: SecretString },
     // Its sealed API key, which Codex never asks to refresh.
     ApiKey,
 }
@@ -170,7 +167,7 @@ impl CodexSwitchingAccount {
             carried: Arc::default(),
             switches: Arc::default(),
             hands: tokio::sync::Mutex::default(),
-            renewer: OnceLock::new(),
+            renewer: Arc::default(),
             windows: Arc::default(),
             held: Mutex::default(),
             is_switch_held: watch::channel(false).0,
@@ -180,11 +177,10 @@ impl CodexSwitchingAccount {
 
     /// Keeps a separate sign-in per service, with refreshes serialized on the same account.
     pub(crate) fn in_distribution(&self) -> Self {
-        let next = Self::new(Arc::clone(&self.provider_accounts));
-        if let Some(renewer) = self.renewer.get() {
-            next.attach_renewer(renewer.clone());
+        Self {
+            renewer: Arc::clone(&self.renewer),
+            ..Self::new(Arc::clone(&self.provider_accounts))
         }
-        next
     }
 
     /// Attaches the renewer the service's token refreshes are answered through. A driver builds
@@ -204,6 +200,9 @@ impl CodexSwitchingAccount {
     /// Discards a removed or signed-out account's in-memory sign-in. The next launch then
     /// resolves the current account afresh.
     pub(crate) fn forget_account(&self, account: &ProviderAccountId) {
+        if let Some(renewer) = self.renewer.get() {
+            renewer.forget(account);
+        }
         let removed =
             lock(&self.carried).take_if(|carried| &carried.provider_account_id == account);
         if let Some(removed) = removed {
@@ -234,9 +233,9 @@ impl CodexSwitchingAccount {
             .map(|login| login.uses_plan)
     }
 
-    /// Hands a starting or rejoined switching `service`, over `connection`, the sign-in of the
-    /// account it carries, else of Codex's current account, and carries that account; a service
-    /// that carried none moves every session attached to it onto that account, as a switch does.
+    /// Hands a starting service its pinned login or the login it carries. An unpinned
+    /// service with no login or a rejected one starts on the current account and moves
+    /// its attached sessions as a switch does.
     /// An API-key account's key is handed once the service is signed out of any other kind of
     /// sign-in; a key refused after that sign-out leaves it carrying none. Signed in, the service
     /// is the one a held switch lands on. Fails with the refusal of a provider with no account
@@ -248,6 +247,18 @@ impl CodexSwitchingAccount {
         connection: &CodexAppServerConnection,
     ) -> Result<(), CodexError> {
         let hand = self.hands.lock().await;
+        // Another service can reject a later token than this stopped service
+        // remembers. Use the current selection for an unpinned restart. The
+        // selected home is read afresh, so a newer sign-in there can still work.
+        if service.home().provider_account_id().is_none()
+            && let Some(account) = self.carried_account()
+            && self
+                .renewer
+                .get()
+                .is_some_and(|renewer| renewer.has_rejected_login(&account))
+        {
+            self.carry_none();
+        }
         let handed = async {
             let Some(provider_account_id) = service
                 .home()
@@ -412,7 +423,10 @@ impl CodexSwitchingAccount {
         if carried_id != *provider_account_id {
             return Ok(false);
         }
-        let Some(tokens) = read_home_tokens(codex_home).await? else {
+        let Some(tokens) = self
+            .read_home_tokens(provider_account_id, codex_home)
+            .await?
+        else {
             return Ok(false);
         };
         if is_same_token(&handed, &tokens.access_token) {
@@ -496,7 +510,7 @@ impl CodexSwitchingAccount {
     fn carried_token(&self) -> Option<(ProviderAccountId, Option<SecretString>)> {
         lock(&self.carried).as_ref().map(|carried| {
             let access_token = match &carried.sign_in {
-                CarriedSignIn::Tokens { access_token, .. } => Some(access_token.clone()),
+                CarriedSignIn::Tokens { access_token } => Some(access_token.clone()),
                 CarriedSignIn::ApiKey => None,
             };
             (carried.provider_account_id.clone(), access_token)
@@ -511,11 +525,9 @@ impl CodexSwitchingAccount {
         access_token: SecretString,
     ) {
         if let Some(CarriedAccount {
-            sign_in:
-                CarriedSignIn::Tokens {
-                    access_token: handed,
-                    ..
-                },
+            sign_in: CarriedSignIn::Tokens {
+                access_token: handed,
+            },
             ..
         }) = lock(&self.carried)
             .as_mut()
@@ -534,22 +546,61 @@ impl CodexSwitchingAccount {
         &self,
         provider_account_id: &ProviderAccountId,
     ) -> Result<CodexHandedLogin, CodexError> {
-        let codex_home = self.resolve_home(provider_account_id).await?;
-        let mode = self
-            .provider_accounts
-            .require_port()
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
-            .read_observed_auth_mode(provider_account_id.clone())
+        let home = resolve_codex_account_home(&self.provider_accounts, provider_account_id)
             .await
-            .map_err(|error| CodexError::Driver(DriverError::Internal(error)))?;
-        if mode == Some(ProviderAuthMode::ApiKey) {
+            .map_err(CodexError::Driver)?;
+        if matches!(home.kind, CodexHomeKind::ApiKeyAccount(_)) {
             return Ok(CodexHandedLogin::ApiKey(
                 read_codex_api_key(&self.provider_accounts, provider_account_id).await?,
             ));
         }
-        Ok(CodexHandedLogin::Tokens(
-            require_home_tokens(&codex_home).await?,
-        ))
+        let tokens = self
+            .read_home_tokens(provider_account_id, &home.codex_home)
+            .await?
+            .ok_or_else(|| {
+                CodexError::Driver(DriverError::from(DomainError::new(
+                    "The Codex account needs to sign in again.",
+                    RefusalCode::ProviderAccountNotAuthenticated,
+                )))
+            })?;
+        Ok(CodexHandedLogin::Tokens(tokens))
+    }
+
+    // An account read can observe a fresh login ahead of an older refresh reply.
+    async fn read_home_tokens(
+        &self,
+        account: &ProviderAccountId,
+        home: &Path,
+    ) -> Result<Option<CodexAuthTokens>, CodexError> {
+        let renewer = self.renewer.get();
+        for first in [true, false] {
+            let before = renewer.and_then(|owner| owner.observation(account));
+            if !first {
+                // Two services may have read the same fresh login over a refusal.
+                // Retry once against a still-registered home after a concurrent change.
+                let registered = resolve_codex_account_home(&self.provider_accounts, account)
+                    .await
+                    .map_err(CodexError::Driver)?;
+                if registered.codex_home != home
+                    || !matches!(registered.kind, CodexHomeKind::Account(_))
+                {
+                    return Ok(None);
+                }
+            }
+            let tokens = read_codex_auth_tokens(home)
+                .await
+                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+            let token = tokens.as_ref().map(|tokens| &tokens.access_token);
+            if renewer.is_none_or(|owner| owner.accepts_read(account, before.as_ref(), token)) {
+                return Ok(tokens);
+            }
+            if let Some(token) = token
+                && renewer.is_some_and(|owner| owner.is_dead(account, token))
+            {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     // `login` ready to send. Codex refuses a key while handed tokens are active, so a key's
@@ -566,7 +617,6 @@ impl CodexSwitchingAccount {
             CodexHandedLogin::Tokens(tokens) => Ok(PreparedLogin {
                 sign_in: CarriedSignIn::Tokens {
                     access_token: tokens.access_token.clone(),
-                    dead_token: None,
                 },
                 params: compose_login(tokens),
                 is_signed_out: false,
@@ -583,31 +633,6 @@ impl CodexSwitchingAccount {
                 })
             }
         }
-    }
-
-    // The ChatGPT sign-in's tokens in `provider_account_id`'s home. Refuses
-    // `provider.account.notAuthenticated` where the home holds none.
-    async fn read_tokens(
-        &self,
-        provider_account_id: &ProviderAccountId,
-    ) -> Result<CodexAuthTokens, CodexError> {
-        require_home_tokens(&self.resolve_home(provider_account_id).await?).await
-    }
-
-    // `provider_account_id`'s Codex home. Fails for an account that is not registered or whose
-    // folders cannot be resolved.
-    async fn resolve_home(
-        &self,
-        provider_account_id: &ProviderAccountId,
-    ) -> Result<PathBuf, CodexError> {
-        let folders = self
-            .provider_accounts
-            .require_port()
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
-            .resolve_account_folders(provider_account_id.clone())
-            .await
-            .map_err(|error| CodexError::Driver(error.into()))?;
-        Ok(folders.configuration_folder)
     }
 }
 
@@ -644,14 +669,12 @@ impl AccountSwitches {
     }
 }
 
-// Carries `provider_account_id` on `sign_in` in `carried`, noting the change in `switches`,
-// keeping the token its home could not renew while the account stays the same on its tokens and
-// forgetting it otherwise. Answers the account carried before, `None` where none was.
+// Records a change of sign-in, returning the previous account where there was one.
 fn carry(
     carried: &Mutex<Option<CarriedAccount>>,
     switches: &AccountSwitches,
     provider_account_id: ProviderAccountId,
-    mut sign_in: CarriedSignIn,
+    sign_in: CarriedSignIn,
 ) -> Option<ProviderAccountId> {
     let mut carried = lock(carried);
     let before = carried.take();
@@ -659,16 +682,6 @@ fn carry(
         .as_ref()
         .map(|before| before.provider_account_id.clone());
     switches.note(before.as_ref(), Some(&provider_account_id));
-    if let Some(before) = before
-        && before.provider_account_id == provider_account_id
-        && let CarriedSignIn::Tokens {
-            dead_token: Some(dead),
-            ..
-        } = before.sign_in
-        && let CarriedSignIn::Tokens { dead_token, .. } = &mut sign_in
-    {
-        *dead_token = Some(dead);
-    }
     *carried = Some(CarriedAccount {
         provider_account_id,
         sign_in,
@@ -748,24 +761,6 @@ fn queue_reported_move(
             first_request,
         }))
         .is_ok();
-}
-
-// The tokens of `codex_home`'s `auth.json`, `None` where it holds none. Fails as it cannot be read.
-async fn read_home_tokens(codex_home: &Path) -> Result<Option<CodexAuthTokens>, CodexError> {
-    read_codex_auth_tokens(codex_home)
-        .await
-        .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))
-}
-
-// The tokens of `codex_home`'s `auth.json`. Refuses `provider.account.notAuthenticated` where it
-// holds none, and fails as it cannot be read.
-async fn require_home_tokens(codex_home: &Path) -> Result<CodexAuthTokens, CodexError> {
-    read_home_tokens(codex_home).await?.ok_or_else(|| {
-        CodexError::Driver(DriverError::from(DomainError::new(
-            "The Codex account's home holds no ChatGPT sign-in to hand over",
-            RefusalCode::ProviderAccountNotAuthenticated,
-        )))
-    })
 }
 
 fn compose_login(tokens: CodexAuthTokens) -> CodexLoginAccountParams {

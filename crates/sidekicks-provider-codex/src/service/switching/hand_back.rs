@@ -80,8 +80,8 @@ pub(crate) struct HandBackWindows(Mutex<WindowSlot>);
 
 #[derive(Default)]
 struct WindowSlot {
-    // How many windows were opened, the serial of the last.
-    opened: u64,
+    // An explicit close also supersedes work already queued for a window.
+    revision: u64,
     open: Option<HandBackWindow>,
 }
 
@@ -107,9 +107,9 @@ impl HandBackWindows {
     ) {
         let closed = {
             let mut slot = lock(&self.0);
-            slot.opened += 1;
+            slot.revision += 1;
             let window = HandBackWindow {
-                serial: slot.opened,
+                serial: slot.revision,
                 previous,
                 to,
                 service: Arc::downgrade(service),
@@ -124,10 +124,19 @@ impl HandBackWindows {
 
     /// Closes the window open, as a new hand does, settling every watch as unobserved.
     pub(crate) fn close(&self) {
-        let closed = lock(&self.0).open.take();
+        let closed = {
+            let mut slot = lock(&self.0);
+            slot.revision += 1;
+            slot.open.take()
+        };
         if let Some(closed) = closed {
             closed.settle(FirstRequestAfterMove::Unobserved);
         }
+    }
+
+    /// Identifies the last credential hand, even after its window was taken.
+    pub(super) fn revision(&self) -> u64 {
+        lock(&self.0).revision
     }
 
     /// The serial of the window open, which its check closes it by.
@@ -247,7 +256,6 @@ impl CodexSwitchingAccount {
             CodexHandedLogin::Tokens(tokens) => {
                 let sign_in = CarriedSignIn::Tokens {
                     access_token: tokens.access_token.clone(),
-                    dead_token: None,
                 };
                 land_hand_back(&self.carried, &service, window, sign_in, bindings);
                 CodexHandBack::Tokens(tokens)
