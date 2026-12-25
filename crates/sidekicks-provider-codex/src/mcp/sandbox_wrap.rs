@@ -161,6 +161,52 @@ pub(crate) fn sandbox_arguments(
     wrapped_arguments
 }
 
+impl CodexSandboxWrap {
+    fn arguments(&self, profile_name: &str, declared_names: &[String]) -> Vec<String> {
+        let rules = if sidekicks_platforms::distribution_of(&self.service_home).is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        sandbox_arguments(
+            &self.native_command,
+            profile_name,
+            self.profile.clone(),
+            &self.worktree,
+            &server_variable_names(declared_names, rules),
+        )
+    }
+
+    /// Verify the entire generated wrapper before comparing its policy without
+    /// the random launch name. Preserve the original program and every argument,
+    /// even those that look like switches of the wrapper itself.
+    pub(super) fn grant_entry(&self, mut entry: Map<String, Value>) -> Option<Map<String, Value>> {
+        let mut declared = read_stdio_variable_names(&entry)?;
+        let arguments = entry.get_mut(ARGS_MEMBER)?.as_array_mut()?;
+        let matches = |expected: &[String]| {
+            arguments.len() > expected.len()
+                && arguments
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual.as_str() == Some(expected.as_str()))
+        };
+        let mut expected = self.arguments(&self.profile_name, &declared);
+        if !matches(&expected) {
+            // The wrapper sets CODEX_HOME after composing its environment policy.
+            // Only an explicit declaration includes that name in the child's list.
+            let home = DESCRIPTOR.credential_home_environment_names;
+            declared.retain(|name| !home.contains(&name.as_str()));
+            expected = self.arguments(&self.profile_name, &declared);
+            if !matches(&expected) {
+                return None;
+            }
+        }
+        let stable = self.arguments("sandbox", &declared);
+        arguments.splice(..expected.len(), stable.into_iter().map(Value::String));
+        Some(entry)
+    }
+}
+
 /// `entry`, a stdio server's, run inside `wrap`'s sandbox: its `command` Codex's native program,
 /// its `args` the native command's leading arguments, the switches that select the level's
 /// profile and pin the server's environment to the names it may read, then `sandbox` with the
@@ -197,20 +243,7 @@ pub(crate) fn wrap_codex_stdio_server(
         COMMAND_MEMBER.to_owned(),
         Value::String(wrap.native_command.program.to_string_lossy().into_owned()),
     );
-    let mut wrapped_arguments = sandbox_arguments(
-        &wrap.native_command,
-        &wrap.profile_name,
-        wrap.profile.clone(),
-        &wrap.worktree,
-        &server_variable_names(
-            &declared_names,
-            if sidekicks_platforms::distribution_of(&wrap.service_home).is_some() {
-                PathRules::Posix
-            } else {
-                PathRules::NATIVE
-            },
-        ),
-    );
+    let mut wrapped_arguments = wrap.arguments(&wrap.profile_name, &declared_names);
     wrapped_arguments.push(command.clone());
     wrapped_arguments.extend(arguments);
     wrapped.insert(ARGS_MEMBER.to_owned(), json!(wrapped_arguments));

@@ -438,13 +438,17 @@ impl ServerRegistration {
         server.external.as_ref().map(Arc::downgrade)
     }
 
-    /// Names the declaration, including provider, place and scope, in one URL-safe segment.
-    pub(super) fn path(&self, server: &FrontedServer) -> ToolServerPath {
-        let bytes = serde_json::to_vec(&server.binding).expect("a server binding writes");
+    /// Include the provider, place and scope in the listener's grant or in-process name.
+    pub(super) fn path(
+        &self,
+        server: &FrontedServer,
+        mut digest: blake3::Hasher,
+    ) -> ToolServerPath {
+        serde_json::to_writer(&mut digest, &server.binding).expect("a server binding writes");
         ToolServerPath {
             session_id: self.key.0,
             conversation: self.key.1,
-            server_name: blake3::hash(&bytes).to_hex().to_string(),
+            server_name: digest.finalize().to_hex().to_string(),
         }
     }
 

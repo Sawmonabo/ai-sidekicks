@@ -39,6 +39,10 @@ pub struct FrontedServer {
     /// The effective entry before applying this session's overrides and sandbox.
     /// A reconnect must re-establish the grant if the provider reports a different entry.
     pub launch_revision: Option<blake3::Hash>,
+    /// Private identity of the effective grant a retained client may continue to use.
+    /// The listener must key this value before putting it in an address. In-process
+    /// clients never adopt a previous spawn's credentials.
+    pub adoption_receipt: Option<blake3::Hash>,
     /// The declaration's lifetime at the time the driver read its grants.
     pub lifetime: Option<McpBindingLifetime>,
     /// The settings enforced by the daemon on this route. Native settings keep their

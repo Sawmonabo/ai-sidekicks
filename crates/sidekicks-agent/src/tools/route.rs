@@ -97,8 +97,16 @@ impl AgentToolServerRoute {
             Box::new(move |servers, port| {
                 let mut entries = Vec::with_capacity(servers.len());
                 let mut admitted = Vec::with_capacity(servers.len());
+                // Only an unchanged grant can answer a previous conversation's address.
+                // Never put the private grant digest itself in a URL.
+                let seed = key.derive_key("ai-sidekicks external server grant");
                 for server in servers {
-                    let path = registration.path(&server);
+                    let Some(receipt) = server.adoption_receipt else {
+                        return Vec::new();
+                    };
+                    let mut digest = blake3::Hasher::new_keyed(&seed);
+                    digest.update(receipt.as_bytes());
+                    let path = registration.path(&server, digest);
                     let token = key.secret_of(&path);
                     let entry = ToolServerRouteEntry {
                         server_name: server.provider_name.as_str().to_owned(),

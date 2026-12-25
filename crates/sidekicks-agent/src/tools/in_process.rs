@@ -180,7 +180,7 @@ impl SpawnInProcessToolServers for SpawnToolServers {
                     preserved.push(existing.path.server_name.clone());
                     continue;
                 }
-                let path = registration.path(&server);
+                let path = registration.path(&server, blake3::Hasher::new());
                 let token = BearerToken::mint().map_err(ToolServerSecretError)?;
                 let route = request_parts(&path, &token);
                 added.push((

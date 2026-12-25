@@ -316,7 +316,14 @@ pub(crate) async fn compose_codex_call_table(
             .proxy
             .bind_source(&serving, account, worktree)?;
     }
-    let rows = policy.front(opened, service, settings, loaded, &mut servers, retained)?;
+    let rows = policy.front(
+        opened,
+        sandbox_wrap.as_ref(),
+        settings,
+        loaded,
+        &mut servers,
+        retained,
+    )?;
     let verify_empty = opened.is_some() || settings.agent_hooks.is_some();
     let hooks = ThreadHooks::prepare(service, &servers, rows, verify_empty).await?;
     Ok((servers, hooks))

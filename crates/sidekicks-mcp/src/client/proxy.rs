@@ -663,10 +663,15 @@ impl FrontedConnection for ConfiguredServer {
         self.route.is_current()
             && self.server.binding == server.binding
             && self.server.launch_revision == server.launch_revision
+            // A retained grant includes the resolved transport and sandbox policy,
+            // excluding only the randomized name of that policy.
+            && match self.server.adoption_receipt {
+                Some(receipt) => server.adoption_receipt == Some(receipt),
+                None => server.adoption_receipt.is_none() && self.server.reach == server.reach,
+            }
             && self.server.lifetime == server.lifetime
             && self.server.live_overrides == server.live_overrides
             && self.server.provider_name == server.provider_name
-            && self.server.reach == server.reach
             && self.server.enabled_tools == server.enabled_tools
             && self.server.disabled_tools == server.disabled_tools
     }

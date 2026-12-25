@@ -13,6 +13,7 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpTo
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_provider::driver::mcp_server::read::{McpConfiguredServer, McpPluginLaunch};
+use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpServerRoute, McpServerStatusEmission, McpServerStatusProducer,
     McpServerStatusSink, McpToolAnnotations, McpToolOverrides, McpToolSettings,
@@ -32,6 +33,7 @@ use super::config::server_entry::{
 };
 use super::inspection::{ListedServer, Listing};
 use super::resources::{PluginOwner, confirm_plugin, effective_reach};
+use super::sandbox_wrap::CodexSandboxWrap;
 use super::session_table::{CodexLoadedServers, is_kept_by_codex, switched_on_here};
 use crate::permission_level::codex_repository_root;
 use crate::service::supervisor::CodexService;
@@ -60,6 +62,65 @@ struct RouteSource {
     service: Weak<CodexService>,
     account: ProviderAccountId,
     folder: PathBuf,
+}
+
+impl RouteSource {
+    // A loaded conversation keeps its old address. Only an identical effective
+    // grant may answer there. Include the resolved credentials and inherited
+    // variables that the declaration itself names only by reference.
+    fn receipt(
+        &self,
+        settings: &CodexThreadSettings,
+        revision: &blake3::Hash,
+        mut entry: Map<String, Value>,
+        reach: &McpServerReach,
+        sandbox: Option<&CodexSandboxWrap>,
+        wire: &str,
+    ) -> Result<blake3::Hash, CodexError> {
+        let service = self.service.upgrade().ok_or_else(changed_route)?;
+        if let Some(wrap) = sandbox
+            && matches!(reach, McpServerReach::Stdio { .. })
+        {
+            entry = wrap.grant_entry(entry).ok_or_else(changed_route)?;
+        }
+        let (place, resolved) = match reach {
+            McpServerReach::Stdio {
+                distribution,
+                process_environment,
+                ..
+            } => (distribution, process_environment),
+            McpServerReach::Address {
+                distribution,
+                headers,
+                ..
+            } => (distribution, headers),
+        };
+        let mut hash = blake3::Hasher::new();
+        hash.update(revision.as_bytes());
+        hash.update(super::config::entry_revision(Value::Object(entry)).as_bytes());
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                &self.account,
+                wire,
+                place,
+                service.home().codex_home.as_os_str().as_encoded_bytes(),
+                self.folder.as_os_str().as_encoded_bytes(),
+                codex_repository_root(&settings.profile_folders)
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                settings.agent.as_ref().map(|agent| agent.agent_id),
+                settings
+                    .agent_settings
+                    .as_ref()
+                    .and_then(|agent| agent.tool_allowlist.as_ref()),
+                settings.level,
+                resolved,
+            ),
+        )
+        .expect("server grant fields serialize");
+        Ok(hash.finalize())
+    }
 }
 
 /// Names are local to one spawn, even when a fork and its source are live together.
@@ -510,7 +571,7 @@ impl RoutingPolicy {
     pub(crate) fn front(
         self,
         opened: Option<&CodexDaemonToolServers>,
-        service: &CodexService,
+        sandbox: Option<&CodexSandboxWrap>,
         settings: &CodexThreadSettings,
         loaded: &CodexLoadedServers,
         servers: &mut Map<String, Value>,
@@ -519,6 +580,7 @@ impl RoutingPolicy {
         let proxy = opened.map(|opened| &opened.callback_tools.proxy);
         let mut candidates = Vec::new();
         let mut routes = Vec::new();
+        let mut names = HashMap::new();
         // Keep the same snapshot used for the overrides through any concurrent helper reopen.
         let mut selected = self.selected;
         selected.retain(|_, binding| loaded.is_active(binding, servers));
@@ -561,6 +623,9 @@ impl RoutingPolicy {
                 .map(|entry| entry.members().clone())
                 .unwrap_or_default();
             entry.extend(overlay.clone());
+            let proxy = proxy.ok_or_else(changed_route)?;
+            let source = proxy.source.get().ok_or_else(changed_route)?;
+            let service = source.service.upgrade().ok_or_else(changed_route)?;
             let reach = match effective_reach(
                 &entry,
                 binding,
@@ -579,16 +644,29 @@ impl RoutingPolicy {
                         cause: Some(Box::new(error)),
                     }
                 })?;
-            let status: McpServerStatusProducer = proxy
-                .expect("only an opened route has selected bindings")
-                .clone();
+            let status: McpServerStatusProducer = proxy.clone();
             let Some(revision) = loaded.launch_revisions.get(binding.server_name()) else {
                 return Err(changed_route());
+            };
+            let wire = if loaded.is_loaded(name) {
+                let alias = alias_for(name, loaded, servers, &names);
+                names.insert(alias.clone(), binding.server_name().clone());
+                alias
+            } else {
+                name.to_owned()
             };
             candidates.push(FrontedServer {
                 provider_name: binding.server_name().clone(),
                 binding: binding.clone(),
                 launch_revision: Some(*revision),
+                adoption_receipt: Some(source.receipt(
+                    settings,
+                    revision,
+                    entry.clone(),
+                    &reach,
+                    sandbox,
+                    &wire,
+                )?),
                 lifetime: self.tools.lifetimes.get(binding.server_name()).cloned(),
                 live_overrides: (plugin || matches!(binding, McpServerBindingRef::Managed { .. }))
                     .then(|| {
@@ -604,24 +682,20 @@ impl RoutingPolicy {
                 enabled_tools: filters.enabled_tools,
                 disabled_tools: filters.disabled_tools.unwrap_or_default(),
             });
-            routes.push((binding.server_name().clone(), entry));
+            routes.push((wire, entry));
         }
         let entries = opened
             .map(|opened| opened.front(candidates, retained))
             .transpose()?
             .unwrap_or_default();
-        let mut names = HashMap::new();
-        for ((original, mut entry), registration) in routes.into_iter().zip(entries.iter()) {
+        for ((wire, mut entry), registration) in routes.into_iter().zip(entries.iter()) {
             let route = &registration.entry;
-            let name = original.as_str();
-            let wire = if loaded.is_loaded(name) {
-                let alias = alias_for(name, loaded, servers);
-                servers.insert(name.to_owned(), json!({ENTRY_SWITCH_MEMBER:false}));
-                names.insert(alias.clone(), original);
-                alias
-            } else {
-                name.to_owned()
-            };
+            if let Some(original) = names.get(&wire) {
+                servers.insert(
+                    original.as_str().to_owned(),
+                    json!({ENTRY_SWITCH_MEMBER:false}),
+                );
+            }
             entry.retain(|name, value| {
                 !value.is_null()
                     && matches!(
@@ -664,7 +738,7 @@ impl RoutingPolicy {
             {
                 continue;
             }
-            let alias = alias_for(name, loaded, servers);
+            let alias = alias_for(name, loaded, servers, &names);
             if let Some(native) =
                 servers.insert(name.to_owned(), json!({ENTRY_SWITCH_MEMBER:false}))
             {
@@ -739,15 +813,22 @@ struct ToolFilters {
 
 // Codex leaves an existing mcp__ prefix in place when it qualifies a tool. Prefer that
 // spelling to preserve the names in commands and hooks even for a loaded stdio server.
-fn alias_for(name: &str, loaded: &CodexLoadedServers, servers: &Map<String, Value>) -> String {
+fn alias_for(
+    name: &str,
+    loaded: &CodexLoadedServers,
+    servers: &Map<String, Value>,
+    reserved: &HashMap<String, McpServerName>,
+) -> String {
+    let unused = |name: &str| {
+        !loaded.owns_name(name) && !servers.contains_key(name) && !reserved.contains_key(name)
+    };
     let preferred = name
         .strip_prefix(TOOL_SERVER_TOOL_PREFIX)
         .filter(|remaining| !remaining.is_empty())
         .map_or_else(|| format!("{TOOL_SERVER_TOOL_PREFIX}{name}"), str::to_owned);
     if !is_kept_by_codex(&preferred)
         && !DAEMON_TOOL_SERVER_NAMES.contains(&preferred.as_str())
-        && !loaded.owns_name(&preferred)
-        && !servers.contains_key(&preferred)
+        && unused(&preferred)
         && McpServerName::new(preferred.clone()).is_ok()
     {
         return preferred;
@@ -755,7 +836,7 @@ fn alias_for(name: &str, loaded: &CodexLoadedServers, servers: &Map<String, Valu
     let hash = blake3::hash(name.as_bytes()).to_hex();
     for suffix in 0u64.. {
         let candidate = format!("{TOOL_SERVER_TOOL_PREFIX}server_{}_{suffix}", &hash[..16]);
-        if !loaded.owns_name(&candidate) && !servers.contains_key(&candidate) {
+        if unused(&candidate) {
             return candidate;
         }
     }

@@ -200,6 +200,7 @@ impl LiveClaudeSession {
                 provider_name: name.clone(),
                 binding: binding.clone(),
                 launch_revision: None,
+                adoption_receipt: None,
                 lifetime: lifetimes.get(&name).cloned(),
                 live_overrides: overrides
                     .as_ref()
