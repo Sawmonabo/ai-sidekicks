@@ -33,14 +33,10 @@ pub enum DispatchError {
     /// The run engine's route or read failed.
     #[error(transparent)]
     Engine(RunEngineError),
-    /// The queue's read of the run's waiting messages failed.
-    #[error("the queue could not read the run's waiting messages")]
-    Queue(#[source] InterruptQueueError),
     /// The retry's refusal gave a reason that is no machine-readable cause.
     #[error("the retry's refusal gave a reason that cannot be recorded")]
     RejectionReason(#[source] TextError),
-    /// A token or spend limit's run ended and was continued before the dispatch, so the continued
-    /// run's own stop cuts it.
+    /// The requested run ended and continued before dispatch. Its new turn owns its own stop.
     #[error("the run ended and was continued before the dispatch")]
     RunContinued,
 }
@@ -240,7 +236,6 @@ pub(super) fn failure_text_of(error: &DispatchError) -> String {
         DispatchError::Driver(driver) => driver_failure_text(driver),
         DispatchError::NoDriver(LiveRunDriverError::Unbound { .. })
         | DispatchError::Engine(_)
-        | DispatchError::Queue(_)
         | DispatchError::RejectionReason(_)
         | DispatchError::RunContinued => describe_error(error),
     }

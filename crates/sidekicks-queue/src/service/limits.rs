@@ -1,6 +1,7 @@
 //! Continue only the current run on each row. The end event's id deduplicates a raise
 //! racing the notification that its last provider acknowledged the stop.
 
+use std::error::Error;
 use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension as _, named_params};
@@ -15,19 +16,26 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_session::agent_tree::{agent_queue_handle, latest_child_run};
-use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, QueueMessageBody};
+use sidekicks_session::agent_tree::store::read_node;
+use sidekicks_session::agent_tree::{agent_queue_handle, child_queue_agent, latest_child_run};
+use sidekicks_session::interventions::mint_client_key;
+use sidekicks_session::queue_store::limits::{
+    LimitRelease, PendingLimit, forget_limit_release, request_limit_release,
+};
+use sidekicks_session::queue_store::{
+    QueueItemReader, QueueMessageBody, continue_waiting_statement,
+};
 use sidekicks_session::run::agent::RunAgentReader;
-use sidekicks_session::run::read::{read_run_through, safe_run_version};
+use sidekicks_session::run::read::{RunStateReader, read_run_through, safe_run_version};
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
 use super::RunQueue;
 use crate::error::QueueError;
-use crate::run_lifecycle::ContinueCause;
-use crate::send::{QueueSendItem, QueueSendMessage, continue_words};
+use crate::send::{QueueSendItem, QueueSendMessage, SendTarget, continue_words};
 
 static LIMITED_RUNS: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -36,7 +44,7 @@ static LIMITED_RUNS: LazyLock<String> = LazyLock::new(|| {
         JOIN session_events e ON e.session_id = r.session_id AND e.run_id = r.run_id
         LEFT JOIN agent_tree_nodes n ON n.own_run_id = r.run_id
         WHERE r.session_id = @session AND r.state = @state
-          AND e.type = @ended AND {} AND e.sequence = (
+          AND e.type = @ended AND e.run_version = r.run_version AND {} AND e.sequence = (
               SELECT MAX(last.sequence) FROM session_events last
               WHERE last.session_id = r.session_id AND last.run_id = r.run_id
                 AND last.type = @ended AND {})
@@ -54,7 +62,6 @@ static LIMITED_RUNS: LazyLock<String> = LazyLock::new(|| {
 });
 
 struct LimitedRun {
-    id: RunId,
     handle: Option<ChildHandle>,
     key: ClientUuid,
 }
@@ -93,7 +100,7 @@ impl RunQueue {
         device: DeviceId,
         raised: Raised,
     ) -> Result<(), QueueError> {
-        let hold = self.session_lock.hold_session(session_id).await;
+        let (hold, settled) = self.session_lock.hold_settled(session_id).await;
         let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
         let runs = self
             .pool
@@ -147,7 +154,7 @@ impl RunQueue {
                         // The step owns its opening, cancellation and continuation, even while held.
                         _ => continue,
                     };
-                    runs.push(LimitedRun { id, handle, key });
+                    runs.push(LimitedRun { handle, key });
                 }
                 Ok::<_, QueueError>(runs)
             })
@@ -156,45 +163,18 @@ impl RunQueue {
             return Ok(());
         }
         self.refuse_unchangeable(session_id).await?;
-        let mut children = Vec::new();
-        let mut waiting_for = Vec::new();
-        for run in runs {
-            if self.read_saved_item(session_id, &run.key).await?.is_some() {
-                continue;
-            }
-            if let Some(handle) = run.handle {
-                if waiting_for.contains(&handle) {
-                    continue;
-                }
-                if !self.read_waiting(run.id).await?.is_empty() {
-                    self.lifecycle.settle_ended_run(session_id, run.id);
-                } else {
-                    children.push(AgentChildRunSteerRequest {
-                        session_id,
-                        child_handle: handle,
-                        content: continue_words(),
-                        client_idempotency_key: run.key,
-                        replaces_queue_item_id: None,
-                    });
-                }
-            } else {
-                let cause = if raised == Raised::Spend {
-                    ContinueCause::SpendLimitRaised
-                } else {
-                    ContinueCause::Send
-                };
-                waiting_for = self
-                    .continue_lead(&hold, run.id, run.key, device.clone(), cause)
-                    .await?;
-            }
-        }
-        drop(hold);
-        // Native helpers that ended are addressed through a parent turn. The same steer takes a
-        // held helper back to its own tool hook and a standalone agent back to its queue.
-        for request in children {
-            self.steer_child(request, device.clone()).await?;
-        }
-        Ok(())
+        // The limit is already saved. Keep the release even if a previous
+        // choice still owns the queue, before selecting any waiting words.
+        self.writer
+            .write(
+                runs.iter()
+                    .map(|run| {
+                        request_limit_release(session_id, &run.key, &device, run.handle.as_ref())
+                    })
+                    .collect(),
+            )
+            .await?;
+        self.apply_or_defer_limits(&hold, settled).await
     }
 
     /// The step row's Continue targets this specific end. Other requests follow pause/resume.
@@ -211,7 +191,7 @@ impl RunQueue {
             return Ok(None);
         };
         let session_id = run.session_id;
-        let hold = self.session_lock.hold_session(session_id).await;
+        let (hold, settled) = self.session_lock.hold_settled(session_id).await;
         if self
             .admission
             .interrupt_trigger(session_id, run_id)
@@ -234,34 +214,47 @@ impl RunQueue {
                     return Ok(None);
                 }
                 let sql = format!(
-                    "SELECT e.id, json_extract(e.payload,'$.runVersion') FROM session_events e
-                WHERE e.session_id=@session AND e.run_id=@run AND e.type=@reached AND {}
-                ORDER BY e.sequence DESC LIMIT 1",
-                    readable_event_sql("e")
+                    "SELECT ending.id FROM session_events ending
+                     WHERE ending.session_id=@session AND ending.run_id=@run
+                       AND ending.run_version=@version AND ending.type=@interrupted
+                       AND {} AND json_extract(ending.payload,'$.trigger')='stepLimit'
+                       AND @expected=(
+                           SELECT json_extract(e.payload,'$.runVersion') FROM session_events e
+                           WHERE e.session_id=@session AND e.run_id=@run AND e.type=@reached
+                             AND e.sequence < ending.sequence AND {}
+                           ORDER BY e.sequence DESC LIMIT 1)",
+                    readable_event_sql("ending"),
+                    readable_event_sql("e"),
                 );
-                Ok(reader
+                let key = reader
                     .prepare_cached(&sql)?
                     .query_row(
                         named_params! {
                             "@session": session_id.text().as_str(),
                             "@run": run_id.text().as_str(),
+                            "@version": run.version,
+                            "@expected": expected,
                             "@reached": SessionEventType::AgentRunStepLimitReached.as_str(),
+                            "@interrupted": SessionEventType::AgentRunInterrupted.as_str(),
                             "@read_bound": bound,
                         },
-                        |row| Ok((text_column(row, 0, ClientUuid::new)?, row.get::<_, i64>(1)?)),
+                        |row| text_column(row, 0, ClientUuid::new),
                     )
-                    .optional()?
-                    .and_then(|(key, version)| (expected == version).then_some(key)))
+                    .optional()?;
+                let granted = QueueItemReader::new(reader).requests_continue(run_id)?;
+                Ok(key.map(|key| (key, granted)))
             })
             .await?;
-        let Some(key) = key else {
+        let Some((key, granted)) = key else {
             return Ok(None);
         };
         self.refuse_unchangeable(session_id).await?;
-        if self.read_saved_item(session_id, &key).await?.is_none() {
-            self.continue_lead(&hold, run_id, key, device, ContinueCause::Send)
+        if !granted {
+            self.writer
+                .write(vec![request_limit_release(session_id, &key, &device, None)])
                 .await?;
         }
+        self.apply_or_defer_limits(&hold, settled).await?;
         Ok(Some(AgentRunControlResponse {
             run_id,
             new_state: run.state,
@@ -270,43 +263,248 @@ impl RunQueue {
         }))
     }
 
-    async fn continue_lead(
+    async fn apply_or_defer_limits(
         &self,
         hold: &KeyHold<'_, SessionId>,
-        run_id: RunId,
-        key: ClientUuid,
-        device_id: DeviceId,
-        cause: ContinueCause,
-    ) -> Result<Vec<ChildHandle>, QueueError> {
+        settled: Result<(), QueueError>,
+    ) -> Result<(), QueueError> {
+        match settled {
+            Ok(()) => self.settle_limit_releases(hold).await,
+            Err(QueueError::SettlementPending(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Process each end under its queue hold. A later hold after a delayed
+    /// receipt or interrupt retries only the ends still outstanding.
+    pub(super) async fn settle_limit_releases(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+    ) -> Result<(), QueueError> {
         let session_id = *hold.key();
-        let waiting = self.read_waiting(run_id).await?;
-        let children = waiting
-            .iter()
-            .filter_map(|item| item.child_handle.clone())
-            .collect();
-        if self.admission.is_starting(run_id) {
-            return Ok(children);
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        let (pending, granted) = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let queue = QueueItemReader::new(reader);
+                let pending = queue.pending_limits(session_id, bound)?;
+                // A release can commit its words and grant just before scheduling
+                // fails. Only a still-queued grant for this exact end may retry.
+                let granted = match queue.read_current_lead_run(&session_id)? {
+                    Some(lead)
+                        if lead.state == RunState::Interrupted
+                            && queue.requests_continue(lead.run_id)? =>
+                    {
+                        Some(lead.run_id)
+                    }
+                    _ => None,
+                };
+                Ok::<_, QueueError>((pending, granted))
+            })
+            .await?;
+        if (pending.is_empty() && granted.is_none())
+            || self.admission.reached_limit(session_id).await?.is_some()
+        {
+            return Ok(());
         }
-        self.lifecycle.settle_end(hold, run_id).await?;
-        if waiting.iter().any(QueueItemRecord::goes_to_lead) {
+        self.refuse_unchangeable(session_id).await?;
+        if let Some(run_id) = granted
+            && !self.admission.is_starting(run_id)
+        {
             self.lifecycle
-                .continue_interrupted_run(hold, run_id, cause)
-                .await?;
-        } else {
-            let (_, provider_account_id, _) =
-                self.admission.admit_session_account(session_id).await?;
-            let message = QueueSendMessage {
-                mentions: Vec::new(),
-                item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
-                provider_account_id,
-                run_config: self.admission.lead_run_config(session_id).await?,
-                body: QueueMessageBody::words(continue_words()),
-                client_idempotency_key: key,
-            };
-            self.sends
-                .send(hold, QueueSendItem::Message { message, device_id }, None)
+                .continue_interrupted_run(hold, run_id)
                 .await?;
         }
-        Ok(children)
+        for request in pending {
+            let release = match request {
+                PendingLimit::Expired(key) => {
+                    self.writer.write(vec![forget_limit_release(&key)]).await?;
+                    continue;
+                }
+                PendingLimit::Current(release) => release,
+            };
+            if lock(&self.continuing_children).contains(&release.key) {
+                continue;
+            }
+            if !self.needs_continue_words(hold, &release).await? {
+                continue;
+            }
+            if release.handle.is_some() {
+                self.continue_child_after_release(session_id, release);
+            } else {
+                self.send_limit_continue(hold, release).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify the original target again when dispatch preparation released the lock.
+    pub(super) async fn limit_target_is_current(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        release: &LimitRelease,
+    ) -> Result<bool, QueueError> {
+        let session_id = *hold.key();
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        let handle = release.handle.clone();
+        let run_id = release.run_id;
+        let version = release.version;
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                if RunStateReader::new(reader)
+                    .read_run(&run_id)?
+                    .is_none_or(|run| run.session_id != session_id || run.version != version)
+                {
+                    return Ok(false);
+                }
+                let current = if let Some(handle) = handle {
+                    if let Some(agent) = child_queue_agent(&handle) {
+                        latest_child_run(reader, session_id, agent, bound)?.map(|(id, ..)| id)
+                    } else {
+                        read_node(reader, &handle)?
+                            .filter(|node| node.session_id == session_id)
+                            .map(|node| node.own_run_id)
+                    }
+                } else {
+                    QueueItemReader::new(reader)
+                        .read_current_lead_run(&session_id)?
+                        .map(|lead| lead.run_id)
+                };
+                Ok::<_, QueueError>(current == Some(run_id))
+            })
+            .await
+    }
+
+    // A late positive receipt or a compaction can leave no words at all.
+    // Read the waiting rows and commit their authorization between hands.
+    async fn needs_continue_words(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        release: &LimitRelease,
+    ) -> Result<bool, QueueError> {
+        let session_id = *hold.key();
+        let run_id = release.run_id;
+        if !self.limit_target_is_current(hold, release).await? {
+            self.writer
+                .write(vec![forget_limit_release(&release.key)])
+                .await?;
+            return Ok(false);
+        }
+        if self.delivery.is_held_for_interrupt(run_id) {
+            return Ok(false);
+        }
+        let decision = self
+            .delivery
+            .run_between_hands(session_id, async {
+                if self.delivery.is_message_kept_for_run(session_id, run_id) {
+                    return Ok::<_, QueueError>(None);
+                }
+                let waiting = self.read_waiting(run_id).await?;
+                let mut grants = Vec::new();
+                for item in waiting {
+                    if item.body.as_message().is_none()
+                        || (release.handle.is_none() && !item.goes_to_lead())
+                    {
+                        continue;
+                    }
+                    grants.push(continue_waiting_statement(run_id, item.id));
+                }
+                if grants.is_empty() {
+                    return Ok(Some(true));
+                }
+                grants.push(release.consume());
+                self.writer.write(grants).await?;
+                Ok(Some(false))
+            })
+            .await?;
+        match decision {
+            None => Ok(false),
+            Some(true) => Ok(true),
+            Some(false) => {
+                if release.handle.is_none() && !release.is_stopped {
+                    self.lifecycle
+                        .continue_interrupted_run(hold, run_id)
+                        .await?;
+                } else {
+                    self.lifecycle.settle_ended_run(session_id, run_id);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    async fn send_limit_continue(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        release: LimitRelease,
+    ) -> Result<(), QueueError> {
+        let session_id = *hold.key();
+        let (_, provider_account_id, _) = self.admission.admit_session_account(session_id).await?;
+        let message = QueueSendMessage {
+            mentions: Vec::new(),
+            item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
+            provider_account_id,
+            run_config: self.admission.lead_run_config(session_id).await?,
+            body: QueueMessageBody::words(continue_words()),
+            client_idempotency_key: mint_client_key(),
+        };
+        self.sends
+            .send(
+                hold,
+                QueueSendItem::Message {
+                    message,
+                    device_id: release.device.clone(),
+                },
+                Some(SendTarget::Limit(release)),
+            )
+            .await?;
+        Ok(())
+    }
+
+    // A child follow-up can take a parent turn. Run outside this lock and
+    // recheck its original end and the queue after reacquiring it.
+    fn continue_child_after_release(&self, session_id: SessionId, release: LimitRelease) {
+        let key = release.key.clone();
+        if !lock(&self.continuing_children).insert(key.clone()) {
+            return;
+        }
+        let queue = self.this.clone();
+        self.releases.spawn(async move {
+            let Some(queue) = queue.upgrade() else { return };
+            if let Err(error) = queue.continue_limited_child(session_id, release).await {
+                tracing::warn!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "continuing a child after a limit release failed"
+                );
+            }
+            lock(&queue.continuing_children).remove(&key);
+        });
+    }
+
+    async fn continue_limited_child(
+        &self,
+        session_id: SessionId,
+        release: LimitRelease,
+    ) -> Result<(), QueueError> {
+        let hold = self.session_lock.hold_checked(session_id).await?;
+        if self.admission.reached_limit(session_id).await?.is_some()
+            || !self.needs_continue_words(&hold, &release).await?
+        {
+            return Ok(());
+        }
+        let request = AgentChildRunSteerRequest {
+            session_id,
+            child_handle: release
+                .handle
+                .clone()
+                .expect("a child's release has its queue handle"),
+            content: continue_words(),
+            client_idempotency_key: mint_client_key(),
+            replaces_queue_item_id: None,
+        };
+        self.steer_under_hold(hold, request, release.device.clone(), Some(release))
+            .await?;
+        Ok(())
     }
 }

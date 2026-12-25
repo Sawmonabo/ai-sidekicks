@@ -50,10 +50,13 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::delivery::chain::{ChainJob, SessionChain};
-use crate::delivery::state::{DeliveryState, HandRoute, is_kept_by_process};
+use crate::delivery::state::{
+    DeliveryState, HandReply, HandRoute, PendingReceipt, is_kept_by_process,
+};
 use crate::provider_session::ProviderSessions;
 use crate::recorder::{QueueRecordError, QueueRecorder};
 use crate::refusals::UnreturnedReason;
@@ -64,6 +67,7 @@ mod continued;
 mod interrupt;
 mod lead_hand;
 mod lead_hold;
+mod replies;
 pub mod run_end;
 mod state;
 #[cfg(any(test, feature = "test-support"))]
@@ -93,7 +97,13 @@ pub(crate) trait OpeningMessages: Send + Sync {
 
 /// Continues an interrupted run with the messages waiting for it.
 pub(crate) trait InterruptedRunContinuation: Send + Sync {
-    /// Called off the session lock once the last message the provider kept for `run_id` was taken.
+    /// Checks the session accountant immediately before a deferred steer.
+    fn spend_allows_hand(
+        &self,
+        session_id: SessionId,
+    ) -> futures::future::BoxFuture<'_, Result<bool, crate::error::QueueError>>;
+
+    /// Schedules settlement after a hand's reply. Never waits for the session lock.
     fn continue_interrupted_run(&self, session_id: SessionId, run_id: RunId);
 }
 
@@ -164,6 +174,7 @@ struct DeliveryShared {
     deps: QueueDeliveryDeps,
     state: Mutex<DeliveryState>,
     tasks: TaskTracker,
+    stopping: CancellationToken,
 }
 
 /// Hands live runs their waiting messages, and takes them back ahead of a change. A cheap handle;
@@ -181,6 +192,7 @@ impl QueueDelivery {
                 deps,
                 state: Mutex::new(DeliveryState::default()),
                 tasks: TaskTracker::new(),
+                stopping: CancellationToken::new(),
             }),
         }
     }
@@ -304,9 +316,16 @@ impl QueueDelivery {
         // Both hands join the chain under one hold of the state, so the priority hand's end, a
         // steer whose turn ended among them, cannot free the message for the rest's hand to send.
         let (waiting, mut state) = self.waiting_to_hand(run.as_ref(), run_id, handing).await?;
+        if !run.is_some_and(|run| accepts_steer(run.state))
+            || state.hand_of(&first.item.id).is_some()
+            || state.is_hand_stopped_by_interrupt(run_id, SteerRank::Priority)
+        {
+            return Ok(());
+        }
         let items = vec![first];
-        state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
+        let first = state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
         let job = ChainJob::Hand {
+            first,
             run_id,
             driver: Arc::clone(&driver),
             items,
@@ -318,7 +337,10 @@ impl QueueDelivery {
     }
 
     // Resolve the driver and take the session lock away from the provider's event reader.
-    async fn hand_waiting_messages(&self, boundary: RunToolBoundary) -> Result<(), DeliveryError> {
+    async fn hand_waiting_messages(
+        &self,
+        boundary: RunToolBoundary,
+    ) -> Result<(), crate::error::QueueError> {
         let RunToolBoundary { session_id, run_id } = boundary;
         let driver = read_run_driver::<DeliveryError>(
             &self.shared.deps.pool,
@@ -328,7 +350,12 @@ impl QueueDelivery {
         .await?;
         let handing = driver.message_handing();
         if handing.hands_at == HandMoment::AtToolBoundary {
-            let hold = self.shared.deps.session_lock.hold_session(session_id).await;
+            let hold = self
+                .shared
+                .deps
+                .session_lock
+                .hold_checked(session_id)
+                .await?;
             self.hand_at_boundary(&hold, run_id, driver, handing)
                 .await?;
         }
@@ -356,8 +383,9 @@ impl QueueDelivery {
         if items.is_empty() {
             return Ok(());
         }
-        state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
+        let first = state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
         let job = ChainJob::ToolBoundary {
+            first,
             run_id,
             driver,
             items,
@@ -368,10 +396,20 @@ impl QueueDelivery {
 
     // Forgets the hand of each of `canceled` the provider was handed, as the provider gave them
     // back with an interrupt; each stays waiting. An id never handed is ignored.
-    fn give_back(&self, canceled: &[QueueItemId]) {
+    fn give_back(&self, run_id: RunId, canceled: &[QueueItemId]) {
         let mut state = self.lock_state();
         for item_id in canceled {
-            state.forget_hand(item_id);
+            let Some(hand) = state.hand_of(item_id) else {
+                continue;
+            };
+            if hand.run_id != run_id || hand.is_confirmed() {
+                continue;
+            }
+            if matches!(hand.receipt, Some(PendingReceipt::Checking { .. })) {
+                state.report(*item_id, HandReply::GivenBack);
+            } else {
+                state.forget_hand(item_id);
+            }
         }
     }
 
@@ -462,11 +500,12 @@ impl QueueDelivery {
     pub(crate) fn end_run(&self, session_id: SessionId, run_id: RunId) {
         let live_process = self.shared.deps.processes.process_identity(&session_id);
         let mut state = self.lock_state();
+        state.deferred_resumes.remove(&run_id);
         state.credits_choice_runs.remove(&run_id);
         state.retain_hands(|handed| {
             handed.run_id != run_id
+                || handed.awaits_receipt()
                 || is_kept_by_process(handed, live_process)
-                || matches!(handed.route, HandRoute::Continue { is_kept: true, .. })
         });
         state
             .next_turn_runs
@@ -489,7 +528,7 @@ impl QueueDelivery {
                     HandRoute::Driver(handing) => handing.kept_by_process,
                     HandRoute::Continue { .. } => false,
                 };
-                is_kept && !is_kept_by_process(handed, live_process)
+                is_kept && handed.receipt.is_none() && !is_kept_by_process(handed, live_process)
             })
             .map(|(item_id, handed)| (*item_id, handed.hand_number, handed.run_id))
             .collect();
@@ -524,7 +563,7 @@ impl QueueDelivery {
             // A hand made since the snapshot is not the one read.
             let is_same_hand = state
                 .hand_of(&item_id)
-                .is_some_and(|handed| handed.hand_number == hand_number);
+                .is_some_and(|hand| hand.hand_number == hand_number && hand.receipt.is_none());
             if is_same_hand {
                 state.forget_hand(&item_id);
                 if !ended_run_ids.contains(&run_id) {
@@ -540,30 +579,50 @@ impl QueueDelivery {
         self.lock_state().hand_of(item_id).is_some()
     }
 
+    /// Whether admission has taken this item to start a run or perform a compaction.
+    pub(crate) fn is_opening(&self, item: &QueueItemRecord) -> bool {
+        self.shared.deps.openings.is_opening(item)
+    }
+
+    /// A message claimed by admission or selected for an interrupt stays in place until
+    /// that operation settles. Other messages in its run can still be changed.
+    pub(crate) fn is_reserved(&self, item: &QueueItemRecord) -> bool {
+        self.is_opening(item) || self.has_send_now_hold(item, None)
+    }
+
     /// Whether the session's live provider process keeps a message handed for `run_id`, which it
     /// starts a turn of its own with.
     pub(crate) fn is_message_kept_for_run(&self, session_id: SessionId, run_id: RunId) -> bool {
         let live_process = self.shared.deps.processes.process_identity(&session_id);
-        self.lock_state()
-            .hands()
-            .any(|(_, handed)| handed.run_id == run_id && is_kept_by_process(handed, live_process))
+        self.lock_state().hands().any(|(_, hand)| {
+            hand.run_id == run_id
+                && (hand.awaits_receipt() || is_kept_by_process(hand, live_process))
+        })
     }
 
     /// Marks the delivery stopping, so [`QueueDelivery::wait`] answers once no task of its own
     /// runs; a task started after still counts.
     pub(crate) fn close(&self) {
         self.shared.tasks.close();
+        self.shared.stopping.cancel();
+        self.shared.deps.session_lock.close();
+        let state = self.lock_state();
+        for held in state
+            .interrupt_holds
+            .values()
+            .flat_map(|holds| holds.values())
+        {
+            held.released.send_replace(());
+        }
+        for held in state.lead_holds.values() {
+            held.released.send_replace(());
+        }
     }
 
     /// Waits, once closed, for every task the delivery runs on its own: each chain's drain, so a
     /// hand in flight finishes or fails before it answers.
     pub(crate) async fn wait(&self) {
         self.shared.tasks.wait().await;
-    }
-
-    /// Whether no task of the delivery's own runs.
-    pub(crate) fn is_idle(&self) -> bool {
-        self.shared.tasks.is_empty()
     }
 
     // The delivery's state. No holder awaits or panics while it changes the state, so a poisoned
@@ -573,7 +632,16 @@ impl QueueDelivery {
     }
 
     fn forget_hand(&self, item_id: QueueItemId) {
-        self.lock_state().forget_hand(&item_id);
+        let mut state = self.lock_state();
+        let released = state
+            .hand_of(&item_id)
+            .filter(|hand| hand.blocks_followers)
+            .map(|hand| (hand.session_id, hand.run_id));
+        state.forget_hand(&item_id);
+        drop(state);
+        if let Some((session, run)) = released {
+            self.hand_followers(session, run);
+        }
     }
 
     async fn read_run(&self, run_id: RunId) -> Result<Option<RunRead>, DeliveryError> {
@@ -646,16 +714,6 @@ impl QueueDelivery {
         Ok((hands, state))
     }
 
-    // The lead's messages among `waiting` that a hand sends, less the openings of runs being
-    // started: a review or a plan message opens a run of its own and a compaction runs between
-    // turns, so no hand takes one into a turn.
-    fn lead_messages(&self, waiting: Vec<QueueItemRecord>) -> Vec<QueueItemRecord> {
-        self.lead_waiting(waiting, false)
-            .into_iter()
-            .filter(|item| item.body.as_message().is_some())
-            .collect()
-    }
-
     // The lead items waiting for `run_id`, in the queue's order, beside the state locked to hand
     // them. A hand forgotten between the read and the lock may have settled an item the read saw
     // waiting, which a hand would then send again, so the read goes again.
@@ -690,7 +748,8 @@ impl QueueDelivery {
             .unhanded_of(waiting, false)
             .into_iter()
             .partition(|hand| {
-                hand.item.sent_now_id.is_some()
+                !state.interrupt_holds.contains_key(&run_id)
+                    && hand.item.sent_now_id.is_some()
                     && matches!(hand.payload.item, RunOpeningItem::Message { .. })
             });
         for hand in &mut sent_now {
@@ -700,8 +759,9 @@ impl QueueDelivery {
             if items.is_empty() {
                 continue;
             }
-            state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
+            let first = state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
             let job = ChainJob::Hand {
+                first,
                 run_id,
                 driver: Arc::clone(driver),
                 items,
@@ -717,22 +777,20 @@ impl QueueDelivery {
         waiting: Vec<QueueItemRecord>,
         keeps_openings: bool,
     ) -> Vec<QueueItemRecord> {
-        let openings = &self.shared.deps.openings;
         waiting
             .into_iter()
-            .filter(|item| keeps_openings || !openings.is_opening(item))
+            .filter(|item| keeps_openings || !self.is_opening(item))
             .collect()
     }
 
-    // Records `item` admitted into `run_id`. The hand is forgotten once the write lands or fails:
-    // until then the message still reads waiting, and a hand in between would send it again.
+    // The provider already took this message. A failed admission retries only the write.
     async fn record_admission(
         &self,
         item: &QueueItemRecord,
         run_id: RunId,
     ) -> Result<(), DeliveryError> {
-        let admitted = self
-            .shared
+        self.lock_state().report(item.id, HandReply::Taken(run_id));
+        self.shared
             .deps
             .recorder
             .record_outcome(
@@ -740,9 +798,9 @@ impl QueueDelivery {
                 QueueItemOutcome::Admitted { run_id },
                 &WireInstant::now(),
             )
-            .await;
+            .await?;
         self.forget_hand(item.id);
-        Ok(admitted?)
+        Ok(())
     }
 
     // Records how `item` ends, its delivery failed: `outcome`, not delivered or handed back.
@@ -766,14 +824,33 @@ pub(crate) fn is_lead_message(item: &QueueItemRecord) -> bool {
     item.child_handle.is_none() && item.body.as_message().is_some()
 }
 
-/// `waiting` with the item `deliver_first` names moved ahead of the rest, which keep their order;
-/// `None` when it names none of them.
+/// A queued steer cannot release a paused call. A turn still taking input
+/// or waiting for approval can accept the person's steer.
+pub(crate) fn accepts_steer(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Running | RunState::WaitingForApproval | RunState::WaitingForInput
+    )
+}
+
+/// Only a row ahead of any hand-off seed can move to the front.
+pub(crate) fn movable_first(
+    waiting: &[QueueItemRecord],
+    first_id: QueueItemId,
+) -> Option<&QueueItemRecord> {
+    waiting
+        .iter()
+        .take_while(|item| !item.body.is_hand_off_seed())
+        .find(|item| item.id == first_id)
+}
+
+/// Move the selected row ahead of the rest, preserving their order and any seed.
 pub(crate) fn reordered_of(
     waiting: &[QueueItemRecord],
     deliver_first: Option<QueueItemId>,
 ) -> Option<Vec<QueueItemRecord>> {
     let first_id = deliver_first?;
-    let first = waiting.iter().find(|item| item.id == first_id)?;
+    let first = movable_first(waiting, first_id)?;
     let mut ordered = vec![first.clone()];
     ordered.extend(waiting.iter().filter(|item| item.id != first_id).cloned());
     Some(ordered)

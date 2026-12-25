@@ -23,7 +23,7 @@ use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_session::interventions::interrupt_queue::{
-    InterruptChoice, InterruptQueue, SendNow, SendNowOutcome,
+    InterruptChoice, InterruptQueue, SendNow, SendNowGuard, SendNowOutcome,
 };
 use sidekicks_session::queue_store::send_now::{SentNow, read_sent_now};
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, RecordedQueueItemState};
@@ -112,7 +112,9 @@ async fn send_now_hands_the_message_first_and_the_rest_in_order(
         fixture.sent_now_record(run_id, &key),
         Some(SentNow {
             item_id: sent_now,
-            intervention_id
+            intervention_id,
+            reason: None,
+            is_expired: false,
         })
     );
 }
@@ -138,8 +140,23 @@ async fn send_now_sent_again_after_its_hand_failed_hands_the_message_again() {
     let first_answer = fixture.send_now(run_id, sent_now, &key, first_id).await;
     fixture.queue.stop().await;
     let second_answer = fixture
-        .send_now(run_id, sent_now, &key, new_intervention_id())
-        .await;
+        .queue
+        .send_now(SendNow {
+            run_id,
+            guard: SendNowGuard::SavedMark,
+            reason: None,
+            item_id: sent_now,
+            key: key.clone(),
+            intervention_id: first_id,
+        })
+        .await
+        .expect("the saved mark is retried");
+    let SendNowOutcome::Sent {
+        intervention_id: second_answer,
+    } = second_answer
+    else {
+        panic!("the message is sent now, got {second_answer:?}");
+    };
     fixture.queue.stop().await;
 
     assert_eq!((first_answer, second_answer), (first_id, first_id));
@@ -249,7 +266,9 @@ async fn a_reorder_after_send_now_keeps_the_mark_only_on_a_message_left_first(
         record,
         Some(SentNow {
             item_id: sent_now,
-            intervention_id: sent_now_id
+            intervention_id: sent_now_id,
+            reason: None,
+            is_expired: false,
         })
     );
     match place {
@@ -333,7 +352,8 @@ impl Fixture {
             .queue
             .send_now(SendNow {
                 run_id,
-                expected_run_version: SafeInt::new(1).expect("a test version"),
+                guard: SendNowGuard::Version(SafeInt::new(1).expect("a test version")),
+                reason: None,
                 item_id,
                 key: key.clone(),
                 intervention_id,

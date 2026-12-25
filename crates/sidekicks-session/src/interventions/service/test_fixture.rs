@@ -10,6 +10,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -19,7 +20,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::interventions::interrupt_queue::{
     InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, InterruptQueueError, SendNow,
-    SendNowOutcome,
+    SendNowOrder, SendNowOutcome,
 };
 use crate::interventions::service::{InterventionService, InterventionServiceDeps};
 use crate::queue_store::send_now::{SentNow, mark_sent_now_statement, record_sent_now_statement};
@@ -138,6 +139,8 @@ impl InterruptQueue for EngineQueue {
             let sent = SentNow {
                 item_id: send.item_id,
                 intervention_id: send.intervention_id,
+                reason: send.reason,
+                is_expired: false,
             };
             writer
                 .write(vec![
@@ -157,12 +160,25 @@ impl InterruptQueue for EngineQueue {
         .boxed()
     }
 
-    fn reorders_waiting(
+    fn send_now_order(
         &self,
         _run_id: RunId,
-        _deliver_first: Option<QueueItemId>,
-    ) -> BoxFuture<'_, Result<bool, InterruptQueueError>> {
-        async { Ok(false) }.boxed()
+        _intervention_id: InterventionId,
+        _deliver_first: QueueItemId,
+        _version: sidekicks_contracts::wire::integer::SafeInt<0>,
+    ) -> BoxFuture<'_, Result<SendNowOrder, InterruptQueueError>> {
+        async { Ok(SendNowOrder::First) }.boxed()
+    }
+
+    fn restore_interrupt_hold(
+        &self,
+        _session_id: SessionId,
+        _run_id: RunId,
+        _intervention_id: InterventionId,
+        _choice: InterruptChoice,
+        _is_accepted: bool,
+    ) {
+        self.holds_taken.fetch_add(1, Ordering::SeqCst);
     }
 
     fn hold_for_interrupt(

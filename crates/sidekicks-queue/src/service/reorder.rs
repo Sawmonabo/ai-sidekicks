@@ -34,7 +34,7 @@ impl RunQueue {
             child_handle,
             queue_item_ids,
         } = request;
-        let hold = self.session_lock.hold_session(session_id).await;
+        let hold = self.session_lock.hold_checked(session_id).await?;
         let waiting = self
             .read_queue(
                 session_id,
@@ -65,7 +65,7 @@ impl RunQueue {
             )
             .into());
         }
-        let withdrawals = self.delivery.take_back(&hold, &waiting).await?;
+        let withdrawals = self.delivery.take_back(&hold, &waiting, None).await?;
         let movable: Vec<QueueItemRecord> = waiting
             .iter()
             .filter(|item| withdrawals.get(&item.id) == Some(&QueueWithdrawal::Returned))

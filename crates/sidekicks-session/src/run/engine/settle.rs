@@ -36,6 +36,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::appender::SessionEventDraftError;
 
+use crate::interventions::unresolved::settle_pending_interrupts;
 use crate::queue_store::{QueueItemReader, QueueItemRecord};
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::limits::limit_run_end;
@@ -46,10 +47,9 @@ use crate::run::provider_choice::{ChoiceDialog, refused_end};
 use crate::run::read::{LiveRun, RunRead, RunStateReader, read_helper_lead};
 use crate::run::refusals::RunRefusal;
 use crate::run::restart::{
-    RestartDecision, RestartFacts, RestartSettlement, RestartTurnEnd,
-    applied_pending_interrupts_of, decide_restart_settlement, decide_stop_settlement,
-    limit_turn_cause, no_pending_interrupt_statement, no_waiting_item_statement,
-    read_restart_facts, read_run_stops, settlement_by_stops,
+    RestartDecision, RestartFacts, RestartSettlement, RestartTurnEnd, decide_restart_settlement,
+    decide_stop_settlement, limit_turn_cause, no_pending_interrupt_statement,
+    no_waiting_item_statement, read_restart_facts, read_run_stops, settlement_by_stops,
 };
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 
@@ -338,9 +338,10 @@ impl RunEngine {
     /// One run's end when its provider process ended. A live run settles as a restart settles it
     /// by its stops, else fails with the exit, as one its lead's process ended where it is a
     /// provider's own helper, or, on a close, ends interrupted: its newest open
-    /// turn's end rides that write and every older one is written before it, each pending
-    /// interrupt applied in it, refused once an interrupt it did not read is pending, which reads
-    /// the run again and decides once more. A run resting, ended or queued keeps its state and its
+    /// turn's end rides that write and every older one is written before it. Pending interrupts
+    /// settle in that write. Unaccepted priority sends and draft returns expire. A new pending
+    /// row refuses the write, which reads the run again and decides once more.
+    /// A run resting, ended or queued keeps its state and its
     /// rows, its open turns ended on their own. A turn a limit cut, by the engine's cut or a row of
     /// the log, ends interrupted with that limit, every other `agent.turn.failed` with the exit, or
     /// `agent.turn.interrupted` on a close. Fails as the reads fail and as
@@ -425,8 +426,12 @@ impl RunEngine {
                     ),
                 },
             );
-            let mut companions =
-                applied_pending_interrupts_of(run_id, run.session_id, &pending_interrupts)?;
+            let mut companions = settle_pending_interrupts(
+                run_id,
+                run.session_id,
+                change.entry.state().into(),
+                &pending_interrupts,
+            )?;
             companions
                 .statements
                 .push(no_pending_interrupt_statement(&run_id));
@@ -459,7 +464,7 @@ impl RunEngine {
 
     /// Settles a run a restart left live that recovery could not resume, without a driver, as
     /// `decide_restart_settlement` decides, a run it leaves returned as it is: its end or a lead's
-    /// pause reached, every pending interrupt applied, and its open turns' ends, each a limit's
+    /// pause reached, every pending interrupt settled, and its open turns' ends, each a limit's
     /// row names with that limit and every other with `daemonRestart`, guarded on no interrupt
     /// appearing since, a `failed` end carrying `provider_words`, the provider's own, where it gave any. `is_stopping` says whether a stop
     /// wins over the run, read by the caller before any run of its session settled, since a lead's
@@ -634,10 +639,12 @@ impl RunEngine {
             expected_state: Some(run.run.state),
             ..change
         };
-        // Every pending interrupt the settle read is applied by this end, and one that arrived
-        // since refuses it.
-        let mut companions =
-            applied_pending_interrupts_of(run_id, run.run.session_id, &facts.pending_interrupts)?;
+        let mut companions = settle_pending_interrupts(
+            run_id,
+            run.run.session_id,
+            change.entry.state().into(),
+            &facts.pending_interrupts,
+        )?;
         companions
             .statements
             .push(no_pending_interrupt_statement(&run_id));
@@ -828,6 +835,7 @@ fn add_caller_companions(companions: &mut RunWriteCompanions, added: RunWriteCom
         preceding_events,
         leading_event: _,
         settled_interventions,
+        interrupt_releases,
         settled_choices,
     } = added;
     companions.statements.extend(statements);
@@ -835,6 +843,7 @@ fn add_caller_companions(companions: &mut RunWriteCompanions, added: RunWriteCom
     companions
         .settled_interventions
         .extend(settled_interventions);
+    companions.interrupt_releases.extend(interrupt_releases);
     companions.settled_choices.extend(settled_choices);
 }
 

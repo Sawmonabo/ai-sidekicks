@@ -31,10 +31,9 @@ use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::ProcessGoneListener;
-use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
-use sidekicks_session::run::pause::{RunPauseControl, RunPauseError};
+use sidekicks_session::run::pause::RunPauseControl;
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_session::run::stored_state_change::{
     StoredRunStateChange, read_stored_run_state_change,
@@ -58,16 +57,6 @@ use crate::session_lock::QueueSessionLock;
 
 mod ends;
 
-/// What asked for an interrupted run to take its waiting messages.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContinueCause {
-    /// The person asked to continue, including by sending another message.
-    Send,
-    /// The spend hold lifted.
-    SpendLimitRaised,
-    /// The run's end was settled or its waiting items changed.
-    StateChange,
-}
 pub(crate) mod hand_back;
 
 /// What the run lifecycle reads, writes and calls.
@@ -127,9 +116,8 @@ struct PendingWork {
 struct LifecycleState {
     pending: HashMap<SessionId, PendingWork>,
     draining: HashSet<SessionId>,
-    // Each session's runs whose end was seen while an interrupt of them was under way, until that
-    // end is settled.
-    ends_awaiting_interrupt: HashMap<SessionId, HashSet<RunId>>,
+    // Each end held back by an interrupt choice or an unsettled message receipt.
+    deferred_ends: HashMap<SessionId, HashSet<RunId>>,
     // Each session's interrupted lead run whose end is settled, which a continue may take on.
     resting_run_by_session: HashMap<SessionId, RunId>,
     // What each ended run's end moved on, until the run they went to ends.
@@ -268,19 +256,19 @@ impl QueueRunLifecycle {
         let session_id = *hold.key();
         let is_awaiting = self
             .lock()
-            .ends_awaiting_interrupt
+            .deferred_ends
             .get(&session_id)
             .is_some_and(|run_ids| run_ids.contains(&run_id));
         if !is_awaiting {
             return Ok(());
         }
         self.settle_end(hold, run_id).await?;
-        {
+        if !self.deps.delivery.has_pending_receipt(run_id) {
             let mut state = self.lock();
-            if let Some(run_ids) = state.ends_awaiting_interrupt.get_mut(&session_id) {
+            if let Some(run_ids) = state.deferred_ends.get_mut(&session_id) {
                 run_ids.remove(&run_id);
                 if run_ids.is_empty() {
-                    state.ends_awaiting_interrupt.remove(&session_id);
+                    state.deferred_ends.remove(&session_id);
                 }
             }
         }
@@ -289,28 +277,32 @@ impl QueueRunLifecycle {
         Ok(())
     }
 
-    /// The runs of the held session whose end an interrupt held back and no interrupt holds any
-    /// more, which their release left unsettled. Called under `hold`.
+    /// The deferred ends ready to drain once their interrupts and receipts have settled.
     pub(crate) fn ends_no_longer_held(&self, hold: &KeyHold<'_, SessionId>) -> Vec<RunId> {
         let awaiting: Vec<RunId> = self
             .lock()
-            .ends_awaiting_interrupt
+            .deferred_ends
             .get(hold.key())
             .map_or_default(|run_ids| run_ids.iter().copied().collect());
         awaiting
             .into_iter()
             .filter(|run_id| !self.deps.delivery.is_held_for_interrupt(*run_id))
+            .filter(|run_id| !self.deps.delivery.has_pending_receipt(*run_id))
             .collect()
     }
 
-    /// Takes the ids of the lead's messages the end of `run_id` moved on to another run, which an
-    /// interrupt of the run still decides; `None` when its end moved none or the run they went to
-    /// has ended. Called under the session lock.
-    pub(crate) fn take_moved_leftovers(&self, run_id: RunId) -> Option<Vec<QueueItemId>> {
+    /// The lead's messages moved to another run and still subject to a late stop of `run_id`.
+    /// The session lock keeps the list current through settlement.
+    pub(crate) fn moved_leftovers(&self, run_id: RunId) -> Option<(RunId, Vec<QueueItemId>)> {
         self.lock()
             .moved_leftovers_by_run
-            .remove(&run_id)
-            .map(|moved| moved.item_ids)
+            .get(&run_id)
+            .map(|moved| (moved.to_run_id, moved.item_ids.clone()))
+    }
+
+    /// Retires the list only after the late stop settles it under the session lock.
+    pub(crate) fn forget_moved_leftovers(&self, run_id: RunId) {
+        self.lock().moved_leftovers_by_run.remove(&run_id);
     }
 
     /// Continues the interrupted run `run_id` with the lead's messages waiting for it, once its end
@@ -321,41 +313,51 @@ impl QueueRunLifecycle {
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
-        cause: ContinueCause,
     ) -> Result<(), QueueError> {
         let session_id = *hold.key();
-        if self.let_go_superseded_resting_run(session_id).await? != Some(run_id) {
-            return Ok(());
-        }
-        let is_interrupted = read_run_through::<QueueError>(&self.deps.pool, run_id)
-            .await?
-            .is_some_and(|run| run.state == RunState::Interrupted);
         let delivery = &self.deps.delivery;
-        if !is_interrupted
-            || delivery.is_held_for_interrupt(run_id)
-            || delivery.is_lead_held(session_id)
-        {
+        if delivery.is_held_for_interrupt(run_id) || delivery.is_lead_held(session_id) {
             return Ok(());
         }
-        let allowed = match cause {
-            ContinueCause::Send => true,
-            ContinueCause::StateChange => self
-                .deps
-                .admission
-                .interrupt_trigger(session_id, run_id)
-                .await?
-                .is_none(),
-            ContinueCause::SpendLimitRaised => {
-                self.deps
-                    .admission
-                    .interrupt_trigger(session_id, run_id)
-                    .await?
-                    .as_deref()
-                    == Some("spendLimit")
-            }
-        };
-        if !allowed {
+        let resting = self.let_go_superseded_resting_run(session_id).await?;
+        let Some(version) = self
+            .deps
+            .admission
+            .continue_version(session_id, run_id)
+            .await?
+        else {
             return Ok(());
+        };
+        if resting != Some(run_id) {
+            // An interrupted session with no waiting items had nothing to recover.
+            // Its first new send may be the first queue work since the restart.
+            if resting.is_some()
+                || self.deps.admission.is_admitting(run_id)
+                || self
+                    .lock()
+                    .deferred_ends
+                    .get(&session_id)
+                    .is_some_and(|ids| ids.contains(&run_id))
+            {
+                return Ok(());
+            }
+            let requested_here = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    let queue = QueueItemReader::new(reader);
+                    Ok::<_, QueueError>(
+                        queue.requests_continue(run_id)?
+                            && queue
+                                .read_current_lead_run(&session_id)?
+                                .is_some_and(|lead| lead.run_id == run_id),
+                    )
+                })
+                .await?;
+            if !requested_here {
+                return Ok(());
+            }
+            self.rest(session_id, run_id);
         }
         let has_waiting = self
             .read_waiting(run_id)
@@ -363,7 +365,9 @@ impl QueueRunLifecycle {
             .iter()
             .any(QueueItemRecord::goes_to_lead);
         if has_waiting && !delivery.is_message_kept_for_run(session_id, run_id) {
-            self.deps.admission.continue_run(session_id, run_id);
+            self.deps
+                .admission
+                .continue_run(session_id, run_id, version);
         }
         Ok(())
     }
@@ -377,8 +381,7 @@ impl QueueRunLifecycle {
         run_id: RunId,
     ) -> Result<(), QueueError> {
         self.hand_waiting(hold, run_id).await?;
-        self.continue_interrupted_run(hold, run_id, ContinueCause::StateChange)
-            .await?;
+        self.continue_interrupted_run(hold, run_id).await?;
         self.settle_ended_run(*hold.key(), run_id);
         Ok(())
     }
@@ -443,11 +446,11 @@ impl QueueRunLifecycle {
             }
         }
         for run_id in work.continues {
-            let hold = self.deps.session_lock.hold_session(session_id).await;
-            if let Err(error) = self
-                .continue_interrupted_run(&hold, run_id, ContinueCause::StateChange)
-                .await
-            {
+            let result = match self.deps.session_lock.hold_checked(session_id).await {
+                Ok(hold) => self.continue_interrupted_run(&hold, run_id).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
                 log_failure(session_id, &error, "continuing an interrupted run failed");
             }
         }
@@ -538,7 +541,7 @@ impl QueueRunLifecycle {
                 // The start writes its opening's outcome first, so the opening is never handed
                 // again.
                 admission.settled(run_id).await;
-                let hold = self.deps.session_lock.hold_session(session_id).await;
+                let hold = self.deps.session_lock.hold_checked(session_id).await?;
                 self.hand_waiting(&hold, run_id).await?;
                 Ok(())
             }
@@ -557,14 +560,16 @@ impl QueueRunLifecycle {
         // go to the run it made live rather than to a next run beside it.
         self.settle_superseded_continue(session_id).await;
         {
-            let hold = self.deps.session_lock.hold_session(session_id).await;
-            if self.deps.delivery.is_held_for_interrupt(run_id) {
-                self.lock()
-                    .ends_awaiting_interrupt
-                    .entry(session_id)
-                    .or_default()
-                    .insert(run_id);
-                return Ok(());
+            let (hold, settled) = self.deps.session_lock.hold_settled(session_id).await;
+            if settled.is_err() || self.deps.delivery.is_held_for_interrupt(run_id) {
+                self.defer_end(session_id, run_id);
+                drop(hold);
+                // An unanswered delivery can itself be the reason the choice
+                // still holds. Read its receipt before waiting for release.
+                if self.deps.delivery.has_pending_receipt(run_id) {
+                    self.settle_kept_messages(session_id, &[run_id]).await;
+                }
+                return settled;
             }
             self.settle_end(&hold, run_id).await?;
         }
@@ -604,64 +609,8 @@ impl QueueRunLifecycle {
         Ok(())
     }
 
-    // Settles, from the provider's record, the messages resumes of `run_ids` kept, and those of
-    // every run of the session a settle before left kept: an unanswered read keeps the run for the
-    // next settle, and one whose messages a live process still holds stays for the process's end.
-    async fn settle_kept_messages(&self, session_id: SessionId, run_ids: &[RunId]) {
-        let mut runs: Vec<RunId> = self
-            .lock()
-            .kept_unsettled
-            .remove(&session_id)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        for run_id in run_ids {
-            if !runs.contains(run_id) {
-                runs.push(*run_id);
-            }
-        }
-        let continued: &dyn ContinuedMessages = &self.deps.delivery;
-        let mut still_kept = HashSet::new();
-        for run_id in runs {
-            let settled = self
-                .deps
-                .pauses
-                .settle_kept_by_record(session_id, run_id, continued)
-                .await;
-            match settled {
-                Ok(()) => {}
-                Err(error @ RunPauseError::RecordUnanswered(_)) => {
-                    log_failure(
-                        session_id,
-                        &error,
-                        "a provider left a kept message's record unanswered",
-                    );
-                    still_kept.insert(run_id);
-                    continue;
-                }
-                Err(error) => {
-                    log_failure(
-                        session_id,
-                        &error,
-                        "settling the messages a resume kept failed",
-                    );
-                }
-            }
-            let hold = continued.hold_session(session_id).await;
-            if !continued.kept(&hold, run_id).is_empty() {
-                still_kept.insert(run_id);
-            }
-        }
-        if !still_kept.is_empty() {
-            self.lock()
-                .kept_unsettled
-                .entry(session_id)
-                .or_default()
-                .extend(still_kept);
-        }
-    }
-
     async fn reconcile_now(self: &Arc<Self>, session_id: SessionId) -> Result<(), QueueError> {
+        drop(self.deps.session_lock.hold_checked(session_id).await?);
         let run_ids = self
             .deps
             .pool
@@ -714,7 +663,7 @@ impl QueueRunLifecycle {
                 RunState::Running => {
                     admission.resume(run_id);
                     admission.settled(run_id).await;
-                    let hold = self.deps.session_lock.hold_session(session_id).await;
+                    let hold = self.deps.session_lock.hold_checked(session_id).await?;
                     self.hand_waiting(&hold, run_id).await?;
                 }
                 RunState::Starting | RunState::Pausing => {}
@@ -723,11 +672,8 @@ impl QueueRunLifecycle {
         Ok(())
     }
 
-    // Hands the live run `run_id` what waits for it, under `hold`, unless no process of its session
-    // is open in this daemon, as for a lead the restart held on the person, or the run waits on an
-    // ask of its own the person has not answered; a helper's ask beneath it withholds nothing. A
-    // withheld message is handed at the run's next move to running. Fails as the hand or the ask's
-    // read fails.
+    // Wait for an open process and the run's own asks to clear. A helper's ask leaves
+    // the lead eligible. The next move to running tries again.
     async fn hand_waiting(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -841,11 +787,12 @@ impl QueueRunLifecycle {
         self.let_go_resting_run(session_id);
         let ends_awaiting = {
             let mut state = self.lock();
+            state.kept_unsettled.remove(&session_id);
             state.superseded_continue_by_session.remove(&session_id);
             state
                 .moved_leftovers_by_run
                 .retain(|_, moved| moved.session_id != session_id);
-            state.ends_awaiting_interrupt.remove(&session_id)
+            state.deferred_ends.remove(&session_id)
         };
         for run_id in ends_awaiting.into_iter().flatten() {
             self.deps.admission.release(run_id);
@@ -878,10 +825,37 @@ impl ProcessGoneListener for RunLifecycleListener {
 }
 
 impl InterruptedRunContinuation for Weak<QueueRunLifecycle> {
+    fn spend_allows_hand(
+        &self,
+        session_id: SessionId,
+    ) -> futures::future::BoxFuture<'_, Result<bool, QueueError>> {
+        Box::pin(async move {
+            let Some(lifecycle) = self.upgrade() else {
+                return Ok(false);
+            };
+            Ok(lifecycle
+                .deps
+                .admission
+                .reached_limit(session_id)
+                .await?
+                .is_none())
+        })
+    }
+
     // On the session's drain, which takes the lock the caller just let go.
     fn continue_interrupted_run(&self, session_id: SessionId, run_id: RunId) {
         if let Some(lifecycle) = self.upgrade() {
-            lifecycle.schedule(session_id, |work| work.continues.push(run_id));
+            let pending = lifecycle.deps.delivery.has_pending_receipt(run_id);
+            lifecycle.schedule(session_id, |work| {
+                let runs = if pending {
+                    &mut work.kept_settles
+                } else {
+                    &mut work.continues
+                };
+                if !runs.contains(&run_id) {
+                    runs.push(run_id);
+                }
+            });
         }
     }
 }

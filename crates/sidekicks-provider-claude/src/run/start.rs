@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::ports::LeadFreeRunner;
+use sidekicks_provider::driver::ports::{LeadFreeRunner, MessageDispatch};
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingError, DaemonTurnBindingResolver, DaemonTurnProcess, DriverRunRefusal,
 };
@@ -136,6 +137,21 @@ pub(crate) struct ClaudeRunStart {
 }
 
 impl ClaudeRunStart {
+    /// Reserve a physical message id before the process can see this write.
+    pub(crate) async fn prepare_message(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> Result<MessageDispatch, DriverError> {
+        self.restarts
+            .ports
+            .message_taken
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .prepare_message(session_id, item_id)
+            .await
+    }
+
     /// Wakes the session where the idle sleep stopped it, answering once its process is up; a
     /// session awake goes on at once. Fails as the wake fails, the session left asleep.
     pub(crate) async fn wake_if_asleep(&self, session_id: SessionId) -> Result<(), DriverError> {
@@ -217,6 +233,7 @@ impl ClaudeRunStart {
             )
             .into());
         }
+        let dispatch = self.prepare_message(session_id, opening.message_id).await?;
         self.open_turn(
             &live,
             ClaudeBoundRun {
@@ -224,9 +241,9 @@ impl ClaudeRunStart {
                 binding_id: opening.binding_id.clone(),
             },
             text,
-            opening.message_id.to_string(),
+            dispatch.provider_id.to_string(),
             attachment_blocks,
-            Some(params),
+            Some((params, dispatch)),
         )
         .await?;
         Ok(())
@@ -561,7 +578,7 @@ impl ClaudeRunStart {
         text: &OutboundText,
         message_id: String,
         attachment_blocks: Vec<ClaudeUserContentBlock>,
-        params: Option<&StartRunParams>,
+        opening: Option<(&StartRunParams, MessageDispatch)>,
     ) -> Result<(), DriverError> {
         if text.origin != OutboundTextOrigin::SystemNarration
             && is_reset_request(&text.text, || self.lists_command(live, "new"))
@@ -596,7 +613,7 @@ impl ClaudeRunStart {
             servers.refresh_browser_tools();
         }
         live.record_served_binding(binding_id);
-        if let Some(params) = params {
+        if let Some((params, _)) = opening {
             if let Err(error) = self.apply_turn_settings(live, params).await {
                 if self.is_live(live) {
                     self.routes.unbind_run(run_id);
@@ -619,10 +636,13 @@ impl ClaudeRunStart {
             .arm_run_output_speed(session_id, &live.provider_session_id, run_id);
         {
             let mut prompts = lock(&self.prompts);
+            if let Some((_, dispatch)) = opening {
+                prompts.bind_dispatch(session_id, dispatch);
+            }
             prompts.record_written(session_id, run_id, &message_id, false);
-            if params
-                .is_none_or(|params| matches!(params.opening.item, RunOpeningItem::Review { .. }))
-            {
+            if opening.is_none_or(|(params, _)| {
+                matches!(params.opening.item, RunOpeningItem::Review { .. })
+            }) {
                 prompts.record_daemon_opening(session_id, &message_id);
             }
         }

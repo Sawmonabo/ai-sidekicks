@@ -264,7 +264,8 @@ fn outline_messages(messages: &[ClaudeSessionMessage]) -> ClaudeConversationOutl
     outline
 }
 
-/// Which of `message_uuids` the conversation file holds on a `user` entry, in their given order:
+/// Which of `message_uuids` the conversation holds as prompts, merged members or
+/// commands taken mid-turn, in their given order:
 /// the messages Claude Code took. Read only once the process that held them has ended, since a
 /// live process keeps a message past its turn's end and takes it later; the caller retries a read
 /// that fails. Opens nothing for an empty list, stops once every uuid is found, and fails with
@@ -279,11 +280,22 @@ pub(crate) async fn find_claude_taken_messages(
     let mut unfound: HashSet<&str> = message_uuids.iter().map(String::as_str).collect();
     let mut found = HashSet::new();
     read_entries(file, |entry| {
-        if entry.entry_type.as_deref() == Some("user")
-            && let Some(uuid) = entry.uuid
-            && unfound.remove(uuid.as_str())
-        {
-            found.insert(uuid);
+        let mut take = |id: &str| {
+            if unfound.remove(id) {
+                found.insert(id.to_owned());
+            }
+        };
+        if entry.entry_type.as_deref() == Some("user") {
+            if let Some(id) = entry.message_id() {
+                take(id);
+            }
+            if let Some(merged) = &entry.merged_send_uuids {
+                for member in &merged.0 {
+                    take(member);
+                }
+            }
+        } else if let Some(source) = entry.queued_command_id() {
+            take(source);
         }
         if unfound.is_empty() {
             ControlFlow::Break(())
@@ -574,15 +586,18 @@ impl ConversationEntry {
                 .is_some_and(|LenientList(members)| members.iter().any(|uuid| uuid == message_id))
     }
 
-    // The id the person's message was sent with: a prompt taken mid-turn's non-empty
-    // `source_uuid`, else the entry's own `uuid`, as Claude Code's rewind and the SDK's fork match.
-    fn message_id(&self) -> Option<&str> {
+    // A prompt taken mid-turn has its own attachment entry under another uuid.
+    fn queued_command_id(&self) -> Option<&str> {
         self.attachment
             .as_ref()
             .filter(|attachment| attachment.attachment_type.as_deref() == Some("queued_command"))
             .and_then(|attachment| attachment.source_uuid.as_deref())
             .filter(|source_uuid| !source_uuid.is_empty())
-            .or(self.uuid.as_deref())
+    }
+
+    // The id the person's message was sent with, as rewind and the SDK's fork match.
+    fn message_id(&self) -> Option<&str> {
+        self.queued_command_id().or(self.uuid.as_deref())
     }
 }
 

@@ -10,6 +10,7 @@ use sidekicks_contracts::run::queue::{
 };
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::wire::integer::MAX_SAFE_INTEGER;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::{sql_list_of, sql_list_of_every};
@@ -76,7 +77,7 @@ CREATE TABLE queue_items (
   -- as longer than the provider takes in one message.
   handed_back_length     TEXT,
   payload                TEXT NOT NULL DEFAULT '{{}}', -- JSON
-  -- The provider's message id when the send came from a fork. Locally sent messages use id.
+  -- The provider id kept on a fork or reserved before a write. Otherwise use id.
   provider_message_id    TEXT,
   -- The run the item is delivered into; NULL on an orchestration-authored item, which is admitted
   -- as a new run.
@@ -87,13 +88,16 @@ CREATE TABLE queue_items (
   child_handle           TEXT,
   -- The item's place in its queue's order, lowest first: send order until a reorder replaces it,
   -- and an edit takes the place of the item it supersedes.
-  position               INTEGER NOT NULL CHECK(position >= 0),
+  position               INTEGER NOT NULL CHECK(position BETWEEN 0 AND {MAX_SAFE_INTEGER}),
   -- The send's own key, so a retried send returns the saved item; NULL on the system's own.
   client_idempotency_key TEXT,
   -- The mark of the `Send now` in force that handed the item ahead of what its provider held: the
   -- id its answer carries. NULL on every other item, and once a later order moves the item off
   -- first place.
   send_now_id            TEXT,
+  -- An explicit continue for this particular interruption. An edit inherits
+  -- it, a move clears it and a later interruption has a different version.
+  continue_at_version    INTEGER,
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL,
   CHECK((state = '{not_delivered}') = (not_delivered_reason IS NOT NULL)),
@@ -111,14 +115,25 @@ CREATE INDEX idx_queue_items_session_state ON queue_items(session_id, state);
 CREATE INDEX idx_queue_items_target_run ON queue_items(target_run_id)
   WHERE target_run_id IS NOT NULL;
 
--- Each key a person's `Send now` spent on a run, with the message it handed and the id its first
--- answer carried, kept for the run's life whatever later becomes of the message's mark, so a
--- retried `Send now` answers what the first did.
+-- One request to continue a specific limit end, while prior receipts or choices settle.
+CREATE TABLE queue_limit_releases (
+  end_event_id TEXT PRIMARY KEY,
+  session_id   TEXT NOT NULL,
+  device_id    TEXT NOT NULL,
+  child_handle TEXT,
+  consumed     INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1))
+) STRICT;
+CREATE INDEX idx_queue_limit_releases_session ON queue_limit_releases(session_id);
+
+-- The item and first answer for each priority request, including expired requests.
+-- A retry keeps that answer even if the item or its priority mark has since gone.
 CREATE TABLE send_now_requests (
   target_run_id           TEXT NOT NULL,
   client_idempotency_key  TEXT NOT NULL,
   queue_item_id           TEXT NOT NULL,
   intervention_id         TEXT NOT NULL,
+  reason                  TEXT,
+  is_expired              INTEGER NOT NULL CHECK(is_expired IN (0, 1)),
   created_at              TEXT NOT NULL,
   PRIMARY KEY (target_run_id, client_idempotency_key)
 ) STRICT, WITHOUT ROWID;

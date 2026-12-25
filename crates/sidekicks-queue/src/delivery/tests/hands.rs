@@ -17,7 +17,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::ports::{
-    MessageGivenBackListener as _, MessageRefusedListener as _, MessageTakenListener as _,
+    MessageGivenBackListener as _, MessageReceipt, MessageRefusedListener as _,
+    MessageTakenListener as _,
 };
 use sidekicks_provider::driver::run_control::{InterruptPendingChoice, RunToolBoundary, SteerRank};
 use sidekicks_provider::driver::test_registry::new_run_id;
@@ -430,9 +431,14 @@ async fn a_message_sent_while_the_run_waits_on_the_person_goes_as_its_next_turn(
     assert!(fixture.delivery.is_handed(&sent.id));
     let turn_run_id = new_run_id();
     insert_run(&fixture.database, session_id, turn_run_id, "running");
+    let dispatch = fixture
+        .delivery
+        .prepare_message(session_id, sent.id)
+        .await
+        .expect("the write is registered on the live hand");
     fixture
         .delivery
-        .message_taken(session_id, sent.id.text().as_str(), turn_run_id);
+        .message_receipt(session_id, dispatch, MessageReceipt::Taken(turn_run_id));
     settle(&fixture).await;
     assert_eq!(
         stored_item(&fixture, sent.id).state,

@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use crate::ipc::handlers::session::import::SessionImports;
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::BoundedText;
+use sidekicks_contracts::wire::{instant::WireInstant, text::BoundedText};
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_mcp::client::dispatch::workflow_step::{McpStepToolCaller, WorkflowToolServices};
 use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
@@ -16,8 +15,7 @@ use sidekicks_session::agent_tree::lookup::StoredAgentTreeLookup;
 use sidekicks_session::changes::UnarchivedCreateListener;
 use sidekicks_session::groups::service::SessionGroupService;
 use sidekicks_session::run::held_tool_calls::StoredHeldToolCalls;
-use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_std::{keyed_lock::KeyedLock, port_registration::PortRegistration};
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_workspace::clone::service::CloneAttachedListener;
 use sidekicks_workspace::folder::list::FolderListService;
@@ -399,7 +397,7 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
-    budget::register(builder, database, &configuration, &session)?;
+    let limits = budget::register(builder, database, &configuration, &session)?;
     let switches = agent_switches::register_switches(
         database,
         &session,
@@ -873,6 +871,7 @@ pub(crate) async fn register_method_inputs(
         browser: Arc::new(crate::agent_tools::browser::SessionBrowser(browser)),
         cloud,
         switches,
+        limits,
         session,
         workflows,
         recovery,

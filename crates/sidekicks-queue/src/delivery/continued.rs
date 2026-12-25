@@ -35,7 +35,9 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::delivery::run_end::{failed_delivery, not_delivered_ends};
-use crate::delivery::state::{HandRoute, HandedMessage, is_kept_by_process};
+use crate::delivery::state::{
+    HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process,
+};
 use crate::delivery::{DeliveryError, QueueDelivery, reordered_of};
 use crate::provider_session::held_run_continue::{KeptMessages, KeptWords};
 use crate::recorder::QueueRecordError;
@@ -58,6 +60,7 @@ impl QueueDelivery {
         &self,
         session_id: SessionId,
         run_id: RunId,
+        run_version: i64,
         handing: MessageHanding,
     ) -> Result<ContinuedRead, DeliveryError> {
         if self.is_lead_held(session_id)
@@ -75,15 +78,26 @@ impl QueueDelivery {
                 .await?
             && self.lock_state().owe_resume_after_hold(session_id, run_id)
         {
-            return Ok(ContinuedRead::LeadHeld);
+            return Ok(ContinuedRead::Held);
+        }
+        // Waiting here would deadlock an interrupt behind the continuing run.
+        // The reservation stays until the interrupt or priority receipt settles.
+        {
+            let mut state = self.lock_state();
+            if state.interrupt_holds.contains_key(&run_id) || state.awaits_priority(run_id) {
+                state
+                    .deferred_resumes
+                    .insert(run_id, (session_id, run_version));
+                return Ok(ContinuedRead::Held);
+            }
         }
         // Taken before the read, which leaves a reserved item out as an opening.
         let reserved = self.shared.deps.openings.take_reserved(run_id);
-        let waiting = self.lead_messages(self.read_waiting(run_id).await?);
-        let lead_waiting = reordered_of(&waiting, reserved).unwrap_or(waiting);
         let process = self.shared.deps.processes.process_identity(&session_id);
         let items = {
-            let mut state = self.lock_state();
+            let (mut waiting, mut state) = self.lead_waiting_under_lock(run_id).await?;
+            waiting.retain(|item| item.body.as_message().is_some());
+            let lead_waiting = reordered_of(&waiting, reserved).unwrap_or(waiting);
             let items = state.unhanded_of(lead_waiting, true);
             let route = HandRoute::Continue {
                 is_kept: false,
@@ -111,11 +125,18 @@ impl QueueDelivery {
 
     // Admits the messages this resume of `run_id` read; one an earlier resume keeps waits for its
     // own settle.
-    async fn admit_continued(&self, run_id: RunId) -> Result<(), DeliveryError> {
+    async fn admit_continued(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<(), DeliveryError> {
         let continued = {
             let mut state = self.lock_state();
             // A successful helper resume can precede the hook. Its message is still withdrawable.
-            for handed in state.hands_mut().filter(|handed| handed.run_id == run_id) {
+            for handed in state
+                .hands_mut()
+                .filter(|handed| handed.session_id == session_id && handed.run_id == run_id)
+            {
                 if let HandRoute::Continue {
                     is_kept: false,
                     waits_for_hook: true,
@@ -125,50 +146,121 @@ impl QueueDelivery {
                     handed.route = HandRoute::Driver(handing);
                 }
             }
-            state.continued_of(run_id, false)
+            let confirmed = state.continued_of(session_id, run_id, false);
+            for &id in &confirmed {
+                state.report(id, HandReply::Taken(run_id));
+            }
+            confirmed
         };
         for item_id in continued {
-            if let Some(item) = self.read_item(item_id).await? {
-                self.record_admission(&item, run_id).await?;
-            }
+            self.record_reply(session_id, item_id).await?;
         }
         Ok(())
     }
 
-    // Settles each of `settled` that a resume of `run_id` kept, its outcome known: one of `taken`
+    /// Retry owner checks and receipt writes on the session's delivery chain
+    /// without asking the driver or sending any words.
+    pub(crate) async fn record_replies(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<(), DeliveryError> {
+        self.run_between_hands(session_id, async {
+            let reported: Vec<_> = self
+                .lock_state()
+                .hands()
+                .filter(|(_, hand)| {
+                    hand.run_id == run_id
+                        && hand.session_id == session_id
+                        && matches!(
+                            hand.receipt,
+                            Some(PendingReceipt::Checking { .. } | PendingReceipt::Confirmed(_))
+                        )
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in reported {
+                self.record_reply(session_id, id).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    // Settles each of `settled` that a resume or steer kept, its outcome known: one of `taken`
     // still waiting admitted into the run, the provider having taken it, every other one given
     // back to go once more under its own id, and one no longer waiting forgotten.
     async fn settle_kept_continue(
         &self,
+        session_id: SessionId,
         run_id: RunId,
         settled: &[QueueItemId],
         taken: &[QueueItemId],
     ) -> Result<(), DeliveryError> {
-        let kept = self.lock_state().continued_of(run_id, true);
-        for item_id in kept.into_iter().filter(|item_id| settled.contains(item_id)) {
-            if taken.contains(&item_id) {
-                self.admit_taken(item_id, run_id).await?;
-            } else {
-                self.forget_hand(item_id);
+        // Every receipt in this reply is final, even if the first write fails.
+        let mut freed = None;
+        let confirmed = {
+            let mut state = self.lock_state();
+            let mut confirmed = Vec::new();
+            for &id in settled {
+                let Some(hand) = state.hand_of(&id) else {
+                    continue;
+                };
+                if hand.session_id != session_id || hand.run_id != run_id || !hand.needs_record() {
+                    continue;
+                }
+                if taken.contains(&id) {
+                    state.report(id, HandReply::Taken(run_id));
+                    confirmed.push(id);
+                } else if matches!(hand.receipt, Some(PendingReceipt::Checking { .. })) {
+                    state.report(id, HandReply::GivenBack);
+                    confirmed.push(id);
+                } else {
+                    if hand.blocks_followers {
+                        freed = Some(hand.session_id);
+                    }
+                    state.forget_hand(&id);
+                }
             }
+            confirmed
+        };
+        if let Some(session_id) = freed {
+            self.hand_followers(session_id, run_id);
+        }
+        for id in confirmed {
+            self.record_reply(session_id, id).await?;
         }
         Ok(())
     }
 
-    // Ends each of `message_ids` that a resume of `run_id` kept not delivered, the provider's
+    // Ends each of `message_ids` that a resume or steer kept not delivered, the provider's
     // record of it unreadable, so the person decides whether to send it again; one no longer
     // waiting is forgotten.
     async fn fail_kept_continue(
         &self,
+        session_id: SessionId,
         run_id: RunId,
         message_ids: &[QueueItemId],
     ) -> Result<(), DeliveryError> {
-        let kept = self.lock_state().continued_of(run_id, true);
-        for item_id in kept
-            .into_iter()
-            .filter(|item_id| message_ids.contains(item_id))
-        {
-            self.fail_waiting(item_id).await?;
+        let kept = {
+            let mut state = self.lock_state();
+            let mut kept = Vec::new();
+            for &id in message_ids {
+                if state.hand_of(&id).is_some_and(|hand| {
+                    hand.session_id == session_id && hand.run_id == run_id && hand.needs_record()
+                }) {
+                    let unread = failed_delivery(
+                        QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+                        None,
+                    );
+                    state.report(id, HandReply::Refused(unread));
+                    kept.push(id);
+                }
+            }
+            kept
+        };
+        for item_id in kept {
+            self.record_reply(session_id, item_id).await?;
         }
         Ok(())
     }
@@ -309,37 +401,25 @@ impl QueueDelivery {
     }
 
     // Admits `item_id` into `run_id` while it still waits, its provider having taken it; its
-    // hand, if any, is forgotten either way.
-    async fn admit_taken(&self, item_id: QueueItemId, run_id: RunId) -> Result<(), DeliveryError> {
+    // hand, if any, is forgotten once the write lands or the item has already moved.
+    pub(super) async fn admit_taken(
+        &self,
+        item_id: QueueItemId,
+        run_id: RunId,
+    ) -> Result<(), DeliveryError> {
         match self.read_item(item_id).await? {
             Some(item) if item.state == RecordedQueueItemState::Queued => {
-                self.record_admission(&item, run_id).await
+                self.record_admission(&item, run_id).await?;
+            }
+            Some(item) if matches!(item.state, RecordedQueueItemState::NotDelivered { .. }) => {
+                self.admit_undelivered(item, run_id).await?;
+                self.forget_hand(item_id);
             }
             Some(_) | None => {
                 self.forget_hand(item_id);
-                Ok(())
             }
         }
-    }
-
-    // Ends `item_id` not delivered while it still waits; its hand, if any, is forgotten either
-    // way.
-    async fn fail_waiting(&self, item_id: QueueItemId) -> Result<(), DeliveryError> {
-        match self.read_item(item_id).await? {
-            Some(item) if item.state == RecordedQueueItemState::Queued => {
-                let unread = failed_delivery(
-                    QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
-                    None,
-                );
-                let failed = self.record_failed(&item, unread).await;
-                self.forget_hand(item_id);
-                failed
-            }
-            Some(_) | None => {
-                self.forget_hand(item_id);
-                Ok(())
-            }
-        }
+        Ok(())
     }
 }
 
@@ -389,85 +469,172 @@ impl ContinuedMessages for QueueDelivery {
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
+        run_version: i64,
         handing: MessageHanding,
     ) -> BoxFuture<'_, Result<ContinuedRead, ContinuedMessagesError>> {
         let session_id = *hold.key();
-        Box::pin(async move { Ok(self.read_continued(session_id, run_id, handing).await?) })
+        Box::pin(async move {
+            let read = self.read_continued(session_id, run_id, run_version, handing);
+            Ok(self.run_between_hands(session_id, read).await?)
+        })
     }
 
     fn admit(
         &self,
-        _hold: &KeyHold<'_, SessionId>,
+        hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
     ) -> BoxFuture<'_, Result<(), ContinuedMessagesError>> {
-        Box::pin(async move { Ok(self.admit_continued(run_id).await?) })
+        let session_id = *hold.key();
+        Box::pin(async move {
+            if self
+                .lock_state()
+                .continued_of(session_id, run_id, false)
+                .is_empty()
+            {
+                return Ok(());
+            }
+            let result = self
+                .run_between_hands(session_id, self.admit_continued(session_id, run_id))
+                .await;
+            self.shared
+                .deps
+                .continuation
+                .continue_interrupted_run(session_id, run_id);
+            Ok(result?)
+        })
     }
 
     fn release(
         &self,
-        _hold: &KeyHold<'_, SessionId>,
+        hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
     ) -> BoxFuture<'_, Result<(), ContinuedMessagesError>> {
-        // A message an earlier resume keeps stays kept until its own settle.
-        self.lock_state().retain_hands(|handed| {
-            handed.run_id != run_id
-                || !matches!(handed.route, HandRoute::Continue { is_kept: false, .. })
-        });
-        Box::pin(async { Ok(()) })
+        let session_id = *hold.key();
+        Box::pin(async move {
+            // Let every receipt that reached the chain before the driver
+            // refused the resume settle before giving any words back.
+            let released = self
+                .run_between_hands(session_id, async {
+                    let mut state = self.lock_state();
+                    let ids = state.continued_of(session_id, run_id, false);
+                    for &id in &ids {
+                        if state
+                            .hand_of(&id)
+                            .is_some_and(|hand| hand.receipt.is_some())
+                        {
+                            state.report(id, HandReply::GivenBack);
+                        } else {
+                            state.forget_hand(&id);
+                        }
+                    }
+                    !ids.is_empty()
+                })
+                .await;
+            if released {
+                self.shared
+                    .deps
+                    .continuation
+                    .continue_interrupted_run(session_id, run_id);
+            }
+            Ok(())
+        })
     }
 
-    fn keep(&self, _hold: &KeyHold<'_, SessionId>, run_id: RunId) {
+    fn keep(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) {
+        let mut was_pending = false;
         for handed in self.lock_state().hands_mut() {
             if let HandRoute::Continue { is_kept, .. } = &mut handed.route
+                && handed.session_id == *hold.key()
                 && handed.run_id == run_id
+                && !*is_kept
             {
                 *is_kept = true;
+                was_pending = true;
             }
+        }
+        if was_pending {
+            self.shared
+                .deps
+                .continuation
+                .continue_interrupted_run(*hold.key(), run_id);
         }
     }
 
-    fn kept(&self, _hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<QueueItemId> {
-        self.lock_state().continued_of(run_id, true)
+    fn kept(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<QueueItemId> {
+        self.lock_state().continued_of(*hold.key(), run_id, true)
     }
 
-    fn kept_unheld(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<QueueItemId> {
+    fn kept_writes(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<Vec<QueueItemId>> {
         let live_process = self.shared.deps.processes.process_identity(hold.key());
         let state = self.lock_state();
-        state
-            .continued_of(run_id, true)
-            .into_iter()
-            .filter(|item_id| {
-                state
-                    .hand_of(item_id)
-                    .is_some_and(|handed| !is_kept_by_process(handed, live_process))
-            })
-            .collect()
+        let mut writes: Vec<Vec<QueueItemId>> = Vec::new();
+        for id in state.awaiting_record(*hold.key(), run_id) {
+            let Some(hand) = state.hand_of(&id) else {
+                continue;
+            };
+            if is_kept_by_process(hand, live_process) {
+                continue;
+            }
+            // Hands are in dispatch order. A partially recorded continue still
+            // needs its original first id to find the provider's receipt.
+            match writes.last_mut() {
+                Some(write) if write.first() == Some(&hand.write_key) => write.push(id),
+                _ if hand.write_key == id => writes.push(vec![id]),
+                _ => writes.push(vec![hand.write_key, id]),
+            }
+        }
+        writes
     }
 
     fn settle_kept(
         &self,
-        _hold: &KeyHold<'_, SessionId>,
+        hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
         settled: &[QueueItemId],
         taken: &[QueueItemId],
     ) -> BoxFuture<'_, Result<(), ContinuedMessagesError>> {
         let settled = settled.to_vec();
         let taken = taken.to_vec();
-        Box::pin(async move { Ok(self.settle_kept_continue(run_id, &settled, &taken).await?) })
+        let session_id = *hold.key();
+        Box::pin(async move {
+            let recorded = self
+                .run_between_hands(
+                    session_id,
+                    self.settle_kept_continue(session_id, run_id, &settled, &taken),
+                )
+                .await;
+            if recorded.is_err() {
+                self.shared
+                    .deps
+                    .continuation
+                    .continue_interrupted_run(session_id, run_id);
+            }
+            Ok(recorded?)
+        })
     }
 
     fn fail_kept(
         &self,
-        _hold: &KeyHold<'_, SessionId>,
+        hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
         message_ids: &[QueueItemId],
     ) -> BoxFuture<'_, Result<(), ContinuedMessagesError>> {
         let message_ids = message_ids.to_vec();
-        Box::pin(async move { Ok(self.fail_kept_continue(run_id, &message_ids).await?) })
+        let session_id = *hold.key();
+        Box::pin(async move {
+            Ok(self
+                .run_between_hands(
+                    session_id,
+                    self.fail_kept_continue(session_id, run_id, &message_ids),
+                )
+                .await?)
+        })
     }
 }
 // Whether `handed` is a message a continue kept while no provider process held its session: its
 // words go with the held lead's continue.
 fn is_kept_without_process(handed: &HandedMessage) -> bool {
-    matches!(handed.route, HandRoute::Continue { is_kept: true, .. }) && handed.process.is_none()
+    handed.receipt.is_none()
+        && matches!(handed.route, HandRoute::Continue { is_kept: true, .. })
+        && handed.process.is_none()
 }

@@ -26,7 +26,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::{ClientUuid, UuidText};
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::PickedSkill;
@@ -48,7 +48,9 @@ use self::not_delivered::{read_reason, reason_bindings, unpaired_reason};
 
 mod bridge_task;
 pub mod hand_back;
+mod insert;
 mod lead_run;
+pub mod limits;
 mod not_delivered;
 pub mod order;
 pub mod plan_message;
@@ -59,7 +61,10 @@ pub mod summary;
 pub mod test_items;
 
 pub use self::bridge_task::BridgeTask;
-pub use self::lead_run::{current_interrupted_lead_run_statement, no_live_lead_run_statement};
+pub use self::insert::insert_queue_item_statement;
+pub use self::lead_run::{
+    continue_waiting_statement, current_interrupted_lead_run_statement, no_live_lead_run_statement,
+};
 pub(crate) use self::lead_run::{
     no_continue_waiting_statement, no_turn_holding_lead_run_statement,
     take_over_interrupted_statement,
@@ -95,29 +100,11 @@ pub static QUEUE_TARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A repeated send key changes no row and refuses the whole write.
-static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "INSERT INTO queue_items
-    (id, session_id, state, payload, target_run_id, device_id, child_handle, position,
-     client_idempotency_key, created_at, updated_at)
-  VALUES (@id, @session_id, '{}', @payload, @target_run_id, @device_id, @child_handle,
-    COALESCE(
-      (SELECT position FROM queue_items WHERE id = @replaces_id),
-      (SELECT MAX(position) + 1 FROM queue_items
-        WHERE session_id = @session_id AND {}),
-      0),
-    @client_idempotency_key, @now, @now)
-  ON CONFLICT (session_id, client_idempotency_key) DO NOTHING",
-        <&'static str>::from(QueueItemState::Queued),
-        *DELIVERY_TARGET_SQL
-    )
-});
-
 static LEAVE_QUEUED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE queue_items
-    SET state = @to, not_delivered_reason = @reason, not_delivered_words = @words,
+    SET state = @to, continue_at_version = NULL,
+      not_delivered_reason = @reason, not_delivered_words = @words,
       not_compacted = @not_compacted, handed_back_reason = @handed_back_reason,
       handed_back_length = @handed_back_length, not_delivered_cause = @cause, updated_at = @now
   WHERE id = @id AND state = '{}'",
@@ -140,7 +127,7 @@ static CANCEL_UNDELIVERED_SQL: LazyLock<String> =
 static RETARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now,
-      payload = COALESCE(@followup, payload)
+      continue_at_version = NULL, payload = COALESCE(@followup, payload)
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(QueueItemState::Queued)
     )
@@ -192,7 +179,8 @@ static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| 
         "SELECT DISTINCT queue_items.session_id
   FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
   WHERE queue_items.state = '{}' AND {PUBLIC_ITEM_SQL}
-    AND runs.state IN ('{}', {})",
+    AND runs.state IN ('{}', {})
+  UNION SELECT session_id FROM queue_limit_releases WHERE consumed=0",
         <&'static str>::from(QueueItemState::Queued),
         <&'static str>::from(RunState::Queued),
         *RUN_TERMINAL_STATES_SQL
@@ -497,39 +485,6 @@ pub struct CurrentLeadRun {
     pub state: RunState,
 }
 
-/// The statement that inserts `item` as `queued`; refused when its key was already spent.
-pub fn insert_queue_item_statement(item: &NewQueueItem) -> WriteStatement {
-    let payload =
-        serde_json::to_string(&item.body).expect("a body of typed members serializes to JSON");
-    WriteStatement {
-        sql: Cow::Borrowed(INSERT_SQL.as_str()),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@id", item.id.text().as_str()),
-            text_binding("@session_id", item.session_id.text().as_str()),
-            text_binding("@payload", &payload),
-            text_binding("@target_run_id", item.target_run_id.text().as_str()),
-            nullable_text_binding(
-                "@child_handle",
-                item.child_handle.as_ref().map(ChildHandle::as_str),
-            ),
-            nullable_text_binding("@device_id", item.device_id.as_ref().map(DeviceId::as_str)),
-            nullable_text_binding(
-                "@replaces_id",
-                item.replaces_queue_item_id
-                    .map(|id| id.text())
-                    .as_ref()
-                    .map(UuidText::as_str),
-            ),
-            nullable_text_binding(
-                "@client_idempotency_key",
-                item.client_idempotency_key.as_ref().map(ClientUuid::as_str),
-            ),
-            text_binding("@now", item.now.as_str()),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
 /// The statement that moves a waiting item out of `queued`; refused once it has left.
 pub fn leave_queued_statement(
     id: &QueueItemId,
@@ -562,6 +517,30 @@ pub fn leave_queued_statement(
             .chain(hand_back_bindings(exit.hand_back_reason()))
             .collect(),
         ),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Reserve a physical id before a provider write. A concurrent withdrawal,
+/// cancellation or replacement dispatch must not transfer this reservation.
+pub fn dispatch_statement(
+    session_id: SessionId,
+    item: QueueItemId,
+    previous: Option<QueueItemId>,
+    provider_id: QueueItemId,
+) -> WriteStatement {
+    WriteStatement {
+        sql: "UPDATE queue_items SET provider_message_id = @next
+                WHERE session_id = @session AND id = @item AND state = @queued
+                  AND provider_message_id IS @previous"
+            .into(),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session", session_id.text().as_str()),
+            text_binding("@item", item.text().as_str()),
+            text_binding("@queued", <&'static str>::from(QueueItemState::Queued)),
+            nullable_text_binding("@previous", previous.map(|id| id.to_string()).as_deref()),
+            text_binding("@next", provider_id.text().as_str()),
+        ]),
         expected_row_count: Some(1),
     }
 }
@@ -614,7 +593,8 @@ pub fn retarget_statement(
 }
 
 /// The statements that give the waiting items `ordered` the places they hold between them, in that
-/// order; each is refused once its item has left the queue.
+/// order. A displaced priority message loses its mark but keeps its recorded key.
+/// Each write is refused once its item has left the queue.
 pub fn placement_statements(ordered: &[QueueItemRecord], now: &WireInstant) -> Vec<WriteStatement> {
     ordered
         .iter()
@@ -631,6 +611,13 @@ pub fn placement_statements(ordered: &[QueueItemRecord], now: &WireInstant) -> V
             ]),
             expected_row_count: Some(1),
         })
+        .chain(
+            ordered
+                .iter()
+                .skip(1)
+                .filter(|item| item.sent_now_id.is_some())
+                .map(|item| send_now::clear_sent_now_statement(&item.id, now)),
+        )
         .collect()
 }
 
@@ -682,6 +669,23 @@ impl<'reader> QueueItemReader<'reader> {
     /// A reader over `reader`, the daemon's read-only connection.
     pub fn new(reader: &'reader Connection) -> Self {
         Self { reader }
+    }
+
+    /// The id reserved by the last dispatch, with a null column distinguishing
+    /// the first send from a new hand after the provider returned the message.
+    pub fn dispatch_id(
+        &self,
+        session_id: SessionId,
+        item: QueueItemId,
+    ) -> rusqlite::Result<Option<QueueItemId>> {
+        self.reader
+            .prepare_cached(
+                "SELECT provider_message_id FROM queue_items
+                              WHERE session_id = ?1 AND id = ?2",
+            )?
+            .query_row([session_id.to_string(), item.to_string()], |row| {
+                optional_text_column(row, 0, |text| QueueItemId::new(&text))
+            })
     }
 
     /// The runs with a public queue waiting for them, in dispatch order, without reading bodies.

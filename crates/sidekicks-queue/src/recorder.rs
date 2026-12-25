@@ -35,20 +35,17 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_session::auto_title::{AttachmentKind, message_first_words};
 use sidekicks_session::messaging::exchanges::composer_statements;
-use sidekicks_session::queue_store::send_now::clear_sent_now_statement;
+use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::staged_set::take_sent_attachments_statement;
 use sidekicks_session::queue_store::{
-    NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, QueueItemReader, QueueItemRecord,
-    admit_undelivered_statement, cancel_undelivered_statement,
-    current_interrupted_lead_run_statement, insert_queue_item_statement, leave_queued_statement,
-    no_live_lead_run_statement, placement_statements, retarget_statement, run_live_statement,
-    session_takes_messages_statement, supersede_undelivered_statement,
+    NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, QueueItemRecord,
+    admit_undelivered_statement, cancel_undelivered_statement, continue_waiting_statement,
+    current_interrupted_lead_run_statement, dispatch_statement, insert_queue_item_statement,
+    leave_queued_statement, no_live_lead_run_statement, placement_statements, retarget_statement,
+    run_live_statement, session_takes_messages_statement, supersede_undelivered_statement,
 };
 use sidekicks_session::run::projection::insert_queued_run_statement;
 use sidekicks_session::run::state_change::RunWriteCompanions;
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventLogService;
@@ -109,6 +106,8 @@ pub type PlanVerdictWrite = (SessionEventDraft, SessionEventLinkage);
 /// are. A message's row names the device that sent it, and a plan message's the device whose
 /// verdict it carries out, the message's actor.
 pub(crate) struct RecordedSend {
+    /// A Continue spends its end's release in this same write.
+    pub(crate) release: Option<LimitRelease>,
     /// The plan verdict to commit only if this send lands.
     pub(crate) verdict: Option<Box<PlanVerdictWrite>>,
     /// The sessions the person named in the message.
@@ -142,8 +141,7 @@ pub(crate) enum SendRefusal {
     RetryChanged,
 }
 
-/// Why a send failed: a guard refused it, its write failed, or its row could not be read back
-/// after the commit.
+/// Why a send did not commit.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RecordSendError {
     /// A guard of the write refused it.
@@ -152,12 +150,9 @@ pub(crate) enum RecordSendError {
     /// The write failed otherwise.
     #[error("the send was not recorded")]
     Record(#[from] QueueRecordError),
-    /// The write committed, so the queue must still start a run it created.
-    #[error("the recorded send could not be read back")]
-    ReadBack(#[source] QueueRecordError),
 }
 
-/// Why a queue change was not recorded or its item not read back.
+/// Why a queue change was not recorded.
 #[derive(Debug, thiserror::Error)]
 pub enum QueueRecordError {
     /// An event of the write breaks a check of its type.
@@ -172,28 +167,14 @@ pub enum QueueRecordError {
     /// The stored types of a message of files alone's files could not be read.
     #[error("the stored types of a message's files could not be read")]
     Attachments(#[source] Box<dyn Error + Send + Sync>),
-    /// SQLite refused the read back, or a stored value does not read as its type.
-    #[error("a queue item could not be read back")]
-    Read(#[from] rusqlite::Error),
-    /// The read back reached no connection.
-    #[error("a queue item's read did not reach the database")]
-    Pool(#[from] DatabaseReadError),
-    /// The item was written and cannot be read back.
-    #[error("queue item {item_id} was written but cannot be read back")]
-    Unreadable {
-        /// The item.
-        item_id: QueueItemId,
-    },
 }
 
-/// What the recorder writes, reads and signals through.
+/// What the recorder writes and signals through.
 pub(crate) struct QueueRecorderDeps {
     /// The event log every queue event is appended to.
     pub(crate) event_log: Arc<EventLogService>,
     /// The writer a change no event records goes through.
     pub(crate) writer: Arc<DatabaseWriter>,
-    /// The read pool a send's item is read back through.
-    pub(crate) pool: Arc<DatabaseReadPool>,
     /// The queues' change signals, raised once a change commits.
     pub(crate) signals: Arc<QueueChangeSignals>,
 }
@@ -203,7 +184,6 @@ pub(crate) struct QueueRecorderDeps {
 pub(crate) struct QueueRecorder {
     appender: SessionEventAppender,
     writer: Arc<DatabaseWriter>,
-    pool: Arc<DatabaseReadPool>,
     signals: Arc<QueueChangeSignals>,
 }
 
@@ -224,41 +204,56 @@ impl QueueRecorder {
         let QueueRecorderDeps {
             event_log,
             writer,
-            pool,
             signals,
         } = deps;
         Self {
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
             writer,
-            pool,
             signals,
         }
     }
 
-    /// Records an admission refusal alone, before any item or run exists.
+    /// Commit the id the provider can echo before the driver writes the frame.
+    pub(crate) async fn record_dispatch(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+        previous: Option<QueueItemId>,
+        provider_id: QueueItemId,
+    ) -> Result<(), QueueRecordError> {
+        let statement = dispatch_statement(session_id, item_id, previous, provider_id);
+        self.writer.write(vec![statement]).await?;
+        Ok(())
+    }
+
+    /// A definitive admission refusal settles its limit release in the same write.
     pub(crate) async fn record_rejection(
         &self,
         rejected: AgentRunRejectedPayload,
+        release: Option<&LimitRelease>,
     ) -> Result<(), QueueRecordError> {
         let draft = SessionEventDraft::of_session(
             rejected.session_id,
             &SessionEvent::AgentRunRejected(rejected),
         )
         .map_err(QueueRecordError::Draft)?;
-        self.appender
-            .append(draft, SessionEventLinkage::default())
-            .await?;
+        let linkage = SessionEventLinkage {
+            transactional_prelude: release.map(LimitRelease::consume).into_iter().collect(),
+            ..SessionEventLinkage::default()
+        };
+        self.appender.append(draft, linkage).await?;
         Ok(())
     }
 
-    /// Records `send` in one write and returns its row as read back. Fails with
-    /// [`RecordSendError::Refused`] naming the guard that refused it, writing nothing, and
-    /// otherwise as [`QueueRecordError`] says; only a failed read back follows the commit.
+    /// Records `send` and returns the inserted row from the same transaction. Fails with
+    /// [`RecordSendError::Refused`] naming the guard that refused it, writing nothing,
+    /// and otherwise as [`QueueRecordError`] says.
     pub(crate) async fn record_send(
         &self,
         send: RecordedSend,
     ) -> Result<QueueItemRecord, RecordSendError> {
         let RecordedSend {
+            release,
             verdict,
             mentions,
             spend_limit,
@@ -301,6 +296,9 @@ impl QueueRecorder {
             }
             SendRoute::InterruptedRun => {
                 statements.push(current_interrupted_lead_run_statement(&item.target_run_id));
+                if !matches!(item.body, QueueItemBody::Compaction {}) {
+                    statements.push(continue_waiting_statement(item.target_run_id, item.id));
+                }
                 None
             }
             // An edit waits for the run its old item waited for; once that run ends, the run's
@@ -320,6 +318,9 @@ impl QueueRecorder {
                 RETRY_GUARD_STATEMENT_INDEX,
                 supersede_undelivered_statement(&retried.id, &item.now),
             );
+        }
+        if let Some(release) = release {
+            statements.push(release.consume());
         }
         // Last, after every guard, so no guard's index moves.
         statements.extend(take_sent_attachments_statement(&item));
@@ -420,15 +421,20 @@ impl QueueRecorder {
             .map_err(QueueRecordError::Draft)?;
             appends.push((reached, SessionEventLinkage::default()));
         }
-        if let Err(error) = self.appender.append_together(appends).await {
-            let refusal = error
-                .refused_statement_index()
-                .and_then(|statement_index| send_refusal_at(statement_index, is_retry));
-            return Err(match refusal {
-                Some(refusal) => RecordSendError::Refused(refusal),
-                None => QueueRecordError::Append(error).into(),
-            });
-        }
+        let committed = self
+            .appender
+            .append_together(appends)
+            .await
+            .map_err(|error| {
+                let refusal = error
+                    .refused_statement_index()
+                    .and_then(|statement_index| send_refusal_at(statement_index, is_retry));
+                match refusal {
+                    Some(refusal) => RecordSendError::Refused(refusal),
+                    None => QueueRecordError::Append(error).into(),
+                }
+            })?;
+        let item = item.committed(&committed[0].prelude_results[INSERT_STATEMENT_INDEX]);
         if let QueueItemBody::Message(message) = &item.body {
             for artifact in message.attachment_ids() {
                 self.signals.unstaged(item.session_id, artifact);
@@ -438,20 +444,12 @@ impl QueueRecorder {
             self.signals.raise_change(
                 &QueueKey {
                     session_id: item.session_id,
-                    child_handle: item.child_handle,
+                    child_handle: item.child_handle.clone(),
                 },
                 false,
             );
         }
-        let item_id = item.id;
-        self.pool
-            .read(ReadLength::Short, move |reader| {
-                QueueItemReader::new(reader)
-                    .get(&item_id)?
-                    .ok_or(QueueRecordError::Unreadable { item_id })
-            })
-            .await
-            .map_err(RecordSendError::ReadBack)
+        Ok(item)
     }
 
     /// Moves `item` out of `queued` to `outcome` with its event in one write. Fails as
@@ -627,15 +625,9 @@ impl QueueRecorder {
         ordered: &[QueueItemRecord],
         now: &WireInstant,
     ) -> Result<(), QueueRecordError> {
-        let mut statements = placement_statements(ordered, now);
-        statements.extend(
-            ordered
-                .iter()
-                .skip(1)
-                .filter(|item| item.sent_now_id.is_some())
-                .map(|item| clear_sent_now_statement(&item.id, now)),
-        );
-        self.writer.write(statements).await?;
+        self.writer
+            .write(placement_statements(ordered, now))
+            .await?;
         self.raise_committed(ordered, true);
         Ok(())
     }
@@ -683,11 +675,7 @@ impl QueueRecordError {
         match self {
             Self::Append(error) => error.refused_statement_index().is_some(),
             Self::Write(error) => error.refused_statement_index().is_some(),
-            Self::Draft(_)
-            | Self::Attachments(_)
-            | Self::Read(_)
-            | Self::Pool(_)
-            | Self::Unreadable { .. } => false,
+            Self::Draft(_) | Self::Attachments(_) => false,
         }
     }
 }

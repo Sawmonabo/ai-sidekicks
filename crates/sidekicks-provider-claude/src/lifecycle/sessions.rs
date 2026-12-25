@@ -695,19 +695,30 @@ impl ClaudeDriver {
     ) -> Result<TakenMessages, DriverError> {
         let session_id = params.session_id;
         let file = self.record_file(session_id).await?;
-        let asked: Vec<String> = params
-            .message_ids
+        let messages = self
+            .sources
+            .ports
+            .message_taken
+            .require_port()
+            .map_err(internal)?
+            .written_messages(session_id, params.message_ids)
+            .await?;
+        let asked: Vec<String> = messages
             .iter()
-            .map(|message_id| message_id.text().as_str().to_owned())
+            .map(|message| message.provider_id.to_string())
             .collect();
         let found = find_claude_taken_messages(&file, &asked)
             .await
             .map_err(internal)?;
         Ok(TakenMessages {
-            taken: params
-                .message_ids
+            taken: messages
                 .into_iter()
-                .filter(|message_id| found.iter().any(|uuid| uuid == message_id.text().as_str()))
+                .filter(|message| {
+                    found
+                        .iter()
+                        .any(|uuid| uuid == message.provider_id.text().as_str())
+                })
+                .map(|message| message.item_id)
                 .collect(),
         })
     }

@@ -17,23 +17,64 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::errors::InterventionError;
 use super::reached_state::{ReachedState, response};
-use super::request::{interrupt_choice_of, interrupt_keys};
+use super::request::{interrupt_choice_of, interrupt_keys, interrupt_reason};
 use super::saved::idempotency_conflict;
 use super::{InterventionService, InterventionTarget};
 use crate::driver_resolution::{LiveRunDriverError, read_run_driver};
-use crate::interventions::interrupt_queue::{SendNow, SendNowOutcome};
+use crate::interventions::interrupt_queue::{
+    InterruptChoice, InterruptQueueError, SendNow, SendNowGuard, SendNowOrder, SendNowOutcome,
+};
 use crate::queue_store::send_now::read_sent_now;
 use crate::queue_store::{QueueItemReader, RecordedQueueItemState};
 use crate::run::engine::errors::RunEngineError;
 use crate::run::read::RunRead;
 
+/// A release may change the queue only after the guarded request took effect.
+pub(super) fn release_choice(
+    choice: InterruptChoice,
+    answer: Option<&AgentRunInterveneResponse>,
+) -> InterruptChoice {
+    if choice.changes_queue()
+        && !matches!(
+            answer,
+            Some(
+                AgentRunInterveneResponse::Applied { .. }
+                    | AgentRunInterveneResponse::Degraded { .. }
+            )
+        )
+    {
+        return InterruptChoice::KEEP_WAITING;
+    }
+    choice
+}
+
 impl InterventionService {
-    /// What a `Send now` saved under `key` on `run_id` answers `request`: the first's `applied`
-    /// once its message left the queue, taken, removed, replaced or never delivered, or no longer
-    /// carries the mark the key's `Send now` put on it, when `request` puts that message first in
-    /// the next turn; a conflict when it asks for anything else; and `None` where no `Send now`
-    /// spent the key, or its message still waits with that mark, so the request runs again. Fails
-    /// as the read fails.
+    /// Validate before recording acceptance. A recovered acceptance reclaims the same
+    /// item before dispatching, since its old process no longer holds it.
+    pub(super) async fn reserve_send_now(
+        &self,
+        target: &InterventionTarget,
+        request: &AgentRunInterveneRequest,
+    ) -> Result<SendNowOrder, InterruptQueueError> {
+        let AgentRunInterveneRequest::Interrupt(interrupt) = request else {
+            return Ok(SendNowOrder::First);
+        };
+        let Some(item_id) = interrupt_choice_of(interrupt).deliver_first else {
+            return Ok(SendNowOrder::First);
+        };
+        self.queue
+            .send_now_order(
+                target.target_run_id,
+                target.intervention_id,
+                item_id,
+                interrupt_keys(interrupt).1,
+            )
+            .await
+    }
+
+    /// Returns the original applied or expired priority answer, refuses different intent
+    /// under the same key, and returns `None` for a new key. Only a waiting message that
+    /// still carries this mark can retry delivery. Fails if the queue cannot be read.
     pub(super) async fn answer_sent_now(
         &self,
         request: &AgentRunInterveneRequest,
@@ -41,14 +82,18 @@ impl InterventionService {
         run: &RunRead,
         key: &ClientUuid,
     ) -> Result<Option<AgentRunInterveneResponse>, InterventionError> {
-        let key = key.clone();
+        let saved_key = key.clone();
         let sent = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                let Some(sent) = read_sent_now(reader, &run_id, &key)? else {
+                let Some(sent) = read_sent_now(reader, &run_id, &saved_key)? else {
                     return Ok::<_, RunEngineError>(None);
                 };
-                let item = QueueItemReader::new(reader).get(&sent.item_id)?;
+                let item = if sent.is_expired {
+                    None
+                } else {
+                    QueueItemReader::new(reader).get(&sent.item_id)?
+                };
                 Ok(Some((sent, item)))
             })
             .await?;
@@ -60,11 +105,20 @@ impl InterventionService {
                 let choice = interrupt_choice_of(interrupt);
                 choice.pending == InterruptPendingChoice::NextTurn
                     && choice.deliver_first == Some(sent.item_id)
+                    && interrupt_reason(interrupt) == sent.reason.as_ref()
             }
             AgentRunInterveneRequest::FasterModelRetry { .. } => false,
         };
         if !is_same_request {
             return Err(idempotency_conflict(run_id, sent.intervention_id));
+        }
+        if sent.is_expired {
+            return Ok(Some(response(
+                sent.intervention_id,
+                InterventionType::Interrupt,
+                run,
+                &ReachedState::Expired,
+            )));
         }
         // A mark in force is the key's `Send now` not yet done, its hand failed or never made; a
         // mark a later order cleared, or another `Send now` put on, leaves the key's done.
@@ -72,7 +126,19 @@ impl InterventionService {
             item.state == RecordedQueueItemState::Queued
                 && item.sent_now_id == Some(sent.intervention_id)
         }) {
-            return Ok(None);
+            // A withdrawal refused while retrying delivery cannot change the
+            // recorded answer. The current queue keeps its existing order.
+            self.queue
+                .send_now(SendNow {
+                    run_id,
+                    guard: SendNowGuard::SavedMark,
+                    reason: sent.reason,
+                    item_id: sent.item_id,
+                    key: key.clone(),
+                    intervention_id: sent.intervention_id,
+                })
+                .await
+                .map_err(InterventionError::Queue)?;
         }
         Ok(Some(response(
             sent.intervention_id,
@@ -114,7 +180,8 @@ impl InterventionService {
             .queue
             .send_now(SendNow {
                 run_id,
-                expected_run_version,
+                guard: SendNowGuard::Version(expected_run_version),
+                reason: interrupt_reason(interrupt).cloned(),
                 item_id,
                 key: key.clone(),
                 intervention_id: target.intervention_id,

@@ -95,10 +95,11 @@ impl ContinuedMessages for WaitingMessages {
         &self,
         _hold: &KeyHold<'_, SessionId>,
         _run_id: RunId,
+        _run_version: i64,
         _handing: MessageHanding,
     ) -> BoxFuture<'_, Result<ContinuedRead, ContinuedMessagesError>> {
         let read = if self.is_lead_held {
-            ContinuedRead::LeadHeld
+            ContinuedRead::Held
         } else {
             ContinuedRead::Messages(self.waiting.lock().expect("the messages read").clone())
         };
@@ -140,8 +141,13 @@ impl ContinuedMessages for WaitingMessages {
     }
 
     // The test's provider process keeps nothing past a run's end.
-    fn kept_unheld(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<QueueItemId> {
-        self.kept(hold, run_id)
+    fn kept_writes(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<Vec<QueueItemId>> {
+        let kept = self.kept(hold, run_id);
+        if kept.is_empty() {
+            Vec::new()
+        } else {
+            vec![kept]
+        }
     }
 
     fn settle_kept(

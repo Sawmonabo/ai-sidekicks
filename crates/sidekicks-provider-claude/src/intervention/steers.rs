@@ -20,6 +20,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::native_helpers::{HelperMessage, HelperMessages};
+use sidekicks_provider::driver::ports::MessageReceipt;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionResponse, ResumeRunOutcome, SteerPayload, SteerRank, SteerTurnEndedError,
     WaitingMessage,
@@ -34,6 +35,7 @@ use crate::attachments::compose_claude_attachment_blocks;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::hooks::callbacks::answer_claude_request;
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
+use crate::run::prompts::unanswered_message;
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute};
 use crate::run::start::ClaudeDaemonTurnOpening;
 use crate::session::controls::{require_review_skill, review_text};
@@ -110,12 +112,15 @@ impl ClaudeInterventions {
             Arc::clone(&order).lock_owned(),
             compose_claude_attachment_blocks(&*start.attachments, &session_id, &attachments)
         );
+        let attachment_blocks =
+            attachment_blocks.map_err(|error| DriverError::Internal(Box::new(error)))?;
+        // A held steer answers the queue before its frame goes out. Reserve
+        // its id here so even a failed release can settle that exact hand.
         let steer = ClaudeSteer {
             run_id,
-            message_id,
+            dispatch: start.prepare_message(session_id, message_id).await?,
             content,
-            attachment_blocks: attachment_blocks
-                .map_err(|error| DriverError::Internal(Box::new(error)))?,
+            attachment_blocks,
             // A review never goes into the running turn: it opens the next one as its own.
             rank: if review.is_some() {
                 SteerRank::AfterTurn
@@ -229,8 +234,8 @@ impl ClaudeInterventions {
 impl ClaudeSteerWriter {
     // Writes the rows a `Send now` held once the open asks close, in order, the first with its
     // `now` mark, after any steer already writing and outside every undo's and compaction's hold
-    // on the session's lead, since a row may open the lead's next turn; dropped unwritten when the
-    // process ends first, or when the queue cannot take its hold.
+    // on the session's lead, since a row may open the lead's next turn. Account for unwritten
+    // rows when the process ends first or the queue cannot take its hold.
     fn release_held_on_close(
         &self,
         live: Arc<LiveClaudeSession>,
@@ -243,7 +248,7 @@ impl ClaudeSteerWriter {
             let session_id = live.session_id;
             if closed.await.is_err() {
                 let place = order.lock_owned().await;
-                drop(lock(&writer.held).take_released(session_id, hold));
+                writer.finish_unwritten(session_id, hold, MessageReceipt::Returned);
                 drop(place);
                 return;
             }
@@ -258,7 +263,7 @@ impl ClaudeSteerWriter {
                 return;
             };
             if let Err(error) = runner.run_with_lead_free(session_id, release.boxed()).await {
-                drop(lock(&writer.held).take_released(session_id, hold));
+                writer.finish_unwritten(session_id, hold, MessageReceipt::Refused);
                 tracing::warn!(
                     %session_id,
                     error = &*error as &(dyn std::error::Error + 'static),
@@ -266,6 +271,15 @@ impl ClaudeSteerWriter {
                 );
             }
         });
+    }
+
+    fn finish_unwritten(&self, session_id: SessionId, hold: u64, receipt: MessageReceipt) {
+        let rows = lock(&self.held).take_released(session_id, hold);
+        if let Some(listener) = self.start.restarts.ports.message_taken.port() {
+            for row in rows {
+                listener.message_receipt(session_id, row.dispatch, receipt);
+            }
+        }
     }
 
     // Writes rows no caller waits on, in order, only the first keeping its `now` mark where
@@ -277,11 +291,13 @@ impl ClaudeSteerWriter {
         rows: Vec<ClaudeSteer>,
         keeps_priority: bool,
     ) {
-        for (index, mut row) in rows.into_iter().enumerate() {
-            if row.rank == SteerRank::Priority && (!keeps_priority || index > 0) {
+        let mut remaining = rows.into_iter().enumerate();
+        while let Some((index, mut row)) = remaining.next() {
+            let priority = row.rank == SteerRank::Priority;
+            if priority && (!keeps_priority || index > 0) {
                 row.rank = SteerRank::NextStep;
             }
-            let message_id = row.message_id;
+            let dispatch = row.dispatch;
             let written = match self.write_steer(live, row.clone()).await {
                 // No caller can take the row back for the run's next turn, so it opens one.
                 Err(DriverError::SteerTurnEnded(_)) => self.send_as_next_turn(live, row).await,
@@ -290,10 +306,29 @@ impl ClaudeSteerWriter {
             if let Err(error) = written {
                 tracing::warn!(
                     session_id = %live.session_id,
-                    %message_id,
+                    message_id = %dispatch.item_id,
                     error = &error as &(dyn std::error::Error + 'static),
                     "a held Claude Code steer could not be written"
                 );
+                let uncertain = matches!(error, DriverError::Unanswered(_));
+                let receipt = if uncertain {
+                    MessageReceipt::Unanswered { priority }
+                } else {
+                    MessageReceipt::Refused
+                };
+                if let Some(listener) = self.start.restarts.ports.message_taken.port() {
+                    listener.message_receipt(live.session_id, dispatch, receipt);
+                    if uncertain && priority {
+                        for (_, waiting) in remaining {
+                            listener.message_receipt(
+                                live.session_id,
+                                waiting.dispatch,
+                                MessageReceipt::Returned,
+                            );
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -377,7 +412,14 @@ impl ClaudeSteerWriter {
     ) -> Result<ApplyInterventionResponse, DriverError> {
         let start = &self.start;
         let session_id = live.session_id;
-        let message_uuid = steer.message_id.to_string();
+        let dispatch = steer.dispatch;
+        if !start.is_live(live) {
+            return Err(SteerTurnEndedError {
+                run_id: steer.run_id,
+            }
+            .into());
+        }
+        let message_uuid = dispatch.provider_id.to_string();
         if let (SteerRank::Priority, Some(stream)) = (steer.rank, &stream) {
             stream.mark_now_steer(&message_uuid);
         }
@@ -385,6 +427,7 @@ impl ClaudeSteerWriter {
         // the next turn keeps no run going, as the turn it starts is a run of its own.
         {
             let mut prompts = lock(&start.prompts);
+            prompts.bind_dispatch(session_id, dispatch);
             match (steer.rank, steer.review) {
                 (SteerRank::AfterTurn, Some(target)) => {
                     prompts.record_review_for_next_turn(session_id, &message_uuid, target);
@@ -429,7 +472,7 @@ impl ClaudeSteerWriter {
             ClaudeWriteAttempt::Failed {
                 delivery: ClaudeWriteDelivery::Indeterminate,
                 cause,
-            } => Err(DriverError::Internal(Box::new(cause))),
+            } => Err(unanswered_message(cause)),
         }
     }
 
@@ -446,12 +489,20 @@ impl ClaudeSteerWriter {
     ) -> Result<(), DriverError> {
         let start = &self.start;
         let session_id = live.session_id;
-        let message_uuid = steer.message_id.to_string();
-        if let Some(target) = steer.review {
-            lock(&start.prompts).record_review_opening(session_id, &message_uuid, target);
+        let dispatch = steer.dispatch;
+        let message_uuid = dispatch.provider_id.to_string();
+        {
+            let mut prompts = lock(&start.prompts);
+            prompts.bind_dispatch(session_id, dispatch);
+            if let Some(target) = steer.review {
+                prompts.record_review_opening(session_id, &message_uuid, target);
+            }
         }
         let sent = self.send_as_next_turn_recorded(live, steer).await;
-        if sent.is_err() {
+        if sent
+            .as_ref()
+            .is_err_and(|error| !matches!(error, DriverError::Unanswered(_)))
+        {
             lock(&start.prompts).record_dropped(session_id, &message_uuid);
         }
         sent
@@ -476,7 +527,7 @@ impl ClaudeSteerWriter {
                                 text: sending.content.clone(),
                                 origin: OutboundTextOrigin::HumanText,
                             },
-                            message_id: sending.message_id.to_string(),
+                            message_id: sending.dispatch.provider_id.to_string(),
                             attachment_blocks: sending.attachment_blocks.clone(),
                         },
                     )

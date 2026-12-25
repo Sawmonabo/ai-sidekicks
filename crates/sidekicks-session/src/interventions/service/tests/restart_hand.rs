@@ -48,7 +48,15 @@ async fn a_limits_accepted_row_left_by_a_restart_is_carried_out_once() {
 
     harness
         .service
-        .carry_out_pending_interrupts(harness.run_id)
+        .carry_out_pending_interrupts(
+            harness.session_id,
+            harness.run_id,
+            harness
+                .service
+                .read_pending(harness.run_id)
+                .await
+                .expect("pending limit"),
+        )
         .await
         .expect("the limit's interrupt is carried out");
 
@@ -78,7 +86,15 @@ async fn a_restart_hands_an_undos_interrupt_nothing() {
 
     harness
         .service
-        .carry_out_pending_interrupts(harness.run_id)
+        .carry_out_pending_interrupts(
+            harness.session_id,
+            harness.run_id,
+            harness
+                .service
+                .read_pending(harness.run_id)
+                .await
+                .expect("pending interrupts"),
+        )
         .await
         .expect("the undo's row is left as it is");
 
@@ -126,7 +142,10 @@ async fn the_stop_cuts_an_interrupt_hand_held_in_its_driver(#[case] hand: HeldHa
     let answer = match hand {
         HeldHand::PendingAtRestart => {
             harness.record_pending_interrupt("accepted", PENDING_PERSON_RECORD, Some("device-1"));
-            service.hand_pending_interrupts_again(run_id);
+            service
+                .hand_pending_interrupts_again(harness.session_id, run_id)
+                .await
+                .expect("the restart restores the interrupt hold");
             None
         }
         HeldHand::LimitStop => Some(tokio::spawn(async move {

@@ -160,7 +160,6 @@ fn undo_failure(
         dispatch @ (None
         | Some(
             DispatchError::Driver(_)
-            | DispatchError::Queue(_)
             | DispatchError::RejectionReason(_)
             | DispatchError::RunContinued,
         )) => InterventionError::TurnNotEnded {

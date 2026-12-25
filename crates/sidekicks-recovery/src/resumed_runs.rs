@@ -20,7 +20,7 @@ use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::{DeliveryError, QueueDelivery};
 use sidekicks_queue::provider_session::resumed_runs::{ResumedRuns, ResumedRunsIngress};
-use sidekicks_session::interventions::service::InterventionService;
+use sidekicks_session::interventions::service::{InterventionError, InterventionService};
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
@@ -74,6 +74,9 @@ pub enum ResumedRunsFinalizeError {
     /// A run could not be finalized.
     #[error("a run the resume named could not be finalized")]
     Run(#[from] RunEngineError),
+    /// A pending stop must be restored before the provider can send queued work.
+    #[error("reading a resumed run's pending interrupts failed")]
+    Pending(#[from] InterventionError),
 }
 
 impl ResumedRunsFinalize {
@@ -153,7 +156,8 @@ impl ResumedRunsFinalize {
             if finalized.resumed_move == ResumedRunMove::Running {
                 self.deps
                     .interventions
-                    .hand_pending_interrupts_again(live_run.run_id);
+                    .hand_pending_interrupts_again(session_id, live_run.run_id)
+                    .await?;
             }
         }
         if release {

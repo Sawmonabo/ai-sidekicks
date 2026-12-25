@@ -164,7 +164,7 @@ impl RunQueue {
                 }
             }
         };
-        let hold = self.session_lock.hold_session(session_id).await;
+        let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.read_saved(session_id, &key).await? {
             return Ok(held_of(&saved));
         }
@@ -190,12 +190,22 @@ impl RunQueue {
             .call_compaction(session_id, driver.as_ref(), None)
             .await;
         drop(call);
-        let queue_hold = self.session_lock.hold_session(session_id).await;
+        let (queue_hold, settled) = self.session_lock.hold_settled(session_id).await;
         let answered = match answered {
-            Err(error) if is_refused_for_now(&error) => {
-                self.hold_compaction(&queue_hold, key).await
+            Err(error) if is_refused_for_now(&error) => match settled {
+                Ok(()) => self.hold_compaction(&queue_hold, key).await,
+                Err(error) => Err(error),
+            },
+            answered => {
+                if let Err(error) = settled {
+                    tracing::error!(
+                        %session_id,
+                        error = &error as &(dyn Error + 'static),
+                        "the queue could not settle while a compaction completed"
+                    );
+                }
+                answered.map(SessionContextCompactResponse::from)
             }
-            answered => answered.map(SessionContextCompactResponse::from),
         };
         if let Err(error) = lead.release(self, queue_hold).await {
             tracing::error!(
@@ -225,12 +235,18 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         run_id: RunId,
+        continue_version: Option<i64>,
     ) -> Result<FirstCompaction, QueueError> {
         let (hold, item, mark) = loop {
             let hold = self
                 .delivery
-                .hold_session_with_lead_free(&self.session_lock, session_id)
-                .await;
+                .hold_session_with_lead_free(&self.session_lock, session_id, Some(run_id))
+                .await?;
+            if continue_version.is_some()
+                && self.admission.continue_version(session_id, run_id).await? != continue_version
+            {
+                return Ok(FirstCompaction::Stopped);
+            }
             let first = self
                 .read_waiting(run_id)
                 .await?
@@ -444,12 +460,13 @@ impl RunQueue {
             biased;
             answered = &mut call => return answered,
             () = command_holds_turn => {
-                let hold = self.session_lock.hold_session(session_id).await;
-                let handed = self
-                    .delivery
-                    .hand_behind_compaction(&hold, run_id, hold_id, driver)
-                    .await;
-                drop(hold);
+                let handed = match self.session_lock.hold_checked(session_id).await {
+                    Ok(hold) => self.delivery
+                        .hand_behind_compaction(&hold, run_id, hold_id, driver)
+                        .await
+                        .map_err(QueueError::from),
+                    Err(error) => Err(error),
+                };
                 if let Err(error) = handed {
                     tracing::warn!(
                         session_id = %session_id,
@@ -508,10 +525,15 @@ impl QueuedCompactions for Weak<RunQueue> {
         &self,
         session_id: SessionId,
         run_id: RunId,
+        continue_version: Option<i64>,
     ) -> BoxFuture<'_, Result<FirstCompaction, QueueError>> {
         async move {
             match self.upgrade() {
-                Some(queue) => queue.run_first_compaction(session_id, run_id).await,
+                Some(queue) => {
+                    queue
+                        .run_first_compaction(session_id, run_id, continue_version)
+                        .await
+                }
                 // A queue gone with the daemon's stop runs nothing, and its run stays queued.
                 None => Ok(FirstCompaction::Stopped),
             }

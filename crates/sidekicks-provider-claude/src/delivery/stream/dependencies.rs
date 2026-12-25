@@ -3,10 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
+use sidekicks_provider::driver::ports::MessageTakenListener;
 use sidekicks_provider::port::file_tool_write::FileToolWritePort;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
@@ -29,10 +28,6 @@ use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::context_reading::ClaudeContextReadings;
 
-/// Reports that Claude Code took a message the daemon handed: the session, the message's own id
-/// and the run it was taken by.
-pub(crate) type ClaudeMessageTaken = Arc<dyn Fn(SessionId, &str, RunId) + Send + Sync>;
-
 /// What the stream delivers through and reads each session's state from.
 pub(crate) struct ClaudeStreamDependencies {
     /// The run engine, which opens, counts and ends each turn.
@@ -50,7 +45,7 @@ pub(crate) struct ClaudeStreamDependencies {
     /// The reviewer's blocks, captured at a reviewed turn's end.
     pub(crate) reviewer: Arc<ClaudeReviewerCapture>,
     /// The queue's report that a handed message was taken.
-    pub(crate) message_taken: ClaudeMessageTaken,
+    pub(crate) message_taken: Arc<PortRegistration<Arc<dyn MessageTakenListener>>>,
     /// Where the account's quota windows go once the usage record is registered.
     pub(crate) usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
     /// The model each account's latest limits read named for its weekly window over one model.

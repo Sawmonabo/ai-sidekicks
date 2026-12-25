@@ -15,6 +15,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_provider::driver::session_control::{KeptRunTurns, KeptTurnsEnding};
 use sidekicks_queue::provider_session::errors::ProviderSessionError;
+use sidekicks_session::interventions::store::InterruptedRequest;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::restart::read_has_own_stop;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -53,6 +54,7 @@ impl StartupRecovery {
         &self,
         session_id: SessionId,
         is_under_stop: bool,
+        interrupted: Option<&[InterruptedRequest]>,
         tally: &mut PassTally,
         stop: &CancellationToken,
     ) -> Result<Option<KeptTurnsEnding>, PassFailure> {
@@ -61,6 +63,10 @@ impl StartupRecovery {
         }
         let status = &self.deps.status;
         status.mark_session_settling(&session_id);
+        self.deps
+            .restart_settle
+            .settle_interrupted(session_id, interrupted, None)
+            .await?;
         let resume = self
             .resume_session(session_id, is_under_stop, tally, stop)
             .await?;

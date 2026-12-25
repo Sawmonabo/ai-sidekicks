@@ -8,7 +8,9 @@ use std::sync::atomic::Ordering;
 
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::run::queue::{MessageText, PlanMessageKind};
-use sidekicks_provider::driver::ports::MessageTakenListener as _;
+use sidekicks_provider::driver::ports::{
+    MessageDispatch, MessageReceipt, MessageTakenListener as _,
+};
 use sidekicks_session::queue_store::RecordedQueueItemState;
 use tokio::time::timeout;
 
@@ -72,7 +74,13 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
     let first_id = fixture
         .send_plan_message(plan_id, PlanMessageKind::Seed, client_key())
         .await;
-    fixture.queue.stop().await;
+    let first_run = fixture
+        .stored_item(first_id)
+        .target_run_id
+        .expect("the seed waited for its run");
+    timeout(WAIT, fixture.queue.admission.settled(first_run))
+        .await
+        .expect("the first opening settles");
     let retry_key = client_key();
     let retried = fixture
         .replace_item_carrying(first_id, |request| {
@@ -82,8 +90,14 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
         })
         .await
         .expect("the retry is queued");
-    fixture.queue.stop().await;
     let retried_id = queue_item_id_of(&retried);
+    let run_id = fixture
+        .stored_item(retried_id)
+        .target_run_id
+        .expect("the seed waited for its run");
+    timeout(WAIT, fixture.queue.admission.settled(run_id))
+        .await
+        .expect("the retry settles");
     assert_eq!(fixture.stored_state(retried_id), start_failed());
     let first = fixture.sent_message_payload(first_id);
     assert!(first.get("clientIdempotencyKey").is_none(), "{first}");
@@ -93,14 +107,14 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
     );
 
     let withdrawn = fixture.withdraw_seed(plan_id).await;
-    let run_id = fixture
-        .stored_item(retried_id)
-        .target_run_id
-        .expect("the seed waited for its run");
-    fixture
-        .queue
-        .delivery
-        .message_taken(fixture.session_id, retried_id.text().as_str(), run_id);
+    fixture.queue.delivery.message_receipt(
+        fixture.session_id,
+        MessageDispatch {
+            item_id: retried_id,
+            provider_id: retried_id,
+        },
+        MessageReceipt::Taken(run_id),
+    );
     timeout(WAIT, fixture.queue.delivery.settle(fixture.session_id))
         .await
         .expect("the late admission settles");

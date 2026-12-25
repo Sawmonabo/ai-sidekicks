@@ -18,12 +18,14 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::message_handing::NextTurnHandMoment;
 use sidekicks_session::queue_store::QueueItemBody;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use tokio::sync::watch;
 
 use crate::delivery::chain::ChainJob;
 use crate::delivery::lead_hand::after_turn_hands;
 use crate::delivery::state::{HandRoute, LeadHoldId};
 use crate::delivery::{DeliveryError, QueueDelivery};
+use crate::error::QueueError;
 use crate::session_lock::QueueSessionLock;
 
 /// The compactions of a session inside their provider calls as an undo took its lead hold, which
@@ -116,7 +118,10 @@ impl QueueDelivery {
         let is_compaction_behind = lead_waiting
             .iter()
             .any(|item| matches!(item.body, QueueItemBody::Compaction {}));
-        if is_compaction_behind || state.is_lead_held_beyond(session_id, Some(hold_id)) {
+        if is_compaction_behind
+            || state.is_lead_held_beyond(session_id, Some(hold_id))
+            || state.interrupt_holds.contains_key(&run_id)
+        {
             return Ok(());
         }
         let items: Vec<_> = after_turn_hands(lead_waiting, &state)
@@ -126,8 +131,9 @@ impl QueueDelivery {
         if items.is_empty() {
             return Ok(());
         }
-        state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
+        let first = state.mark_handed(&items, run_id, HandRoute::Driver(handing), process);
         let job = ChainJob::Hand {
+            first,
             run_id,
             driver: Arc::clone(driver),
             items,
@@ -138,21 +144,61 @@ impl QueueDelivery {
     }
 
     /// Takes the session's queue lock from `session_lock` once no hold on `session_id`'s lead
-    /// stands: while one does, the lock is let go until the last hold's release and taken again,
-    /// as often as another hold is taken meanwhile. Answers only a hold taken with none.
+    /// stands. An opening also waits for its own run's pending interrupt choices. Every
+    /// wait lets go of the session lock so the holder can settle, then checks again.
     pub(crate) async fn hold_session_with_lead_free<'lock>(
         &self,
         session_lock: &'lock QueueSessionLock,
         session_id: SessionId,
-    ) -> KeyHold<'lock, SessionId> {
+        opening: Option<RunId>,
+    ) -> Result<KeyHold<'lock, SessionId>, QueueError> {
+        let mut waits = RETRY_WAITS.into_iter();
         loop {
-            let hold = session_lock.hold_session(session_id).await;
-            let Some(mut release) = self.lead_release(session_id) else {
-                return hold;
+            let (hold, settled) = session_lock.hold_settled(session_id).await;
+            let blocked = match settled {
+                Ok(()) => opening,
+                // A delivery elsewhere in this session may still own an earlier choice.
+                Err(QueueError::SettlementPending(run_id)) if opening.is_some() => Some(run_id),
+                Err(error) if opening.is_none() || matches!(error, QueueError::Stopped) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // No provider start was attempted. Retry this settlement on the
+                    // shared schedule, then wait for the session's next successful hold.
+                    tracing::warn!(
+                        %session_id,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "an earlier queue choice deferred the run opening"
+                    );
+                    let mut next = session_lock.next_settlement(&hold);
+                    drop(hold);
+                    if self.shared.tasks.is_closed() {
+                        return Err(QueueError::Stopped);
+                    }
+                    if let Some(delay) = waits.next() {
+                        tokio::select! {
+                            _ = next.changed() => {}
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                    } else {
+                        drop(next.changed().await);
+                    }
+                    continue;
+                }
             };
+            let release = self.lead_release(session_id).or_else(|| {
+                let state = self.lock_state();
+                let held = state.interrupt_holds.get(&blocked?)?.values().next()?;
+                Some(held.released.subscribe())
+            });
+            let Some(mut release) = release else {
+                return Ok(hold);
+            };
+            if self.shared.tasks.is_closed() {
+                return Err(QueueError::Stopped);
+            }
             // The release takes the same lock, so it is let go before the wait.
             drop(hold);
-            // The signal sends nothing, so its wait ends as it closes, with its hold.
             drop(release.changed().await);
         }
     }

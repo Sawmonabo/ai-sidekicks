@@ -1,7 +1,7 @@
 //! The `interventions` row: the statements that write it, each guarded so a write decided from a
 //! stale read is refused whole, the read of a row by its id or saved under a reused idempotency
 //! key, the read of whether a limit's interrupt of a run is pending, the settle at start of a
-//! faster-model retry a restart left with no outcome, and the record of an interrupt whose queue
+//! pending retry or an unaccepted queue change, and the record of an interrupt whose queue
 //! hold's release failed to settle the run's waiting messages.
 
 use std::borrow::Cow;
@@ -244,21 +244,37 @@ static PENDING_LIMIT_INTERRUPT_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_LIMIT_INTERRUPT_PENDING_SQL: LazyLock<String> =
     LazyLock::new(|| format!("SELECT EXISTS ({})", *PENDING_LIMIT_INTERRUPT_SQL));
 
-// Every faster-model retry with no outcome yet, with its run's session, read through the partial
-// index on pending states, oldest first.
-static SELECT_PENDING_RETRIES_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
+/// An ordered send or draft return is a stop only once it has passed the
+/// version guard. Both the restart decision and the cleanup of unfinished
+/// requests read this complement of the accepted stop predicate.
+pub(crate) static UNACCEPTED_QUEUE_CHANGE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "(interventions.state = '{}' AND (
+          json_extract(interventions.payload, '$.deliverFirst') IS NOT NULL
+          OR json_extract(interventions.payload, '$.pending') IS '{}'))",
+        <&'static str>::from(InterventionState::Requested),
+        <&'static str>::from(InterruptPendingChoice::ReturnToDraft),
+    )
+});
+
+// An interrupt that never reached acceptance must not change the queue after restart.
+// Accepted interrupts are recovered with their own run and its queue reservation.
+static SELECT_INTERRUPTED_REQUESTS_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
     SessionScopedSql::new("runs.session_id", |session_condition| {
         format!(
             "SELECT interventions.id, interventions.target_run_id, interventions.state,
-       interventions.device_id, runs.session_id
+       interventions.device_id, runs.session_id, interventions.type
   FROM interventions JOIN runs ON runs.run_id = interventions.target_run_id
-  WHERE interventions.type = '{}'
-    AND interventions.state IN ('{}', '{}')
+  WHERE interventions.state IN ('{requested}', '{accepted}')
+    AND (interventions.type = '{retry}' OR
+        (interventions.type = '{interrupt}' AND {unaccepted}))
     {session_condition}
   ORDER BY interventions.created_at, interventions.id",
-            <&'static str>::from(InterventionType::FasterModelRetry),
-            <&'static str>::from(InterventionState::Requested),
-            <&'static str>::from(InterventionState::Accepted)
+            retry = <&'static str>::from(InterventionType::FasterModelRetry),
+            unaccepted = *UNACCEPTED_QUEUE_CHANGE_SQL,
+            interrupt = <&'static str>::from(InterventionType::Interrupt),
+            requested = <&'static str>::from(InterventionState::Requested),
+            accepted = <&'static str>::from(InterventionState::Accepted)
         )
     })
 });
@@ -357,7 +373,7 @@ pub(crate) fn move_intervention_statement(
 }
 
 /// A guard that refuses its write unless the run is still at `run_version`.
-pub(crate) fn run_at_version_statement(run_id: &RunId, run_version: i64) -> WriteStatement {
+pub fn run_at_version_statement(run_id: &RunId, run_version: i64) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(RUN_AT_VERSION_SQL),
         bindings: StatementBindings::Named(vec![
@@ -460,38 +476,34 @@ pub(crate) fn is_limit_interrupt_pending(
         )
 }
 
-/// A faster-model retry a restart found with no outcome yet.
+/// A pending faster-model retry or an unaccepted queue change from the startup listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingRetry {
-    /// The retry.
-    pub(crate) intervention_id: InterventionId,
-    /// The run it retries.
-    pub(crate) target_run_id: RunId,
+pub struct InterruptedRequest {
+    intervention_id: InterventionId,
+    intervention_type: InterventionType,
+    target_run_id: RunId,
     /// The run's session.
     pub session_id: SessionId,
-    /// Where it stands.
-    pub(crate) state: UnresolvedInterventionState,
-    /// Who it is from.
-    pub(crate) actor: InterventionActor,
+    state: UnresolvedInterventionState,
+    actor: InterventionActor,
 }
 
-/// The one write that settles a pending retry: its row's move and the move's event.
-pub struct RetrySettlement {
+/// The guarded move and event that settle one request left over at startup.
+pub struct RequestSettlement {
     /// The row's move, refused unless the row is still in the state it was read in.
     pub statement: WriteStatement,
     /// The move's `agent.intervention.*` event.
     pub event: SessionEventDraft,
 }
 
-/// Every faster-model retry of `session_id`'s runs, or of every session's when it is `None`, with
-/// no outcome yet, read on `reader` by the daemon's recovery pass at start. Fails when the read
-/// fails or a stored column does not read as its type.
-pub fn read_pending_retries(
+/// The requests the daemon cannot carry over. Read before reopening sessions or
+/// under the hold protecting one rebuilt session. Fails on a bad row or read.
+pub fn read_interrupted_requests(
     reader: &Connection,
     session_id: Option<&SessionId>,
-) -> rusqlite::Result<Vec<PendingRetry>> {
-    SELECT_PENDING_RETRIES_SQL.query(reader, session_id, |row| {
-        Ok(PendingRetry {
+) -> rusqlite::Result<Vec<InterruptedRequest>> {
+    SELECT_INTERRUPTED_REQUESTS_SQL.query(reader, session_id, |row| {
+        Ok(InterruptedRequest {
             intervention_id: text_column(row, 0, |text| InterventionId::new(&text))?,
             target_run_id: text_column(row, 1, |text| RunId::new(&text))?,
             state: text_column(row, 2, unresolved_state_of)?,
@@ -501,24 +513,24 @@ pub fn read_pending_retries(
                 closed_word::<InterventionDeviceActor>,
             )?),
             session_id: text_column(row, 4, |text| SessionId::new(&text))?,
+            intervention_type: text_column(row, 5, closed_word)?,
         })
     })
 }
 
-/// The write that settles `retry` for the daemon's recovery pass at start, the provider process
-/// that held its turn having ended with the daemon: a `requested` retry was never sent, so it
-/// expires; an `accepted` one fails, its outcome lost with the daemon. Fails when the event breaks
-/// a check of its type.
-pub fn settle_retry_after_restart(
-    retry: &PendingRetry,
-) -> Result<RetrySettlement, SessionEventDraftError> {
-    let PendingRetry {
+/// An unaccepted request expires. An accepted faster-model retry fails because its
+/// outcome went with the old process. Fails if the event cannot be drafted.
+pub fn settle_request_after_restart(
+    request: &InterruptedRequest,
+) -> Result<RequestSettlement, SessionEventDraftError> {
+    let InterruptedRequest {
         intervention_id,
+        intervention_type,
         target_run_id,
         session_id,
         state,
         actor,
-    } = retry.clone();
+    } = request.clone();
     let (transition, event) = match state {
         UnresolvedInterventionState::Requested => (
             InterventionTransition::Expire { from: state },
@@ -526,7 +538,7 @@ pub fn settle_retry_after_restart(
                 session_id,
                 intervention_id,
                 target_run_id,
-                intervention_type: InterventionType::FasterModelRetry,
+                intervention_type,
                 state: AgentInterventionExpiredState::Value,
                 actor,
             }),
@@ -539,14 +551,14 @@ pub fn settle_retry_after_restart(
                 session_id,
                 intervention_id,
                 target_run_id,
-                intervention_type: InterventionType::FasterModelRetry,
+                intervention_type,
                 state: AgentInterventionFailedState::Value,
                 actor,
                 failure_reason: RETRY_LOST_TO_RESTART.clone(),
             }),
         ),
     };
-    Ok(RetrySettlement {
+    Ok(RequestSettlement {
         statement: move_intervention_statement(&intervention_id, &transition),
         event: SessionEventDraft::of_session(session_id, &event)?,
     })

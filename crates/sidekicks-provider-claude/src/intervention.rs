@@ -424,7 +424,7 @@ impl ClaudeInterventions {
         if takes_messages_back {
             response
                 .canceled
-                .extend(held.into_iter().map(|row| row.message_id));
+                .extend(held.into_iter().map(|row| row.dispatch.item_id));
         } else if !is_stopped {
             self.writer.write_released(&live, held, false).await;
         }
@@ -562,9 +562,8 @@ impl ClaudeInterventions {
                 .map_or_default(|canceled| canceled.0)
                 .into_iter()
                 .filter_map(|uuid| {
-                    let item_id = QueueItemId::new(&uuid).ok()?;
                     carried_runs.extend(prompts.record_dropped(session_id, &uuid));
-                    Some(item_id)
+                    prompts.take_canceled(session_id, &uuid)
                 })
                 .collect()
         };

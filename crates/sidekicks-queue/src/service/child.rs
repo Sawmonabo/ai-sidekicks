@@ -40,6 +40,7 @@ use sidekicks_session::agent_tree::{
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::directory::lookups::session_exists;
+use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::{
     BridgeTask, HelperFollowup, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord,
     QueueMessageBody,
@@ -47,6 +48,7 @@ use sidekicks_session::queue_store::{
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_session::run::refusals::RunRefusal;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::sync::oneshot;
@@ -57,7 +59,7 @@ use crate::admission::agent::{HelperParent, helper_followup};
 use crate::error::QueueError;
 use crate::recorder::{SendRoute, session_agent_queued};
 use crate::refusals::queue_item_not_found;
-use crate::send::{QueueSendItem, QueueSendMessage};
+use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
 
 /// A person's dispatch writes a user message. An agent's task comes from its tool call.
 pub enum AgentRunSender {
@@ -71,6 +73,7 @@ pub enum AgentRunSender {
 // A new turn in an existing child conversation keeps its parent, including a workflow parent.
 struct ChildFollowup {
     previous: RunId,
+    release: Option<LimitRelease>,
     helper: Option<Box<HelperFollowup>>,
     replaces: Option<QueueItemId>,
 }
@@ -82,6 +85,18 @@ impl RunQueue {
         request: AgentChildRunSteerRequest,
         device_id: DeviceId,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
+        let hold = self.session_lock.hold_checked(request.session_id).await?;
+        self.steer_under_hold(hold, request, device_id, None).await
+    }
+
+    /// Route a child's words once, preserving any limit end through parent forwarding.
+    pub(super) async fn steer_under_hold(
+        &self,
+        hold: KeyHold<'_, SessionId>,
+        request: AgentChildRunSteerRequest,
+        device_id: DeviceId,
+        release: Option<LimitRelease>,
+    ) -> Result<AgentQueueItemCreateResponse, QueueError> {
         let AgentChildRunSteerRequest {
             session_id,
             child_handle,
@@ -89,7 +104,6 @@ impl RunQueue {
             client_idempotency_key,
             replaces_queue_item_id,
         } = request;
-        let hold = self.session_lock.hold_session(session_id).await;
         if let Some(saved) = self
             .read_saved_item(session_id, &client_idempotency_key)
             .await?
@@ -143,6 +157,11 @@ impl RunQueue {
             })
             .await
             .map_err(|error| QueueError::Child(Box::new(error)))?;
+        if let Some(end) = &release
+            && end.run_id != run_id
+        {
+            return Err(RunRefusal::NotFound { run_id: end.run_id }.into());
+        }
         let mut resumes_held = state == RunState::Interrupted
             && match provenance {
                 ChildRunProvenance::BridgeRun => true,
@@ -197,7 +216,11 @@ impl RunQueue {
                         Some(id) => self.sends.replace(&hold, id, message, device_id).await?,
                         None => {
                             self.sends
-                                .send(&hold, QueueSendItem::Message { message, device_id }, None)
+                                .send(
+                                    &hold,
+                                    QueueSendItem::Message { message, device_id },
+                                    release.map(SendTarget::Limit),
+                                )
                                 .await?
                         }
                     };
@@ -206,7 +229,7 @@ impl RunQueue {
                     if let Some((id, run)) = written.resumes
                         && !held
                     {
-                        let _resumed = self.resume_paused_run(id, run.version).await;
+                        self.resume_paused_run(id, run.version, None).await;
                     }
                     return Ok(created_response_of(written.item));
                 }
@@ -229,6 +252,7 @@ impl RunQueue {
                     AgentRunSender::Device(device_id),
                     Some(ChildFollowup {
                         previous: run_id,
+                        release,
                         helper,
                         replaces: replaces_queue_item_id,
                     }),
@@ -252,7 +276,7 @@ impl RunQueue {
         };
         let saved = self
             .sends
-            .send_child(&hold, item, replaces_queue_item_id, route)
+            .send_child(&hold, item, replaces_queue_item_id, route, release)
             .await?;
         if self.admission.reached_limit(session_id).await?.is_some() {
             return Ok(created_response_of(saved));
@@ -267,7 +291,7 @@ impl RunQueue {
         if let Some(run) =
             run.filter(|run| matches!(run.state, RunState::Paused | RunState::Pausing))
         {
-            let _resumed = self.resume_paused_run(run_id, run.version).await;
+            self.resume_paused_run(run_id, run.version, None).await;
         }
         // The hand can fail before the provider accepts it. Answer the reason in this call
         // without waiting for the helper's next tool hook.
@@ -319,7 +343,7 @@ impl RunQueue {
         run_id: RunId,
         content: MessageContent,
     ) -> Result<QueueItemId, QueueError> {
-        let hold = self.session_lock.hold_session(session_id).await;
+        let hold = self.session_lock.hold_checked(session_id).await?;
         let key = sidekicks_session::interventions::mint_client_key();
         let item = child_message(
             session_id,
@@ -332,7 +356,7 @@ impl RunQueue {
         );
         let saved = self
             .sends
-            .send_child(&hold, item, None, SendRoute::LiveRun)
+            .send_child(&hold, item, None, SendRoute::LiveRun, None)
             .await?;
         let run = read_run_through::<QueueError>(&self.pool, run_id).await?;
         if run.is_some_and(|run| !matches!(run.state, RunState::Queued | RunState::Starting)) {
@@ -398,9 +422,17 @@ impl RunQueue {
                 followup.as_ref().map(|followup| followup.previous),
             )
             .await;
-        let hold = self.session_lock.hold_session(session_id).await;
+        let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
             return Ok(saved);
+        }
+        let release = followup
+            .as_ref()
+            .and_then(|request| request.release.as_ref());
+        if let Some(end) = release
+            && !self.limit_target_is_current(&hold, end).await?
+        {
+            return Err(RunRefusal::NotFound { run_id: end.run_id }.into());
         }
         let (parent, mut dispatch) = match prepared {
             Ok(resolved) => resolved,
@@ -412,23 +444,28 @@ impl RunQueue {
                     refusal.code
                 } else if let QueueError::Driver(DriverError::Refused(refusal)) = &error {
                     refusal.code
-                } else if matches!(
-                    &error,
-                    QueueError::Driver(_) | QueueError::ProviderSession(_)
-                ) {
+                } else if release.is_none()
+                    && matches!(
+                        &error,
+                        QueueError::Driver(_) | QueueError::ProviderSession(_)
+                    )
+                {
                     RefusalCode::ProviderUnavailable
                 } else {
                     return Err(error);
                 };
                 self.recorder
-                    .record_rejection(AgentRunRejectedPayload {
-                        session_id,
-                        target_agent_id: target,
-                        parent_run_id: requested_parent,
-                        reason: OrchestrationRefusalReason::new(reason.as_str().to_owned())
-                            .expect("a refusal code fits the wire"),
-                        detail: bound_provider_words(&error.to_string()),
-                    })
+                    .record_rejection(
+                        AgentRunRejectedPayload {
+                            session_id,
+                            target_agent_id: target,
+                            parent_run_id: requested_parent,
+                            reason: OrchestrationRefusalReason::new(reason.as_str().to_owned())
+                                .expect("a refusal code fits the wire"),
+                            detail: bound_provider_words(&error.to_string()),
+                        },
+                        release,
+                    )
                     .await?;
                 return Err(error);
             }
@@ -480,8 +517,8 @@ impl RunQueue {
                 })
                 .await?;
         }
-        let (helper, replaces) = followup.map_or((None, None), |followup| {
-            (followup.helper, followup.replaces)
+        let (helper, replaces, release) = followup.map_or((None, None, None), |followup| {
+            (followup.helper, followup.replaces, followup.release)
         });
         let handle = helper.as_ref().map_or_else(
             || agent_queue_handle(dispatch.agent.agent_id),
@@ -493,7 +530,7 @@ impl RunQueue {
         }
         let saved = self
             .sends
-            .send_child(&hold, item, replaces, SendRoute::NewRun { queued })
+            .send_child(&hold, item, replaces, SendRoute::NewRun { queued }, release)
             .await?;
         dispatch.registered = registered;
         self.admission

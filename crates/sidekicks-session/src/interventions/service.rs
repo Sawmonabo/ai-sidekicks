@@ -34,46 +34,38 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
+use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::run_control::{
-    ApplyInterventionParams, FasterModelRetryOutcome, FasterModelRetryParams, InterruptPayload,
-    InterruptPendingChoice, InterventionResultStatus,
-};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
-use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use self::errors::{DispatchError, failure_text_of};
 use self::reached_state::{ReachedState, draft};
 use self::request::{
-    interrupt_choice_of, interrupt_keys, interrupt_reason, intervention_type_of, request_guards,
-    stored_payload_of,
+    interrupt_choice_of, interrupt_keys, intervention_type_of, request_guards, stored_payload_of,
 };
 use self::saved::{idempotency_conflict, with_failed_read};
-use crate::driver_resolution::read_run_driver;
+use self::send_now::release_choice;
 use crate::interventions::interrupt_queue::{
-    InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue,
+    InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, SendNowOrder,
 };
-use crate::interventions::limit_stop::mint_client_key;
 use crate::interventions::store::{
     InterventionTransition, RequestedIntervention, UnresolvedInterventionState,
-    insert_requested_intervention_statement, move_intervention_statement, run_at_version_statement,
-    run_in_states_statement,
+    insert_requested_intervention_statement, move_intervention_statement,
+    record_unreleased_statement, run_at_version_statement, run_in_states_statement,
 };
+use crate::run::engine::RunEngine;
 use crate::run::engine::errors::RunEngineError;
-use crate::run::engine::{InterruptRoute, RunEngine};
 use crate::run::projection::advance_run_version_statement;
-use crate::run::read::{RunRead, read_run_through, safe_run_version};
+use crate::run::read::{RunRead, read_run_through};
 use crate::run::refusals::RunRefusal;
 use crate::run::state_change::RunWriteCompanions;
 use crate::run::transitions::states_that_may_enter;
 
+mod dispatch;
 pub(crate) mod errors;
 pub(super) mod reached_state;
 mod request;
@@ -270,7 +262,8 @@ impl InterventionService {
 
     /// Records `request` from `actor`, accepts it if the run is still at its expected version and
     /// in a state its type acts on, dispatches it once and answers with the state it reached. A
-    /// reused key answers the saved result and dispatches nothing. Refuses `agent.run.notFound`
+    /// reused key answers the saved result. A marked priority message whose earlier hand dropped
+    /// may be handed again under the same key. Refuses `agent.run.notFound`
     /// for an unknown run and `agent.intervention.idempotencyConflict` for a reused key whose
     /// request differs; a dispatch that throws answers `failed` with its reason, and one the
     /// provider got with no answer back answers `accepted`, its row and an interrupt's queue hold
@@ -350,6 +343,7 @@ impl InterventionService {
         if hold_release == HoldRelease::BySettle {
             return answer;
         }
+        let choice = release_choice(choice, answer.as_ref().ok());
         let released = self
             .queue
             .release_interrupt(target.target_run_id, target.intervention_id, choice)
@@ -447,6 +441,8 @@ impl InterventionService {
         request: &AgentRunInterveneRequest,
         dispatched: Dispatched,
     ) -> Applied {
+        let interrupt_accepted = target.intervention_type == InterventionType::Interrupt
+            && !matches!(dispatched, Dispatched::Unaccepted(_));
         let row_move = match dispatched {
             // The provider may still carry it out, so the row and the hold stay for the run's end
             // or a turn's end, the run's end settling it here when it read the row too early.
@@ -500,6 +496,35 @@ impl InterventionService {
                 answer: self.answer_stored(target).await,
                 hold_release: HoldRelease::BySettle,
             },
+            Err(error) if interrupt_accepted => {
+                // An acceptance can still be in force after its verdict write failed.
+                // The ending path owns any durable queue choice. Never dispatch again.
+                if let Err(settle) = self
+                    .engine
+                    .settle_unresolved_of_ended_run(target.target_run_id)
+                    .await
+                {
+                    tracing::error!(
+                        intervention_id = %target.intervention_id,
+                        error = &settle as &(dyn std::error::Error + 'static),
+                        "settling an interrupt after its verdict write failed"
+                    );
+                }
+                let hold_release = match self.read_settled(target).await {
+                    Ok(true) => HoldRelease::ByRequest,
+                    Ok(false) => HoldRelease::BySettle,
+                    Err(read) => {
+                        return Applied {
+                            answer: Err(saved::with_failed_read(error, read)),
+                            hold_release: HoldRelease::BySettle,
+                        };
+                    }
+                };
+                Applied {
+                    answer: Err(error),
+                    hold_release,
+                }
+            }
             Err(error) => Applied::failed(error),
         }
     }
@@ -511,6 +536,26 @@ impl InterventionService {
         request: &AgentRunInterveneRequest,
     ) -> Result<Dispatched, InterventionError> {
         let (expected_run_version, _key) = request_guards(request);
+        let rejected = |code: RefusalCode| {
+            Ok(Dispatched::Unaccepted(Resolution::Rejected(
+                FreeFormText::new(code.as_str().to_owned())
+                    .expect("a refusal code is a machine-readable cause"),
+            )))
+        };
+        let reorders_waiting = match self.reserve_send_now(target, request).await {
+            Ok(SendNowOrder::First) => false,
+            Ok(SendNowOrder::Reorder) => true,
+            Ok(SendNowOrder::Expired) => return Ok(Dispatched::Unaccepted(Resolution::Expired)),
+            Ok(SendNowOrder::Refused(refusal)) => return rejected(refusal.code),
+            Err(error) => {
+                tracing::error!(
+                    intervention_id = %target.intervention_id,
+                    error = &*error as &(dyn std::error::Error + 'static),
+                    "reserving a message for Send now failed"
+                );
+                return rejected(RefusalCode::AgentQueueItemChangeRefused);
+            }
+        };
         let accepting_states = match target.intervention_type {
             InterventionType::Interrupt => states_that_may_enter(RunStateChangeState::Interrupted),
             InterventionType::FasterModelRetry => vec![RunState::Running],
@@ -537,167 +582,12 @@ impl InterventionService {
         if let Err(error) = accepted {
             return match error.refused_statement_index() {
                 Some(ACCEPT_VERSION_GUARD_INDEX) => Ok(Dispatched::Unaccepted(Resolution::Expired)),
-                Some(ACCEPT_STATE_GUARD_INDEX) => Ok(Dispatched::Unaccepted(Resolution::Rejected(
-                    FreeFormText::new(RefusalCode::AgentRunInvalidTransition.as_str().to_owned())
-                        .expect("a refusal code is a machine-readable cause"),
-                ))),
+                Some(ACCEPT_STATE_GUARD_INDEX) => rejected(RefusalCode::AgentRunInvalidTransition),
                 Some(ACCEPT_MOVE_INDEX) => Ok(Dispatched::SettledSince),
                 _ => Err(error.into()),
             };
         }
-        Ok(self.dispatch_once(target, request).await)
-    }
-
-    // Dispatches the accepted request once, telling an answer from a throw and from a dispatch
-    // the provider got with no answer back.
-    async fn dispatch_once(
-        &self,
-        target: &InterventionTarget,
-        request: &AgentRunInterveneRequest,
-    ) -> Dispatched {
-        match self.dispatch(target.session_id, request).await {
-            Ok(outcome) => Dispatched::Answered(outcome),
-            Err(DispatchError::Driver(DriverError::Unanswered(unanswered))) => {
-                tracing::info!(
-                    intervention_id = %target.intervention_id,
-                    error = %unanswered,
-                    "the provider got the intervention with no answer back"
-                );
-                Dispatched::Unanswered
-            }
-            Err(dispatch) => Dispatched::Threw(dispatch),
-        }
-    }
-
-    // Sends a person's request to whatever carries it out, exactly once.
-    async fn dispatch(
-        &self,
-        session_id: SessionId,
-        request: &AgentRunInterveneRequest,
-    ) -> Result<DispatchOutcome, DispatchError> {
-        match request {
-            AgentRunInterveneRequest::FasterModelRetry {
-                target_run_id,
-                expected_turn_id,
-                model,
-                ..
-            } => {
-                let driver =
-                    read_run_driver::<DispatchError>(&self.pool, &self.providers, *target_run_id)
-                        .await?;
-                let retried = driver
-                    .retry_turn_on_faster_model(FasterModelRetryParams {
-                        session_id,
-                        run_id: *target_run_id,
-                        expected_turn_id: expected_turn_id.as_str().to_owned(),
-                        model: model.clone(),
-                    })
-                    .await
-                    .map_err(DispatchError::Driver)?;
-                match retried {
-                    FasterModelRetryOutcome::Applied {} => {
-                        Ok(DispatchOutcome::Carried(Verdict::Applied {
-                            canceled: Vec::new(),
-                        }))
-                    }
-                    FasterModelRetryOutcome::Rejected { rejection_reason } => {
-                        let reason =
-                            cut_to_code_points(&rejection_reason, PROVIDER_WIRE_HANDLE_MAX_LEN);
-                        FreeFormText::new(reason.to_owned())
-                            .map(|reason| DispatchOutcome::Unapplied(Resolution::Rejected(reason)))
-                            .map_err(DispatchError::RejectionReason)
-                    }
-                }
-            }
-            AgentRunInterveneRequest::Interrupt(interrupt) => {
-                let (run_id, expected_run_version, key) = interrupt_keys(interrupt);
-                // A stop never reaches a driver that does not have the run.
-                match self.engine.route_interrupt(run_id).await? {
-                    InterruptRoute::Claimed => Ok(DispatchOutcome::Carried(Verdict::Applied {
-                        canceled: Vec::new(),
-                    })),
-                    InterruptRoute::Ended => Ok(DispatchOutcome::Unapplied(Resolution::Expired)),
-                    InterruptRoute::Driver => {
-                        let choice = interrupt_choice_of(interrupt);
-                        let reorders_waiting = self
-                            .queue
-                            .reorders_waiting(run_id, choice.deliver_first)
-                            .await
-                            .map_err(DispatchError::Queue)?;
-                        self.interrupt_through_driver(
-                            run_id,
-                            expected_run_version,
-                            key.clone(),
-                            InterruptPayload {
-                                pending: choice.pending,
-                                reorders_waiting,
-                                reason: interrupt_reason(interrupt).cloned(),
-                            },
-                        )
-                        .await
-                        .map(DispatchOutcome::Carried)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Has the driver of `run_id` interrupt its turn with `payload` and answers its verdict.
-    /// Fails as the driver's resolution or the driver fails.
-    pub(super) async fn interrupt_through_driver(
-        &self,
-        run_id: RunId,
-        expected_run_version: SafeInt<0>,
-        client_idempotency_key: ClientUuid,
-        payload: InterruptPayload,
-    ) -> Result<Verdict, DispatchError> {
-        let answered = read_run_driver::<DispatchError>(&self.pool, &self.providers, run_id)
-            .await?
-            .apply_intervention(ApplyInterventionParams::Interrupt {
-                target_run_id: run_id,
-                expected_run_version,
-                client_idempotency_key,
-                payload,
-            })
-            .await
-            .map_err(DispatchError::Driver)?;
-        let canceled = answered.canceled;
-        Ok(match answered.status {
-            InterventionResultStatus::Applied => Verdict::Applied { canceled },
-            InterventionResultStatus::Degraded => Verdict::Degraded {
-                fallback_action: answered.fallback_action,
-                canceled,
-            },
-        })
-    }
-
-    /// Cuts the turn of `run_id` for the daemon's own interrupt, at a limit or for an undo, the
-    /// waiting messages left waiting: nothing for a run the engine claimed or that ended meanwhile,
-    /// else the driver's interrupt at `run_version` under a fresh key. Fails as the route or the
-    /// driver fails.
-    pub(super) async fn interrupt_keeping_waiting(
-        &self,
-        run_id: RunId,
-        run_version: i64,
-    ) -> Result<Verdict, DispatchError> {
-        match self.engine.route_interrupt(run_id).await? {
-            InterruptRoute::Claimed | InterruptRoute::Ended => Ok(Verdict::Applied {
-                canceled: Vec::new(),
-            }),
-            InterruptRoute::Driver => {
-                self.interrupt_through_driver(
-                    run_id,
-                    safe_run_version(run_version),
-                    mint_client_key(),
-                    InterruptPayload {
-                        pending: InterruptPendingChoice::KeepWaiting,
-                        reorders_waiting: false,
-                        reason: None,
-                    },
-                )
-                .await
-            }
-        }
+        Ok(self.dispatch_once(target, request, reorders_waiting).await)
     }
 
     /// Records an applied or degraded verdict from `accepted`: an interrupt's in the write that
@@ -730,6 +620,10 @@ impl InterventionService {
         };
         let row_move = move_intervention_statement(&target.intervention_id, &transition);
         let event = draft(target, &state)?;
+        let late_choice = end.as_ref().and_then(|end| match end.cause {
+            InterruptCause::Person(choice) => Some(choice),
+            InterruptCause::Limit { .. } | InterruptCause::Undo => None,
+        });
         let has_ended_run = match end {
             Some(RunEndOfVerdict {
                 accepted_run_version,
@@ -744,9 +638,8 @@ impl InterventionService {
                     verdict: RunWriteCompanions {
                         statements: vec![row_move.clone()],
                         preceding_events: vec![event.clone()],
-                        leading_event: None,
                         settled_interventions: vec![target.intervention_id],
-                        settled_choices: Vec::new(),
+                        ..RunWriteCompanions::default()
                     },
                 })
                 .await
@@ -758,7 +651,15 @@ impl InterventionService {
             // other verdict stands whatever the run did since the accept, so its advance holds no
             // comparand.
             let statements = match target.intervention_type {
-                InterventionType::Interrupt => vec![row_move],
+                InterventionType::Interrupt => {
+                    let mut statements = Vec::new();
+                    if let Some(choice) = late_choice.filter(|choice| choice.changes_queue()) {
+                        statements
+                            .push(record_unreleased_statement(&target.intervention_id, choice));
+                    }
+                    statements.push(row_move);
+                    statements
+                }
                 InterventionType::FasterModelRetry => vec![
                     advance_run_version_statement(&target.session_id, &target.target_run_id),
                     row_move,

@@ -166,6 +166,8 @@ pub(crate) struct MethodInputs {
     pub(crate) cloud: Arc<crate::ipc::handlers::cloud::poll::CloudPoller>,
     /// Restores immediate switches once recovery has settled the runs.
     pub(crate) switches: Arc<crate::orchestration::provider_switch::ProviderSwitches>,
+    /// Follows raised limits whose release was interrupted by shutdown.
+    pub(crate) limits: Arc<crate::orchestration::budget_accountant::limits::LimitChanges>,
     /// The session services.
     pub(crate) session: SessionServices,
     /// The engine that takes workflow runs back after queue recovery.

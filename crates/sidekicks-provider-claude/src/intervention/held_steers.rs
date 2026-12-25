@@ -8,6 +8,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::ports::MessageDispatch;
 use sidekicks_provider::driver::run_control::SteerRank;
 
 use crate::session::transport::user_message::ClaudeUserContentBlock;
@@ -18,8 +19,8 @@ use crate::session::transport::user_message::ClaudeUserContentBlock;
 pub(crate) struct ClaudeSteer {
     /// The run the steer goes to.
     pub(crate) run_id: RunId,
-    /// The message's own id, which its user frame carries.
-    pub(crate) message_id: QueueItemId,
+    /// The hand accepted by the driver, including the id reserved for its user frame.
+    pub(crate) dispatch: MessageDispatch,
     /// The words.
     pub(crate) content: String,
     /// The blocks of its files, in staging order.
@@ -97,7 +98,7 @@ impl ClaudeHeldSteers {
             return false;
         };
         let count = held.rows.len();
-        held.rows.retain(|row| row.message_id != *message_id);
+        held.rows.retain(|row| row.dispatch.item_id != *message_id);
         let is_withdrawn = held.rows.len() < count;
         if held.rows.is_empty() {
             self.by_session.remove(&session_id);

@@ -44,6 +44,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventLinkage,
 };
 
+use crate::interventions::interrupt_queue::InterruptChoice;
 use crate::run::engine::turns::guards::no_open_turn_statement;
 use crate::run::engine::undo::RunCut;
 use crate::run::projection::{
@@ -356,6 +357,8 @@ pub struct RunWriteCompanions {
     /// The interventions whose rows `statements` move to an outcome, which a run's end leaves to
     /// them rather than settling as left with none.
     pub settled_interventions: Vec<InterventionId>,
+    /// Queue holds to release when a stop settled by this writer commits.
+    pub(crate) interrupt_releases: Vec<(InterventionId, InterruptChoice)>,
     /// The choices whose settlements `preceding_events` carry, which a run's end leaves to them
     /// rather than settling as left with no answer.
     pub(crate) settled_choices: Vec<ChoiceDialog>,
@@ -639,6 +642,7 @@ impl RunWriter {
             mut preceding_events,
             leading_event,
             settled_interventions: _,
+            interrupt_releases: _,
             settled_choices: _,
         } = companions;
         if let Some(draft) = leading_event {

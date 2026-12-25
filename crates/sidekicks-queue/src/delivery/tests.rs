@@ -281,12 +281,12 @@ async fn hand(fixture: &Fixture) {
 /// while an undo or a compaction holds the session's lead.
 async fn continued_ids(fixture: &Fixture) -> Vec<QueueItemId> {
     let hold = fixture.session_lock.hold_session(fixture.session_id).await;
-    let read = ContinuedMessages::read(&fixture.delivery, &hold, fixture.run_id, HANDS_AT_ONCE)
+    let read = ContinuedMessages::read(&fixture.delivery, &hold, fixture.run_id, 1, HANDS_AT_ONCE)
         .await
         .expect("the continue reads the waiting messages");
     match read {
         ContinuedRead::Messages(messages) => messages.iter().map(|message| message.id).collect(),
-        ContinuedRead::LeadHeld => Vec::new(),
+        ContinuedRead::Held => Vec::new(),
     }
 }
 

@@ -25,7 +25,6 @@ use crate::error::QueueError;
 use crate::refusals::{
     UnreturnedReason, change_refused, left_queue_refusal, queue_item_not_found, unreturned_refusal,
 };
-use crate::run_lifecycle::ContinueCause;
 
 impl RunQueue {
     /// Removes a waiting message or an item that reads not delivered, so nothing reaches the
@@ -48,7 +47,7 @@ impl RunQueue {
             .await?
             .ok_or_else(|| queue_item_not_found(item_id))?;
         let session_id = found.session_id;
-        let hold = self.session_lock.hold_session(session_id).await;
+        let hold = self.session_lock.hold_checked(session_id).await?;
         // A purge of the session while the removal waited took its rows.
         let item = self
             .read_item(item_id)
@@ -85,7 +84,7 @@ impl RunQueue {
         }
         let withdrawal = self
             .delivery
-            .take_back(&hold, std::slice::from_ref(&item))
+            .take_back(&hold, std::slice::from_ref(&item), None)
             .await?
             .get(&item.id)
             .copied()
@@ -130,7 +129,7 @@ impl RunQueue {
                 // A message the provider kept no longer holds back the interrupted run's continue.
                 if let Some(run_id) = run_id.filter(|_| is_lead) {
                     self.lifecycle
-                        .continue_interrupted_run(hold, run_id, ContinueCause::StateChange)
+                        .continue_interrupted_run(hold, run_id)
                         .await?;
                 }
             }
@@ -145,11 +144,16 @@ impl RunQueue {
         &self,
         item: &QueueItemRecord,
     ) -> Result<CancelOutcome, QueueError> {
-        let Err(error) = self
-            .recorder
-            .record_undelivered_cancel(item, &WireInstant::now())
+        let now = WireInstant::now();
+        let write = self.recorder.record_undelivered_cancel(item, &now);
+        let Some(result) = self
+            .delivery
+            .change_undelivered(item.session_id, item.id, write)
             .await
         else {
+            return Ok(CancelOutcome::Taken);
+        };
+        let Err(error) = result else {
             return Ok(CancelOutcome::Canceled);
         };
         if !error.is_refused() {

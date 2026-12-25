@@ -157,6 +157,7 @@ impl WorkflowTurn {
         Ok(deps
             .recorder
             .record_send(RecordedSend {
+                release: None,
                 verdict: None,
                 mentions: Vec::new(),
                 spend_limit: None,

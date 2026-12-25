@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemState;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -118,7 +118,7 @@ static CONTINUE_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
 static TAKE_OVER_INTERRUPTED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE queue_items
-    SET target_run_id = @run_id, updated_at = @now
+    SET target_run_id = @run_id, updated_at = @now, continue_at_version = NULL
   WHERE session_id = @session_id AND child_handle IS NULL AND state = '{}'
     AND target_run_id IN (SELECT run_id FROM runs
       WHERE session_id = @session_id AND {}
@@ -157,6 +157,27 @@ pub fn current_interrupted_lead_run_statement(run_id: &RunId) -> WriteStatement 
     WriteStatement {
         sql: Cow::Borrowed(CURRENT_INTERRUPTED_LEAD_RUN_SQL.as_str()),
         bindings: StatementBindings::Named(vec![text_binding("@run_id", run_id.text().as_str())]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Retain the continue asked for with this message until its wait or the interruption ends.
+/// The same write guards the current interrupted lead and, for a limit, its exact version.
+pub fn continue_waiting_statement(run_id: RunId, item_id: QueueItemId) -> WriteStatement {
+    static GRANT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "UPDATE queue_items
+         SET continue_at_version = (SELECT run_version FROM runs WHERE run_id = @run_id)
+         WHERE target_run_id = @run_id AND id = @item AND state = '{}'",
+            <&'static str>::from(QueueItemState::Queued),
+        )
+    });
+    WriteStatement {
+        sql: Cow::Borrowed(GRANT.as_str()),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@run_id", run_id.text().as_str()),
+            text_binding("@item", item_id.text().as_str()),
+        ]),
         expected_row_count: Some(1),
     }
 }
@@ -212,6 +233,22 @@ impl QueueItemReader<'_> {
                 })
             })
             .optional()
+    }
+
+    /// Whether a message still waiting for this interruption carries an explicit continue.
+    pub fn requests_continue(&self, run_id: RunId) -> rusqlite::Result<bool> {
+        static ASKED: LazyLock<String> = LazyLock::new(|| {
+            format!(
+            "SELECT EXISTS(SELECT 1 FROM queue_items q JOIN runs r ON q.target_run_id = r.run_id
+                WHERE r.run_id = ?1 AND r.state = '{}' AND q.state = '{}'
+                AND q.continue_at_version = r.run_version)",
+            <&'static str>::from(RunState::Interrupted),
+            <&'static str>::from(QueueItemState::Queued),
+        )
+        });
+        self.reader
+            .prepare_cached(&ASKED)?
+            .query_row([run_id.text().as_str()], |row| row.get(0))
     }
 
     /// Whether `run_id` is a lead run and a lead run of its session minted after it counts as

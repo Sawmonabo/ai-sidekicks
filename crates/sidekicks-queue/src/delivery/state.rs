@@ -5,7 +5,8 @@
 //! it.
 
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
@@ -17,7 +18,7 @@ use sidekicks_provider::driver::run_control::{InterruptPendingChoice, SteerRank}
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_session::agent_tree::child_queue_agent;
 use sidekicks_session::interventions::interrupt_queue::InterruptChoice;
-use sidekicks_session::queue_store::QueueItemRecord;
+use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
 
 use tokio::sync::watch;
 
@@ -41,9 +42,67 @@ pub(super) enum HandRoute {
     },
 }
 
-/// A message the provider has been handed and not yet confirmed taking.
-#[derive(Clone, Copy, Debug)]
+/// The first valid provider reply determines a hand's outcome.
+#[derive(Clone, Debug)]
+pub(super) enum HandReply {
+    Taken(RunId),
+    Refused(QueueItemOutcome),
+    GivenBack,
+}
+
+/// One ordered entry per distinct receipt through verification, including read retries.
+#[derive(Clone, Debug)]
+pub(super) struct PendingChecks<Id> {
+    order: VecDeque<Id>,
+    checks: HashSet<Id>,
+}
+
+impl<Id> Default for PendingChecks<Id> {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            checks: HashSet::new(),
+        }
+    }
+}
+
+impl<Id: Copy + Eq + Hash> PendingChecks<Id> {
+    pub(super) fn queue(&mut self, id: Id) {
+        if self.checks.insert(id) {
+            self.order.push_back(id);
+        }
+    }
+
+    pub(super) fn front(&self) -> Option<Id> {
+        self.order.front().copied()
+    }
+
+    pub(super) fn advance(&mut self) {
+        if let Some(id) = self.order.pop_front() {
+            self.checks.remove(&id);
+        }
+    }
+}
+
+/// What still needs settling before a hand can be released.
+#[derive(Clone, Debug)]
+pub(super) enum PendingReceipt {
+    Unanswered,
+    /// Only another run in this session may take a message. A failed owner
+    /// read preserves the order of distinct claims and the first direct reply.
+    Checking {
+        runs: Box<PendingChecks<RunId>>,
+        following: Option<HandReply>,
+        was_unanswered: bool,
+    },
+    Confirmed(HandReply),
+}
+
+/// A message the provider has been handed and the queue has not settled.
+#[derive(Clone, Debug)]
 pub(super) struct HandedMessage {
+    /// The session that can report on this hand, even when a later run takes it.
+    pub(super) session_id: SessionId,
     /// The run it was handed for.
     pub(super) run_id: RunId,
     /// How it was handed.
@@ -52,6 +111,45 @@ pub(super) struct HandedMessage {
     pub(super) process: Option<ProviderProcessIdentity>,
     /// Unique for the delivery's life, so a late answer settles only the hand it was asked for.
     pub(super) hand_number: u64,
+    /// A queued job has claimed this exact hand for provider dispatch.
+    pub(super) dispatched: bool,
+    /// The physical id reserved before a driver writes an echoable message.
+    pub(super) provider_id: Option<QueueItemId>,
+    /// The first message in the provider write. A steer is its own write.
+    pub(super) write_key: QueueItemId,
+    /// An unanswered priority write keeps later steers behind it through admission.
+    pub(super) blocks_followers: bool,
+    /// The reply still owed by the provider or by the queue writer.
+    pub(super) receipt: Option<PendingReceipt>,
+}
+
+impl HandedMessage {
+    /// A definitive reply only needs its queue write, never another delivery.
+    pub(super) fn is_confirmed(&self) -> bool {
+        matches!(self.receipt, Some(PendingReceipt::Confirmed(_)))
+    }
+
+    /// An unfinished admission or an unanswered steer or resume.
+    pub(super) fn awaits_receipt(&self) -> bool {
+        self.receipt.is_some() || matches!(self.route, HandRoute::Continue { .. })
+    }
+
+    /// Whether the provider record can settle this write. An earlier transfer
+    /// check may still be outstanding when the driver returns a final answer.
+    pub(super) fn needs_record(&self) -> bool {
+        !self.is_confirmed()
+            && (matches!(self.route, HandRoute::Continue { is_kept: true, .. })
+                || matches!(
+                    self.receipt,
+                    Some(
+                        PendingReceipt::Unanswered
+                            | PendingReceipt::Checking {
+                                was_unanswered: true,
+                                ..
+                            }
+                    )
+                ))
+    }
 }
 
 /// One hold of a session's lead, an undo's or a compaction's, unique for the delivery's life, so a
@@ -76,11 +174,26 @@ pub(super) struct LeadHolders {
     pub(super) compactions_in_call: watch::Sender<usize>,
 }
 
+/// One interrupt's reservation, including the session needed to release it without a read.
+pub(super) struct InterruptHold {
+    /// Closes when this choice releases its place ahead of a run opening.
+    pub(super) released: watch::Sender<()>,
+    pub(super) session_id: SessionId,
+    pub(super) choice: InterruptChoice,
+    /// Only a selected item the queue admitted may be placed first at a later run end.
+    pub(super) is_selected: bool,
+    /// The last release failed before its choice could be written.
+    pub(super) needs_settlement: bool,
+}
+
 /// Everything the delivery keeps, guarded by one `std::sync::Mutex` never held across an await.
 #[derive(Default)]
 pub(super) struct DeliveryState {
     // The handed messages, by item; a hand leaves only through `forget_hand` or `retain_hands`.
     handed: HashMap<QueueItemId, HandedMessage>,
+    /// A callback with no live hand cannot claim a queue item on another session.
+    /// Its session's own chain must verify both identities before admitting it.
+    pub(super) late: HashMap<(SessionId, QueueItemId), PendingChecks<(RunId, Option<QueueItemId>)>>,
     // Moves on with every hand forgotten, so a reader of the waiting messages that read them
     // before taking this state's lock learns that one it read as waiting may have settled since.
     forgotten_hands: u64,
@@ -95,10 +208,16 @@ pub(super) struct DeliveryState {
     /// Runs an interrupt is under way on, with each interrupt holding it and the person's choice
     /// for the waiting messages; a run is handed nothing until every one of them settles, but for
     /// its next turn where every choice leaves what the provider holds to run next.
-    pub(super) interrupt_holds: HashMap<RunId, HashMap<InterventionId, InterruptChoice>>,
+    pub(super) interrupt_holds: HashMap<RunId, HashMap<InterventionId, InterruptHold>>,
+    /// A resume behind an interrupt or unanswered priority write, at the version it read.
+    pub(super) deferred_resumes: HashMap<RunId, (SessionId, i64)>,
     /// Sessions whose lead an undo or a compaction holds, with each hold and the signal that closes
     /// once the last of them lets go; nothing of the session is handed until then.
     pub(super) lead_holds: HashMap<SessionId, LeadHolders>,
+    /// Admission closes under the same mutex as the last check for queued replies.
+    pub(super) receipts_closed: bool,
+    /// One tool-boundary reader per active run, plus a flag for a later boundary.
+    pub(super) boundaries: HashMap<(SessionId, RunId), bool>,
     /// Each session's chain, present only while its drain runs.
     pub(super) chains: HashMap<SessionId, SessionChain>,
     next_hand_number: u64,
@@ -174,15 +293,162 @@ impl DeliveryState {
         }
     }
 
+    /// A priority write without an answer may still arrive first.
+    pub(super) fn keep_unanswered(&mut self, item_id: QueueItemId, priority: bool) {
+        let Some(hand) = self.handed.get_mut(&item_id) else {
+            return;
+        };
+        if !hand.is_confirmed() {
+            hand.blocks_followers |= priority;
+            if let PendingReceipt::Checking { was_unanswered, .. } =
+                hand.receipt.get_or_insert(PendingReceipt::Unanswered)
+            {
+                *was_unanswered = true;
+            }
+        }
+    }
+
+    /// Whether a steer or resume would overtake a priority message.
+    pub(super) fn awaits_priority(&self, run_id: RunId) -> bool {
+        self.handed
+            .values()
+            .any(|hand| hand.run_id == run_id && hand.blocks_followers)
+    }
+
+    /// Keep replies in call order until the first valid one is known. A direct
+    /// answer closes the list, so duplicates and later notices cost no space.
+    pub(super) fn report(&mut self, item_id: QueueItemId, reply: HandReply) {
+        let Some(hand) = self.handed.get_mut(&item_id) else {
+            return;
+        };
+        let transfer = match reply {
+            HandReply::Taken(id) if id != hand.run_id => Some(id),
+            _ => None,
+        };
+        match &mut hand.receipt {
+            Some(PendingReceipt::Checking {
+                runs, following, ..
+            }) if following.is_none() => {
+                if let Some(id) = transfer {
+                    runs.queue(id);
+                } else {
+                    *following = Some(reply);
+                }
+            }
+            Some(PendingReceipt::Checking { .. } | PendingReceipt::Confirmed(_)) => {}
+            receipt => {
+                let was_unanswered = receipt.is_some();
+                *receipt = Some(match transfer {
+                    Some(id) => {
+                        let mut runs = Box::<PendingChecks<RunId>>::default();
+                        runs.queue(id);
+                        PendingReceipt::Checking {
+                            runs,
+                            following: None,
+                            was_unanswered,
+                        }
+                    }
+                    None => PendingReceipt::Confirmed(reply),
+                });
+            }
+        }
+    }
+
+    /// Resolve only the run and hand whose owner was checked. A failed claim
+    /// exposes the next callback, or restores the prior withdrawable state.
+    pub(super) fn resolve_transfer(
+        &mut self,
+        item_id: QueueItemId,
+        number: u64,
+        run_id: RunId,
+        valid: bool,
+    ) {
+        let Some(hand) = self.handed.get_mut(&item_id) else {
+            return;
+        };
+        let Some(PendingReceipt::Checking {
+            runs,
+            following,
+            was_unanswered,
+        }) = &mut hand.receipt
+        else {
+            return;
+        };
+        if hand.hand_number != number || runs.front() != Some(run_id) {
+            return;
+        }
+        if valid {
+            hand.receipt = Some(PendingReceipt::Confirmed(HandReply::Taken(run_id)));
+        } else {
+            runs.advance();
+            if runs.front().is_some() {
+                return;
+            }
+            hand.receipt = following
+                .take()
+                .map(PendingReceipt::Confirmed)
+                .or_else(|| was_unanswered.then_some(PendingReceipt::Unanswered));
+        }
+    }
+
+    /// A user's retry or cancellation waits for any earlier admission of its own item.
+    pub(super) fn checking_late(&self, session: SessionId, item: QueueItemId) -> bool {
+        self.late.contains_key(&(session, item))
+    }
+
+    /// A delayed write cannot attach its provider id to a replacement hand.
+    pub(super) fn bind_dispatch(
+        &mut self,
+        item_id: QueueItemId,
+        number: u64,
+        provider_id: QueueItemId,
+    ) -> bool {
+        let Some(hand) = self.handed.get_mut(&item_id) else {
+            return false;
+        };
+        if hand.hand_number != number || hand.provider_id.is_some() || hand.is_confirmed() {
+            return false;
+        }
+        hand.provider_id = Some(provider_id);
+        true
+    }
+
+    /// Issuing a steer is the point after which a late reply must be reconciled.
+    /// A deadline before this claim invalidates the job without touching a later hand.
+    pub(super) fn dispatch_hand(&mut self, id: QueueItemId, number: u64) -> bool {
+        let Some(hand) = self.handed.get_mut(&id) else {
+            return false;
+        };
+        if hand.hand_number != number || hand.dispatched || hand.receipt.is_some() {
+            return false;
+        }
+        hand.dispatched = true;
+        true
+    }
+
+    /// An unsent hand can be withdrawn locally. An issued one needs the provider's answer.
+    pub(super) fn drop_unsent(&mut self, id: QueueItemId, number: u64) {
+        if self.handed.get(&id).is_some_and(|hand| {
+            hand.hand_number == number && !hand.dispatched && hand.receipt.is_none()
+        }) {
+            self.forget_hand(&id);
+        }
+    }
+
     /// Marks each of `items` handed for `run_id` by `route` to the process `process`, each under a
-    /// fresh hand number.
+    /// fresh hand number. Returns the first number of this consecutive batch.
     pub(super) fn mark_handed<Item: Borrow<QueueItemRecord>>(
         &mut self,
         items: &[Item],
         run_id: RunId,
         route: HandRoute,
         process: Option<ProviderProcessIdentity>,
-    ) {
+    ) -> u64 {
+        let first_number = self.next_hand_number + 1;
+        let Some(first) = items.first() else {
+            return first_number;
+        };
+        let first = Borrow::<QueueItemRecord>::borrow(first).id;
         for item in items {
             self.next_hand_number += 1;
             let item = Borrow::<QueueItemRecord>::borrow(item);
@@ -197,20 +463,18 @@ impl DeliveryState {
                     .as_ref()
                     .is_some_and(|handle| child_queue_agent(handle).is_none())
             {
-                let handing = match route {
-                    HandRoute::Driver(handing) | HandRoute::Continue { handing, .. } => {
-                        MessageHanding {
-                            can_withdraw: true,
-                            kept_by_process: false,
-                            ..handing
-                        }
-                    }
+                let withdrawable = |handing: MessageHanding| MessageHanding {
+                    can_withdraw: true,
+                    kept_by_process: false,
+                    ..handing
                 };
                 match route {
-                    HandRoute::Driver(_) => HandRoute::Driver(handing),
-                    HandRoute::Continue { is_kept, .. } => HandRoute::Continue {
+                    HandRoute::Driver(handing) => HandRoute::Driver(withdrawable(handing)),
+                    HandRoute::Continue {
+                        is_kept, handing, ..
+                    } => HandRoute::Continue {
                         is_kept,
-                        handing,
+                        handing: withdrawable(handing),
                         waits_for_hook: true,
                     },
                 }
@@ -220,13 +484,23 @@ impl DeliveryState {
             self.handed.insert(
                 item.id,
                 HandedMessage {
+                    session_id: item.session_id,
                     run_id,
                     route,
                     process,
                     hand_number: self.next_hand_number,
+                    dispatched: matches!(route, HandRoute::Continue { .. }),
+                    provider_id: None,
+                    write_key: match route {
+                        HandRoute::Driver(_) => item.id,
+                        HandRoute::Continue { .. } => first,
+                    },
+                    blocks_followers: false,
+                    receipt: None,
                 },
             );
         }
+        first_number
     }
 
     /// Records `run_id` as owed a resume at the release of the holds on `session_id`'s lead, once,
@@ -273,6 +547,7 @@ impl DeliveryState {
                 let item = Borrow::<QueueItemRecord>::borrow(item);
                 let is_free = match self.handed.get(&item.id) {
                     None => true,
+                    Some(handed) if handed.receipt.is_some() => false,
                     Some(handed) => match handed.route {
                         HandRoute::Continue { is_kept, .. } => rereads_continue && !is_kept,
                         HandRoute::Driver(_) => false,
@@ -287,7 +562,12 @@ impl DeliveryState {
 
     /// The ids of the messages the continue of `run_id` holds, kept by an earlier resume or not as
     /// `is_kept` says.
-    pub(super) fn continued_of(&self, run_id: RunId, is_kept: bool) -> Vec<QueueItemId> {
+    pub(super) fn continued_of(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        is_kept: bool,
+    ) -> Vec<QueueItemId> {
         self.handed
             .iter()
             .filter(|(_, handed)| {
@@ -295,10 +575,29 @@ impl DeliveryState {
                     HandRoute::Continue { is_kept, .. } => Some(is_kept),
                     HandRoute::Driver(_) => None,
                 };
-                handed.run_id == run_id && is_continue_kept == Some(is_kept)
+                handed.session_id == session_id
+                    && handed.run_id == run_id
+                    && !handed.is_confirmed()
+                    && is_continue_kept == Some(is_kept)
             })
             .map(|(item_id, _)| *item_id)
             .collect()
+    }
+
+    /// Both unanswered steers and unanswered resumes use the provider's final record.
+    pub(super) fn awaiting_record(&self, session_id: SessionId, run_id: RunId) -> Vec<QueueItemId> {
+        let mut pending: Vec<_> = self
+            .hands()
+            .filter(|(_, hand)| {
+                hand.session_id == session_id
+                    && hand.run_id == run_id
+                    && hand.needs_record()
+                    && !matches!(hand.receipt, Some(PendingReceipt::Checking { .. }))
+            })
+            .map(|(id, hand)| (hand.hand_number, *id))
+            .collect();
+        pending.sort_unstable_by_key(|(number, _)| *number);
+        pending.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Where a hand puts a message for `run_id`, in `state`, its provider taking messages as
@@ -364,8 +663,9 @@ impl DeliveryState {
 
 // Whether every interrupt in `holders` sends the waiting messages on as the next turn with none put
 // first, which leaves what the provider holds to run right after the stopped turn.
-fn keeps_provider_queue(holders: &HashMap<InterventionId, InterruptChoice>) -> bool {
-    holders.values().all(|choice| {
+fn keeps_provider_queue(holders: &HashMap<InterventionId, InterruptHold>) -> bool {
+    holders.values().all(|hold| {
+        let choice = hold.choice;
         choice.pending == InterruptPendingChoice::NextTurn && choice.deliver_first.is_none()
     })
 }

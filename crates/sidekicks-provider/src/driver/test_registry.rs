@@ -58,8 +58,8 @@ use crate::driver::contract::{MockProviderDriver, ProviderDriver};
 use crate::driver::native_helpers::PackAgent;
 use crate::driver::ports::DriverPorts;
 use crate::driver::ports::{
-    ContinueGivenBackListener, MessageGivenBackListener, MessageRefusedListener,
-    MessageTakenListener,
+    ContinueGivenBackListener, MessageDispatch, MessageGivenBackListener, MessageReceipt,
+    MessageRefusedListener, MessageTakenListener,
 };
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::{SessionToolServer, SubagentDefinition};
@@ -481,6 +481,43 @@ impl MessageTakenListener for RecordedQueue {
     fn message_taken(&self, _session_id: SessionId, message_id: &str, _run_id: RunId) {
         lock(&self.taken).push(message_id.to_owned());
         self.changed.notify_one();
+    }
+
+    fn prepare_message(
+        &self,
+        _session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>> {
+        Box::pin(std::future::ready(Ok(MessageDispatch {
+            item_id,
+            provider_id: item_id,
+        })))
+    }
+
+    fn written_messages(
+        &self,
+        _session_id: SessionId,
+        items: Vec<QueueItemId>,
+    ) -> BoxFuture<'_, Result<Vec<MessageDispatch>, DriverError>> {
+        let messages = items
+            .into_iter()
+            .map(|item_id| MessageDispatch {
+                item_id,
+                provider_id: item_id,
+            })
+            .collect();
+        Box::pin(std::future::ready(Ok(messages)))
+    }
+
+    fn message_receipt(
+        &self,
+        session_id: SessionId,
+        message: MessageDispatch,
+        receipt: MessageReceipt,
+    ) {
+        if let MessageReceipt::Taken(run_id) = receipt {
+            self.message_taken(session_id, message.item_id.text().as_str(), run_id);
+        }
     }
 }
 

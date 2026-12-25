@@ -8,32 +8,43 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
+use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_REASON_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
-/// One `Send now` a run's key recorded: the message it handed and the id its answer carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The first answer to a priority request, including one that expired before delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentNow {
-    /// The message handed first.
+    /// The item the person selected.
     pub item_id: QueueItemId,
     /// The id the answer carries.
     pub intervention_id: InterventionId,
+    /// The person's optional reason, compared even after the message left the queue.
+    pub reason: Option<FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>>,
+    /// A stale version spent the key without moving or marking a message.
+    pub is_expired: bool,
 }
 
-const SELECT_SENT_NOW_SQL: &str = "SELECT queue_item_id, intervention_id FROM send_now_requests
+const SELECT_SENT_NOW_SQL: &str = "SELECT queue_item_id, intervention_id, reason, is_expired
+  FROM send_now_requests
   WHERE target_run_id = ? AND client_idempotency_key = ?";
 
 // A key already recorded keeps its first record: a `Send now` run again under it while its mark is
 // in force records nothing new.
 const RECORD_SENT_NOW_SQL: &str = "INSERT INTO send_now_requests
-  (target_run_id, client_idempotency_key, queue_item_id, intervention_id, created_at)
-  VALUES (@run_id, @key, @item_id, @send_now_id, @now)
+  (target_run_id, client_idempotency_key, queue_item_id, intervention_id,
+   reason, is_expired, created_at)
+  VALUES (@run_id, @key, @item_id, @send_now_id, @reason, @expired, @now)
   ON CONFLICT (target_run_id, client_idempotency_key) DO NOTHING";
 
 // Marks a message still waiting and carrying no mark.
@@ -69,6 +80,11 @@ pub fn record_sent_now_statement(
             text_binding("@key", key.as_str()),
             text_binding("@item_id", sent.item_id.text().as_str()),
             text_binding("@send_now_id", sent.intervention_id.text().as_str()),
+            nullable_text_binding("@reason", sent.reason.as_ref().map(FreeFormText::as_str)),
+            (
+                Cow::Borrowed("@expired"),
+                Value::Integer(i64::from(sent.is_expired)),
+            ),
             text_binding("@now", now.as_str()),
         ]),
         expected_row_count: None,
@@ -119,6 +135,8 @@ pub fn read_sent_now(
             Ok(SentNow {
                 item_id: text_column(row, 0, |text| QueueItemId::new(&text))?,
                 intervention_id: text_column(row, 1, |text| InterventionId::new(&text))?,
+                reason: optional_text_column(row, 2, FreeFormText::new)?,
+                is_expired: row.get(3)?,
             })
         })
         .optional()

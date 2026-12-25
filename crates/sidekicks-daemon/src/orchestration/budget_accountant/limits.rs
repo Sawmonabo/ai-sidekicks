@@ -19,14 +19,15 @@ use sidekicks_queue::admission::spend_hold::SpendHold;
 use sidekicks_queue::error::QueueError;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::budget::limits::{SessionLimits, write_session_limits};
-use sidekicks_session::directory::lookups::write_while_session_exists;
+use sidekicks_session::directory::lookups::{ENDED_SESSION_STATES_SQL, write_while_session_exists};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::read::read_session_live_runs;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
@@ -70,7 +71,7 @@ pub(crate) struct LimitChanges {
     _following: FollowerAttachment,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Reports {
     spend: bool,
     interrupted: bool,
@@ -123,16 +124,7 @@ impl LimitChanges {
                     if reports.spend && kind != SessionEventType::AgentRunRunning {
                         service.queue.admission().note_spend_change(session_id);
                     }
-                    let mut pending = lock(&service.pending);
-                    if let Some(owed) = pending.get_mut(&session_id) {
-                        owed.spend |= reports.spend;
-                        owed.interrupted |= reports.interrupted;
-                        owed.stopped |= reports.stopped;
-                    } else {
-                        pending.insert(session_id, reports);
-                        drop(pending);
-                        runtime.spawn(service.drain(session_id));
-                    }
+                    service.note(&runtime, session_id, reports);
                 }
                 Ok(())
             });
@@ -149,7 +141,70 @@ impl LimitChanges {
         })
     }
 
+    /// A crash can follow a saved raise before the queue records its release.
+    /// Revisit the matching ends through the same device and eligibility checks
+    /// as a live report. Previously admitted releases belong to queue recovery.
+    pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), QueueError> {
+        let sessions = self
+            .accountant
+            .pool
+            .read(ReadLength::Short, |reader| {
+                let sql = format!(
+                    "SELECT b.session_id,
+                     b.spend_released_by IS NOT NULL
+                       AND (b.spend_held OR COUNT(e.id) FILTER (WHERE e.type=?1)),
+                     b.tokens_raised_by IS NOT NULL AND COUNT(e.id) FILTER (WHERE e.type=?2)
+                 FROM session_budgets b JOIN sessions s ON s.id=b.session_id
+                 LEFT JOIN runs r ON r.session_id=b.session_id
+                 LEFT JOIN session_events e ON e.run_id=r.run_id AND e.session_id=b.session_id
+                   AND e.run_version=r.run_version AND e.type IN (?1,?2)
+                   AND NOT EXISTS (SELECT 1 FROM queue_limit_releases q WHERE q.end_event_id=e.id)
+                 WHERE s.state NOT IN ({}) AND
+                       (b.spend_released_by IS NOT NULL OR b.tokens_raised_by IS NOT NULL)
+                 GROUP BY b.session_id",
+                    *ENDED_SESSION_STATES_SQL,
+                );
+                let mut statement = reader.prepare(&sql)?;
+                let ends = [
+                    SessionEventType::AgentRunInterrupted.as_str(),
+                    SessionEventType::AgentRunStopped.as_str(),
+                ];
+                let rows = statement.query_map(ends, |row| {
+                    let session_id = text_column(row, 0, |text| SessionId::new(&text))?;
+                    let reports = Reports {
+                        spend: false,
+                        interrupted: row.get(1)?,
+                        stopped: row.get(2)?,
+                    };
+                    Ok((session_id, reports))
+                })?;
+                Ok::<_, QueueError>(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        let runtime = Handle::current();
+        for (session_id, reports) in sessions {
+            if reports.interrupted || reports.stopped {
+                self.note(&runtime, session_id, reports);
+            }
+        }
+        Ok(())
+    }
+
+    fn note(self: &Arc<Self>, runtime: &Handle, session_id: SessionId, reports: Reports) {
+        let mut pending = lock(&self.pending);
+        if let Some(owed) = pending.get_mut(&session_id) {
+            owed.spend |= reports.spend;
+            owed.interrupted |= reports.interrupted;
+            owed.stopped |= reports.stopped;
+        } else {
+            pending.insert(session_id, reports);
+            drop(pending);
+            runtime.spawn(Arc::clone(self).drain(session_id));
+        }
+    }
+
     async fn drain(self: Arc<Self>, session_id: SessionId) {
+        let mut waits = RETRY_WAITS.into_iter();
         loop {
             let reports = {
                 let mut pending = lock(&self.pending);
@@ -161,10 +216,25 @@ impl LimitChanges {
                 }
                 next
             };
-            let _held = self.changes.acquire(session_id).await;
-            if let Err(error) = self.check(session_id, reports).await {
-                tracing::error!(%session_id, %error, "could not apply the session limits");
+            let result = {
+                let _held = self.changes.acquire(session_id).await;
+                self.check(session_id, reports).await
+            };
+            if let Err(error) = result {
+                if matches!(error, HandlerError::Internal(_))
+                    && let Some(wait) = waits.next()
+                {
+                    self.note(&Handle::current(), session_id, reports);
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                tracing::error!(
+                    %session_id,
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "could not apply the session limits"
+                );
             }
+            waits = RETRY_WAITS.into_iter();
         }
     }
 
@@ -201,7 +271,12 @@ impl LimitChanges {
             if reports.spend {
                 self.queue.admission().note_spend_change(session_id);
             }
-            self.check(session_id, reports).await?;
+            if let Err(error) = self.check(session_id, reports).await {
+                if matches!(error, HandlerError::Internal(_)) {
+                    self.note(&Handle::current(), session_id, reports);
+                }
+                return Err(error);
+            }
             self.accountant.budget(session_id).await
         }, move |result| {
             if let Err(error) = result {
@@ -229,7 +304,7 @@ impl LimitChanges {
     }
 
     // The last provider can acknowledge an interrupt after the raise. Its event uses the
-    // raising device too, and each interrupted end supplies just one key to the queue.
+    // raising device too, and the queue accepts one release per interrupted end.
     async fn raising_device(
         &self,
         session_id: SessionId,

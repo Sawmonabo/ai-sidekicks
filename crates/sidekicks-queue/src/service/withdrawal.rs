@@ -37,7 +37,7 @@ impl RunQueue {
         plan_id: PlanId,
         kind: PlanMessageKind,
     ) -> Result<Option<CancelOutcome>, QueueError> {
-        let hold = self.session_lock.hold_session(session_id).await;
+        let hold = self.session_lock.hold_checked(session_id).await?;
         let found = self
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -75,7 +75,7 @@ impl RunQueue {
     ) -> Result<CancelOutcome, QueueError> {
         let withdrawals = self
             .delivery
-            .take_back(hold, std::slice::from_ref(&item))
+            .take_back(hold, std::slice::from_ref(&item), None)
             .await?;
         if withdrawals.get(&item.id) != Some(&QueueWithdrawal::Returned) {
             return Ok(CancelOutcome::Taken);

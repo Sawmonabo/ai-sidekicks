@@ -230,11 +230,8 @@ async fn a_message_for_the_next_turn_takes_a_run_of_its_own_ahead_of_a_due_job()
     assert_ne!(turn_runs[0], run_id);
     assert_eq!(
         session.ports.taken(),
-        [
-            (opening, run_id),
-            (message.to_string(), turn_runs[0]),
-            (job, turn_runs[1]),
-        ]
+        [(opening, run_id), (message.to_string(), turn_runs[0])],
+        "only this session's writes authorize queue receipts"
     );
 }
 

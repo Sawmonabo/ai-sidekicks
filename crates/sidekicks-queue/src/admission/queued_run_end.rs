@@ -23,7 +23,7 @@ use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::DaemonStopRefusal;
-use sidekicks_session::run::state_change::RunStateChange;
+use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::WriteStatement;
@@ -33,7 +33,7 @@ use super::{QueueAdmission, TIMED_OUT_DETAIL, is_invalid_transition, log_failure
 use crate::agent_switch::RunHandOver;
 use crate::delivery::is_lead_message;
 use crate::delivery::run_end::{
-    failed_delivery_outcome, failed_delivery_reason, outcome_companions,
+    failed_delivery_outcome, failed_delivery_reason, outcome_companions, stop_message_ends,
 };
 use crate::error::QueueError;
 use crate::recorder::QueueRecordError;
@@ -72,7 +72,7 @@ impl QueueAdmission {
         } else if let Some(error) = error {
             return Err(error);
         }
-        let hold = self.deps.session_lock.hold_session(session_id).await;
+        let hold = self.deps.session_lock.hold_checked(session_id).await?;
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             return self.yield_queued_run(&hold, run_id).await;
         }
@@ -107,7 +107,12 @@ impl QueueAdmission {
         run_id: RunId,
         error: QueueError,
     ) {
-        if is_invalid_transition(&error) {
+        if is_invalid_transition(&error)
+            || matches!(
+                error,
+                QueueError::Stopped | QueueError::SettlementPending(_)
+            )
+        {
             return;
         }
         let state = match read_run_through::<QueueError>(&self.deps.pool, run_id).await {
@@ -157,7 +162,7 @@ impl QueueAdmission {
         error: &(dyn Error + Send + Sync + 'static),
     ) -> Result<(), QueueError> {
         self.release(run_id);
-        let hold = self.deps.session_lock.hold_session(session_id).await;
+        let hold = self.deps.session_lock.hold_checked(session_id).await?;
         let waiting = self.read_waiting(run_id).await?;
         let (reason, detail) = start_failure(error);
         self.end_waiting_undelivered(&hold, run_id, waiting, None, reason, detail)
@@ -175,12 +180,22 @@ impl QueueAdmission {
         outcomes: Vec<(QueueItemRecord, QueueItemOutcome)>,
         statements: Vec<WriteStatement>,
     ) -> Result<(), QueueError> {
-        let stopped = RunStateEntry::Stopped {
-            intended_close: None,
-            trigger: Some(StopTrigger::MessagesRemoved),
-        };
-        let end = RunStateChange::new(run_id, stopped);
-        self.end_queued_run(hold, end, outcomes, statements).await
+        self.end_queued_run(hold, emptied_run(run_id), outcomes, statements)
+            .await
+    }
+
+    /// A late stop took back the queued successor's last messages. Write their draft
+    /// return and the stop together so a retry never finds a run without an opening.
+    pub(crate) async fn return_emptied_run(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run_id: RunId,
+        returned: &[QueueItemRecord],
+    ) -> Result<(), QueueError> {
+        let ends =
+            stop_message_ends(returned, &WireInstant::now()).map_err(QueueRecordError::from)?;
+        self.commit_queued_end(hold, emptied_run(run_id), ends, returned)
+            .await
     }
 
     /// Stops a queued helper in the same write as its canceled opening. A start that got there
@@ -336,25 +351,45 @@ impl QueueAdmission {
     // same write, then releases the run's place and raises the messages' queues.
     async fn end_queued_run(
         &self,
-        _hold: &KeyHold<'_, SessionId>,
-        mut end: RunStateChange,
+        hold: &KeyHold<'_, SessionId>,
+        end: RunStateChange,
         outcomes: Vec<(QueueItemRecord, QueueItemOutcome)>,
         statements: Vec<WriteStatement>,
     ) -> Result<(), QueueError> {
-        end.expected_state = Some(RunState::Queued);
-        let run_id = end.run_id;
         let mut companions = outcome_companions(
             outcomes.iter().map(|(item, outcome)| (item, outcome)),
             &WireInstant::now(),
         )
         .map_err(QueueRecordError::from)?;
         companions.statements.extend(statements);
+        let items: Vec<QueueItemRecord> = outcomes.into_iter().map(|(item, _)| item).collect();
+        self.commit_queued_end(hold, end, companions, &items).await
+    }
+
+    async fn commit_queued_end(
+        &self,
+        _hold: &KeyHold<'_, SessionId>,
+        mut end: RunStateChange,
+        companions: RunWriteCompanions,
+        items: &[QueueItemRecord],
+    ) -> Result<(), QueueError> {
+        end.expected_state = Some(RunState::Queued);
+        let run_id = end.run_id;
         self.deps.engine.transition(end, companions).await?;
         self.release(run_id);
-        let items: Vec<QueueItemRecord> = outcomes.into_iter().map(|(item, _)| item).collect();
-        self.deps.recorder.raise_committed(&items, false);
+        self.deps.recorder.raise_committed(items, false);
         Ok(())
     }
+}
+
+fn emptied_run(run_id: RunId) -> RunStateChange {
+    RunStateChange::new(
+        run_id,
+        RunStateEntry::Stopped {
+            intended_close: None,
+            trigger: Some(StopTrigger::MessagesRemoved),
+        },
+    )
 }
 
 fn start_failure(

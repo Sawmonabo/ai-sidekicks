@@ -11,11 +11,11 @@
 //! sends the edited message ahead of every send held meanwhile; a compaction holds it while the
 //! provider compacts, asked at rest or held on the lead's queue behind a running turn.
 
-use std::sync::{Arc, Weak};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::run::control::AgentRunResumeRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::summary::{
     AgentQueueItemListRequest, AgentQueueItemListResponse,
@@ -49,7 +49,6 @@ use sidekicks_session::queue_store::{
 };
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::RunPauseControl;
-use sidekicks_session::run::read::safe_run_version;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
@@ -184,6 +183,9 @@ pub struct RunQueue {
     this: Weak<RunQueue>,
     // The releases settling once the session's hold is free.
     releases: TaskTracker,
+    // Child dispatch prepares its target outside the session lock. The next lock must
+    // not start another dispatch while this one prepares or reacquires it.
+    continuing_children: Mutex<HashSet<ClientUuid>>,
     // Holds a lead hold's release before it resumes the paused run it opened.
     #[cfg(test)]
     resume_pause: sidekicks_std::pause_point::PausePoint,
@@ -229,7 +231,6 @@ impl RunQueue {
             let recorder = Arc::new(QueueRecorder::new(QueueRecorderDeps {
                 event_log,
                 writer: Arc::clone(&writer),
-                pool: Arc::clone(&pool),
                 signals: Arc::clone(&signals),
             }));
             let session_lock = Arc::new(QueueSessionLock::new());
@@ -332,6 +333,7 @@ impl RunQueue {
                 session_lock,
                 this: this.clone(),
                 releases: TaskTracker::new(),
+                continuing_children: Mutex::default(),
                 #[cfg(test)]
                 resume_pause: sidekicks_std::pause_point::PausePoint::default(),
                 continues: TaskTracker::new(),
@@ -455,7 +457,7 @@ impl RunQueue {
             )
             .await?;
         let (written, is_lead_held) = {
-            let hold = self.session_lock.hold_session(session_id).await;
+            let hold = self.session_lock.hold_checked(session_id).await?;
             if let Some(saved) = self.read_saved(session_id, &key).await? {
                 return Ok(created_response_of(saved));
             }
@@ -496,8 +498,7 @@ impl RunQueue {
         if let Some((run_id, run)) = written.resumes
             && !is_lead_held
         {
-            // A resume that did not go was logged, and the message waits.
-            let _resumed = self.resume_paused_run(run_id, run.version).await;
+            self.resume_paused_run(run_id, run.version, None).await;
         }
         Ok(created_response_of(written.item))
     }
@@ -526,7 +527,7 @@ impl RunQueue {
         self.refuse_unchangeable(session_id).await?;
         let (_, provider_account_id, _) = self.admission.admit_session_account(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
-        let hold = self.session_lock.hold_session(session_id).await;
+        let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.read_saved(session_id, &key).await? {
             return Ok(created_response_of(saved));
         }
@@ -567,11 +568,12 @@ impl RunQueue {
         let _guard = canceled.clone().drop_guard();
         let sending = self.continues.spawn(async move {
             let Some(hold) = canceled
-                .run_until_cancelled(queue.session_lock.hold_session(session_id))
+                .run_until_cancelled(queue.session_lock.hold_checked(session_id))
                 .await
             else {
                 return Err(QueueError::Stopped);
             };
+            let hold = hold?;
             if let Some(saved) = queue.read_saved(session_id, &key).await? {
                 return saved_plan_message(saved, &plan_message);
             }
@@ -680,6 +682,9 @@ impl RunQueue {
             }
         }
         for (session_id, refused_runs) in refused {
+            if failures.iter().any(|(failed, _)| *failed == session_id) {
+                continue;
+            }
             let refused_runs = match refused_runs {
                 Ok(refused_runs) => refused_runs,
                 Err(error) => {
@@ -688,7 +693,13 @@ impl RunQueue {
                 }
             };
             for refused_run in refused_runs {
-                let hold = self.session_lock.hold_session(session_id).await;
+                let hold = match self.session_lock.hold_checked(session_id).await {
+                    Ok(hold) => hold,
+                    Err(error) => {
+                        failures.push((session_id, error));
+                        break;
+                    }
+                };
                 if let Err(error) = self.lifecycle.hand_back(&hold, refused_run.run_id).await {
                     failures.push((session_id, error));
                 }
@@ -696,6 +707,7 @@ impl RunQueue {
         }
         let reconciles: Vec<_> = waiting
             .into_iter()
+            .filter(|session_id| !failures.iter().any(|(failed, _)| failed == session_id))
             .map(|session_id| (session_id, self.lifecycle.reconcile(session_id)))
             .collect();
         for (session_id, reconciled) in reconciles {
@@ -730,31 +742,9 @@ impl RunQueue {
                 && self.lifecycle.is_idle()
                 && self.admission.is_idle()
                 && self.releases.is_empty()
-                && self.delivery.is_idle()
+                && self.delivery.close_receipts_if_idle()
             {
                 return;
-            }
-        }
-    }
-
-    // Resumes the paused or pausing run `run_id` at `run_version`, off the session's lock: a send
-    // into it, so the message goes with the continue, a run moved on meanwhile taking the message
-    // as it runs; or a lead hold's release, for the run it opened and each run whose resume the
-    // holds held back. Answers whether the resume went, a failure logged.
-    async fn resume_paused_run(&self, run_id: RunId, run_version: i64) -> bool {
-        let request = AgentRunResumeRequest {
-            target_run_id: run_id,
-            expected_run_version: safe_run_version(run_version),
-        };
-        match self.pauses.resume(&request, &self.delivery).await {
-            Ok(_resumed) => true,
-            Err(error) => {
-                tracing::error!(
-                    run_id = %run_id,
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "resuming the paused run failed; the messages waiting for it wait"
-                );
-                false
             }
         }
     }

@@ -22,7 +22,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, QueueMessageBody};
-use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
+use sidekicks_session::run::read::{RunStateReader, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::{DaemonStopRefusal, RunContinueRequest};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -37,10 +37,42 @@ use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
 
 impl QueueAdmission {
+    /// An ordinary interruption can continue with any waiting words. An interruption at a
+    /// limit needs a message carrying the person's grant for this exact run version.
+    /// Recheck under the queue hold before claiming work after a gate, wait or compaction.
+    pub(crate) async fn continue_version(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<Option<i64>, QueueError> {
+        let decision = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let Some(run) = RunStateReader::new(reader).read_run(&run_id)? else {
+                    return Ok::<_, QueueError>(None);
+                };
+                if run.session_id != session_id || run.state != RunState::Interrupted {
+                    return Ok(None);
+                }
+                let requested = QueueItemReader::new(reader).requests_continue(run_id)?;
+                Ok(Some((run.version, requested)))
+            })
+            .await?;
+        let Some((version, requested)) = decision else {
+            return Ok(None);
+        };
+        if !requested && self.interrupt_trigger(session_id, run_id).await?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(version))
+    }
+
     pub(super) async fn continue_interrupted(
         self: &Arc<Self>,
         session_id: SessionId,
         run_id: RunId,
+        version: i64,
     ) -> Result<(), QueueError> {
         let mut spend = self.watch_spend(session_id);
         if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
@@ -56,6 +88,7 @@ impl QueueAdmission {
                 driver.as_ref(),
                 session_id,
                 run_id,
+                version,
             )
             .await?
         {
@@ -87,31 +120,33 @@ impl QueueAdmission {
         // A compaction first among the waiting items, `Send now`'s among them, runs before the
         // continue; one refused for now waits, first, until what it waits on changes, and one
         // refused while a newer lead run holds the turn goes to that run.
-        if let CompactionsRun::Stopped = self.run_first_compactions(session_id, run_id).await? {
-            // The run rests as it was for the daemon's next start.
-            return Ok(());
-        }
-        if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
-            return Err(RunRefusal::TurnTaken { session_id, run_id }.into());
-        }
-        // Taken under the lock, so a removal either lands first or finds the opening taken.
-        let (opening, own_run_id) = {
-            let hold = self.hold_session_for_opening(session_id).await;
-            let is_interrupted = read_run_through::<QueueError>(&self.deps.pool, run_id)
+        let (opening, own_run_id) = loop {
+            if let CompactionsRun::Stopped = self
+                .run_first_compactions(session_id, run_id, Some(version))
                 .await?
-                .is_some_and(|run| run.state == RunState::Interrupted);
-            let lead_waiting: Vec<QueueItemRecord> = if is_interrupted {
-                self.read_waiting(run_id)
-                    .await?
-                    .into_iter()
-                    .filter(QueueItemRecord::goes_to_lead)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            {
+                self.release(run_id);
+                return Ok(());
+            }
+            let hold = self.hold_session_for_opening(session_id, run_id).await?;
+            if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
+                return Err(RunRefusal::TurnTaken { session_id, run_id }.into());
+            }
+            if self.continue_version(session_id, run_id).await? != Some(version) {
+                self.release(run_id);
+                return Ok(());
+            }
+            // An interrupt or reorder may have put a compaction first while we waited.
+            if self.is_held_compaction_first(run_id).await? {
+                continue;
+            }
+            let lead_waiting = self.read_waiting(run_id).await?;
             let mut messages = Vec::new();
             let mut own_run_items = Vec::new();
-            for item in lead_waiting {
+            for item in lead_waiting
+                .into_iter()
+                .filter(QueueItemRecord::goes_to_lead)
+            {
                 match item.body.as_message().cloned() {
                     Some(message) => messages.push(LeadMessage { item, message }),
                     None => own_run_items.push(item),
@@ -129,7 +164,7 @@ impl QueueAdmission {
             } else {
                 None
             };
-            (head, own_run_id)
+            break (head, own_run_id);
         };
         let Some(LeadMessage {
             item: opening,
@@ -161,14 +196,14 @@ impl QueueAdmission {
             .await;
         if let Err(continue_error) = continued {
             // A run its provider is continuing is handed the opening with the rest once it runs.
+            let (_hold, settled) = self.deps.session_lock.hold_settled(session_id).await;
             self.deps.openings.remove(run_id);
             if DaemonStopRefusal::is_among_causes(&continue_error) {
                 self.release(run_id);
                 return Ok(());
             }
-            let is_interrupted = read_run_through::<QueueError>(&self.deps.pool, run_id)
-                .await?
-                .is_some_and(|run| run.state == RunState::Interrupted);
+            settled?;
+            let is_interrupted = self.continue_version(session_id, run_id).await? == Some(version);
             let error = QueueError::from(continue_error);
             if is_invalid_transition(&error) || !is_turn_taken_refusal(&error) && !is_interrupted {
                 return Err(error);
@@ -205,9 +240,15 @@ impl QueueAdmission {
         &self,
         session_id: SessionId,
         run_id: RunId,
+        version: i64,
         error: QueueError,
     ) {
-        if is_invalid_transition(&error) {
+        if is_invalid_transition(&error)
+            || matches!(
+                error,
+                QueueError::Stopped | QueueError::SettlementPending(_)
+            )
+        {
             return;
         }
         if is_turn_taken_refusal(&error) {
@@ -222,8 +263,20 @@ impl QueueAdmission {
             }
             return;
         }
-        let is_interrupted = match read_run_through::<QueueError>(&self.deps.pool, run_id).await {
-            Ok(run) => run.is_some_and(|run| run.state == RunState::Interrupted),
+        let hold = match self.deps.session_lock.hold_checked(session_id).await {
+            Ok(hold) => hold,
+            Err(error) => {
+                log_failure(
+                    session_id,
+                    run_id,
+                    &error,
+                    "settling a failed continue was deferred",
+                );
+                return;
+            }
+        };
+        let is_interrupted = match self.continue_version(session_id, run_id).await {
+            Ok(current) => current == Some(version),
             Err(read) => {
                 log_failure(
                     session_id,
@@ -244,7 +297,6 @@ impl QueueAdmission {
             "continuing an interrupted run failed",
         );
         self.release(run_id);
-        let hold = self.deps.session_lock.hold_session(session_id).await;
         let marked = self
             .mark_waiting_undelivered(
                 &hold,
@@ -275,7 +327,7 @@ impl QueueAdmission {
         provider_account_id: ProviderAccountId,
     ) -> Result<(), QueueError> {
         let next_run = {
-            let hold = self.hold_session_for_opening(session_id).await;
+            let hold = self.hold_session_for_opening(session_id, run_id).await?;
             let waiting: Vec<QueueItemRecord> = self
                 .read_waiting(run_id)
                 .await?
@@ -318,7 +370,7 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
-        let hold = self.deps.session_lock.hold_session(session_id).await;
+        let hold = self.deps.session_lock.hold_checked(session_id).await?;
         let current_run_id = self.read_live_lead_run(session_id).await?;
         if let Some(current_run_id) = current_run_id.filter(|current| *current != run_id) {
             self.deps
@@ -340,6 +392,7 @@ impl QueueAdmission {
         driver: &dyn ProviderDriver,
         session_id: SessionId,
         run_id: RunId,
+        version: i64,
     ) -> Result<bool, QueueError> {
         if self.lock().places.contains_key(&run_id) {
             self.resume(run_id);
@@ -358,7 +411,10 @@ impl QueueAdmission {
             Placed::Admitted => Ok(true),
             Placed::Released => Ok(false),
             Placed::TimedOut => {
-                let hold = self.deps.session_lock.hold_session(session_id).await;
+                let hold = self.hold_session_for_opening(session_id, run_id).await?;
+                if self.continue_version(session_id, run_id).await? != Some(version) {
+                    return Ok(false);
+                }
                 let (compactions, rest) = self.partition_held_compactions(run_id).await?;
                 for item in rest.iter().filter(|item| item.goes_to_lead()) {
                     self.record_not_delivered(item, QueueItemNotDeliveredReason::TimedOut {})

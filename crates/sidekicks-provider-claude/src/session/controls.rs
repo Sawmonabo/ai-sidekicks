@@ -475,7 +475,8 @@ impl ClaudeSessionControls {
             else {
                 return;
             };
-            let started = lock(&self.run_start.prompts).take_started_review(command_uuid);
+            let started =
+                lock(&self.run_start.prompts).take_started_review(session_id, command_uuid);
             if let Some(target) = started {
                 self.start_claimed_review(session_id, target).await;
             }

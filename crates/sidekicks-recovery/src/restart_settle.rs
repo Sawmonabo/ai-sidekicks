@@ -1,5 +1,5 @@
-//! What a restart left in one session, settled in an order no later step undoes: the faster-model
-//! retries still pending, before the run ends that would expire an accepted one; a lead a person's
+//! The restart first settles pending faster-model retries and unaccepted queue changes.
+//! It does so before a run end could expire an accepted retry. It then handles a lead a person's
 //! continue left running before any turn, moved back to `paused`, its continue lost; the runs still
 //! in progress, past their queue and not paused, a pausing run among them, re-armed from the log
 //! before a resume of the session's conversation, with the paused runs beside them; the runs still
@@ -8,8 +8,8 @@
 //! judged stopping or not by the stops read before the first of them settles, so a lead's own end
 //! never clears the stop its helper waits on; the open turns of runs that had already ended, before
 //! their unresolved interventions, whose expiry would drop the limit a turn ends with; then the
-//! asks, the choices and the held plans those ended runs left open. Every read is of the one
-//! session and taken after its rebuild; every write is guarded on the rows it read. The recovery
+//! asks, the choices and the held plans those ended runs left open. The pass uses requests
+//! captured at startup or read after a rebuild. Each write checks the rows it read. The recovery
 //! pass settles each session it finds so, and `Continue from here` settles a damaged one.
 
 use std::collections::BTreeSet;
@@ -31,7 +31,9 @@ use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMess
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::run_end::stop_message_ends_with_taken;
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
-use sidekicks_session::interventions::store::{read_pending_retries, settle_retry_after_restart};
+use sidekicks_session::interventions::store::{
+    InterruptedRequest, read_interrupted_requests, settle_request_after_restart,
+};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
@@ -146,11 +148,11 @@ pub enum RestartSettleError {
     /// The read pool failed the read.
     #[error("what the restart left could not be read")]
     Pool(#[from] DatabaseReadError),
-    /// A pending retry's settlement broke a check of its event.
-    #[error("a pending retry's settlement could not be drafted")]
+    /// A pending request's settlement broke a check of its event.
+    #[error("a pending request's settlement could not be drafted")]
     RetryDraft(#[from] SessionEventDraftError),
-    /// A pending retry's settlement was not written.
-    #[error("a pending retry's settlement was not written")]
+    /// A pending request's settlement was not written.
+    #[error("a pending request's settlement was not written")]
     Retry(#[from] SessionEventAppendError),
     /// The service's stop came before a step; what the steps before it wrote is kept, and the next
     /// start settles the rest.
@@ -189,7 +191,7 @@ impl RestartSettle {
         Self { deps }
     }
 
-    /// Settles `session_id`'s pending faster-model retries and moves back to `paused` each lead a
+    /// Moves back to `paused` each lead a
     /// person's continue left running before any turn, whose continue the restart lost, then
     /// re-arms each run still in progress, a pausing run among them, from the log, and beside any
     /// such run the paused ones too, answering the runs in progress, those a pending stop of their
@@ -200,8 +202,6 @@ impl RestartSettle {
         session_id: SessionId,
         stop: &CancellationToken,
     ) -> Result<RearmedRuns, RestartSettleError> {
-        check_stop(Some(stop))?;
-        self.settle_pending_retries(session_id, None).await?;
         check_stop(Some(stop))?;
         let live_runs = self
             .read(move |reader| RunStateReader::new(reader).list_live_runs(Some(&session_id)))
@@ -266,7 +266,7 @@ impl RestartSettle {
         Ok(rearmed)
     }
 
-    /// Settles `session_id`'s pending faster-model retries, then ends each run of it still live
+    /// Ends each run of `session_id` still live
     /// that `resumed` does not name by `end`: after a restart as
     /// [`RunEngine::settle_run_after_restart`] decides, a `failed` end carrying its words, and at
     /// the person's stop of the service as [`RunEngine::settle_run_at_stop`] decides, writing under
@@ -287,8 +287,12 @@ impl RestartSettle {
         stop: Option<&CancellationToken>,
     ) -> Result<LiveSettlement, RestartSettleError> {
         check_stop(stop)?;
-        self.settle_pending_retries(session_id, hold).await?;
-        check_stop(stop)?;
+        // A damaged session was excluded from the startup settlement. Its append
+        // hold keeps the newly rebuilt rows private until the repair completes.
+        if let Some(hold) = hold {
+            self.settle_interrupted(session_id, None, Some(hold))
+                .await?;
+        }
         let live_runs = self
             .read(move |reader| RunStateReader::new(reader).list_live_runs(Some(&session_id)))
             .await?;
@@ -520,18 +524,25 @@ impl RestartSettle {
         }
     }
 
-    // Each pending retry's settlement in one write of its own; a retry that moved since its read
-    // refuses the write and is left as it now is.
-    async fn settle_pending_retries(
+    /// Settle the startup snapshot once. Only a session still closed for its rebuild
+    /// takes a fresh reading. The move guard leaves a request that changed alone.
+    pub(crate) async fn settle_interrupted(
         &self,
         session_id: SessionId,
+        snapshot: Option<&[InterruptedRequest]>,
         hold: Option<&SessionAppendHold>,
     ) -> Result<(), RestartSettleError> {
-        let retries = self
-            .read(move |reader| read_pending_retries(reader, Some(&session_id)))
-            .await?;
-        for retry in &retries {
-            let settlement = settle_retry_after_restart(retry)?;
+        let rebuilt;
+        let requests = if let Some(snapshot) = snapshot {
+            snapshot
+        } else {
+            rebuilt = self
+                .read(move |reader| read_interrupted_requests(reader, Some(&session_id)))
+                .await?;
+            &rebuilt
+        };
+        for request in requests {
+            let settlement = settle_request_after_restart(request)?;
             let linkage = SessionEventLinkage {
                 transactional_prelude: vec![settlement.statement],
                 ..SessionEventLinkage::default()

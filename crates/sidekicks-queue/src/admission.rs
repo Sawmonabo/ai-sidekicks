@@ -243,16 +243,24 @@ impl QueueAdmission {
     /// leaves the run interrupted with its messages not delivered; a continue that fails while the
     /// run still reads interrupted leaves those still waiting not delivered too; one a newer lead
     /// run took them over from is let go quietly. A start or continue already under way is left.
-    pub(crate) fn continue_run(self: &Arc<Self>, session_id: SessionId, run_id: RunId) {
+    pub(crate) fn continue_run(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        run_id: RunId,
+        version: i64,
+    ) {
         let Some(done) = self.begin(run_id) else {
             return;
         };
         let admission = Arc::clone(self);
         self.tasks.spawn(
             async move {
-                if let Err(error) = admission.continue_interrupted(session_id, run_id).await {
+                let result = admission
+                    .continue_interrupted(session_id, run_id, version)
+                    .await;
+                if let Err(error) = result {
                     admission
-                        .settle_failed_continue(session_id, run_id, error)
+                        .settle_failed_continue(session_id, run_id, version, error)
                         .await;
                 }
                 admission.finish(run_id, &done);
@@ -513,13 +521,13 @@ impl QueueAdmission {
                 }
             };
             let (opening, driver_opening) = loop {
-                match self.run_first_compactions(session_id, run_id).await? {
+                match self.run_first_compactions(session_id, run_id, None).await? {
                     CompactionsRun::Ran { has_ended } => has_ended_compaction |= has_ended,
                     // The run stays queued for the daemon's next start.
                     CompactionsRun::Stopped => return Ok(()),
                 }
                 // Taken under the lock, so a removal either lands first or finds the opening taken.
-                let hold = self.hold_session_for_opening(session_id).await;
+                let hold = self.hold_session_for_opening(session_id, run_id).await?;
                 if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
                     return self.yield_queued_run(&hold, run_id).await;
                 }

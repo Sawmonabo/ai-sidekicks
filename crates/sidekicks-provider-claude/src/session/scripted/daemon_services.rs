@@ -24,6 +24,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::tool_call_status::TOOL_CALL_STATUS_MAX_LEN;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -42,7 +43,8 @@ use sidekicks_provider::driver::attachments::{
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
-    DriverPorts, MessageTakenListener, ProcessGoneListener, SessionTitleListener,
+    DriverPorts, MessageDispatch, MessageReceipt, MessageTakenListener, ProcessGoneListener,
+    SessionTitleListener,
 };
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
@@ -275,6 +277,43 @@ impl MessageTakenListener for RecordingPorts {
 
     fn message_taken(&self, _session_id: SessionId, message_id: &str, run_id: RunId) {
         lock(&self.taken).push((message_id.to_owned(), run_id));
+    }
+
+    fn prepare_message(
+        &self,
+        _session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>> {
+        Box::pin(std::future::ready(Ok(MessageDispatch {
+            item_id,
+            provider_id: item_id,
+        })))
+    }
+
+    fn written_messages(
+        &self,
+        _session_id: SessionId,
+        items: Vec<QueueItemId>,
+    ) -> BoxFuture<'_, Result<Vec<MessageDispatch>, DriverError>> {
+        let messages = items
+            .into_iter()
+            .map(|item_id| MessageDispatch {
+                item_id,
+                provider_id: item_id,
+            })
+            .collect();
+        Box::pin(std::future::ready(Ok(messages)))
+    }
+
+    fn message_receipt(
+        &self,
+        session_id: SessionId,
+        message: MessageDispatch,
+        receipt: MessageReceipt,
+    ) {
+        if let MessageReceipt::Taken(run_id) = receipt {
+            self.message_taken(session_id, message.item_id.text().as_str(), run_id);
+        }
     }
 }
 

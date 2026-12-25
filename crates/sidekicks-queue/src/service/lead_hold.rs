@@ -11,20 +11,20 @@ use std::sync::{Arc, Weak};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 
+use sidekicks_contracts::run::control::AgentRunResumeRequest;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::LeadFreeRunner;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
-use sidekicks_session::run::read::read_run_through;
+use sidekicks_session::run::read::{read_run_through, safe_run_version};
 use sidekicks_session::run::stored_leg::read_lead_leg;
 use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::delivery::LeadHoldId;
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
-use crate::run_lifecycle::ContinueCause;
 use crate::service::RunQueue;
 
 /// The queue's [`LeadFreeRunner`] for the drivers, holding the queue weakly, since the drivers'
@@ -75,8 +75,8 @@ impl RunQueue {
         };
         let hold = self
             .delivery
-            .hold_session_with_lead_free(&self.session_lock, session_id)
-            .await;
+            .hold_session_with_lead_free(&self.session_lock, session_id, None)
+            .await?;
         let output = work.await;
         drop(hold);
         Ok(output)
@@ -111,11 +111,8 @@ impl RunQueue {
         if let Some((run_id, run_version, reserved_id)) = opened {
             #[cfg(test)]
             self.resume_pause.pass().await;
-            if !self.resume_paused_run(run_id, run_version).await
-                && let Some(reserved_id) = reserved_id
-            {
-                self.admission.drop_reservation_naming(run_id, reserved_id);
-            }
+            self.resume_paused_run(run_id, run_version, reserved_id)
+                .await;
         }
         // The run the opening resumed is not resumed again.
         for run_id in owed_resumes {
@@ -124,8 +121,7 @@ impl RunQueue {
             }
             match read_run_through::<QueueError>(&self.pool, run_id).await {
                 Ok(Some(run)) if matches!(run.state, RunState::Pausing | RunState::Paused) => {
-                    // A resume that did not go was logged, and the run's messages wait.
-                    let _resumed = self.resume_paused_run(run_id, run.version).await;
+                    self.resume_paused_run(run_id, run.version, None).await;
                 }
                 // The hold's work interrupted the run or it ended: its waiting messages go as it
                 // moves.
@@ -136,6 +132,44 @@ impl RunQueue {
             }
         }
         first_failure.map_or(Ok(()), Err)
+    }
+
+    /// Resume a send or a released hold off the session lock. A blocked resume left its
+    /// opening intact for the last holder. A lost provider hold leaves the run active.
+    /// Neither outcome licenses a second send of a message the queue already accepted.
+    pub(super) async fn resume_paused_run(
+        &self,
+        run_id: RunId,
+        run_version: i64,
+        reserved_id: Option<QueueItemId>,
+    ) {
+        let request = AgentRunResumeRequest {
+            target_run_id: run_id,
+            expected_run_version: safe_run_version(run_version),
+        };
+        match self.pauses.resume(&request, &self.delivery).await {
+            Ok(answer) if matches!(answer.new_state, RunState::Paused | RunState::Pausing) => {
+                return;
+            }
+            Ok(answer) => {
+                if answer.hold_lost.is_some() {
+                    tracing::warn!(
+                        %run_id,
+                        "the run resumed after its provider withdrew the held call"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    %run_id,
+                    error = &error as &(dyn Error + 'static),
+                    "resuming the paused run failed; the messages waiting for it wait"
+                );
+            }
+        }
+        if let Some(id) = reserved_id {
+            self.admission.drop_reservation_naming(run_id, id);
+        }
     }
 
     /// Lets go the lead hold `hold_id` on `session_id` whose holder was dropped unreleased: by
@@ -210,7 +244,7 @@ impl RunQueue {
             RunState::Queued => self.admission.start(session_id, run_id),
             RunState::Interrupted => {
                 self.lifecycle
-                    .continue_interrupted_run(hold, run_id, ContinueCause::Send)
+                    .continue_interrupted_run(hold, run_id)
                     .await?;
                 // A run left resting, with no continue under way, would keep the reservation.
                 if let Some(reserved_id) = reserved_id

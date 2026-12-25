@@ -55,7 +55,7 @@ use crate::session::errors::{
 use crate::session::establishment::resume::ClaudeContinuedTurn;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::ClaudeControlRequest;
+use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::user_message::{
     ClaudeUserContentBlock, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
     is_reset_request, reset_refusal,
@@ -155,7 +155,13 @@ pub(crate) async fn cancel_written_message(
         .response
         .and_then(|response| serde_json::from_str(response.get()).ok())
         .unwrap_or_default();
-    Ok(reply.cancelled == Some(true))
+    reply.cancelled.ok_or_else(|| {
+        ClaudeSessionError::Unanswered {
+            subtype: ClaudeControlSubtype::CancelAsyncMessage,
+            cause: ClaudeUnansweredCause::MalformedReply,
+        }
+        .into()
+    })
 }
 
 /// The session a choice is settled on, as the dialogs read it.
@@ -293,6 +299,12 @@ impl ClaudeRunControls {
         }))
         .await
         .map_err(|error| claude_attachment_failure(&live, error))?;
+        // Complete all fallible reservations before releasing the pause or writing
+        // any of the batch. A resumed item can have been withdrawn earlier.
+        let mut dispatches = Vec::with_capacity(params.messages.len());
+        for message in &params.messages {
+            dispatches.push(self.start.prepare_message(session_id, message.id).await?);
+        }
         // The run holds the session's turn again, so the turn its messages start ends on its
         // route; while another run or a command holds it, the messages would land in that turn. A
         // run that already holds a turn Claude Code opened takes it as the daemon's.
@@ -318,19 +330,37 @@ impl ClaudeRunControls {
         if params.is_continuation_owed {
             self.write_continuation_words(&live, params.run_id).await?;
         }
-        for (message, attachment_blocks) in params.messages.into_iter().zip(blocks) {
-            self.write_message(
-                &live,
-                params.run_id,
-                &OutboundText {
-                    text: message.content.into_string(),
-                    origin: OutboundTextOrigin::HumanText,
-                },
-                message.id.to_string(),
-                attachment_blocks,
-                false,
-            )
-            .await?;
+        for (index, (message, attachment_blocks)) in
+            params.messages.into_iter().zip(blocks).enumerate()
+        {
+            let dispatch = dispatches[index];
+            lock(&self.start.prompts).bind_dispatch(session_id, dispatch);
+            let written = self
+                .write_message(
+                    &live,
+                    params.run_id,
+                    &OutboundText {
+                        text: message.content.into_string(),
+                        origin: OutboundTextOrigin::HumanText,
+                    },
+                    dispatch.provider_id.to_string(),
+                    attachment_blocks,
+                    false,
+                )
+                .await;
+            if let Err(failure) = written {
+                let uncertain = index
+                    + usize::from(matches!(
+                        failure.delivery,
+                        ClaudeWriteDelivery::Indeterminate
+                    ));
+                return Err(self.start.interrupted_batch(
+                    session_id,
+                    &dispatches,
+                    uncertain,
+                    failure.error,
+                ));
+            }
         }
         Ok(ResumeRunOutcome { is_hold_lost })
     }
@@ -446,7 +476,19 @@ impl ClaudeRunControls {
             return Ok(WithdrawQueuedMessageResult::Withdrawn {});
         }
         let live = self.start.live_session(params.session_id)?;
-        let message_uuid = params.client_idempotency_key.to_string();
+        let message = self
+            .start
+            .restarts
+            .ports
+            .message_taken
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+            .written_messages(params.session_id, vec![params.client_idempotency_key])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| DriverError::Internal("the queued message has no dispatch".into()))?;
+        let message_uuid = message.provider_id.to_string();
         if !cancel_written_message(&live, &message_uuid).await? {
             return Ok(WithdrawQueuedMessageResult::AlreadyDelivered {});
         }

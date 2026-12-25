@@ -41,6 +41,13 @@ impl OpeningMessages for NoOpenings {
 struct NoContinuation;
 
 impl InterruptedRunContinuation for NoContinuation {
+    fn spend_allows_hand(
+        &self,
+        _session_id: SessionId,
+    ) -> futures::future::BoxFuture<'_, Result<bool, crate::error::QueueError>> {
+        Box::pin(async { Ok(true) })
+    }
+
     fn continue_interrupted_run(&self, _session_id: SessionId, _run_id: RunId) {}
 }
 
@@ -79,7 +86,6 @@ pub(crate) fn test_delivery_deps(
     let recorder = Arc::new(QueueRecorder::new(QueueRecorderDeps {
         event_log,
         writer,
-        pool: Arc::clone(&pool),
         signals: Arc::new(QueueChangeSignals::new()),
     }));
     QueueDeliveryDeps {

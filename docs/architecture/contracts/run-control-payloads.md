@@ -288,9 +288,10 @@ interface AgentQueueItemReorderRequest {
 // application: the daemon persists it on the interventions row (UNIQUE(target_run_id,
 // client_idempotency_key)); an identical retry returns the saved result without re-dispatching, and
 // key reuse with a differing payload is rejected as `agent.intervention.idempotencyConflict`
-// (Spec-004 §Required Behavior). A `Send now` on a provider that reads a priority message writes no
-// interventions row: its key is recorded per run with its first answer, runs again while the mark
-// it set is in force, and otherwise answers that result. The two guards are orthogonal:
+// (Spec-004 §Required Behavior). Priority delivery records the item, reason and first answer
+// in send_now_requests. A stale version expires there before item lookup. A current compaction
+// and requests to providers without priority delivery use the ordinary intervention row.
+// Only an applied send with its mark still in force may retry a dropped hand.
 // `expectedRunVersion` is the stale-request guard, refusing OUTDATED intent;
 // `clientIdempotencyKey` is the duplicate-request guard, refusing a second application of the
 // SAME intent.
@@ -334,8 +335,8 @@ type AgentRunInterveneRequest =
 
 // On a retry (same clientIdempotencyKey, identical payload) the daemon returns the saved result:
 // this response, reconstructed from the persisted intervention row — same interventionId, current
-// state, current runVersion — never a second application; a `Send now`'s from its key record, run
-// again while its mark is in force.
+// state, current runVersion — never a second application. Priority delivery uses its own key
+// record and can retry a dropped hand only while the original mark is in force.
 //
 // Undo is not an intervention. Putting a session back to before one of its messages, or to one of
 // its snapshots, is the session's own call, `session.restore`, read first through its dry run
@@ -713,9 +714,9 @@ interface AgentRunResumeRequest {
 }
 // Shared pause/resume ack: echoes the post-transition run state + the advanced `runVersion`, so the
 // caller threads the fresh comparand into its next guarded request without a round-trip to
-// agent.run.subscribe. A resume while an undo holds the session answers the run's state now,
-// `paused` or `pausing`, and the run resumes when the undo lets the session go, or not at all when
-// the undo interrupted it.
+// agent.run.subscribe. During an interrupt, undo or compaction, resume answers with the
+// current state (`paused` or `pausing`). Release resumes a run still on hold. An interrupt's
+// release retries only the requested version, so a later pause stays intact.
 interface AgentRunControlResponse {
   runId: RunId;
   newState: RunState;

@@ -27,7 +27,6 @@ use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemOutcome, QueueItemRecord,
 };
 use sidekicks_session::run::engine::test_fixture::insert_run;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
 use sidekicks_store::events::log_service::test_fixture::open_log;
@@ -40,9 +39,6 @@ use crate::changes::{
     QueueChange, QueueChangeCursor, QueueChangeSignals, QueueKey, compose_queue_changes,
     read_queue_changes_after,
 };
-
-/// The statements the recorder's read pool prepares: the read back of a send's item.
-const READ_STATEMENT_CAPACITY: usize = 1;
 
 /// More changes than any test's queue holds.
 const CHANGES_READ_MAX: usize = 16;
@@ -253,10 +249,6 @@ async fn fixture() -> Fixture {
     let recorder = QueueRecorder::new(QueueRecorderDeps {
         event_log: log.service,
         writer: log.writer,
-        pool: Arc::new(DatabaseReadPool::new(
-            database.path(),
-            READ_STATEMENT_CAPACITY,
-        )),
         signals: Arc::clone(&signals),
     });
     Fixture {
@@ -286,6 +278,7 @@ fn new_item(fixture: &Fixture) -> NewQueueItem {
 /// Sends `item` into the fixture's live run, retrying `retries` when it is given.
 fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSend {
     RecordedSend {
+        release: None,
         verdict: None,
         mentions: Vec::new(),
         spend_limit: None,

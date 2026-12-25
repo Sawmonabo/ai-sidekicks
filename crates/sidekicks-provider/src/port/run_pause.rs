@@ -31,9 +31,9 @@ pub enum SessionOpening {
 pub enum ContinuedRead {
     /// The messages waiting for the run, in send order, each marked as the resume's.
     Messages(Vec<WaitingMessage>),
-    /// An undo or a compaction holds the session's lead: nothing was read or marked, and the run is
-    /// owed one resume when the session's last hold lets it go.
-    LeadHeld,
+    /// An interrupt holds this run or an undo or compaction holds its lead. Nothing was
+    /// read or marked and the provider must not release a parked call without its messages.
+    Held,
 }
 
 /// The messages waiting for a paused run that its resume delivers: read once the resume is sure to
@@ -64,14 +64,14 @@ pub trait ContinuedMessages: Send + Sync {
     fn hold_session(&self, session_id: SessionId) -> BoxFuture<'_, KeyHold<'_, SessionId>>;
 
     /// The messages waiting for `run_id`, in send order, each marked as the resume's to a provider
-    /// that takes messages as `handing` says; [`ContinuedRead::LeadHeld`] instead while an undo or
-    /// a compaction holds the session's lead, nothing marked and the run owed a resume at the
-    /// hold's release. Called under `hold`, which a lead hold is set under, so the answer cannot
-    /// race it.
+    /// that takes messages as `handing` says. [`ContinuedRead::Held`] leaves the pause intact
+    /// during an interrupt, undo or compaction. An interrupt's release owes a resume
+    /// only at `run_version`. Called under the same `hold` used to take those reservations.
     fn read(
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
+        run_version: i64,
         handing: MessageHanding,
     ) -> BoxFuture<'_, Result<ContinuedRead, ContinuedMessagesError>>;
 
@@ -97,10 +97,10 @@ pub trait ContinuedMessages: Send + Sync {
     /// The ids of the messages resumes of `run_id` kept, unsettled. Called under `hold`.
     fn kept(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<QueueItemId>;
 
-    /// The ids of the messages resumes of `run_id` kept, unsettled, that no live provider process
-    /// still holds for a turn of its own, so the provider's record of each is final. Called under
-    /// `hold`.
-    fn kept_unheld(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<QueueItemId>;
+    /// The writes no live provider process still holds for a turn of its own. Each steer
+    /// has its own receipt. A resume keeps its messages together under its original first
+    /// message id, including when some were already recorded. Called under `hold`.
+    fn kept_writes(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<Vec<QueueItemId>>;
 
     /// Settles each of `settled` that resumes of `run_id` kept: one of `taken` delivered with the
     /// run, every other one given back to go once more under its own id. Called under `hold`.

@@ -178,7 +178,7 @@ impl ClaudeSelfStartedTurns {
                         // Whichever run takes the turn starting now, a review opens it.
                         prompts.note_review_turn_start(session_id, command_uuid);
                         !prompts.was_written(session_id, command_uuid)
-                            || prompts.opens_turn_of_its_own(command_uuid)
+                            || prompts.opens_turn_of_its_own(session_id, command_uuid)
                     }
                     Some(
                         ClaudeCommandLifecycle::Completed { .. }

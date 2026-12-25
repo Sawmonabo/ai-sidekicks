@@ -476,7 +476,6 @@ impl ClaudeDriver {
                 idle_sleep: Arc::clone(&idle_sleep),
             },
         ));
-        let message_taken = Arc::clone(&ports.message_taken);
         let inspector_reads = Arc::new(ClaudeInspectorReads::default());
         let context_readings = Arc::new(ClaudeContextReadings::new(
             Arc::clone(&ports.context_readings),
@@ -497,12 +496,7 @@ impl ClaudeDriver {
             pauses: Arc::clone(&pauses),
             helper_steers: Arc::clone(&helper_steers),
             reviewer: Arc::clone(&reviewer),
-            // Before the queue registers its intake there is no queue to tell.
-            message_taken: Arc::new(move |session_id, message_id: &str, run_id| {
-                if let Some(listener) = message_taken.port() {
-                    listener.message_taken(session_id, message_id, run_id);
-                }
-            }),
+            message_taken: Arc::clone(&ports.message_taken),
             usage: Arc::clone(&ports.usage),
             usage_probe_models: Arc::clone(&self.usage_probe_models),
             command_output: Arc::clone(&ports.command_output),

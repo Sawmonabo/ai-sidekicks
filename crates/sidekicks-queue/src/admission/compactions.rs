@@ -34,6 +34,7 @@ pub(crate) trait QueuedCompactions: Send + Sync {
         &self,
         session_id: SessionId,
         run_id: RunId,
+        continue_version: Option<i64>,
     ) -> BoxFuture<'_, Result<FirstCompaction, QueueError>>;
 }
 
@@ -52,7 +53,7 @@ pub(crate) enum FirstCompaction {
         /// session, or its process settling.
         turn_changed: BoxFuture<'static, ()>,
     },
-    /// The queue is gone with the daemon's stop, so nothing runs.
+    /// The queue stopped or the originating interruption can no longer continue.
     Stopped,
 }
 
@@ -60,7 +61,7 @@ pub(crate) enum FirstCompaction {
 pub(super) enum CompactionsRun {
     /// Each ran or waits; `has_ended` when any ended.
     Ran { has_ended: bool },
-    /// The daemon's stop ended the run's wait, which leaves it queued.
+    /// The daemon stopped or permission to continue expired during the wait.
     Stopped,
 }
 
@@ -77,6 +78,7 @@ impl QueueAdmission {
         &self,
         session_id: SessionId,
         run_id: RunId,
+        continue_version: Option<i64>,
     ) -> Result<CompactionsRun, QueueError> {
         let Some(state) = self.read_run_state(run_id).await? else {
             return Ok(CompactionsRun::Ran { has_ended: false });
@@ -85,7 +87,12 @@ impl QueueAdmission {
         loop {
             // Followed before the ask, so a change while it runs still wakes the wait.
             let mut run_changes = self.run_changes.follow(session_id);
-            match self.deps.compactions.run_first(session_id, run_id).await? {
+            match self
+                .deps
+                .compactions
+                .run_first(session_id, run_id, continue_version)
+                .await?
+            {
                 FirstCompaction::NothingToRun => return Ok(CompactionsRun::Ran { has_ended }),
                 FirstCompaction::Stopped => return Ok(CompactionsRun::Stopped),
                 FirstCompaction::Ended => has_ended = true,
@@ -105,14 +112,18 @@ impl QueueAdmission {
                     let mut stopping = self.stopping.subscribe();
                     // Read after following the queue, so a change before the follow is seen here.
                     while self.is_first_waiting(run_id, compaction_id).await? {
+                        if continue_version.is_some()
+                            && self.continue_version(session_id, run_id).await? != continue_version
+                        {
+                            return Ok(CompactionsRun::Stopped);
+                        }
                         tokio::select! {
                             _ = stopping.wait_for(|is_stopping| *is_stopping) => {
                                 return Ok(CompactionsRun::Stopped);
                             }
                             () = &mut turn_changed => break,
                             _ = run_changes.changed() => break,
-                            // A change of the queue matters only when the compaction stops being
-                            // first, which the loop reads.
+                            // Recheck first place and any grant lost to cancellation.
                             _ = queue_changes.changed() => {}
                         }
                     }
@@ -156,7 +167,12 @@ impl QueueAdmission {
         run_id: RunId,
     ) -> Result<(), QueueError> {
         while self.read_run_state(run_id).await? == Some(RunState::WaitingForInput) {
-            match self.deps.compactions.run_first(session_id, run_id).await? {
+            match self
+                .deps
+                .compactions
+                .run_first(session_id, run_id, None)
+                .await?
+            {
                 FirstCompaction::Ended => {}
                 FirstCompaction::NothingToRun
                 | FirstCompaction::RefusedForNow { .. }

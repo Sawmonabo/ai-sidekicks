@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::join_all;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::{
@@ -26,7 +27,7 @@ use tracing::Instrument as _;
 
 use crate::delivery::chain::ChainJob;
 use crate::delivery::run_end::failed_delivery;
-use crate::delivery::state::HandRoute;
+use crate::delivery::state::{HandReply, HandRoute};
 use crate::delivery::{DeliveryError, QueueDelivery, QueueWithdrawal, WITHDRAW_DEADLINE};
 use crate::refusals::UnreturnedReason;
 
@@ -37,7 +38,7 @@ pub(super) type WithdrawReply = Result<HashMap<QueueItemId, QueueWithdrawal>, De
 /// A take-back's withdraws, run when the chain reaches them unless their deadline passed first.
 pub(super) struct WithdrawJob {
     /// The handed messages to take back.
-    candidates: Vec<QueueItemRecord>,
+    candidates: Vec<(QueueItemRecord, u64)>,
     /// Canceled once the caller stops waiting.
     deadline: CancellationToken,
     /// Set when the withdraws start, under its lock, which the caller reads as it cancels. A plain
@@ -55,27 +56,35 @@ pub(super) struct LateWithdraw {
     handed_run_id: RunId,
     /// The hand the withdraw was asked of.
     hand_number: u64,
-    /// Whether the provider had taken it.
-    is_delivered: bool,
+    /// The dispatch that was still outstanding at the deadline.
+    provider_id: Option<QueueItemId>,
+    /// The provider's answer, absent on a transport failure.
+    answer: Option<WithdrawQueuedMessageResult>,
 }
 
 impl QueueDelivery {
     /// Takes `items` back from their provider ahead of a change to them and says of each whether
-    /// it is the queue's to change: waiting, not a starting run's opening, and not handed or
+    /// it is the queue's to change: waiting, unreserved, and not handed or
     /// given back. One a resume read is taken at once, the resume going to its provider off the
     /// session lock; any other handed one is withdrawn on the session's chain within
     /// [`WITHDRAW_DEADLINE`], and one the provider did not give back in time, or that the chain did
     /// not reach by then, reads not delivered. Called under `hold`; fails when a read or a write
-    /// fails.
+    /// fails. Only the interrupted selection's own reattachment can reclaim it.
     pub(crate) async fn take_back(
         &self,
         hold: &KeyHold<'_, SessionId>,
         items: &[QueueItemRecord],
+        selection: Option<InterventionId>,
     ) -> Result<HashMap<QueueItemId, QueueWithdrawal>, DeliveryError> {
-        let openings = &self.shared.deps.openings;
-        let candidates = items.iter().filter(|item| {
-            item.state == RecordedQueueItemState::Queued && !openings.is_opening(item)
-        });
+        let candidates: Vec<_> = items
+            .iter()
+            .filter(|item| {
+                item.session_id == *hold.key()
+                    && item.state == RecordedQueueItemState::Queued
+                    && !self.is_opening(item)
+                    && !self.has_send_now_hold(item, selection)
+            })
+            .collect();
         // Under the session lock no hand of an unhanded message joins the chain, so one not
         // handed now stays with the queue and needs no withdraw.
         let mut handed = Vec::new();
@@ -83,15 +92,17 @@ impl QueueDelivery {
         {
             let state = self.lock_state();
             for item in candidates {
-                let withdrawal = match state.hand_of(&item.id).map(|handed| handed.route) {
+                let withdrawal = match state.hand_of(&item.id) {
                     None => QueueWithdrawal::Returned,
-                    Some(HandRoute::Continue { .. }) => {
-                        QueueWithdrawal::Unreturned(UnreturnedReason::Taken)
-                    }
-                    Some(HandRoute::Driver(_)) => {
-                        handed.push(item.clone());
+                    Some(hand)
+                        if hand.session_id == item.session_id
+                            && hand.receipt.is_none()
+                            && matches!(hand.route, HandRoute::Driver(_)) =>
+                    {
+                        handed.push((item.clone(), hand.hand_number));
                         continue;
                     }
+                    Some(_) => QueueWithdrawal::Unreturned(UnreturnedReason::Taken),
                 };
                 withdrawals.insert(item.id, withdrawal);
             }
@@ -146,7 +157,7 @@ impl QueueDelivery {
     async fn withdraw_on_chain(
         &self,
         session_id: SessionId,
-        candidates: Vec<QueueItemRecord>,
+        mut candidates: Vec<(QueueItemRecord, u64)>,
     ) -> Result<HashMap<QueueItemId, QueueWithdrawal>, DeliveryError> {
         let deadline = CancellationToken::new();
         let has_started = Arc::new(Mutex::new(false));
@@ -175,17 +186,31 @@ impl QueueDelivery {
         if let Some(answer) = answered {
             return answer;
         }
-        for item in &candidates {
+        // Invalidate every unissued steer together, before awaiting the first
+        // write. An already-issued hand stays available for a late receipt.
+        let mut answer = HashMap::new();
+        {
+            let mut state = self.lock_state();
+            candidates.retain(|(item, number)| {
+                if state
+                    .hand_of(&item.id)
+                    .is_some_and(|hand| hand.hand_number != *number || hand.receipt.is_some())
+                {
+                    let taken = QueueWithdrawal::Unreturned(UnreturnedReason::Taken);
+                    answer.insert(item.id, taken);
+                    return false;
+                }
+                state.drop_unsent(item.id, *number);
+                true
+            });
+        }
+        for (item, _) in &candidates {
             self.record_unreturned(item, "waited past the deadline behind earlier hands")
                 .await?;
+            let reason = UnreturnedReason::NotDelivered;
+            answer.insert(item.id, QueueWithdrawal::Unreturned(reason));
         }
-        Ok(candidates
-            .iter()
-            .map(|item| {
-                let reason = UnreturnedReason::NotDelivered;
-                (item.id, QueueWithdrawal::Unreturned(reason))
-            })
-            .collect())
+        Ok(answer)
     }
 
     /// Withdraws every candidate at once, unless the caller's deadline passed before the chain
@@ -207,13 +232,13 @@ impl QueueDelivery {
         let withdrawals = join_all(
             candidates
                 .iter()
-                .map(|item| self.withdraw(session_id, item, &deadline)),
+                .map(|(item, number)| self.withdraw(session_id, item, *number, &deadline)),
         )
         .await;
         let answer: WithdrawReply = candidates
             .iter()
             .zip(withdrawals)
-            .map(|(item, withdrawal)| withdrawal.map(|withdrawal| (item.id, withdrawal)))
+            .map(|((item, _), withdrawal)| withdrawal.map(|withdrawal| (item.id, withdrawal)))
             .collect();
         // A caller that left reads no failure, so the log keeps it.
         if let Err(Err(error)) = reply.send(answer) {
@@ -232,9 +257,10 @@ impl QueueDelivery {
         &self,
         session_id: SessionId,
         item: &QueueItemRecord,
+        number: u64,
         deadline: &CancellationToken,
     ) -> Result<QueueWithdrawal, DeliveryError> {
-        let handed = self.lock_state().hand_of(&item.id).copied();
+        let handed = self.lock_state().hand_of(&item.id).cloned();
         let Some(handed) = handed else {
             return Ok(QueueWithdrawal::Returned);
         };
@@ -242,7 +268,11 @@ impl QueueDelivery {
             HandRoute::Driver(handing) => handing.can_withdraw,
             HandRoute::Continue { .. } => false,
         };
-        if !can_withdraw {
+        if handed.hand_number != number
+            || handed.session_id != session_id
+            || !can_withdraw
+            || handed.receipt.is_some()
+        {
             return Ok(QueueWithdrawal::Unreturned(UnreturnedReason::Taken));
         }
         let driver = read_run_driver::<DeliveryError>(
@@ -263,7 +293,14 @@ impl QueueDelivery {
                 let late_item = item.clone();
                 self.shared.tasks.spawn(
                     async move {
-                        let is_delivered = match withdrawing.await {
+                        // An already available answer wins a race with stop.
+                        // A process that never replies cannot hold shutdown.
+                        let answered = tokio::select! {
+                            biased;
+                            result = withdrawing => result,
+                            () = delivery.shared.stopping.cancelled() => return,
+                        };
+                        let answer = match answered {
                             Ok(answer) => {
                                 tracing::info!(
                                     session_id = %session_id,
@@ -271,7 +308,7 @@ impl QueueDelivery {
                                     answer = ?answer,
                                     "the provider answered a withdraw after the deadline"
                                 );
-                                matches!(answer, WithdrawQueuedMessageResult::AlreadyDelivered {})
+                                Some(answer)
                             }
                             Err(error) => {
                                 tracing::warn!(
@@ -280,36 +317,50 @@ impl QueueDelivery {
                                     error = &error as &(dyn Error + 'static),
                                     "a withdraw failed after the deadline"
                                 );
-                                false
+                                None
                             }
                         };
                         let late = LateWithdraw {
                             item: late_item,
                             handed_run_id: handed.run_id,
                             hand_number: handed.hand_number,
-                            is_delivered,
+                            provider_id: handed.provider_id,
+                            answer,
                         };
                         delivery.push(session_id, ChainJob::LateWithdraw(Box::new(late)));
                     }
                     .instrument(tracing::Span::current()),
                 );
-                self.record_unreturned(item, "was not answered within the deadline")
-                    .await?;
+                self.record_withdraw_failure(
+                    item,
+                    handed.run_id,
+                    "was not answered within the deadline",
+                )
+                .await?;
                 Ok(QueueWithdrawal::Unreturned(UnreturnedReason::NotDelivered))
             }
             Some(Err(error)) => {
-                self.forget_hand(item.id);
                 tracing::warn!(
                     session_id = %session_id,
                     queue_item_id = %item.id,
                     error = &error as &(dyn Error + 'static),
                     "a withdraw of a queued message failed"
                 );
-                self.record_unreturned(item, "failed").await?;
+                self.record_withdraw_failure(item, handed.run_id, "failed")
+                    .await?;
+                self.forget_hand(item.id);
                 Ok(QueueWithdrawal::Unreturned(UnreturnedReason::NotDelivered))
             }
             Some(Ok(WithdrawQueuedMessageResult::AlreadyDelivered {})) => {
-                self.record_admission(item, handed.run_id).await?;
+                let reply = HandReply::Taken(handed.run_id);
+                self.settle_reply(
+                    session_id,
+                    item.id,
+                    reply,
+                    Some(handed.hand_number),
+                    handed.provider_id,
+                )
+                .await?;
                 Ok(QueueWithdrawal::Unreturned(UnreturnedReason::Taken))
             }
             Some(Ok(WithdrawQueuedMessageResult::Withdrawn {})) => {
@@ -328,22 +379,55 @@ impl QueueDelivery {
         session_id: SessionId,
         late: LateWithdraw,
     ) -> Result<(), DeliveryError> {
-        {
-            let mut state = self.lock_state();
-            let is_same_hand = state
-                .hand_of(&late.item.id)
-                .is_some_and(|handed| handed.hand_number == late.hand_number);
-            if !is_same_hand {
+        let reply = match late.answer {
+            Some(WithdrawQueuedMessageResult::AlreadyDelivered {}) => {
+                HandReply::Taken(late.handed_run_id)
+            }
+            Some(WithdrawQueuedMessageResult::Withdrawn {}) => HandReply::GivenBack,
+            None => {
+                let mut state = self.lock_state();
+                let Some(hand) = state.hand_of(&late.item.id) else {
+                    return Ok(());
+                };
+                if hand.session_id == session_id
+                    && hand.hand_number == late.hand_number
+                    && hand.receipt.is_none()
+                {
+                    state.forget_hand(&late.item.id);
+                    drop(state);
+                    self.shared
+                        .deps
+                        .continuation
+                        .continue_interrupted_run(session_id, late.handed_run_id);
+                }
                 return Ok(());
             }
-            state.forget_hand(&late.item.id);
-        }
-        if late.is_delivered {
-            self.admit_undelivered(late.item.id, late.handed_run_id)
-                .await?;
-        }
-        self.continue_if_interrupted(session_id, late.handed_run_id)
-            .await
+        };
+        self.settle_reply(
+            session_id,
+            late.item.id,
+            reply,
+            Some(late.hand_number),
+            late.provider_id,
+        )
+        .await
+    }
+
+    // A failed write cannot turn an uncertain hand into a queued, retryable message.
+    async fn record_withdraw_failure(
+        &self,
+        item: &QueueItemRecord,
+        run_id: RunId,
+        what: &str,
+    ) -> Result<(), DeliveryError> {
+        self.record_unreturned(item, what).await.inspect_err(|_| {
+            self.lock_state()
+                .keep_unanswered(item.id, item.sent_now_id.is_some());
+            self.shared
+                .deps
+                .continuation
+                .continue_interrupted_run(item.session_id, run_id);
+        })
     }
 
     // A handed message its provider did not give back: whether it reaches the agent is unknown, so

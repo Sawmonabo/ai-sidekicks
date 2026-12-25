@@ -5,11 +5,14 @@
 use std::error::Error;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_REASON_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{InterventionId, RunLimit};
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 
@@ -25,6 +28,19 @@ pub struct InterruptChoice {
     pub pending: InterruptPendingChoice,
     /// The waiting message that goes first in the next turn.
     pub deliver_first: Option<QueueItemId>,
+}
+
+impl InterruptChoice {
+    /// Whether the run's end owes an order change or a return to the draft.
+    pub fn changes_queue(self) -> bool {
+        self.deliver_first.is_some() || self.pending == InterruptPendingChoice::ReturnToDraft
+    }
+
+    /// Settle the hold without moving the messages.
+    pub const KEEP_WAITING: Self = Self {
+        pending: InterruptPendingChoice::KeepWaiting,
+        deliver_first: None,
+    };
 }
 
 /// Whose interrupt ends the run, with what the run queue and the run's end need of it.
@@ -65,14 +81,26 @@ pub struct InterruptEnd {
 pub struct SendNow {
     /// The run the message waits for.
     pub run_id: RunId,
-    /// The run version the person decided against.
-    pub expected_run_version: SafeInt<0>,
+    /// A fresh decision must name the current run. A replay has already matched
+    /// the saved run, request key and item and must still own the same mark.
+    pub guard: SendNowGuard,
+    /// Part of the request even when the provider can take the message without a stop.
+    pub reason: Option<FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>>,
     /// The message handed first.
     pub item_id: QueueItemId,
     /// The request's idempotency key, which the message records.
     pub key: ClientUuid,
     /// The id the answer carries, which the message records with the key.
     pub intervention_id: InterventionId,
+}
+
+/// Which comparison authorizes a priority hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendNowGuard {
+    /// The version the person decided against.
+    Version(SafeInt<0>),
+    /// The original recorded intervention still marks this message.
+    SavedMark,
 }
 
 /// What a `Send now` came to.
@@ -93,6 +121,18 @@ pub enum SendNowOutcome {
     Refused(DomainError),
 }
 
+/// Ordering of a particular waiting message immediately before its interrupt.
+pub enum SendNowOrder {
+    /// The target moved before the queue could claim the message.
+    Expired,
+    /// The message is already first.
+    First,
+    /// The choice will move this message ahead of other waiting messages.
+    Reorder,
+    /// Nothing in this queue can satisfy the request.
+    Refused(DomainError),
+}
+
 /// The run queue as an interrupt uses it.
 pub trait InterruptQueue: Send + Sync {
     /// Cancels a queued child and its waiting messages in one write for a stop of the tree.
@@ -109,20 +149,33 @@ pub trait InterruptQueue: Send + Sync {
     fn send_now(&self, send: SendNow)
     -> BoxFuture<'_, Result<SendNowOutcome, InterruptQueueError>>;
 
-    /// Whether `deliver_first` names a message waiting for `run_id` that is not already first
-    /// among the ones the provider does not hold, so applying the choice changes their order.
-    /// Fails as the queue's read fails.
-    fn reorders_waiting(
+    /// Checks the message under the interrupt hold before even a queued run may be claimed.
+    /// A stale press must never become an ordinary interruption of a different turn.
+    fn send_now_order(
         &self,
         run_id: RunId,
-        deliver_first: Option<QueueItemId>,
-    ) -> BoxFuture<'_, Result<bool, InterruptQueueError>>;
+        intervention_id: InterventionId,
+        deliver_first: QueueItemId,
+        version: SafeInt<0>,
+    ) -> BoxFuture<'_, Result<SendNowOrder, InterruptQueueError>>;
+
+    /// Restore a pending interrupt's reservation before buffered provider events can
+    /// deliver a message. Recovery holds the provider session, so this must not wait
+    /// for the queue. The dispatch takes the regular session lock before sending.
+    fn restore_interrupt_hold(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        intervention_id: InterventionId,
+        choice: InterruptChoice,
+        is_accepted: bool,
+    );
 
     /// Holds the queue's hands to `run_id` for the interrupt `intervention_id`, and the settling
     /// of an end of it seen meanwhile, until that interrupt's
-    /// [`InterruptQueue::release_interrupt`]; the run stays held while any interrupt holds it. A
-    /// run whose end already moved its waiting messages on has `choice` applied to them. Fails as
-    /// the queue's read or write fails.
+    /// [`InterruptQueue::release_interrupt`]. Only a confirmed draft return follows moved
+    /// messages at release. Send now stays with its named run.
+    /// Fails as the queue's read or write fails.
     fn hold_for_interrupt(
         &self,
         run_id: RunId,
@@ -140,8 +193,8 @@ pub trait InterruptQueue: Send + Sync {
         end: InterruptEnd,
     ) -> BoxFuture<'_, Result<bool, InterruptQueueError>>;
 
-    /// Lets go the hold the interrupt `intervention_id` took, and once no interrupt holds the run,
-    /// applies `choice` to the messages of a run that ended first and hands the rest again. Takes
+    /// Applies `choice` to the messages of a run that ended first before letting its
+    /// hold go. The last release hands any remaining messages again. Takes
     /// the session's queue itself, so it is never called under it. A second release of one
     /// interrupt changes nothing. Fails as the read, the choice's writes or the hand fail, the
     /// choice then recorded on the interrupt's row for the queue's next hold of the session, or
@@ -154,9 +207,8 @@ pub trait InterruptQueue: Send + Sync {
     ) -> BoxFuture<'_, Result<(), InterruptQueueError>>;
 
     /// [`InterruptQueue::release_interrupt`] for a run's end, which may be written under the
-    /// session's queue: answers once the run is read, and the release runs once the queue is free.
-    /// A release that fails then is recorded as [`InterruptQueue::release_interrupt`]'s is. Fails
-    /// when the run cannot be read.
+    /// session's queue. The release runs once the queue is free. A release that fails then
+    /// is recorded as [`InterruptQueue::release_interrupt`]'s is.
     fn release_interrupt_at_run_end(
         &self,
         run_id: RunId,

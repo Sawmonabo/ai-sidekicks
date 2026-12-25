@@ -101,8 +101,8 @@ impl RunQueue {
     ) -> Result<bool, ConversationCutError> {
         let hold = self
             .delivery
-            .hold_session_with_lead_free(&self.session_lock, session_id)
-            .await;
+            .hold_session_with_lead_free(&self.session_lock, session_id, None)
+            .await?;
         let (lead, call) = self.hold_lead_for_compaction(&hold).await;
         // Never held across the provider's cut, which takes the session's queue lock itself.
         drop(hold);

@@ -43,13 +43,15 @@ impl RunEngine {
     pub(super) async fn change(
         &self,
         change: RunStateChange,
-        companions: RunWriteCompanions,
+        mut companions: RunWriteCompanions,
         hold: Option<&SessionAppendHold>,
     ) -> Result<RunRead, RunEngineError> {
         let run_id = change.run_id;
         let to_state = RunState::from(change.entry.state());
+        let mut releases = std::mem::take(&mut companions.interrupt_releases);
         if !to_state.is_terminal() {
             let written = self.changes.write(change, companions, hold).await?;
+            self.release_interrupt_holds(run_id, releases).await?;
             if to_state == RunState::Running {
                 self.wake_running_waiters(&run_id);
             }
@@ -63,7 +65,8 @@ impl RunEngine {
         let (run, released_choices) = written?;
         self.forget_ended_run(&run_id);
         self.wake_running_waiters(&run_id);
-        let released = self.release_interrupt_holds(run_id, released_choices).await;
+        releases.extend(released_choices);
+        let released = self.release_interrupt_holds(run_id, releases).await;
         let context = RunTerminalContext {
             run_id,
             session_id: run.session_id,

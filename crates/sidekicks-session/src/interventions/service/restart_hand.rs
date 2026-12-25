@@ -14,25 +14,52 @@ use sidekicks_contracts::run::intervention::{
     AgentRunInterveneRequest, InterruptInterventionRecord, InterventionInterruptRequest,
     InterventionType,
 };
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use crate::interventions::service::errors::InterventionError;
+use crate::interventions::interrupt_queue::{InterruptChoice, SendNowOrder};
+use crate::interventions::service::errors::{DispatchError, InterventionError};
 use crate::interventions::service::request::{interrupt_choice_of, person_request_of};
-use crate::interventions::service::{InterventionService, InterventionTarget};
+use crate::interventions::service::{Dispatched, InterventionService, InterventionTarget};
 use crate::interventions::store::UnresolvedInterventionState;
+use crate::interventions::unresolved::choice_of;
 use crate::run::restart::{PendingInterrupt, read_pending_interrupts};
 
 impl InterventionService {
-    /// Hands again, on the engine's interrupt hand carrying the caller's span, each interrupt
-    /// pending on `run_id`, a person's or a limit's, an undo's handed nothing, whose provider runs
-    /// its turn again after a restart; a failure is logged, and a row left pending, a hand the
-    /// daemon's stop cut among them, is settled by the run's end. Spawned, since the resume that
-    /// calls it holds the session while the run's end goes through the run queue.
-    pub fn hand_pending_interrupts_again(&self, run_id: RunId) {
+    /// Restore pending reservations on a kept turn before releasing the provider's events.
+    /// A read failure prevents release. Dispatch runs separately since the caller holds
+    /// the session and a run end needs the queue. A pending row the daemon's stop cuts
+    /// is settled by the run's end.
+    pub async fn hand_pending_interrupts_again(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<(), InterventionError> {
+        let pending = self.read_pending(run_id).await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // A kept turn can deliver a tool completion as soon as the caller releases
+        // buffered events. Restore its reservations before scheduling any driver call.
+        for row in &pending {
+            if let Some(choice) = choice_of(&row.record) {
+                self.queue.restore_interrupt_hold(
+                    session_id,
+                    run_id,
+                    row.intervention_id,
+                    choice,
+                    row.state == UnresolvedInterventionState::Accepted,
+                );
+            }
+        }
         let service = self.clone();
         self.engine.hand_interrupt(run_id, async move {
-            if let Err(error) = service.carry_out_pending_interrupts(run_id).await {
+            let result = service
+                .carry_out_pending_interrupts(session_id, run_id, pending)
+                .await;
+            if let Err(error) = result {
                 tracing::warn!(
                     run_id = %run_id,
                     error = &error as &(dyn Error + 'static),
@@ -41,6 +68,7 @@ impl InterventionService {
                 );
             }
         });
+        Ok(())
     }
 
     /// Carries out each interrupt pending on `run_id`, oldest first, each under the run's interrupt
@@ -50,23 +78,22 @@ impl InterventionService {
     /// Every row is tried, and the person's failures are returned together.
     pub(super) async fn carry_out_pending_interrupts(
         &self,
+        session_id: SessionId,
         run_id: RunId,
+        pending: Vec<PendingInterrupt>,
     ) -> Result<(), InterventionError> {
-        let pending = self.read_pending(run_id).await?;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let session_id = self.require_run(run_id).await?.session_id;
         let mut handed = Vec::new();
-        for intervention_id in pending.into_iter().map(|row| row.intervention_id) {
+        for initial in pending {
+            let intervention_id = initial.intervention_id;
             let _hold = self.interrupt_lock.acquire(run_id).await;
-            let still_pending = match self.read_pending(run_id).await {
-                Ok(rows) => rows,
-                Err(failure) => {
-                    handed.push(Err(failure));
-                    continue;
-                }
-            };
+            let still_pending =
+                match read_with_one_retry(|| self.read_pending(run_id), |_| true).await {
+                    Ok(rows) => rows,
+                    Err(failure) => {
+                        handed.push(Err(failure));
+                        continue;
+                    }
+                };
             let Some(PendingInterrupt {
                 intervention_id,
                 state,
@@ -78,6 +105,18 @@ impl InterventionService {
                 .into_iter()
                 .find(|row| row.intervention_id == intervention_id)
             else {
+                if choice_of(&initial.record).is_some() {
+                    handed.push(
+                        self.queue
+                            .release_interrupt(
+                                run_id,
+                                intervention_id,
+                                InterruptChoice::KEEP_WAITING,
+                            )
+                            .await
+                            .map_err(InterventionError::Queue),
+                    );
+                }
                 continue;
             };
             let target = InterventionTarget {
@@ -120,8 +159,8 @@ impl InterventionService {
         }
     }
 
-    // The interrupts pending on `run_id`, oldest first.
-    async fn read_pending(
+    /// The interrupts pending on `run_id`, oldest first.
+    pub(super) async fn read_pending(
         &self,
         run_id: RunId,
     ) -> Result<Vec<PendingInterrupt>, InterventionError> {
@@ -143,21 +182,60 @@ impl InterventionService {
     ) -> Result<(), InterventionError> {
         let choice = interrupt_choice_of(&interrupt);
         let request = AgentRunInterveneRequest::Interrupt(interrupt);
-        // The hold lived in memory and ended with the old process, so it is taken again before
-        // the row moves, as a live request takes it before its row.
-        self.queue
-            .hold_for_interrupt(target.target_run_id, target.intervention_id, choice)
-            .await
-            .map_err(InterventionError::Queue)?;
+        // The reservation blocks fresh hands. Wait out an older hand under the queue
+        // lock before carrying out the request, just as the live path does.
+        read_with_one_retry(
+            || {
+                self.queue
+                    .hold_for_interrupt(target.target_run_id, target.intervention_id, choice)
+            },
+            |_| true,
+        )
+        .await
+        .map_err(InterventionError::Queue)?;
+        // The run could have settled the row and released its old hold while this hand
+        // waited for the queue. A failed read proves nothing about the earlier
+        // dispatch, so the reservation remains for settlement at the turn's end.
+        if self.read_settled(target).await? {
+            return self
+                .queue
+                .release_interrupt(
+                    target.target_run_id,
+                    target.intervention_id,
+                    InterruptChoice::KEEP_WAITING,
+                )
+                .await
+                .map_err(InterventionError::Queue);
+        }
         let applied = match state {
             UnresolvedInterventionState::Requested => self.accept_and_apply(target, &request).await,
             UnresolvedInterventionState::Accepted => {
-                let dispatched = self.dispatch_once(target, &request).await;
+                let dispatched = match self.reserve_send_now(target, &request).await {
+                    Ok(SendNowOrder::Expired) => Dispatched::Answered(
+                        super::DispatchOutcome::Unapplied(super::Resolution::Expired),
+                    ),
+                    Ok(SendNowOrder::First) => self.dispatch_once(target, &request, false).await,
+                    Ok(SendNowOrder::Reorder) => self.dispatch_once(target, &request, true).await,
+                    Ok(SendNowOrder::Refused(error)) => {
+                        Dispatched::Threw(DispatchError::Refused(error))
+                    }
+                    // The old daemon may already have dispatched this acceptance.
+                    // A failed queue read cannot establish a provider rejection.
+                    Err(error) => return Err(InterventionError::Queue(error)),
+                };
                 self.settle_dispatched(target, &request, dispatched).await
             }
         };
         self.release_unless_settled(target, choice, applied)
             .await
             .map(drop)
+    }
+
+    /// A failed outcome read never authorizes a second dispatch or a release.
+    pub(super) async fn read_settled(
+        &self,
+        target: &InterventionTarget,
+    ) -> Result<bool, InterventionError> {
+        read_with_one_retry(|| self.is_settled_since(target), |_| true).await
     }
 }

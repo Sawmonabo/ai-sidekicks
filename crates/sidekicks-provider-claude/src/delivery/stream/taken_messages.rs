@@ -11,6 +11,7 @@ use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::ports::MessageReceipt;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use sidekicks_provider::run::delivery::InboundDelivery;
 
@@ -37,20 +38,42 @@ impl ClaudeDeliveryStream {
                 command_uuid,
                 state,
             }) => {
-                self.dependencies.hosted.forget(command_uuid);
-                session.unmark_now_steer(command_uuid);
-                let written_run_id = session
-                    .lock_prompts()
-                    .record_dropped(session.session_id, command_uuid);
-                // `refused` also names a peer message the receiver's policy declined.
-                if state == ClaudeCommandDrop::Refused
-                    && let Some(publisher) = self.dependencies.session_message_readings.port()
+                if self
+                    .dependencies
+                    .hosted
+                    .forget_for(session.session_id, command_uuid)
                 {
-                    publisher.publish(SessionMessageReading::Refused {
-                        message_id: command_uuid.to_owned(),
-                        reason: None,
-                        drop_reason: None,
-                    });
+                    if let Some(publisher) = self.dependencies.session_message_readings.port() {
+                        let message_id = command_uuid.to_owned();
+                        publisher.publish(if state == ClaudeCommandDrop::Refused {
+                            SessionMessageReading::Refused {
+                                message_id,
+                                reason: None,
+                                drop_reason: None,
+                            }
+                        } else {
+                            SessionMessageReading::NotDelivered { message_id }
+                        });
+                    }
+                    return;
+                }
+                session.unmark_now_steer(command_uuid);
+                let (message, written_run_id) = {
+                    let mut prompts = session.lock_prompts();
+                    let message = prompts.pending_message(session.session_id, command_uuid);
+                    let run = prompts.record_dropped(session.session_id, command_uuid);
+                    (message, run)
+                };
+                if let (Some(message), Some(listener)) =
+                    (message, self.dependencies.message_taken.port())
+                {
+                    let receipt = match state {
+                        ClaudeCommandDrop::Cancelled => MessageReceipt::Returned,
+                        ClaudeCommandDrop::Discarded | ClaudeCommandDrop::Refused => {
+                            MessageReceipt::Refused
+                        }
+                    };
+                    listener.message_receipt(session.session_id, message, receipt);
                 }
                 if let Some(run_id) = written_run_id {
                     self.release_carried_turn(session, run_id).await;
@@ -60,8 +83,8 @@ impl ClaudeDeliveryStream {
         }
     }
 
-    // Reports a message taken at the first sign of it, once, after landing it where this process
-    // wrote it; a message this process never recorded lands nothing.
+    // Only a prompt this session actually wrote can authorize a receipt.
+    // Enqueue it before any await and keep the reader free to settle choices.
     pub(super) async fn report_taken(&self, session: &ClaudeSessionStream, uuid: &str) {
         let lead = self
             .dependencies
@@ -74,13 +97,16 @@ impl ClaudeDeliveryStream {
         let Some(taken) = taken else {
             return;
         };
-        if taken.is_written
-            && let Ok(message_id) = QueueItemId::new(uuid)
-        {
-            self.land_taken(session, taken.run_id, uuid, message_id)
-                .await;
+        let Some(message) = taken.message else { return };
+        if let Some(listener) = self.dependencies.message_taken.port() {
+            listener.message_receipt(
+                session.session_id,
+                message,
+                MessageReceipt::Taken(taken.run_id),
+            );
         }
-        (self.dependencies.message_taken)(session.session_id, uuid, taken.run_id);
+        self.land_taken(session, taken.run_id, uuid, message.item_id)
+            .await;
     }
 
     // Lands, ahead of the frame being read, the messages a continued turn took over from the time

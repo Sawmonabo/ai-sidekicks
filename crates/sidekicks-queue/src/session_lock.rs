@@ -3,11 +3,14 @@
 //! that no interrupt holds any more; one that fails again is written to the service log and stays
 //! for the next hold or the daemon's next start.
 
-use std::sync::{OnceLock, Weak};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, Weak};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::watch;
 
 use crate::error::QueueError;
 
@@ -26,6 +29,8 @@ pub(crate) trait UnreleasedInterrupts: Send + Sync {
 /// The queue's per-session lock, never the session append lock: a withdraw waits under it.
 pub(crate) struct QueueSessionLock {
     lock: KeyedLock<SessionId>,
+    // Openings that cannot pass an earlier choice wait for a successful hold.
+    deferred: Mutex<HashMap<SessionId, watch::Sender<()>>>,
     // The run queue, which settles the unsettled releases; handed over once it is built.
     unreleased: OnceLock<Weak<dyn UnreleasedInterrupts>>,
 }
@@ -35,6 +40,7 @@ impl QueueSessionLock {
     pub(crate) fn new() -> Self {
         Self {
             lock: KeyedLock::new(),
+            deferred: Mutex::default(),
             unreleased: OnceLock::new(),
         }
     }
@@ -45,6 +51,19 @@ impl QueueSessionLock {
         self.unreleased
             .set(unreleased)
             .expect("the run queue hands itself over once, at its construction");
+    }
+
+    /// Follow the next successful settlement under the lock that saw the failure.
+    pub(crate) fn next_settlement(&self, hold: &KeyHold<'_, SessionId>) -> watch::Receiver<()> {
+        lock(&self.deferred)
+            .entry(*hold.key())
+            .or_insert_with(|| watch::Sender::new(()))
+            .subscribe()
+    }
+
+    /// Release blocked openings when delivery stops. Their rows stay queued.
+    pub(crate) fn close(&self) {
+        lock(&self.deferred).clear();
     }
 
     /// Waits for `session_id` behind every caller that asked first and answers the hold once the
@@ -63,6 +82,16 @@ impl QueueSessionLock {
         hold
     }
 
+    /// Starting or moving a turn requires the priority and return choices to be settled first.
+    pub(crate) async fn hold_checked(
+        &self,
+        session_id: SessionId,
+    ) -> Result<KeyHold<'_, SessionId>, QueueError> {
+        let (hold, settled) = self.hold_settled(session_id).await;
+        settled?;
+        Ok(hold)
+    }
+
     /// [`QueueSessionLock::hold_session`], answering how the settle of the unsettled releases went
     /// beside the hold.
     pub(crate) async fn hold_settled(
@@ -74,6 +103,9 @@ impl QueueSessionLock {
             return (hold, Ok(()));
         };
         let settled = unreleased.settle_unreleased(&hold).await;
+        if settled.is_ok() {
+            lock(&self.deferred).remove(&session_id);
+        }
         (hold, settled)
     }
 }

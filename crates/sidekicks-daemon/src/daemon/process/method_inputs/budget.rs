@@ -30,7 +30,7 @@ pub(super) fn register(
     database: &DatabaseFile,
     configuration: &ConfigurationStore,
     session: &SessionServices,
-) -> Result<(), MethodInputsError> {
+) -> Result<Arc<LimitChanges>, MethodInputsError> {
     let budget = Arc::new(BudgetAccountant::new(
         Arc::clone(&database.pool),
         configuration.follow(),
@@ -49,6 +49,6 @@ pub(super) fn register(
         Arc::clone(&session.appender),
         &database.followers,
     );
-    crate::ipc::handlers::session::limits::register(builder, limits)?;
-    Ok(())
+    crate::ipc::handlers::session::limits::register(builder, Arc::clone(&limits))?;
+    Ok(limits)
 }

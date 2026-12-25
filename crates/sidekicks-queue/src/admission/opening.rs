@@ -214,12 +214,13 @@ impl QueueAdmission {
     pub(super) async fn hold_session_for_opening(
         &self,
         session_id: SessionId,
-    ) -> KeyHold<'_, SessionId> {
+        run_id: RunId,
+    ) -> Result<KeyHold<'_, SessionId>, QueueError> {
         #[cfg(test)]
         self.head_read_pause.pass().await;
         self.deps
             .delivery
-            .hold_session_with_lead_free(&self.deps.session_lock, session_id)
+            .hold_session_with_lead_free(&self.deps.session_lock, session_id, Some(run_id))
             .await
     }
 
@@ -280,6 +281,16 @@ impl QueueAdmission {
             .lock()
             .reserved_by_run
             .insert(run_id, item_id);
+    }
+
+    /// The opening to release if the deferred resume fails before taking it.
+    pub(crate) fn reserved_opening(&self, run_id: RunId) -> Option<QueueItemId> {
+        self.deps
+            .openings
+            .lock()
+            .reserved_by_run
+            .get(&run_id)
+            .copied()
     }
 
     /// Marks the held compaction `item` as running, so no hand, removal, reorder or edit takes it,

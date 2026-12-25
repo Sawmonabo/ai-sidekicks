@@ -3,25 +3,19 @@
 //! chain holds a job. A job's failure is logged, since no caller waits for it, and the drain goes
 //! on.
 
-use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
+use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{
-    QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
-};
-use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::ports::{
-    MessageGivenBackListener, MessageRefusedListener, MessageTakenListener,
-};
-use sidekicks_provider::driver::run_control::RunToolBoundary;
+use sidekicks_provider::driver::run_control::SteerRank;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemOutcome, QueueItemRecord, RecordedQueueItemState,
 };
@@ -29,14 +23,16 @@ use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
 use crate::delivery::run_end::failed_delivery_outcome;
-use crate::delivery::state::{DeliveryState, HandRoute, LeadHoldId};
+use crate::delivery::state::{DeliveryState, HandReply, LeadHoldId, PendingReceipt};
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
-use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, steer_of};
+use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, accepts_steer, steer_of};
 
 /// One session's jobs in push order, and the run a `Hand` or `ToolBoundary` job is inside its
 /// driver call for.
 pub(super) struct SessionChain {
     jobs: VecDeque<ChainJob>,
+    // A callback for the same hand and transfer cannot change its first result.
+    pending: HashSet<(QueueItemId, Option<u64>, Option<RunId>)>,
     in_flight: watch::Sender<Option<RunId>>,
 }
 
@@ -45,6 +41,8 @@ pub(super) enum ChainJob {
     /// Steers each message, in order, into a run whose provider takes them at once, or, for its
     /// next turn, during its turn.
     Hand {
+        /// The first hand number of the consecutive batch.
+        first: u64,
         /// The run.
         run_id: RunId,
         /// The run's driver, resolved at the hand.
@@ -57,6 +55,8 @@ pub(super) enum ChainJob {
     },
     /// Steers every message at once, in order, at a tool boundary of the run's turn.
     ToolBoundary {
+        /// The first hand number of the consecutive batch.
+        first: u64,
         /// The run.
         run_id: RunId,
         /// The run's driver, resolved at the boundary.
@@ -66,24 +66,16 @@ pub(super) enum ChainJob {
     },
     /// Takes messages back from their provider ahead of a change to them.
     Withdraw(WithdrawJob),
-    /// Settles a message the provider recorded as taken by `run_id`.
-    MessageTaken {
+    /// A callback belongs only to the hand present when the provider reported it.
+    Reply {
         /// The message.
         item_id: QueueItemId,
-        /// The run whose turn took it.
-        run_id: RunId,
-    },
-    /// Settles a handed message the provider refused after the hand.
-    Refused {
-        /// The message.
-        item_id: QueueItemId,
-        /// Why it was not delivered.
-        reason: QueueItemNotDeliveredReason,
-    },
-    /// Gives back a handed message the provider let go unsent, so it waits again.
-    GivenBack {
-        /// The message.
-        item_id: QueueItemId,
+        /// The original hand, or none for a possible late admission.
+        expected: Option<u64>,
+        /// What the provider reported.
+        reply: HandReply,
+        /// An echo must match the physical write even after the hand has gone.
+        provider_id: Option<QueueItemId>,
     },
     /// Settles a withdraw the provider answered past the deadline; boxed, since the message it
     /// carries outweighs every other job.
@@ -102,20 +94,27 @@ impl QueueDelivery {
     /// Pushes `job` onto the chain of `session_id` in `state`, the caller's own hold on the
     /// delivery's mutex, and starts the chain's drain when it had none.
     pub(super) fn push_job(&self, state: &mut DeliveryState, session_id: SessionId, job: ChainJob) {
-        match state.chains.entry(session_id) {
-            Entry::Occupied(mut chain) => chain.get_mut().jobs.push_back(job),
+        let chain = match state.chains.entry(session_id) {
+            Entry::Occupied(chain) => chain.into_mut(),
             Entry::Vacant(vacant) => {
-                vacant.insert(SessionChain {
-                    jobs: VecDeque::from([job]),
-                    in_flight: watch::Sender::new(None),
-                });
                 let delivery = self.clone();
                 self.shared.tasks.spawn(
                     async move { delivery.drain(session_id).await }
                         .instrument(tracing::Span::current()),
                 );
+                vacant.insert(SessionChain {
+                    jobs: VecDeque::new(),
+                    pending: HashSet::new(),
+                    in_flight: watch::Sender::new(None),
+                })
             }
+        };
+        if let Some(key) = job.reply_key()
+            && !chain.pending.insert(key)
+        {
+            return;
         }
+        chain.jobs.push_back(job);
     }
 
     /// Pushes `job` onto the chain of `session_id` as [`QueueDelivery::push_job`] does, taking the
@@ -131,10 +130,13 @@ impl QueueDelivery {
         loop {
             let job = {
                 let mut state = self.lock_state();
-                let job = state
-                    .chains
-                    .get_mut(&session_id)
-                    .and_then(|chain| chain.jobs.pop_front());
+                let job = state.chains.get_mut(&session_id).and_then(|chain| {
+                    let job = chain.jobs.pop_front()?;
+                    if let Some(key) = job.reply_key() {
+                        chain.pending.remove(&key);
+                    }
+                    Some(job)
+                });
                 if job.is_none() {
                     state.chains.remove(&session_id);
                 }
@@ -150,37 +152,48 @@ impl QueueDelivery {
     async fn run_job(&self, session_id: SessionId, job: ChainJob) {
         match job {
             ChainJob::Hand {
+                first,
                 run_id,
                 driver,
                 items,
                 behind_hold,
             } => {
-                for hand in items {
+                for (number, hand) in (first..).zip(items) {
                     let item_id = hand.item.id;
                     let handed = self
-                        .hand(session_id, run_id, driver.as_ref(), hand, behind_hold)
+                        .hand(
+                            session_id,
+                            run_id,
+                            driver.as_ref(),
+                            hand,
+                            number,
+                            behind_hold,
+                        )
                         .await;
                     log_job_failure(session_id, item_id, handed);
                 }
             }
             ChainJob::ToolBoundary {
+                first,
                 run_id,
                 driver,
                 items,
             } => {
-                self.steer_at_boundary(session_id, run_id, driver.as_ref(), items)
+                self.steer_at_boundary(session_id, run_id, driver.as_ref(), items, first)
                     .await;
             }
             ChainJob::Withdraw(job) => self.withdraw_all(session_id, job).await,
-            ChainJob::MessageTaken { item_id, run_id } => {
-                let settled = self.settle_taken(session_id, item_id, run_id).await;
+            ChainJob::Reply {
+                item_id,
+                expected,
+                reply,
+                provider_id,
+            } => {
+                let settled = self
+                    .settle_reply(session_id, item_id, reply, expected, provider_id)
+                    .await;
                 log_job_failure(session_id, item_id, settled);
             }
-            ChainJob::Refused { item_id, reason } => {
-                let settled = self.settle_refused(item_id, reason).await;
-                log_job_failure(session_id, item_id, settled);
-            }
-            ChainJob::GivenBack { item_id } => self.settle_given_back(session_id, item_id),
             ChainJob::LateWithdraw(late) => {
                 let item_id = late.item.id;
                 let settled = self.settle_late_withdraw(session_id, *late).await;
@@ -191,6 +204,28 @@ impl QueueDelivery {
                 if go.send(()).is_ok() {
                     done.await.unwrap_or(());
                 }
+            }
+        }
+    }
+
+    // A message can spend time behind another provider call after the queue
+    // chose it. Never issue it while the accountant holds the session.
+    async fn spend_allows_hand(&self, session_id: SessionId) -> bool {
+        match self
+            .shared
+            .deps
+            .continuation
+            .spend_allows_hand(session_id)
+            .await
+        {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                tracing::error!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the spend hold could not be read before handing waiting messages"
+                );
+                false
             }
         }
     }
@@ -206,27 +241,43 @@ impl QueueDelivery {
         run_id: RunId,
         driver: &dyn ProviderDriver,
         hand: LeadHand,
+        number: u64,
         behind_hold: Option<LeadHoldId>,
     ) -> Result<(), DeliveryError> {
-        let LeadHand { item, payload } = hand;
+        let LeadHand { item, mut payload } = hand;
         let run = match self.read_run(run_id).await {
             Ok(Some(run)) => run,
             // A run gone with its session takes nothing.
             Ok(None) => {
-                self.forget_hand(item.id);
+                self.lock_state().drop_unsent(item.id, number);
                 return Ok(());
             }
             Err(error) => {
-                self.forget_hand(item.id);
+                self.lock_state().drop_unsent(item.id, number);
                 return Err(error);
             }
         };
+        let allowed = run.session_id == session_id && self.spend_allows_hand(session_id).await;
         {
             let mut state = self.lock_state();
-            if state.is_hand_stopped_by_interrupt(run_id, payload.rank)
+            // A normal interrupt may have arrived after these jobs joined the chain.
+            // Keep the original order when the provider now takes them for after the turn.
+            if state.interrupt_holds.contains_key(&run_id)
+                && state.hand_rank(run.state, run_id, driver.message_handing())
+                    == Some(SteerRank::AfterTurn)
+            {
+                payload.rank = SteerRank::AfterTurn;
+            }
+            if !allowed
+                || state.awaits_priority(run_id)
+                || (behind_hold.is_none() && !accepts_steer(run.state))
+                || state.is_hand_stopped_by_interrupt(run_id, payload.rank)
                 || (item.goes_to_lead() && state.is_lead_held_beyond(session_id, behind_hold))
             {
-                state.forget_hand(&item.id);
+                state.drop_unsent(item.id, number);
+                return Ok(());
+            }
+            if !state.dispatch_hand(item.id, number) {
                 return Ok(());
             }
             chain_of(&state, session_id).mark_in_flight(Some(run_id));
@@ -244,7 +295,7 @@ impl QueueDelivery {
                 Ok(())
             }
             Err(error) => {
-                self.settle_failed_hand(session_id, &item, run_id, error)
+                self.settle_failed_hand(session_id, &item, run_id, number, error)
                     .await
             }
         }
@@ -262,13 +313,14 @@ impl QueueDelivery {
         run_id: RunId,
         driver: &dyn ProviderDriver,
         hands: Vec<LeadHand>,
+        first: u64,
     ) {
         let run = match self.read_run(run_id).await {
             Ok(Some(run)) => run,
             // Nothing was sent, so the messages wait for the run's next hand.
             read => {
-                for hand in &hands {
-                    self.forget_hand(hand.item.id);
+                for (number, hand) in (first..).zip(&hands) {
+                    self.lock_state().drop_unsent(hand.item.id, number);
                 }
                 if let Err(error) = read {
                     tracing::error!(
@@ -281,33 +333,40 @@ impl QueueDelivery {
                 return;
             }
         };
+        let allowed = run.session_id == session_id && self.spend_allows_hand(session_id).await;
         let (items, payloads): (Vec<_>, Vec<_>) = {
             let mut state = self.lock_state();
             let is_lead_held = state.lead_holds.contains_key(&session_id);
-            let (stopped, sent): (Vec<_>, Vec<_>) = hands.into_iter().partition(|hand| {
-                (is_lead_held && hand.item.goes_to_lead())
+            let mut sent = Vec::new();
+            for (number, hand) in (first..).zip(hands) {
+                if !allowed
+                    || state.awaits_priority(run_id)
+                    || (is_lead_held && hand.item.goes_to_lead())
+                    || !accepts_steer(run.state)
                     || state.is_hand_stopped_by_interrupt(run_id, hand.payload.rank)
-            });
-            for hand in &stopped {
-                state.forget_hand(&hand.item.id);
+                {
+                    state.drop_unsent(hand.item.id, number);
+                } else if state.dispatch_hand(hand.item.id, number) {
+                    sent.push((number, hand));
+                }
             }
             if sent.is_empty() {
                 return;
             }
             chain_of(&state, session_id).mark_in_flight(Some(run_id));
             sent.into_iter()
-                .map(|hand| (hand.item, hand.payload))
+                .map(|(number, hand)| ((number, hand.item), hand.payload))
                 .unzip()
         };
-        let answers = join_all(items.iter().zip(payloads).map(|(item, payload)| {
+        let answers = join_all(items.iter().zip(payloads).map(|((_, item), payload)| {
             driver.apply_intervention(steer_of(item.id, payload, run_id, run.version))
         }))
         .await;
         chain_of(&self.lock_state(), session_id).mark_in_flight(None);
-        for (item, answer) in items.iter().zip(answers) {
+        for ((number, item), answer) in items.iter().zip(answers) {
             if let Err(error) = answer {
                 let settled = self
-                    .settle_failed_hand(session_id, item, run_id, error)
+                    .settle_failed_hand(session_id, item, run_id, *number, error)
                     .await;
                 log_job_failure(session_id, item.id, settled);
             }
@@ -324,8 +383,16 @@ impl QueueDelivery {
         session_id: SessionId,
         item: &QueueItemRecord,
         run_id: RunId,
+        number: u64,
         error: DriverError,
     ) -> Result<(), DeliveryError> {
+        if self
+            .lock_state()
+            .hand_of(&item.id)
+            .is_none_or(|hand| hand.hand_number != number)
+        {
+            return Ok(());
+        }
         if matches!(error, DriverError::SteerTurnEnded(_)) {
             self.forget_hand(item.id);
             return Ok(());
@@ -345,156 +412,250 @@ impl QueueDelivery {
             error = &error as &(dyn Error + 'static),
             "a queued message could not be handed to its run"
         );
-        let outcome =
-            failed_delivery_outcome(item, &error, QueueItemDeliveryFailureCause::HandFailed);
-        let recorded = self.record_failed_while_live(item, run_id, outcome).await;
-        self.forget_hand(item.id);
-        recorded
-    }
-
-    async fn record_failed_while_live(
-        &self,
-        item: &QueueItemRecord,
-        run_id: RunId,
-        outcome: QueueItemOutcome,
-    ) -> Result<(), DeliveryError> {
-        match self.read_run(run_id).await? {
-            Some(run) if !run.state.is_terminal() => self.record_failed(item, outcome).await,
-            Some(_) | None => Ok(()),
-        }
-    }
-
-    // A handed message the provider refused: still waiting, it reads not delivered for `reason`;
-    // the hand goes once the write lands or fails, so no hand in between sends it again.
-    async fn settle_refused(
-        &self,
-        item_id: QueueItemId,
-        reason: QueueItemNotDeliveredReason,
-    ) -> Result<(), DeliveryError> {
-        if self.lock_state().hand_of(&item_id).is_none() {
+        if matches!(error, DriverError::Unanswered(_)) {
+            // The provider may still take it. Leave its hand for the late receipt
+            // or the final provider record, including when this turn has ended.
+            self.lock_state()
+                .keep_unanswered(item.id, item.sent_now_id.is_some());
             return Ok(());
         }
-        let recorded = match self.read_item(item_id).await? {
-            Some(item) if item.state == RecordedQueueItemState::Queued => self
-                .shared
-                .deps
-                .recorder
-                .record_outcome(
-                    &item,
-                    QueueItemOutcome::NotDelivered { reason },
-                    &WireInstant::now(),
-                )
-                .await
-                .map_err(DeliveryError::from),
-            Some(_) | None => Ok(()),
-        };
-        self.forget_hand(item_id);
-        recorded
+        let outcome =
+            failed_delivery_outcome(item, &error, QueueItemDeliveryFailureCause::HandFailed);
+        if !matches!(outcome, QueueItemOutcome::HandedBack { .. })
+            && !matches!(error, DriverError::Refused(_))
+        {
+            match self.read_run(run_id).await {
+                Ok(run) if run.as_ref().is_none_or(|run| run.state.is_terminal()) => {
+                    self.forget_hand(item.id);
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.lock_state()
+                        .report(item.id, HandReply::Refused(outcome));
+                    self.shared
+                        .deps
+                        .continuation
+                        .continue_interrupted_run(session_id, run_id);
+                    return Err(error);
+                }
+            }
+        }
+        self.settle_reply(
+            session_id,
+            item.id,
+            HandReply::Refused(outcome),
+            Some(number),
+            None,
+        )
+        .await
     }
 
-    // A handed message the provider let go unsent: its hand goes, so it waits again, and its run
-    // is handed its waiting messages again from a task of its own under the session lock, which a
-    // job on the chain never takes. That hand serves a provider that takes messages at once; one
-    // that takes them at a tool boundary, or a run that takes no message now, a pausing one among
-    // them, is handed nothing, so the message waits for the run's next boundary or its continue.
-    fn settle_given_back(&self, session_id: SessionId, item_id: QueueItemId) {
-        let Some(run_id) = self
-            .lock_state()
-            .hand_of(&item_id)
-            .map(|handed| handed.run_id)
-        else {
-            return;
+    /// Settle replies on the session chain in provider order. A transient
+    /// owner read or admission failure keeps this exact hand for retry.
+    pub(super) async fn settle_reply(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+        reply: HandReply,
+        expected_hand: Option<u64>,
+        provider_id: Option<QueueItemId>,
+    ) -> Result<(), DeliveryError> {
+        let original = {
+            let mut state = self.lock_state();
+            if let Some(hand) = state.hand_of(&item_id) {
+                if hand.session_id != session_id
+                    || expected_hand != Some(hand.hand_number)
+                    || hand.is_confirmed()
+                {
+                    return Ok(());
+                }
+                let original = hand.run_id;
+                state.report(item_id, reply);
+                Some(original)
+            } else if let HandReply::Taken(run_id) = reply {
+                state
+                    .late
+                    .entry((session_id, item_id))
+                    .or_default()
+                    .queue((run_id, provider_id));
+                None
+            } else {
+                return Ok(());
+            }
         };
-        self.give_back(&[item_id]);
+        let Some(original) = original else {
+            return self.record_late(session_id, item_id).await;
+        };
+        let result = self.record_reply(session_id, item_id).await;
+        if !matches!(result, Ok(false)) {
+            self.shared
+                .deps
+                .continuation
+                .continue_interrupted_run(session_id, original);
+        }
+        result.map(drop)
+    }
+
+    /// A late receipt can arrive after the provider's hand has gone. Retry any
+    /// failed read or admission at the next queue hold, still on this session's chain.
+    pub(crate) async fn retry_late(&self, session_id: SessionId) {
+        let items: Vec<_> = self
+            .lock_state()
+            .late
+            .keys()
+            .filter_map(|&(session, item)| (session == session_id).then_some(item))
+            .collect();
+        if !items.is_empty() {
+            self.run_between_hands(session_id, async {
+                for item in items {
+                    let result = self.record_late(session_id, item).await;
+                    log_job_failure(session_id, item, result);
+                }
+            })
+            .await;
+        }
+    }
+
+    // No live hand vouches for the sender. Neither the item nor the reported run
+    // can enter shared lifecycle work before both are proven to belong to this session.
+    async fn record_late(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> Result<(), DeliveryError> {
+        let key = (session_id, item_id);
+        loop {
+            let next = self
+                .lock_state()
+                .late
+                .get(&key)
+                .and_then(|pending| pending.front());
+            let Some((run_id, provider_id)) = next else {
+                return Ok(());
+            };
+            if let Some(item) = self.read_item(item_id).await?
+                && item.session_id == session_id
+                && self
+                    .matches_dispatch(session_id, item_id, provider_id)
+                    .await?
+                && !self.is_handed(&item_id)
+                && self
+                    .read_run(run_id)
+                    .await?
+                    .is_some_and(|run| run.session_id == session_id)
+            {
+                let was_failed = matches!(item.state, RecordedQueueItemState::NotDelivered { .. });
+                self.admit_undelivered(item, run_id).await?;
+                if was_failed {
+                    self.shared
+                        .deps
+                        .continuation
+                        .continue_interrupted_run(session_id, run_id);
+                }
+                self.lock_state().late.remove(&key);
+                return Ok(());
+            }
+            let mut state = self.lock_state();
+            if let Some(pending) = state.late.get_mut(&key) {
+                pending.advance();
+                if pending.front().is_none() {
+                    state.late.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Retry only recorded callbacks. The first one with a valid owner wins.
+    /// Rejecting all transfers leaves the original hand exactly as it was.
+    pub(super) async fn record_reply(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> Result<bool, DeliveryError> {
+        let (original, reply) = loop {
+            let (number, run_id) = {
+                let state = self.lock_state();
+                let Some(hand) = state.hand_of(&item_id) else {
+                    return Ok(false);
+                };
+                if hand.session_id != session_id {
+                    return Ok(false);
+                }
+                match &hand.receipt {
+                    Some(PendingReceipt::Checking { runs, .. }) => {
+                        let Some(id) = runs.front() else {
+                            return Ok(false);
+                        };
+                        (hand.hand_number, id)
+                    }
+                    Some(PendingReceipt::Confirmed(reply)) => break (hand.run_id, reply.clone()),
+                    Some(PendingReceipt::Unanswered) | None => {
+                        return Ok(false);
+                    }
+                }
+            };
+            let valid = self
+                .read_run(run_id)
+                .await?
+                .is_some_and(|run| run.session_id == session_id);
+            self.lock_state()
+                .resolve_transfer(item_id, number, run_id, valid);
+        };
+        match reply {
+            HandReply::Taken(run_id) => self.admit_taken(item_id, run_id).await?,
+            HandReply::Refused(outcome) => self.record_refusal(item_id, outcome).await?,
+            HandReply::GivenBack => {
+                self.lock_state().forget_hand(&item_id);
+                self.hand_followers(session_id, original);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A failed write keeps the exact refusal for a later attempt.
+    async fn record_refusal(
+        &self,
+        item_id: QueueItemId,
+        outcome: QueueItemOutcome,
+    ) -> Result<(), DeliveryError> {
+        match self.read_item(item_id).await? {
+            Some(item) if item.state == RecordedQueueItemState::Queued => {
+                self.record_failed(&item, outcome).await
+            }
+            Some(_) | None => Ok(()),
+        }?;
+        self.forget_hand(item_id);
+        Ok(())
+    }
+
+    /// A give-back or a settled priority write may have freed waiting messages.
+    pub(super) fn hand_followers(&self, session_id: SessionId, run_id: RunId) {
         let delivery = self.clone();
         self.shared.tasks.spawn(
             async move {
-                let hold = delivery
-                    .shared
-                    .deps
-                    .session_lock
-                    .hold_session(session_id)
-                    .await;
-                if let Err(error) = delivery.hand_waiting(&hold, run_id).await {
+                let handed = async {
+                    let hold = delivery
+                        .shared
+                        .deps
+                        .session_lock
+                        .hold_checked(session_id)
+                        .await?;
+                    delivery.hand_waiting(&hold, run_id).await?;
+                    Ok::<_, crate::error::QueueError>(())
+                }
+                .await;
+                if let Err(error) = handed {
                     tracing::error!(
                         session_id = %session_id,
                         run_id = %run_id,
                         error = &error as &(dyn Error + 'static),
-                        "the messages waiting after a give-back could not be handed"
+                        "the messages waiting after a provider reply could not be handed"
                     );
                 }
             }
             .instrument(tracing::Span::current()),
         );
-    }
-
-    // A message the provider recorded as taken by `run_id`. One the driver handed is admitted
-    // while it waits, else, reading not delivered, admitted late; its interrupted run is then
-    // continued, as the provider keeps no turn for it. One a resume kept is admitted, its resume
-    // having delivered it after all. One not handed that reads not delivered in this session is
-    // admitted late.
-    async fn settle_taken(
-        &self,
-        session_id: SessionId,
-        item_id: QueueItemId,
-        run_id: RunId,
-    ) -> Result<(), DeliveryError> {
-        let item = self.read_item(item_id).await?;
-        let handed = self.lock_state().hand_of(&item_id).copied();
-        match handed {
-            Some(handed) => match handed.route {
-                HandRoute::Driver(_) => {
-                    match item {
-                        Some(item) if item.state == RecordedQueueItemState::Queued => {
-                            self.record_admission(&item, run_id).await?;
-                        }
-                        Some(_) | None => {
-                            self.forget_hand(item_id);
-                            self.admit_undelivered(item_id, run_id).await?;
-                        }
-                    }
-                    self.continue_if_interrupted(session_id, handed.run_id)
-                        .await
-                }
-                HandRoute::Continue { is_kept: true, .. }
-                | HandRoute::Continue {
-                    waits_for_hook: true,
-                    ..
-                } => match item {
-                    Some(item) if item.state == RecordedQueueItemState::Queued => {
-                        self.record_admission(&item, run_id).await
-                    }
-                    Some(_) | None => {
-                        self.forget_hand(item_id);
-                        Ok(())
-                    }
-                },
-                HandRoute::Continue { is_kept: false, .. } => Ok(()),
-            },
-            None => match item {
-                Some(item) if item.session_id == session_id => {
-                    self.admit_undelivered(item_id, run_id).await
-                }
-                Some(_) | None => Ok(()),
-            },
-        }
-    }
-
-    /// Continues the interrupted run `run_id`, the provider keeping no message for it. Fails when
-    /// the run's read fails.
-    pub(super) async fn continue_if_interrupted(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-    ) -> Result<(), DeliveryError> {
-        let run = self.read_run(run_id).await?;
-        if run.is_some_and(|run| run.state == RunState::Interrupted) {
-            self.shared
-                .deps
-                .continuation
-                .continue_interrupted_run(session_id, run_id);
-        }
-        Ok(())
     }
 
     /// Admits a message that reads not delivered into `run_id`, unless something moved it
@@ -504,11 +665,12 @@ impl QueueDelivery {
     /// when a read or the admission's write fails.
     pub(super) async fn admit_undelivered(
         &self,
-        item_id: QueueItemId,
+        item: QueueItemRecord,
         run_id: RunId,
     ) -> Result<(), DeliveryError> {
-        let left = match self.read_item(item_id).await? {
-            Some(item) if matches!(item.state, RecordedQueueItemState::NotDelivered { .. }) => {
+        let item_id = item.id;
+        let left = match item.state {
+            RecordedQueueItemState::NotDelivered { .. } => {
                 let admitted = self
                     .shared
                     .deps
@@ -533,8 +695,7 @@ impl QueueDelivery {
                     Some(_) | None => return Err(error.into()),
                 }
             }
-            Some(item) => item,
-            None => return Ok(()),
+            _ => item,
         };
         match (&left.state, &left.body) {
             (RecordedQueueItemState::Superseded, _) => {
@@ -568,6 +729,27 @@ impl QueueDelivery {
     }
 }
 
+impl ChainJob {
+    // Direct give-back and refusal both end the same hand. A receipt can
+    // name a different run, so each distinct owner must be checked in order.
+    fn reply_key(&self) -> Option<(QueueItemId, Option<u64>, Option<RunId>)> {
+        let Self::Reply {
+            item_id,
+            expected,
+            reply,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let transfer = match reply {
+            HandReply::Taken(id) => Some(*id),
+            HandReply::GivenBack | HandReply::Refused(_) => None,
+        };
+        Some((*item_id, *expected, transfer))
+    }
+}
+
 impl SessionChain {
     /// Follows the run a `Hand` or `ToolBoundary` job is inside its driver call for; the follow
     /// closes once the chain ends, when nothing is in flight.
@@ -577,68 +759,6 @@ impl SessionChain {
 
     fn mark_in_flight(&self, run_id: Option<RunId>) {
         self.in_flight.send_modify(|in_flight| *in_flight = run_id);
-    }
-}
-
-/// Settles a message the provider recorded as taken by `run_id`, on the session's chain:
-/// `message_id` is the provider's own, and one that is no queue item id is dropped.
-impl MessageTakenListener for QueueDelivery {
-    fn on_tool_boundary(&self, boundary: RunToolBoundary) {
-        let delivery = self.clone();
-        self.shared.tasks.spawn(
-            async move {
-                let RunToolBoundary { session_id, run_id } = boundary;
-                if let Err(error) = delivery.hand_waiting_messages(boundary).await {
-                    tracing::error!(
-                        %session_id,
-                        %run_id,
-                        error = &error as &(dyn Error + 'static),
-                        "the messages waiting for a tool boundary could not be handed"
-                    );
-                }
-            }
-            .instrument(tracing::Span::current()),
-        );
-    }
-
-    fn message_taken(&self, session_id: SessionId, message_id: &str, run_id: RunId) {
-        let Ok(item_id) = QueueItemId::new(message_id) else {
-            return;
-        };
-        self.push(session_id, ChainJob::MessageTaken { item_id, run_id });
-    }
-}
-
-/// Settles a message the daemon handed `session_id`'s provider and the provider then refused, on
-/// the session's chain: it reads not delivered for `reason` and its hand is let go, so a retry
-/// sends it again. `message_id` is the provider's own; one that is no queue item id, or names a
-/// message not handed, is dropped.
-impl MessageRefusedListener for QueueDelivery {
-    fn message_refused(
-        &self,
-        session_id: SessionId,
-        message_id: &str,
-        reason: QueueItemNotDeliveredReason,
-    ) {
-        let Ok(item_id) = QueueItemId::new(message_id) else {
-            return;
-        };
-        self.push(session_id, ChainJob::Refused { item_id, reason });
-    }
-}
-
-/// Gives back a message the daemon handed `session_id`'s provider and the provider then let go
-/// unsent, on the session's chain: its hand is forgotten, so it waits again, and its run is handed
-/// its waiting messages again, which a provider that takes messages at once takes now; one that
-/// takes them at a tool boundary has the message wait for its run's next boundary or its continue.
-/// `message_id` is the provider's own; one that is no queue item id, or names a message not
-/// handed, is dropped.
-impl MessageGivenBackListener for QueueDelivery {
-    fn message_given_back(&self, session_id: SessionId, message_id: &str) {
-        let Ok(item_id) = QueueItemId::new(message_id) else {
-            return;
-        };
-        self.push(session_id, ChainJob::GivenBack { item_id });
     }
 }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde_json::json;
 use sidekicks_contracts::event::session::SessionEventReadError;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -89,6 +90,9 @@ pub enum QueueError {
     /// of it, which only a drain that panicked does.
     #[error("the session's drain ended before it answered")]
     DrainEnded,
+    /// The original order must stand until the provider's receipt or the interrupt settles.
+    #[error("the queue is still settling run {0}")]
+    SettlementPending(RunId),
     /// The queue stopped before a driver's call it was asked to run.
     #[error("the run queue has stopped")]
     Stopped,
@@ -154,6 +158,7 @@ impl From<QueueError> for HandlerError {
             | QueueError::Switch(_)
             | QueueError::Gate(_)
             | QueueError::DrainEnded
+            | QueueError::SettlementPending(_)
             | QueueError::Stopped
             | QueueError::Port(_)
             | QueueError::Summaries(_)

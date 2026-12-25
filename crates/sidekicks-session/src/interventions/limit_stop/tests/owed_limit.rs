@@ -204,6 +204,7 @@ impl ContinuedMessages for NoWaitingMessages {
         &self,
         _hold: &KeyHold<'_, SessionId>,
         _run_id: RunId,
+        _run_version: i64,
         _handing: MessageHanding,
     ) -> BoxFuture<'_, Result<ContinuedRead, ContinuedMessagesError>> {
         async { Ok(ContinuedRead::Messages(Vec::new())) }.boxed()
@@ -231,7 +232,7 @@ impl ContinuedMessages for NoWaitingMessages {
         Vec::new()
     }
 
-    fn kept_unheld(&self, _hold: &KeyHold<'_, SessionId>, _run_id: RunId) -> Vec<QueueItemId> {
+    fn kept_writes(&self, _hold: &KeyHold<'_, SessionId>, _run_id: RunId) -> Vec<Vec<QueueItemId>> {
         Vec::new()
     }
 

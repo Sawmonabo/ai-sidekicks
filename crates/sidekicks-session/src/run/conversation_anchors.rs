@@ -1,10 +1,10 @@
 //! The session's anchors a record compare reads on the daemon's side: each turn's opening by its
-//! queued message id and each step by the provider's id of it, oldest first, every turn an
+//! provider message id and each step by the provider's id of it, oldest first, every turn an
 //! accepted rollback superseded left out.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -25,6 +25,7 @@ use sidekicks_store::events::session::read::{
     SessionEventFilter, SessionEventReads, SessionLogReadError,
 };
 
+use crate::checkpoints::store::kept::read_provider_message_id;
 use crate::service::NO_LIMIT;
 use crate::transcript::turn_attribution::{
     RunTurnReads, SessionTurnAttribution, TurnAttributionError,
@@ -187,10 +188,19 @@ pub fn read_conversation_anchors(
             sequence,
         });
     }
-    snapshot.commit()?;
     // A message a run took but no turn has started on yet still opens the turn the provider is to
     // run next.
     anchors.extend(openings.into_waiting());
+    // Attribute events by queue id first. The provider's record names the
+    // physical write, including copied prompts and withdrawn, re-handed items.
+    for anchor in &mut anchors {
+        if let RecordAnchor::TurnOpening(item) = &mut anchor.anchor {
+            *item = read_provider_message_id(reader, *item)
+                .optional()?
+                .unwrap_or(*item);
+        }
+    }
+    snapshot.commit()?;
     // Openings join when their turn starts, so the list is put back in log order.
     anchors.sort_by_key(|anchor| anchor.sequence);
     Ok(anchors)

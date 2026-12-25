@@ -129,7 +129,7 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
     reader
         .execute(
             "INSERT INTO send_now_requests (target_run_id, client_idempotency_key, queue_item_id,
-               intervention_id, created_at) VALUES (?1, ?2, ?2, ?2, ?3)",
+               intervention_id, is_expired, created_at) VALUES (?1, ?2, ?2, ?2, 0, ?3)",
             params![
                 lead_run_id.text().as_str(),
                 mint_uuid_v7().to_string(),

@@ -25,7 +25,7 @@
 //! before the next page it would fold; what it had yet to rebuild stays listed for the next start's
 //! pass, and a step that fails once the stop came is never read as a failed store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -53,7 +53,7 @@ use sidekicks_mcp::client::dispatch::restart_sweep::{McpRestartSweep, McpRestart
 use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::driver::session_control::KeptTurnsEnding;
 use sidekicks_queue::provider_session::ProviderSessions;
-use sidekicks_session::interventions::store::read_pending_retries;
+use sidekicks_session::interventions::store::{InterruptedRequest, read_interrupted_requests};
 use sidekicks_session::interventions::unresolved::read_ended_runs_with_unresolved;
 use sidekicks_session::questions::service::{QuestionError, QuestionsService};
 use sidekicks_session::run::held_tool_calls::{
@@ -213,6 +213,7 @@ enum PassFailure {
 }
 
 // The sessions the pass works on, as its listing found them.
+#[derive(Default)]
 struct PassListing {
     // The sessions whose projections the log has moved past.
     stale: Vec<SessionId>,
@@ -220,6 +221,9 @@ struct PassListing {
     current: BTreeSet<SessionId>,
     // Of those, the ones with a run still live past its queue, which refuse calls until settled.
     current_listed: BTreeSet<SessionId>,
+    // Exact rows at the startup barrier. A session without a live run can accept calls
+    // before we reach it, and those new requests belong to the new daemon.
+    interrupted: BTreeMap<SessionId, Vec<InterruptedRequest>>,
     // Every open session the log shows holding a call moved to the background with no close.
     holding_tool_calls: BTreeSet<SessionId>,
     // Every closed one, whose close a restart cut short before its calls settled.
@@ -369,8 +373,12 @@ impl StartupRecovery {
         let mut stopped = Vec::new();
         for &session_id in &settled {
             let is_under_stop = is_named(&session_id);
+            let requests = listing
+                .interrupted
+                .get(&session_id)
+                .map_or(&[][..], Vec::as_slice);
             let ending = self
-                .settle_session(session_id, is_under_stop, tally, stop)
+                .settle_session(session_id, is_under_stop, Some(requests), tally, stop)
                 .await?;
             if is_under_stop {
                 stopped.push((session_id, ending));
@@ -396,7 +404,7 @@ impl StartupRecovery {
             }
             let is_under_stop = is_named(&session_id);
             let ending = self
-                .settle_session(session_id, is_under_stop, tally, stop)
+                .settle_session(session_id, is_under_stop, None, tally, stop)
                 .await?;
             if is_under_stop {
                 stopped.push((session_id, ending));
@@ -490,7 +498,7 @@ impl StartupRecovery {
             .projection_rebuild
             .list_sessions_to_rebuild()
             .await?;
-        let ((mut current, mut current_listed), holding) = self
+        let (mut listing, holding) = self
             .deps
             .reads
             .read(ReadLength::Short, |reader| {
@@ -501,8 +509,8 @@ impl StartupRecovery {
             })
             .await?;
         for session_id in stale.iter().chain([&*DAEMON_SCOPE_SENTINEL_SESSION_ID]) {
-            current.remove(session_id);
-            current_listed.remove(session_id);
+            listing.current.remove(session_id);
+            listing.current_listed.remove(session_id);
         }
         let (closed, open): (Vec<_>, Vec<_>) = holding
             .into_iter()
@@ -514,13 +522,10 @@ impl StartupRecovery {
                 .map(|holding| holding.session_id)
                 .collect()
         };
-        Ok(PassListing {
-            stale,
-            current,
-            current_listed,
-            holding_tool_calls: session_ids(open),
-            closed_holding_tool_calls: session_ids(closed),
-        })
+        listing.stale = stale;
+        listing.holding_tool_calls = session_ids(open);
+        listing.closed_holding_tool_calls = session_ids(closed);
+        Ok(listing)
     }
 
     // Drops `session_id`'s name from the stop intent, then lets the session take calls, once
@@ -738,9 +743,7 @@ fn count_failures_since_success(reader: &Connection) -> rusqlite::Result<u64> {
 }
 
 // Every session any leftover read names, and of those the ones with a run live past its queue.
-fn read_sessions_with_leftovers(
-    reader: &Connection,
-) -> rusqlite::Result<(BTreeSet<SessionId>, BTreeSet<SessionId>)> {
+fn read_sessions_with_leftovers(reader: &Connection) -> rusqlite::Result<PassListing> {
     let runs = RunStateReader::new(reader);
     let live_runs = runs.list_live_runs(None)?;
     let listed: BTreeSet<SessionId> = live_runs
@@ -752,11 +755,14 @@ fn read_sessions_with_leftovers(
         .iter()
         .map(|live_run| live_run.run.session_id)
         .collect();
-    sessions.extend(
-        read_pending_retries(reader, None)?
-            .into_iter()
-            .map(|retry| retry.session_id),
-    );
+    let mut interrupted: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for request in read_interrupted_requests(reader, None)? {
+        sessions.insert(request.session_id);
+        interrupted
+            .entry(request.session_id)
+            .or_default()
+            .push(request);
+    }
     let ended_runs = [
         runs.list_ended_runs_with_open_turns(None)?,
         read_ended_runs_with_unresolved(reader, None)?,
@@ -770,7 +776,12 @@ fn read_sessions_with_leftovers(
             .into_iter()
             .map(|plan| plan.session_id),
     );
-    Ok((sessions, listed))
+    Ok(PassListing {
+        current: sessions,
+        current_listed: listed,
+        interrupted,
+        ..PassListing::default()
+    })
 }
 
 // A rebuild's count of the events it read, as the tally adds it.

@@ -73,22 +73,22 @@ impl ClaudeDeliveryStream {
                 return;
             }
         }
-        let (opening_uuid, is_daemons_opening, awaited_members) = {
+        let (opening_uuid, opening, is_daemons_opening, awaited_members) = {
             let mut prompts = session.lock_prompts();
-            let opening_uuid = prompts.take_turn_opening(session.session_id);
+            let (opening_uuid, opening) = match prompts.take_turn_opening(session.session_id) {
+                Some((uuid, item)) => (Some(uuid), item),
+                None => (None, None),
+            };
             let is_daemons_opening = opening_uuid
                 .as_deref()
                 .is_some_and(|uuid| prompts.take_daemon_opening(session.session_id, uuid));
             let awaited_members: Vec<QueueItemId> = prompts
                 .untaken_for(session.session_id, lead.run_id)
                 .filter(|uuid| Some(*uuid) != opening_uuid.as_deref())
-                .filter_map(|uuid| QueueItemId::new(uuid).ok())
+                .filter_map(|uuid| prompts.item_id(session.session_id, uuid))
                 .collect();
-            (opening_uuid, is_daemons_opening, awaited_members)
+            (opening_uuid, opening, is_daemons_opening, awaited_members)
         };
-        let opening = opening_uuid
-            .as_deref()
-            .and_then(|uuid| QueueItemId::new(uuid).ok());
         let turn_id = opening_uuid
             .clone()
             .and_then(|uuid| ProviderTurnId::new(uuid).ok());

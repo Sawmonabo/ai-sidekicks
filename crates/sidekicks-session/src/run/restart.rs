@@ -20,19 +20,14 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::orchestration::InterruptReason;
 use sidekicks_contracts::run::control::StopTrigger;
-use sidekicks_contracts::run::events::{
-    AgentInterventionAppliedPayload, AgentInterventionAppliedState, InterventionActor,
-    InterventionDeviceActor, TurnEndCause,
-};
+use sidekicks_contracts::run::events::{InterventionActor, InterventionDeviceActor, TurnEndCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
     InterruptInterventionRecord, InterventionId, InterventionState, InterventionType, RunLimit,
 };
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
@@ -40,18 +35,16 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
-use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
 use crate::interventions::store::{
-    InterventionTransition, UnresolvedInterventionState, move_intervention_statement, stored_actor,
-    unresolved_state_of,
+    UNACCEPTED_QUEUE_CHANGE_SQL, UnresolvedInterventionState, stored_actor, unresolved_state_of,
 };
+use crate::interventions::unresolved::is_person_stop;
 use crate::queue_store::{QueueItemReader, SELECT_WAITING_FOR_RUN_SQL};
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::turns::guards::TURN_END_TYPES_SQL;
 use crate::run::provider_choice::run_end::read_waiting_refusal;
 use crate::run::read::{LiveRun, read_helper_lead};
-use crate::run::state_change::RunWriteCompanions;
 
 static SELECT_PENDING_INTERRUPTS_SQL: LazyLock<String> =
     LazyLock::new(|| pending_interrupts_sql("@run_id"));
@@ -223,12 +216,12 @@ pub struct ResumedRunFinalized {
 }
 
 /// Holds when a stop of the run the SQL expression `run_id` names (a parameter or a column of an
-/// outer query) settles it, as [`read_has_own_stop`] reads its stops: an interrupt with no outcome
-/// yet, or a limit it still owes.
+/// outer query) settles it, as [`read_has_own_stop`] reads its stops.
 pub(crate) fn run_has_own_stop_sql(run_id: &str) -> String {
     format!(
-        "(EXISTS ({}) OR EXISTS ({}))",
+        "(EXISTS (SELECT 1 FROM ({}) AS interventions WHERE NOT {}) OR EXISTS ({}))",
         pending_interrupts_sql(run_id),
+        *UNACCEPTED_QUEUE_CHANGE_SQL,
         owed_limit_sql(run_id)
     )
 }
@@ -365,10 +358,7 @@ pub(crate) fn settlement_by_stops(
     if owed_limit == Some(RunLimit::TokenLimit) {
         return Some(limit_settlement(RunLimit::TokenLimit));
     }
-    if pending_interrupts
-        .iter()
-        .any(|pending| matches!(pending.record, InterruptInterventionRecord::Person(_)))
-    {
+    if pending_interrupts.iter().any(is_person_stop) {
         // The person's interrupt stays theirs: the run carries no trigger of the daemon's.
         return Some(RestartSettlement::Interrupted { trigger: None });
     }
@@ -653,42 +643,6 @@ pub(crate) fn no_waiting_item_statement(run_id: &RunId) -> WriteStatement {
         )]),
         expected_row_count: Some(0),
     }
-}
-
-/// Every pending interrupt of `run_id` in `session_id` moved to `applied`, each with its event,
-/// for the write that ends the run. Fails when an event breaks a check of its type.
-pub(crate) fn applied_pending_interrupts_of(
-    run_id: RunId,
-    session_id: SessionId,
-    pending_interrupts: &[PendingInterrupt],
-) -> Result<RunWriteCompanions, SessionEventDraftError> {
-    let mut companions = RunWriteCompanions::default();
-    for pending_interrupt in pending_interrupts {
-        companions
-            .settled_interventions
-            .push(pending_interrupt.intervention_id);
-        companions.statements.push(move_intervention_statement(
-            &pending_interrupt.intervention_id,
-            &InterventionTransition::Apply {
-                from: pending_interrupt.state,
-            },
-        ));
-        let applied = AgentInterventionAppliedPayload {
-            session_id,
-            intervention_id: pending_interrupt.intervention_id,
-            target_run_id: run_id,
-            intervention_type: InterventionType::Interrupt,
-            state: AgentInterventionAppliedState::Value,
-            actor: pending_interrupt.actor.clone(),
-        };
-        companions
-            .preceding_events
-            .push(SessionEventDraft::of_session(
-                session_id,
-                &SessionEvent::AgentInterventionApplied(applied),
-            )?);
-    }
-    Ok(companions)
 }
 
 // The interrupts with no outcome yet of the run the SQL expression `run_id` names (a parameter or

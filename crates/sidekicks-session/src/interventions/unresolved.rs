@@ -1,6 +1,7 @@
 //! The interventions on a run with no outcome yet, and the settle the run's end, or a turn of it
 //! that ends without being interrupted, gives them in that same write. At the run's end a left
-//! interrupt is applied when the run ended `interrupted` and expires at any other end, and a left
+//! stop is fulfilled by an interruption or a final stop. A queue change needs an accepted
+//! message and an interrupted run. Other interrupts expire, and a left
 //! retry expires; a turn that ends any other way than interrupted shows an interrupt left
 //! `accepted` did not take, so it expires. A person's interrupt the settle reaches lets go the run
 //! queue's hold with their choice for the waiting messages when it applied, and with the messages
@@ -27,10 +28,12 @@ use crate::interventions::interrupt_queue::InterruptChoice;
 use crate::interventions::service::InterventionTarget;
 use crate::interventions::service::reached_state::{ReachedState, draft};
 use crate::interventions::store::{
-    InterventionTransition, UnresolvedInterventionState, move_intervention_statement, stored_actor,
-    unresolved_state_of,
+    InterventionTransition, UnresolvedInterventionState, move_intervention_statement,
+    record_unreleased_statement, stored_actor, unresolved_state_of,
 };
 use crate::run::read::{SessionRun, session_run_of_row};
+use crate::run::restart::PendingInterrupt;
+use crate::run::state_change::RunWriteCompanions;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
 // The run's interventions with no outcome yet, with its session, oldest first.
@@ -143,6 +146,48 @@ pub fn read_ended_runs_with_unresolved(
     SELECT_ENDED_RUNS_WITH_UNRESOLVED_SQL.query(reader, session_id, session_run_of_row)
 }
 
+/// A plain stop is a stop from its first write. A queue change needs the
+/// acceptance that validated the person's target and version.
+pub(crate) fn is_person_stop(row: &PendingInterrupt) -> bool {
+    choice_of(&row.record).is_some_and(|choice| authorizes_stop(row.state, choice))
+}
+
+fn authorizes_stop(state: UnresolvedInterventionState, choice: InterruptChoice) -> bool {
+    !choice.changes_queue() || state == UnresolvedInterventionState::Accepted
+}
+
+/// A process exit or restart has already read the stops that decide the run's
+/// outcome. Settle that exact set before the writer's guard against newer stops.
+pub(crate) fn settle_pending_interrupts(
+    run_id: RunId,
+    session_id: SessionId,
+    state: RunState,
+    pending: &[PendingInterrupt],
+) -> Result<RunWriteCompanions, SessionEventDraftError> {
+    let unresolved: Vec<_> = pending
+        .iter()
+        .map(|row| UnresolvedIntervention {
+            target: InterventionTarget {
+                session_id,
+                intervention_id: row.intervention_id,
+                target_run_id: run_id,
+                intervention_type: InterventionType::Interrupt,
+                actor: row.actor.clone(),
+            },
+            state: row.state,
+            choice: choice_of(&row.record),
+        })
+        .collect();
+    let settled = settle_unresolved(&unresolved, UnresolvedSettleMoment::RunEnded(state), &[])?;
+    Ok(RunWriteCompanions {
+        statements: settled.statements,
+        preceding_events: settled.events,
+        settled_interventions: pending.iter().map(|row| row.intervention_id).collect(),
+        interrupt_releases: settled.released_choices,
+        ..RunWriteCompanions::default()
+    })
+}
+
 /// The settle `moment` gives `unresolved`, less each row `settled_by_writer` names, which the
 /// write's own statements move. Fails when an event breaks a check of its type.
 pub(crate) fn settle_unresolved(
@@ -164,7 +209,19 @@ pub(crate) fn settle_unresolved(
         }
         let is_applied = match (moment, row.target.intervention_type) {
             (UnresolvedSettleMoment::RunEnded(end), InterventionType::Interrupt) => {
-                end == RunState::Interrupted
+                // A concurrent interrupt can end a run before Send now even reached
+                // acceptance. The interrupted state alone cannot confirm that choice.
+                match end {
+                    RunState::Interrupted => row
+                        .choice
+                        .is_none_or(|choice| authorizes_stop(from, choice)),
+                    // A final stop also fulfils a pending ordinary stop or limit,
+                    // but cannot deliver the selected message ahead of the rest.
+                    RunState::Stopped => row.choice.is_none_or(|choice| {
+                        choice.deliver_first.is_none() && authorizes_stop(from, choice)
+                    }),
+                    _ => false,
+                }
             }
             (UnresolvedSettleMoment::RunEnded(_), InterventionType::FasterModelRetry)
             | (UnresolvedSettleMoment::TurnEndedUninterrupted, InterventionType::Interrupt) => {
@@ -196,11 +253,16 @@ pub(crate) fn settle_unresolved(
             let released = if is_applied {
                 choice
             } else {
-                InterruptChoice {
-                    pending: InterruptPendingChoice::KeepWaiting,
-                    deliver_first: None,
-                }
+                InterruptChoice::KEEP_WAITING
             };
+            // An end can commit while no in-memory holder exists after restart. Keep the
+            // choice in the same write until the session lock has delivered it.
+            if released.changes_queue() {
+                settle.statements.push(record_unreleased_statement(
+                    &row.target.intervention_id,
+                    released,
+                ));
+            }
             settle
                 .released_choices
                 .push((row.target.intervention_id, released));
@@ -209,9 +271,8 @@ pub(crate) fn settle_unresolved(
     Ok(settle)
 }
 
-// A person's choice for the waiting messages as their interrupt's record stores it; `None` for
-// the daemon's own, at a limit and for an undo, which holds no queue.
-fn choice_of(record: &InterruptInterventionRecord) -> Option<InterruptChoice> {
+/// A person's choice for the waiting messages. Neither a limit nor an undo holds the queue.
+pub(super) fn choice_of(record: &InterruptInterventionRecord) -> Option<InterruptChoice> {
     match record {
         InterruptInterventionRecord::Person(PersonInterruptRecord::NextTurn {
             deliver_first,

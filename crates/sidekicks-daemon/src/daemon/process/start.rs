@@ -842,6 +842,11 @@ impl DaemonProcess {
                 "a session's waiting runs could not be recovered, so they wait for its next send"
             );
         }
+        inputs
+            .limits
+            .recover()
+            .await
+            .map_err(|error| DaemonStartError::QueueRecovery(Box::new(error)))?;
         session_messages
             .recover()
             .await

@@ -217,10 +217,9 @@ impl From<RunPauseError> for HandlerError {
     }
 }
 
-// Why a resume's driver call did not go: an undo or a compaction holds the run's session's lead,
-// the run as the engine read it answering the call, or the resume failed.
+// A held run answers with its current state without a driver call.
 enum ResumeHalt {
-    LeadHeld(RunRead),
+    Held(RunRead),
     Failed(RunPauseError),
 }
 
@@ -343,9 +342,8 @@ impl RunPauseControl {
     /// A lead whose session's opening was deferred because a run beneath it waits on the person
     /// calls no driver either: its waiting messages are kept and it moves to `running`, its
     /// continue carrying them going with the person's answer that frees the session.
-    /// While an undo or a compaction holds the session's lead the driver is not asked and nothing
-    /// moves: the answer is the run as read, `paused` or `pausing`, and the run resumes at the
-    /// hold's release.
+    /// During an interrupt the pause stays in place. An undo or compaction that holds
+    /// the lead also answers `paused` or `pausing` and resumes at the hold's release.
     /// A resume the driver refuses moves nothing, gives the
     /// messages back and fails with [`RunPauseError::Driver`], as does one whose answer never
     /// came, which keeps the messages for the provider's own word to settle. A move refused once
@@ -404,11 +402,11 @@ impl RunPauseControl {
                     if opening == SessionOpening::Deferred && (!is_helper || is_continuation_owed) {
                         let hold = continued.hold_session(session_id).await;
                         let read = continued
-                            .read(&hold, run_id, driver.message_handing())
+                            .read(&hold, run_id, run.version, driver.message_handing())
                             .await
                             .map_err(RunPauseError::WaitingMessagesUnread)?;
-                        if let ContinuedRead::LeadHeld = read {
-                            return Err(ResumeHalt::LeadHeld(run));
+                        if let ContinuedRead::Held = read {
+                            return Err(ResumeHalt::Held(run));
                         }
                         continued.keep(&hold, run_id);
                         if is_helper {
@@ -421,15 +419,14 @@ impl RunPauseControl {
                     let read = {
                         let hold = continued.hold_session(session_id).await;
                         continued
-                            .read(&hold, run_id, driver.message_handing())
+                            .read(&hold, run_id, run.version, driver.message_handing())
                             .await
                             .map_err(RunPauseError::WaitingMessagesUnread)?
                     };
-                    // A hold on the session's lead: the run resumes at its release, so the driver
-                    // is not asked and nothing is written.
+                    // A held queue cannot authorize a bare resume.
                     let messages = match read {
                         ContinuedRead::Messages(messages) => messages,
-                        ContinuedRead::LeadHeld => return Err(ResumeHalt::LeadHeld(run)),
+                        ContinuedRead::Held => return Err(ResumeHalt::Held(run)),
                     };
                     let params = ResumeRunParams {
                         session_id,
@@ -462,7 +459,7 @@ impl RunPauseControl {
             Ok(running) => running,
             Err(RunResumeError::Unstarted(refused)) => return Err(refused.into()),
             Err(RunResumeError::Driver(ResumeHalt::Failed(failure))) => return Err(failure),
-            Err(RunResumeError::Driver(ResumeHalt::LeadHeld(run))) => {
+            Err(RunResumeError::Driver(ResumeHalt::Held(run))) => {
                 return Ok(run_control_response(run_id, &run));
             }
             Err(RunResumeError::Change(change)) => {
@@ -525,7 +522,12 @@ impl RunPauseControl {
     ) -> RunPauseError {
         let state = match read_run_through::<RunPauseError>(&self.pool, run_id).await {
             Ok(run) => run.map(|run| run.state),
-            Err(read) => return not_settled(failure, Box::new(read)),
+            Err(read) => {
+                // The driver accepted this resume. Preserve its messages for
+                // reconciliation even if both the change and its reread failed.
+                continued.keep(hold, run_id);
+                return not_settled(failure, Box::new(read));
+            }
         };
         if state == Some(RunState::Interrupted) {
             return match continued.admit(hold, run_id).await {
@@ -589,35 +591,53 @@ impl RunPauseControl {
         run_id: RunId,
         continued: &dyn ContinuedMessages,
     ) -> Result<(), RunPauseError> {
-        let message_ids = continued.kept_unheld(hold, run_id);
-        if message_ids.is_empty() {
+        let writes = continued.kept_writes(hold, run_id);
+        if writes.is_empty() {
             return Ok(());
         }
         let (run, bound) = self.read_run(run_id).await?;
+        if run.session_id != *hold.key() {
+            return Err(RunRefusal::NotFound { run_id }.into());
+        }
         if !run.state.is_terminal() {
             return Ok(());
         }
         let driver = resolve_live_run_driver(&self.providers, run_id, bound)?;
-        let found = driver
-            .find_taken_messages(FindTakenMessagesParams {
-                session_id: run.session_id,
-                run_id,
-                message_ids: message_ids.clone(),
-            })
-            .await;
-        match found {
-            Ok(TakenMessages { taken }) => continued
-                .settle_kept(hold, run_id, &message_ids, &taken)
-                .await
-                .map_err(RunPauseError::KeptNotSettled),
-            Err(unanswered @ DriverError::Unanswered(_)) => {
-                Err(RunPauseError::RecordUnanswered(unanswered))
+        let mut first_error = None;
+        for message_ids in writes {
+            let found = driver
+                .find_taken_messages(FindTakenMessagesParams {
+                    session_id: run.session_id,
+                    run_id,
+                    message_ids: message_ids.clone(),
+                })
+                .await;
+            let settled = match found {
+                Ok(TakenMessages { taken }) => continued
+                    .settle_kept(hold, run_id, &message_ids, &taken)
+                    .await
+                    .map_err(RunPauseError::KeptNotSettled),
+                Err(unanswered @ DriverError::Unanswered(_)) => {
+                    Err(RunPauseError::RecordUnanswered(unanswered))
+                }
+                Err(driver) => Err(RunPauseError::RecordUnreadable {
+                    driver,
+                    give_back: continued.fail_kept(hold, run_id, &message_ids).await.err(),
+                }),
+            };
+            if let Err(error) = settled {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                } else {
+                    tracing::error!(
+                        %run_id,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "another provider receipt could not be settled"
+                    );
+                }
             }
-            Err(driver) => Err(RunPauseError::RecordUnreadable {
-                driver,
-                give_back: continued.fail_kept(hold, run_id, &message_ids).await.err(),
-            }),
         }
+        first_error.map_or(Ok(()), Err)
     }
 
     // The run and the provider it runs on, in one read; an unknown run is refused.

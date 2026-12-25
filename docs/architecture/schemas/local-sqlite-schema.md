@@ -261,6 +261,7 @@ CREATE TABLE queue_items (
                                               -- Spec-003). Every drain-selection field is its own
                                               -- column (state, target_run_id, session_id,
                                               -- child_handle, position).
+  provider_message_id TEXT,                   -- physical id copied on a fork or reserved before a provider write, otherwise use id
   target_run_id   TEXT,                       -- the run a user message is delivered into; NULL on an
                                               -- orchestration-authored item, which is admitted as a new run
   device_id       TEXT,                       -- the device a person's message came from (the machine's own
@@ -269,15 +270,15 @@ CREATE TABLE queue_items (
                                               -- item, the system's own (Queue And Intervention Model)
   child_handle    TEXT,                       -- the child whose queue holds the item, the handle the queue
                                               -- verbs name it by; NULL on the lead's queue
-  position        INTEGER NOT NULL CHECK(position >= 0),  -- the item's place in its queue's order, lowest
-                                              -- first: send order until agent.queueItem.reorder replaces it, and an
-                                              -- edit takes the place of the item it supersedes
+  -- The insert returns the assigned position. Edits keep the prior item's place.
+  position        INTEGER NOT NULL CHECK(position BETWEEN 0 AND 9007199254740991),
   client_idempotency_key TEXT,                -- the send's own key, so a retried send returns the saved item;
                                               -- NULL on an orchestration-authored item
   send_now_id     TEXT,                       -- the mark of the `Send now` in force that handed the item ahead
                                               -- of what its provider held: the id its answer carries; NULL on
                                               -- every other item, and once a later order moves the item off
                                               -- first place
+  continue_at_version INTEGER,               -- explicit continue for this interrupted run version
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   CHECK((state = 'notDelivered') = (not_delivered_reason IS NOT NULL)),  -- a notDelivered item always says why
@@ -290,15 +291,28 @@ CREATE TABLE queue_items (
 CREATE INDEX idx_queue_items_session_state ON queue_items(session_id, state);
 CREATE INDEX idx_queue_items_target_run ON queue_items(target_run_id) WHERE target_run_id IS NOT NULL;
 
+-- Each press or raise waits for the receipts of its own interrupted or stopped turn.
+-- The end event identifies one release. A new message uses its own client key.
+-- After cancellation clears a step grant, another explicit press can release the same end.
+CREATE TABLE queue_limit_releases (
+  end_event_id TEXT PRIMARY KEY,
+  session_id   TEXT NOT NULL,
+  device_id    TEXT NOT NULL,
+  child_handle TEXT,
+  consumed     INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1)) -- a replay never issues it again
+) STRICT;
+CREATE INDEX idx_queue_limit_releases_session ON queue_limit_releases(session_id);
+
 -- Owner: Plan-002
--- Each key a person's `Send now` spent on a run, with the message it handed and the id its first
--- answer carried, kept for the run's life whatever later becomes of the message's mark, so a
--- retried `Send now` answers what the first did (Spec-003 §Design Decisions).
+-- The item and first answer for each priority request, including expired requests.
+-- A retry keeps that answer even if the item or its priority mark has since gone.
 CREATE TABLE send_now_requests (
   target_run_id          TEXT NOT NULL,       -- the run the `Send now` was sent on
   client_idempotency_key TEXT NOT NULL,       -- the requester's own key
-  queue_item_id          TEXT NOT NULL,       -- the message it handed
+  queue_item_id          TEXT NOT NULL,       -- the selected item
   intervention_id        TEXT NOT NULL,       -- the id its first answer carried
+  reason                 TEXT,                -- same key requires the same reason
+  is_expired             INTEGER NOT NULL CHECK(is_expired IN (0, 1)),
   created_at             TEXT NOT NULL,
   PRIMARY KEY (target_run_id, client_idempotency_key)  -- one record per key on a run
 ) STRICT, WITHOUT ROWID;

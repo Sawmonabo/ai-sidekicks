@@ -15,7 +15,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemNotDeliveredReason;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -81,14 +81,62 @@ pub trait BindingReportListener: Send + Sync {
 /// The daemon's registration for live binding observations.
 pub type BindingReports = Arc<PortRegistration<Arc<dyn BindingReportListener>>>;
 
+/// The queue item and the id on this particular write to the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageDispatch {
+    /// Stable across a withdrawal and another hand of the same item.
+    pub item_id: QueueItemId,
+    /// The id the provider echoes and stores in its conversation.
+    pub provider_id: QueueItemId,
+}
+
+/// What the driver knows about one physical dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageReceipt {
+    /// A command started on this run, possibly in a later turn.
+    Taken(RunId),
+    /// The process refused or discarded a message before taking it.
+    Refused,
+    /// The process canceled the message or the driver never wrote it.
+    Returned,
+    /// A deferred write may have reached the provider. Keep its hand for the actual receipt.
+    Unanswered {
+        /// A priority message may still take the first place.
+        priority: bool,
+    },
+}
+
 /// The run queue's intake of a message the provider took into a run's turn.
 pub trait MessageTakenListener: Send + Sync {
     /// The provider reached a step at which the queue may hand over waiting messages.
     fn on_tool_boundary(&self, boundary: RunToolBoundary);
 
-    /// The provider took the message `message_id`, which the queue handed it, into `run_id`'s turn
-    /// on `session_id`.
+    /// A registered steer or hook took its own message on this session and run.
+    /// Called during dispatch, so it never waits for the queue to make progress.
     fn message_taken(&self, session_id: SessionId, message_id: &str, run_id: RunId);
+
+    /// Reserve the id for a new write before exposing it to a process that echoes ids.
+    fn prepare_message(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> BoxFuture<'_, Result<MessageDispatch, DriverError>>;
+
+    /// Read the last write of each item, in order, without reserving another.
+    fn written_messages(
+        &self,
+        session_id: SessionId,
+        items: Vec<QueueItemId>,
+    ) -> BoxFuture<'_, Result<Vec<MessageDispatch>, DriverError>>;
+
+    /// The result of a deferred write or its first echo. The reader must remain free to
+    /// settle a provider request that the session's queue is waiting for.
+    fn message_receipt(
+        &self,
+        session_id: SessionId,
+        message: MessageDispatch,
+        receipt: MessageReceipt,
+    );
 }
 
 /// The run queue's intake of a message the provider refused after the queue handed it.

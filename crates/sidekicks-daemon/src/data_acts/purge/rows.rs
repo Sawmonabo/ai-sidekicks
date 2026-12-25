@@ -365,12 +365,13 @@ const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
 // The deletes after the group the session leaves empty, which is found through the session's
 // workspaces: every row naming a workspace goes before the workspace. A hand-off row goes with its
 // fresh session; one naming the session as its planning session is the fresh session's and stays.
-const DELETES_BEFORE_WORKTREES: [&str; 7] = [
+const DELETES_BEFORE_WORKTREES: [&str; 8] = [
     "DELETE FROM session_create_requests WHERE session_id = @sessionId",
     "DELETE FROM session_hand_offs WHERE session_id = @sessionId",
     "DELETE FROM session_convert_requests WHERE session_id = @sessionId",
     "DELETE FROM session_convert_files WHERE session_id = @sessionId",
     "DELETE FROM queue_items WHERE session_id = @sessionId",
+    "DELETE FROM queue_limit_releases WHERE session_id = @sessionId",
     "DELETE FROM run_execution_contexts WHERE session_id = @sessionId
        OR workspace_id IN (SELECT id FROM workspaces WHERE session_id = @sessionId)",
     "DELETE FROM branch_contexts WHERE workspace_id IN

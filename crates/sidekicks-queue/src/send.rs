@@ -32,6 +32,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_session::changes::refuse_unchangeable_session;
+use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
@@ -55,7 +56,6 @@ use crate::refusals::{
     RetryItemKind, UnreturnedReason, change_refused, left_queue_refusal, queue_item_not_found,
     retry_extras_refusal, unreturned_refusal,
 };
-use crate::run_lifecycle::ContinueCause;
 use crate::run_lifecycle::QueueRunLifecycle;
 
 mod item;
@@ -162,6 +162,14 @@ pub(crate) struct QueueSendsDeps {
     pub(crate) attachments: Arc<dyn AttachmentResolver>,
 }
 
+/// A send acting on a prior delivery or a particular interrupted turn.
+pub(crate) enum SendTarget {
+    /// Retry a not-delivered message.
+    Retry(Box<QueueItemRecord>),
+    /// Continue an interruption whose trigger and version have already been checked.
+    Limit(LimitRelease),
+}
+
 /// Writes a person's sends, edits and retries; the caller holds the queue's session lock.
 pub(crate) struct QueueSends {
     deps: QueueSendsDeps,
@@ -191,7 +199,7 @@ impl QueueSends {
     /// or as the opening of the next one; a review, a compaction or a plan message waits for the
     /// same run, behind its turn or the messages its continue opens with, or opens the next one,
     /// a review going to the delivery, which may hand it behind the live run's turn.
-    /// `retries` names a not-delivered message it sends again, which reads superseded in the same
+    /// A retry names a not-delivered message it sends again, which reads superseded in the same
     /// write. Called under `hold`; refuses a session closed or being purged, a retry whose message
     /// left meanwhile, a key spent meanwhile answers the item it saved, and a lead run that changed
     /// under every attempt refuses `agent.queueItem.runChanged`.
@@ -199,21 +207,32 @@ impl QueueSends {
         &self,
         hold: &KeyHold<'_, SessionId>,
         item: QueueSendItem,
-        retries: Option<QueueItemRecord>,
+        target: Option<SendTarget>,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
+        let (retries, limit) = match target {
+            Some(SendTarget::Retry(item)) => (Some(*item), None),
+            Some(SendTarget::Limit(release)) => (None, Some(release)),
+            None => (None, None),
+        };
         let waits_behind_turn = match &item {
             QueueSendItem::Message { .. } => false,
             QueueSendItem::Review { .. }
             | QueueSendItem::Compaction { .. }
             | QueueSendItem::PlanMessage { .. } => true,
         };
-        let is_compaction = matches!(item, QueueSendItem::Compaction { .. });
         let is_review = matches!(item, QueueSendItem::Review { .. });
         let attachments = self.read_attachments(session_id, &item).await?;
         let mut attempt = 1;
         loop {
             let (live_run_id, interrupted_run_id) = self.read_lead_runs(session_id).await?;
+            if let Some(release) = &limit
+                && release.handle.is_none()
+                && (live_run_id.is_some()
+                    || interrupted_run_id != (!release.is_stopped).then_some(release.run_id))
+            {
+                return Err(run_changed(session_id).into());
+            }
             let (run_id, route) = match (live_run_id, interrupted_run_id) {
                 (Some(run_id), _) => (run_id, SendRoute::LiveRun),
                 (None, Some(run_id)) => (run_id, SendRoute::InterruptedRun),
@@ -237,6 +256,7 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
+                release: limit.clone(),
                 verdict: if let QueueSendItem::PlanMessage { verdict, .. } = &item {
                     verdict.clone()
                 } else {
@@ -307,15 +327,7 @@ impl QueueSends {
                         // continues the run.
                         self.deps
                             .lifecycle
-                            .continue_interrupted_run(
-                                hold,
-                                run_id,
-                                if is_compaction {
-                                    ContinueCause::StateChange
-                                } else {
-                                    ContinueCause::Send
-                                },
-                            )
+                            .continue_interrupted_run(hold, run_id)
                             .await?;
                     } else {
                         self.deps.admission.start(session_id, run_id);
@@ -369,7 +381,8 @@ impl QueueSends {
                     provider_account_id: message.provider_account_id,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(replaces)).await
+                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                    .await
             }
             (QueueItemBody::Review { .. }, RecordedQueueItemState::Queued) => Err(change_refused(
                 AgentQueueItemChangeRefusedReason::ReviewItem,
@@ -395,7 +408,8 @@ impl QueueSends {
                     provider_account_id: message.provider_account_id,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(replaces)).await
+                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                    .await
             }
             (QueueItemBody::Compaction {}, RecordedQueueItemState::Queued) => Err(change_refused(
                 AgentQueueItemChangeRefusedReason::CompactionItem,
@@ -433,7 +447,8 @@ impl QueueSends {
                     provider_account_id: message.provider_account_id,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(replaces)).await
+                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                    .await
             }
             (QueueItemBody::PlanMessage { .. }, RecordedQueueItemState::Queued) => {
                 Err(change_refused(
@@ -458,7 +473,8 @@ impl QueueSends {
                 };
                 let message = QueueSendMessage { body, ..message };
                 let item = QueueSendItem::Message { message, device_id };
-                self.send(hold, item, Some(replaces)).await
+                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                    .await
             }
             (QueueItemBody::Message(_), RecordedQueueItemState::Queued) => {
                 if !replaces.goes_to_lead() {
@@ -504,6 +520,7 @@ impl QueueSends {
         mut item: NewQueueItem,
         replaces: Option<QueueItemId>,
         route: SendRoute,
+        release: Option<LimitRelease>,
     ) -> Result<QueueItemRecord, QueueError> {
         let session_id = *hold.key();
         let run_id = item.target_run_id;
@@ -543,6 +560,7 @@ impl QueueSends {
             None
         };
         let send = RecordedSend {
+            release,
             verdict: None,
             mentions: Vec::new(),
             spend_limit: if item.device_id.is_some() {
@@ -576,6 +594,9 @@ impl QueueSends {
         mentions: Vec<SessionMention>,
     ) -> Result<QueueItemRecord, QueueError> {
         let run_id = item.target_run_id;
+        if self.deps.delivery.is_reserved(replaces) {
+            return Err(unreturned_refusal(replaces.id, UnreturnedReason::Taken).into());
+        }
         let mut taken_back = vec![replaces.clone()];
         taken_back.extend(
             self.read_waiting(run_id)
@@ -586,7 +607,7 @@ impl QueueSends {
         let withdrawal = self
             .deps
             .delivery
-            .take_back(hold, &taken_back)
+            .take_back(hold, &taken_back, None)
             .await?
             .get(&replaces.id)
             .copied()
@@ -595,6 +616,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
+            release: None,
             verdict: None,
             mentions,
             spend_limit: self.deps.admission.reached_limit(*hold.key()).await?,
@@ -624,9 +646,22 @@ impl QueueSends {
         let key = send.item.client_idempotency_key.clone();
         let from_device = send.item.device_id.is_some();
         let child = send.item.child_handle.clone();
-        let new_run =
-            matches!(send.route, SendRoute::NewRun { .. }).then_some(send.item.target_run_id);
-        match self.deps.recorder.record_send(send).await {
+        let retry = send.retries.as_ref().map(|item| item.id);
+        let write = self.deps.recorder.record_send(send);
+        let result = if let Some(id) = retry {
+            self.deps
+                .delivery
+                .change_undelivered(session_id, id, write)
+                .await
+                .ok_or_else(|| {
+                    SendFailure::Error(Box::new(
+                        unreturned_refusal(id, UnreturnedReason::Taken).into(),
+                    ))
+                })?
+        } else {
+            write.await
+        };
+        match result {
             Ok(recorded) => Ok(recorded),
             Err(RecordSendError::Refused(SendRefusal::RouteChanged)) => {
                 Err(SendFailure::RouteChanged)
@@ -664,14 +699,6 @@ impl QueueSends {
                 saved.ok_or_else(|| {
                     SendFailure::Error(Box::new(persistence_unavailable(None).into()))
                 })
-            }
-            Err(RecordSendError::ReadBack(error)) => {
-                if let Some(run_id) = new_run {
-                    self.deps.admission.start(session_id, run_id);
-                }
-                Err(SendFailure::Error(Box::new(
-                    persistence_unavailable(Some(error)).into(),
-                )))
             }
             Err(RecordSendError::Record(error)) => Err(SendFailure::Error(Box::new(
                 persistence_unavailable(Some(error)).into(),
