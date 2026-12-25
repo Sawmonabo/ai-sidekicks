@@ -10,23 +10,85 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 
-use crate::git::process::{GitCall, GitError, GitRunner, background_read, in_folder};
+use crate::git::process::{
+    GitCall, GitError, GitRunner, background_read, in_folder, read_git_common_folder,
+};
 use crate::git::worktree::errors::{WorktreeCreateFailureReason, WorktreeRefusal};
 use crate::git::worktree::reads::{BRANCH_REF_PREFIX, read_current_branch};
+use crate::git::worktree::tree_records::hold_records_in;
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 
 const CARRY_STASH_MESSAGE: &str = "uncommitted work carried to a new worktree";
 
-/// The stash a carry made, by its commit and the folder it was pushed in, kept until adoption.
+/// The stash a carry made and the checkout that took it, kept until adoption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CarriedStash {
     /// The stash's commit.
     pub commit: String,
-    /// The folder the stash was pushed in, whose stash list holds it.
-    pub folder: PathBuf,
+    /// Only an adopted destination with this registration can release the stash.
+    pub(crate) target: PathBuf,
+    /// The verified registration of the destination.
+    pub(crate) registration: TreeRegistration,
+}
+
+/// The service's new tree and the source branch it was made from.
+#[derive(Clone, Copy)]
+pub(crate) struct CarryTarget<'a> {
+    /// The checkout receiving the changes.
+    pub(crate) folder: &'a Path,
+    /// The branch receiving the changes.
+    pub(crate) branch: &'a str,
+    /// The source branch.
+    pub(crate) base: &'a str,
+    /// The registration held by the new checkout.
+    pub(crate) registration: &'a TreeRegistration,
+}
+
+impl CarryTarget<'_> {
+    async fn check(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        source: &Path,
+    ) -> Result<(), WorktreeRefusal> {
+        let common = |folder: PathBuf| async move {
+            let path = read_git_common_folder(git, place, &folder, None)
+                .await
+                .map_err(std::io::Error::other)?;
+            crate::wsl::real_path(git, place, &path).await
+        };
+        let (from, to) = tokio::try_join!(common(source.into()), common(self.folder.into()))
+            .map_err(|error| {
+                create_failed(WorktreeCreateFailureReason::GitInvocationFailed, error)
+            })?;
+        if from != to {
+            return Err(WorktreeRefusal::CreateFailed {
+                reason: WorktreeCreateFailureReason::CarryBaseMismatch,
+                source: None,
+            });
+        }
+        require_carry_onto_current_branch(git, place, source, self.base).await?;
+        require_carry_onto_current_branch(git, place, self.folder, self.branch).await?;
+        let current = read_registration(git, place, self.folder, RegistrationRead::Check)
+            .await
+            .map_err(|error| {
+                create_failed(WorktreeCreateFailureReason::GitInvocationFailed, error)
+            })?;
+        if current.as_ref() != Some(self.registration) {
+            return Err(WorktreeRefusal::CreateFailed {
+                reason: WorktreeCreateFailureReason::ExecutionRootUnavailable,
+                source: None,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// How the person finds a kept stash: by its commit, or by its message when the commit could not
@@ -76,11 +138,18 @@ pub(crate) async fn carry_uncommitted_work(
     git: &GitRunner,
     place: Option<&Place>,
     from_folder: &Path,
-    to_folder: &Path,
+    target: CarryTarget<'_>,
     worktree_id: &WorktreeId,
 ) -> Result<Option<CarriedStash>, WorktreeRefusal> {
-    let message = carry_stash_message(worktree_id);
+    let common = read_git_common_folder(git, place, target.folder, None)
+        .await
+        .map_err(|error| create_failed(WorktreeCreateFailureReason::GitInvocationFailed, error))?;
+    let _hold = hold_records_in(git, place, &common)
+        .await
+        .map_err(|error| create_failed(WorktreeCreateFailureReason::GitInvocationFailed, error))?;
+    let message = carry_stash_message(worktree_id, target.registration);
     let is_carry_stash = carry_stash_matcher(&message);
+    target.check(git, place, from_folder).await?;
     let push = GitCall::write(in_folder(
         from_folder,
         &[
@@ -94,7 +163,7 @@ pub(crate) async fn carry_uncommitted_work(
     if let Err(push_failure) = git.run(place, push).await {
         // A push can save the stash and still fail after, so a stash it left is named.
         return Err(
-            match find_stash(git, place, from_folder, is_carry_stash).await {
+            match find_stash(git, place, target.folder, is_carry_stash).await {
                 Ok(Some(left)) => kept_stash_failure(KeptStash::Commit(&left.commit), push_failure),
                 Ok(None) => create_failed(
                     WorktreeCreateFailureReason::GitInvocationFailed,
@@ -112,7 +181,7 @@ pub(crate) async fn carry_uncommitted_work(
         );
     }
     // The push took the work out of the folder, so a failure from here names the stash holding it.
-    let stash = match find_stash(git, place, from_folder, is_carry_stash).await {
+    let stash = match find_stash(git, place, target.folder, is_carry_stash).await {
         Ok(Some(stash)) => stash,
         Ok(None) => return Ok(None),
         Err(lookup_failure) => {
@@ -122,8 +191,12 @@ pub(crate) async fn carry_uncommitted_work(
             ));
         }
     };
+    target
+        .check(git, place, from_folder)
+        .await
+        .map_err(|error| kept_stash_failure(KeptStash::Commit(&stash.commit), error))?;
     let apply = GitCall::write(in_folder(
-        to_folder,
+        target.folder,
         &["stash", "apply", "--index", &stash.commit],
     ));
     if let Err(apply_failure) = git.run(place, apply).await {
@@ -134,7 +207,8 @@ pub(crate) async fn carry_uncommitted_work(
     }
     Ok(Some(CarriedStash {
         commit: stash.commit,
-        folder: from_folder.to_path_buf(),
+        target: target.folder.to_path_buf(),
+        registration: target.registration.clone(),
     }))
 }
 
@@ -160,21 +234,23 @@ pub(crate) fn kept_stash_failure(
     )
 }
 
-/// The stash a carry onto `worktree_id`'s tree left in the repository `folder` belongs to, found by
+/// The stash a carry onto `worktree_id`'s tree left in the target repository, found by
 /// the message naming that tree; `None` where none is left. Fails with git's failure.
 pub(crate) async fn find_carried_stash(
     git: &GitRunner,
     place: Option<&Place>,
-    folder: &Path,
     worktree_id: &WorktreeId,
+    target: &Path,
+    registration: &TreeRegistration,
 ) -> Result<Option<CarriedStash>, GitError> {
-    let message = carry_stash_message(worktree_id);
+    let message = carry_stash_message(worktree_id, registration);
     Ok(
-        find_stash(git, place, folder, carry_stash_matcher(&message))
+        find_stash(git, place, target, carry_stash_matcher(&message))
             .await?
             .map(|entry| CarriedStash {
                 commit: entry.commit,
-                folder: folder.to_path_buf(),
+                target: target.to_path_buf(),
+                registration: registration.clone(),
             }),
     )
 }
@@ -186,13 +262,25 @@ pub(crate) async fn drop_carried_stash(
     place: Option<&Place>,
     stash: &CarriedStash,
 ) -> Result<(), GitError> {
-    let entry = find_stash(git, place, &stash.folder, |listed| {
+    let common = read_git_common_folder(git, place, &stash.target, None).await?;
+    let _hold = hold_records_in(git, place, &common)
+        .await
+        .map_err(GitError::Read)?;
+    let current = read_registration(git, place, &stash.target, RegistrationRead::Check)
+        .await
+        .map_err(|error| GitError::Read(std::io::Error::other(error)))?;
+    if current.as_ref() != Some(&stash.registration) {
+        return Err(GitError::Read(std::io::Error::other(
+            "the carried worktree changed",
+        )));
+    }
+    let entry = find_stash(git, place, &stash.target, |listed| {
         listed.commit == stash.commit
     })
     .await?;
     if let Some(entry) = entry {
         let drop = GitCall::write(in_folder(
-            &stash.folder,
+            &stash.target,
             &["stash", "drop", &entry.selector],
         ));
         git.run(place, drop).await?;
@@ -200,9 +288,14 @@ pub(crate) async fn drop_carried_stash(
     Ok(())
 }
 
-// The message of a carry's stash onto `worktree_id`'s tree.
-fn carry_stash_message(worktree_id: &WorktreeId) -> String {
-    format!("{CARRY_STASH_MESSAGE} ({worktree_id})")
+/// A rebuild keeps the tree id. Include the original registration so only
+/// adoption of the checkout that received the work can release its stash.
+pub(crate) fn carry_stash_message(
+    worktree_id: &WorktreeId,
+    registration: &TreeRegistration,
+) -> String {
+    let checkout = base16ct::lower::encode_string(&Sha256::digest(registration.text()));
+    format!("{CARRY_STASH_MESSAGE} ({worktree_id}, {checkout})")
 }
 
 // Whether a stash entry is the one `message` names: its reflog subject, `On <branch>: <message>`,

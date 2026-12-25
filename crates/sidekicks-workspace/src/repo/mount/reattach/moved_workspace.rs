@@ -7,6 +7,7 @@ use notify::Watcher;
 use serde_json::Value;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::parse_stored_json_object;
 use sidekicks_store::events::session::appender::SessionEventLinkage;
 
@@ -15,6 +16,7 @@ use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKin
 use crate::event_emitter::EmitWorkspaceEventInput;
 use crate::execution_root::{ExecutionRootError, WorkspacePreparationHold, last_error_detail};
 use crate::row_guards::BOUND_ROOT_METADATA_PATH;
+use crate::run_setup_gates::execution_root::run_workspace::read_tree_at;
 use crate::service::preparation::CompletedRootPreparation;
 use crate::service::{WorkspaceRow, WorkspaceServiceError};
 
@@ -109,7 +111,34 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         let admitted = async {
             let admitted = self.workspaces.admit_folder(workspace.id, root).await?;
             if admission == Admission::Completing {
+                let mount = self
+                    .workspaces
+                    .require_attached_mount(workspace.repo_mount_id)
+                    .await?;
+                let transferred = if workspace.execution_mode == ExecutionMode::ProvisionedWorktree
+                {
+                    let target = admitted.checkout_root.clone();
+                    let mount_id = mount.id;
+                    self.reads
+                        .read(ReadLength::Short, move |connection| {
+                            read_tree_at(connection, mount_id, &target)
+                        })
+                        .await
+                        .map_err(|error| {
+                            WorkspaceServiceError::Folder(std::io::Error::other(error))
+                        })?
+                        .filter(|tree| tree.pending.is_none())
+                } else {
+                    None
+                };
                 let completed = CompletedRootPreparation {
+                    mount: &mount,
+                    tree: transferred.as_ref().and_then(|tree| {
+                        tree.registration
+                            .as_ref()
+                            .map(|owner| (tree.worktree_id, owner))
+                    }),
+                    rebuild: None,
                     execution_root: admitted.execution_root,
                     checkout_root: admitted.checkout_root,
                     execution_mode: None,

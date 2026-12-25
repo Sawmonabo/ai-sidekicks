@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
-    RegularFileOpen, create_new_file, entry_identity, flush_open_file, open_regular_file,
-    remove_regular_file, rename_without_replacing,
+    EntryIdentity, RegularFileOpen, create_new_file, entry_identity, flush_open_file,
+    open_regular_file, remove_regular_file, rename_without_replacing,
 };
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -220,6 +220,33 @@ impl Reservation {
             .await,
         )?;
         Ok(temporary)
+    }
+
+    /// Opens the name for exclusive placement only after the mark is durable.
+    /// Returns the expected tree and record. Fails on replaced reservations.
+    pub(super) async fn release_target(
+        &self,
+        target: &Path,
+        record: &Path,
+    ) -> io::Result<(EntryIdentity, EntryIdentity)> {
+        let mut copy = self.copy;
+        let names = copy.names.take().ok_or_else(changed)?;
+        let kept = self.kept.clone();
+        let target = target.to_owned();
+        let record = record.to_owned();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let claim = names.record.ok_or_else(changed)?;
+                copy.require_captured_tree(&kept)?;
+                claim.require_lock(&record, RECORD_LOCK_FILE_NAME)?;
+                if EntryStamp::folder(&target)? != names.target {
+                    return Err(changed());
+                }
+                fs::remove_dir(target)?;
+                Ok((copy.copy, claim.folder.identity))
+            })
+            .await,
+        )
     }
 
     /// Removes the temporary lock after placement. Fails on a changed record or lock.

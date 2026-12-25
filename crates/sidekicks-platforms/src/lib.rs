@@ -422,9 +422,8 @@ pub use posix::file_system::{
 };
 #[cfg(unix)]
 pub use posix::file_system::{
-    CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
-    make_folder_link, open_regular_file, remove_link, remove_regular_file, remove_tree,
-    rename_replacing, rename_without_replacing,
+    create_new_file, file_mode, has_file_mode, make_file_link, make_folder_link, open_regular_file,
+    remove_link, remove_regular_file, remove_tree, rename_replacing, rename_without_replacing,
 };
 #[cfg(unix)]
 pub use posix::login_shell::{isolated_service_environment, login_shell, name_as_login_shell};
@@ -709,9 +708,8 @@ pub use windows::file_system::{
 };
 #[cfg(target_os = "windows")]
 pub use windows::file_system::{
-    CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
-    make_folder_link, open_regular_file, remove_link, remove_regular_file, remove_tree,
-    rename_replacing, rename_without_replacing,
+    create_new_file, file_mode, has_file_mode, make_file_link, make_folder_link, open_regular_file,
+    remove_link, remove_regular_file, remove_tree, rename_replacing, rename_without_replacing,
 };
 #[cfg(target_os = "windows")]
 pub use windows::input_wait::{may_wait_for_input, read_input_wait};

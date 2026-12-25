@@ -1,10 +1,5 @@
-//! Where a tree the daemon made finds its branch: gone, free, checked out in that same tree, or
-//! held anywhere else. A tree is told from any other by git's id for it, the name of the folder
-//! that holds its record inside the repository's `worktrees/`, which a `git worktree move` and a
-//! repair keep; never by its branch alone, which a tree the person made can hold too. A tree the
-//! person made is never taken for the daemon's while git keeps the daemon tree's record. Once that
-//! record is pruned, git gives its name to the next tree added at a folder of the same name, so a
-//! tree the person adds at such a folder on the session's branch is taken as the session's own.
+//! Where the session's branch stands. A moved tree retains its service registration.
+//! Git may give the old record name to a different tree after pruning it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,7 +11,9 @@ use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::reads::{
     BRANCH_REF_PREFIX, LinkedTreeRecordError, UpstreamDistanceRead, read_ref_heads,
 };
-use crate::git::worktree::tree_records::read_tree_git_id;
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 
 /// The daemon's tree as its row records it, whose branch is read.
 #[derive(Clone, Copy, Debug)]
@@ -25,8 +22,8 @@ pub(crate) struct DaemonTree<'a> {
     pub(crate) branch: &'a str,
     /// Its folder as its row stores it.
     pub(crate) folder: &'a Path,
-    /// git's id for it, `None` on a row no id was stamped on, which no tree matches.
-    pub(crate) git_worktree_id: Option<&'a str>,
+    /// Its verified registration. No checkout matches an unregistered row.
+    pub(crate) registration: Option<&'a TreeRegistration>,
 }
 
 /// Where a daemon tree's branch stands.
@@ -80,18 +77,20 @@ pub(crate) async fn read_branch_standing(
     let Some(holder) = head.checked_out_at else {
         return Ok(BranchStanding::Free);
     };
-    let id = read_tree_git_id(git, place, &holder)
+    let registration = read_registration(git, place, &holder, RegistrationRead::Check)
         .await
         .map_err(|failure| match failure {
             LinkedTreeRecordError::Git(failure) => BranchStandingError::Git(failure),
             LinkedTreeRecordError::Resolve(failure) => BranchStandingError::Folder(failure),
         })?;
-    if id.is_some() && id.as_deref() == tree.git_worktree_id {
-        return Ok(BranchStanding::InTree(holder));
+    if let (Some(actual), Some(owner)) = (&registration, tree.registration) {
+        if actual == owner {
+            return Ok(BranchStanding::InTree(holder));
+        }
     }
     // No record read from the folder: the repository's own checkout, or a folder git cannot enter
     // since it is gone, whose record holding the branch is stale.
-    if id.is_none() {
+    if registration.is_none() {
         let own = folder_key(git, place, tree.folder)
             .await
             .map_err(BranchStandingError::Folder)?;

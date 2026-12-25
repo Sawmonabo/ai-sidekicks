@@ -6,7 +6,7 @@
 use notify::Watcher;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use super::run_workspace::{RunWorkspace, read_standing_tree_root, read_tree_at};
+use super::run_workspace::{RunWorkspace, read_preparing_tree};
 use super::{ExecutionRootSetupGate, RunToBind, cause_of_root, failed};
 use crate::run_setup_gates::RunSetupGateError;
 
@@ -27,24 +27,14 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         }
         let _hold = self.execution_roots.hold_preparation(before.id).await;
         let workspace = self.require_workspace(run).await?;
-        let Some(checkout_root) = workspace
-            .cut_tree_preparation()
-            .filter(|_| workspace.id == before.id)
-        else {
+        let workspace_id = workspace.id;
+        if workspace_id != before.id {
             return Ok(false);
-        };
-        let folder = checkout_root.to_path_buf();
-        let preparing = workspace.preparing_worktree_id;
+        }
         let tree_root = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                if read_tree_at(connection, &folder)?.is_some() {
-                    return Ok(Some(folder));
-                }
-                match preparing {
-                    Some(worktree_id) => read_standing_tree_root(connection, worktree_id),
-                    None => Ok(None),
-                }
+                read_preparing_tree(connection, &workspace)
             })
             .await
             .map_err(failed)?;
@@ -52,7 +42,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             return Ok(false);
         };
         self.workspaces
-            .fail_root_preparation(workspace.id, "", Some(&tree_root))
+            .fail_root_preparation(workspace_id, "", Some(&tree_root))
             .await
             .map_err(|error| cause_of_root(error.into()))?;
         Ok(true)

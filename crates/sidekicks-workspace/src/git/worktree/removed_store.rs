@@ -84,6 +84,7 @@ mod cleanup;
 mod folders;
 pub(crate) use folders::{is_kept_folder, kept_folder_for, kept_folder_for_tree};
 pub(crate) mod restore;
+pub(crate) mod rollback;
 pub(crate) mod rows;
 #[cfg(test)]
 pub(crate) mod test_fixture;
@@ -222,12 +223,6 @@ impl RemovedWorktreeStore {
             .read(move |connection| query_registration(connection, &row, expected_place.as_ref()))
             .await?;
         let folder = Path::new(tree.fs_root.as_str());
-        if let Some(distribution) = distribution_place(place) {
-            let task = Task::Identify(folder.into(), registered);
-            return copies::request(&self.deps.git, distribution, task)
-                .await
-                .map_err(RemovedWorktreeStoreError::failed);
-        }
         WorktreeSource::identify(&self.deps.git, place, folder, registered)
             .await
             .map_err(RemovedWorktreeStoreError::failed)
@@ -293,20 +288,36 @@ impl RemovedWorktreeStore {
         folder: Option<sidekicks_platforms::EntryIdentity>,
     ) -> Result<(), RemovedWorktreeStoreError> {
         let removed_worktree_id = unfinished.removed_worktree_id;
+        if folder.is_none() {
+            return self.forget_pending(&removed_worktree_id).await;
+        }
         let mount = self
             .read(move |connection| query_mount_of_kept_copy(connection, &removed_worktree_id))
             .await?;
         let mut pins = None;
-        if let Some(KeptCopyMount {
-            common_folder: Some(common_folder),
-            place,
-            ..
-        }) = mount
-            && copies::exists(&self.deps.git, place.as_ref(), &common_folder)
+        if let Some(owner) = &unfinished.registered
+            && mount.as_ref().is_some_and(|current| {
+                current.id == unfinished.mount_id
+                    && current.place == unfinished.place
+                    && current.common_folder.as_ref() == Some(&owner.common)
+            })
+        {
+            let place = unfinished.place.as_ref();
+            let git = &self.deps.git;
+            if copies::exists(git, place, &owner.common)
                 .await
                 .map_err(RemovedWorktreeStoreError::failed)?
-        {
-            pins = Some(common_folder);
+            {
+                super::creation::disk::check_repository(
+                    git,
+                    place,
+                    &owner.common,
+                    &owner.registration,
+                )
+                .await
+                .map_err(RemovedWorktreeStoreError::failed)?;
+                pins = Some(owner.common.clone());
+            }
         }
         self.delete_kept_folder(
             &removed_worktree_id,

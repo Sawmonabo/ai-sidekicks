@@ -5,44 +5,31 @@
 //! run that worked there is put back as uncommitted work, and the session hears one
 //! `worktreeRebuilt` notice. Any other unreached root is parked and refused as the write gate does.
 //!
-//! - A failure inside the bracket parks the workspace `rootLost` with git's words. A rebuild that
-//!   failed leaves no tree of its own; a tree made whole stays at its folder on its branch when a
-//!   later step fails, since it is the tree's own folder holding the session's committed work.
-//! - Putting back the uncommitted work never fails the rebuild: the committed work is back and the
-//!   run can start, so a failure there is logged.
-//! - The rebuilt tree's folder is watched again at once, so a later move of it is followed; a
-//!   failure there is logged, since the folder's slow tick watches it again at its next read.
-//! - The work is put back before git's id for the rebuilt tree is stamped on its row, and the stamp
-//!   marks the rebuild finished: a stamp that fails fails the bracket, and the next send finishes
-//!   the rebuild as for one a stop cut short.
-//! - A `rootLost` workspace whose tree stands at its folder again, put back by hand or made whole
-//!   by a rebuild whose later step failed, is bound to it as it stands when git lists the tree's
-//!   branch checked out at exactly that folder: nothing is written into it and no notice is posted.
-//!   Any other standing folder is refused and never written into.
-//! - A tree bound so that a first creation a stop cut short had carried uncommitted work onto
-//!   holds that work, so the carry's stash, kept until the tree was adopted, is dropped once it
-//!   is; a tree made again holds none of it, so its stash is kept.
-//! - A tree bound so whose git record still has the rebuild's own spelling, which its row was never
-//!   stamped with, is a rebuild a stop cut short after its checkout: it is finished, its notice
-//!   posted and its id stamped, and its work put back but for every path `git status` lists there,
-//!   ignored files included, which stays as it stands: the person may have changed the tree since
-//!   its checkout, and a put-back the stop cut part-way wrote some of its own.
-//! - A tree a rebuild cut short after moving it into the folder, on a branch of the rebuild's own
-//!   spelling that no ref holds, is removed and the tree made again, as for a folder that is gone.
+//! The hidden checkout is registered before the move. Only that pending tree
+//! may be finished after a stop. A checkout restored by hand is bound as it
+//! stands and cannot inherit the old tree's ownership or its carried stash.
+//! Interrupted file restoration skips all paths Git reports as changed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use notify::Watcher;
 use rusqlite::named_params;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceState};
+use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::repo::mount::{
+    ExecutionMode, RepoMountId, RepoMountState, WorkspaceState,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::data_folder::{read_workflow_run_folders, session_storage_folder};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
+};
 use sidekicks_store::database::stored_column::text_column;
 
 use super::bind::{MaterializedRoot, RootMaterialization, RootProvenance};
@@ -52,20 +39,29 @@ use crate::folder::absence::is_folder_gone;
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::turn_snapshot::retention::RunContextKey;
 use crate::git::turn_snapshot::uncommitted_work::{
-    TreeRun, TreeRunCaptures, put_back_uncommitted_work,
+    RestoreTarget, TreeRun, TreeRunCaptures, put_back_uncommitted_work,
 };
 use crate::git::worktree::carry::find_carried_stash;
 use crate::git::worktree::creation::rebuild::{
-    find_listed_tree, is_rebuild_leftover, rebuild_tree,
+    PendingRebuild, Rebuild, find_listed_tree, is_rebuild_leftover, rebuild_tree, require_pending,
 };
-use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name};
-use crate::git::worktree::reads::ListedWorktree;
-use crate::git::worktree::rows::{newest_branch_context_join, stamp_git_worktree_id_statement};
-use crate::git::worktree::tree_records::read_tree_git_id;
-use crate::git::worktree::uncommitted::{IgnoredFiles, read_uncommitted_paths};
-use crate::run_setup_gates::execution_root::run_workspace::TreeBranch;
+use crate::git::worktree::rows::{
+    UNRELEASED_RUN_IN_WORKTREE_SQL, newest_branch_context_join, standing_worktree_state_predicate,
+};
+use crate::git::worktree::tree_records::hold_records_in;
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
+use crate::run_setup_gates::execution_root::run_workspace::{
+    RunBindingReadError, TreeBranch, read_tree_at,
+};
 use crate::service::list::UnreachedRoot;
 use crate::service::{AttachedMount, WorkspaceRow, WorkspaceServiceError};
+
+// Two sessions can have separate workspace holds for one interrupted
+// checkout. Keep one replay responsible through the adoption transaction.
+// The Git record hold must end sooner, before waiting on workspace occupancy.
+static REBUILDS: LazyLock<KeyedLock<WorktreeId>> = LazyLock::new(KeyedLock::new);
 
 // The base the tree's newest branch context recorded, else the tree's own, which the rebuilt
 // tree's context keeps.
@@ -98,11 +94,89 @@ pub(super) struct RebuiltWorktree {
     /// Its folder, the workspace's recorded root.
     pub(super) fs_root: PathBuf,
     /// The branch it is made on, which its context keeps as its head.
-    pub(super) head_branch: String,
+    pub(super) head_branch: GitRefName,
     /// The base its context keeps.
     pub(super) base_branch: String,
     /// What is done with the tree at its folder.
     pub(super) step: RebuildStep,
+    owner: Option<Box<TreeRegistration>>,
+    pending: Option<Box<PendingRebuild>>,
+}
+
+/// A restored checkout remains pending until the workspace and notice
+/// commit. Another run must still see this registration as a rebuild.
+pub(super) struct RebuildAdoption {
+    /// The owner before the rebuild.
+    pub(super) original: TreeRegistration,
+    /// The restored tree while it is still reserved.
+    pub(super) pending: PendingRebuild,
+    /// Replaces the prior registration and releases the pending slot.
+    pub(super) publish: WriteStatement,
+    /// The branch named in the session notice.
+    pub(super) branch: GitRefName,
+}
+
+/// The registration changed before this checkout could be used.
+pub(super) fn unverified() -> ExecutionRootError {
+    ExecutionRootError::Folder(std::io::Error::other("the worktree registration changed"))
+}
+
+static CHANGE_REBUILD_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE worktrees SET git_registration = @next, pending_rebuild = @new_pending
+          WHERE id = @worktree_id AND fs_root = @folder AND repo_mount_id = @mount AND {}
+            AND git_registration = @original AND pending_rebuild IS @old_pending
+            AND EXISTS (SELECT 1 FROM repo_mounts WHERE id = @mount
+                         AND canonical_root = @repository AND place IS @place AND state = '{}'
+                         AND json_extract(metadata, @common_path) = @common)
+            AND NOT EXISTS (SELECT 1 FROM removed_worktrees
+                            WHERE original_worktree_id = @worktree_id AND removed_at IS NULL)
+            AND NOT EXISTS ({})",
+        standing_worktree_state_predicate("worktrees"),
+        <&'static str>::from(RepoMountState::Attached),
+        UNRELEASED_RUN_IN_WORKTREE_SQL.as_str(),
+    )
+});
+
+impl RebuiltWorktree {
+    fn change(
+        &self,
+        mount: &AttachedMount,
+        previous: Option<&PendingRebuild>,
+        pending: Option<&PendingRebuild>,
+        next: &TreeRegistration,
+    ) -> WriteStatement {
+        WriteStatement {
+            sql: Cow::Borrowed(&CHANGE_REBUILD_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@worktree_id", self.worktree_id.text().as_str()),
+                text_binding("@mount", mount.id.text().as_str()),
+                text_binding("@folder", &self.fs_root.to_string_lossy()),
+                text_binding("@repository", &mount.canonical_root.to_string_lossy()),
+                (Cow::Borrowed("@place"), place_value(mount.place.as_ref())),
+                text_binding("@common_path", crate::row_guards::COMMON_DIR_METADATA_PATH),
+                nullable_text_binding(
+                    "@common",
+                    mount
+                        .common_folder_anchor
+                        .as_deref()
+                        .map(Path::to_string_lossy)
+                        .as_deref(),
+                ),
+                nullable_text_binding(
+                    "@old_pending",
+                    previous.map(PendingRebuild::text).as_deref(),
+                ),
+                nullable_text_binding("@new_pending", pending.map(PendingRebuild::text).as_deref()),
+                nullable_text_binding(
+                    "@original",
+                    self.owner.as_deref().map(TreeRegistration::text).as_deref(),
+                ),
+                text_binding("@next", &next.text()),
+            ]),
+            expected_row_count: Some(1),
+        }
+    }
 }
 
 /// What a rebuild does with the tree at its folder.
@@ -146,6 +220,23 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 .await
                 .into());
         };
+        let _rebuild = REBUILDS.acquire(tree.worktree_id).await;
+        let prior = tree;
+        let mount_id = workspace.repo_mount_id;
+        let folder = fs_root.clone();
+        let tree = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                read_tree_at(connection, mount_id, &folder)
+            })
+            .await
+            .map_err(|error| match error {
+                RunBindingReadError::Read(error) => ExecutionRootError::Read(error),
+                RunBindingReadError::Row(error) => ExecutionRootError::Row(error),
+            })?
+            .filter(|current| current.worktree_id == prior.worktree_id)
+            .ok_or_else(unverified)?;
+        let adopted = tree.pending.is_none() && tree.registration != prior.registration;
         // A mount out of reach or holding another repository is no place to make a tree.
         match self.workspaces.assert_mount_healthy(workspace.id).await {
             Ok(()) => {}
@@ -188,24 +279,51 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .await
             .map_err(ExecutionRootError::TreeRecord)?
         };
-        let is_leftover = listed.as_ref().is_some_and(is_rebuild_leftover);
+        let current = if listed.is_some() {
+            read_registration(
+                &self.git,
+                workspace.place.as_ref(),
+                &fs_root,
+                RegistrationRead::Check,
+            )
+            .await
+            .map_err(ExecutionRootError::TreeRecord)?
+        } else {
+            None
+        };
+        let owned_pending = tree
+            .pending
+            .as_ref()
+            .zip(current.as_ref())
+            .is_some_and(|(step, current)| step.owner() == Some(current));
+        let is_leftover = owned_pending && listed.as_ref().is_some_and(is_rebuild_leftover);
         let is_listed_here = !is_gone
             && !is_leftover
-            && workspace.state == WorkspaceState::RootLost
+            && (workspace.state == WorkspaceState::RootLost
+                || (adopted && current.is_some() && current == tree.registration))
             // git judges the record valid only while the folder's `.git` leads back to it.
             && listed.as_ref().is_some_and(|listed| {
                 !listed.is_prunable && listed.branch_name.as_deref() == Some(tree.branch.as_str())
             })
             // A git too old to print `prunable` judges nothing, so the folder's own `.git` must
             // stand too.
-            && !is_folder_gone(&self.git,workspace.place.as_ref(),&crate::wsl::join(workspace.place.as_ref(),&fs_root,GIT_ENTRY_NAME))
+            && !is_folder_gone(
+                &self.git,
+                workspace.place.as_ref(),
+                &crate::wsl::join(workspace.place.as_ref(), &fs_root, GIT_ENTRY_NAME),
+            )
                 .await
                 .map_err(ExecutionRootError::Folder)?;
-        let step = if is_gone || is_leftover {
+        // A stop after the exclusive rename can leave Git's backlink at
+        // the staging name. Only a registered pair can finish that move.
+        let interrupted_move = tree.pending.is_some() && listed.is_none();
+        let step = if is_gone || is_leftover || interrupted_move {
             RebuildStep::Rebuild
         } else if is_listed_here {
-            self.read_standing_step(&workspace, &fs_root, &tree, listed)
-                .await?
+            match listed.and_then(|listed| listed.head_commit) {
+                Some(head) if owned_pending => RebuildStep::Finish { head },
+                _ => RebuildStep::Bind,
+            }
         } else {
             return Err(self
                 .workspaces
@@ -214,13 +332,35 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 .into());
         };
         let is_rebuilt = !matches!(step, RebuildStep::Bind);
+        if !is_rebuilt && tree.pending.is_some() {
+            // A new occupant cannot consume the reserved checkout or change
+            // the workspace's recovery mode and path.
+            return Err(self
+                .workspaces
+                .refuse_unreached(unreached, None)
+                .await
+                .into());
+        }
+        if !is_rebuilt && (current.is_none() || current != tree.registration) {
+            // A checkout restored by hand stays personal, with no old tree id.
+            self.run_bracket(
+                &workspace,
+                &mount,
+                BracketGate::Ungated,
+                RootMaterialization::MovedBoundRoot(fs_root),
+            )
+            .await?;
+            return Ok(());
+        }
         let base_branch = self.read_tree_base(tree.worktree_id).await?;
         let rebuilt_root = fs_root.clone();
         let rebuilt = RebuiltWorktree {
             worktree_id: tree.worktree_id,
+            owner: tree.registration.clone().map(Box::new),
+            pending: tree.pending.map(Box::new),
             step,
             fs_root,
-            head_branch: tree.branch.as_str().to_owned(),
+            head_branch: tree.branch.clone(),
             base_branch,
         };
         self.run_bracket(
@@ -241,29 +381,28 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                  again at its next read"
             );
         }
-        // A tree bound as it stands was not rebuilt at this send.
-        if is_rebuilt {
-            self.workspaces
-                .post_worktree_rebuilt(workspace.session_id, tree.branch)
-                .await?;
-        } else {
-            self.drop_adopted_carry_stash(&workspace, &mount, tree.worktree_id)
+        if !is_rebuilt
+            && let Some(owner) = tree.registration.as_ref()
+            && Some(owner) == current.as_ref()
+        {
+            self.drop_adopted_carry_stash(&workspace, tree.worktree_id, &rebuilt_root, owner)
                 .await;
         }
         Ok(())
     }
 
-    // Drops the stash a carry onto `worktree_id`'s tree left in `mount`'s repository, now the
+    // Drops the stash a carry onto `worktree_id`'s tree left in its repository, now the
     // tree holding its work is adopted; a stash that cannot be found or dropped only repeats that
     // work, so the failure is logged.
     async fn drop_adopted_carry_stash(
         &self,
         workspace: &WorkspaceRow,
-        mount: &AttachedMount,
         worktree_id: WorktreeId,
+        target: &Path,
+        owner: &TreeRegistration,
     ) {
         let place = workspace.place.as_ref();
-        match find_carried_stash(&self.git, place, &mount.canonical_root, &worktree_id).await {
+        match find_carried_stash(&self.git, place, &worktree_id, target, owner).await {
             Ok(Some(carried)) => {
                 self.creator
                     .drop_carried_stash(&carried, &worktree_id, place)
@@ -282,90 +421,89 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
     /// Makes `rebuilt`'s tree again in `mount`'s repository and puts back its uncommitted work, or
     /// takes the tree a rebuild cut short after its checkout and puts back the work at every path
     /// the tree has not changed since; a tree standing there again is bound with nothing written
-    /// into it. Either way git's id for the tree is then stamped on its row, marking the rebuild
-    /// finished. Fails as the rebuild, the put-back, the id's read or its write fails; a failed
-    /// put-back leaves the tree unstamped, so the next send finishes it again.
+    /// into it. A successful rebuild replaces the registration only after work
+    /// is restored. Failure retains the pending evidence for the next attempt.
     pub(super) async fn materialize_rebuilt_tree(
         &self,
         workspace: &WorkspaceRow,
         mount: &AttachedMount,
         rebuilt: RebuiltWorktree,
     ) -> Result<MaterializedRoot, ExecutionRootError> {
-        let head = match &rebuilt.step {
-            RebuildStep::Rebuild => Some(
-                rebuild_tree(
-                    &self.git,
-                    workspace.place.as_ref(),
-                    &mount.canonical_root,
-                    &rebuilt.fs_root,
-                    &rebuilt.head_branch,
-                )
+        let (registration, provenance) = if matches!(rebuilt.step, RebuildStep::Bind) {
+            (rebuilt.owner.ok_or_else(unverified)?, RootProvenance::Bound)
+        } else {
+            let owner = rebuilt.owner.as_ref().ok_or_else(unverified)?;
+            let common = mount.common_folder_anchor.as_ref().ok_or_else(unverified)?;
+            // Workspace holds alone do not serialize two sessions sharing
+            // the same pending checkout. Recheck the exact row after waiting.
+            let _records = hold_records_in(&self.git, workspace.place.as_ref(), common)
                 .await
-                .map_err(ExecutionRootError::Rebuild)?,
-            ),
-            RebuildStep::Finish { head } => Some(head.clone()),
-            RebuildStep::Bind => None,
-        };
-        if let Some(head) = head {
-            self.put_back_tree_work(workspace, &rebuilt, &head)
+                .map_err(ExecutionRootError::Folder)?;
+            let pending = rebuilt.pending.as_deref();
+            let checked = rebuilt.change(mount, pending, pending, owner);
+            self.writer
+                .write(vec![checked])
+                .await
+                .map_err(ExecutionRootError::Stamp)?;
+            let input = Rebuild {
+                place: workspace.place.as_ref(),
+                repository: &mount.canonical_root,
+                folder: &rebuilt.fs_root,
+                branch: rebuilt.head_branch.as_str(),
+                original: owner,
+                pending: rebuilt.pending.as_deref(),
+            };
+            let (head, pending) = if let RebuildStep::Finish { head } = &rebuilt.step {
+                let pending = rebuilt.pending.as_deref().ok_or_else(unverified)?;
+                (head.clone(), pending.clone())
+            } else {
+                rebuild_tree(&self.git, input, async |old, made| {
+                    let write = rebuilt.change(mount, old, Some(made), owner);
+                    self.writer.write(vec![write]).await.map(drop)
+                })
+                .await
+                .map_err(ExecutionRootError::Rebuild)?
+            };
+            let place = workspace.place.as_ref();
+            let current = require_pending(&self.git, place, &rebuilt.fs_root, &pending)
+                .await
+                .map_err(ExecutionRootError::Rebuild)?;
+            let target = RestoreTarget {
+                registration: current.clone(),
+                tree: rebuilt.fs_root.clone(),
+                branch: rebuilt.head_branch.as_str().to_owned(),
+                head,
+            };
+            self.put_back_tree_work(workspace, &rebuilt, &target)
                 .await
                 .map_err(ExecutionRootError::WorkPutBack)?;
-        }
-        self.stamp_tree_git_id(workspace, &rebuilt).await?;
+            target
+                .verify(&self.git, place)
+                .await
+                .map_err(|error| ExecutionRootError::WorkPutBack(Box::new(error)))?;
+            let publish = rebuilt.change(mount, Some(&pending), None, &current);
+            let adoption = RebuildAdoption {
+                original: (**owner).clone(),
+                pending,
+                publish,
+                branch: rebuilt.head_branch.clone(),
+            };
+            (
+                Box::new(current),
+                RootProvenance::Rebuilt(Box::new(adoption)),
+            )
+        };
         Ok(MaterializedRoot {
+            registration: Some(registration),
             execution_mode: ExecutionMode::ProvisionedWorktree,
             execution_root: rebuilt.fs_root.clone(),
             checkout_root: rebuilt.fs_root,
-            head_branch: Some(rebuilt.head_branch),
+            head_branch: Some(rebuilt.head_branch.as_str().to_owned()),
             base_branch: Some(rebuilt.base_branch),
             worktree_id: Some(rebuilt.worktree_id),
-            provenance: RootProvenance::Bound,
+            provenance,
             bound_root: None,
             carried_stash: None,
-        })
-    }
-
-    // Stamps git's id for the tree standing at `rebuilt`'s folder on its row: a rebuild gives the
-    // tree a record of its own, and a tree put back by hand may stand under another.
-    async fn stamp_tree_git_id(
-        &self,
-        workspace: &WorkspaceRow,
-        rebuilt: &RebuiltWorktree,
-    ) -> Result<(), ExecutionRootError> {
-        let git_worktree_id =
-            read_tree_git_id(&self.git, workspace.place.as_ref(), &rebuilt.fs_root)
-                .await
-                .map_err(ExecutionRootError::TreeRecord)?;
-        self.writer
-            .write(vec![stamp_git_worktree_id_statement(
-                &rebuilt.worktree_id,
-                git_worktree_id.as_deref(),
-            )])
-            .await
-            .map_err(ExecutionRootError::Stamp)?;
-        Ok(())
-    }
-
-    // What is done with the tree git lists on its branch at `folder`, `listed`: a rebuild a stop
-    // cut short after its checkout is finished, since its record still has the rebuild's own
-    // spelling and its row was never stamped with it; any other is bound as it stands.
-    async fn read_standing_step(
-        &self,
-        workspace: &WorkspaceRow,
-        folder: &Path,
-        tree: &TreeBranch,
-        listed: Option<ListedWorktree>,
-    ) -> Result<RebuildStep, ExecutionRootError> {
-        let git_worktree_id = read_tree_git_id(&self.git, workspace.place.as_ref(), folder)
-            .await
-            .map_err(ExecutionRootError::TreeRecord)?;
-        let is_unfinished = git_worktree_id
-            .as_deref()
-            .is_some_and(|id| is_leftover_name(OsStr::new(id), None, LeftoverKind::Rebuilding))
-            && git_worktree_id != tree.git_worktree_id;
-        Ok(match listed.and_then(|listed| listed.head_commit) {
-            Some(head) if is_unfinished => RebuildStep::Finish { head },
-            Some(_) | None => RebuildStep::Bind,
         })
     }
 
@@ -383,14 +521,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .await
     }
 
-    // The newest capture of a run that worked in `rebuilt`'s tree, standing on `head`, written into
-    // the tree; nothing where no capture fits. A finish leaves as it stands every path the tree's
-    // status lists, which the tree made this send has none of.
+    // The owning machine rechecks the checkout and reads edits after the capture lookup.
     async fn put_back_tree_work(
         &self,
         workspace: &WorkspaceRow,
         rebuilt: &RebuiltWorktree,
-        head: &str,
+        target: &RestoreTarget,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let worktree_id = rebuilt.worktree_id;
         let runs = self
@@ -451,26 +587,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 },
             )
             .collect();
-        let kept: BTreeSet<PathBuf> = match rebuilt.step {
-            RebuildStep::Finish { .. } => read_uncommitted_paths(
-                &self.git,
-                workspace.place.as_ref(),
-                &rebuilt.fs_root,
-                IgnoredFiles::Listed,
-            )
-            .await?
-            .into_iter()
-            .collect(),
-            RebuildStep::Rebuild | RebuildStep::Bind => BTreeSet::new(),
-        };
         put_back_uncommitted_work(
             &self.git,
             workspace.place.as_ref(),
             self.snapshots.packing(),
-            &rebuilt.fs_root,
-            head,
+            target,
             &captures,
-            &kept,
         )
         .await?;
         Ok(())

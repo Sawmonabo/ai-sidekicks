@@ -19,7 +19,9 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 
+use crate::git::worktree::creation::rebuild::PendingRebuild;
 use crate::git::worktree::rows::{newest_branch_context_join, standing_worktree_state_predicate};
+use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::row_guards::{
     CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
 };
@@ -34,7 +36,9 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
         json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'), mount.place,
         mount.managed_session_id IS NOT NULL,
         json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
-        mount.vcs_type, mount.canonical_root
+        mount.vcs_type, mount.canonical_root,
+        EXISTS (SELECT 1 FROM worktrees AS tree
+                 WHERE tree.repo_mount_id = mount.id AND tree.pending_link IS NOT NULL)
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
@@ -48,13 +52,15 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
 });
 
 // The daemon's standing tree at a root, with the branch its newest context recorded, else its own,
-// and git's id for it.
+// and its registration.
 static SELECT_TREE_BRANCH_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT tree.id, COALESCE(newest.head_branch, tree.branch_name), tree.git_worktree_id
+        "SELECT tree.id, COALESCE(newest.head_branch, tree.branch_name), tree.git_registration,
+        tree.pending_rebuild, count(*) OVER ()
    FROM worktrees AS tree
    {newest}
-  WHERE tree.fs_root = @execution_root AND {standing}",
+  WHERE tree.repo_mount_id = @mount_id AND tree.fs_root = @execution_root AND {standing}
+    AND tree.git_registration IS NOT NULL",
         newest = newest_branch_context_join("tree"),
         standing = standing_worktree_state_predicate("tree"),
     )
@@ -63,7 +69,9 @@ static SELECT_TREE_BRANCH_SQL: LazyLock<String> = LazyLock::new(|| {
 // The folder of the daemon's standing tree with an id.
 static SELECT_STANDING_TREE_ROOT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT fs_root FROM worktrees AS tree WHERE tree.id = @worktree_id AND {standing}",
+        "SELECT fs_root FROM worktrees AS tree
+  WHERE tree.repo_mount_id = @mount_id AND tree.id = @worktree_id AND {standing}
+    AND tree.git_registration IS NOT NULL",
         standing = standing_worktree_state_predicate("tree"),
     )
 });
@@ -85,6 +93,8 @@ pub(crate) struct RunWorkspace {
     pub(crate) checkout_root: Option<PathBuf>,
     /// The repository the mount was attached as; `None` on a mount that records none.
     pub(crate) mount_common_folder: Option<PathBuf>,
+    /// Whether the mount still has a link write to settle before binding.
+    pub(crate) has_pending_links: bool,
     /// The mount's version control at the start of this run.
     pub(crate) vcs_type: VcsType,
     /// The only execution root of a plain project.
@@ -117,8 +127,10 @@ pub(crate) struct TreeBranch {
     pub(crate) worktree_id: WorktreeId,
     /// Its branch: its newest branch context's head branch, else the tree's own.
     pub(crate) branch: GitRefName,
-    /// git's id for it, `None` on a row none was stamped on.
-    pub(crate) git_worktree_id: Option<String>,
+    /// The registration established when the tree was made.
+    pub(crate) registration: Option<TreeRegistration>,
+    /// A verified rebuild interrupted after reserving its private checkout.
+    pub(crate) pending: Option<PendingRebuild>,
 }
 
 /// Why a read of the binding failed.
@@ -162,6 +174,7 @@ pub(crate) fn read_run_workspace(
                     mount_common_folder: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
                     place: place_column(row, 7)?,
                     is_managed: row.get(8)?,
+                    has_pending_links: row.get(12)?,
                     vcs_type: text_column(row, 10, closed_word)?,
                     canonical_root: PathBuf::from(row.get::<_, String>(11)?),
                     preparing_worktree_id: optional_text_column(row, 9, |text| {
@@ -185,19 +198,40 @@ pub(crate) fn read_tree_branch(
     else {
         return Ok(None);
     };
-    read_tree_at(connection, fs_root)
+    read_tree_at(connection, workspace.repo_mount_id, fs_root)
+}
+
+/// A stopped preparation names the proposed tree before it is made. Only
+/// preparations without that name fall back to the previous checkout.
+/// Fails on an unreadable tree or registration.
+pub(crate) fn read_preparing_tree(
+    connection: &Connection,
+    workspace: &RunWorkspace,
+) -> Result<Option<PathBuf>, RunBindingReadError> {
+    let Some(root) = workspace.cut_tree_preparation() else {
+        return Ok(None);
+    };
+    let mount = workspace.repo_mount_id;
+    match workspace.preparing_worktree_id {
+        Some(id) => read_standing_tree_root(connection, mount, id),
+        None => Ok(read_tree_at(connection, mount, root)?.map(|_| root.to_owned())),
+    }
 }
 
 /// The folder of the daemon's standing tree `worktree_id`; `None` where it does not stand, not
 /// made yet, undone or retired. Fails where the rows cannot be read.
-pub(crate) fn read_standing_tree_root(
+fn read_standing_tree_root(
     connection: &Connection,
+    mount: RepoMountId,
     worktree_id: WorktreeId,
 ) -> Result<Option<PathBuf>, RunBindingReadError> {
     Ok(connection
         .prepare_cached(&SELECT_STANDING_TREE_ROOT_SQL)?
         .query_row(
-            named_params! { "@worktree_id": worktree_id.text().as_str() },
+            named_params! {
+                "@mount_id": mount.text().as_str(),
+                "@worktree_id": worktree_id.text().as_str(),
+            },
             |row| row.get::<_, String>(0),
         )
         .optional()?
@@ -208,17 +242,29 @@ pub(crate) fn read_standing_tree_root(
 /// `None` where it has none there. Fails where the rows cannot be read.
 pub(crate) fn read_tree_at(
     connection: &Connection,
+    mount: RepoMountId,
     folder: &Path,
 ) -> Result<Option<TreeBranch>, RunBindingReadError> {
     let execution_root = folder.to_string_lossy().into_owned();
     Ok(connection
         .prepare_cached(&SELECT_TREE_BRANCH_SQL)?
-        .query_row(named_params! { "@execution_root": execution_root }, |row| {
-            Ok(TreeBranch {
-                worktree_id: text_column(row, 0, |text| WorktreeId::new(&text))?,
-                branch: text_column(row, 1, GitRefName::new)?,
-                git_worktree_id: row.get(2)?,
-            })
-        })
-        .optional()?)
+        .query_row(
+            named_params! {
+                "@mount_id": mount.text().as_str(),
+                "@execution_root": execution_root,
+            },
+            |row| {
+                if row.get::<_, i64>(4)? != 1 {
+                    return Ok(None);
+                }
+                Ok(Some(TreeBranch {
+                    worktree_id: text_column(row, 0, |text| WorktreeId::new(&text))?,
+                    branch: text_column(row, 1, GitRefName::new)?,
+                    registration: optional_text_column(row, 2, TreeRegistration::parse)?,
+                    pending: optional_text_column(row, 3, PendingRebuild::parse)?,
+                }))
+            },
+        )
+        .optional()?
+        .flatten())
 }

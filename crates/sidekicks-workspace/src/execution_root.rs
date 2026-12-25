@@ -35,7 +35,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_contracts::worktree::lifecycle::{
     BranchContextId, WorkspaceExecutionRootPrepareRequest, WorkspaceExecutionRootPrepareResponse,
-    WorktreeId, WorktreeState,
+    WorktreeId,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
@@ -44,26 +44,23 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
-use self::bind::{ExistingWorktree, NewWorktree, RootMaterialization};
+use self::bind::{NewWorktree, RootMaterialization};
 use self::bracket::BracketGate;
 use crate::errors::{WorkspaceRefusal, WorkspaceServiceInvariantError};
 use crate::folder::absence::is_folder_gone;
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::turn_snapshot::service::TurnSnapshotService;
-use crate::git::worktree::creation::rebuild::{
-    TreeRebuildError, find_listed_tree, is_rebuild_leftover,
-};
+use crate::git::worktree::creation::rebuild::TreeRebuildError;
 use crate::git::worktree::creation::{
     NameCollision, WorktreeCreationError, WorktreeCreator, WorktreeNameRequest,
 };
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::occupancy::repository_mounts_of;
 use crate::git::worktree::reads::{LinkedTreeRecordError, read_listed_worktrees};
-use crate::git::worktree::rows::{newest_branch_context_join, standing_worktree_state_predicate};
+use crate::git::worktree::rows::reserved_tree_roots;
 use crate::git::worktree::service::{WorktreeService, WorktreeServiceError};
 use crate::git::worktree::setup::WorktreeSetupRunner;
 use crate::git::worktree::watch::WorkingFolderWatcher;
@@ -72,7 +69,7 @@ use crate::repo::root_resolver::RepoRootResolver;
 use crate::service::{
     AttachedMount, WorkspaceRow, WorkspaceService, WorkspaceServiceError, wire_path,
 };
-use crate::trust_envelope::same_location;
+use crate::trust_envelope::{is_contained_within, same_location};
 use sidekicks_contracts::place::Place;
 
 mod bind;
@@ -88,32 +85,6 @@ pub(crate) use self::bind::last_error_detail;
 /// live trees, its repository's retired trees whose folders still stand, its repository's trees of
 /// any state, and a rebuilt tree's base and the runs that worked in it.
 pub const EXECUTION_ROOT_SERVICE_STATEMENT_CAPACITY: usize = 5;
-
-// The daemon's trees on the mount that stand ready to work in, each with the branches its newest
-// context recorded, which a workspace moving in carries over; the tree's own stand in before any.
-static SELECT_STANDING_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT tree.id, tree.fs_root,
-        COALESCE(newest.base_branch, tree.base_ref),
-        COALESCE(newest.head_branch, tree.branch_name)
-   FROM worktrees AS tree
-   {newest}
-  WHERE tree.repo_mount_id = @repo_mount_id AND {standing}",
-        newest = newest_branch_context_join("tree"),
-        standing = standing_worktree_state_predicate("tree"),
-    )
-});
-
-// The daemon's retired trees on any mount of the mount's repository, a detached project's of the
-// same repository among them, whose folders the sweep has not yet dealt with.
-static SELECT_UNSWEPT_RETIRED_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT fs_root FROM worktrees
-  WHERE repo_mount_id IN ({}) AND state = '{}' AND cleaned_at IS NULL",
-        repository_mounts_of("@repo_mount_id"),
-        <&'static str>::from(WorktreeState::Retired)
-    )
-});
 
 // The folder of every tree the daemon made on any mount of the mount's repository, in any state.
 static SELECT_REPOSITORY_TREE_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -154,7 +125,7 @@ pub enum ExecutionRootError {
     /// The branch context was not written.
     #[error("the branch context was not written")]
     Write(#[from] WriteError),
-    /// git's id for a rebuilt or standing worktree was not written to its row.
+    /// A rebuilt worktree's registration was not written to its row.
     #[error("the worktree's git record was not written to its row")]
     Stamp(#[source] WriteError),
     /// A folder could not be resolved to compare it with a worktree's.
@@ -528,8 +499,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 RepoMountOutsideTrustEnvelopeReason::OutsideProject,
             ));
         }
-        // A retired tree git still lists is the sweep's to delete, so work done there would be
-        // lost; one a detached project of the same repository left counts too.
+        // Creation, rebuilding, put-back and discard all hold a checkout
+        // against use, including through another mount or a nested project.
         let target = folder_key(
             &self.git,
             workspace.place.as_ref(),
@@ -537,37 +508,22 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         )
         .await
         .map_err(ExecutionRootError::Folder)?;
-        for retired in self
-            .read_unswept_retired_roots(workspace.repo_mount_id)
-            .await?
-        {
-            if folder_key(&self.git, workspace.place.as_ref(), &retired)
+        let mount_id = workspace.repo_mount_id;
+        let blocked = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                reserved_tree_roots(connection, mount_id).map_err(ExecutionRootError::from)
+            })
+            .await?;
+        for path in blocked {
+            let key = folder_key(&self.git, workspace.place.as_ref(), &path)
                 .await
-                .map_err(ExecutionRootError::Folder)?
-                == target
-            {
+                .map_err(ExecutionRootError::Folder)?;
+            if is_contained_within(&target, &key) {
                 return Err(outside_trust_envelope(
                     RepoMountOutsideTrustEnvelopeReason::WorktreeRemoved,
                 ));
             }
-        }
-        // A tree a rebuild cut short left half made is the daemon's own, never a place to work.
-        let mount = self
-            .workspaces
-            .require_attached_mount(workspace.repo_mount_id)
-            .await?;
-        let listed = find_listed_tree(
-            &self.git,
-            workspace.place.as_ref(),
-            &mount.canonical_root,
-            &admitted.execution_root,
-        )
-        .await
-        .map_err(ExecutionRootError::TreeRecord)?;
-        if listed.as_ref().is_some_and(is_rebuild_leftover) {
-            return Err(outside_trust_envelope(
-                RepoMountOutsideTrustEnvelopeReason::OutsideProject,
-            ));
         }
         Ok(admitted.execution_root)
     }
@@ -654,66 +610,6 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         .map(|tree| tree.path)
         .collect();
         is_any_at(&self.git, workspace.place.as_ref(), &listed_roots, &target).await
-    }
-
-    // The daemon's standing tree at `folder`, `None` when it made none there.
-    async fn find_standing_worktree_at(
-        &self,
-        repo_mount_id: RepoMountId,
-        place: Option<&Place>,
-        folder: &Path,
-    ) -> Result<Option<ExistingWorktree>, ExecutionRootError> {
-        let target = folder_key(&self.git, place, folder)
-            .await
-            .map_err(ExecutionRootError::Folder)?;
-        let trees = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                connection
-                    .prepare_cached(&SELECT_STANDING_WORKTREES_SQL)?
-                    .query_map(
-                        named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
-                        |row| {
-                            Ok(ExistingWorktree {
-                                worktree_id: text_column(row, 0, |text| WorktreeId::new(&text))?,
-                                fs_root: PathBuf::from(row.get::<_, String>(1)?),
-                                base_branch: row.get(2)?,
-                                head_branch: row.get(3)?,
-                            })
-                        },
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(ExecutionRootError::from)
-            })
-            .await?;
-        for tree in trees {
-            if folder_key(&self.git, place, &tree.fs_root)
-                .await
-                .map_err(ExecutionRootError::Folder)?
-                == target
-            {
-                return Ok(Some(tree));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn read_unswept_retired_roots(
-        &self,
-        repo_mount_id: RepoMountId,
-    ) -> Result<Vec<PathBuf>, ExecutionRootError> {
-        self.reads
-            .read(ReadLength::Short, move |connection| {
-                connection
-                    .prepare_cached(&SELECT_UNSWEPT_RETIRED_ROOTS_SQL)?
-                    .query_map(
-                        named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
-                        |row| row.get::<_, String>(0).map(PathBuf::from),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(ExecutionRootError::from)
-            })
-            .await
     }
 }
 

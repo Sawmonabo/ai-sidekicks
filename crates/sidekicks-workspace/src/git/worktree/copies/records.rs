@@ -21,8 +21,10 @@ use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_lat
 use crate::git::worktree::kept_copy::{KeptCopyRowWrites, KeptWorktreeState, RowWriteError};
 use crate::git::worktree::put_back::{PutBackBranch, PutBackMark, PutBackMarks};
 use crate::git::worktree::removed_store::restore::{KeptCopyPutBackMarks, RecordedPutBack};
+use crate::git::worktree::removed_store::rollback::{ReturnRegistration, ReturningTree};
 use crate::git::worktree::removed_store::rows::KeptCopyMount;
 use crate::git::worktree::removed_store::{PendingKeptCopy, RemovedWorktreeStore};
+use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::wsl::{Request, Work};
 
 // A disconnected Windows request can release its database hold before the distribution
@@ -62,10 +64,11 @@ enum Query {
     Pending,
     State(KeptWorktreeState),
     Forget,
+    Renew(Box<TreeRegistration>),
     Taken(PathBuf),
     Mark(PutBackMark),
     Clear,
-    Record(PathBuf, Option<PutBackBranch>),
+    Record(PathBuf, Option<PutBackBranch>, Box<TreeRegistration>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,6 +84,7 @@ type Response = Result<Answer, String>;
 /// The only row this stream is allowed to change.
 pub(crate) enum Row<'a> {
     ReadOnly,
+    Returning(ReturningTree<'a>),
     Keeping(&'a PendingKeptCopy<'a>),
     Restoring(&'a KeptCopyPutBackMarks<'a>, &'a KeptCopyMount),
 }
@@ -101,15 +105,17 @@ impl Row<'_> {
             (Self::Keeping(writes), Query::Pending) => writes.record_pending().await?,
             (Self::Keeping(writes), Query::State(state)) => writes.record_state(&state).await?,
             (Self::Keeping(writes), Query::Forget) => writes.forget_pending().await?,
+            (Self::Keeping(writes), Query::Renew(next)) => writes.renew(&next).await?,
+            (Self::Returning(writes), Query::Renew(next)) => writes.renew(&next).await?,
             (Self::Restoring(marks, _), Query::Taken(folder)) => {
                 return Ok(Answer::Taken(marks.is_claimed(&folder).await?));
             }
             (Self::Restoring(marks, _), Query::Mark(mark)) => marks.write(&mark).await?,
             (Self::Restoring(marks, _), Query::Clear) => marks.clear().await?,
-            (Self::Restoring(marks, mount), Query::Record(folder, branch)) => {
+            (Self::Restoring(marks, mount), Query::Record(folder, branch, owner)) => {
                 return Ok(Answer::Recorded(
                     store
-                        .record_put_back(marks.kept, mount, &folder, branch.as_ref())
+                        .record_put_back(marks.kept, mount, &folder, branch.as_ref(), *owner)
                         .await?,
                 ));
             }
@@ -229,11 +235,24 @@ impl Desktop {
         &self,
         folder: &Path,
         branch: Option<PutBackBranch>,
+        owner: TreeRegistration,
     ) -> io::Result<Result<RecordedPutBack, String>> {
-        match self.call(Query::Record(folder.into(), branch)).await? {
+        match self
+            .call(Query::Record(folder.into(), branch, Box::new(owner)))
+            .await?
+        {
             Ok(Answer::Recorded(recorded)) => Ok(Ok(recorded)),
             Ok(_) => Err(unexpected()),
             Err(failure) => Ok(Err(failure)),
+        }
+    }
+}
+
+impl ReturnRegistration for Desktop {
+    async fn renew(&self, next: &TreeRegistration) -> io::Result<()> {
+        match self.ask(Query::Renew(Box::new(next.clone()))).await? {
+            Answer::Written => Ok(()),
+            _ => Err(unexpected()),
         }
     }
 }

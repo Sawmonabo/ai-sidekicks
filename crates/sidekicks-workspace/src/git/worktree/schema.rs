@@ -87,13 +87,12 @@ CREATE TABLE worktrees (
   branch_name           TEXT NOT NULL,
   base_ref              TEXT NOT NULL,          -- the base the branch was cut from, as given
   fs_root               TEXT NOT NULL,          -- the tree's folder
-  -- git's id for the tree: the name of the folder holding its record in the repository's
-  -- worktrees/, which a move and a repair keep, so a tree that moved is told from one the person
-  -- made on the same branch while git keeps that record; once it is pruned, git gives the name
-  -- to the next tree added at a folder of the same name. Written at the daemon's add and at a
-  -- put-back with the row, and again by a rebuild, which gives the tree a record of its own, and
-  -- by a bind of the tree standing at its folder again; a row with none is matched by no tree.
-  git_worktree_id       TEXT,
+  -- One verified checkout, repository and Git record. A read-only binding never
+  -- creates a registration. An unfinished creation may not have one yet.
+  git_registration      TEXT CHECK (git_registration IS NULL OR json_valid(git_registration)),
+  creation_base         TEXT CHECK (creation_base IS NULL OR json_valid(creation_base)),
+  pending_link          TEXT CHECK (pending_link IS NULL OR json_valid(pending_link)),
+  pending_rebuild       TEXT CHECK (pending_rebuild IS NULL OR json_valid(pending_rebuild)),
   state                 TEXT NOT NULL DEFAULT '{creating}'
     CHECK(state IN ({worktree_states})),
   created_at            TEXT NOT NULL,

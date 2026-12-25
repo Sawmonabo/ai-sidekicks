@@ -1,6 +1,6 @@
 //! The `creating` row a new tree holds from before git runs: written with `worktree.created` at the
 //! first name the walk hands git, moved to each next name before git tries it, and stamped with
-//! git's id for the tree once git has made it. A stop at any point so leaves a row naming the
+//! its verified registration once Git has made it. A stop at any point so leaves a row naming the
 //! folder and branch git was given, which the start settles.
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -69,6 +69,7 @@ impl<'a> CreatingRow<'a> {
             let moved = self
                 .writer
                 .write(vec![move_creating_row_statement(
+                    self.input.repo_mount_id,
                     &worktree_id,
                     &branch_name,
                     &fs_root,
@@ -89,7 +90,7 @@ impl<'a> CreatingRow<'a> {
             branch_name,
             base_ref: self.base_ref.clone(),
             fs_root,
-            git_worktree_id: None,
+            registration: None,
             now: now.clone(),
         };
         let Some(events) = self.events else {
@@ -132,8 +133,8 @@ impl<'a> CreatingRow<'a> {
         }
     }
 
-    /// Marks a written row `failed`, for a creation that ends with git having left nothing at its
-    /// name: the walk's own failure, with what git left already undone. Nothing for a row never
+    /// Marks a written row `failed` when the add cannot be verified. Any unverified
+    /// files remain at the recorded path. Does nothing for a row never
     /// written. Fails as the write fails.
     pub(super) async fn mark_failed(&self) -> Result<(), WorktreeCreationError> {
         if !self.is_written {

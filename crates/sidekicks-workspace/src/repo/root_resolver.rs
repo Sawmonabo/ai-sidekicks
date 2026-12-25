@@ -400,25 +400,6 @@ impl RepoRootResolver {
         }
     }
 
-    /// Runs git's own `worktree repair` in the working tree `root` in `place`, once a tree has
-    /// moved: in a moved main checkout it points the linked worktrees back at it, and in a moved
-    /// linked worktree it points the repository's record of that tree at its new folder. Fails
-    /// with `notReadable` when the call passes its bound, and `vcsError` when git could not start
-    /// or did not repair every tree, the cause kept in the service log.
-    pub(crate) async fn repair_working_trees(
-        &self,
-        place: Option<&Place>,
-        root: &Path,
-    ) -> Result<(), RepoRefusal> {
-        let call = GitCall::write(in_folder(root, &["worktree", "repair"]))
-            .with_timeout(Some(ROOT_RESOLUTION_GIT_TIMEOUT));
-        self.git
-            .run(place, call)
-            .await
-            .map(drop)
-            .map_err(|error| vcs_refusal(&error))
-    }
-
     // The list's first record, each link resolved, when git asked from inside it names it as its
     // own top level and the same common folder; `None` when it is no such working tree.
     async fn verify_main_checkout(

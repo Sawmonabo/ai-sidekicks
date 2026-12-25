@@ -4,17 +4,16 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
-use sidekicks_platforms::{PathRules, real_path, relative_path};
+use sidekicks_platforms::{create_new_file, real_path};
 use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree};
 use tokio::task::JoinError;
 
 use super::unmarked_names::Reservation;
 use super::{PutBackBranch, PutBackFailure, PutBackStepError, PutBackTools, at};
-use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{
     CONFIG_UNSET_EXIT_CODE, GitCall, GitError, GitRunner, background_read, in_folder,
 };
@@ -27,6 +26,7 @@ use crate::git::worktree::reads::{
     RECORD_GITDIR_FILE_NAME, RECORD_LOCK_FILE_NAME,
 };
 use crate::git::worktree::tree_records::hold_records;
+pub(super) use crate::git::worktree::tree_records::links::LinkingFiles;
 
 // What a record's `commondir` holds: the repository's git common folder, two folders up.
 const COMMONDIR_TEXT: &[u8] = b"../..\n";
@@ -230,12 +230,6 @@ pub(super) async fn read_linking_settings(
     Ok(settings)
 }
 
-// A tree's two linking files as written: its `.git` file and its record's `gitdir`.
-pub(super) struct LinkingFiles {
-    pub(super) tree_git_file: String,
-    record_gitdir: String,
-}
-
 // The linking files of the tree at `target_folder` and its record at `record_folder`, from their
 // real paths as git writes them: absolute, or each relative to the other when the repository asks,
 // the repository first set to read relative ones where it does not yet.
@@ -258,13 +252,7 @@ pub(super) async fn prepare_linking_files(
     })
     .await
     .map_err(LinkingFilesError::Interrupted)??;
-    if !settings.is_relative {
-        return Ok(LinkingFiles {
-            tree_git_file: format!("gitdir: {}\n", record.display()),
-            record_gitdir: format!("{}\n", tree.join(GIT_ENTRY_NAME).display()),
-        });
-    }
-    if !settings.has_relative_extension {
+    if settings.is_relative && !settings.has_relative_extension {
         for (key, value) in [
             ("core.repositoryFormatVersion", "1"),
             ("extensions.relativeWorktrees", "true"),
@@ -287,16 +275,11 @@ pub(super) async fn prepare_linking_files(
             })
     };
     let (tree_text, record_text) = (text(&tree)?, text(&record)?);
-    Ok(LinkingFiles {
-        tree_git_file: format!(
-            "gitdir: {}\n",
-            relative_path(PathRules::NATIVE, &record_text, &tree_text)
-        ),
-        record_gitdir: format!(
-            "{}/{GIT_ENTRY_NAME}\n",
-            relative_path(PathRules::NATIVE, &tree_text, &record_text)
-        ),
-    })
+    Ok(LinkingFiles::new(
+        &tree_text,
+        &record_text,
+        settings.is_relative,
+    ))
 }
 
 // Writes the new record: the kept record's entries but its lock, which is already written, then
@@ -312,22 +295,27 @@ pub(super) async fn write_record(
 ) -> Result<(), PutBackStepError> {
     copy_kept_record(&kept_folder.join(KEPT_RECORD_ENTRY), record_folder).await?;
     let commondir = record_folder.join(RECORD_COMMONDIR_FILE_NAME);
-    tokio::fs::write(&commondir, COMMONDIR_TEXT)
-        .await
-        .map_err(at(&commondir))?;
+    write_new_link(&commondir, COMMONDIR_TEXT).await?;
     if let Some(payload) = payload {
         write_back_ref_store(payload, kept_folder, record_folder)
             .await
             .map_err(PutBackStepError::SavedState)?;
     }
     let gitdir = record_folder.join(RECORD_GITDIR_FILE_NAME);
-    tokio::fs::write(&gitdir, &linking.record_gitdir)
-        .await
-        .map_err(at(&gitdir))?;
+    write_new_link(&gitdir, linking.record_gitdir.as_bytes()).await?;
     if let Some(new_branch) = new_branch {
         point_record_at_branch(tools, record_folder, &new_branch.name).await?;
     }
     Ok(())
+}
+
+async fn write_new_link(path: &Path, contents: &[u8]) -> Result<(), PutBackStepError> {
+    let name = path.to_owned();
+    let contents = contents.to_vec();
+    tokio::task::spawn_blocking(move || create_new_file(&name, 0o644)?.write_all(&contents))
+        .await
+        .map_err(PutBackStepError::Interrupted)?
+        .map_err(at(path))
 }
 
 // Copies each entry of the kept record into `record_folder` but its lock, cloned where the volume
@@ -340,7 +328,10 @@ async fn copy_kept_record(
     tokio::task::spawn_blocking(move || {
         for entry in fs::read_dir(&kept_record).map_err(at(&kept_record))? {
             let name = entry.map_err(at(&kept_record))?.file_name();
-            if name == RECORD_LOCK_FILE_NAME {
+            if name == RECORD_LOCK_FILE_NAME
+                || name == RECORD_COMMONDIR_FILE_NAME
+                || name == RECORD_GITDIR_FILE_NAME
+            {
                 continue;
             }
             copy_tree(

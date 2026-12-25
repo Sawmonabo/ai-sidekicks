@@ -187,6 +187,7 @@ pub(crate) struct WorktreeCleanupRequests {
 // What every request and the job's runs share.
 struct WorktreeCleanup {
     scheduler: Arc<Scheduler>,
+    creator: Arc<WorktreeCreator>,
     worktrees: Arc<WorktreeService>,
     removal: Arc<WorktreeRemoval>,
     setup: Arc<WorktreeSetupRunner>,
@@ -454,6 +455,7 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
     let cleanup = WorktreeCleanupRequests {
         shared: Arc::new(WorktreeCleanup {
             scheduler,
+            creator: Arc::clone(&creator),
             worktrees: Arc::clone(&repo.worktrees),
             removal: Arc::clone(&removal),
             setup: Arc::clone(&setup),
@@ -604,6 +606,17 @@ impl WorktreeCleanup {
         cancel: &CancellationToken,
     ) -> MeteredJobOutcome<WorktreeCleanupWorkUnit> {
         self.is_requested.store(false, Ordering::Release);
+        let mut retried = 0;
+        if !cancel.is_cancelled() {
+            let attempts = self.creator.retry_interrupted_creations().await;
+            retried = attempts.settled_worktree_ids.len() + attempts.failures.len();
+            for failure in attempts.failures {
+                tracing::warn!(
+                    error = &failure as &(dyn Error + 'static),
+                    "an interrupted worktree creation still needs recovery"
+                );
+            }
+        }
         let repair = self.removal.finish_interrupted_kept_copies(cancel).await;
         for failure in &repair.failures {
             tracing::warn!(
@@ -621,8 +634,10 @@ impl WorktreeCleanup {
         };
         self.setup.forget_retired().await;
         let swept = swept?;
-        let trees =
-            swept.retired.len() + swept.kept.len() + repair.repaired_removed_worktree_ids.len();
+        let trees = retried
+            + swept.retired.len()
+            + swept.kept.len()
+            + repair.repaired_removed_worktree_ids.len();
         let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
         let mut workload = JobWorkload::of(WorktreeCleanupWorkUnit::Runs, 1);
         workload.add(WorktreeCleanupWorkUnit::Trees, count(trees));
@@ -718,14 +733,13 @@ impl WorkspaceWork {
     }
 }
 
-/// Settles the worktree creations a stop cut off, logging each failure, which the next start
-/// tries again. Run once at the start before the socket serves, since a creation under way holds
-/// the same kind of row.
+/// Records creations interrupted by a stop and retains failures for later cleanup.
+/// Read the initial set before the socket serves. A new creation uses the same row state.
 pub(crate) async fn settle_interrupted_creations(creator: &WorktreeCreator) {
     for failure in creator.finish_interrupted_creations().await.failures {
         tracing::warn!(
             error = &failure as &(dyn Error + 'static),
-            "a worktree a stop left mid-creation could not be settled; the next start tries again"
+            "an interrupted worktree creation could not be settled at startup"
         );
     }
 }

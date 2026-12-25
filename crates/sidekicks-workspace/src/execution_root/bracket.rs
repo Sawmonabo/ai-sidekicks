@@ -6,25 +6,59 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use notify::Watcher;
 use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::worktree::lifecycle::BranchContextId;
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-
-use super::bind::{
-    DELETE_BRANCH_CONTEXT_SQL, MaterializedRoot, RootMaterialization, RootProvenance,
-    last_error_detail,
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
+
+use super::bind::{MaterializedRoot, RootMaterialization, RootProvenance, last_error_detail};
 use super::{ExecutionRootError, ExecutionRootService, PreparedExecutionRoot};
 use crate::git::worktree::carry::{KeptStash, kept_stash_failure};
-use crate::row_guards::assert_mode_offered;
+use crate::git::worktree::rows::execution_inside_tree;
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
+use crate::row_guards::{
+    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
+    PREPARING_WORKTREE_METADATA_PATH, assert_mode_offered,
+};
 use crate::service::preparation::CompletedRootPreparation;
 use crate::service::{AttachedMount, WorkspaceRow};
 
 // What a failure's cleanups name, as a log line says it.
 const PREPARATION_OPERATION: &str = "execution root preparation";
+
+// A lost acknowledgment can hide a committed preparation. An existing
+// claimant, a changed mount or an adopted tree stops the entire retirement.
+static UNADOPTED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM workspaces AS workspace
+          JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+         WHERE workspace.id = @workspace AND workspace.state = '{}'
+           AND mount.id = @mount
+           AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') = @common
+           AND json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}') = @tree
+           AND NOT EXISTS (SELECT 1 FROM branch_contexts
+                            WHERE worktree_id = @tree AND id IS NOT @context)
+           AND NOT EXISTS (
+             SELECT 1 FROM workspaces AS other
+             JOIN repo_mounts AS other_mount ON other_mount.id = other.repo_mount_id
+             WHERE other.id <> @workspace AND other.state <> '{archived}'
+               AND other_mount.place IS mount.place
+               AND ({inside} OR {bound}
+                    OR json_extract(other.metadata, '{CHECKOUT_ROOT_METADATA_PATH}') = @root))",
+        <&'static str>::from(WorkspaceState::Preparing),
+        archived = <&'static str>::from(WorkspaceState::Archived),
+        inside = execution_inside_tree("other.fs_root", "@root"),
+        bound = execution_inside_tree(
+            &format!("json_extract(other.metadata, '{BOUND_ROOT_METADATA_PATH}')"),
+            "@root",
+        ),
+    )
+});
 
 /// Whether a preparation passes the write gate first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,11 +115,13 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                     .await);
             }
         };
-        let branch_context_id = match self.write_branch_context(workspace_id, &materialized).await {
+        let branch_context_id = match self.write_branch_context(workspace, &materialized).await {
             Ok(branch_context_id) => branch_context_id,
             Err(failure) => {
                 // A root no context names is invisible to the sweep, so it is undone here.
-                let undo_failures = self.undo_created_root(&materialized, None).await;
+                let undo_failures = self
+                    .undo_created_root(workspace, mount, &materialized, None)
+                    .await;
                 let failure = naming_carried_stash(&materialized, failure);
                 return Err(self
                     .fail_preparation(workspace, failure, undo_failures, kept_root)
@@ -93,6 +129,14 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             }
         };
         let completed = CompletedRootPreparation {
+            mount,
+            rebuild: match &materialized.provenance {
+                RootProvenance::Rebuilt(rebuilt) => Some((&rebuilt.publish, &rebuilt.branch)),
+                RootProvenance::Bound | RootProvenance::Created => None,
+            },
+            tree: materialized
+                .worktree_id
+                .zip(materialized.registration.as_deref()),
             execution_root: materialized.execution_root.clone(),
             checkout_root: materialized.checkout_root.clone(),
             execution_mode: Some(materialized.execution_mode),
@@ -104,7 +148,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .await
         {
             let undo_failures = self
-                .undo_created_root(&materialized, Some(branch_context_id))
+                .undo_created_root(workspace, mount, &materialized, Some(branch_context_id))
                 .await;
             let failure = naming_carried_stash(&materialized, failure.into());
             // Left `preparing` with no root, a rebuilt tree's workspace would make a new tree.
@@ -160,40 +204,75 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         }
     }
 
-    // Undoes a tree this preparation made but could not hand over, which nothing else reclaims:
-    // its branch context when one was written, then its retirement, which frees its branch while
-    // the sweep reclaims the folder. Each step runs after an earlier one failed, and the failures
-    // are answered for the caller to carry beside its own.
+    // Only a tree made by this preparation can be retired. Remove its
+    // context in the same transaction, never ahead of the adoption check.
     async fn undo_created_root(
         &self,
+        workspace: &WorkspaceRow,
+        mount: &AttachedMount,
         materialized: &MaterializedRoot,
         branch_context_id: Option<BranchContextId>,
     ) -> Vec<Box<dyn Error + Send + Sync>> {
-        let (RootProvenance::Created, Some(worktree_id)) =
-            (materialized.provenance, materialized.worktree_id)
-        else {
+        let (RootProvenance::Created, Some(id), Some(owner), Some(common)) = (
+            &materialized.provenance,
+            materialized.worktree_id,
+            materialized.registration.as_deref(),
+            mount.common_folder_anchor.as_ref(),
+        ) else {
             return Vec::new();
         };
-        let mut failures: Vec<Box<dyn Error + Send + Sync>> = Vec::new();
-        if let Some(branch_context_id) = branch_context_id {
-            let deleted = self
-                .writer
-                .write(vec![WriteStatement {
-                    sql: Cow::Borrowed(DELETE_BRANCH_CONTEXT_SQL),
-                    bindings: StatementBindings::Named(vec![text_binding(
-                        "@id",
-                        branch_context_id.text().as_str(),
-                    )]),
-                    expected_row_count: Some(1),
-                }])
-                .await;
-            if let Err(failure) = deleted {
-                failures.push(Box::new(failure));
+        let retired: Result<(), Box<dyn Error + Send + Sync>> = async {
+            let row = self.worktrees.require_worktree(&id).await?;
+            if row.repo_mount_id != mount.id
+                || row.place != mount.place
+                || Path::new(row.fs_root.as_str()) != materialized.checkout_root
+                || row.registration.as_ref() != Some(owner)
+                || read_registration(
+                    &self.git,
+                    row.place.as_ref(),
+                    &materialized.checkout_root,
+                    RegistrationRead::Check,
+                )
+                .await?
+                .as_ref()
+                    != Some(owner)
+            {
+                return Err(Box::<dyn Error + Send + Sync>::from(
+                    super::rebuild::unverified(),
+                ));
             }
+            let context = branch_context_id.map(|id| id.text());
+            let mut statements = vec![WriteStatement {
+                sql: Cow::Borrowed(UNADOPTED_SQL.as_str()),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@workspace", workspace.id.text().as_str()),
+                    text_binding("@mount", mount.id.text().as_str()),
+                    text_binding("@common", &common.to_string_lossy()),
+                    text_binding("@tree", id.text().as_str()),
+                    text_binding("@root", row.fs_root.as_str()),
+                    nullable_text_binding("@context", context.as_ref().map(|id| id.as_str())),
+                ]),
+                expected_row_count: Some(1),
+            }];
+            if let Some(context) = context {
+                statements.push(WriteStatement {
+                    sql: Cow::Borrowed(
+                        "DELETE FROM branch_contexts WHERE id = @id
+                        AND workspace_id = @workspace AND worktree_id = @tree",
+                    ),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@id", context.as_str()),
+                        text_binding("@workspace", workspace.id.text().as_str()),
+                        text_binding("@tree", id.text().as_str()),
+                    ]),
+                    expected_row_count: Some(1),
+                });
+            }
+            self.worktrees.retire_unadopted(&row, statements).await?;
+            Ok(())
         }
-        if let Err(failure) = self.worktrees.retire_unadopted(&worktree_id).await {
-            failures.push(Box::new(failure));
-        }
+        .await;
+        let failures = retired.err().into_iter().collect();
         // The retired tree's card goes once its retirement is written.
         self.setup.forget_retired().await;
         failures

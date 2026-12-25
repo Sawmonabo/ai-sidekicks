@@ -162,22 +162,32 @@ impl WorkspaceEventEmitter {
             .prelude_results)
     }
 
-    /// Appends `session.notice.posted` of kind `worktreeRebuilt` on `session_id`'s log: a run's
-    /// setup rebuilt the session's deleted tree from `branch`. Fails as [`SessionEventEmitError`]
-    /// says.
-    pub(crate) async fn emit_worktree_rebuilt(
+    /// Commits the rebuild notice and workspace adoption together. A run-owned
+    /// workspace emits only the notice. Fails if either append or its guards fail.
+    pub(crate) async fn emit_rebuilt_workspace(
         &self,
-        session_id: SessionId,
+        input: EmitWorkspaceEventInput,
+        is_run_owned: bool,
         branch: GitRefName,
-    ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
+        linkage: SessionEventLinkage,
+    ) -> Result<(), SessionEventEmitError> {
+        let session_id = input.session_id;
         let event = SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
             SessionNotice::WorktreeRebuilt { session_id, branch },
         ));
-        let draft = SessionEventDraft::of_session(session_id, &event)?;
-        Ok(self
-            .appender
-            .append(draft, SessionEventLinkage::default())
-            .await?)
+        let notice = SessionEventDraft::of_session(session_id, &event)?;
+        if is_run_owned {
+            self.appender.append(notice, linkage).await?;
+        } else {
+            let prepared = workspace_draft(WorkspaceTransition::Prepared, input)?;
+            self.appender
+                .append_together(vec![
+                    (prepared, linkage),
+                    (notice, SessionEventLinkage::default()),
+                ])
+                .await?;
+        }
+        Ok(())
     }
 
     async fn append_workspace_event(

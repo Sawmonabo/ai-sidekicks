@@ -9,23 +9,32 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use sidekicks_contracts::git::shared::GitRefName;
-use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId, WorkspaceState};
-use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::repo::mount::{
+    ExecutionMode, RepoMountState, WorkspaceId, WorkspaceState,
+};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
 
-use super::{WorkspaceRow, WorkspaceService, WorkspaceServiceError, prelude, row_write_failure};
+use super::{
+    AttachedMount, WorkspaceRow, WorkspaceService, WorkspaceServiceError, prelude, root_mismatch,
+    row_write_failure,
+};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
 use crate::event_emitter::EmitWorkspaceEventInput;
+use crate::git::worktree::rows::{outside_reserved_trees, standing_worktree_state_predicate};
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 use crate::last_error::normalize_workspace_last_error;
 use crate::row_guards::{
-    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, LAST_ERROR_METADATA_PATH,
-    PREPARING_WORKTREE_METADATA_PATH, assert_absolute_execution_root, assert_mode_offered,
-    expect_single_row_changed,
+    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
+    LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH, assert_absolute_execution_root,
+    assert_mode_offered, expect_single_row_changed,
 };
+use crate::trust_envelope::same_location;
 
 // `rootLost` is a legal predecessor so a failed preparation can be retried. The root is cleared,
 // since a lost root would keep matching approvals, and so is `lastError`, so the retried row does
@@ -65,7 +74,25 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
                           '{BOUND_ROOT_METADATA_PATH}', @bound_root)
           END,
           updated_at = @now
-    WHERE id = @workspace_id AND state = '{preparing}'",
+    WHERE id = @workspace_id AND state = '{preparing}'
+      AND repo_mount_id = @repo_mount_id AND execution_mode = @mode
+      AND EXISTS (SELECT 1 FROM repo_mounts AS mount
+                   WHERE mount.id = @repo_mount_id AND mount.state = '{attached}'
+                     AND mount.place IS @place AND mount.canonical_root = @mount_root
+                     AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') IS @common)
+      AND {admitted}
+      AND (coalesce(@execution_mode, execution_mode) <> '{provisioned}' OR EXISTS (
+           SELECT 1 FROM worktrees AS tree
+            WHERE tree.repo_mount_id = @repo_mount_id AND tree.fs_root = @checkout_root
+              AND tree.git_registration = @registration AND {standing}
+              AND tree.id = @worktree_id
+              AND EXISTS (SELECT 1 FROM branch_contexts AS context
+                           WHERE context.workspace_id = @workspace_id
+                             AND context.worktree_id = tree.id)))",
+        attached = <&'static str>::from(RepoMountState::Attached),
+        provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
+        admitted = outside_reserved_trees("@fs_root"),
+        standing = standing_worktree_state_predicate("tree"),
         ready = <&'static str>::from(WorkspaceState::Ready),
         preparing = <&'static str>::from(WorkspaceState::Preparing),
     )
@@ -99,7 +126,13 @@ static MARK_ROOT_LOST_WITHOUT_DETAIL_SQL: LazyLock<String> =
 /// What a finished preparation made: the root runs work in and the checkout it sits in, with the
 /// mode it was made in and, after a move, the folder now bound.
 #[derive(Clone, Debug)]
-pub(crate) struct CompletedRootPreparation {
+pub(crate) struct CompletedRootPreparation<'a> {
+    /// The mount that admitted or provisioned this checkout.
+    pub(crate) mount: &'a AttachedMount,
+    /// Commits the renewed registration and its notice with this adoption.
+    pub(crate) rebuild: Option<(&'a WriteStatement, &'a GitRefName)>,
+    /// The registration admitted for creation, binding or transfer.
+    pub(crate) tree: Option<(WorktreeId, &'a TreeRegistration)>,
     /// The execution root, which becomes the approvals' scope.
     pub(crate) execution_root: PathBuf,
     /// The top level of the working tree the root sits in, which every turn snapshot captures.
@@ -186,12 +219,11 @@ impl WorkspaceService {
     /// root, checkout, mode and bound folder `completed` names and clearing any recorded failure.
     /// Fails with a non-absolute-root invariant for a path that names no complete location, and
     /// with an illegal-transition invariant from any state but `preparing`; refuses
-    /// `workspace.notFound`, and as [`Self::admit_folder`] refuses the root once it waited for the
-    /// retired-tree cleanup to delete a folder holding its checkout.
+    /// `workspace.notFound`, a changed worktree or a folder that can no longer be admitted.
     pub(crate) async fn complete_root_preparation(
         &self,
         workspace_id: WorkspaceId,
-        completed: &CompletedRootPreparation,
+        completed: &CompletedRootPreparation<'_>,
     ) -> Result<(), WorkspaceServiceError> {
         let row = self.require_workspace_row(workspace_id).await?;
         assert_absolute_execution_root(
@@ -204,9 +236,14 @@ impl WorkspaceService {
             assert_absolute_execution_root(bound_root, workspace_id, row.place.as_ref())?;
         }
         refuse_illegal_predecessor(&row, &[WorkspaceState::Preparing], "finish preparing")?;
-        // Held until the write commits, so the cleanup never deletes the checkout under it; a
-        // preparation that waited out a deletion there is admitted again.
-        let written = self
+        // Hold through the write. A move or replacement while waiting must
+        // not inherit a previously admitted checkout.
+        let mount = completed.mount;
+        let place = mount.place.as_ref();
+        if row.repo_mount_id != mount.id || row.place != mount.place {
+            return Err(root_mismatch().into());
+        }
+        let _written = self
             .occupancy
             .hold_folder_for_write(
                 &self.resolver.git,
@@ -215,15 +252,59 @@ impl WorkspaceService {
             )
             .await
             .map_err(WorkspaceServiceError::Folder)?;
-        if written.has_waited {
-            self.admit_folder(workspace_id, &completed.execution_root)
-                .await?;
+        let admitted = self
+            .admit_on_healthy_mount(mount, &completed.execution_root, Some(workspace_id))
+            .await?;
+        if !same_location(place, &admitted.execution_root, &completed.execution_root)
+            || !same_location(place, &admitted.checkout_root, &completed.checkout_root)
+        {
+            return Err(root_mismatch().into());
         }
+        let mode = completed.execution_mode.unwrap_or(row.execution_mode);
+        let registration = if mode == ExecutionMode::ProvisionedWorktree {
+            let found = read_registration(
+                &self.resolver.git,
+                place,
+                &completed.checkout_root,
+                RegistrationRead::Check,
+            )
+            .await
+            .map_err(|error| WorkspaceServiceError::Folder(std::io::Error::other(error)))?
+            .ok_or_else(root_mismatch)?;
+            let (_, owner) = completed.tree.ok_or_else(root_mismatch)?;
+            if owner != &found {
+                return Err(root_mismatch().into());
+            }
+            Some(owner.text())
+        } else {
+            None
+        };
         let statement = WriteStatement {
             sql: Cow::Borrowed(COMPLETE_ROOT_PREPARATION_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
                 text_binding("@workspace_id", workspace_id.text().as_str()),
                 text_binding("@fs_root", &completed.execution_root.to_string_lossy()),
+                text_binding("@repo_mount_id", mount.id.text().as_str()),
+                text_binding("@mount_root", &mount.canonical_root.to_string_lossy()),
+                (Cow::Borrowed("@place"), place_value(place)),
+                text_binding("@mode", <&'static str>::from(row.execution_mode)),
+                nullable_text_binding(
+                    "@common",
+                    mount
+                        .common_folder_anchor
+                        .as_deref()
+                        .map(Path::to_string_lossy)
+                        .as_deref(),
+                ),
+                nullable_text_binding("@registration", registration.as_deref()),
+                nullable_text_binding(
+                    "@worktree_id",
+                    completed
+                        .tree
+                        .map(|(id, _)| id.text())
+                        .as_ref()
+                        .map(|text| text.as_str()),
+                ),
                 nullable_text_binding(
                     "@execution_mode",
                     completed.execution_mode.map(<&'static str>::from),
@@ -241,13 +322,25 @@ impl WorkspaceService {
             ]),
             expected_row_count: Some(1),
         };
-        let appended = self
-            .write_transition(row.is_run_owned, prelude(statement), async |linkage| {
+        let mut linkage = prelude(statement);
+        let appended = if let Some((publish, branch)) = completed.rebuild {
+            linkage.transactional_prelude.insert(0, publish.clone());
+            self.events
+                .emit_rebuilt_workspace(
+                    event_input(&row),
+                    row.is_run_owned,
+                    branch.clone(),
+                    linkage,
+                )
+                .await
+        } else {
+            self.write_transition(row.is_run_owned, linkage, async |linkage| {
                 self.events
                     .emit_workspace_prepared(event_input(&row), linkage)
                     .await
             })
-            .await;
+            .await
+        };
         expect_single_row_changed(appended, workspace_id, "finish preparing", "it")?;
         Ok(())
     }
@@ -334,20 +427,6 @@ impl WorkspaceService {
             Err(error) if error.refused_statement_index().is_some() => Ok(false),
             Err(error) => Err(WorkspaceServiceError::Append(error)),
         }
-    }
-
-    /// Tells `session_id` its deleted tree was rebuilt from `branch` at its run's setup, with one
-    /// `worktreeRebuilt` notice. Fails as the append fails.
-    pub(crate) async fn post_worktree_rebuilt(
-        &self,
-        session_id: SessionId,
-        branch: GitRefName,
-    ) -> Result<(), WorkspaceServiceError> {
-        self.events
-            .emit_worktree_rebuilt(session_id, branch)
-            .await
-            .map(drop)
-            .map_err(WorkspaceServiceError::Append)
     }
 }
 

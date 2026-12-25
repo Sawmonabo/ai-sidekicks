@@ -1,7 +1,6 @@
 //! Snapshots run in the checkout's distribution. The owner folder is relative to the
 //! daemon's private data mount. No Windows file API sees a Linux repository path.
 
-use std::collections::BTreeSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -22,7 +21,7 @@ use super::refs::RunSnapshotPoint;
 use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SnapshotPoint};
 use super::retention::RunContextKey;
 use super::service::TurnSnapshotCaptureInput;
-use super::uncommitted_work::{TreeRunCaptures, put_back_uncommitted_work};
+use super::uncommitted_work::{RestoreTarget, TreeRunCaptures, put_back_uncommitted_work};
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
@@ -101,10 +100,8 @@ pub(crate) enum Task {
     Sweep(Location),
     /// A rebuilt worktree's files excluded from the fresh checkout.
     Recover {
-        tree: PathBuf,
-        head: String,
+        target: Box<RestoreTarget>,
         captures: Vec<TreeRunCaptures>,
-        kept: BTreeSet<PathBuf>,
     },
 }
 
@@ -306,26 +303,17 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             stream.reply(&result).await
         }
         Task::Recover {
-            tree,
-            head,
+            target,
             mut captures,
-            kept,
         } => {
-            require_absolute(&tree)?;
+            require_absolute(&target.tree)?;
             for capture in &mut captures {
                 capture.owner_folder = mounted(data, &capture.owner_folder)?;
             }
-            let recovered = put_back_uncommitted_work(
-                git,
-                None,
-                &recorder.packing,
-                &tree,
-                &head,
-                &captures,
-                &kept,
-            )
-            .await
-            .map_err(io::Error::other)?;
+            let recovered =
+                put_back_uncommitted_work(git, None, &recorder.packing, &target, &captures)
+                    .await
+                    .map_err(io::Error::other)?;
             stream.reply(&recovered).await
         }
     }

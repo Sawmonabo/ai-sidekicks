@@ -766,38 +766,42 @@ pub(crate) async fn linked_pointers(
 
 /// Reads a regular Git pointer. Fails on a link, special file, oversize or unreadable entry.
 pub(crate) async fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    use std::io::Read as _;
+    sidekicks_std::file::bounded_read::read_within_ceiling(path, read_pointer_here).await
+}
 
+fn read_pointer_here(path: &Path) -> io::Result<Option<Vec<u8>>> {
     use sidekicks_platforms::{RegularFileOpen, entry_identity, open_regular_file};
-    use sidekicks_std::file::bounded_read::read_within_ceiling;
 
-    read_within_ceiling(path, |path| {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Ok(None);
-        };
-        // Some systems refuse to open a folder as a file even for reading.
-        if name == GIT_ENTRY_NAME && entry_identity(path).is_ok_and(|entry| entry.is_folder) {
-            return Ok(None);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(None);
+    };
+    // Some systems refuse to open a folder as a file even for reading.
+    if name == GIT_ENTRY_NAME && entry_identity(path).is_ok_and(|entry| entry.is_folder) {
+        return Ok(None);
+    }
+    let file = match open_regular_file(parent, Path::new(name)) {
+        Ok(RegularFileOpen::Opened(file)) => file,
+        Ok(RegularFileOpen::Gone) => return Ok(None),
+        Ok(RegularFileOpen::Link | RegularFileOpen::SpecialFile) => {
+            return Err(io::Error::other("a Git pointer is not a regular file"));
         }
-        let file = match open_regular_file(parent, Path::new(name)) {
-            Ok(RegularFileOpen::Opened(file)) => file,
-            Ok(RegularFileOpen::Gone) => return Ok(None),
-            Ok(RegularFileOpen::Link | RegularFileOpen::SpecialFile) => {
-                return Err(io::Error::other("a Git pointer is not a regular file"));
-            }
-            Err(error) if is_missing_entry(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        // Allow four UTF-8 bytes per character, the gitdir prefix and a trailing CRLF.
-        let limit = FILE_PATH_MAX_LEN * 4 + GIT_FILE_PREFIX.len() + 2;
-        let mut contents = Vec::new();
-        file.take(limit as u64 + 1).read_to_end(&mut contents)?;
-        if contents.len() > limit {
-            return Err(io::Error::other("a Git pointer is too long"));
-        }
-        Ok(Some(contents))
-    })
-    .await
+        Err(error) if is_missing_entry(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    pointer_bytes(&file).map(Some)
+}
+
+/// Reads an already open Git pointer. Blocks and fails on oversized or unreadable contents.
+pub(super) fn pointer_bytes(file: &std::fs::File) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    // Allow four UTF-8 bytes per character, the gitdir prefix and a trailing CRLF.
+    let limit = FILE_PATH_MAX_LEN * 4 + GIT_FILE_PREFIX.len() + 2;
+    let mut contents = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut contents)?;
+    if contents.len() > limit {
+        return Err(io::Error::other("a Git pointer is too long"));
+    }
+    Ok(contents)
 }
 
 /// The `.git` file a linked tree's record names in its `gitdir`, with surrounding whitespace
@@ -811,7 +815,8 @@ pub(crate) async fn read_record_git_file(record_folder: &Path) -> io::Result<Opt
     parse_gitdir(record_folder, &contents)
 }
 
-fn parse_gitdir(record_folder: &Path, contents: &[u8]) -> io::Result<Option<PathBuf>> {
+/// Resolves a saved backlink from the record's verified location before or after a move.
+pub(crate) fn parse_gitdir(record_folder: &Path, contents: &[u8]) -> io::Result<Option<PathBuf>> {
     let gitdir = contents.trim_ascii();
     if gitdir.is_empty() {
         return Ok(None);

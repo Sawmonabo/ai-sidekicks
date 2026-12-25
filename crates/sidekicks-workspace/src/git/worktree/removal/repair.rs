@@ -321,7 +321,7 @@ impl RemovalShared {
         let store = &self.deps.removed_worktrees;
         let removed_worktree_id = unfinished.removed_worktree_id;
         let kept_folder = PathBuf::from(unfinished.kept_folder.as_str());
-        let location = copies::recover(&self.deps.git, &self.deps.worktrees_folder, unfinished)
+        let location = copies::recover(store, &self.deps.worktrees_folder, unfinished)
             .await
             .map_err(WorktreeRemovalError::Folder)?;
         if let DiscardLocation::Original(folder) = location {
@@ -369,21 +369,26 @@ impl RemovalShared {
                     row: row.clone(),
                     record_removal,
                 });
+            } else if !moved {
+                self.list_incomplete_retired(
+                    &unfinished.original_worktree_id,
+                    removed_worktree_id,
+                    registered,
+                )
+                .await?;
             } else {
                 // A retired tree the sweep was keeping aside. Finish both writes together.
                 self.deps
                     .worktrees
                     .record_kept_aside(&unfinished.original_worktree_id, finish)
                     .await?;
-                if moved {
-                    store
-                        .remove_record_after_move(removed_worktree_id)
-                        .await
-                        .map_err(|record| WorktreeRemovalError::RecordRemoval {
-                            record,
-                            sweep: None,
-                        })?;
-                }
+                store
+                    .remove_record_after_move(removed_worktree_id)
+                    .await
+                    .map_err(|record| WorktreeRemovalError::RecordRemoval {
+                        record,
+                        sweep: None,
+                    })?;
             }
         } else {
             // A live checkout or a lost registration can never authorize retirement.

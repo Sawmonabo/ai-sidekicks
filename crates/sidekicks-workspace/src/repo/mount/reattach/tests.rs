@@ -32,6 +32,7 @@ use crate::git::process::test_repository::{commit_empty, git_in, make_test_repos
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::lost_folder::LostFolderCheck;
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::test_rows::PARENT_ROWS_AT;
@@ -176,27 +177,37 @@ async fn a_reattach_moves_the_workspaces_and_listed_trees_and_retires_the_rest()
         .prepare(workspace_id, None)
         .await
         .expect("the workspace roots at the repository");
+    let git = &fixture.roots.git;
     let unlisted = fixture.roots.add_tree("old-tree").await;
+    let old_owner = read_registration(git, None, &unlisted, RegistrationRead::Register)
+        .await
+        .expect("the old checkout can be read")
+        .expect("the old checkout is linked");
     let common_folder = fixture.roots.replace_repository().await;
     let listed = fixture.roots.add_tree("new-tree").await;
-    for (id, branch, folder) in [
-        (LISTED_TREE_ID, "new-tree", &listed),
-        (UNLISTED_TREE_ID, "old-tree", &unlisted),
+    let owner = read_registration(git, None, &listed, RegistrationRead::Register)
+        .await
+        .expect("the new checkout can be read")
+        .expect("the new checkout is linked");
+    for (id, branch, folder, registration) in [
+        (LISTED_TREE_ID, "new-tree", &listed, owner),
+        (UNLISTED_TREE_ID, "old-tree", &unlisted, old_owner),
     ] {
         fixture
             .roots
             .rows
             .execute(
                 "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
-                 base_ref, fs_root, state, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, \
-                 'main', ?5, 'ready', ?6, ?6)",
+                 base_ref, fs_root, state, created_at, updated_at, git_registration) \
+                 VALUES (?1, ?2, ?3, ?4, 'main', ?5, 'ready', ?6, ?6, ?7)",
                 params![
                     id,
                     MOUNT_ID,
                     SESSION_ID,
                     branch,
                     folder.to_string_lossy(),
-                    PARENT_ROWS_AT
+                    PARENT_ROWS_AT,
+                    registration.text()
                 ],
             )
             .expect("the daemon's tree is recorded");
@@ -336,19 +347,24 @@ async fn a_lost_mount_follows_its_repository_keeping_every_id_and_refuses_anothe
         .await
         .expect("the workspace roots at the repository");
     let tree = fixture.roots.add_tree("session-tree").await;
+    let owner = read_registration(git, None, &tree, RegistrationRead::Register)
+        .await
+        .expect("the checkout can be read")
+        .expect("the checkout is linked");
     fixture
         .roots
         .rows
         .execute(
             "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
-             base_ref, fs_root, state, created_at, updated_at) VALUES (?1, ?2, ?3, \
-             'session-tree', 'main', ?4, 'ready', ?5, ?5)",
+             base_ref, fs_root, state, created_at, updated_at, git_registration) \
+             VALUES (?1, ?2, ?3, 'session-tree', 'main', ?4, 'ready', ?5, ?5, ?6)",
             params![
                 LISTED_TREE_ID,
                 MOUNT_ID,
                 SESSION_ID,
                 tree.to_string_lossy(),
-                PARENT_ROWS_AT
+                PARENT_ROWS_AT,
+                owner.text()
             ],
         )
         .expect("the daemon's tree is recorded");

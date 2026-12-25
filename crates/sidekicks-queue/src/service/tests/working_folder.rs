@@ -9,7 +9,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::real_path;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_workspace::git::process::test_git_runner;
-use sidekicks_workspace::git::process::test_repository::make_test_repository;
+use sidekicks_workspace::git::process::test_repository::{git_in, make_test_repository};
 use sidekicks_workspace::lost_folder::LostFolderError;
 use sidekicks_workspace::test_rows::project_and_mount_rows;
 
@@ -25,9 +25,20 @@ async fn a_send_to_a_tree_whose_folder_and_branch_are_gone_is_refused_writing_no
     let fixture = fixture(MockProviderDriver::new()).await;
     let scratch = tempfile::tempdir().expect("the test makes a scratch folder");
     let scratch_root = real_path(scratch.path()).expect("the scratch folder resolves");
-    let repository = make_test_repository(&test_git_runner(), &scratch_root, "app").await;
-    // Never made, so it stands for a tree folder deleted with its branch.
+    let git = test_git_runner();
+    let repository = make_test_repository(&git, &scratch_root, "app").await;
     let tree_folder = scratch_root.join("fix-parser");
+    let tree = tree_folder.to_string_lossy();
+    git_in(
+        &git,
+        &repository,
+        &["worktree", "add", "-b", "fix-parser", &tree],
+    )
+    .await;
+    let registration =
+        sidekicks_workspace::test_rows::worktree_registration(&git, &tree_folder).await;
+    git_in(&git, &repository, &["worktree", "remove", &tree]).await;
+    git_in(&git, &repository, &["branch", "-d", "fix-parser"]).await;
     let mount_id = mint_uuid_v7().to_string();
     let rows = fixture.database.reader();
     for row in project_and_mount_rows(&mount_id, None) {
@@ -35,8 +46,13 @@ async fn a_send_to_a_tree_whose_folder_and_branch_are_gone_is_refused_writing_no
             .expect("the project and its mount are stored");
     }
     rows.execute(
-        "UPDATE repo_mounts SET local_path = ?1, canonical_root = ?1 WHERE id = ?2",
-        params![repository.to_string_lossy(), mount_id],
+        "UPDATE repo_mounts SET local_path = ?1, canonical_root = ?1,
+         metadata = json_object('commonDir', ?3) WHERE id = ?2",
+        params![
+            repository.to_string_lossy(),
+            mount_id,
+            repository.join(".git").to_string_lossy()
+        ],
     )
     .expect("the mount points at the repository");
     rows.execute(
@@ -53,13 +69,15 @@ async fn a_send_to_a_tree_whose_folder_and_branch_are_gone_is_refused_writing_no
     .expect("the session's workspace is stored");
     rows.execute(
         "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, base_ref, \
-         fs_root, state, created_at, updated_at) VALUES (?1, ?2, ?3, 'fix-parser', 'main', ?4, \
-         'ready', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+         fs_root, state, created_at, updated_at, git_registration)
+         VALUES (?1, ?2, ?3, 'fix-parser', 'main', ?4, 'ready',
+         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?5)",
         params![
             mint_uuid_v7().to_string(),
             mount_id,
             fixture.session_id.text().as_str(),
             tree_folder.to_string_lossy(),
+            registration,
         ],
     )
     .expect("the session's tree is stored");

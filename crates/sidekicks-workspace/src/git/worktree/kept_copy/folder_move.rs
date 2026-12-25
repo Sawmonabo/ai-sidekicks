@@ -15,7 +15,7 @@ use ignore::WalkBuilder;
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_platforms::{
-    EntryIdentity, entry_identity, is_held_file_error, rename_replacing, rename_without_replacing,
+    EntryIdentity, entry_identity, is_held_file_error, rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree};
@@ -157,15 +157,6 @@ pub(crate) enum HardLinkCount {
     OncePerFile,
 }
 
-/// Renames `from` to `to` in one step on a blocking thread, a folder replacing an empty one where
-/// the system does so. Fails with the rename's error, `CrossesDevices` across volumes.
-pub(crate) async fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (from.to_path_buf(), to.to_path_buf());
-    tokio::task::spawn_blocking(move || rename_replacing(&from, &to))
-        .await
-        .map_err(io::Error::other)?
-}
-
 /// Transfers the identified folder to a free name. Checks ownership on both sides of
 /// the exclusive rename. Fails if the source changed or the destination is occupied.
 pub(crate) async fn take_folder_name(
@@ -238,7 +229,9 @@ pub(crate) async fn move_folder(
     to: &Path,
     copy: WorktreeCopy,
 ) -> Result<(), FolderMoveError> {
-    match rename_or_copy_folder(tools, from, to, copy).await? {
+    let identity = folder_at(from).await?;
+    let (placed, _) = rename_or_copy_folder(tools, from, to, copy, identity).await?;
+    match placed {
         FolderPlacement::Renamed => Ok(()),
         FolderPlacement::Copied => sidekicks_std::file::remove_tree_awaited(from)
             .await
@@ -246,25 +239,36 @@ pub(crate) async fn move_folder(
     }
 }
 
-/// Moves `from` to `to` by one rename on one volume; across volumes, copies it, cloned where the
-/// volume can, reporting its progress as `copy` (its figures filled in here), and leaves the
-/// original in place. The copy takes `to` only once whole; one that fails partway is removed.
-/// Answers which it did. Fails with [`FolderMoveError::Held`] when a program holds a file in the
-/// folder open, and otherwise as each step does.
+async fn folder_at(path: &Path) -> Result<EntryIdentity, FolderMoveError> {
+    sidekicks_std::file::bounded_read::read_within_ceiling(path, super::identity::folder_identity)
+        .await
+        .map_err(FolderMoveError::Rename)
+}
+
+/// Transfers the verified folder to an unused name. A copy keeps the original
+/// and takes its new name only once the copy is complete. Returns the landed
+/// identity for the caller's registration. Fails on replacement or a failed copy.
 pub(crate) async fn rename_or_copy_folder(
     tools: FolderMoveTools<'_>,
     from: &Path,
     to: &Path,
     copy: WorktreeCopy,
-) -> Result<FolderPlacement, FolderMoveError> {
-    if did_rename(rename_folder(from, to).await)? {
-        return Ok(FolderPlacement::Renamed);
+    expected: EntryIdentity,
+) -> Result<(FolderPlacement, EntryIdentity), FolderMoveError> {
+    if did_rename(take_folder_name(from, to, expected).await)? {
+        return Ok((FolderPlacement::Renamed, expected));
     }
     let staged = prepare_copy(tools, from, to, copy).await?;
-    if let Err(error) = rename_folder(&staged.path, to).await {
+    let identity = folder_at(&staged.path).await?;
+    if folder_at(from).await? != expected {
+        return Err(FolderMoveError::Rename(io::Error::other(
+            "the source folder changed",
+        )));
+    }
+    if let Err(error) = take_folder_name(&staged.path, to, identity).await {
         return Err(staged.discard(FolderCopyError::Place(error)).await);
     }
-    Ok(FolderPlacement::Copied)
+    Ok((FolderPlacement::Copied, identity))
 }
 
 /// Reads a folder rename result. Only a volume boundary calls for a copy. A held folder
@@ -286,7 +290,13 @@ pub(crate) async fn remove_folder_as_leftover(
     folder: &Path,
 ) -> Result<(), LeftoverRemovalError> {
     let leftover = HeldLeftover::new(names_in_use, folder).map_err(LeftoverRemovalError::Name)?;
-    rename_folder(folder, &leftover.path)
+    let identity = sidekicks_std::file::bounded_read::read_within_ceiling(
+        folder,
+        super::identity::folder_identity,
+    )
+    .await
+    .map_err(LeftoverRemovalError::Rename)?;
+    take_folder_name(folder, &leftover.path, identity)
         .await
         .map_err(LeftoverRemovalError::Rename)?;
     sidekicks_std::file::remove_tree_awaited(&leftover.path)

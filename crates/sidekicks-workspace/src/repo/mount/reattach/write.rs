@@ -30,7 +30,7 @@ use crate::repo::mount::health::SELECT_SESSIONS_ON_MOUNT_SQL;
 use crate::repo::mount::health::first_verdict::{
     MOVED_SESSIONS_METADATA_PATH, REPLACED_REPO_MOUNT_METADATA_PATH,
 };
-use crate::repo::mount::service::detach::SELECT_NEWEST_RUN_SQL;
+use crate::repo::mount::service::detach::{MOUNT_CAN_TRANSFER, SELECT_NEWEST_RUN_SQL};
 use crate::repo::root_resolver::vcs_type_of;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
@@ -84,9 +84,24 @@ static DETACH_OLD_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE repo_mounts
     SET state = '{}', updated_at = @now
   WHERE id = @repo_mount_id AND state = '{}'
-    AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS @old_common_dir",
+    AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS @old_common_dir
+    AND {no_pending}
+    AND json_array_length(@live_worktrees) = (
+        SELECT count(*) FROM worktrees WHERE repo_mount_id = @repo_mount_id AND {live})
+    AND NOT EXISTS (
+        SELECT 1 FROM json_each(@live_worktrees) AS expected
+        LEFT JOIN worktrees ON worktrees.id = json_extract(expected.value, '$.id')
+            AND worktrees.repo_mount_id = @repo_mount_id AND {transferable}
+            AND worktrees.fs_root = json_extract(expected.value, '$.root')
+            AND worktrees.git_registration = json_extract(expected.value, '$.registration')
+            AND worktrees.pending_link IS json_extract(expected.value, '$.issued')
+            AND worktrees.pending_rebuild IS json_extract(expected.value, '$.pending')
+        WHERE worktrees.id IS NULL)",
         <&'static str>::from(RepoMountState::Detached),
         <&'static str>::from(RepoMountState::Attached),
+        live = *LIVE_WORKTREE_STATE_PREDICATE,
+        transferable = super::trees::transferable_tree(),
+        no_pending = MOUNT_CAN_TRANSFER.as_str(),
     )
 });
 
@@ -140,26 +155,39 @@ static BIND_PLAIN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // A moved workspace with a root waits, `preparing` with that root kept, until it is admitted
-// again, so a run's gate admits it before binding rather than binding the old repository's root.
+// again. Interrupted rebuilds keep the parked root so the gate resumes the
+// pending checkout before allowing a run to bind.
 static BEGIN_MOVED_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workspaces
-    SET state = '{}', metadata = json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'),
+    SET state = CASE WHEN execution_mode = '{provisioned}' AND EXISTS (
+            SELECT 1 FROM worktrees AS tree
+            WHERE tree.repo_mount_id = @repo_mount_id AND tree.fs_root = workspaces.fs_root
+              AND tree.pending_rebuild IS NOT NULL)
+          THEN '{lost}' ELSE '{}' END,
+        metadata = json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'),
         updated_at = @now
   WHERE repo_mount_id = @new_repo_mount_id AND state IN ('{}', '{}') AND fs_root IS NOT NULL",
         <&'static str>::from(WorkspaceState::Preparing),
         <&'static str>::from(WorkspaceState::Ready),
         <&'static str>::from(WorkspaceState::RootLost),
+        lost = <&'static str>::from(WorkspaceState::RootLost),
+        provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
     )
 });
 
-// A tree the new repository lists stays the daemon's, on the new mount.
+// Carry only the exact registrations verified under the new mount.
 static MOVE_LISTED_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE worktrees
-    SET repo_mount_id = @new_repo_mount_id, updated_at = @now
+    SET repo_mount_id = @new_repo_mount_id, updated_at = @now,
+        git_registration = json_extract(listed.value, '$.after'),
+        pending_rebuild = json_extract(listed.value, '$.pending'), pending_link = NULL
+   FROM json_each(@listed_worktrees) AS listed
   WHERE repo_mount_id = @repo_mount_id AND {}
-    AND id IN (SELECT value FROM json_each(@listed_worktree_ids))",
+    AND worktrees.id = json_extract(listed.value, '$.id')
+    AND worktrees.fs_root = json_extract(listed.value, '$.root')
+    AND worktrees.git_registration = json_extract(listed.value, '$.before')",
         *LIVE_WORKTREE_STATE_PREDICATE
     )
 });
@@ -255,8 +283,10 @@ pub(super) struct ReattachBindings {
     pub(super) root_commit: Option<String>,
     /// The workspaces whose paths move with the root; none for a re-attach in place.
     pub(super) rebased_workspaces: Vec<RebasedWorkspace>,
-    /// The ids of the trees that move, as a JSON array.
-    pub(super) listed_worktree_ids: String,
+    /// The full set read before the move, including trees that will be retired.
+    pub(super) live_worktrees: String,
+    /// The paths and registrations that move.
+    pub(super) listed_worktrees: Vec<serde_json::Value>,
     /// When the write happens.
     pub(super) now: WireInstant,
 }
@@ -304,6 +334,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
             vec![
                 mount.clone(),
                 nullable_text_binding("@old_common_dir", bindings.old_common_dir.as_deref()),
+                text_binding("@live_worktrees", &bindings.live_worktrees),
                 now.clone(),
             ],
             Some(1),
@@ -334,7 +365,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
         ),
         statement(
             BEGIN_MOVED_PREPARATION_SQL.as_str(),
-            vec![new_mount.clone(), now.clone()],
+            vec![new_mount.clone(), mount.clone(), now.clone()],
             None,
         ),
         statement(
@@ -343,9 +374,9 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
                 new_mount.clone(),
                 mount.clone(),
                 now.clone(),
-                text_binding("@listed_worktree_ids", &bindings.listed_worktree_ids),
+                json_list_binding("@listed_worktrees", &bindings.listed_worktrees),
             ],
-            None,
+            Some(bindings.listed_worktrees.len()),
         ),
         statement(
             SELECT_UNLISTED_WORKTREES_SQL.as_str(),

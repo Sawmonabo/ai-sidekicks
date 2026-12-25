@@ -34,10 +34,6 @@ use crate::windows::error_codes::win32_code;
 use crate::windows::real_path::verbatim_path;
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
-/// Whether a rename of a folder replaces an empty folder already at its destination: never, since
-/// the system refuses any folder there.
-pub const CAN_RENAME_REPLACE_EMPTY_FOLDER: bool = false;
-
 /// Makes a new file at `path`, open for writing; `mode` is unused, since every mode a caller passes
 /// leaves the file writable. Fails with `AlreadyExists` when anything is at `path`, or with the
 /// open's error.

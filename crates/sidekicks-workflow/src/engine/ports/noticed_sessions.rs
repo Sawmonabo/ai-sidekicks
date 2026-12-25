@@ -57,7 +57,7 @@ impl SessionRunBinder for NoticedSessions {
     fn hold_checkout<'a>(
         &'a self,
         _binding: &'a RunContextBinding,
-    ) -> BoxFuture<'a, KeyHold<'a, PathBuf>> {
+    ) -> BoxFuture<'a, Result<KeyHold<'a, PathBuf>, RunSetupGateError>> {
         panic!("{REFUSED_PORT_CALL}")
     }
 

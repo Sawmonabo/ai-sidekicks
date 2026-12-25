@@ -25,6 +25,8 @@ use crate::execution_root::test_fixture::{
 use crate::git::process::test_repository::{commit_empty, git_in, make_test_repository};
 use crate::git::turn_snapshot::service::TurnSnapshotCaptureOutcome;
 use crate::git::turn_snapshot::service::test_support::{service_reading, turn_of};
+use crate::git::worktree::creation::rebuild::{PendingRebuild, RebuildClaim};
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::project::test_doubles::NoSessions;
 use crate::run_setup_gates::{ParentRun, RunSetupContext, RunSetupGate, RunSetupGateError};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
@@ -560,6 +562,30 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         ],
     )
     .await;
+    let interrupted = PendingRebuild {
+        beside: tree.with_file_name("tree.rebuilding-0123456789abcdef0123456789abcdef"),
+        claim: RebuildClaim::Registered {
+            head: git_in(&fixture.roots.git, repository, &["rev-parse", &branch]).await,
+            registration: read_registration(
+                &fixture.roots.git,
+                None,
+                &tree,
+                RegistrationRead::Register,
+            )
+            .await
+            .expect("the moved checkout reads")
+            .expect("the moved checkout is registered"),
+            reason: "0123456789abcdef0123456789abcdef".into(),
+        },
+    };
+    fixture
+        .roots
+        .rows
+        .execute(
+            "UPDATE worktrees SET pending_rebuild = ?",
+            [interrupted.text()],
+        )
+        .expect("the rebuild was recorded before checkout");
     std::fs::write(tree.join("tracked.txt"), "half").expect("the cut checkout's file is written");
     fixture
         .roots
@@ -648,6 +674,30 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         &["checkout", "--no-guess", &branch, "--"],
     )
     .await;
+    let interrupted = PendingRebuild {
+        beside,
+        claim: RebuildClaim::Registered {
+            head: git_in(&fixture.roots.git, repository, &["rev-parse", &branch]).await,
+            registration: read_registration(
+                &fixture.roots.git,
+                None,
+                &tree,
+                RegistrationRead::Register,
+            )
+            .await
+            .expect("the checked-out tree reads")
+            .expect("the checked-out tree is registered"),
+            reason: "fedcba9876543210fedcba9876543210".into(),
+        },
+    };
+    fixture
+        .roots
+        .rows
+        .execute(
+            "UPDATE worktrees SET pending_rebuild = ?",
+            [interrupted.text()],
+        )
+        .expect("the rebuild remains registered until work is restored");
     // The person changed the tree since: a file the capture changed, and one where it adds a file.
     std::fs::write(tree.join("tracked.txt"), "the person's edit").expect("the file is changed");
     std::fs::write(tree.join("notes.txt"), "the person's notes").expect("the file is written");
@@ -682,7 +732,7 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
     assert_eq!(notices(), 3);
     assert_eq!(
         fixture
-            .text("SELECT git_worktree_id FROM worktrees")
+            .text("SELECT json_extract(git_registration, '$.git_id') FROM worktrees")
             .as_deref(),
         Some(record_name.as_str())
     );
@@ -757,11 +807,22 @@ async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
     let worktree_id = fixture
         .text("SELECT id FROM worktrees")
         .expect("the tree's id");
+    let owner = read_registration(
+        &fixture.roots.git,
+        None,
+        Path::new(&tree),
+        RegistrationRead::Check,
+    )
+    .await
+    .expect("the tree reads")
+    .expect("the tree has a registration");
+    let id = sidekicks_contracts::worktree::lifecycle::WorktreeId::new(&worktree_id)
+        .expect("the worktree id reads");
     let repository = &fixture.roots.repository;
     for (file, message) in [
         (
             "carried.txt",
-            format!("uncommitted work carried to a new worktree ({worktree_id})"),
+            crate::git::worktree::carry::carry_stash_message(&id, &owner),
         ),
         ("mine.txt", "the person's own".to_owned()),
     ] {

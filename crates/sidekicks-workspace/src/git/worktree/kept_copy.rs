@@ -55,8 +55,10 @@ use crate::git::worktree::reads::{
     LinkedTreeRecordError, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
     common_folder_of_record,
 };
+use crate::git::worktree::removed_store::rollback::ReturnRegistration;
 use crate::git::worktree::service::cleanup::{FileWatch, file_watch_stop_message};
 use crate::git::worktree::tree_records::INDEX_FILE_NAME;
+use crate::git::worktree::tree_records::ownership::RegisteredWorktree;
 
 pub mod folder_move;
 pub(crate) mod held_work;
@@ -64,6 +66,8 @@ pub(super) mod identity;
 pub(crate) use identity::KeptDeletion;
 pub(crate) mod original;
 pub(crate) mod pins;
+mod rollback;
+pub(crate) use rollback::UndoPlacement;
 pub(crate) mod saved_state;
 
 /// The entry of a kept folder that holds the tree itself.
@@ -181,7 +185,8 @@ pub(crate) struct MovedAsideWorktree {
     pub(crate) tree_folder: PathBuf,
     /// The folder holding the saved tree and record.
     pub(crate) kept_folder: PathBuf,
-    common_folder: PathBuf,
+    /// The live registration to compare when returning this checkout.
+    pub(crate) registered: RegisteredWorktree,
     /// The pending row whose move and undo must settle before repair.
     pub(crate) removed_worktree_id: RemovedWorktreeId,
     identity: CopyIdentity,
@@ -331,7 +336,7 @@ pub(crate) enum KeptCopyUndoError {
 pub(crate) async fn move_worktree_aside(
     tools: KeptCopyTools<'_>,
     aside: WorktreeAside<'_>,
-    row_writes: &impl KeptCopyRowWrites,
+    row_writes: &(impl KeptCopyRowWrites + ReturnRegistration),
 ) -> Result<MovedAsideWorktree, MoveAsideError> {
     let mut is_pending_written = false;
     let mut claimed = None;
@@ -350,7 +355,8 @@ pub(crate) async fn move_worktree_aside(
             if let Err(failure) = row_writes.record_state(&kept.state).await {
                 KeepFailure::RecordState(failure)
             } else if let Err(failure) =
-                move_with_kept_index(tools, aside, &mut kept, &mut cleanup_failures).await
+                move_with_kept_index(tools, aside, &mut kept, &mut cleanup_failures, row_writes)
+                    .await
             {
                 // Both copies stand, so nothing of either is deleted.
                 if let KeepFailure::Move(FolderMoveError::Incomplete(source)) = failure {
@@ -362,7 +368,7 @@ pub(crate) async fn move_worktree_aside(
                     state: kept.state,
                     tree_folder: aside.tree_folder.to_path_buf(),
                     kept_folder: aside.kept_folder.to_path_buf(),
-                    common_folder: kept.common_folder,
+                    registered: aside.source.registered.clone(),
                     identity: kept.identity,
                     removed_worktree_id: *aside.removed_worktree_id,
                     copy: aside.copy.clone(),
@@ -417,6 +423,7 @@ async fn move_with_kept_index(
     aside: WorktreeAside<'_>,
     saved: &mut KeptSavedState,
     cleanup_failures: &mut Vec<KeptCopyCleanupError>,
+    returns: &impl ReturnRegistration,
 ) -> Result<(), KeepFailure> {
     let mut staged = None;
     loop {
@@ -437,7 +444,10 @@ async fn move_with_kept_index(
                 staged = Some(copy);
             }
             MoveStep::VerifyOriginal => {
-                return saved.original.finish_copy(tools, aside, saved).await;
+                return saved
+                    .original
+                    .finish_copy(tools, aside, saved, returns)
+                    .await;
             }
         }
     }
@@ -546,27 +556,6 @@ async fn place_under_lock(
     moved
 }
 
-impl MovedAsideWorktree {
-    /// Moves the tree back where it was, then deletes the pins and the kept folder, leaving git's
-    /// record as it was. Fails as the move back or the deletion does; a failed deletion leaves the
-    /// tree back and the row unfinished for the repair.
-    pub(crate) async fn undo(&self, tools: KeptCopyTools<'_>) -> Result<(), KeptCopyUndoError> {
-        original::undo_move(tools.folder_moves, self)
-            .await
-            .map_err(KeptCopyUndoError::Move)?;
-        delete_kept_copy(
-            tools.git,
-            tools.place,
-            &self.kept_folder,
-            Some(&self.common_folder),
-            &self.removed_worktree_id,
-            KeptDeletion::Pending(Some(self.identity.folder)),
-        )
-        .await?;
-        Ok(())
-    }
-}
-
 /// Deletes a kept copy for good: first takes its tree off the kept tree's name, so a deletion that
 /// fails part way never leaves a partial tree that reads as whole, then deletes its pins, in the
 /// repository whose git common folder is `common_folder` when one is known, and its folder at
@@ -624,7 +613,6 @@ struct KeptSavedState {
     identity: CopyIdentity,
     // The live HEAD may be detached while the row names the branch being rebased.
     head: HeadRefs,
-    common_folder: PathBuf,
 }
 
 // Each stage settles before a failure is answered. Cleanup needs the pending row separately
@@ -810,7 +798,6 @@ async fn keep_saved_state(
             branch,
             record_folder,
         },
-        common_folder,
     })
 }
 

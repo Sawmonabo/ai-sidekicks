@@ -20,6 +20,9 @@ use sidekicks_std::mutex_lock::lock;
 use super::tree_state::read_standing_tree;
 use super::{MovedTree, WatchTarget, WatcherShared};
 use crate::folder::canonical_path::folder_key;
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 
 /// The daemon's standing tree at a watched folder, held open; a copy shares the one handle, which
 /// a read that finds the tree gone closes for every copy.
@@ -29,12 +32,32 @@ pub(super) struct HeldTree {
     // until it ends.
     folder: Arc<Mutex<Option<Arc<HeldDirectory>>>>,
     git: crate::git::process::GitRunner,
+    registration: TreeRegistration,
     worktree_id: WorktreeId,
     repo_mount_id: RepoMountId,
     // Its folder as its row stores it.
     root: PathBuf,
     // Where every git call on it runs.
     place: Option<Place>,
+}
+
+impl HeldTree {
+    /// Keeps the original handle open through the move. A registration
+    /// replaced after the watch started cannot inherit the handle.
+    pub(super) fn proof(
+        &self,
+        moved: &MovedTree,
+        owner: &TreeRegistration,
+    ) -> Option<Arc<HeldDirectory>> {
+        if self.worktree_id != moved.worktree_id
+            || self.registration != *owner
+            || self.root != moved.old_root
+            || self.place != moved.place
+        {
+            return None;
+        }
+        lock(&self.folder).clone()
+    }
 }
 
 /// Where a held tree stands, read once its root went.
@@ -75,17 +98,43 @@ pub(super) async fn hold_tree(
             return None;
         }
     };
+    let registration = tree.registration?;
     let path = key.to_path_buf();
     let opened = HeldDirectory::open(shared.deps.git.spawner(), target.place.as_ref(), path).await;
     match opened {
-        Ok(folder) => Some(HeldTree {
-            git: shared.deps.git.clone(),
-            folder: Arc::new(Mutex::new(Some(Arc::new(folder)))),
-            worktree_id: tree.id,
-            repo_mount_id: tree.repo_mount_id,
-            root: PathBuf::from(tree.fs_root.as_str()),
-            place: target.place.clone(),
-        }),
+        Ok(folder) => {
+            // Hold the directory first. A new occupant of this name cannot
+            // inherit the ability to refresh an older checkout's Git pointer.
+            if registration.needs_handle() {
+                match read_registration(
+                    &shared.deps.git,
+                    target.place.as_ref(),
+                    key,
+                    RegistrationRead::Check,
+                )
+                .await
+                {
+                    Ok(Some(current)) if current == registration => {}
+                    Ok(_) => return None,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "the held checkout could not be verified"
+                        );
+                        return None;
+                    }
+                }
+            }
+            Some(HeldTree {
+                registration,
+                git: shared.deps.git.clone(),
+                folder: Arc::new(Mutex::new(Some(Arc::new(folder)))),
+                worktree_id: tree.id,
+                repo_mount_id: tree.repo_mount_id,
+                root: PathBuf::from(tree.fs_root.as_str()),
+                place: target.place.clone(),
+            })
+        }
         Err(error) => {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),

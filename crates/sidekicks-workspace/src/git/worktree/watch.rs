@@ -58,10 +58,12 @@ use tokio_util::task::TaskTracker;
 use self::held_tree::{HeldTree, TreeLocation, locate_tree};
 use self::subscription::Subscription;
 use crate::file_watch::FileWatchError;
+use crate::file_watch::wsl::HeldDirectory;
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::git::worktree::occupancy::MountOccupancyReader;
+use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::working_folder::WorkingFolderReadError;
 
 mod branch_write_back;
@@ -409,6 +411,27 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             TreeLocation::Elsewhere(moved) => Some(moved),
             TreeLocation::InPlace | TreeLocation::Gone => None,
         })
+    }
+
+    /// Pins the original checkout across the move, including a Git rewrite
+    /// of both linking files. Fails if the old watch key cannot be resolved.
+    pub(crate) async fn move_proof(
+        &self,
+        moved: &MovedTree,
+        owner: &TreeRegistration,
+    ) -> io::Result<Option<Arc<HeldDirectory>>> {
+        if !owner.needs_handle() {
+            return Ok(None);
+        }
+        let key = folder_key(&self.shared.deps.git, moved.place.as_ref(), &moved.old_root).await?;
+        Ok(self
+            .shared
+            .lock_state()
+            .folders
+            .get(&key)
+            .and_then(|root| root.mounts.get(&moved.repo_mount_id))
+            .and_then(|entry| entry.held.as_ref())
+            .and_then(|held| held.proof(moved, owner)))
     }
 
     /// Paths touched beneath any held tree, before the status view merges bursts. A lag

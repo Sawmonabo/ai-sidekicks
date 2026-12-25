@@ -31,7 +31,6 @@ use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::place_column;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -43,9 +42,9 @@ use crate::git::branch_name_pattern::last_fatal_line;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::git::worktree::copies::{self, Task};
 use crate::git::worktree::creation::disk;
+use crate::git::worktree::kept_copy::original::WorktreeSource;
 use crate::git::worktree::naming::is_named_worktree_folder;
 use crate::git::worktree::occupancy::{FolderKeys, OccupancyReadError};
-use crate::git::worktree::reads::{LinkedTreeRecordError, read_linked_tree_record};
 use crate::git::worktree::removal::{
     FolderProcessHold, FolderProcessOwner, FolderProcessesEndError, end_processes_in_folder,
 };
@@ -53,7 +52,9 @@ use crate::git::worktree::risks::{
     RemovalRiskReadError, has_something_to_lose, read_removal_risk_reading,
 };
 use crate::git::worktree::rows::{WorktreeRow, live_worktree_state_predicate};
-use crate::git::worktree::tree_records::read_index_entry_count;
+use crate::git::worktree::tree_records::ownership::RegisteredWorktree;
+use crate::git::worktree::tree_records::{hold_records, read_index_entry_count};
+use crate::row_guards::COMMON_DIR_METADATA_PATH;
 use crate::wsl::distribution_place;
 
 // The stop's own bound, just past the 30 s git's stop waits for the daemon to exit, so a wedged
@@ -105,14 +106,16 @@ static SELECT_SWEEPABLE_SQL: LazyLock<String> = LazyLock::new(|| {
 // owns the folder now, so the retired row leaves it alone.
 static SELECT_UNCLEANED_RETIRED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {WORKTREE_ROW_COLUMNS}, mount.place, wt.retired_risk_digest,
-       wt.cleanup_started_at, mount.state = '{attached}'
+        "SELECT {WORKTREE_ROW_COLUMNS}, wt.retired_risk_digest,
+       wt.cleanup_started_at, mount.state = '{attached}',
+       json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}')
   FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
  WHERE wt.state = '{retired}' AND wt.cleaned_at IS NULL
    AND {NO_PENDING_DISCARD}
    AND NOT EXISTS (
          SELECT 1 FROM worktrees AS live
-          WHERE live.fs_root = wt.fs_root AND {live})
+           JOIN repo_mounts AS owner ON owner.id = live.repo_mount_id
+          WHERE owner.place IS mount.place AND live.fs_root = wt.fs_root AND {live})
  ORDER BY wt.updated_at ASC, wt.id ASC",
         attached = <&'static str>::from(RepoMountState::Attached),
         retired = <&'static str>::from(WorktreeState::Retired),
@@ -168,9 +171,9 @@ pub enum WorktreeCleanupError {
     /// Who stands in the tree could not be read.
     #[error(transparent)]
     Occupancy(Box<OccupancyReadError>),
-    /// git's record of the tree could not be read.
-    #[error(transparent)]
-    Record(#[from] LinkedTreeRecordError),
+    /// Git's record of the tree could not be verified.
+    #[error("the retired tree's Git registration could not be verified")]
+    Record(#[source] io::Error),
     /// What the tree holds could not be read.
     #[error(transparent)]
     RiskRead(#[from] RemovalRiskReadError),
@@ -215,10 +218,10 @@ pub enum WorktreeCleanupFailure {
 // mount.
 struct RetiredFolderRow {
     row: WorktreeRow,
-    place: Option<Place>,
     retired_risk_digest: Option<String>,
     is_cleanup_started: bool,
     is_mount_attached: bool,
+    common: Option<PathBuf>,
 }
 
 // What became of one retired folder.
@@ -324,7 +327,7 @@ impl WorktreeService {
     ) -> Result<RetiredFolderOutcome, WorktreeCleanupError> {
         let row = &retired.row;
         let folder = Path::new(row.fs_root.as_str());
-        let place = retired.place.as_ref();
+        let place = retired.row.place.as_ref();
         if !copies::is_available(&self.deps.git, place) {
             return Ok(RetiredFolderOutcome::Deferred);
         }
@@ -346,78 +349,65 @@ impl WorktreeService {
         if self.is_folder_in_use(place, row, &folder_key, keys).await? {
             return Ok(RetiredFolderOutcome::Deferred);
         }
-        // Read while git still knows the tree, which names the record only from inside it. A pass
-        // after a crash that already removed the record reads none and removes the folder alone.
-        let is_folder_present = copies::exists(&self.deps.git, place, folder)
+        // Never remove a new occupant, including when a prior attempt removed
+        // the record but left something in the checkout slot.
+        if !copies::exists(&self.deps.git, place, folder)
             .await
-            .map_err(WorktreeServiceError::Folder)?;
-        let record_folder = if is_folder_present {
-            read_linked_tree_record(&self.deps.git, place, folder).await?
-        } else {
-            None
-        };
-        // A removal a crash cut short while git still knows the tree is checked again, since work
-        // may have been added to it since that pass decided.
-        if !retired.is_cleanup_started || record_folder.is_some() {
-            if is_folder_present && self.holds_something_new(retired).await? {
-                if retired.is_mount_attached {
-                    let mut process_holds = end_processes_in_folder(owners, &folder_key).await?;
-                    process_holds.push(Box::new(deletion));
-                    keeper
-                        .keep_retired_aside(row, process_holds)
-                        .await
-                        .map_err(WorktreeCleanupError::KeepAside)?;
-                } else {
-                    self.stamp_cleaned(&row.id).await?;
-                }
-                return Ok(RetiredFolderOutcome::Kept);
-            }
-            if !retired.is_cleanup_started {
-                self.mark_cleanup_started(&row.id).await?;
-            }
+            .map_err(WorktreeServiceError::Folder)?
+        {
+            self.stamp_cleaned(&row.id).await?;
+            return Ok(RetiredFolderOutcome::Cleaned { index_entries: 0 });
         }
-        let mut holds = if is_folder_present {
-            end_processes_in_folder(owners, &folder_key).await?
-        } else {
-            Vec::new()
+        let (Some(registration), Some(common)) = (&row.registration, &retired.common) else {
+            self.stamp_cleaned(&row.id).await?;
+            return Ok(RetiredFolderOutcome::Kept);
         };
+        let keep = has_new_work(
+            &self.deps.git,
+            place,
+            folder,
+            retired.retired_risk_digest.as_deref(),
+        )
+        .await?;
+        if keep && !retired.is_mount_attached {
+            self.stamp_cleaned(&row.id).await?;
+            return Ok(RetiredFolderOutcome::Kept);
+        }
+        if !keep && !retired.is_cleanup_started {
+            self.mark_cleanup_started(&row.id).await?;
+        }
+        let registered = RegisteredWorktree {
+            common: common.clone(),
+            registration: registration.clone(),
+        };
+        let source = WorktreeSource::identify(&self.deps.git, place, folder, registered)
+            .await
+            .map_err(|error| WorktreeCleanupError::Record(io::Error::other(error)))?;
+        let mut holds = end_processes_in_folder(owners, &folder_key).await?;
         holds.push(Box::new(deletion));
-        let index_entries = match &record_folder {
-            Some(record_folder) => {
-                if let Some(watch) = FileWatch::for_git(&self.deps.git, place)
-                    .await
-                    .map_err(WorktreeCleanupError::FileWatchStop)?
-                {
-                    let current = read_linked_tree_record(&self.deps.git, place, folder).await?;
-                    if current.as_ref() != Some(record_folder) {
-                        return Ok(RetiredFolderOutcome::Deferred);
-                    }
-                    watch
-                        .stop(folder, record_folder)
-                        .await
-                        .map_err(WorktreeCleanupError::FileWatchStop)?;
-                }
-                count_index_entries(&self.deps.git, place, record_folder).await
-            }
-            None => 0,
-        };
-        if let Some(distribution) = distribution_place(place) {
+        if keep {
+            keeper
+                .keep_retired_aside(row, holds)
+                .await
+                .map_err(WorktreeCleanupError::KeepAside)?;
+            return Ok(RetiredFolderOutcome::Kept);
+        }
+        let digest = retired.retired_risk_digest.clone();
+        let index_entries = if let Some(distribution) = distribution_place(place) {
             // The guest may be deleting files after the cleanup pass stops waiting.
-            let task = Task::Clean(record_folder, folder.into());
+            let task = Task::Clean(Box::new(source), folder.into(), digest);
             let git = self.deps.git.clone();
             let distribution = distribution.clone();
             tokio::spawn(async move {
                 let _holds = holds;
-                copies::request::<()>(&git, &distribution, task).await
+                copies::request::<u64>(&git, &distribution, task).await
             })
             .await
             .map_err(|error| WorktreeCleanupError::Removal(error.into()))?
-            .map_err(WorktreeCleanupError::Removal)?;
+            .map_err(WorktreeCleanupError::Removal)?
         } else {
-            remove_record_and_folder(record_folder, folder, holds)
-                .await
-                .map_err(WorktreeCleanupError::Removal)?;
-        }
+            remove_record_and_folder(&self.deps.git, place, source, folder, digest, holds).await?
+        };
         self.stamp_cleaned(&row.id).await?;
         Ok(RetiredFolderOutcome::Cleaned { index_entries })
     }
@@ -445,22 +435,6 @@ impl WorktreeService {
                 keys,
             )
             .await?)
-    }
-
-    // Git shows something in the tree to lose beyond what its retirement recorded: anything at all
-    // for a removal the person confirmed, anything new for a tree the daemon could not hand over.
-    async fn holds_something_new(
-        &self,
-        retired: &RetiredFolderRow,
-    ) -> Result<bool, WorktreeCleanupError> {
-        let reading = read_removal_risk_reading(
-            &self.deps.git,
-            retired.place.as_ref(),
-            Path::new(retired.row.fs_root.as_str()),
-        )
-        .await?;
-        Ok(has_something_to_lose(&reading.risks)
-            && retired.retired_risk_digest.as_deref() != Some(reading.digest.as_str()))
     }
 
     async fn mark_cleanup_started(
@@ -559,41 +533,67 @@ fn is_nothing_to_stop(stderr: &str) -> bool {
     })
 }
 
-/// Removes the tree's record, where git still has one, then its folder, on a blocking thread that
-/// keeps `holds` until both are gone, even once its caller stops waiting.
+/// Stops the file watch and repeats the registration and risk checks on the
+/// owning machine. Keeps the process and record holds through the blocking work.
+/// Fails without starting removal when the checkout or its contents have changed.
 pub(crate) async fn remove_record_and_folder(
-    record_folder: Option<PathBuf>,
+    git: &GitRunner,
+    place: Option<&Place>,
+    source: WorktreeSource,
     folder: &Path,
+    digest: Option<String>,
     holds: Vec<FolderProcessHold>,
-) -> io::Result<()> {
+) -> Result<u64, WorktreeCleanupError> {
+    let records = hold_records(&source.registered.common)
+        .await
+        .map_err(WorktreeCleanupError::Record)?;
+    let watch = FileWatch::for_git(git, place)
+        .await
+        .map_err(WorktreeCleanupError::FileWatchStop)?;
+    let check = |error| WorktreeCleanupError::Record(io::Error::other(error));
+    let (record, _) = source.recheck(folder).await.map_err(check)?;
+    if let Some(watch) = watch {
+        watch
+            .stop(folder, &record)
+            .await
+            .map_err(WorktreeCleanupError::FileWatchStop)?;
+    }
+    let index_entries = read_index_entry_count(&record)
+        .await
+        .unwrap_or_else(|failure| {
+            tracing::warn!(
+                error = &failure as &(dyn Error + 'static),
+                "a retired tree's index could not be read, its entries are not counted"
+            );
+            0
+        });
+    if has_new_work(git, place, folder, digest.as_deref()).await? {
+        return Err(WorktreeCleanupError::Removal(io::Error::other(
+            "the retired tree changed during cleanup",
+        )));
+    }
+    let (record, original) = source.recheck(folder).await.map_err(check)?;
     let folder = folder.to_path_buf();
     run_on_blocking_thread(move || {
-        let _holds = holds;
-        if let Some(record_folder) = &record_folder {
-            sidekicks_platforms::remove_tree(record_folder)?;
-        }
-        sidekicks_platforms::remove_tree(&folder)
+        let _holds = (holds, records);
+        original.require(&folder, &record)?;
+        sidekicks_platforms::remove_tree(&record)?;
+        sidekicks_platforms::remove_tree(&folder)?;
+        Ok(index_entries)
     })
     .await
-    .map_err(io::Error::from)
+    .map_err(|error| WorktreeCleanupError::Removal(error.into()))
 }
 
-// The entries the tree's index in `record_folder` lists, for the pass's budget; an index that
-// cannot be read is logged and counts none, since the count never decides the removal.
-async fn count_index_entries(git: &GitRunner, place: Option<&Place>, record_folder: &Path) -> u64 {
-    match distribution_place(place) {
-        Some(distribution) => {
-            copies::request(git, distribution, Task::Index(record_folder.into())).await
-        }
-        None => read_index_entry_count(record_folder).await,
-    }
-    .unwrap_or_else(|failure| {
-        tracing::warn!(
-            error = &failure as &(dyn Error + 'static),
-            "a retired tree's index could not be read; its entries are not counted"
-        );
-        0
-    })
+// A person confirmed a clean tree. A setup that failed may have left its own output.
+async fn has_new_work(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+    digest: Option<&str>,
+) -> Result<bool, RemovalRiskReadError> {
+    let reading = read_removal_risk_reading(git, place, folder).await?;
+    Ok(has_something_to_lose(&reading.risks) && digest != Some(reading.digest.as_str()))
 }
 
 fn read_sweepable(connection: &Connection) -> Result<Vec<WorktreeRow>, WorktreeServiceError> {
@@ -611,10 +611,10 @@ fn read_uncleaned_retired(
         .query_map([], |row| {
             Ok(RetiredFolderRow {
                 row: worktree_row_of(row)?,
-                place: place_column(row, 7)?,
-                retired_risk_digest: row.get(8)?,
-                is_cleanup_started: row.get::<_, Option<String>>(9)?.is_some(),
-                is_mount_attached: row.get(10)?,
+                retired_risk_digest: row.get(9)?,
+                is_cleanup_started: row.get::<_, Option<String>>(10)?.is_some(),
+                is_mount_attached: row.get(11)?,
+                common: row.get::<_, Option<String>>(12)?.map(PathBuf::from),
             })
         })?
         .collect::<rusqlite::Result<_>>()?)

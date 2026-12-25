@@ -81,7 +81,7 @@ pub(in super::super) struct CopyIdentity {
     /// The original checkout, or the copy that reclaimed its slot during rollback.
     pub(super) original: EntryIdentity,
     /// The tree in the kept folder.
-    pub(super) copy: EntryIdentity,
+    pub(in super::super) copy: EntryIdentity,
     /// The captured tree's own pointer, retained until Git's old record is gone.
     pointer: EntryStamp,
     /// Git's record at the time of capture.

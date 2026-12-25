@@ -32,7 +32,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::writer::WriteError;
 
 use super::WorkingFolderWatcherDeps;
-use super::tree_state::StandingTree;
+use super::tree_state::{StandingTree, checked_branch};
 use crate::git::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
 use crate::git::worktree::reads::{
     BRANCH_REF_PREFIX, UpstreamDistanceRead, malformed, parse_number, read_ref_heads,
@@ -677,12 +677,14 @@ async fn record_own_work_commit(
     tree: &StandingTree,
     commit: &str,
 ) -> Result<(), WriteError> {
+    let Some(guard) = checked_branch(&deps.git, &tree.row).await else {
+        return Ok(());
+    };
     deps.writer
-        .write(vec![own_work_commit_statement(
-            &tree.row.id,
-            commit,
-            &WireInstant::now(),
-        )])
+        .write(vec![
+            guard,
+            own_work_commit_statement(&tree.row.id, commit, &WireInstant::now()),
+        ])
         .await?;
     Ok(())
 }

@@ -18,18 +18,20 @@ async fn a_move_binds_a_person_made_tree_as_a_checkout_and_keeps_one_context_per
     let fixture = ExecutionRootFixture::new().await;
     let workspace_id = fixture.bind().await;
     let daemon_tree = fixture.add_tree("daemon-made").await;
+    let registration = crate::test_rows::worktree_registration(&fixture.git, &daemon_tree).await;
     fixture
         .rows
         .execute(
             "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
-             base_ref, fs_root, state, created_at, updated_at) VALUES (?1, ?2, ?3, \
-             'daemon-made', 'main', ?4, 'ready', ?5, ?5)",
+             base_ref, fs_root, state, created_at, updated_at, git_registration) \
+             VALUES (?1, ?2, ?3, 'daemon-made', 'main', ?4, 'ready', ?5, ?5, ?6)",
             params![
                 DAEMON_TREE_ID,
                 MOUNT_ID,
                 SESSION_ID,
                 daemon_tree.to_string_lossy(),
-                PARENT_ROWS_AT
+                PARENT_ROWS_AT,
+                registration
             ],
         )
         .expect("the daemon's tree is recorded");

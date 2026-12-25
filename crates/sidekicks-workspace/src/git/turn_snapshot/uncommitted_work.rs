@@ -43,6 +43,64 @@ use crate::git::turn_snapshot::refs::{
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::retention::RunContextKey;
 use crate::git::turn_snapshot::service::SCRATCH_INDEX_NAME_BYTES;
+use crate::git::worktree::kept_copy::saved_state::read_head_refs;
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
+use crate::git::worktree::uncommitted::{IgnoredFiles, read_uncommitted_paths};
+
+/// The one checkout and revision that can receive the captured files.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub(crate) struct RestoreTarget {
+    /// The newly checked out tree.
+    pub(crate) tree: PathBuf,
+    /// The exact registration captured after the verified move.
+    pub(crate) registration: TreeRegistration,
+    /// The expected checkout commit.
+    pub(crate) head: String,
+    /// The branch that should still be checked out.
+    pub(crate) branch: String,
+}
+
+impl RestoreTarget {
+    /// Checks registration, branch and commit after any long wait. Fails if
+    /// the pending checkout was replaced, relinked or switched.
+    pub(crate) async fn verify(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+    ) -> Result<(), UncommittedWorkError> {
+        let (refs, owner) = tokio::join!(
+            read_head_refs(git, place, &self.tree),
+            read_registration(git, place, &self.tree, RegistrationRead::Check)
+        );
+        let refs = refs
+            .map_err(io::Error::other)
+            .map_err(UncommittedWorkError::Checkout)?;
+        let owner = owner
+            .map_err(io::Error::other)
+            .map_err(UncommittedWorkError::Checkout)?;
+        if owner.as_ref() != Some(&self.registration)
+            || refs.commit.as_str() != self.head
+            || refs.branch.as_deref() != Some(self.branch.as_str())
+        {
+            return Err(UncommittedWorkError::Checkout(io::Error::other(
+                "the worktree changed while restoring its files",
+            )));
+        }
+        Ok(())
+    }
+
+    // Include files a checkout hook changed even on a fresh rebuild.
+    async fn changed_paths(
+        &self,
+        git: &GitRunner,
+    ) -> Result<BTreeSet<PathBuf>, UncommittedWorkError> {
+        let changed = read_uncommitted_paths(git, None, &self.tree, IgnoredFiles::Listed).await?;
+        self.verify(git, None).await?;
+        Ok(changed.into_iter().collect())
+    }
+}
 
 /// The captures of one owner for one repository in one mount lineage that may hold a tree's
 /// uncommitted work: the runs that worked in the tree, whose snapshot refs sit in the owner's
@@ -71,6 +129,9 @@ pub(crate) struct TreeRun {
 /// Why a tree's uncommitted work could not be put back; what was written before stays.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UncommittedWorkError {
+    /// The target could not be verified before a change.
+    #[error("the checkout being rebuilt could not be verified")]
+    Checkout(#[source] io::Error),
     /// A capture folder could not be opened, or its scratch index made or named.
     #[error("the capture folder could not be opened")]
     CaptureFolder(#[source] io::Error),
@@ -91,18 +152,15 @@ pub(crate) enum UncommittedWorkError {
     },
 }
 
-/// Writes into the tree at `tree`, whose HEAD is `head`, the newest capture among `captures` whose
-/// base is `head`, run for the project at `place`, and answers whether one was found; none found
-/// writes nothing. Each path in `kept`, relative to the tree, is left as it stands. Fails as git or
-/// the file system does, leaving what it wrote.
+/// Restores the newest capture based on the verified checkout's HEAD.
+/// Returns false without writing if no capture matches. Fails on a changed
+/// checkout or a Git or filesystem error. Leaves later file edits untouched.
 pub(crate) async fn put_back_uncommitted_work(
     git: &GitRunner,
     place: Option<&Place>,
     packing: &CapturePacking,
-    tree: &Path,
-    head: &str,
+    target: &RestoreTarget,
     captures: &[TreeRunCaptures],
-    kept: &BTreeSet<PathBuf>,
 ) -> Result<bool, UncommittedWorkError> {
     if let Some(distribution) = crate::wsl::distribution_place(place) {
         let mut captures = captures.to_vec();
@@ -112,15 +170,16 @@ pub(crate) async fn put_back_uncommitted_work(
                     .map_err(UncommittedWorkError::CaptureFolder)?;
         }
         let task = super::distribution::Task::Recover {
-            tree: tree.into(),
-            head: head.into(),
+            target: Box::new(target.clone()),
             captures,
-            kept: kept.clone(),
         };
         return super::distribution::request(git, distribution, task)
             .await
             .map_err(UncommittedWorkError::CaptureFolder);
     }
+    let tree = target.tree.as_path();
+    let head = target.head.as_str();
+    target.verify(git, place).await?;
     let Some((capture_folder, capture)) =
         find_newest_capture_on(git, place, packing, head, captures).await?
     else {
@@ -128,45 +187,8 @@ pub(crate) async fn put_back_uncommitted_work(
     };
     let head = require_object_id(head.as_bytes())?;
     let changes = read_tree_changes(git, place, tree, &capture_folder, &head, &capture).await?;
-    let mut written = Vec::new();
-    for change in &changes {
-        match change {
-            TreeChange::Deleted { path, .. }
-            | TreeChange::Added { path, .. }
-            | TreeChange::Modified { path, .. }
-            | TreeChange::TypeChanged { path, .. }
-                if is_kept(kept, path) => {}
-            TreeChange::Deleted { path, before } if !before.is_gitlink() => {
-                let root = tree.to_path_buf();
-                let relative = path.clone();
-                let removal =
-                    tokio::task::spawn_blocking(move || remove_regular_file(&root, &relative));
-                match joined(removal.await) {
-                    Ok(()) => {}
-                    Err(failure) if failure.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => {
-                        return Err(UncommittedWorkError::Removal {
-                            path: tree.join(path),
-                            source,
-                        });
-                    }
-                }
-            }
-            TreeChange::Added { path, after }
-            | TreeChange::Modified { path, after, .. }
-            | TreeChange::TypeChanged { path, after, .. }
-                if !after.is_gitlink() =>
-            {
-                written.push(path.as_path());
-            }
-            TreeChange::Deleted { .. }
-            | TreeChange::Added { .. }
-            | TreeChange::Modified { .. }
-            | TreeChange::TypeChanged { .. } => {}
-        }
-    }
-    if !written.is_empty() {
-        write_capture_files(git, place, tree, &capture_folder, &capture, &written).await?;
+    if !changes.is_empty() {
+        write_capture_files(git, target, &capture_folder, &capture, &changes).await?;
     }
     Ok(true)
 }
@@ -249,16 +271,15 @@ struct CaptureAge {
     position: SnapshotPosition,
 }
 
-// Writes each of `paths` from `capture` into the tree at `tree` through a scratch index in the
+// Applies the changes in `capture` to the verified checkout through a scratch index in the
 // capture folder, which is removed after, so the tree's own index is never touched. Conversion is
 // pinned as the capture staged the files, so the bytes come back as they were.
 async fn write_capture_files(
     git: &GitRunner,
-    place: Option<&Place>,
-    tree: &Path,
+    target: &RestoreTarget,
     capture_folder: &CaptureFolder,
     capture: &GitObjectId,
-    paths: &[&Path],
+    changes: &[TreeChange],
 ) -> Result<(), UncommittedWorkError> {
     let indexes = capture_folder.indexes_folder();
     joined(tokio::task::spawn_blocking(move || create_private_folder(&indexes)).await)
@@ -266,21 +287,13 @@ async fn write_capture_files(
     let name = random_hex(SCRATCH_INDEX_NAME_BYTES)
         .map_err(|failure| UncommittedWorkError::CaptureFolder(io::Error::other(failure)))?;
     let scratch_index = capture_folder.scratch_index(&name);
-    let mut listing = Vec::new();
-    for path in paths {
-        listing.extend_from_slice(
-            &os_text_bytes(path.as_os_str()).map_err(UncommittedWorkError::CaptureFolder)?,
-        );
-        listing.push(0);
-    }
     let written = stage_and_check_out(
         git,
-        place,
-        tree,
+        target,
         capture_folder,
         capture,
         &scratch_index,
-        listing,
+        changes,
     )
     .await;
     // Never outlives the put-back, nor does the lock a git ended mid-write leaves beside it; a
@@ -301,19 +314,90 @@ async fn write_capture_files(
 // it into the tree.
 async fn stage_and_check_out(
     git: &GitRunner,
-    place: Option<&Place>,
-    tree: &Path,
+    target: &RestoreTarget,
     capture_folder: &CaptureFolder,
     capture: &GitObjectId,
     scratch_index: &Path,
-    listing: Vec<u8>,
+    changes: &[TreeChange],
 ) -> Result<(), UncommittedWorkError> {
+    let tree = target.tree.as_path();
     let read_tree = ["read-tree", capture.as_str()];
     git.run(
-        place,
+        None,
         on_scratch_index(tree, capture_folder, scratch_index, &read_tree),
     )
     .await?;
+    let kept = target.changed_paths(git).await?;
+    let mut written = Vec::new();
+    let mut removed = Vec::new();
+    for change in changes {
+        match change {
+            TreeChange::Deleted { path, .. }
+            | TreeChange::Added { path, .. }
+            | TreeChange::Modified { path, .. }
+            | TreeChange::TypeChanged { path, .. }
+                if is_kept(&kept, path) => {}
+            TreeChange::Deleted { path, before } if !before.is_gitlink() => {
+                let root = tree.to_path_buf();
+                let relative = path.clone();
+                let owner = target.registration.clone();
+                let removal = tokio::task::spawn_blocking(move || {
+                    owner.require_checkout(&root)?;
+                    remove_regular_file(&root, &relative)
+                });
+                match joined(removal.await) {
+                    Ok(()) => removed.push(path.as_path()),
+                    Err(failure) if failure.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(UncommittedWorkError::Removal {
+                            path: tree.join(path),
+                            source,
+                        });
+                    }
+                }
+            }
+            TreeChange::Added { path, after }
+            | TreeChange::Modified { path, after, .. }
+            | TreeChange::TypeChanged { path, after, .. }
+                if !after.is_gitlink() =>
+            {
+                written.push(path.as_path());
+            }
+            TreeChange::Deleted { .. }
+            | TreeChange::Added { .. }
+            | TreeChange::Modified { .. }
+            | TreeChange::TypeChanged { .. } => {}
+        }
+    }
+    if written.is_empty() {
+        return Ok(());
+    }
+    // A file can become a directory or the reverse. Our own deletions are
+    // newly dirty, but only an actual later edit should obstruct the write.
+    let mut kept = target.changed_paths(git).await?;
+    for path in removed {
+        match tokio::fs::symlink_metadata(tree.join(path)).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                kept.remove(path);
+            }
+            Err(error) => return Err(UncommittedWorkError::Checkout(error)),
+            Ok(_) => {}
+        }
+    }
+    let mut listing = Vec::new();
+    for path in written {
+        if is_kept(&kept, path) {
+            continue;
+        }
+        listing.extend_from_slice(
+            &os_text_bytes(path.as_os_str()).map_err(UncommittedWorkError::CaptureFolder)?,
+        );
+        listing.push(0);
+    }
+    if listing.is_empty() {
+        return Ok(());
+    }
+    target.verify(git, None).await?;
     let attributes_file = format!("core.attributesFile={NULL_DEVICE_PATH}");
     let check_out = [
         "-c",
@@ -328,7 +412,7 @@ async fn stage_and_check_out(
     let call = on_scratch_index(tree, capture_folder, scratch_index, &check_out)
         .with_environment("GIT_ATTR_NOSYSTEM", "1")
         .with_input(listing);
-    git.run(place, call).await?;
+    git.run(None, call).await?;
     Ok(())
 }
 

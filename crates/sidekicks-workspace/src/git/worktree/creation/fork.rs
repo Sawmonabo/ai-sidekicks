@@ -9,7 +9,6 @@ use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventDraftError, SessionEventLinkage,
@@ -19,9 +18,10 @@ use super::{
     CreateWorktreeInput, MadeTree, NameCollision, WorktreeCreationError, WorktreeCreator,
     WorktreeNameRequest, branch_ref_name, event_input, with_undo_failures,
 };
+use crate::git::process::GitRunner;
 use crate::git::worktree::event_emitter::creation_drafts;
 use crate::git::worktree::naming::suggest_tail_for;
-use crate::git::worktree::rows::{AttachedMountRow, MARK_READY_SQL, transition_statement};
+use crate::git::worktree::rows::{AttachedMountRow, CreationWrite};
 
 /// A made checkout whose session has yet to be recorded. Append its binding in the session's
 /// birth or call [`WorktreeCreator::discard_fork`] when the birth fails.
@@ -42,6 +42,12 @@ impl ForkWorktree {
         &self.tree.name.folder_path
     }
 
+    /// Rechecks the verified checkout after a wait for the provider or restore.
+    /// Fails if the original tree or its mounted repository changed.
+    pub async fn require_current(&self, git: &GitRunner) -> Result<(), WorktreeCreationError> {
+        self.tree.require_current(git, &self.mount).await
+    }
+
     /// Records the tree and transitions it to ready with the session, preserving the sequence
     /// numbers of the log prefix already in `appends`.
     pub fn append_binding(
@@ -53,11 +59,10 @@ impl ForkWorktree {
         appends.push((
             bound,
             SessionEventLinkage {
-                transactional_prelude: vec![transition_statement(
-                    MARK_READY_SQL.as_str(),
+                transactional_prelude: vec![self.tree.write(
+                    CreationWrite::Bind,
                     &self.id(),
-                    &WireInstant::now(),
-                    Some(1),
+                    &self.mount,
                 )],
                 ..SessionEventLinkage::default()
             },
@@ -114,19 +119,12 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .resolve_base_ref(&mount, input.base_ref.as_ref())
             .await?;
         let tree = self.begin_tree(&input, &mount, &base_ref, None).await?;
-        if let Err(failure) = self.stamp_git_id(&mount, &tree, &worktree_id).await {
-            self.deps.setup.forget(&worktree_id);
-            return Err(failure);
-        }
         let pending = ForkWorktree { input, mount, tree };
         if let Err(error) = self
             .setup_tree(&pending.input, &pending.mount, &pending.tree)
             .await
         {
-            return Err(with_undo_failures(
-                error.into(),
-                self.discard_fork(pending).await,
-            ));
+            return Err(with_undo_failures(error, self.discard_fork(pending).await));
         }
         Ok(pending)
     }

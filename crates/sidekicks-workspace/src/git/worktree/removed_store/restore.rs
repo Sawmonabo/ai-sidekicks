@@ -32,7 +32,7 @@ use crate::git::worktree::put_back::{
 };
 use crate::git::worktree::service::RestoredWorktree;
 use crate::git::worktree::tree_records::hold_records_in;
-use crate::git::worktree::tree_records::read_tree_git_id;
+use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::wsl::distribution_place;
 
 // A project mount that records no git common folder, so no put-back can know its repository.
@@ -160,6 +160,7 @@ impl RemovedWorktreeStore {
                     &mount,
                     &placed.target_folder,
                     placed.new_branch.as_ref(),
+                    placed.registration.clone(),
                 )
                 .await
             {
@@ -191,6 +192,7 @@ impl RemovedWorktreeStore {
         mount: &KeptCopyMount,
         target_folder: &Path,
         new_branch: Option<&PutBackBranch>,
+        registration: TreeRegistration,
     ) -> Result<RecordedPutBack, RemovedWorktreeStoreError> {
         let branch = match new_branch {
             Some(new_branch) => GitRefName::new(new_branch.name.clone())
@@ -198,9 +200,6 @@ impl RemovedWorktreeStore {
             None => kept.branch.clone(),
         };
         let fs_root = FilesystemPath::new(target_folder.to_string_lossy().into_owned())
-            .map_err(RemovedWorktreeStoreError::failed)?;
-        let git_worktree_id = read_tree_git_id(&self.deps.git, mount.place.as_ref(), target_folder)
-            .await
             .map_err(RemovedWorktreeStoreError::failed)?;
         let worktree_id = self
             .deps
@@ -212,7 +211,7 @@ impl RemovedWorktreeStore {
                     branch_name: branch.clone(),
                     base_ref: kept.base_ref.clone(),
                     fs_root: fs_root.clone(),
-                    git_worktree_id,
+                    registration,
                     restored_from: kept.removed_worktree_id,
                 },
                 |worktree_id| {
@@ -220,6 +219,8 @@ impl RemovedWorktreeStore {
                         &kept.removed_worktree_id,
                         worktree_id,
                         kept.restored_worktree_id.as_ref(),
+                        mount,
+                        target_folder,
                     )]
                 },
             )

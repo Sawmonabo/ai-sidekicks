@@ -10,17 +10,17 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use rusqlite::named_params;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
-use sidekicks_std::error_description::describe_error;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::creating_row::{CreatingRow, NameHold};
 use super::disk;
-use super::undo::{delete_new_branch, undo_unrecorded_tree};
 use super::{
     MadeTree, NameCollision, WorktreeCreationError, branch_ref_name, create_failed, refused,
-    with_undo_failures,
 };
 use crate::git::branch_name_pattern::{do_branches_conflict, read_branch_name_refusal};
 use crate::git::process::{
@@ -33,17 +33,20 @@ use crate::git::worktree::naming::{
 use crate::git::worktree::reads::{
     RECORD_LOCK_FILE_NAME, has_branch, read_branch_names, read_linked_tree_record,
 };
-use crate::git::worktree::rows::{AttachedMountRow, LIVE_WORKTREE_STATE_PREDICATE};
+use crate::git::worktree::rows::{
+    AttachedMountRow, CreationBase, LIVE_WORKTREE_STATE_PREDICATE, available_add_folder,
+};
 use crate::git::worktree::tree_records::hold_records_in;
 
-// The index's own predicate, read before git runs so a daemon-made live tree on the name is the
-// typed collision rather than git's line.
-static SELECT_LIVE_WORKTREE_ON_BRANCH_SQL: LazyLock<String> = LazyLock::new(|| {
+// Use the same reservations as the writer, including retired trees whose
+// original folder is still in the process of being removed.
+static SELECT_TAKEN_NAME_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT 1 FROM worktrees
- WHERE repo_mount_id = ? AND branch_name = ? AND {}
- LIMIT 1",
-        LIVE_WORKTREE_STATE_PREDICATE.as_str()
+        "SELECT EXISTS(SELECT 1 FROM worktrees
+                        WHERE repo_mount_id = @repo_mount_id
+                          AND branch_name = @branch AND {}), {}",
+        LIVE_WORKTREE_STATE_PREDICATE.as_str(),
+        available_add_folder(),
     )
 });
 
@@ -84,8 +87,7 @@ impl NameWalk<'_> {
     /// refused git call. Fails with
     /// `worktree.createFailed` (`branchNameInvalid`, `branchNameTaken`, `worktreeFolderTaken`,
     /// `executionRootUnavailable`, `gitInvocationFailed`), `worktree.branchCollision` for a
-    /// supplied name a live tree holds, or a read's failure; a tree git left behind is undone
-    /// first.
+    /// supplied name a live tree holds, or a read's failure.
     pub(super) async fn make_tree_at_first_free_name(
         &self,
         plan: &WorktreeNamePlan,
@@ -224,14 +226,15 @@ impl NameWalk<'_> {
 
     // A supplied name is refused while a live tree holds its branch or its folder exists.
     async fn refuse_taken_name(&self, name: &WorktreeName) -> Result<(), WorktreeCreationError> {
-        if self.has_live_worktree_on(&name.branch_name).await? {
+        let (taken, available) = self.read_name(name).await?;
+        if taken {
             return Err(WorktreeRefusal::BranchCollision {
                 repo_mount_id: self.mount.id,
                 branch_name: branch_ref_name(name),
             }
             .into());
         }
-        if is_folder_present(self.git, self.place(), &name.folder_path).await? {
+        if !available || is_folder_present(self.git, self.place(), &name.folder_path).await? {
             return Err(refused(WorktreeCreateFailureReason::WorktreeFolderTaken));
         }
         Ok(())
@@ -244,7 +247,9 @@ impl NameWalk<'_> {
         name: &WorktreeName,
         taken: &TakenNames,
     ) -> Result<bool, WorktreeCreationError> {
-        Ok(!self.has_live_worktree_on(&name.branch_name).await?
+        let (taken_branch, available) = self.read_name(name).await?;
+        Ok(available
+            && !taken_branch
             && !taken
                 .branches
                 .iter()
@@ -278,24 +283,31 @@ impl NameWalk<'_> {
             })
     }
 
-    async fn has_live_worktree_on(&self, branch_name: &str) -> Result<bool, WorktreeCreationError> {
-        let repo_mount_id = self.mount.id.to_string();
-        let branch_name = branch_name.to_owned();
+    async fn read_name(&self, name: &WorktreeName) -> Result<(bool, bool), WorktreeCreationError> {
+        let mount = self.mount.id;
+        let branch = name.branch_name.clone();
+        let root = name.folder_path.to_string_lossy().into_owned();
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
-                    .prepare_cached(SELECT_LIVE_WORKTREE_ON_BRANCH_SQL.as_str())?
-                    .exists([repo_mount_id, branch_name])?)
+                    .prepare_cached(&SELECT_TAKEN_NAME_SQL)?
+                    .query_row(
+                        named_params! {
+                            "@repo_mount_id": mount.text().as_str(),
+                            "@branch": &branch,
+                            "@fs_root": &root,
+                        },
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?)
             })
             .await
     }
 
     // `git worktree add -b` at the name's folder, with the repository's hooks and file watch, as
     // the person's own tree gets them, holding the records of the repository whose git common
-    // folder is `common_folder` while git writes its record. On git's taken-folder line only the
-    // branch it made before that check is deleted, so whatever stands at the folder stays. Any
-    // other failure that is neither git's taken-branch line nor a made tree whose checkout hook
-    // failed undoes what git left and fails.
+    // folder is `common_folder` while git writes its record. Refuse an occupied
+    // name before making a branch. A completed checkout under the
+    // original add lock survives a failing hook.
     async fn add_worktree(
         &self,
         name: WorktreeName,
@@ -332,8 +344,14 @@ impl NameWalk<'_> {
                 &["worktree", "add", "-b", &name.branch_name],
             )
         };
-        arguments.push(name.folder_path.clone().into_os_string());
-        arguments.push(OsString::from(base_ref.as_str()));
+        let reason = mint_uuid_v7().to_string();
+        arguments.extend([
+            OsString::from("--lock"),
+            OsString::from("--reason"),
+            OsString::from(&reason),
+            name.folder_path.clone().into_os_string(),
+            OsString::from(base_ref.as_str()),
+        ]);
         let records_hold = hold_records_in(self.git, self.place(), common_folder)
             .await
             .map_err(|failure| {
@@ -342,69 +360,108 @@ impl NameWalk<'_> {
                     failure,
                 )
             })?;
+        // Git can create the branch before noticing an occupied folder.
+        // Check again after the record hold, without following a replacement link.
+        if crate::wsl::entry_kind(self.git, self.place(), &name.folder_path)
+            .await
+            .map_err(WorktreeCreationError::TreeFolder)?
+            .is_some()
+        {
+            return Ok(AddOutcome::FolderTaken);
+        }
+        let base = CreationBase {
+            commit: self.base_commit(base_ref).await?,
+            created_branch: is_branch_new,
+        };
+        super::require_repository(self.git, self.mount).await?;
         let added = self.git.run(self.place(), GitCall::write(arguments)).await;
+        let claim = disk::claim_added(
+            self.git,
+            self.place(),
+            common_folder,
+            &name.folder_path,
+            &reason,
+            None,
+        )
+        .await;
+        let (claim, hook_output) = match (added, claim) {
+            (Ok(_), Ok(Some(registration))) => (registration, None),
+            (Ok(_), Ok(None)) => {
+                return Err(refused(
+                    WorktreeCreateFailureReason::ExecutionRootUnavailable,
+                ));
+            }
+            (_, Err(error)) => {
+                return Err(create_failed(
+                    WorktreeCreateFailureReason::GitInvocationFailed,
+                    error,
+                ));
+            }
+            (Err(failure), Ok(None)) => {
+                // A failing post-checkout hook may itself print a branch collision.
+                // Only interpret it as the add's refusal if we did not claim a tree.
+                if let Some(outcome) = Self::classify_add_failure(&name, &failure) {
+                    return Ok(outcome);
+                }
+                return Err(create_failed(
+                    WorktreeCreateFailureReason::GitInvocationFailed,
+                    failure,
+                ));
+            }
+            (Err(failure), Ok(Some(registration))) => {
+                if let GitError::Exited { stderr, .. } = &failure
+                    && matches!(
+                        head_resolves(self.git, self.place(), &name.folder_path).await,
+                        Ok(true)
+                    )
+                {
+                    (registration, Some(without_git_preamble(stderr)))
+                } else {
+                    return Err(create_failed(
+                        WorktreeCreateFailureReason::GitInvocationFailed,
+                        failure,
+                    ));
+                }
+            }
+        };
         drop(records_hold);
-        let Err(failure) = added else {
-            return Ok(AddOutcome::Made(MadeTree {
-                name,
-                created_branch: is_branch_new,
-                hook_output: None,
-            }));
+        Ok(AddOutcome::Made(MadeTree {
+            claim,
+            name,
+            base,
+            hook_output,
+        }))
+    }
+
+    async fn base_commit(&self, base: &GitRefName) -> Result<GitObjectId, WorktreeCreationError> {
+        let revision = format!("{}^{{commit}}", base.as_str());
+        let args = background_read(
+            self.repository(),
+            &["rev-parse", "--verify", "--end-of-options", &revision],
+        );
+        let output = self
+            .git
+            .run(self.place(), GitCall::read(args))
+            .await
+            .map_err(|error| {
+                create_failed(WorktreeCreateFailureReason::GitInvocationFailed, error)
+            })?;
+        String::from_utf8(output.stdout)
+            .ok()
+            .and_then(|text| GitObjectId::new(text.trim().to_owned()))
+            .ok_or_else(|| refused(WorktreeCreateFailureReason::BaseRefUnresolved))
+    }
+
+    // No checked-out tree under our lock means no authority to remove a
+    // branch. Another Git invocation can create it at the very same commit.
+    fn classify_add_failure(name: &WorktreeName, failure: &GitError) -> Option<AddOutcome> {
+        let GitError::Exited { stderr, .. } = failure else {
+            return None;
         };
-        if let GitError::Exited { stderr, .. } = &failure
-            && let Some(git_line) = read_taken_branch_line(stderr)
-        {
-            return Ok(AddOutcome::Taken(git_line.to_owned()));
+        if let Some(line) = read_taken_branch_line(stderr) {
+            return Some(AddOutcome::Taken(line.to_owned()));
         }
-        if let GitError::Exited { stderr, .. } = &failure
-            && read_taken_folder_line(stderr, &name.folder_path).is_some()
-        {
-            let undo_failures = if is_branch_new {
-                delete_new_branch(self.git, self.place(), self.repository(), &name.branch_name)
-                    .await
-            } else {
-                Vec::new()
-            };
-            if undo_failures.is_empty() {
-                return Ok(AddOutcome::FolderTaken);
-            }
-            return Err(with_undo_failures(
-                refused(WorktreeCreateFailureReason::WorktreeFolderTaken),
-                undo_failures,
-            ));
-        }
-        // git runs the checkout hook only once the tree is made, and a failing hook does not undo
-        // it, so a tree whose record stands unlocked with its HEAD resolving is kept.
-        let judgment_failure = match is_tree_made(self.git, self.place(), &name.folder_path).await {
-            Ok(true) => {
-                let hook_output = match &failure {
-                    GitError::Exited { stderr, .. } => without_git_preamble(stderr),
-                    GitError::NotFound
-                    | GitError::Start(_)
-                    | GitError::TimedOut { .. }
-                    | GitError::OutputTooLarge { .. }
-                    | GitError::Read(_)
-                    | GitError::PathText(_)
-                    | GitError::UnreadableVersion
-                    | GitError::NotStartable => describe_error(&failure),
-                };
-                return Ok(AddOutcome::Made(MadeTree {
-                    name,
-                    created_branch: is_branch_new,
-                    hook_output: Some(hook_output),
-                }));
-            }
-            Ok(false) => None,
-            Err(judgment_failure) => Some(judgment_failure),
-        };
-        // git's `stderr` rides only on the source: it is the value most likely to name a path.
-        let mut undo_failures =
-            undo_unrecorded_tree(self.git, self.mount, &name, is_branch_new).await;
-        undo_failures.extend(judgment_failure);
-        Err(with_undo_failures(
-            create_failed(WorktreeCreateFailureReason::GitInvocationFailed, failure),
-            undo_failures,
-        ))
+        read_taken_folder_line(stderr, &name.folder_path).map(|_| AddOutcome::FolderTaken)
     }
 }
 
@@ -441,6 +498,14 @@ pub(super) async fn is_tree_made(
     {
         return Ok(false);
     }
+    head_resolves(git, place, folder).await
+}
+
+async fn head_resolves(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let head = git
         .run(
             place,
@@ -478,8 +543,7 @@ mod tests {
     use crate::git::worktree::reads::has_branch;
 
     // The person's own tree appears at the name between the walk's free check and `worktree add`,
-    // which git refuses as existing after it made the branch. Kills an undo run on that refusal,
-    // which would remove the person's tree and its record, and a made branch left behind.
+    // so the final preflight must leave both the folder and the branch alone.
     #[tokio::test]
     async fn an_add_refused_as_existing_leaves_the_tree_standing_at_the_folder() {
         let fixture = CreationFixture::new().await;

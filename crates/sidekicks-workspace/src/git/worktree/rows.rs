@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use rusqlite::Connection;
@@ -14,7 +14,8 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, WorkspaceId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
@@ -22,7 +23,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 use sidekicks_store::database::writer::WriteError;
@@ -31,6 +32,8 @@ use strum::VariantArray;
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
 use crate::git::worktree::schema::BRANCH_RELEASING_STATE_LIST;
+use crate::git::worktree::tree_records::ownership::TreeRegistration;
+use crate::row_guards::COMMON_DIR_METADATA_PATH;
 use crate::trust_envelope::is_contained_within;
 
 /// The `worktrees` columns a removal reads: the row, its mount, creator, folder, branch and state,
@@ -49,17 +52,23 @@ pub struct WorktreeRow {
     pub(crate) base_ref: GitRefName,
     /// The tree's folder.
     pub(crate) fs_root: FilesystemPath,
+    /// The mounted project's place when this row was read.
+    pub(crate) place: Option<Place>,
+    /// The disk proof captured when the tree was registered.
+    pub(crate) registration: Option<TreeRegistration>,
     /// Its state.
     pub(crate) state: WorktreeState,
 }
 
 /// An `attached` repo mount, the only kind a worktree is made from, and its project.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AttachedMountRow {
     /// `repo_mounts.id`.
     pub(crate) id: RepoMountId,
     /// The repository's root folder.
     pub(crate) canonical_root: FilesystemPath,
+    /// The resolved Git common folder recorded at attach, absent on a plain project.
+    pub(crate) common: Option<PathBuf>,
     /// The project the mount belongs to.
     pub(crate) project_id: ProjectId,
     /// Where the repository is, for its git calls; absent on macOS and Linux.
@@ -121,8 +130,8 @@ pub(crate) struct NewWorktreeRow {
     pub(crate) base_ref: GitRefName,
     /// The tree's folder.
     pub(crate) fs_root: FilesystemPath,
-    /// git's id for the tree git made there; `None` for a folder git reads as no linked tree.
-    pub(crate) git_worktree_id: Option<String>,
+    /// The registration of a put-back. Absent until Git completes an ordinary add.
+    pub(crate) registration: Option<TreeRegistration>,
     /// When it is made, written as both its creation and its last change.
     pub(crate) now: WireInstant,
 }
@@ -141,9 +150,17 @@ pub fn live_worktree_state_predicate(table: &str) -> String {
 pub(crate) static LIVE_WORKTREE_STATE_PREDICATE: LazyLock<String> =
     LazyLock::new(|| live_worktree_state_predicate("worktrees"));
 
-/// The SQL condition that the `worktrees` row read as `table` stands ready to work in: live and
-/// made, so a tree still being made is left out.
+/// A tree available to use. During a repository move, only the move
+/// itself can use a row that still owns an outstanding pointer write.
 pub(crate) fn standing_worktree_state_predicate(table: &str) -> String {
+    format!(
+        "({} AND {table}.pending_link IS NULL)",
+        made_worktree_state_predicate(table)
+    )
+}
+
+/// The lifecycle states eligible for a move, including one already in progress.
+pub(crate) fn made_worktree_state_predicate(table: &str) -> String {
     let standing = sql_list_of(
         WorktreeState::VARIANTS
             .iter()
@@ -174,33 +191,41 @@ pub(crate) fn newest_branch_context_join(table: &str) -> String {
     )
 }
 
-/// `creating -> ready`, the one transition both a new tree and a put-back tree take.
+/// A put-back becomes ready in the same transaction that inserts its registration.
 pub(crate) static MARK_READY_SQL: LazyLock<String> = LazyLock::new(|| {
     let ready = <&'static str>::from(WorktreeState::Ready);
     let creating = <&'static str>::from(WorktreeState::Creating);
     format!(
         "UPDATE worktrees
     SET state = '{ready}', updated_at = @now
-  WHERE id = @worktree_id AND state = '{creating}'"
+  WHERE id = @worktree_id AND state = '{creating}' AND git_registration IS NOT NULL"
     )
 });
 
 // `state` is left to the column DEFAULT ('creating'); naming it would copy that fact.
-const INSERT_WORKTREE_SQL: &str = "INSERT INTO worktrees (
+static INSERT_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO worktrees (
     id, repo_mount_id, created_by_session_id, created_by_run_id,
-    branch_name, base_ref, fs_root, git_worktree_id, created_at, updated_at
-  ) VALUES (
-    @id, @repo_mount_id, @created_by_session_id, @created_by_run_id,
-    @branch_name, @base_ref, @fs_root, @git_worktree_id, @now, @now
-  )";
+    branch_name, base_ref, fs_root, git_registration, created_at, updated_at
+  )
+  SELECT @id, id, @created_by_session_id, @created_by_run_id,
+         @branch_name, @base_ref, @fs_root, @git_registration, @now, @now
+    FROM repo_mounts
+   WHERE id = @repo_mount_id AND state = @attached
+     AND (@git_registration IS NOT NULL OR {})",
+        available_add_folder(),
+    )
+});
 
 /// The `creating` row's insert, for a write that also appends its `worktree.created`.
 pub(crate) fn insert_worktree_statement(row: &NewWorktreeRow) -> WriteStatement {
     WriteStatement {
-        sql: Cow::Borrowed(INSERT_WORKTREE_SQL),
+        sql: Cow::Borrowed(INSERT_WORKTREE_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", row.id.text().as_str()),
             text_binding("@repo_mount_id", row.repo_mount_id.text().as_str()),
+            text_binding("@attached", <&'static str>::from(RepoMountState::Attached)),
             text_binding(
                 "@created_by_session_id",
                 row.created_by_session_id.text().as_str(),
@@ -215,10 +240,16 @@ pub(crate) fn insert_worktree_statement(row: &NewWorktreeRow) -> WriteStatement 
             text_binding("@branch_name", row.branch_name.as_str()),
             text_binding("@base_ref", row.base_ref.as_str()),
             text_binding("@fs_root", row.fs_root.as_str()),
-            nullable_text_binding("@git_worktree_id", row.git_worktree_id.as_deref()),
+            nullable_text_binding(
+                "@git_registration",
+                row.registration
+                    .as_ref()
+                    .map(TreeRegistration::text)
+                    .as_deref(),
+            ),
             text_binding("@now", row.now.as_str()),
         ]),
-        expected_row_count: None,
+        expected_row_count: Some(1),
     }
 }
 
@@ -229,7 +260,9 @@ static MOVE_CREATING_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE worktrees
     SET branch_name = @branch_name, fs_root = @fs_root, updated_at = @now
-  WHERE id = @worktree_id AND state = '{creating}' AND git_worktree_id IS NULL"
+  WHERE id = @worktree_id AND state = '{creating}' AND git_registration IS NULL
+    AND repo_mount_id = @repo_mount_id AND {}",
+        available_add_folder(),
     )
 });
 
@@ -237,6 +270,7 @@ static MOVE_CREATING_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
 /// `fs_root`, before git runs at that name. The write is refused unless it changes that one row,
 /// and by the active-branch index while a live tree holds `branch_name`.
 pub(crate) fn move_creating_row_statement(
+    repo_mount_id: RepoMountId,
     worktree_id: &WorktreeId,
     branch_name: &GitRefName,
     fs_root: &FilesystemPath,
@@ -245,6 +279,7 @@ pub(crate) fn move_creating_row_statement(
         sql: Cow::Borrowed(MOVE_CREATING_ROW_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
             text_binding("@worktree_id", worktree_id.text().as_str()),
+            text_binding("@repo_mount_id", repo_mount_id.text().as_str()),
             text_binding("@branch_name", branch_name.as_str()),
             text_binding("@fs_root", fs_root.as_str()),
             text_binding("@now", WireInstant::now().as_str()),
@@ -261,25 +296,122 @@ pub(crate) fn is_unique_refusal(failure: &WriteError) -> bool {
     })
 }
 
-const STAMP_GIT_WORKTREE_ID_SQL: &str = "UPDATE worktrees
-    SET git_worktree_id = @git_worktree_id, updated_at = @now
-  WHERE id = @worktree_id";
+/// The immutable starting commit and whether this add owns the new branch.
+/// A reused branch is never eligible for deletion.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CreationBase {
+    /// The selected commit, resolved before Git started the add.
+    pub(crate) commit: GitObjectId,
+    /// True only for a branch created by this add.
+    pub(crate) created_branch: bool,
+}
 
-/// Stamps `git_worktree_id`, git's id for the tree now at the worktree row `worktree_id`'s folder,
-/// on that row: a rebuilt tree's new record, or the record of a tree bound as it stands again. The
-/// write is refused unless it changes that one row.
-pub(crate) fn stamp_git_worktree_id_statement(
-    worktree_id: &WorktreeId,
-    git_worktree_id: Option<&str>,
-) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(STAMP_GIT_WORKTREE_ID_SQL),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@worktree_id", worktree_id.text().as_str()),
-            nullable_text_binding("@git_worktree_id", git_worktree_id),
-            text_binding("@now", WireInstant::now().as_str()),
-        ]),
-        expected_row_count: Some(1),
+static CREATION_GUARD: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "id = @worktree_id AND fs_root = @folder AND repo_mount_id = @mount_id
+     AND state = '{}' AND EXISTS (
+         SELECT 1 FROM repo_mounts AS mount WHERE mount.id = @mount_id
+           AND mount.state = '{}' AND mount.canonical_root = @repository
+           AND mount.place IS @place AND json_extract(mount.metadata, @common_path) = @common
+     )",
+        <&'static str>::from(WorktreeState::Creating),
+        <&'static str>::from(RepoMountState::Attached),
+    )
+});
+
+static REGISTER_CREATION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE worktrees SET git_registration = @registration, creation_base = @base,
+            updated_at = @now WHERE {} AND git_registration IS NULL",
+        CREATION_GUARD.as_str()
+    )
+});
+
+static BIND_CREATION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE worktrees SET state = '{}', updated_at = @now
+         WHERE {} AND git_registration = @registration AND creation_base IS @base",
+        <&'static str>::from(WorktreeState::Ready),
+        CREATION_GUARD.as_str()
+    )
+});
+
+// Keep the creating reservation through rollback, including any waits on Git.
+static CHECK_ROLLBACK_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE worktrees SET updated_at = @now
+          WHERE {} AND git_registration = @registration AND creation_base = @base
+            AND NOT EXISTS ({})",
+        CREATION_GUARD.as_str(),
+        UNRELEASED_RUN_IN_WORKTREE_SQL.as_str(),
+    )
+});
+
+static FAIL_CREATION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE worktrees SET state = '{}', updated_at = @now
+         WHERE {} AND git_registration = @registration AND creation_base IS @base",
+        <&'static str>::from(WorktreeState::Failed),
+        CREATION_GUARD.as_str()
+    )
+});
+
+/// The transitions of a newly added tree. All writes require the same attached
+/// mount and occupied row. Only the first can establish the registration.
+pub(crate) enum CreationWrite {
+    /// Register Git's completed add.
+    Register,
+    /// Bind the registered tree with its creation event.
+    Bind,
+    /// Authorize rollback while retaining exclusive use of the checkout.
+    Rollback,
+    /// Release the failed add after rollback has settled.
+    Fail,
+}
+
+impl CreationWrite {
+    /// The guarded write for the verified checkout and original branch base.
+    pub(crate) fn statement(
+        self,
+        worktree_id: &WorktreeId,
+        mount: &AttachedMountRow,
+        folder: &Path,
+        registration: &TreeRegistration,
+        base: &CreationBase,
+    ) -> WriteStatement {
+        let sql = match self {
+            Self::Register => REGISTER_CREATION_SQL.as_str(),
+            Self::Bind => BIND_CREATION_SQL.as_str(),
+            Self::Rollback => CHECK_ROLLBACK_SQL.as_str(),
+            Self::Fail => FAIL_CREATION_SQL.as_str(),
+        };
+        WriteStatement {
+            sql: Cow::Borrowed(sql),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@worktree_id", worktree_id.text().as_str()),
+                text_binding("@mount_id", mount.id.text().as_str()),
+                text_binding("@folder", &folder.to_string_lossy()),
+                text_binding("@repository", mount.canonical_root.as_str()),
+                (Cow::Borrowed("@place"), place_value(mount.place.as_ref())),
+                text_binding("@common_path", COMMON_DIR_METADATA_PATH),
+                nullable_text_binding(
+                    "@common",
+                    mount
+                        .common
+                        .as_ref()
+                        .map(|path| path.to_string_lossy())
+                        .as_deref(),
+                ),
+                text_binding("@registration", &registration.text()),
+                text_binding(
+                    "@base",
+                    &serde_json::to_string(base)
+                        .expect("the branch creation base is a commit and a flag"),
+                ),
+                text_binding("@now", WireInstant::now().as_str()),
+            ]),
+            expected_row_count: Some(1),
+        }
     }
 }
 
@@ -306,21 +438,87 @@ pub(crate) fn transition_statement(
 /// under either platform's separator. The retirement's write checks this inside its transaction;
 /// a run recorded under another spelling of the folder is caught before the write by the
 /// resolved-path test over [`read_unreleased_runs`].
-pub(crate) const UNRELEASED_RUN_IN_WORKTREE_SQL: &str = "SELECT run.session_id
+pub(crate) static UNRELEASED_RUN_IN_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT run.session_id
     FROM worktrees
     JOIN repo_mounts AS tree_mount ON tree_mount.id = worktrees.repo_mount_id
-    JOIN run_execution_contexts AS run
-      ON run.worktree_id = worktrees.id
-      OR run.execution_root = worktrees.fs_root
-      OR substr(run.execution_root, 1, length(worktrees.fs_root) + 1)
-         IN (worktrees.fs_root || '/', worktrees.fs_root || '\\')
+    JOIN run_execution_contexts AS run ON run.worktree_id = worktrees.id OR {inside}
     JOIN workspaces AS workspace ON workspace.id = run.workspace_id
     JOIN repo_mounts AS running_mount ON running_mount.id = workspace.repo_mount_id
    WHERE worktrees.id = @worktree_id
      AND tree_mount.place IS running_mount.place
      AND run.released_at IS NULL
    ORDER BY run.created_at ASC
-   LIMIT 1";
+   LIMIT 1",
+        inside = execution_inside_tree("run.execution_root", "worktrees.fs_root"),
+    )
+});
+
+// The same exclusion applies across mounts in one place, even for a bound
+// workspace with no worktree id, and covers the hidden slot during a rebuild.
+static RESERVED_TREE_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT slot.root FROM (
+           SELECT repo_mount_id AS mount, fs_root AS root FROM worktrees
+            WHERE state = '{creating}' OR pending_rebuild IS NOT NULL OR pending_link IS NOT NULL
+               OR (state = '{retired}' AND cleaned_at IS NULL)
+           UNION ALL
+           SELECT repo_mount_id, json_extract(pending_rebuild, '$.beside') FROM worktrees
+            WHERE pending_rebuild IS NOT NULL
+           UNION ALL
+           SELECT mount_id, original_path FROM removed_worktrees WHERE removed_at IS NULL
+           UNION ALL
+           SELECT mount_id, restoring_to FROM removed_worktrees WHERE restoring_to IS NOT NULL
+         ) AS slot JOIN repo_mounts AS owner ON owner.id = slot.mount
+         WHERE owner.place IS (SELECT place FROM repo_mounts WHERE id = @repo_mount_id)",
+        creating = <&'static str>::from(WorktreeState::Creating),
+        retired = <&'static str>::from(WorktreeState::Retired),
+    )
+});
+
+/// Reads the occupied creation, rebuild, put-back and retirement slots in
+/// this mount's place. Fails if the reservations cannot be read.
+pub(crate) fn reserved_tree_roots(
+    connection: &Connection,
+    mount: RepoMountId,
+) -> rusqlite::Result<Vec<PathBuf>> {
+    connection
+        .prepare_cached(&RESERVED_TREE_ROOTS_SQL)?
+        .query_map([mount.text().as_str()], |row| {
+            row.get::<_, String>(0).map(PathBuf::from)
+        })?
+        .collect()
+}
+
+/// A new checkout cannot reuse a path still reserved for cleanup or recovery.
+/// A put-back already owns its slot when it inserts the completed registration.
+pub(super) fn available_add_folder() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM ({}) AS reserved WHERE reserved.root = @fs_root)",
+        RESERVED_TREE_ROOTS_SQL.as_str(),
+    )
+}
+
+/// Admission inside a write for the same place and the execution root or its
+/// checkout. The caller binds `@repo_mount_id` and `@checkout_root`.
+pub(crate) fn outside_reserved_trees(root: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM ({}) AS blocked
+                     WHERE blocked.root = @checkout_root OR {})",
+        RESERVED_TREE_ROOTS_SQL.as_str(),
+        execution_inside_tree(root, "blocked.root"),
+    )
+}
+
+/// Matches the stored root itself and component descendants. Use for both
+/// reservations so a nested checkout cannot start its run during a removal.
+pub(crate) fn execution_inside_tree(root: &str, tree: &str) -> String {
+    format!(
+        "({root} = {tree} OR substr({root}, 1, length({tree}) + 1)
+          IN ({tree} || '/', {tree} || '\\'))"
+    )
+}
 
 /// The statements [`read_unreleased_runs`] prepares on a pooled connection: every run context
 /// whose run has not ended.

@@ -475,10 +475,10 @@ async fn a_keeping_aside_whose_caller_stops_waiting_holds_the_tree_s_turn_until_
         .retire(&retire_request(&tree, false))
         .await
         .expect("the plain removal succeeds");
-    let (tree, _) = fixture
+    let tree = fixture
         .kept
         .worktrees
-        .require_worktree_at_place(&tree.id)
+        .require_worktree(&tree.id)
         .await
         .expect("the cleanup reads the retired row");
     let released_before = fixture.owner.released().len();

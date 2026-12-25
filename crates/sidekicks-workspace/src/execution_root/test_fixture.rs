@@ -124,8 +124,13 @@ impl ExecutionRootFixture {
                 .expect("the project and its mount are stored");
         }
         rows.execute(
-            "UPDATE repo_mounts SET local_path = ?1, canonical_root = ?1 WHERE id = ?2",
-            params![repository.to_string_lossy(), MOUNT_ID],
+            "UPDATE repo_mounts SET local_path = ?1, canonical_root = ?1, \
+             metadata = json_object('commonDir', ?2) WHERE id = ?3",
+            params![
+                repository.to_string_lossy(),
+                repository.join(".git").to_string_lossy(),
+                MOUNT_ID
+            ],
         )
         .expect("the mount points at the repository");
 

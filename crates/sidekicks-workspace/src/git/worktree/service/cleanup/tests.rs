@@ -44,6 +44,7 @@ use crate::git::worktree::rows::WorktreeRow;
 use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::service::{WorktreeService, WorktreeServiceDeps};
 use crate::git::worktree::test_rows::store_run_inside;
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::service::{WorkspaceService, WorkspaceServiceDeps, WorkspaceServiceError};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
@@ -113,8 +114,15 @@ impl CleanupFixture {
         }
         connection
             .execute(
-                "UPDATE repo_mounts SET canonical_root = ?1 WHERE id = ?2",
-                params![repository.to_string_lossy(), mount],
+                "UPDATE repo_mounts SET canonical_root = ?1, \
+                 metadata = json_object('commonDir', ?2) WHERE id = ?3",
+                params![
+                    repository.to_string_lossy(),
+                    real_path(&repository.join(".git"))
+                        .expect("the common folder resolves")
+                        .to_string_lossy(),
+                    mount
+                ],
             )
             .expect("the mount points at the repository");
         let reads = Arc::new(DatabaseReadPool::new(
@@ -184,18 +192,19 @@ async fn a_pass_defers_a_tree_in_use_keeps_new_work_aside_and_reports_every_fail
     }
     std::fs::write(tree_at("kept").join("new.txt"), "new work\n").expect("the new work is written");
     let connection = fixture.database.reader();
-    let busy = store_retired_tree(&connection, mount, &tree_at("busy"));
-    let standing = store_retired_tree(&connection, mount, &tree_at("standing"));
+    let busy = store_retired_tree(&connection, mount, &tree_at("busy")).await;
+    let standing = store_retired_tree(&connection, mount, &tree_at("standing")).await;
     let standing_workspace = stand_below(&connection, mount, &tree_at("standing"));
-    let clean = store_retired_tree(&connection, mount, &tree_at("clean"));
-    let kept = store_retired_tree(&connection, mount, &tree_at("kept"));
+    let clean = store_retired_tree(&connection, mount, &tree_at("clean")).await;
+    let kept = store_retired_tree(&connection, mount, &tree_at("kept")).await;
     let outside = [
         store_retired_tree(
             &connection,
             mount,
             &fixture.scratch.path().join("elsewhere"),
-        ),
-        store_retired_tree(&connection, mount, &worktrees_folder.join("app")),
+        )
+        .await,
+        store_retired_tree(&connection, mount, &worktrees_folder.join("app")).await,
     ];
     let run_id = store_run_inside(&connection, mount, repository, &tree_at("busy"));
     let service = &fixture.service;
@@ -299,7 +308,7 @@ async fn a_detached_project_s_tree_is_kept_while_a_workspace_of_another_mount_st
     let fixture = CleanupFixture::new(test_git_runner()).await;
     let folder = fixture.add_tree("left").await;
     let connection = fixture.database.reader();
-    let left = store_retired_tree(&connection, &fixture.mount, &folder);
+    let left = store_retired_tree(&connection, &fixture.mount, &folder).await;
     connection
         .execute(
             "UPDATE repo_mounts SET state = ?1 WHERE id = ?2",
@@ -381,8 +390,8 @@ async fn a_folder_that_cannot_be_resolved_holds_back_only_the_tree_its_path_lies
     let locked = covered.join("locked");
     std::fs::create_dir_all(locked.join("inner")).expect("the workspace's folder is made");
     let connection = fixture.database.reader();
-    let free_id = store_retired_tree(&connection, &fixture.mount, &free);
-    let covered_id = store_retired_tree(&connection, &fixture.mount, &covered);
+    let free_id = store_retired_tree(&connection, &fixture.mount, &free).await;
+    let covered_id = store_retired_tree(&connection, &fixture.mount, &covered).await;
     stand_below(&connection, &fixture.mount, &locked.join("inner"));
     let _unreadable = make_unreadable(&locked).expect("the folder is made unreadable");
 
@@ -491,8 +500,8 @@ async fn a_pass_ends_a_tree_s_processes_before_keeping_or_deleting_it() {
     let kept = fixture.add_tree("kept").await;
     std::fs::write(kept.join("new.txt"), "new work\n").expect("the new work is written");
     let connection = fixture.database.reader();
-    store_retired_tree(&connection, &fixture.mount, &clean);
-    store_retired_tree(&connection, &fixture.mount, &kept);
+    store_retired_tree(&connection, &fixture.mount, &clean).await;
+    store_retired_tree(&connection, &fixture.mount, &kept).await;
     let keeper = RecordingKeeper::default();
     let owners = [Arc::clone(&keeper.owner) as Arc<dyn FolderProcessOwner>];
 
@@ -538,7 +547,7 @@ async fn a_cut_short_removal_git_still_knows_keeps_new_work_aside() {
     let folder = fixture.add_tree("resumed").await;
     std::fs::write(folder.join("new.txt"), "new work\n").expect("the new work is written");
     let connection = fixture.database.reader();
-    let resumed = store_retired_tree(&connection, &fixture.mount, &folder);
+    let resumed = store_retired_tree(&connection, &fixture.mount, &folder).await;
     connection
         .execute(
             "UPDATE worktrees SET cleanup_started_at = ?1 WHERE id = ?2",
@@ -631,13 +640,24 @@ fn new_id() -> String {
 }
 
 // A retired tree's row at `folder` on `mount`, made by a session of its own.
-fn store_retired_tree(connection: &Connection, mount: &str, folder: &Path) -> WorktreeId {
+async fn store_retired_tree(connection: &Connection, mount: &str, folder: &Path) -> WorktreeId {
+    let registration = if folder.join(".git").is_file() {
+        Some(
+            read_registration(&test_git_runner(), None, folder, RegistrationRead::Register)
+                .await
+                .expect("Git reads the linked checkout")
+                .expect("a linked checkout has a registration")
+                .text(),
+        )
+    } else {
+        None
+    };
     let worktree_id = new_id();
     connection
         .execute(
             "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
-             base_ref, fs_root, state, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'main', ?5, ?6, ?7, ?7)",
+             base_ref, fs_root, state, created_at, updated_at, git_registration) \
+             VALUES (?1, ?2, ?3, ?4, 'main', ?5, ?6, ?7, ?7, ?8)",
             params![
                 worktree_id,
                 mount,
@@ -646,6 +666,7 @@ fn store_retired_tree(connection: &Connection, mount: &str, folder: &Path) -> Wo
                 folder.to_string_lossy(),
                 <&'static str>::from(WorktreeState::Retired),
                 PARENT_ROWS_AT,
+                registration,
             ],
         )
         .expect("the worktree is stored");

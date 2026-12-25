@@ -12,25 +12,54 @@
 //!   ([`super::merged`]).
 //! - Every failure is logged, and the folder's next change checks again.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension, named_params};
+use sidekicks_contracts::repo::mount::RepoMountState;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeState;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, place_value, text_binding,
+};
 use sidekicks_store::events::session::appender::SessionEventLinkage;
 
 use super::merged::{MergedCheck, own_work_commit_statement};
 use super::{WatchTarget, WatcherShared};
+use crate::git::process::GitRunner;
 use crate::git::worktree::event_emitter::EmitWorktreeEventInput;
+use crate::git::worktree::reads::read_current_branch;
 use crate::git::worktree::rows::{
     WorktreeRow, newest_branch_context_join, standing_worktree_state_predicate,
     transition_statement,
 };
 use crate::git::worktree::service::{WORKTREE_ROW_COLUMNS, worktree_row_of};
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::git::worktree::uncommitted::has_uncommitted_work;
+
+// Watch reads and guarded writes agree about which checkout can receive a state change.
+static WATCHED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "wt.fs_root = @fs_root AND wt.repo_mount_id = @mount AND mount.place IS @place
+         AND mount.state = '{}' AND {} AND wt.git_registration IS NOT NULL
+         AND wt.pending_rebuild IS NULL AND NOT EXISTS (
+             SELECT 1 FROM removed_worktrees AS pending
+              WHERE pending.original_worktree_id = wt.id AND pending.removed_at IS NULL)",
+        <&'static str>::from(RepoMountState::Attached),
+        standing_worktree_state_predicate("wt"),
+    )
+});
+
+static CHECK_WATCHED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
+          WHERE wt.id = @id AND wt.git_registration = @registration AND {}",
+        WATCHED.as_str()
+    )
+});
 
 // The newest standing tree the daemon made at a folder, with the base its newest branch context
 // names, else its own, and the commit that holds its branch's own work.
@@ -38,13 +67,13 @@ static SELECT_STANDING_TREE_AT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {WORKTREE_ROW_COLUMNS}, COALESCE(newest.base_branch, wt.base_ref),
         wt.own_work_commit
-   FROM worktrees AS wt
+   FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
    {newest}
-  WHERE wt.fs_root = @fs_root AND {standing}
+  WHERE {watched}
   ORDER BY wt.created_at DESC, wt.id DESC
   LIMIT 1",
         newest = newest_branch_context_join("wt"),
-        standing = standing_worktree_state_predicate("wt"),
+        watched = WATCHED.as_str(),
     )
 });
 
@@ -230,22 +259,80 @@ pub(super) async fn read_standing_tree(
     target: &WatchTarget,
 ) -> Result<Option<StandingTree>, StandingTreeReadError> {
     let fs_root = target.folder.to_string_lossy().into_owned();
+    let mount = target.repo_mount_id.text();
+    let place = place_value(target.place.as_ref());
     shared
         .deps
         .reads
         .read(ReadLength::Short, move |connection| {
             Ok(connection
                 .prepare_cached(&SELECT_STANDING_TREE_AT_SQL)?
-                .query_row(named_params! { "@fs_root": fs_root }, |row| {
-                    Ok(StandingTree {
-                        row: worktree_row_of(row)?,
-                        base: row.get(7)?,
-                        own_work_commit: row.get(8)?,
-                    })
-                })
+                .query_row(
+                    named_params! {
+                        "@fs_root": fs_root, "@mount": mount.as_str(), "@place": place,
+                    },
+                    |row| {
+                        Ok(StandingTree {
+                            row: worktree_row_of(row)?,
+                            base: row.get(9)?,
+                            own_work_commit: row.get(10)?,
+                        })
+                    },
+                )
                 .optional()?)
         })
         .await
+}
+
+/// A merge conclusion applies to the branch the daemon created. Dirtiness
+/// belongs to the checkout even after the person switches branches.
+pub(super) async fn checked_branch(git: &GitRunner, tree: &WorktreeRow) -> Option<WriteStatement> {
+    let folder = Path::new(tree.fs_root.as_str());
+    match read_current_branch(git, tree.place.as_ref(), folder).await {
+        Ok(branch) if branch.as_deref() == Some(tree.branch_name.as_str()) => {
+            checked_tree(git, tree).await
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the watched branch could not be read"
+            );
+            None
+        }
+    }
+}
+
+// Recheck disk ownership after the Git reads. The write must still find
+// that same registered checkout on its original mount.
+async fn checked_tree(git: &GitRunner, tree: &WorktreeRow) -> Option<WriteStatement> {
+    let registration = tree.registration.as_ref()?;
+    let place = tree.place.as_ref();
+    let folder = Path::new(tree.fs_root.as_str());
+    let current = match read_registration(git, place, folder, RegistrationRead::Check).await {
+        Ok(current) => current,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the watched checkout could not be verified"
+            );
+            return None;
+        }
+    };
+    if current.as_ref() != Some(registration) {
+        return None;
+    }
+    Some(WriteStatement {
+        sql: Cow::Borrowed(CHECK_WATCHED_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", tree.id.text().as_str()),
+            text_binding("@fs_root", tree.fs_root.as_str()),
+            text_binding("@mount", tree.repo_mount_id.text().as_str()),
+            text_binding("@registration", &registration.text()),
+            (Cow::Borrowed("@place"), place_value(place)),
+        ]),
+        expected_row_count: Some(1),
+    })
 }
 
 // Writes the row's move and its event in one write, the move guarded on its legal predecessor;
@@ -258,7 +345,16 @@ async fn write_move(shared: &WatcherShared, tree: &WorktreeRow, due: TreeMove<'_
         TreeMove::Merged => MARK_MERGED_SQL.as_str(),
         TreeMove::Reopened { .. } => MARK_REOPENED_SQL.as_str(),
     };
-    let mut prelude = vec![transition_statement(sql, &tree.id, &now, Some(1))];
+    let guard = match due {
+        TreeMove::Dirtied | TreeMove::Cleaned => checked_tree(&shared.deps.git, tree).await,
+        TreeMove::Merged | TreeMove::Reopened { .. } => {
+            checked_branch(&shared.deps.git, tree).await
+        }
+    };
+    let Some(guard) = guard else {
+        return false;
+    };
+    let mut prelude = vec![guard, transition_statement(sql, &tree.id, &now, Some(1))];
     if let TreeMove::Reopened { commit } = due {
         prelude.push(own_work_commit_statement(&tree.id, commit, &now));
     }
@@ -284,7 +380,7 @@ async fn write_move(shared: &WatcherShared, tree: &WorktreeRow, due: TreeMove<'_
     };
     match written {
         Ok(_) => true,
-        Err(error) if error.refused_statement_index() == Some(0) => {
+        Err(error) if matches!(error.refused_statement_index(), Some(0 | 1)) => {
             tracing::debug!(
                 "a worktree left the state its move expected before the move was written"
             );

@@ -28,6 +28,18 @@ pub(crate) fn create_workspace_tables(connection: &Connection) -> rusqlite::Resu
     connection.execute_batch(&WORKSPACE_SCHEMA_SQL)
 }
 
+/// The registration for a test's linked checkout. Panics on a missing or
+/// unverified worktree, before its lifecycle is changed by the test.
+pub async fn worktree_registration(git: &crate::git::process::GitRunner, tree: &Path) -> String {
+    use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
+
+    read_registration(git, None, tree, RegistrationRead::Register)
+        .await
+        .expect("the linked worktree is readable")
+        .expect("Git registered the worktree")
+        .text()
+}
+
 /// The rows of a project `id` with no setup steps and its attached mount `id` of `/repos/app` in
 /// `place`, `NULL` with none; each project is its own, since a project has one attached mount.
 pub fn project_and_mount_rows(id: &str, place: Option<&str>) -> [String; 2] {

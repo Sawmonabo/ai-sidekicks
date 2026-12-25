@@ -34,9 +34,11 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
-use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
 
@@ -49,21 +51,24 @@ use crate::git::worktree::risks::{RemovalRiskReadError, read_removal_risk_readin
 use crate::git::worktree::rows::{
     AttachedMountRow, MARK_READY_SQL, NewWorktreeRow, UNRELEASED_RUN_IN_WORKTREE_SQL,
     UNRELEASED_RUNS_STATEMENT_CAPACITY, WorktreeRow, WorktreeRowChange, WorktreeRowRefusal,
-    insert_worktree_statement, read_unreleased_runs, transition_statement,
+    insert_worktree_statement, is_standing, read_unreleased_runs,
+    standing_worktree_state_predicate, transition_statement,
 };
+use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::repo::errors::RepoRefusal;
+use crate::row_guards::COMMON_DIR_METADATA_PATH;
 
 pub mod cleanup;
 
 /// The `worktrees` columns [`worktree_row_of`] reads, in its order, for a query naming the table
-/// `wt`.
+/// `wt` and its mount `mount`.
 pub(crate) const WORKTREE_ROW_COLUMNS: &str = "wt.id, wt.repo_mount_id, wt.created_by_session_id, \
-     wt.branch_name, wt.base_ref, wt.fs_root, wt.state";
+     wt.branch_name, wt.base_ref, wt.fs_root, wt.state, mount.place, wt.git_registration";
 
 // A worktree's row and the place its mount's project is at.
 static SELECT_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {WORKTREE_ROW_COLUMNS}, mount.place
+        "SELECT {WORKTREE_ROW_COLUMNS}
   FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
  WHERE wt.id = ?"
     )
@@ -72,7 +77,8 @@ static SELECT_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
 // Only an `attached` mount is a provisioning target; a detached one is `repoMount.notFound`.
 static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, canonical_root, project_id, place FROM repo_mounts
+        "SELECT id, canonical_root, project_id, place,
+       json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') FROM repo_mounts
  WHERE id = ? AND state = '{}'",
         <&'static str>::from(RepoMountState::Attached)
     )
@@ -97,8 +103,18 @@ static SELECT_RETIRED_AMONG_SQL: LazyLock<String> = LazyLock::new(|| {
 // included, the only route by which a failed creation becomes sweepable.
 static SELECT_UNRETIRED_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id FROM worktrees WHERE id = @worktree_id AND state <> '{}'",
-        <&'static str>::from(WorktreeState::Retired)
+        "SELECT wt.id FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
+  WHERE wt.id = @worktree_id AND wt.repo_mount_id = @mount_id AND wt.fs_root = @root
+    AND mount.place IS @place AND (mount.state = '{attached}') = @attached
+    AND wt.git_registration IS @registration AND wt.pending_rebuild IS NULL
+    AND wt.pending_link IS NULL
+    AND wt.state <> '{retired}' AND (wt.state = @state OR (@standing AND {standing}))
+    AND NOT EXISTS (SELECT 1 FROM removed_worktrees AS kept
+                     WHERE kept.original_worktree_id = wt.id AND kept.removed_at IS NULL
+                       AND kept.id IS NOT @removal)",
+        attached = <&'static str>::from(RepoMountState::Attached),
+        retired = <&'static str>::from(WorktreeState::Retired),
+        standing = standing_worktree_state_predicate("wt"),
     )
 });
 static RETIRE_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -155,8 +171,8 @@ pub(crate) struct RestoredWorktree {
     pub(crate) base_ref: GitRefName,
     /// The tree's folder.
     pub(crate) fs_root: FilesystemPath,
-    /// git's id for the tree the put-back made there.
-    pub(crate) git_worktree_id: Option<String>,
+    /// The verified checkout and Git record made by put-back.
+    pub(crate) registration: TreeRegistration,
     /// The kept copy the tree came from, carried on `worktree.created`.
     pub(crate) restored_from: RemovedWorktreeId,
 }
@@ -260,15 +276,6 @@ impl WorktreeService {
         Self { deps }
     }
 
-    /// The row of a worktree. Fails with `worktree.notFound` for an unknown id, or the read's
-    /// failure.
-    pub async fn require_worktree(
-        &self,
-        worktree_id: &WorktreeId,
-    ) -> Result<WorktreeRow, WorktreeServiceError> {
-        Ok(self.require_worktree_at_place(worktree_id).await?.0)
-    }
-
     /// The session whose agent runs in the tree, or `None` when none does: a run whose context
     /// names the tree, or whose root is the tree's folder or inside it, the folders compared
     /// resolved. Fails with `worktree.notFound` for an unknown id, or a read's failure.
@@ -276,8 +283,8 @@ impl WorktreeService {
         &self,
         worktree_id: &WorktreeId,
     ) -> Result<Option<SessionId>, WorktreeServiceError> {
-        let (tree, place) = self.require_worktree_at_place(worktree_id).await?;
-        self.running_session_in(&tree, place.as_ref()).await
+        let tree = self.require_worktree(worktree_id).await?;
+        self.running_session_in(&tree, tree.place.as_ref()).await
     }
 
     /// Whether a worktree row in any state names `folder`, compared as stored: a tree's folder can
@@ -289,7 +296,7 @@ impl WorktreeService {
         folder: &Path,
     ) -> Result<bool, WorktreeServiceError> {
         let folder = folder.to_string_lossy().into_owned();
-        let place = sidekicks_store::database::statement::place_value(place);
+        let place = place_value(place);
         self.deps
             .reads
             .read(ReadLength::Short, move |connection| {
@@ -319,6 +326,7 @@ impl WorktreeService {
                             canonical_root: text_column(row, 1, FilesystemPath::new)?,
                             project_id: text_column(row, 2, |text| ProjectId::new(&text))?,
                             place: place_column(row, 3)?,
+                            common: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
                         })
                     })
                     .optional()
@@ -393,16 +401,17 @@ impl WorktreeService {
     /// failed too.
     pub(crate) async fn retire_unadopted(
         &self,
-        worktree_id: &WorktreeId,
+        row: &WorktreeRow,
+        transactional_prelude: Vec<WriteStatement>,
     ) -> Result<WorktreeRetireResponse, WorktreeServiceError> {
-        let (row, place) = self.require_worktree_at_place(worktree_id).await?;
-        let reading = self.read_risk_digest(&row, place.as_ref()).await;
+        let reading = self.read_risk_digest(row, row.place.as_ref()).await;
         let retired_risk_digest = reading.as_ref().ok().cloned().flatten();
         let retirement = self
             .record_retirement(
-                &row,
+                row,
                 RecordRetirementOptions {
                     retired_risk_digest,
+                    transactional_prelude,
                     ..RecordRetirementOptions::default()
                 },
             )
@@ -445,7 +454,7 @@ impl WorktreeService {
                 branch_name: restored.branch_name,
                 base_ref: restored.base_ref,
                 fs_root: restored.fs_root,
-                git_worktree_id: restored.git_worktree_id,
+                registration: Some(restored.registration),
                 now: now.clone(),
             }),
             transition_statement(MARK_READY_SQL.as_str(), &worktree_id, &now, Some(1)),
@@ -536,10 +545,10 @@ impl WorktreeService {
 
     /// The worktree's row and the place its mount's project is at. Fails with `worktree.notFound`
     /// for an unknown id, or the read's failure.
-    pub(crate) async fn require_worktree_at_place(
+    pub async fn require_worktree(
         &self,
         worktree_id: &WorktreeId,
-    ) -> Result<(WorktreeRow, Option<Place>), WorktreeServiceError> {
+    ) -> Result<WorktreeRow, WorktreeServiceError> {
         let id = worktree_id.to_string();
         let found = self
             .deps
@@ -547,9 +556,7 @@ impl WorktreeService {
             .read(ReadLength::Short, move |connection| {
                 connection
                     .prepare_cached(SELECT_WORKTREE_SQL.as_str())?
-                    .query_row([id], |row| {
-                        Ok((worktree_row_of(row)?, place_column(row, 7)?))
-                    })
+                    .query_row([id], worktree_row_of)
                     .optional()
                     .map_err(WorktreeServiceError::from)
             })
@@ -662,14 +669,37 @@ impl WorktreeService {
         let mut prelude = vec![
             WriteStatement {
                 sql: Cow::Borrowed(SELECT_UNRETIRED_WORKTREE_SQL.as_str()),
-                bindings: StatementBindings::Named(vec![text_binding(
-                    "@worktree_id",
-                    worktree_id.as_str(),
-                )]),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@worktree_id", worktree_id.as_str()),
+                    text_binding("@mount_id", row.repo_mount_id.text().as_str()),
+                    text_binding("@root", row.fs_root.as_str()),
+                    text_binding("@state", <&'static str>::from(row.state)),
+                    (Cow::Borrowed("@place"), place_value(row.place.as_ref())),
+                    (
+                        Cow::Borrowed("@attached"),
+                        (!options.is_folder_left_on_disk).into(),
+                    ),
+                    (Cow::Borrowed("@standing"), is_standing(row.state).into()),
+                    nullable_text_binding(
+                        "@registration",
+                        row.registration
+                            .as_ref()
+                            .map(TreeRegistration::text)
+                            .as_deref(),
+                    ),
+                    nullable_text_binding(
+                        "@removal",
+                        options
+                            .removed_worktree_id
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .as_deref(),
+                    ),
+                ]),
                 expected_row_count: Some(1),
             },
             WriteStatement {
-                sql: Cow::Borrowed(UNRELEASED_RUN_IN_WORKTREE_SQL),
+                sql: Cow::Borrowed(UNRELEASED_RUN_IN_WORKTREE_SQL.as_str()),
                 bindings: StatementBindings::Named(vec![text_binding(
                     "@worktree_id",
                     worktree_id.as_str(),
@@ -727,7 +757,7 @@ fn retire_refusal(worktree_id: WorktreeId, write: WriteError) -> WorktreeRowRefu
     }
 }
 
-/// The row [`WORKTREE_ROW_COLUMNS`] reads, from its first seven columns. Fails when a column does
+/// The row [`WORKTREE_ROW_COLUMNS`] reads, from its first nine columns. Fails when a column does
 /// not read as its type.
 pub(crate) fn worktree_row_of(row: &Row<'_>) -> rusqlite::Result<WorktreeRow> {
     Ok(WorktreeRow {
@@ -738,5 +768,7 @@ pub(crate) fn worktree_row_of(row: &Row<'_>) -> rusqlite::Result<WorktreeRow> {
         base_ref: text_column(row, 4, GitRefName::new)?,
         fs_root: text_column(row, 5, FilesystemPath::new)?,
         state: text_column(row, 6, closed_word)?,
+        place: place_column(row, 7)?,
+        registration: optional_text_column(row, 8, TreeRegistration::parse)?,
     })
 }

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
-use sidekicks_platforms::CAN_RENAME_REPLACE_EMPTY_FOLDER;
+use sidekicks_platforms::EntryIdentity;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::TreeCopyError;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
@@ -48,6 +48,9 @@ use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, KeptCopyTools, RowWriteEr
 use crate::git::worktree::naming::read_taken_branch_line;
 use crate::git::worktree::reads::{RECORD_LOCK_FILE_NAME, has_branch, read_record_named_by};
 use crate::git::worktree::stale_record::StaleRecordTools;
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 
 pub(crate) mod branch;
 mod flush;
@@ -270,6 +273,8 @@ fn failed(failure: PutBackFailure) -> PutBackError {
 /// A tree put back, with the way to undo the put-back before anything records it.
 #[derive(Debug)]
 pub(crate) struct PlacedPutBack {
+    /// The checkout and record verified against the placement on their owning disk.
+    pub(crate) registration: TreeRegistration,
     /// The folder the tree is in.
     pub(crate) target_folder: PathBuf,
     /// The branch the put-back made, if any.
@@ -587,7 +592,8 @@ async fn put_worktree_back(
     )
     .await;
     match placed {
-        Ok(()) => Ok(PlacedPutBack {
+        Ok(registration) => Ok(PlacedPutBack {
+            registration,
             target_folder: input.target_folder.to_path_buf(),
             new_branch: input.new_branch,
             progress,
@@ -629,7 +635,7 @@ async fn place_tree_back(
     stores: PutBackStores<'_>,
     progress: &mut PutBackProgress,
     reservation: &mut Reservation,
-) -> Result<(), PutBackFailure> {
+) -> Result<TreeRegistration, PutBackFailure> {
     let record_folder = &stores.record.record_folder;
     // Locked first, so no prune takes the record while it is half written: with the kept lock's
     // text when the tree was locked, else git's own while it makes a record.
@@ -665,8 +671,12 @@ async fn place_tree_back(
     )
     .await?;
 
+    let (source, reserved_record) = reservation
+        .release_target(input.target_folder, record_folder)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
     let (placement, record_written, (restored, objects_restored)) = tokio::join!(
-        place_tree(tools, input, &linking),
+        place_tree(tools, input, &linking, source),
         write_record(
             tools,
             input.kept_folder,
@@ -678,7 +688,7 @@ async fn place_tree_back(
         restore_objects(input.kept_folder, input.common_folder, stores.lfs_store)
     );
     progress.restored = restored;
-    let (placement, (), ()) = settle_all(
+    let ((placement, landed), (), ()) = settle_all(
         (placement, record_written, objects_restored),
         PUTTING_THE_WORKTREE_BACK,
     )
@@ -713,7 +723,17 @@ async fn place_tree_back(
         new_branch: input.new_branch.as_ref().map(|branch| branch.name.as_str()),
     })
     .await
-    .map_err(|failures| PutBackFailure::Flush(Box::new(failures)))
+    .map_err(|failures| PutBackFailure::Flush(Box::new(failures)))?;
+    read_registration(
+        tools.git(),
+        tools.place(),
+        input.target_folder,
+        RegistrationRead::Register,
+    )
+    .await
+    .map_err(|error| PutBackFailure::TargetFolder(io::Error::other(error)))?
+    .filter(|owner| owner.was_placed(landed, reserved_record))
+    .ok_or_else(|| PutBackFailure::TargetFolder(io::Error::other("the restored worktree changed")))
 }
 
 // Makes `branch` at its commit in the repository; git's taken line is `NameTaken`.
@@ -746,26 +766,26 @@ async fn place_tree(
     tools: PutBackTools<'_>,
     input: &PutBackInput<'_>,
     linking: &LinkingFiles,
-) -> Result<FolderPlacement, PutBackStepError> {
-    // Where the system refuses to rename a folder onto one that exists, the empty folder that took
-    // the name goes just before the move.
-    if !CAN_RENAME_REPLACE_EMPTY_FOLDER {
-        tokio::fs::remove_dir(input.target_folder)
-            .await
-            .map_err(at(input.target_folder))?;
-    }
+    expected: EntryIdentity,
+) -> Result<(FolderPlacement, EntryIdentity), PutBackStepError> {
     let placement = rename_or_copy_folder(
         tools.kept.folder_moves,
         &input.kept_folder.join(KEPT_TREE_ENTRY),
         input.target_folder,
         input.copy.clone(),
+        expected,
     )
     .await
     .map_err(PutBackStepError::Move)?;
     let git_file = input.target_folder.join(GIT_ENTRY_NAME);
-    tokio::fs::write(&git_file, &linking.tree_git_file)
-        .await
-        .map_err(at(&git_file))?;
+    let folder = input.target_folder.to_owned();
+    let contents = linking.tree_git_file.clone();
+    tokio::task::spawn_blocking(move || {
+        super::tree_records::links::relink_checkout(&folder, placement.1, &contents)
+    })
+    .await
+    .map_err(PutBackStepError::Interrupted)?
+    .map_err(at(&git_file))?;
     Ok(placement)
 }
 

@@ -55,7 +55,8 @@ use crate::repo::mount::health::current_verdict::RootVerdict;
 use crate::repo::mount::health::{MountHealthReadError, RepoMountHealthReprobe};
 use crate::row_guards::probe_filesystem_path;
 use crate::run_setup_gates::execution_root::run_workspace::{
-    RunBindingReadError, RunWorkspace, TreeBranch, read_run_workspace, read_tree_at,
+    RunBindingReadError, RunWorkspace, TreeBranch, read_preparing_tree, read_run_workspace,
+    read_tree_at,
 };
 use crate::service::{read_paths, wire_path};
 
@@ -195,12 +196,16 @@ impl LostFolderCheck {
         if let Some(root) = workspace.fs_root.clone() {
             return self.refuse_lost_root(session_id, workspace, root).await;
         }
-        let Some(checkout_root) = workspace.cut_tree_preparation().map(Path::to_path_buf) else {
+        let held = workspace.clone();
+        let Some(checkout_root) = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                read_preparing_tree(connection, &held)
+            })
+            .await?
+        else {
             return Ok(());
         };
-        if self.standing_tree(&checkout_root).await?.is_none() {
-            return Ok(());
-        }
         self.refuse_lost_root(session_id, workspace, checkout_root)
             .await
     }
@@ -249,7 +254,10 @@ impl LostFolderCheck {
             // standing tree means setup cannot rebuild this workspace on its branch.
             if workspace.state == WorkspaceState::RootLost
                 && workspace.execution_mode == ExecutionMode::ProvisionedWorktree
-                && self.standing_tree(&root).await?.is_none()
+                && self
+                    .standing_tree(workspace.repo_mount_id, &root)
+                    .await?
+                    .is_none()
             {
                 return Err(folder_gone(
                     session_id,
@@ -297,11 +305,15 @@ impl LostFolderCheck {
         }
     }
 
-    async fn standing_tree(&self, root: &Path) -> Result<Option<TreeBranch>, LostFolderError> {
+    async fn standing_tree(
+        &self,
+        mount: RepoMountId,
+        root: &Path,
+    ) -> Result<Option<TreeBranch>, LostFolderError> {
         let folder = root.to_path_buf();
         self.reads
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, LostFolderError>(read_tree_at(connection, &folder)?)
+                Ok::<_, LostFolderError>(read_tree_at(connection, mount, &folder)?)
             })
             .await
     }
@@ -321,9 +333,9 @@ impl LostFolderCheck {
         };
         let Some(TreeBranch {
             branch,
-            git_worktree_id,
+            registration,
             ..
-        }) = self.standing_tree(root).await?
+        }) = self.standing_tree(workspace.repo_mount_id, root).await?
         else {
             return Err(folder_gone(session_id, Some(&project_folder), TREE_GONE_MESSAGE)?.into());
         };
@@ -334,7 +346,7 @@ impl LostFolderCheck {
             DaemonTree {
                 branch: branch.as_str(),
                 folder: root,
-                git_worktree_id: git_worktree_id.as_deref(),
+                registration: registration.as_ref(),
             },
         )
         .await;

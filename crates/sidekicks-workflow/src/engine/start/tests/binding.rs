@@ -166,7 +166,7 @@ impl SessionRunBinder for TestBinder {
     fn hold_checkout<'a>(
         &'a self,
         binding: &'a RunContextBinding,
-    ) -> BoxFuture<'a, KeyHold<'a, PathBuf>> {
+    ) -> BoxFuture<'a, Result<KeyHold<'a, PathBuf>, RunSetupGateError>> {
         self.gate.hold_checkout(binding)
     }
 

@@ -57,14 +57,16 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::keyed_lock::KeyedLock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
 
-use self::context::{RunContextBinding, context_statement, release_run_context_statement};
+use self::context::{
+    RunContextBinding, context_statement, release_run_context_statement, run_context_binding,
+};
 use self::run_workspace::{
     RunBindingReadError, RunWorkspace, read_run_workspace, read_tree_branch,
 };
@@ -76,12 +78,12 @@ use crate::execution_root::{
     ExecutionRootError, ExecutionRootService, SessionStartCapture, WorkspacePreparationHold,
 };
 use crate::folder::absence::is_folder_gone;
-use crate::folder::canonical_path::folder_key;
-use crate::git::process::{GitRunner, read_git_common_folder};
+use crate::git::process::GitRunner;
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::moved_tree::{GoneTree, MovedTreeFollower};
 use crate::git::worktree::naming::{derive_run_tail, suggest_tail_for};
 use crate::git::worktree::rows::standing_worktree_state_predicate;
+use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::project::list_feed::ProjectListFeed;
 use crate::repo::mount::reattach::RepoMountReattachService;
 use crate::service::list::RootCheck;
@@ -94,8 +96,8 @@ pub(crate) mod run_workspace;
 
 /// The statements the gate's reads keep prepared on each read connection: the run's workspace,
 /// the session's newest workspace of any state, the session's title, the root's ids, a helper's
-/// parent's context and the standing tree at a worktree workspace's root with its branch.
-pub const EXECUTION_ROOT_SETUP_GATE_STATEMENT_CAPACITY: usize = 6;
+/// parent's context and the standing tree by id or by the workspace's checkout and mount.
+pub const EXECUTION_ROOT_SETUP_GATE_STATEMENT_CAPACITY: usize = 7;
 
 // The session's newest workspace of its own, archived ones included, which a start finding none
 // live names.
@@ -115,19 +117,25 @@ static SELECT_RUN_ROOT_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
         (SELECT context.id FROM branch_contexts AS context
           WHERE context.workspace_id = @workspace_id AND context.worktree_id IS tree.id
           ORDER BY context.updated_at DESC, context.id DESC
-          LIMIT 1)
+          LIMIT 1), tree.git_registration
    FROM (SELECT 1) AS anchor
    LEFT JOIN worktrees AS tree
      ON @execution_mode = '{provisioned}' AND tree.fs_root = @execution_root
-    AND {standing}",
+    AND tree.repo_mount_id = @mount AND tree.git_registration IS NOT NULL
+    AND tree.pending_rebuild IS NULL AND {standing}
+    AND NOT EXISTS (SELECT 1 FROM worktrees AS other
+                     WHERE other.repo_mount_id = @mount AND other.fs_root = @execution_root
+                       AND other.id <> tree.id AND {another})",
         provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
         standing = standing_worktree_state_predicate("tree"),
+        another = standing_worktree_state_predicate("other"),
     )
 });
 
 // A helper's parent run's live context in the workspace, whose root the helper binds at.
 const SELECT_PARENT_CONTEXT_SQL: &str = "SELECT execution_mode, execution_root, checkout_root,
-        git_common_dir, worktree_id, branch_context_id
+        git_common_dir, worktree_id, branch_context_id,
+        (SELECT git_registration FROM worktrees WHERE id = run_execution_contexts.worktree_id)
    FROM run_execution_contexts
   WHERE run_id = @parent_run_id AND session_id = @session_id AND workspace_id = @workspace_id
     AND released_at IS NULL";
@@ -236,11 +244,13 @@ struct RunToBind<'a> {
 /// What a context row records of its root: read from the root itself, or copied from a helper's
 /// parent's live context.
 struct RootFacts {
+    parent_run_id: Option<RunId>,
     execution_mode: ExecutionMode,
     execution_root: PathBuf,
     checkout_root: PathBuf,
     common_folder: Option<PathBuf>,
     worktree_id: Option<WorktreeId>,
+    registration: Option<TreeRegistration>,
     branch_context_id: BranchContextId,
 }
 
@@ -272,6 +282,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         run: &RunToBind<'_>,
         before: &RunWorkspace,
     ) -> Result<(Option<RunContextBinding>, WorkspacePreparationHold<'_>), RunSetupGateError> {
+        if before.has_pending_links {
+            self.reattach
+                .check_pending_links(before.repo_mount_id)
+                .await
+                .map_err(failed)?;
+        }
         // Before the hold: a sweep takes each swept workspace's own hold, one at a time. A run's
         // setup holds no session.
         self.moves
@@ -411,7 +427,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             .follow_gone_tree(&GoneTree {
                 worktree_id: tree.worktree_id,
                 branch: tree.branch.as_str().to_owned(),
-                git_worktree_id: tree.git_worktree_id,
+                registration: tree.registration,
                 repo_mount_id: workspace.repo_mount_id,
                 old_root: old_root.clone(),
                 repository: mount.canonical_root,
@@ -486,34 +502,19 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                     checkout_root,
                     &workspace.canonical_root,
                 )
-                || !same_location(
-                    workspace.place.as_ref(),
-                    &crate::wsl::real_path(&self.git, workspace.place.as_ref(), execution_root)
-                        .await
-                        .map_err(failed)?,
-                    execution_root,
-                )
             {
                 return Err(RunSetupGateError::Refused(root_mismatch().into()));
             }
             None
         } else {
-            let common_folder =
-                read_git_common_folder(&self.git, workspace.place.as_ref(), execution_root, None)
-                    .await
-                    .map_err(failed)?;
-            let common_folder =
-                crate::wsl::real_path(&self.git, workspace.place.as_ref(), &common_folder)
-                    .await
-                    .map_err(failed)?;
-            if let Some(anchor) = &workspace.mount_common_folder
-                && !same_location(workspace.place.as_ref(), &common_folder, anchor)
-            {
-                return Err(RunSetupGateError::Refused(root_mismatch().into()));
-            }
-            Some(common_folder)
+            Some(
+                workspace
+                    .mount_common_folder
+                    .clone()
+                    .ok_or_else(|| RunSetupGateError::Refused(root_mismatch().into()))?,
+            )
         };
-        let (worktree_id, branch_context_id) =
+        let (worktree_id, branch_context_id, registration) =
             self.read_root_ids(workspace, execution_root).await?;
         let is_tree_gone =
             workspace.execution_mode == ExecutionMode::ProvisionedWorktree && worktree_id.is_none();
@@ -541,11 +542,13 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             run,
             workspace,
             RootFacts {
+                parent_run_id: None,
                 execution_mode: workspace.execution_mode,
                 execution_root: execution_root.clone(),
                 checkout_root: checkout_root.clone(),
                 common_folder,
                 worktree_id,
+                registration,
                 branch_context_id,
             },
         )
@@ -566,21 +569,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         run_context_binding(&self.git, run, workspace, parent).await
     }
 
-    // The checkout's lock for `binding`'s write.
-    async fn lock_checkout(&self, binding: &RunContextBinding) -> KeyHold<'_, PathBuf> {
-        #[cfg(test)]
-        self.write_pause.pass().await;
-        self.checkout_lock
-            .acquire(binding.checkout_key.clone())
-            .await
-    }
-
     // The upsert under the checkout's lock with its in-write guards.
     async fn write_context_row(
         &self,
         binding: &RunContextBinding,
     ) -> Result<(), RunSetupGateError> {
-        let _checkout_hold = self.lock_checkout(binding).await;
+        let _checkout_hold = self.lock_checkout(binding).await?;
         match self
             .writer
             .write(vec![context_statement(binding, &WireInstant::now())])
@@ -614,6 +608,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                             },
                             |row| {
                                 Ok(RootFacts {
+                                    parent_run_id: Some(parent_run_id),
                                     execution_mode: text_column(row, 0, closed_word)?,
                                     execution_root: PathBuf::from(row.get::<_, String>(1)?),
                                     checkout_root: PathBuf::from(row.get::<_, String>(2)?),
@@ -623,6 +618,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                                     worktree_id: optional_text_column(row, 4, |text| {
                                         WorktreeId::new(&text)
                                     })?,
+                                    registration: optional_text_column(
+                                        row,
+                                        6,
+                                        TreeRegistration::parse,
+                                    )?,
                                     branch_context_id: text_column(row, 5, |text| {
                                         BranchContextId::new(&text)
                                     })?,
@@ -647,9 +647,17 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         &self,
         workspace: &RunWorkspace,
         execution_root: &Path,
-    ) -> Result<(Option<WorktreeId>, Option<BranchContextId>), RunSetupGateError> {
+    ) -> Result<
+        (
+            Option<WorktreeId>,
+            Option<BranchContextId>,
+            Option<TreeRegistration>,
+        ),
+        RunSetupGateError,
+    > {
         let workspace_id = workspace.id;
         let execution_mode = workspace.execution_mode;
+        let mount_id = workspace.repo_mount_id;
         let execution_root = execution_root.to_string_lossy().into_owned();
         self.reads
             .read(ReadLength::Short, move |connection| {
@@ -659,6 +667,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                         .query_row(
                             named_params! {
                                 "@workspace_id": workspace_id.text().as_str(),
+                                "@mount": mount_id.text().as_str(),
                                 "@execution_mode": <&'static str>::from(execution_mode),
                                 "@execution_root": execution_root,
                             },
@@ -668,6 +677,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                                     optional_text_column(row, 1, |text| {
                                         BranchContextId::new(&text)
                                     })?,
+                                    optional_text_column(row, 2, TreeRegistration::parse)?,
                                 ))
                             },
                         )?,
@@ -815,32 +825,6 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
             Ok(())
         })
     }
-}
-
-// The binding of `run` in `workspace` at the root `facts` names, its checkout resolved for the
-// checkout's lock.
-async fn run_context_binding(
-    git: &GitRunner,
-    run: &RunToBind<'_>,
-    workspace: &RunWorkspace,
-    facts: RootFacts,
-) -> Result<RunContextBinding, RunSetupGateError> {
-    let checkout_key = folder_key(git, workspace.place.as_ref(), &facts.checkout_root)
-        .await
-        .map_err(failed)?;
-    Ok(RunContextBinding {
-        run_id: run.run_id.to_owned(),
-        session_id: run.session_id,
-        workspace_id: workspace.id,
-        repo_mount_id: workspace.repo_mount_id,
-        execution_mode: facts.execution_mode,
-        execution_root: facts.execution_root,
-        checkout_root: facts.checkout_root,
-        common_folder: facts.common_folder,
-        worktree_id: facts.worktree_id,
-        branch_context_id: facts.branch_context_id,
-        checkout_key,
-    })
 }
 
 // The workspace the run names: the one its send named, else a helper's parent's; `None` takes the

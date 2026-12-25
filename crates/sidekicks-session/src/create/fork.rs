@@ -312,6 +312,9 @@ impl SessionForks {
             .creation
             .providers
             .lookup(&source.binding.provider_name)?;
+        if let Some(tree) = &destination.tree {
+            tree.require_current(&self.git).await?;
+        }
         let handle = driver
             .fork_session(ForkSessionParams {
                 session_id,
@@ -329,40 +332,48 @@ impl SessionForks {
                 name: request.name.as_ref().map(|name| name.as_str().to_owned()),
             })
             .await?;
-        let answer = match &destination.tree {
-            None => SessionForkResponse::Chat { session_id },
-            Some(tree) => {
-                let (files, failure) = if let Some(point) = &source.next {
-                    match self
-                        .files
-                        .put_back(point, Some(destination.folder.clone()), &[], &[])
-                        .await
-                    {
-                        FilesPutBack::Restored(files) => (Some(files), None),
-                        FilesPutBack::Partial { outcome, failure } => {
-                            (Some(outcome), Some(failure))
-                        }
-                        FilesPutBack::Failed(failure) => (None, Some(failure)),
-                    }
-                } else {
-                    (None, None)
-                };
-                SessionForkResponse::Project {
-                    session_id,
-                    worktree_id: tree.id(),
-                    files,
-                    failure,
-                }
-            }
-        };
         let conversation = SessionConversation {
             resume_handle: handle.resume_handle.clone(),
             provider_account_id: source.binding.spawn_config.provider_account_id.clone(),
             runtime_metadata: handle.runtime_metadata.clone(),
         };
-        if let Err(error) = self
-            .record(source, destination, history, handle, request, &answer)
-            .await
+        let result = async {
+            let answer = match &destination.tree {
+                None => SessionForkResponse::Chat { session_id },
+                Some(tree) => {
+                    tree.require_current(&self.git).await?;
+                    let (files, failure) = if let Some(point) = &source.next {
+                        match self
+                            .files
+                            .put_back(point, Some(destination.folder.clone()), &[], &[])
+                            .await
+                        {
+                            FilesPutBack::Restored(files) => (Some(files), None),
+                            FilesPutBack::Partial { outcome, failure } => {
+                                (Some(outcome), Some(failure))
+                            }
+                            FilesPutBack::Failed(failure) => (None, Some(failure)),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    SessionForkResponse::Project {
+                        session_id,
+                        worktree_id: tree.id(),
+                        files,
+                        failure,
+                    }
+                }
+            };
+            self.record(source, destination, history, handle, request, &answer)
+                .await?;
+            Ok(answer)
+        }
+        .await;
+        let error = match result {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
         {
             let purge = driver
                 .purge_session(PurgeSessionParams {
@@ -376,9 +387,8 @@ impl SessionForks {
                 .into_iter()
                 .map(Into::into)
                 .collect();
-            return Err(with_cleanup(error, purge));
+            Err(with_cleanup(error, purge))
         }
-        Ok(answer)
     }
 
     async fn record(
@@ -478,6 +488,7 @@ impl SessionForks {
             ));
         }
         if let Some(tree) = &destination.tree {
+            tree.require_current(&self.git).await?;
             tree.append_binding(&mut appends)?;
         }
         self.creation.appender.append_together(appends).await?;

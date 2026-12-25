@@ -28,11 +28,12 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::git::worktree::kept_copy::KeptWorktreeState;
-use crate::git::worktree::kept_copy::original::RegisteredWorktree;
 use crate::git::worktree::put_back::{PutBackBranch, PutBackMark};
 use crate::git::worktree::rows::{
-    WorktreeRow, is_standing, live_worktree_state_predicate, standing_worktree_state_predicate,
+    UNRELEASED_RUN_IN_WORKTREE_SQL, WorktreeRow, is_standing, live_worktree_state_predicate,
+    standing_worktree_state_predicate,
 };
+use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, TreeRegistration};
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
 
 // Sharing a folder name cannot authorize a discard. Check the attachment and
@@ -56,7 +57,7 @@ fn standing_value(state: WorktreeState) -> Value {
 
 static REGISTRATION: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "tree.git_worktree_id = @git_id
+        "tree.git_registration = @registration
          AND {} = @standing
          AND json_extract(mount.metadata, @common_path) = @common
          AND mount.place IS @place AND mount.state = @attached",
@@ -66,11 +67,12 @@ static REGISTRATION: LazyLock<String> = LazyLock::new(|| {
 
 static SELECT_REGISTRATION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT json_extract(mount.metadata, ?1), tree.git_worktree_id
+        "SELECT json_extract(mount.metadata, ?1), tree.git_registration
            FROM worktrees AS tree JOIN repo_mounts AS mount ON mount.id = tree.repo_mount_id
           WHERE tree.id = ?2 AND tree.repo_mount_id = ?3
             AND tree.fs_root = ?4 AND mount.place IS ?5 AND mount.state = ?6
-            AND tree.cleaned_at IS NULL AND {} = ?7",
+            AND tree.cleaned_at IS NULL AND {} = ?7 AND tree.git_registration = ?8
+            AND tree.pending_rebuild IS NULL",
         STANDING.as_str()
     )
 });
@@ -83,11 +85,16 @@ static INSERT_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
     branch, base_ref, original_worktree_id
   )
   SELECT @id, mount.id, mount.project_id, @created_by_session_id, @worktree_name,
-         @original_path, @kept_path, @branch, @base_ref, @original_worktree_id
+         @original_path, @kept_path, @branch, @base_ref, @worktree_id
     FROM repo_mounts AS mount JOIN worktrees AS tree ON tree.repo_mount_id = mount.id
-   WHERE mount.id = @mount_id AND tree.id = @original_worktree_id
-     AND tree.fs_root = @original_path AND tree.cleaned_at IS NULL AND {}",
-        REGISTRATION.as_str()
+   WHERE mount.id = @mount_id AND tree.id = @worktree_id
+     AND tree.fs_root = @original_path AND tree.cleaned_at IS NULL
+     AND tree.pending_rebuild IS NULL AND NOT EXISTS ({running})
+     AND NOT EXISTS (SELECT 1 FROM removed_worktrees
+                      WHERE original_worktree_id = tree.id AND removed_at IS NULL)
+     AND {}",
+        REGISTRATION.as_str(),
+        running = UNRELEASED_RUN_IN_WORKTREE_SQL.as_str(),
     )
 });
 
@@ -101,6 +108,18 @@ static REGISTERED: LazyLock<String> = LazyLock::new(|| {
          AND {}
     )",
         REGISTRATION.as_str()
+    )
+});
+
+// A verified checkout recreated across volumes takes its old slot only after
+// the service records its new directory identity under the pending discard.
+static RETURN_CHECKOUT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE worktrees SET git_registration = @returned, updated_at = @now
+          WHERE cleaned_at IS NULL AND pending_rebuild IS NULL
+            AND id = (SELECT original_worktree_id FROM removed_worktrees
+                       WHERE id = @id AND removed_at IS NULL AND {})",
+        REGISTERED.as_str()
     )
 });
 
@@ -126,7 +145,13 @@ static FINISH_RETIREMENT_SQL: LazyLock<String> =
 const MARK_RESTORED_SQL: &str = "UPDATE removed_worktrees SET restored_worktree_id = @worktree_id,
          restoring_to = NULL, restoring_record = NULL, restoring_branch = NULL,
          restoring_branch_commit = NULL
-  WHERE id = @id AND restored_worktree_id IS @read_restored_worktree_id";
+  WHERE id = @id AND restored_worktree_id IS @read_restored_worktree_id
+    AND restoring_to = @target AND EXISTS (
+         SELECT 1 FROM repo_mounts AS mount WHERE mount.id = @mount
+           AND mount.state = @attached AND mount.project_id = removed_worktrees.project_id
+           AND mount.place IS @place AND mount.canonical_root = @root
+           AND json_extract(mount.metadata, @common_path) = @common
+    )";
 
 // What a put-back is doing, written before its tree moves, only while the copy is linked as the
 // put-back read it.
@@ -337,7 +362,7 @@ pub(crate) fn insert_pending_statement(record: &KeptWorktreeRecord) -> WriteStat
                     "@created_by_session_id",
                     record.worktree.created_by_session_id.text().as_str(),
                 ),
-                text_binding("@original_worktree_id", record.worktree.id.text().as_str()),
+                text_binding("@worktree_id", record.worktree.id.text().as_str()),
                 text_binding("@worktree_name", &worktree_name),
                 text_binding("@original_path", fs_root),
                 text_binding("@kept_path", &record.kept_folder.to_string_lossy()),
@@ -388,7 +413,7 @@ fn registered_bindings(
     bindings: impl IntoIterator<Item = (Cow<'static, str>, Value)>,
 ) -> Vec<(Cow<'static, str>, Value)> {
     let mut values = vec![
-        text_binding("@git_id", &registered.git_id),
+        text_binding("@registration", &registered.registration.text()),
         (Cow::Borrowed("@standing"), standing_value(state)),
         text_binding("@common_path", COMMON_DIR_METADATA_PATH),
         text_binding("@common", &registered.common.to_string_lossy()),
@@ -397,6 +422,30 @@ fn registered_bindings(
     ];
     values.extend(bindings);
     values
+}
+
+/// Rebinds the pending original to the verified checkout that will reclaim it.
+pub(super) fn return_checkout_statement(
+    id: &RemovedWorktreeId,
+    prior: &RegisteredWorktree,
+    place: Option<&Place>,
+    state: WorktreeState,
+    returned: &TreeRegistration,
+) -> WriteStatement {
+    statement(
+        &RETURN_CHECKOUT_SQL,
+        registered_bindings(
+            prior,
+            place,
+            state,
+            [
+                id_binding(id),
+                text_binding("@returned", &returned.text()),
+                text_binding("@now", WireInstant::now().as_str()),
+            ],
+        ),
+        Some(1),
+    )
 }
 
 /// Lists the copy only if the row being retired or marked clean still owns the record.
@@ -478,12 +527,28 @@ pub(crate) fn mark_restored_statement(
     removed_worktree_id: &RemovedWorktreeId,
     worktree_id: &WorktreeId,
     read_restored_worktree_id: Option<&WorktreeId>,
+    mount: &KeptCopyMount,
+    target: &Path,
 ) -> WriteStatement {
     statement(
         MARK_RESTORED_SQL,
         vec![
             id_binding(removed_worktree_id),
             text_binding("@worktree_id", worktree_id.text().as_str()),
+            text_binding("@mount", mount.id.text().as_str()),
+            text_binding("@target", &target.to_string_lossy()),
+            text_binding("@root", mount.canonical_root.as_str()),
+            text_binding("@attached", <&'static str>::from(RepoMountState::Attached)),
+            text_binding("@common_path", COMMON_DIR_METADATA_PATH),
+            nullable_text_binding(
+                "@common",
+                mount
+                    .common_folder
+                    .as_ref()
+                    .map(|path| path.to_string_lossy())
+                    .as_deref(),
+            ),
+            (Cow::Borrowed("@place"), place_value(mount.place.as_ref())),
             restored_worktree_binding("@read_restored_worktree_id", read_restored_worktree_id),
         ],
         Some(1),
@@ -615,11 +680,12 @@ pub(crate) fn query_registration(
                 place_value(place),
                 <&'static str>::from(RepoMountState::Attached),
                 standing_value(tree.state),
+                tree.registration.as_ref().map(TreeRegistration::text),
             ],
             |row| {
                 Ok(RegisteredWorktree {
                     common: PathBuf::from(row.get::<_, String>(0)?),
-                    git_id: row.get(1)?,
+                    registration: text_column(row, 1, TreeRegistration::parse)?,
                 })
             },
         )

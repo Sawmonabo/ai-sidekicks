@@ -13,6 +13,7 @@ use sidekicks_contracts::repo::mount::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::worktree::lifecycle::WorktreeState;
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -86,6 +87,20 @@ static ARCHIVE_DEPENDENTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Add and removal claims survive until their own recovery finishes. A
+/// pending removal still owns this mount after the original tree retired.
+pub(crate) static MOUNT_CAN_TRANSFER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM removed_worktrees
+                      WHERE mount_id = @repo_mount_id
+                        AND (removed_at IS NULL OR restoring_to IS NOT NULL))
+         AND NOT EXISTS (SELECT 1 FROM worktrees
+                          WHERE repo_mount_id = @repo_mount_id
+                            AND state = '{}')",
+        <&'static str>::from(WorktreeState::Creating),
+    )
+});
+
 // Compare-and-swap: `attached` in the predicate is the legal predecessor and the mutual exclusion
 // between concurrent detaches and re-attaches. A first verdict still owed is owed to no one once
 // the mount is gone, so its record goes with it. A carry's record stays: a made carry still
@@ -96,9 +111,14 @@ static DETACH_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
       SET state = '{}', updated_at = @now,
           metadata = json_remove(metadata, '{MOVED_SESSIONS_METADATA_PATH}',
                                  '{REPLACED_REPO_MOUNT_METADATA_PATH}')
-    WHERE id = @repo_mount_id AND state = '{}'",
+    WHERE id = @repo_mount_id AND state = '{}'
+      AND {settled}
+      AND NOT EXISTS (SELECT 1 FROM worktrees
+                      WHERE repo_mount_id = @repo_mount_id
+                        AND (pending_rebuild IS NOT NULL OR pending_link IS NOT NULL))",
         <&'static str>::from(RepoMountState::Detached),
         <&'static str>::from(RepoMountState::Attached),
+        settled = MOUNT_CAN_TRANSFER.as_str(),
     )
 });
 

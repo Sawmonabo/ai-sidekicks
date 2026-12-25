@@ -16,8 +16,8 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 
-use crate::git::worktree::kept_copy::original::RegisteredWorktree;
 use crate::git::worktree::rows::{WorktreeRow, standing_worktree_state_predicate};
+use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, TreeRegistration};
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
 
 /// The statements `read_unfinished_discards` runs: the one listing read.
@@ -29,7 +29,7 @@ static SELECT_UNFINISHED_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT kept.id, kept.mount_id, kept.original_path, kept.kept_path,
        kept.record_folder, json_extract(repo_mounts.metadata, '{COMMON_DIR_METADATA_PATH}'),
        CASE WHEN {standing} THEN tree.id END, tree.created_by_session_id, tree.branch_name,
-       tree.base_ref, tree.state, repo_mounts.place, tree.git_worktree_id, kept.original_worktree_id
+       tree.base_ref, tree.state, repo_mounts.place, tree.git_registration, kept.original_worktree_id
   FROM removed_worktrees AS kept
   JOIN repo_mounts ON repo_mounts.id = kept.mount_id
   LEFT JOIN worktrees AS tree
@@ -83,20 +83,22 @@ pub(crate) fn read_unfinished_discards(
 fn unfinished_kept_worktree_of(row: &Row<'_>) -> rusqlite::Result<UnfinishedKeptWorktree> {
     let original_path = text_column(row, 2, FilesystemPath::new)?;
     let mount_id = text_column(row, 1, |text| RepoMountId::new(&text))?;
+    let registration = optional_text_column(row, 12, TreeRegistration::parse)?;
+    let place = place_column(row, 11)?;
     Ok(UnfinishedKeptWorktree {
         removed_worktree_id: text_column(row, 0, |text| RemovedWorktreeId::new(&text))?,
         kept_folder: text_column(row, 3, FilesystemPath::new)?,
         original_worktree_id: text_column(row, 13, |text| WorktreeId::new(&text))?,
         registered: row
             .get::<_, Option<String>>(5)?
-            .zip(row.get::<_, Option<String>>(12)?)
-            .map(|(common, git_id)| RegisteredWorktree {
+            .zip(registration.clone())
+            .map(|(common, registration)| RegisteredWorktree {
                 common: PathBuf::from(common),
-                git_id,
+                registration,
             }),
-        place: place_column(row, 11)?,
         record_folder: optional_text_column(row, 4, FilesystemPath::new)?,
-        worktree: live_tree_of(row, mount_id, &original_path)?,
+        worktree: live_tree_of(row, mount_id, &original_path, place.clone(), registration)?,
+        place,
         mount_id,
         original_path,
     })
@@ -108,6 +110,8 @@ fn live_tree_of(
     row: &Row<'_>,
     repo_mount_id: RepoMountId,
     fs_root: &FilesystemPath,
+    place: Option<Place>,
+    registration: Option<TreeRegistration>,
 ) -> rusqlite::Result<Option<WorktreeRow>> {
     let (Some(id), Some(created_by_session_id), Some(branch_name), Some(base_ref), Some(state)) = (
         optional_text_column(row, 6, |text| WorktreeId::new(&text))?,
@@ -126,5 +130,7 @@ fn live_tree_of(
         base_ref,
         fs_root: fs_root.clone(),
         state,
+        place,
+        registration,
     }))
 }

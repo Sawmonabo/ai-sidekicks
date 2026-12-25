@@ -42,7 +42,7 @@ use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::service::{
     RecordRetirementOptions, WorktreeService, WorktreeServiceDeps,
 };
-use crate::git::worktree::tree_records::read_tree_git_id;
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 // The worktree service's statements beside the store's.
@@ -184,7 +184,7 @@ impl KeptCopyFixture {
             ],
         )
         .await;
-        let git_id = read_tree_git_id(&self.git, None, &folder)
+        let registration = read_registration(&self.git, None, &folder, RegistrationRead::Register)
             .await
             .expect("Git reads the linked tree")
             .expect("a linked tree has a record");
@@ -194,7 +194,7 @@ impl KeptCopyFixture {
             .reader()
             .execute(
                 "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
-                 base_ref, fs_root, state, created_at, updated_at, git_worktree_id) \
+                 base_ref, fs_root, state, created_at, updated_at, git_registration) \
                  VALUES (?1, ?2, ?3, ?4, 'main', ?5, ?6, ?7, ?7, ?8)",
                 params![
                     worktree_id,
@@ -204,7 +204,7 @@ impl KeptCopyFixture {
                     folder.to_string_lossy(),
                     <&'static str>::from(WorktreeState::Ready),
                     PARENT_ROWS_AT,
-                    git_id,
+                    registration.text(),
                 ],
             )
             .expect("the worktree is stored");
@@ -218,6 +218,8 @@ impl KeptCopyFixture {
             fs_root: FilesystemPath::new(folder.to_string_lossy().into_owned())
                 .expect("a tree's folder"),
             state: WorktreeState::Ready,
+            place: None,
+            registration: Some(registration),
         }
     }
 

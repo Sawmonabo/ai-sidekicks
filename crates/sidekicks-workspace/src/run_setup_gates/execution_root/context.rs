@@ -9,25 +9,39 @@ use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
 use notify::Watcher;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{
     ExecutionMode, RepoMountId, RepoMountState, WorkspaceId, WorkspaceState,
 };
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId, WorktreeState};
+use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
 
+use super::run_workspace::RunWorkspace;
 use super::{
-    ExecutionRootSetupGate, RunToBind, RunWorkspaceAbsence, cause_of_root, failed,
+    ExecutionRootSetupGate, RootFacts, RunToBind, RunWorkspaceAbsence, cause_of_root, failed,
     root_unavailable, unresolved,
 };
+use crate::errors::WorkspaceRefusal;
+use crate::folder::canonical_path::folder_key;
+use crate::git::process::{GitRunner, read_git_common_folder};
+use crate::git::worktree::rows::{outside_reserved_trees, standing_worktree_state_predicate};
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 use crate::project::records::AttachedProjectRoot;
+use crate::repo::root_resolver::RepoRootResolver;
+use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
 use crate::run_setup_gates::RunSetupGateError;
+use crate::service::root_mismatch;
+use crate::trust_envelope::same_location;
 
 // Writes only while the workspace is `ready` on the attached mount the binding read and its
 // checkout is no retired tree still to be cleaned; zero rows refuses the write. A run version that
@@ -46,9 +60,26 @@ static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
      AND workspace.state = '{ready}'
      AND workspace.repo_mount_id = @repo_mount_id
      AND mount.state = '{attached}'
-     AND NOT EXISTS (SELECT 1 FROM worktrees
-                      WHERE state = '{retired}' AND cleaned_at IS NULL
-                        AND fs_root = @checkout_root)
+     AND mount.place IS @place
+     AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') IS @git_common_dir
+     AND json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}') = @checkout_root
+     AND workspace.fs_root = @execution_root AND workspace.execution_mode = @execution_mode
+     AND (@parent IS NULL OR EXISTS (
+          SELECT 1 FROM run_execution_contexts AS parent
+           WHERE parent.run_id = @parent AND parent.workspace_id = @workspace_id
+             AND parent.session_id = @session_id AND parent.released_at IS NULL
+             AND parent.worktree_id IS @worktree_id AND parent.checkout_root = @checkout_root
+             AND parent.execution_root = @execution_root
+             AND parent.branch_context_id = @branch_context_id))
+     AND {admitted}
+     AND EXISTS (SELECT 1 FROM branch_contexts
+                  WHERE id = @branch_context_id AND workspace_id = @workspace_id
+                    AND worktree_id IS @worktree_id)
+     AND (@worktree_id IS NULL OR EXISTS (
+          SELECT 1 FROM worktrees AS tree
+           WHERE tree.id = @worktree_id AND tree.repo_mount_id = @repo_mount_id
+             AND tree.fs_root = @checkout_root AND {standing}
+             AND tree.git_registration = @registration AND tree.pending_rebuild IS NULL))
   ON CONFLICT (run_id) DO UPDATE SET
     workspace_id = excluded.workspace_id,
     execution_mode = excluded.execution_mode,
@@ -60,7 +91,8 @@ static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
     released_at = NULL",
         ready = <&'static str>::from(WorkspaceState::Ready),
         attached = <&'static str>::from(RepoMountState::Attached),
-        retired = <&'static str>::from(WorktreeState::Retired),
+        standing = standing_worktree_state_predicate("tree"),
+        admitted = outside_reserved_trees("@execution_root"),
     )
 });
 
@@ -108,11 +140,11 @@ pub trait SessionRunBinder: Send + Sync {
     ) -> BoxFuture<'_, Result<(), RunSetupGateError>>;
 
     /// Waits for and takes the lock of `binding`'s checkout, which the caller holds across the one
-    /// write of the binding's [`context_statement`].
+    /// write of the binding's [`context_statement`]. Fails if the registered checkout changed.
     fn hold_checkout<'a>(
         &'a self,
         binding: &'a RunContextBinding,
-    ) -> BoxFuture<'a, KeyHold<'a, PathBuf>>;
+    ) -> BoxFuture<'a, Result<KeyHold<'a, PathBuf>, RunSetupGateError>>;
 
     /// Tells the projects list that a write holding a context row of `session_id`'s run, or its
     /// release, committed, so the session's live-run figure is read again.
@@ -133,6 +165,8 @@ pub trait SessionRunBinder: Send + Sync {
 pub struct RunContextBinding {
     /// The run's id, an agent run's or a workflow run's, which the row is keyed by.
     pub(super) run_id: String,
+    /// The live parent a helper follows at the context write.
+    pub(super) parent_run_id: Option<RunId>,
     /// The run's session.
     pub(super) session_id: SessionId,
     /// The workspace the run works in.
@@ -149,13 +183,123 @@ pub struct RunContextBinding {
     pub(super) common_folder: Option<PathBuf>,
     /// The daemon's tree at a worktree's root; `None` for a bound folder.
     pub(super) worktree_id: Option<WorktreeId>,
+    /// The machine that owns this checkout.
+    pub(super) place: Option<Place>,
+    /// The worktree the setup gate verified before binding.
+    pub(super) registration: Option<TreeRegistration>,
     /// The workspace's branch context for the root.
     pub(super) branch_context_id: BranchContextId,
     /// The checkout resolved, which keys the checkout's lock.
     pub(super) checkout_key: PathBuf,
 }
 
+/// The binding of `run` in `workspace` at the root `facts` names, its checkout resolved for the
+/// checkout's lock. Fails when the checkout cannot be verified.
+pub(super) async fn run_context_binding(
+    git: &GitRunner,
+    run: &RunToBind<'_>,
+    workspace: &RunWorkspace,
+    facts: RootFacts,
+) -> Result<RunContextBinding, RunSetupGateError> {
+    let checkout_key = folder_key(git, workspace.place.as_ref(), &facts.checkout_root)
+        .await
+        .map_err(failed)?;
+    if facts.common_folder != workspace.mount_common_folder {
+        return Err(RunSetupGateError::Refused(root_mismatch().into()));
+    }
+    let binding = RunContextBinding {
+        run_id: run.run_id.to_owned(),
+        parent_run_id: facts.parent_run_id,
+        session_id: run.session_id,
+        workspace_id: workspace.id,
+        repo_mount_id: workspace.repo_mount_id,
+        execution_mode: facts.execution_mode,
+        execution_root: facts.execution_root,
+        checkout_root: facts.checkout_root,
+        common_folder: facts.common_folder,
+        worktree_id: facts.worktree_id,
+        branch_context_id: facts.branch_context_id,
+        checkout_key,
+        place: workspace.place.clone(),
+        registration: facts.registration,
+    };
+    binding.verify_checkout(git).await?;
+    Ok(binding)
+}
+
+impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
+    /// Holds the checkout across a context write. Fails if it changed during the wait.
+    pub(super) async fn lock_checkout(
+        &self,
+        binding: &RunContextBinding,
+    ) -> Result<KeyHold<'_, PathBuf>, RunSetupGateError> {
+        #[cfg(test)]
+        self.write_pause.pass().await;
+        let hold = self
+            .checkout_lock
+            .acquire(binding.checkout_key.clone())
+            .await;
+        binding.verify_checkout(&self.git).await?;
+        Ok(hold)
+    }
+}
+
 impl RunContextBinding {
+    // The directory, repository and registration can all change while the lock waits.
+    async fn verify_checkout(&self, git: &GitRunner) -> Result<(), RunSetupGateError> {
+        let place = self.place.as_ref();
+        let mismatch = || RunSetupGateError::Refused(root_mismatch().into());
+        if folder_key(git, place, &self.checkout_root)
+            .await
+            .map_err(failed)?
+            != self.checkout_key
+        {
+            return Err(mismatch());
+        }
+        let root = crate::wsl::real_path(git, place, &self.execution_root)
+            .await
+            .map_err(failed)?;
+        if !same_location(place, &root, &self.execution_root) {
+            return Err(mismatch());
+        }
+        if let Some(expected) = &self.common_folder {
+            let resolver = RepoRootResolver::new(git.clone());
+            let (top, common) = tokio::join!(
+                resolver.read_working_tree_root(place, &root),
+                read_git_common_folder(git, place, &root, None)
+            );
+            let top = top.map_err(|_| mismatch())?.ok_or_else(mismatch)?;
+            let common = crate::wsl::real_path(git, place, &common.map_err(failed)?)
+                .await
+                .map_err(failed)?;
+            if !same_location(place, &common, expected)
+                || !same_location(place, &top, &self.checkout_root)
+            {
+                return Err(mismatch());
+            }
+        }
+        if self.worktree_id.is_none() {
+            return Ok(());
+        }
+        let current = read_registration(
+            git,
+            self.place.as_ref(),
+            &self.checkout_root,
+            RegistrationRead::Check,
+        )
+        .await
+        .map_err(failed)?;
+        if current.is_none() || self.registration != current {
+            return Err(RunSetupGateError::Refused(
+                WorkspaceRefusal::RootUnavailable {
+                    workspace_id: Some(self.workspace_id),
+                }
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Where the run works.
     pub fn execution_root(&self) -> &Path {
         &self.execution_root
@@ -176,6 +320,14 @@ pub fn context_statement(binding: &RunContextBinding, now: &WireInstant) -> Writ
         sql: Cow::Borrowed(UPSERT_RUN_CONTEXT_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
             text_binding("@run_id", &binding.run_id),
+            nullable_text_binding(
+                "@parent",
+                binding
+                    .parent_run_id
+                    .map(|id| id.text())
+                    .as_ref()
+                    .map(UuidText::as_str),
+            ),
             text_binding("@session_id", binding.session_id.text().as_str()),
             text_binding("@workspace_id", binding.workspace_id.text().as_str()),
             text_binding("@repo_mount_id", binding.repo_mount_id.text().as_str()),
@@ -191,6 +343,15 @@ pub fn context_statement(binding: &RunContextBinding, now: &WireInstant) -> Writ
                     .common_folder
                     .as_deref()
                     .map(Path::to_string_lossy)
+                    .as_deref(),
+            ),
+            (Cow::Borrowed("@place"), place_value(binding.place.as_ref())),
+            nullable_text_binding(
+                "@registration",
+                binding
+                    .registration
+                    .as_ref()
+                    .map(TreeRegistration::text)
                     .as_deref(),
             ),
             nullable_text_binding("@worktree_id", worktree_id.as_ref().map(UuidText::as_str)),
@@ -339,8 +500,12 @@ impl<W: Watcher + Send + Sync + 'static> SessionRunBinder for ExecutionRootSetup
     fn hold_checkout<'a>(
         &'a self,
         binding: &'a RunContextBinding,
-    ) -> BoxFuture<'a, KeyHold<'a, PathBuf>> {
-        Box::pin(self.lock_checkout(binding))
+    ) -> BoxFuture<'a, Result<KeyHold<'a, PathBuf>, RunSetupGateError>> {
+        Box::pin(async move {
+            self.lock_checkout(binding)
+                .await
+                .map_err(|cause| unresolved(binding.workspace_id, cause))
+        })
     }
 
     fn note_context_changed(&self, session_id: SessionId) {

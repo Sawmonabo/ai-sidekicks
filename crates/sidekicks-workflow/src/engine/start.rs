@@ -642,7 +642,12 @@ impl WorkflowRunStarter {
         )?;
         // The checkout's lock spans the one write of the run's context, as the agent run's does.
         let checkout_hold = match &prepared.binding {
-            Some(binding) => Some(self.binder.hold_checkout(binding).await),
+            Some(binding) => Some(
+                self.binder
+                    .hold_checkout(binding)
+                    .await
+                    .map_err(WorkflowRunStartError::Binding)?,
+            ),
             None => None,
         };
         // The run's records of what its start stored go last, so the creation's statements keep

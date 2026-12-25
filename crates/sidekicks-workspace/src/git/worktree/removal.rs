@@ -51,11 +51,12 @@ use crate::git::worktree::kept_copy::folder_move::FolderMoveError;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
 use crate::git::worktree::kept_copy::original::WorktreeSource;
 use crate::git::worktree::kept_copy::{
-    KeepFailure, KeepStepError, KeptCopyTools, MoveAsideError, MovedAsideWorktree, WorktreeAside,
-    move_worktree_aside,
+    KeepFailure, KeepStepError, KeptCopyTools, MoveAsideError, MovedAsideWorktree, UndoPlacement,
+    WorktreeAside, move_worktree_aside,
 };
 use crate::git::worktree::occupancy::MountOccupancyReader;
 use crate::git::worktree::reads::tree_name_of;
+use crate::git::worktree::removed_store::rollback::ReturningTree;
 use crate::git::worktree::removed_store::rows::{KeptWorktreeRecord, finish_retirement_statement};
 use crate::git::worktree::removed_store::{
     RemovedWorktreeStore, RemovedWorktreeStoreError, kept_folder_for,
@@ -66,6 +67,7 @@ use crate::git::worktree::service::cleanup::{RetiredWorktreeKeeper, file_watch_s
 use crate::git::worktree::service::{
     RecordRetirementOptions, WorktreeService, WorktreeServiceError,
 };
+use crate::git::worktree::tree_records::ownership::RegisteredWorktree;
 use crate::wsl::distribution_place;
 
 mod repair;
@@ -366,15 +368,23 @@ impl RemovalShared {
         request: &WorktreeRetireRequest,
     ) -> Result<WorktreeRetireResponse, WorktreeRemovalError> {
         let worktrees = &self.deps.worktrees;
-        let (row, place) = worktrees
-            .require_worktree_at_place(&request.worktree_id)
-            .await?;
+        let row = worktrees.require_worktree(&request.worktree_id).await?;
+        // The creator still holds the name, even before Git makes the folder.
+        if row.state == WorktreeState::Creating {
+            return Err(WorktreeRefusal::RetireConflict {
+                details: WorktreeRetireConflictDetails::RootBusy {
+                    worktree_id: row.id,
+                    running_session_id: row.created_by_session_id,
+                },
+            }
+            .into());
+        }
+        let place = &row.place;
         self.finish_interrupted_discards_in(place.as_ref(), &row)
             .await?;
         // Read again: the repair may have retired it.
-        let (row, place) = worktrees
-            .require_worktree_at_place(&request.worktree_id)
-            .await?;
+        let row = worktrees.require_worktree(&request.worktree_id).await?;
+        let place = &row.place;
         if row.state == WorktreeState::Retired {
             self.sweep(&row)
                 .await
@@ -411,24 +421,21 @@ impl RemovalShared {
                 .into());
             }
         }
-        let source = if request.discard && has_folder {
-            Some(
-                self.deps
-                    .removed_worktrees
-                    .capture_source(&row, place.as_ref())
-                    .await?,
-            )
-        } else {
-            None
-        };
-        // Held until this task ends, past the move or the sweep.
-        let _process_holds = if has_folder {
+        // Identify after resolving the key. Both a plain retirement and a discard
+        // may stop our processes, but only in the registered tree.
+        let (source, _process_holds) = if has_folder {
             let key = folder_key(&self.deps.git, place.as_ref(), &folder)
                 .await
                 .map_err(WorktreeRemovalError::Folder)?;
-            end_processes_in_folder(&self.deps.process_owners, &key).await?
+            let source = self
+                .deps
+                .removed_worktrees
+                .capture_source(&row, place.as_ref())
+                .await?;
+            let holds = end_processes_in_folder(&self.deps.process_owners, &key).await?;
+            (request.discard.then_some(source), holds)
         } else {
-            Vec::new()
+            (None, Vec::new())
         };
         let Some(source) = source else {
             self.record_plain_retirement(&row).await?;
@@ -439,7 +446,7 @@ impl RemovalShared {
         };
 
         let mount = worktrees.require_attached_mount(&row.repo_mount_id).await?;
-        if mount.place != place {
+        if &mount.place != place {
             return Err(WorktreeRemovalError::Folder(io::Error::other(
                 "the worktree moved",
             )));
@@ -523,8 +530,7 @@ impl RemovalShared {
                 ..RecordRetirementOptions::default()
             },
         );
-        self.record_or_undo(&moved, mount.place.as_ref(), removed_worktree_id, recorded)
-            .await?;
+        self.record_or_undo(&moved, row, recorded).await?;
         self.deps
             .removed_worktrees
             .measure_later(removed_worktree_id, kept_folder.clone());
@@ -556,8 +562,7 @@ impl RemovalShared {
             mount.place.as_ref(),
         );
         let recorded = worktrees.record_kept_aside(&row.id, finish);
-        self.record_or_undo(&moved, mount.place.as_ref(), removed_worktree_id, recorded)
-            .await?;
+        self.record_or_undo(&moved, row, recorded).await?;
         self.deps
             .removed_worktrees
             .measure_later(removed_worktree_id, kept_folder.clone());
@@ -623,30 +628,16 @@ impl RemovalShared {
             Err(MoveAsideError::Distribution(error)) => {
                 Err(WorktreeRemovalError::Failed(Box::new(error)))
             }
-            Err(MoveAsideError::Incomplete(failure)) => {
-                if row.state == WorktreeState::Retired {
-                    let finish = finish_retirement_statement(
-                        &removed_worktree_id,
-                        &source.registered,
-                        mount.place.as_ref(),
-                    );
-                    self.deps
-                        .worktrees
-                        .record_kept_aside(&row.id, finish)
-                        .await?;
-                } else {
-                    store.finish(&removed_worktree_id).await?;
-                }
-                store.measure_later(removed_worktree_id, kept_folder.to_path_buf());
-                Err(WorktreeRefusal::RetireIncomplete {
-                    details: WorktreeRetireIncompleteDetails {
-                        worktree_id: row.id,
-                        removed_worktree_id,
-                    },
-                    source: Box::new(failure),
-                }
-                .into())
-            }
+            Err(MoveAsideError::Incomplete(failure)) => Err(self
+                .list_incomplete(
+                    row,
+                    removed_worktree_id,
+                    &source.registered,
+                    kept_folder,
+                    Box::new(failure),
+                )
+                .await?
+                .into()),
             Err(MoveAsideError::Failed(failure)) if failure.cleanup_failures().is_empty() => {
                 match (*failure).into_parts() {
                     (
@@ -670,39 +661,108 @@ impl RemovalShared {
         }
     }
 
-    // Records a tree moved aside through `record`; a failed record moves the tree back and
-    // deletes the kept copy's row, which stays unfinished for the repair when that undo fails.
+    // A copied return keeps both complete trees. An interrupted removal
+    // retains any remaining original alongside the complete kept copy.
+    async fn list_incomplete(
+        &self,
+        row: &WorktreeRow,
+        id: RemovedWorktreeId,
+        prior: &RegisteredWorktree,
+        folder: &Path,
+        source: Box<dyn Error + Send + Sync>,
+    ) -> Result<WorktreeRefusal, WorktreeRemovalError> {
+        let store = &self.deps.removed_worktrees;
+        if row.state == WorktreeState::Retired {
+            self.list_incomplete_retired(&row.id, id, prior).await?;
+        } else {
+            store.finish(&id).await?;
+        }
+        store.measure_later(id, folder.to_path_buf());
+        Ok(WorktreeRefusal::RetireIncomplete {
+            details: WorktreeRetireIncompleteDetails {
+                worktree_id: row.id,
+                removed_worktree_id: id,
+            },
+            source,
+        })
+    }
+
+    // A verified return can renew the checkout under the pending row. Read
+    // the latest proof and require that same repository and Git record.
+    async fn list_incomplete_retired(
+        &self,
+        id: &WorktreeId,
+        removed: RemovedWorktreeId,
+        prior: &RegisteredWorktree,
+    ) -> Result<(), WorktreeRemovalError> {
+        let worktrees = &self.deps.worktrees;
+        let row = worktrees.require_worktree(id).await?;
+        let registration = row
+            .registration
+            .filter(|owner| prior.registration.same_record(owner))
+            .ok_or_else(|| WorktreeRemovalError::Folder(io::Error::other("the worktree moved")))?;
+        let verified = RegisteredWorktree {
+            common: prior.common.clone(),
+            registration,
+        };
+        let finish = finish_retirement_statement(&removed, &verified, row.place.as_ref());
+        worktrees.record_kept_aside(id, finish).await?;
+        Ok(())
+    }
+
+    // A failed retirement returns the checkout. A second complete copy is
+    // listed as incomplete. A failed return leaves the pending row for repair.
     async fn record_or_undo(
         &self,
         moved: &MovedAsideWorktree,
-        place: Option<&Place>,
-        removed_worktree_id: RemovedWorktreeId,
+        row: &WorktreeRow,
         record: impl Future<Output = Result<(), WorktreeServiceError>>,
     ) -> Result<(), WorktreeRemovalError> {
         let Err(record_failure) = record.await else {
             return Ok(());
         };
-        let undone: Result<(), Box<dyn Error + Send + Sync>> = async {
-            if let Some(distribution) = distribution_place(place) {
-                exchange::<()>(
+        let place = row.place.as_ref();
+        let removed_worktree_id = moved.removed_worktree_id;
+        let returns = ReturningTree {
+            store: &self.deps.removed_worktrees,
+            id: removed_worktree_id,
+            prior: Some(&moved.registered),
+            place,
+            state: row.state,
+        };
+        let undone: Result<UndoPlacement, Box<dyn Error + Send + Sync>> = async {
+            let placement = if let Some(distribution) = distribution_place(place) {
+                exchange::<UndoPlacement>(
                     &self.deps.removed_worktrees,
                     distribution,
                     Task::UndoKeep(Box::new(moved.clone())),
-                    Row::ReadOnly,
+                    Row::Returning(returns),
                 )
-                .await?;
+                .await?
             } else {
-                moved.undo(self.kept_copy_tools(place)).await?;
+                moved.undo(self.kept_copy_tools(place), &returns).await?
+            };
+            if matches!(placement, UndoPlacement::Returned) {
+                self.deps
+                    .removed_worktrees
+                    .forget_pending(&removed_worktree_id)
+                    .await?;
             }
-            self.deps
-                .removed_worktrees
-                .forget_pending(&removed_worktree_id)
-                .await?;
-            Ok(())
+            Ok(placement)
         }
         .await;
         match undone {
-            Ok(()) => Err(record_failure.into()),
+            Ok(UndoPlacement::Returned) => Err(record_failure.into()),
+            Ok(UndoPlacement::Copied) => Err(self
+                .list_incomplete(
+                    row,
+                    removed_worktree_id,
+                    &moved.registered,
+                    &moved.kept_folder,
+                    Box::new(record_failure),
+                )
+                .await?
+                .into()),
             Err(undo_failure) => Err(WorktreeRemovalError::Failed(Box::new(
                 CleanupFailures::new(record_failure, vec![undo_failure], "keeping the worktree"),
             ))),

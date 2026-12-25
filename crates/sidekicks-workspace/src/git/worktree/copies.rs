@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
-use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
+use sidekicks_contracts::worktree::lifecycle::{RemovedWorktreeId, WorktreeState};
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
@@ -17,9 +17,7 @@ use sidekicks_std::file::remove_tree_awaited;
 use super::claims::KeptCopyClaims;
 use super::copy_progress::WorktreeCopiesUnderWay;
 use super::kept_copy::folder_move::{FolderMoveError, FolderMoveTools, list_leftover_copies};
-use super::kept_copy::original::{
-    DiscardLocation, RegisteredWorktree, WorktreeSource, recover_discard,
-};
+use super::kept_copy::original::{DiscardLocation, WorktreeSource, recover_discard};
 use super::kept_copy::{
     KeepFailure, KeptCopyTools, KeptDeletion, MoveAsideError, MovedAsideWorktree, WorktreeAside,
     delete_kept_copy, measure_kept_copy, move_worktree_aside,
@@ -30,13 +28,17 @@ use super::put_back::undo::undo_put_back;
 use super::put_back::{PutBackMark, PutBackTools, require_sound_restored_tree};
 use super::reads::common_folder_of_record;
 use super::removed_store::restore::place_kept_tree;
+use super::removed_store::rollback::ReturningTree;
 use super::removed_store::rows::{KeptCopyMount, RemovedWorktreeRow};
 use super::removed_store::{
     PendingKeptCopy, RemovedWorktreeStore, is_kept_folder, kept_folder_for_tree,
 };
 use super::staged_changes::StagedChangesWorktree;
 use super::stale_record::{KeptRecord, StaleRecordTools, remove_stale_record_and_refs};
-use super::tree_records::{hold_records, read_index_entry_count};
+use super::tree_records::hold_records;
+use super::tree_records::links::{Transfer, locked_pair};
+use super::tree_records::ownership::{RegisteredWorktree, RegistrationRead, read_registration};
+use super::tree_records::publication::{IssuedPointer, Permit};
 use super::unfinished_discards::UnfinishedKeptWorktree;
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
@@ -50,8 +52,7 @@ static NAMES: LazyLock<Arc<PathHolds>> = LazyLock::new(Arc::default);
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
     Exists(PathBuf),
-    Clean(Option<PathBuf>, PathBuf),
-    Index(PathBuf),
+    Clean(Box<WorktreeSource>, PathBuf, Option<String>),
     Measure(PathBuf),
     Delete(PathBuf, Option<PathBuf>, RemovedWorktreeId, KeptDeletion),
     Verify(PathBuf),
@@ -59,6 +60,11 @@ pub(crate) enum Task {
     CloseStaged(PathBuf, PathBuf),
     Leftovers,
     RemoveLeftover(PathBuf),
+    Registration(PathBuf, RegistrationRead),
+    Follow(PathBuf, PathBuf, Box<RegisteredWorktree>),
+    RestoreBacklink(PathBuf, Box<IssuedPointer>, Option<String>),
+    LockedPair(PathBuf, PathBuf, PathBuf, String),
+    MoveRepository(Box<Transfer>, Option<Box<IssuedPointer>>),
     Identify(PathBuf, RegisteredWorktree),
     Keep(
         PathBuf,
@@ -141,7 +147,7 @@ pub(crate) async fn exists(
 /// Resolves the pending original on its own disk before reporting the presence of the
 /// complete copy and the live tree. Fails on invalid names, a new claim or a failed read.
 pub(crate) async fn recover(
-    git: &GitRunner,
+    store: &RemovedWorktreeStore,
     root: &Path,
     unfinished: &UnfinishedKeptWorktree,
 ) -> io::Result<DiscardLocation> {
@@ -153,6 +159,16 @@ pub(crate) async fn recover(
         .as_ref()
         .map(|path| Path::new(path.as_str()));
     let registered = unfinished.registered.as_ref();
+    let returns = ReturningTree {
+        store,
+        id,
+        prior: registered,
+        place: unfinished.place.as_ref(),
+        state: unfinished
+            .worktree
+            .as_ref()
+            .map_or(WorktreeState::Retired, |tree| tree.state),
+    };
     if let Some(place) = distribution_place(unfinished.place.as_ref()) {
         let task = Task::RecoverDiscard(
             tree.into(),
@@ -161,10 +177,10 @@ pub(crate) async fn recover(
             record.map(Path::to_path_buf),
             registered.cloned(),
         );
-        return request(git, place, task).await;
+        return exchange(store, place, task, Row::Returning(returns)).await;
     }
     check_discard(root, tree, kept, id)?;
-    recover_discard(tree, kept, id, record, registered).await
+    recover_discard(tree, kept, id, record, registered, &returns).await
 }
 
 /// Performs one worktree operation that requires no database callbacks.
@@ -226,17 +242,19 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 .map_err(|failure| describe_error(&failure));
             stream.reply(&outcome).await
         }
-        Task::Clean(record, tree) => {
+        Task::Clean(source, tree, digest) => {
             check_tree(&root, &tree)?;
-            if let Some(record) = &record {
-                require_absolute(record)?;
-            }
-            super::service::cleanup::remove_record_and_folder(record, &tree, Vec::new()).await?;
-            stream.reply(&()).await
-        }
-        Task::Index(record) => {
-            require_absolute(&record)?;
-            stream.reply(&read_index_entry_count(&record).await?).await
+            let count = super::service::cleanup::remove_record_and_folder(
+                git,
+                None,
+                *source,
+                &tree,
+                digest,
+                Vec::new(),
+            )
+            .await
+            .map_err(io::Error::other)?;
+            stream.reply(&count).await
         }
         Task::Measure(kept) => {
             check_kept(&root, &kept)?;
@@ -300,6 +318,47 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             }
             stream.reply(&()).await
         }
+        Task::RestoreBacklink(common, issued, lock) => {
+            require_absolute(&common)?;
+            require_absolute(issued.tree())?;
+            let _records = super::tree_records::hold_records(&common).await?;
+            issued.restore_backlink(git, None, &common, lock).await?;
+            stream.reply(&()).await
+        }
+        Task::LockedPair(tree, old, common, reason) => {
+            require_absolute(&tree)?;
+            require_absolute(&old)?;
+            require_absolute(&common)?;
+            let _records = super::tree_records::hold_records(&common).await?;
+            let owner = locked_pair(git, None, &tree, &old, &common, &reason).await?;
+            stream.reply(&owner).await
+        }
+        Task::MoveRepository(transfer, prior) => {
+            require_absolute(&transfer.old)?;
+            require_absolute(&transfer.tree)?;
+            require_absolute(&transfer.common)?;
+            require_absolute(&transfer.owner.common)?;
+            let _records = super::tree_records::hold_records(&transfer.common).await?;
+            let updated = transfer
+                .relink_here(Permit::Guest(&mut stream, prior))
+                .await?;
+            Permit::finished(&mut stream, updated).await
+        }
+        Task::Follow(old, new, registered) => {
+            require_absolute(&old)?;
+            require_absolute(&new)?;
+            require_absolute(&registered.common)?;
+            let _records = super::tree_records::hold_records(&registered.common).await?;
+            let owner = registered.follow_here(git, &old, &new).await?;
+            stream.reply(&owner).await
+        }
+        Task::Registration(tree, purpose) => {
+            require_absolute(&tree)?;
+            let registration = read_registration(git, None, &tree, purpose)
+                .await
+                .map_err(io::Error::other)?;
+            stream.reply(&registration).await
+        }
         Task::Identify(tree, registered) => {
             check_tree(&root, &tree)?;
             let source = WorktreeSource::identify(git, None, &tree, registered)
@@ -350,10 +409,10 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 moved.removed_worktree_id,
             )?;
             let git = git.clone();
-            records::serve(stream, async move |_, copies| {
+            records::serve(stream, async move |desktop, copies| {
                 records::hold_discard(moved.removed_worktree_id, async move {
                     moved
-                        .undo(tools(&git, &copies))
+                        .undo(tools(&git, &copies), &desktop)
                         .await
                         .map_err(io::Error::other)
                 })
@@ -366,11 +425,21 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             if let Some(path) = &record {
                 require_absolute(path)?;
             }
-            let positions = records::hold_discard(id, async move {
-                recover_discard(&tree, &kept, id, record.as_deref(), registered.as_ref()).await
+            records::serve(stream, async move |desktop, _| {
+                records::hold_discard(id, async move {
+                    recover_discard(
+                        &tree,
+                        &kept,
+                        id,
+                        record.as_deref(),
+                        registered.as_ref(),
+                        &desktop,
+                    )
+                    .await
+                })
+                .await
             })
-            .await?;
-            stream.reply(&positions).await
+            .await
         }
         Task::Restore(inputs) => {
             let (kept, mount) = *inputs;
@@ -393,7 +462,11 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                         .await
                         .map_err(io::Error::other)?;
                     match desktop
-                        .record(&placed.target_folder, placed.new_branch.clone())
+                        .record(
+                            &placed.target_folder,
+                            placed.new_branch.clone(),
+                            placed.registration.clone(),
+                        )
                         .await?
                     {
                         Ok(recorded) => Ok(recorded),

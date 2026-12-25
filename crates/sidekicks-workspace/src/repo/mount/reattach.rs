@@ -14,8 +14,8 @@
 //!   root git does not list for the new repository turns `rootLost` with why, and one still in its
 //!   first preparation has its bound folder admitted the same way.
 //! - Each tree the daemon made moves to the new mount in the same write when the new repository
-//!   lists its folder; any other is retired and stamped cleaned there, so its folder stays on disk
-//!   as it is and no sweep removes it. Its `worktree.retired` follows the commit. A tree's kept
+//!   lists the same registered tree. A pending rebuild follows its original repository. The rest
+//!   are retired and stamped cleaned, leaving their folders untouched. A tree's kept
 //!   copies stay on the old mount.
 //! - A move carries each owner's captures of the repository to the new folder's name (see
 //!   `moved_captures`).
@@ -26,11 +26,10 @@
 //!   health re-probe's pass of the new mount sends it, so a send that fails or that a stop cuts
 //!   off is sent by a later pass.
 
-use std::collections::HashSet;
 use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
@@ -42,7 +41,7 @@ use sidekicks_contracts::repo::folders::{
 use sidekicks_contracts::repo::mount::{RepoMountHealth, RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::worktree::lifecycle::{RunningHolder, WorktreeId};
+use sidekicks_contracts::worktree::lifecycle::RunningHolder;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 #[cfg(test)]
@@ -62,11 +61,10 @@ use self::write::{
 };
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::execution_root::{ExecutionRootError, ExecutionRootService};
-use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::turn_snapshot::capture_folder::carry::{CaptureCarry, CaptureMove};
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
-use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
+use crate::git::worktree::tree_records::hold_records_in;
 use crate::projector::{HealthProjectionError, RepoMountHealthRow};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::SELECT_IDENTITY_HOLDER_SQL;
@@ -83,6 +81,7 @@ use crate::trust_envelope::same_location;
 pub mod moved_captures;
 mod moved_folder;
 mod moved_workspace;
+mod trees;
 mod write;
 
 /// The statements the re-attach's reads keep prepared on each read connection: the running run,
@@ -93,15 +92,6 @@ pub const REPO_MOUNT_REATTACH_SERVICE_STATEMENT_CAPACITY: usize = 9;
 
 // What a log line names a failed follow-up's group as.
 const FOLLOW_UP_OPERATION: &str = "a re-attach's follow-ups";
-
-// The daemon's live trees on the old mount, whose folders the new repository's list is read for.
-static SELECT_LIVE_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT id, fs_root FROM worktrees
-  WHERE repo_mount_id = @repo_mount_id AND {}",
-        *LIVE_WORKTREE_STATE_PREDICATE
-    )
-});
 
 /// Why a running run could not be read as its holder; the implementation's own failure is the
 /// cause.
@@ -392,14 +382,24 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             &target.canonical_root,
             &mount.canonical_root,
         );
-        if is_moved && common_dir.is_some() {
-            // A repair that did not finish refuses the move before its write, so no tree is
-            // retired over a failure that would pass; a tree the new folder's repository never
-            // held stays unlisted and is retired below.
-            self.resolver
-                .repair_working_trees(mount.place.as_ref(), &target.canonical_root)
-                .await?;
-        }
+        let records = if let Some(common) = &target.common_folder {
+            Some(
+                hold_records_in(&self.resolver.git, mount.place.as_ref(), common)
+                    .await
+                    .map_err(RepoMountReattachError::Folder)?,
+            )
+        } else {
+            None
+        };
+        let mut live = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                trees::read_live_worktrees(connection, repo_mount_id)
+            })
+            .await?;
+        let listed_worktrees = self
+            .read_listed_worktrees(mount, &target, is_moved, &mut live)
+            .await?;
         let old_common_dir = mount
             .common_folder_anchor
             .as_ref()
@@ -429,12 +429,11 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             local_path: target.local_path.to_string_lossy().into_owned(),
             canonical_root,
             root_commit: target.root_commit,
-            listed_worktree_ids: if target.common_folder.is_some() {
-                self.read_listed_worktree_ids(mount, &target.canonical_root)
-                    .await?
-            } else {
-                "[]".to_owned()
-            },
+            live_worktrees: serde_json::Value::Array(
+                live.iter().map(trees::LiveTree::original).collect(),
+            )
+            .to_string(),
+            listed_worktrees,
             rebased_workspaces: target.rebased_workspaces,
             now: WireInstant::now(),
         };
@@ -467,6 +466,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             }
             Err(error) => return Err(error),
         };
+        drop(records);
         let carry = carry_write
             .map(crate::git::turn_snapshot::capture_folder::carry::CaptureCarryWrite::written);
         self.attach_notice.raise();
@@ -546,6 +546,17 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         })
     }
 
+    /// An active setup saw an unfinished link write. The same health check
+    /// as a move can settle it if the original repository was returned.
+    /// Fails on a changed pair, unreadable repository or lost mount.
+    pub(crate) async fn check_pending_links(
+        &self,
+        id: RepoMountId,
+    ) -> Result<(), RepoMountReattachError> {
+        let mount = self.require_project_mount(id).await?;
+        self.probe_health(&mount).await.map(drop)
+    }
+
     // The mount's health now, read against its anchor; git that cannot answer refuses as the
     // resolver refused.
     async fn probe_health(
@@ -558,48 +569,14 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             common_dir_anchor: mount.common_folder_anchor.as_deref(),
         };
         match probe_repo_mount_health(&self.resolver, &health_row).await {
+            Ok(health @ RepoMountHealth::Healthy { .. }) => {
+                self.cancel_unpublished_links(mount).await?;
+                Ok(health)
+            }
             Ok(health) => Ok(health),
             Err(MountHealthProbeError::GitUnanswered(refusal)) => Err(refusal.into()),
             Err(MountHealthProbeError::Projection(error)) => Err(error.into()),
         }
-    }
-
-    // The ids of the daemon's live trees on the mount whose folders git lists for the repository
-    // at `root` now, as the JSON array the move binds.
-    async fn read_listed_worktree_ids(
-        &self,
-        mount: &AttachedMount,
-        root: &Path,
-    ) -> Result<String, RepoMountReattachError> {
-        let repo_mount_id = mount.id;
-        let mut listed = HashSet::new();
-        for root in self
-            .resolver
-            .list_working_trees(mount.place.as_ref(), root)
-            .await?
-        {
-            listed.insert(
-                canonical_folder_path(&root)
-                    .await
-                    .map_err(RepoMountReattachError::Folder)?,
-            );
-        }
-        let live = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                read_live_worktrees(connection, repo_mount_id)
-            })
-            .await?;
-        let mut listed_ids = Vec::new();
-        for (worktree_id, fs_root) in live {
-            let folder = canonical_folder_path(&fs_root)
-                .await
-                .map_err(RepoMountReattachError::Folder)?;
-            if listed.contains(&folder) {
-                listed_ids.push(worktree_id.text().as_str().to_owned());
-            }
-        }
-        Ok(serde_json::Value::from(listed_ids).to_string())
     }
 
     // Refuses `reattachConflict` naming the session and the newest live run in the project.
@@ -730,24 +707,6 @@ impl From<RepoMountReattachError> for HandlerError {
             | RepoMountReattachError::FollowUpIncomplete { .. }) => Self::Internal(Box::new(fault)),
         }
     }
-}
-
-fn read_live_worktrees(
-    connection: &Connection,
-    repo_mount_id: RepoMountId,
-) -> Result<Vec<(WorktreeId, PathBuf)>, RepoMountReattachError> {
-    Ok(connection
-        .prepare_cached(&SELECT_LIVE_WORKTREES_SQL)?
-        .query_map(
-            named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
-            |row| {
-                Ok((
-                    text_column(row, 0, |text| WorktreeId::new(&text))?,
-                    PathBuf::from(row.get::<_, String>(1)?),
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn read_identity_holder(

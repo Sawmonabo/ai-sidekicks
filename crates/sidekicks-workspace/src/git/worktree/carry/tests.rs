@@ -3,10 +3,11 @@ use std::path::Path;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 
-use super::{carry_uncommitted_work, drop_carried_stash};
+use super::{CarryTarget, carry_uncommitted_work, drop_carried_stash};
 use crate::git::process::test_repository::{commit_empty, git_in, make_test_repository};
 use crate::git::process::{GitRunner, test_git_runner};
 use crate::git::worktree::errors::{WorktreeCreateFailureReason, WorktreeRefusal};
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 
 // Kills: a match by `contains`, `pop` in place of `apply`, `--index` dropped, and a drop by the
 // newest selector rather than the carried commit.
@@ -17,11 +18,24 @@ async fn work_arrives_with_its_staged_set_and_its_stash_is_kept_until_dropped() 
     repository_with_tree(&git, scratch.path()).await;
     let repository = scratch.path().join("app");
     let tree = scratch.path().join("tree");
+    let registration = read_registration(&git, None, &tree, RegistrationRead::Register)
+        .await
+        .expect("the created checkout reads")
+        .expect("a linked tree has a registration");
+    let target = CarryTarget {
+        folder: &tree,
+        branch: "feature",
+        base: "main",
+        registration: &registration,
+    };
     let worktree_id = new_worktree_id();
 
     // An older stash whose subject holds the carry's message but does not end with it.
     std::fs::write(repository.join("b.txt"), "older\n").expect("b.txt is changed");
-    let lookalike = format!("uncommitted work carried to a new worktree ({worktree_id}) earlier");
+    let lookalike = format!(
+        "{} earlier",
+        super::carry_stash_message(&worktree_id, &registration)
+    );
     git_in(
         &git,
         &repository,
@@ -31,14 +45,14 @@ async fn work_arrives_with_its_staged_set_and_its_stash_is_kept_until_dropped() 
     let lookalike_commit = stash_commits(&git, &repository).await;
 
     // Nothing to carry: no stash is made and the lookalike is not taken.
-    let carried = carry_uncommitted_work(&git, None, &repository, &tree, &worktree_id)
+    let carried = carry_uncommitted_work(&git, None, &repository, target, &worktree_id)
         .await
         .expect("a carry with nothing to carry succeeds");
     assert_eq!(carried, None);
     assert_eq!(stash_commits(&git, &repository).await, lookalike_commit);
 
     make_work(&git, &repository).await;
-    let carried = carry_uncommitted_work(&git, None, &repository, &tree, &worktree_id)
+    let carried = carry_uncommitted_work(&git, None, &repository, target, &worktree_id)
         .await
         .expect("the work is carried")
         .expect("there was work to carry");
@@ -75,11 +89,21 @@ async fn a_failed_apply_keeps_the_stash_and_names_how_to_apply_it() {
     repository_with_tree(&git, scratch.path()).await;
     let repository = scratch.path().join("app");
     let tree = scratch.path().join("tree");
+    let registration = read_registration(&git, None, &tree, RegistrationRead::Register)
+        .await
+        .expect("the created checkout reads")
+        .expect("a linked tree has a registration");
+    let target = CarryTarget {
+        folder: &tree,
+        branch: "feature",
+        base: "main",
+        registration: &registration,
+    };
     make_work(&git, &repository).await;
     // The new tree already has the untracked file, so the apply refuses to overwrite it.
     std::fs::write(tree.join("c.txt"), "already here\n").expect("c.txt is written in the tree");
 
-    let refusal = carry_uncommitted_work(&git, None, &repository, &tree, &new_worktree_id())
+    let refusal = carry_uncommitted_work(&git, None, &repository, target, &new_worktree_id())
         .await
         .expect_err("the apply fails");
 

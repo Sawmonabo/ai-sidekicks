@@ -20,10 +20,6 @@ use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_ben
 use crate::regular_write::{finish_regular_write, staging_name, verify_parent};
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
-/// Whether a rename of a folder replaces an empty folder already at its destination: yes, as
-/// `rename(2)` does.
-pub const CAN_RENAME_REPLACE_EMPTY_FOLDER: bool = true;
-
 /// Makes a new file at `path`, open for writing, with `mode` less the process's umask. Fails with
 /// `AlreadyExists` when anything is at `path`, a link included, or with the open's error.
 pub fn create_new_file(path: &Path, mode: u32) -> io::Result<File> {

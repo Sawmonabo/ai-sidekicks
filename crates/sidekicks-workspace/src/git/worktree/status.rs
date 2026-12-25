@@ -39,8 +39,7 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::folder::canonical_path::folder_key;
-use crate::git::process::{GitError, GitRunner};
-use crate::git::worktree::creation::rebuild::is_rebuild_leftover;
+use crate::git::process::{GitError, GitRunner, read_git_common_folder};
 use crate::git::worktree::fetch::read_counts_as_of;
 use crate::git::worktree::occupancy::{MountOccupancy, MountOccupancyReader, OccupancyReadError};
 use crate::git::worktree::projector::{
@@ -48,15 +47,23 @@ use crate::git::worktree::projector::{
     project_worktree_status_read,
 };
 use crate::git::worktree::reads::{
-    ListedWorktree, commit_count, read_branch_figures, read_listed_worktrees, tree_name_of,
+    LinkedTreeRecordError, ListedWorktree, commit_count, read_branch_figures,
+    read_listed_worktrees, tree_name_of,
 };
 use crate::git::worktree::risks::{RemovalRiskReadError, read_removal_risks};
+use crate::git::worktree::rows::{is_standing, reserved_tree_roots};
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 use crate::git::worktree::uncommitted::has_uncommitted_work;
 use crate::repo::errors::RepoRefusal;
+use crate::row_guards::COMMON_DIR_METADATA_PATH;
+use crate::trust_envelope::same_location;
 
 static SELECT_PROJECT_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, canonical_root, place FROM repo_mounts
+        "SELECT id, canonical_root, place, json_extract(metadata, '{COMMON_DIR_METADATA_PATH}')
+           FROM repo_mounts
           WHERE project_id = ? AND state = '{}' AND vcs_type = '{}'",
         <&'static str>::from(RepoMountState::Attached),
         <&'static str>::from(VcsType::Git)
@@ -68,11 +75,11 @@ static SELECT_WORKTREE_RECORDS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT wt.id, wt.repo_mount_id, wt.created_by_session_id, wt.created_by_run_id, wt.state,
        wt.created_at, wt.updated_at,
-       (SELECT bc.base_branch FROM branch_contexts AS bc
+       COALESCE((SELECT bc.base_branch FROM branch_contexts AS bc
          WHERE bc.worktree_id = wt.id
          ORDER BY bc.created_at
-         LIMIT 1),
-       wt.branch_name, wt.fs_root
+         LIMIT 1), wt.base_ref),
+       wt.branch_name, wt.fs_root, wt.git_registration
   FROM worktrees AS wt
  WHERE wt.repo_mount_id = ? AND wt.state <> '{}'
  ORDER BY wt.created_at, wt.id",
@@ -81,7 +88,7 @@ static SELECT_WORKTREE_RECORDS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The distinct statements the status read keeps prepared on each read connection.
-pub const WORKTREE_STATUS_READER_STATEMENT_CAPACITY: usize = 4;
+pub const WORKTREE_STATUS_READER_STATEMENT_CAPACITY: usize = 5;
 
 const SELECT_SESSION_EXISTS_SQL: &str = "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?)";
 
@@ -154,14 +161,17 @@ struct RecordWithFolder {
     record: WorktreeRecordRow,
     branch_name: GitRefName,
     folder: PathBuf,
+    registration: Option<TreeRegistration>,
 }
 
 // What the database says about the project.
 struct StatusRows {
     repo_mount_id: RepoMountId,
     repository_root: PathBuf,
+    common: Option<PathBuf>,
     place: Option<Place>,
     records: Vec<RecordWithFolder>,
+    reserved: Vec<PathBuf>,
     counts_as_of: Option<WireInstant>,
 }
 
@@ -210,10 +220,21 @@ impl WorktreeStatusReader {
         let git = &self.deps.git;
         let place = rows.place.as_ref();
         let root = rows.repository_root.as_path();
-        let (listed, branch_figures) = tokio::try_join!(
+        let (listed, branch_figures, common) = tokio::try_join!(
             read_listed_worktrees(git, place, root, None),
             read_branch_figures(git, place, root),
+            read_git_common_folder(git, place, root, None),
         )?;
+        let common = crate::wsl::real_path(git, place, &common)
+            .await
+            .map_err(WorktreeStatusReadError::Folder)?;
+        if !rows
+            .common
+            .as_ref()
+            .is_some_and(|anchor| same_location(place, anchor, &common))
+        {
+            return Err(WorktreeStatusReadError::NoAttachedRepository { project_id });
+        }
         let main_checkout = listed
             .iter()
             .find(|tree| tree.is_main_checkout)
@@ -223,6 +244,14 @@ impl WorktreeStatusReader {
             .map(|branch| (branch.name, (branch.ahead, branch.behind)))
             .collect();
         let mut records: Vec<(PathBuf, Option<RecordWithFolder>)> = Vec::new();
+        let mut reserved = std::collections::HashSet::new();
+        for path in rows.reserved {
+            reserved.insert(
+                folder_key(git, place, &path)
+                    .await
+                    .map_err(WorktreeStatusReadError::Folder)?,
+            );
+        }
         for record in rows.records {
             records.push((
                 folder_key(git, place, &record.folder)
@@ -242,20 +271,40 @@ impl WorktreeStatusReader {
         // half made is the daemon's own, never a place to work.
         let mut listed_trees = Vec::new();
         for tree in &listed {
-            if tree.is_main_checkout
-                || tree.is_bare
-                || tree.is_prunable
-                || is_rebuild_leftover(tree)
-            {
+            if tree.is_main_checkout || tree.is_bare || tree.is_prunable {
                 continue;
             }
             let folder = folder_key(git, place, &tree.path)
                 .await
                 .map_err(WorktreeStatusReadError::Folder)?;
-            let record = records
+            // Git can reuse a record name. A path match only selects candidates.
+            // Drop obsolete rows at a reoccupied path instead of presenting a
+            // second, destructive action for somebody else's checkout.
+            let candidates: Vec<_> = records
                 .iter_mut()
-                .find(|(key, _)| *key == folder)
-                .and_then(|(_, record)| record.take());
+                .filter(|(key, _)| *key == folder)
+                .filter_map(|(_, record)| record.take())
+                .collect();
+            if reserved.contains(&folder) {
+                continue;
+            }
+            let registration = if !candidates.is_empty() {
+                read_registration(git, place, &tree.path, RegistrationRead::Check)
+                    .await
+                    .map_err(|error| match error {
+                        LinkedTreeRecordError::Git(error) => WorktreeStatusReadError::Git(error),
+                        LinkedTreeRecordError::Resolve(error) => {
+                            WorktreeStatusReadError::Folder(error)
+                        }
+                    })?
+            } else {
+                None
+            };
+            let record = candidates.into_iter().find(|candidate| {
+                is_standing(candidate.record.state)
+                    && registration.is_some()
+                    && candidate.registration == registration
+            });
             listed_trees.push((tree, folder, record));
         }
         // The same read the removal confirm draws its risks from, so a row and its confirm agree.
@@ -295,6 +344,18 @@ impl WorktreeStatusReader {
         // gone. Their rows stand with their recorded branch and nothing to count.
         for (folder, record) in records {
             let Some(record) = record else { continue };
+            if reserved.contains(&folder) {
+                continue;
+            }
+            // An unlisted path may belong to a new occupant or a different repository.
+            // Never present a zero-risk removal for an occupied path.
+            if crate::wsl::entry_kind(git, place, &record.folder)
+                .await
+                .map_err(WorktreeStatusReadError::Folder)?
+                .is_some()
+            {
+                continue;
+            }
             worktrees.push(WorktreeStatusRow {
                 path: path_text(&record.folder)?,
                 name: tree_name_of(&record.folder).map_err(WorktreeStatusReadError::Text)?,
@@ -370,13 +431,14 @@ fn read_rows(
     project_id: &ProjectId,
     session_id: Option<&SessionId>,
 ) -> Result<Option<StatusRows>, WorktreeStatusReadError> {
-    let Some((repo_mount_id, repository_root, place)) = connection
+    let Some((repo_mount_id, repository_root, place, common)) = connection
         .prepare_cached(SELECT_PROJECT_MOUNT_SQL.as_str())?
         .query_row([project_id.to_string()], |row| {
             Ok((
                 text_column(row, 0, |text| RepoMountId::new(&text))?,
                 PathBuf::from(row.get::<_, String>(1)?),
                 place_column(row, 2)?,
+                row.get::<_, Option<String>>(3)?.map(PathBuf::from),
             ))
         })
         .optional()?
@@ -408,6 +470,7 @@ fn read_rows(
                 },
                 branch_name: text_column(row, 8, GitRefName::new)?,
                 folder: PathBuf::from(row.get::<_, String>(9)?),
+                registration: optional_text_column(row, 10, TreeRegistration::parse)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -415,8 +478,10 @@ fn read_rows(
         counts_as_of: read_counts_as_of(connection, &repo_mount_id)?,
         repo_mount_id,
         repository_root,
+        common,
         place,
         records,
+        reserved: reserved_tree_roots(connection, repo_mount_id)?,
     }))
 }
 

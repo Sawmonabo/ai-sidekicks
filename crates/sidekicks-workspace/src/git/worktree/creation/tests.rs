@@ -18,6 +18,7 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use tempfile::TempDir;
 
+use super::ownership::MadeTree;
 use super::test_sources::{FixedNaming, NoSetupSteps, ScriptedLiveRuns, title_only_pattern};
 use super::undo::undo_unrecorded_tree;
 use super::{
@@ -77,8 +78,13 @@ impl CreationFixture {
         }
         connection
             .execute(
-                "UPDATE repo_mounts SET canonical_root = ?1 WHERE id = ?2",
-                params![repository.to_string_lossy(), mount_id],
+                "UPDATE repo_mounts SET canonical_root = ?1, \
+                 metadata = json_object('commonDir', ?2) WHERE id = ?3",
+                params![
+                    repository.to_string_lossy(),
+                    repository.join(".git").to_string_lossy(),
+                    mount_id
+                ],
             )
             .expect("the mount points at the repository");
         let reads = Arc::new(DatabaseReadPool::new(
@@ -418,13 +424,10 @@ async fn a_creation_a_stop_cut_off_is_settled_at_start_and_frees_its_branch(
     }
 }
 
-// A git ended between making the folder and writing its linking files leaves a tree with no `.git`
-// and its record locked, which `worktree remove` cannot find. Kills an undo that stops at that
-// refusal, leaving the folder and the record that keep the name taken.
-#[tokio::test]
-async fn an_undo_removes_a_tree_git_left_without_its_git_file() {
-    let fixture = CreationFixture::new().await;
-    let name = plan_for(&fixture, "fix").name_at(1);
+// Both undo paths start from a checkout Git made under this add's lock.
+async fn added_tree(fixture: &CreationFixture) -> MadeTree {
+    let name = plan_for(fixture, "fix").name_at(1);
+    let reason = mint_uuid_v7().to_string();
     git_in(
         &fixture.git,
         &fixture.repository,
@@ -432,23 +435,59 @@ async fn an_undo_removes_a_tree_git_left_without_its_git_file() {
             "worktree",
             "add",
             "--quiet",
+            "--lock",
+            "--reason",
+            &reason,
             "-b",
             &name.branch_name,
             &name.folder_path.to_string_lossy(),
         ],
     )
     .await;
-    let records = fixture.repository.join(".git").join("worktrees");
-    let record = std::fs::read_dir(&records)
-        .expect("the records are listed")
-        .next()
-        .expect("git recorded the tree")
-        .expect("the record is read")
-        .path();
-    std::fs::write(record.join("locked"), "initializing\n").expect("the record is locked");
+    let registration = super::disk::claim_added(
+        &fixture.git,
+        None,
+        &fixture.repository.join(".git"),
+        &name.folder_path,
+        &reason,
+        None,
+    )
+    .await
+    .expect("the completed add can be checked")
+    .expect("the tree and its record belong to this add");
+    let commit = crate::git::worktree::kept_copy::saved_state::read_tree_head_commit(
+        &fixture.git,
+        None,
+        &fixture.repository,
+    )
+    .await
+    .expect("the branch started at the repository's HEAD");
+    MadeTree {
+        claim: registration,
+        name,
+        base: crate::git::worktree::rows::CreationBase {
+            created_branch: true,
+            commit,
+        },
+        hook_output: None,
+    }
+}
+
+// A verified creation whose .git is then lost still has an identifiable checkout
+// and record. Only the lock of this add is released, before removing the pointer.
+#[tokio::test]
+async fn an_undo_removes_a_tree_git_left_without_its_git_file() {
+    let fixture = CreationFixture::new().await;
+    let tree = added_tree(&fixture).await;
+    let name = &tree.name;
+    let record = tree
+        .claim
+        .registration
+        .record_path(&fixture.repository.join(".git"))
+        .expect("the claimed record has a valid name");
     std::fs::remove_file(name.folder_path.join(".git")).expect("the tree's .git is removed");
 
-    let failures = undo_unrecorded_tree(&fixture.git, &fixture.mount, &name, true).await;
+    let failures = undo_unrecorded_tree(&fixture.git, &fixture.mount, &tree).await;
 
     assert!(failures.is_empty(), "{failures:?}");
     assert!(!name.folder_path.exists(), "the tree's folder is left");
@@ -461,17 +500,28 @@ async fn an_undo_removes_a_tree_git_left_without_its_git_file() {
     );
 }
 
-// An add that failed otherwise than on a taken branch or folder leaves the undo a folder at the
-// name that no record names, which `worktree remove` refuses as no tree. Kills an undo that deletes
-// such a folder, which no add of the creation made.
+// After the verified tree moved, undo must leave a new occupant with no Git record alone.
 #[tokio::test]
 async fn an_undo_leaves_a_folder_that_appeared_at_the_name_after_the_free_check() {
     let fixture = CreationFixture::new().await;
-    let name = plan_for(&fixture, "fix").name_at(1);
+    let tree = added_tree(&fixture).await;
+    let name = &tree.name;
+    let moved = name.folder_path.with_file_name("moved");
+    git_in(
+        &fixture.git,
+        &fixture.repository,
+        &[
+            "worktree",
+            "move",
+            &name.folder_path.to_string_lossy(),
+            &moved.to_string_lossy(),
+        ],
+    )
+    .await;
     std::fs::create_dir_all(&name.folder_path).expect("the folder appears at the name");
     std::fs::write(name.folder_path.join("notes.txt"), "kept").expect("its file is written");
 
-    let failures = undo_unrecorded_tree(&fixture.git, &fixture.mount, &name, false).await;
+    let failures = undo_unrecorded_tree(&fixture.git, &fixture.mount, &tree).await;
 
     assert_eq!(
         failures.len(),
