@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
@@ -17,7 +18,7 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::service::supervisor::CodexServiceDependencies;
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, CodexUnansweredCause};
 
 trait ServiceStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> ServiceStream for T {}
@@ -93,12 +94,25 @@ impl CodexServiceSocketSender {
 
     /// Sends `text`, the encoded message of `method`, as one text frame. Fails with
     /// `CodexError::RequestTooLarge`, nothing sent, past the service's limit, and with
-    /// `CodexError::Transport` when the socket did not take it.
-    pub(crate) async fn send_text(&mut self, method: &str, text: String) -> Result<(), CodexError> {
-        send_within_limit(&mut self.sink, self.sent_message_byte_limit, method, text).await
+    /// `CodexError::Transport` before it is queued. An interrupted flush may have
+    /// reached the service. Keep `queued` set until delivery is confirmed.
+    pub(crate) async fn send_text(
+        &mut self,
+        method: &str,
+        text: String,
+        queued: &AtomicBool,
+    ) -> Result<(), CodexError> {
+        send_within_limit(
+            &mut self.sink,
+            self.sent_message_byte_limit,
+            method,
+            text,
+            queued,
+        )
+        .await
     }
 
-    /// Closes the socket with the closing handshake; the receiving half reads the close. Fails
+    /// Sends a final close frame after the local reader stops. Fails
     /// with `CodexError::Transport` when the close could not be sent.
     pub(crate) async fn close(mut self) -> Result<(), CodexError> {
         self.sink.close().await.map_err(|error| {
@@ -226,6 +240,7 @@ async fn send_within_limit<Stream>(
     limit: usize,
     method: &str,
     text: String,
+    queued: &AtomicBool,
 ) -> Result<(), CodexError>
 where
     Stream: AsyncRead + AsyncWrite + Unpin,
@@ -237,14 +252,23 @@ where
             limit,
         });
     }
-    sink.send(Message::Text(text.into()))
+    sink.feed(Message::Text(text.into()))
         .await
         .map_err(|error| {
             transport_failure(
                 "the Codex service's WebSocket did not take a message",
                 error,
             )
-        })
+        })?;
+    queued.store(true, Ordering::Relaxed);
+    sink.flush().await.map_err(|error| CodexError::Unanswered {
+        method: method.to_owned(),
+        cause: CodexUnansweredCause::ConnectionClosed {
+            reason: error.to_string(),
+        },
+    })?;
+    queued.store(false, Ordering::Relaxed);
+    Ok(())
 }
 
 // The next message or the close; a ping is answered by tungstenite itself, and a raw frame never
@@ -340,9 +364,16 @@ mod tests {
             .expect("the upgrade succeeds");
         assert_eq!(limit, 8);
         let (mut sink, mut frames) = web_socket.split();
-        let refused = send_within_limit(&mut sink, limit, "turn/start", "123456789".to_owned())
-            .await
-            .expect_err("nine bytes are past the limit");
+        let queued = std::sync::atomic::AtomicBool::new(false);
+        let refused = send_within_limit(
+            &mut sink,
+            limit,
+            "turn/start",
+            "123456789".to_owned(),
+            &queued,
+        )
+        .await
+        .expect_err("nine bytes are past the limit");
         assert!(matches!(
             refused,
             CodexError::RequestTooLarge {
@@ -351,7 +382,7 @@ mod tests {
                 ..
             }
         ));
-        send_within_limit(&mut sink, limit, "turn/start", "abc".to_owned())
+        send_within_limit(&mut sink, limit, "turn/start", "abc".to_owned(), &queued)
             .await
             .expect("three bytes are within the limit");
         let CodexSocketEvent::Closed { reason } =

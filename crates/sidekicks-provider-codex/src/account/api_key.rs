@@ -70,18 +70,16 @@ pub(crate) async fn hand_resupplied_codex_key(
     join_all(services.iter().map(|service| async move {
         match &service.home().kind {
             CodexHomeKind::ApiKeyAccount(_) => {
-                if let Some(connection) = connection_once_back(service).await {
-                    settle_closed(log_in_with_api_key(&connection, api_key.clone()).await)?;
+                if let Some(connection) = connection_once_back(service).await? {
+                    log_in_with_api_key(&connection, api_key.clone()).await?;
                 }
             }
-            CodexHomeKind::Switching if connection_once_back(service).await.is_some() => {
-                settle_closed(
-                    service
-                        .dependencies()
-                        .switching
-                        .hand_resupplied_key(service, provider_account_id, api_key.clone())
-                        .await,
-                )?;
+            CodexHomeKind::Switching if connection_once_back(service).await?.is_some() => {
+                service
+                    .dependencies()
+                    .switching
+                    .hand_resupplied_key(service, provider_account_id, api_key.clone())
+                    .await?;
             }
             _ => {}
         }
@@ -94,24 +92,23 @@ pub(crate) async fn hand_resupplied_codex_key(
 
 // The connection of `service` once it is no longer on its way back up; `None` where it is then not
 // up, a service stopped or ended having no connection to hand anything on.
-async fn connection_once_back(service: &CodexService) -> Option<Arc<CodexAppServerConnection>> {
+async fn connection_once_back(
+    service: &CodexService,
+) -> Result<Option<Arc<CodexAppServerConnection>>, CodexError> {
     if service.is_coming_back() {
-        service.when_back().await;
+        tokio::time::timeout(service.dependencies().startup_timeout, service.when_back())
+            .await
+            .map_err(|error| CodexError::Transport {
+                detail: "The Codex service did not reconnect to receive the new key.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?;
     }
     if !service.is_serving() {
-        return None;
+        return Ok(None);
     }
-    // Fails only once the service is down again, which leaves it as stopped.
-    service.connection().ok()
-}
-
-// A hand's answer, where a connection that closed before the answer is no failure: the service's
-// restart reads the sealed key.
-fn settle_closed(handed: Result<(), CodexError>) -> Result<(), CodexError> {
-    match handed {
-        Err(error) if error.is_connection_closed() => Ok(()),
-        handed => handed,
-    }
+    // A connection lost during the handoff can return on the same process, still
+    // running with the earlier key. Only the login answer confirms delivery.
+    service.connection().map(Some)
 }
 
 #[cfg(test)]

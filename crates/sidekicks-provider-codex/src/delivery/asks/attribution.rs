@@ -34,7 +34,8 @@ pub(super) struct HeldCard<T> {
     pub(super) account: ProviderAccountId,
     /// Cancels a card that has not finished opening.
     pub(super) let_go: CancellationToken,
-    connection: Weak<CodexAppServerConnection>,
+    /// The original dial for a final refusal when the card cannot be raised.
+    pub(super) connection: Weak<CodexAppServerConnection>,
     run_id: RunId,
     key: String,
 }

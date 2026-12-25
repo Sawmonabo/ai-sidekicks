@@ -534,6 +534,8 @@ impl CodexAskHandOff {
             return refuse("Codex withdrew this approval.".to_owned());
         };
         let let_go = held.let_go.clone();
+        let connection = held.connection.clone();
+        let state = Arc::clone(&self.state);
         lock(&self.state)
             .held_approvals
             .entry(session_id)
@@ -603,6 +605,32 @@ impl CodexAskHandOff {
                         session_id,
                         error,
                     );
+                    // A rule-save error can arrive after Codex has received the answer.
+                    // Only the original dial can prove this exact delivery still needs one.
+                    if !let_go.is_cancelled()
+                        && let Some(connection) = connection.upgrade()
+                        && connection.holds_request(&request_id)
+                    {
+                        let refusal = CodexServerRequestAnswer::Refuse {
+                            reason: "The approval could not be shown.".to_owned(),
+                        };
+                        let sent = connection.answer_final_request(&request_id, &refusal).await;
+                        if let Err(error) = sent {
+                            report_owner_failure(
+                                Some(provider_account_id.clone()),
+                                CodexDeliveryPort::PermissionAsk,
+                                session_id,
+                                Box::new(error),
+                            );
+                        } else {
+                            remove_nested(
+                                &mut lock(&state).held_approvals,
+                                session_id,
+                                &request_id,
+                            );
+                            let_go.cancel();
+                        }
+                    }
                 }
                 // Withdrawal can win while the approval owner waits for rules or recovery.
                 if let_go.is_cancelled()

@@ -43,7 +43,6 @@ use crate::session::errors::CodexError;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
-use crate::thread::view::read_turn_id;
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
 pub(crate) mod record;
@@ -194,9 +193,9 @@ impl CodexRunStart {
 
     /// Starts one turn of `run_id` on the session `inbound` reaches and routes it to the run, on
     /// `binding_id`, after the fork onto any config the conversation still owes, waiting out every
-    /// turn the daemon is stopping, every wait and the request within `deadline`. A refusal Codex
-    /// answered leaves the session usable; any other failure may hide an accepted turn, so that
-    /// turn is interrupted and the session's conversation let go before the failure is answered.
+    /// turn the daemon is stopping, every wait and the request within `deadline`. An unsent or
+    /// refused start leaves the session usable. If a failure can hide an accepted turn, the daemon
+    /// interrupts it and releases the conversation before reporting that failure.
     /// Fails as [`Self::start_run`] does, with `session.message.tooLarge` when the input passes
     /// Codex's limit, and with `CodexError::TurnWithdrawn` once `withdrawn`, or the run's
     /// interrupt through [`Self::withdraw_turn_start`], withdrew the start: nothing is sent before
@@ -217,7 +216,7 @@ impl CodexRunStart {
                 run_id,
                 turn: CodexTurnKind::Message(turn),
                 binding_id,
-                withdrawn: Some(withdrawn),
+                withdrawn: Some(Arc::clone(&withdrawn)),
             };
             let session_id = inbound.session_id();
             let readings = self
@@ -244,15 +243,20 @@ impl CodexRunStart {
             });
             let replied = send
                 .connection
-                .request_within(TURN_START_METHOD, params, deadline.remaining())
-                .await
-                .and_then(|reply| read_turn_id(&reply, TURN_START_METHOD));
-            let outcome = CodexTurnStartOutcome::of_request(replied);
+                .request_turn_start(
+                    TURN_START_METHOD,
+                    params,
+                    deadline.remaining(),
+                    run_id,
+                    &withdrawn,
+                )
+                .await;
+            let outcome = CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD);
             let sent = !matches!(outcome, CodexTurnStartOutcome::NotStarted(_));
             let settled = self
                 .settle_turn(inbound, run_id, send.accepted, outcome)
                 .await;
-            // A lost answer can hide an accepted turn. Only a proven refusal permits a resend.
+            // Retain notes for a retry only if no turn could have started.
             if sent
                 && let Some(receipt) = receipt
                 && let Err(error) = receipt.await

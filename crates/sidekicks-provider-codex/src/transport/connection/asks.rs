@@ -4,17 +4,20 @@
 //! request id.
 
 use std::error::Error;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, MutexGuard};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_std::error_description::describe_error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use crate::account::token_refresh::CodexTokenRefreshAnswer;
 use crate::app_server_protocol::ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD;
@@ -25,11 +28,14 @@ use crate::server_requests::{
     is_codex_server_request_method,
 };
 use crate::session::errors::CodexError;
+use crate::session::state::CODEX_THREAD_FRAME_ROUTER_CONFIG;
+use crate::transport::connection::write::Outgoing;
 use crate::transport::connection::{
-    CodexAppServerConnection, CodexForgottenRequest, ConnectionShared, JSON_RPC_VERSION,
-    read_codex_object, read_member,
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexForgottenRequest, ConnectionShared,
+    ConnectionState, JSON_RPC_VERSION, read_codex_object, read_member,
 };
 use crate::transport::diagnostics::CodexTransportDiagnostic;
+use crate::transport::socket::CODEX_MAX_RECEIVED_MESSAGE_BYTES;
 
 /// Stands in for a responder failure that carries no words, as the refusal's reason.
 static RESPONDER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
@@ -38,8 +44,43 @@ static RESPONDER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL
             .expect("the fallback is non-blank and within the cap")
     });
 
+/// Bound concurrent callbacks by the pending-frame limit and the total retained
+/// request data by one maximum incoming message. The reader must never wait for
+/// a permit, since a later response on the same socket can unblock a callback.
+pub(super) struct RequestCapacity {
+    tasks: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+struct Reservation {
+    _task: OwnedSemaphorePermit,
+    _data: OwnedSemaphorePermit,
+}
+
+impl RequestCapacity {
+    /// A connection's budget for all its automatic and interactive answers.
+    pub(super) fn new() -> Self {
+        Self {
+            tasks: Arc::new(Semaphore::new(
+                CODEX_THREAD_FRAME_ROUTER_CONFIG.max_pending_hold_frames,
+            )),
+            bytes: Arc::new(Semaphore::new(CODEX_MAX_RECEIVED_MESSAGE_BYTES)),
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<Reservation> {
+        Some(Reservation {
+            _task: Arc::clone(&self.tasks).try_acquire_owned().ok()?,
+            _data: Arc::clone(&self.bytes)
+                .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+                .ok()?,
+        })
+    }
+}
+
 /// A routed ask reserved before handing it to the session.
 pub(super) struct HeldServerRequest {
+    _reservation: Arc<Reservation>,
     /// The service's id, echoed as sent.
     id: Arc<RawValue>,
     /// The routed method.
@@ -48,8 +89,18 @@ pub(super) struct HeldServerRequest {
     params: Box<RawValue>,
     /// True only after intake has attributed the ask to its run.
     ready: bool,
+    /// Cancels a pending write even if the service reuses the same wire id.
+    pub(super) withdrawn: CancellationToken,
+    /// True while an answer can still be flushed by either WebSocket half.
+    pub(super) flushing: bool,
     /// Present until a write succeeds or the ask is withdrawn.
     on_sent: Option<CodexAnswerSent>,
+}
+
+impl Drop for HeldServerRequest {
+    fn drop(&mut self) {
+        self.withdrawn.cancel();
+    }
 }
 
 // The members of a held ask's params that name its conversation and turn.
@@ -86,14 +137,14 @@ impl CodexAppServerConnection {
     /// Answers an ask held for the person with `answer`, in the asking method's own shape. Fails
     /// with `CodexError::Transport` when no ask is held under `request_id` or another answer to it
     /// is being sent, or when `answer` does not fit the ask (the ask stays held for one that
-    /// does), and as a send fails otherwise, the ask staying held for another answer.
+    /// does). A failure before delivery leaves the ask open. An uncertain write retires the socket.
     /// A substituted refusal closes the card and reports the undelivered answer.
     pub(crate) async fn answer_held_request(
         &self,
         request_id: &str,
         answer: &CodexServerRequestAnswer,
     ) -> Result<(), CodexError> {
-        let (id, method, result, on_sent) = {
+        let (id, method, result, on_sent, forgotten) = {
             let mut state = self.shared.lock_state();
             let answering = state.answering.contains(request_id);
             let held = state
@@ -118,6 +169,7 @@ impl CodexAppServerConnection {
                 held.method,
                 result,
                 held.on_sent.take(),
+                read_dropped_request(request_id.to_owned(), held),
             );
             state.answering.insert(request_id.to_owned());
             held
@@ -131,22 +183,31 @@ impl CodexAppServerConnection {
             .shared
             .send_answer(request_id, &id, method, result)
             .await?;
-        let held = self.shared.lock_state().held.remove(request_id);
-        if !delivered && let Some(held) = held {
-            self.shared
-                .events
-                .held_requests_dropped(vec![read_dropped_request(request_id.to_owned(), &held)]);
+        if !delivered {
+            self.shared.events.held_requests_dropped(vec![forgotten]);
         }
         if let Some(on_sent) = answering.on_sent.take() {
             on_sent(sent);
         }
         if !delivered {
-            return Err(CodexError::Transport {
-                detail: CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON.to_owned(),
-                cause: None,
-            });
+            return Err(CodexError::AnswerSubstituted);
         }
         Ok(())
+    }
+
+    /// Answers a request with nobody left to retry it. Retire this connection if a live
+    /// question cannot be answered, so the service never waits on a missing card.
+    pub(crate) async fn answer_final_request(
+        &self,
+        request_id: &str,
+        answer: &CodexServerRequestAnswer,
+    ) -> Result<(), CodexError> {
+        let result = self.answer_held_request(request_id, answer).await;
+        if result.is_err() && self.holds_request(request_id) {
+            self.shared
+                .handle_socket_closed("A final Codex answer could not be delivered.");
+        }
+        result
     }
 
     /// Whether the connection still holds this delivery, including during intake.
@@ -158,7 +219,12 @@ impl CodexAppServerConnection {
     pub(crate) fn forget_held_request(&self, key: &str) {
         let mut state = self.shared.lock_state();
         state.answering.remove(key);
-        state.held.remove(key);
+        let removed = state.held.remove(key);
+        if removed.as_ref().is_some_and(|held| held.flushing) {
+            self.shared.interrupt_flush(state);
+        } else {
+            drop(state);
+        }
     }
 
     /// Takes the turn's asks for immediate withdrawal by its frame handler.
@@ -180,6 +246,13 @@ impl CodexAppServerConnection {
 }
 
 impl ConnectionShared {
+    fn interrupt_flush(&self, state: MutexGuard<'_, ConnectionState>) {
+        self.fail_locked(
+            state,
+            "Codex withdrew a request while its answer was being sent.",
+        );
+    }
+
     // A resolution or a move off a thread retires each delivery before notifying its owner.
     fn withdraw_asks(
         &self,
@@ -198,6 +271,7 @@ impl ConnectionShared {
         matches: impl Fn(&RawValue, &AskConversation) -> bool,
     ) -> Vec<CodexForgottenRequest> {
         let mut state = self.lock_state();
+        let mut interrupted = false;
         let dropped: Vec<_> = state
             .held
             .extract_if(|_, held| {
@@ -206,52 +280,124 @@ impl ConnectionShared {
                         && matches(&held.id, &names)
                 })
             })
-            .map(|(request_id, held)| CodexForgottenRequest {
-                request_id,
-                ask_kind: held.method.classify_ask(&held.params),
-                thread_id: Some(thread_id.to_owned()),
+            .map(|(request_id, held)| {
+                interrupted |= held.flushing;
+                CodexForgottenRequest {
+                    request_id,
+                    ask_kind: held.method.classify_ask(&held.params),
+                    thread_id: Some(thread_id.to_owned()),
+                }
             })
             .collect();
         for ask in &dropped {
             state.answering.remove(&ask.request_id);
         }
+        if interrupted {
+            self.interrupt_flush(state);
+        }
         dropped
+    }
+
+    // Every request shares the same id space. A refresh may wait on a credential
+    // operation, so reserve its id synchronously before spawning any work.
+    pub(super) fn route_automatic(self: &Arc<Self>, id: Box<RawValue>, method: String) {
+        let Some(reservation) = self.requests.reserve(id.get().len()) else {
+            self.handle_socket_closed("Codex sent too many outstanding requests.");
+            return;
+        };
+        let known = is_codex_server_request_method(&method);
+        let method = if known {
+            method
+        } else {
+            "unknown request".to_owned()
+        };
+        let Some(key) = read_member::<JsonRpcId>(Some(&id)) else {
+            self.handle_socket_closed("A Codex request had an invalid id.");
+            return;
+        };
+        {
+            let mut state = self.lock_state();
+            if state.close_reason.is_some() || self.retired.is_cancelled() {
+                return;
+            }
+            if state.held.values().any(|held| same_json(&held.id, &id))
+                || !state.automatic.insert(key.clone())
+            {
+                self.fail_locked(state, "Codex reused a pending request id.");
+                return;
+            }
+        }
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let _reservation = reservation;
+            let answer = async {
+                if method == ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD
+                    && let Some(refresher) = &shared.token_refresher
+                {
+                    shared
+                        .answer_token_refresh(id, refresher.as_ref(), &key)
+                        .await
+                } else {
+                    shared
+                        .refuse_unrouted_request(id, &method, &key, known)
+                        .await
+                }
+            };
+            let sent = tokio::select! {
+                biased;
+                () = shared.retired.cancelled() => return,
+                sent = tokio::time::timeout(CODEX_REQUEST_TIMEOUT, answer) => sent,
+            };
+            match sent {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => shared.failed_automatic_answer(&method, error),
+                Err(_) => {
+                    shared.handle_socket_closed("The Codex request could not be answered in time.")
+                }
+            }
+        });
+    }
+
+    // With no caller left to retry an unsent answer the service would wait forever.
+    fn failed_automatic_answer(&self, method: &str, error: CodexError) {
+        self.handle_socket_closed("The daemon could not answer a Codex request.");
+        report_answer_write_failure(method, error);
     }
 
     // Answers a request outside the routed table `-32601`, known to the protocol or not: an error
     // cannot be read as consent, and silence would hang the turn.
-    pub(super) async fn refuse_unrouted_request(
-        self: Arc<Self>,
+    async fn refuse_unrouted_request(
+        &self,
         id: Box<RawValue>,
-        method: String,
-    ) {
+        method: &str,
+        key: &JsonRpcId,
+        is_in_protocol: bool,
+    ) -> Result<(), CodexError> {
         CodexTransportDiagnostic::UnhandledServerRequest {
-            is_in_protocol: is_codex_server_request_method(&method),
-            method: method.clone(),
+            is_in_protocol,
+            method: method.to_owned(),
         }
         .report();
         let unrouted_error = compose_unrouted_request_error();
-        let sent = match serde_json::to_string(&OutboundError {
+        let text = serde_json::to_string(&OutboundError {
             jsonrpc: JSON_RPC_VERSION,
             id: &id,
             error: &unrouted_error,
-        }) {
-            Ok(text) => self.send_text(&method, text, None).await,
-            Err(error) => Err(encoding_failure(error)),
-        };
-        if let Err(error) = sent {
-            report_answer_write_failure(&method, error);
-        }
+        })
+        .map_err(encoding_failure)?;
+        self.write_answer(method, text, Outgoing::Automatic(key))
+            .await
     }
 
     // Answers a token refresh with the tokens `refresher` answers, or the one fixed refusal. The
     // encoded answer holds a token, so it is written and never logged; a failed write is reported
     // by the method alone.
-    pub(super) async fn answer_token_refresh(
-        self: Arc<Self>,
+    async fn answer_token_refresh(
+        &self,
         id: Box<RawValue>,
-        refresher: Arc<dyn CodexTokenRefresher>,
-    ) {
+        refresher: &dyn CodexTokenRefresher,
+        key: &JsonRpcId,
+    ) -> Result<(), CodexError> {
         let encoded = match refresher.refresh_tokens().await {
             Some(tokens) => serde_json::to_string(&OutboundResult {
                 jsonrpc: JSON_RPC_VERSION,
@@ -264,16 +410,13 @@ impl ConnectionShared {
                 error: &compose_token_refresh_refusal(),
             }),
         };
-        let sent = match encoded {
-            Ok(text) => {
-                self.send_text(ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, text, None)
-                    .await
-            }
-            Err(error) => Err(encoding_failure(error)),
-        };
-        if let Err(error) = sent {
-            report_answer_write_failure(ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, error);
-        }
+        let text = encoded.map_err(encoding_failure)?;
+        self.write_answer(
+            ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD,
+            text,
+            Outgoing::Automatic(key),
+        )
+        .await
     }
 
     // Reserve the delivery before routing. A following withdrawal or turn end can now
@@ -292,18 +435,39 @@ impl ConnectionShared {
             params: params.clone(),
         };
         let id: Arc<RawValue> = Arc::from(id);
-        let replaced = {
+        let withdrawn = CancellationToken::new();
+        let (replaced, reservation) = {
             let mut state = self.lock_state();
-            if state.close_reason.is_some() {
+            if state.close_reason.is_some() || self.retired.is_cancelled() {
+                return Box::pin(std::future::ready(()));
+            }
+            let Some(wire_id) = read_member::<JsonRpcId>(Some(&id)) else {
+                self.fail_locked(state, "A Codex request had an invalid id.");
+                return Box::pin(std::future::ready(()));
+            };
+            if state.automatic.contains(&wire_id) {
+                self.fail_locked(state, "Codex reused a pending request id.");
                 return Box::pin(std::future::ready(()));
             }
             // A resume can replay the exact same pending ask on this socket. Its existing
             // card owns the answer. A different ask reusing the id retires that delivery.
             let previous = state.held.iter().find(|(_, held)| same_json(&held.id, &id));
-            let replaced = if let Some((prior, held)) = previous {
+            if let Some((_, held)) = previous {
                 if held.method == method && same_json(&held.params, &params) {
                     return Box::pin(std::future::ready(()));
                 }
+                if held.flushing {
+                    self.interrupt_flush(state);
+                    return Box::pin(std::future::ready(()));
+                }
+            }
+            let bytes = id.get().len() + params.get().len();
+            let Some(reservation) = self.requests.reserve(bytes) else {
+                self.fail_locked(state, "Codex sent too many outstanding requests.");
+                return Box::pin(std::future::ready(()));
+            };
+            let reservation = Arc::new(reservation);
+            let replaced = if let Some((prior, _)) = previous {
                 let prior = prior.clone();
                 state.answering.remove(&prior);
                 state
@@ -316,14 +480,17 @@ impl ConnectionShared {
             state.held.insert(
                 key.clone(),
                 HeldServerRequest {
+                    _reservation: Arc::clone(&reservation),
                     id: Arc::clone(&id),
                     method,
                     params,
                     ready: false,
+                    withdrawn: withdrawn.clone(),
+                    flushing: false,
                     on_sent: None,
                 },
             );
-            replaced
+            (replaced, reservation)
         };
         if let Some(replaced) = replaced {
             self.events.held_requests_dropped(vec![replaced]);
@@ -332,7 +499,16 @@ impl ConnectionShared {
             .responder
             .as_ref()
             .map(|responder| responder.answer(request));
-        Box::pin(Arc::clone(self).answer_routed_request(key, id, method, decision))
+        let shared = Arc::clone(self);
+        Box::pin(async move {
+            let _reservation = reservation;
+            tokio::select! {
+                biased;
+                () = shared.retired.cancelled() => {}
+                () = withdrawn.cancelled() => {}
+                () = shared.answer_routed_request(key, id, method, decision) => {}
+            }
+        })
     }
 
     // A resolution belongs only to this connection and conversation. Compare JSON values
@@ -354,7 +530,7 @@ impl ConnectionShared {
 
     // A delayed decision cannot revive a question Codex has already resolved.
     async fn answer_routed_request(
-        self: Arc<Self>,
+        &self,
         key: String,
         id: Arc<RawValue>,
         method: CodexRoutedMethod,
@@ -402,15 +578,16 @@ impl ConnectionShared {
                 Err(error) => refuse_undecided(method, Box::new(error)),
             },
         };
-        let written = self.send_answer(&key, &id, method, result).await;
-        self.lock_state().held.remove(&key);
-        match written {
+        match self.send_answer(&key, &id, method, result).await {
             Ok((sent, _)) => {
                 if let Some(on_sent) = observer {
                     on_sent(sent);
                 }
             }
-            Err(error) => report_answer_write_failure(method.method(), error),
+            Err(error) if self.lock_state().held.contains_key(&key) => {
+                self.failed_automatic_answer(method.method(), error);
+            }
+            Err(_) => {} // Already withdrawn or disconnected.
         }
     }
 
@@ -427,7 +604,8 @@ impl ConnectionShared {
         let text = encode_answer(id, &result)?;
         let limit = self.sent_message_byte_limit;
         if text.len() <= limit {
-            self.send_text(method.method(), text, Some(key)).await?;
+            self.write_answer(method.method(), text, Outgoing::Held(key))
+                .await?;
             return Ok((result, true));
         }
         report_oversized_answer(method, text.len(), limit);
@@ -440,7 +618,8 @@ impl ConnectionShared {
                 cause: None,
             });
         }
-        self.send_text(method.method(), text, Some(key)).await?;
+        self.write_answer(method.method(), text, Outgoing::Held(key))
+            .await?;
         Ok((refusal, false))
     }
 }

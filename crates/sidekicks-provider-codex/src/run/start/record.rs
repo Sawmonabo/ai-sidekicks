@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -44,6 +45,7 @@ use crate::thread::settings::{
     CodexTurnStartParams, choose_codex_mode_effort, compose_codex_collaboration_mode,
     compose_codex_relay_environments,
 };
+use crate::thread::view::read_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
@@ -611,13 +613,19 @@ pub(crate) fn add_run_turn(
 }
 
 impl CodexTurnStartOutcome {
-    /// The outcome of a request whose reply names the turn, or that failed with `error`: a refusal
-    /// Codex answered and a request too large to send prove no turn started.
-    pub(crate) fn of_request(turn_id: Result<String, CodexError>) -> Self {
-        match turn_id {
-            Ok(turn_id) => Self::Started { turn_id },
+    /// A request that did not reach the socket or received an explicit refusal did
+    /// not start the turn. A malformed success could still be a running turn.
+    pub(crate) fn of_request(reply: Result<Box<RawValue>, CodexError>, method: &str) -> Self {
+        match reply {
+            Ok(reply) => match read_turn_id(&reply, method) {
+                Ok(turn_id) => Self::Started { turn_id },
+                Err(error) => Self::Unclear(error),
+            },
             Err(
-                error @ (CodexError::ProviderRequest { .. } | CodexError::RequestTooLarge { .. }),
+                error @ (CodexError::ProviderRequest { .. }
+                | CodexError::TurnWithdrawn { .. }
+                | CodexError::RequestTooLarge { .. }
+                | CodexError::Transport { .. }),
             ) => Self::NotStarted(error),
             Err(error) => Self::Unclear(error),
         }

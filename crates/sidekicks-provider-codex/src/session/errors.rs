@@ -30,6 +30,7 @@ use sidekicks_provider::port::run_host::DaemonTurnHeld;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::THREAD_FORK_METHOD;
 use crate::config_read::CodexConfigFileError;
+use crate::server_requests::CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON;
 
 /// The fork's boundary member, the turn the fork keeps up to.
 const REWIND_BOUNDARY_FIELD: &str = "lastTurnId";
@@ -200,6 +201,9 @@ pub(crate) enum CodexError {
     /// so the layer Codex reports for that file cannot be matched to it.
     #[error(transparent)]
     ConfigUnreadable(CodexConfigFileError),
+    /// The request is settled. The service received a refusal in place of the answer.
+    #[error("{CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON}")]
+    AnswerSubstituted,
     /// The driver's configuration lacks the shape the driver needs: a wiring defect.
     #[error("the Codex driver's {field} configuration is unusable: {detail}")]
     DriverConfig {
@@ -511,6 +515,13 @@ impl From<CodexError> for DriverError {
             CodexError::ConfigUnreadable(_) => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "Codex's configuration folder cannot be read",
+                RefusalCode::ProviderUnavailable,
+                None,
+                error,
+            )),
+            CodexError::AnswerSubstituted => Self::from(provider_failure_refusal(
+                &DESCRIPTOR.provider_id(),
+                "The answer was too large, so Codex received a refusal",
                 RefusalCode::ProviderUnavailable,
                 None,
                 error,

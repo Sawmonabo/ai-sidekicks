@@ -326,7 +326,7 @@ async fn a_closed_tool_server_form_is_answered_with_its_action_alone(
 #[tokio::test]
 async fn an_answer_past_the_limit_is_refused_and_a_refusal_past_it_sends_nothing() {
     let responder = TestResponder::AcceptElicitation("x".repeat(400));
-    let (_connection, mut service, _events) = connect(300, Some(Arc::new(responder)));
+    let (connection, mut service, events) = connect(300, Some(Arc::new(responder)));
     let method = "mcpServer/elicitation/request";
 
     let params = json!({"_meta":{"codex_approval_kind":"mcp_tool_call"}});
@@ -343,8 +343,15 @@ async fn an_answer_past_the_limit_is_refused_and_a_refusal_past_it_sends_nothing
 
     let long_id = "i".repeat(300);
     service.send(&json!({ "jsonrpc": "2.0", "id": long_id, "method": method, "params": params }));
-    service.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "currentTime/read" }));
-    assert_eq!(service.next_sent().await["id"], json!(2));
+    connection.shared.retired.cancelled().await;
+    assert!(
+        connection.is_closed(),
+        "Codex cannot be left waiting for that refusal"
+    );
+    assert_eq!(
+        events.dropped.lock().expect("the drop was recorded").len(),
+        1
+    );
     assert!(service.sent.try_recv().is_err(), "nothing else was sent");
 }
 

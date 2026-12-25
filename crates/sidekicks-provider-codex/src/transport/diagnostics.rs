@@ -27,6 +27,8 @@ pub(crate) enum CodexUnparsableMessageReason {
     NotJson,
     /// The JSON is not an object.
     NotAnObject,
+    /// A malformed method or an ambiguous or absent response body.
+    InvalidEnvelope,
     /// A response that names no request id.
     ResponseWithoutId,
 }
@@ -109,7 +111,7 @@ pub(crate) enum CodexTransportDiagnostic {
     /// A response naming a request id nothing waits on.
     UnknownResponseId {
         /// The id it named.
-        response_id: String,
+        response_id: u64,
     },
     /// A request from the service that nothing handles, answered `-32601`.
     UnhandledServerRequest {
@@ -180,13 +182,6 @@ pub(crate) enum CodexTransportDiagnostic {
     /// The answer to an ask could not be sent; the service may wait on it still.
     ServerRequestAnswerWriteFailed {
         /// The ask's method.
-        method: String,
-        /// The write's failure.
-        error: DiagnosticCause,
-    },
-    /// A notification to the service could not be sent.
-    NotificationWriteFailed {
-        /// The notification's method.
         method: String,
         /// The write's failure.
         error: DiagnosticCause,
@@ -392,7 +387,7 @@ impl CodexTransportDiagnostic {
                 "a message from the Codex service is no JSON-RPC message"
             ),
             Self::UnknownResponseId { response_id } => tracing::warn!(
-                response_id = response_id.as_str(),
+                response_id,
                 "a Codex response named a request nothing waits on"
             ),
             Self::UnhandledServerRequest {
@@ -455,11 +450,6 @@ impl CodexTransportDiagnostic {
                 method = method.as_str(),
                 error = &**error as &(dyn Error + 'static),
                 "the answer to a Codex ask could not be sent"
-            ),
-            Self::NotificationWriteFailed { method, error } => tracing::warn!(
-                method = method.as_str(),
-                error = &**error as &(dyn Error + 'static),
-                "a notification to the Codex service could not be sent"
             ),
             Self::ServiceConnectionDropped {
                 provider_account_id,

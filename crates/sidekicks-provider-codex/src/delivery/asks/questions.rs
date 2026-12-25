@@ -191,6 +191,7 @@ impl CodexAskHandOff {
             return refuse("Codex withdrew this question.".to_owned());
         };
         let let_go = question.let_go.clone();
+        let connection = question.connection.clone();
         let replaced = {
             let mut state = lock(&self.state);
             let pending = state.pending_questions.entry(session_id).or_default();
@@ -225,7 +226,7 @@ impl CodexAskHandOff {
             is_tool_server_form: request.method == CodexRoutedMethod::ElicitationRequest,
         };
         let request_id = question.request_id.clone();
-        let (state, service) = (Arc::clone(&self.state), Arc::clone(&record.service));
+        let state = Arc::clone(&self.state);
         let tasks = self.dependencies.tasks.clone();
         // Asked while the run waits on something else, the question waits on the card for the
         // run; let go meanwhile, it is withdrawn.
@@ -255,17 +256,15 @@ impl CodexAskHandOff {
                 );
                 // Withdrawn from the card by its take, so the agent is answered refused rather
                 // than left waiting on a request no card holds.
-                if is_still_held {
+                if is_still_held
+                    && let Some(connection) = connection.upgrade()
+                    && connection.holds_request(&request_id)
+                {
                     let refusal = CodexServerRequestAnswer::Refuse {
                         reason: QUESTION_UNSHOWN_REASON.to_owned(),
                     };
-                    let refused = match service.connection() {
-                        Ok(connection) => {
-                            connection.answer_held_request(&request_id, &refusal).await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = refused {
+                    if let Err(error) = connection.answer_final_request(&request_id, &refusal).await
+                    {
                         report_owner_failure(
                             Some(provider_account_id),
                             CodexDeliveryPort::Question,

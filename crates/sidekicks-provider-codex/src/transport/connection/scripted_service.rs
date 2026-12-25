@@ -2,6 +2,7 @@
 //! read back as JSON, and what the service sends written in.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -125,6 +126,7 @@ impl ServiceMessageWriter for ScriptedWriter {
         &'call mut self,
         _method: &'call str,
         text: String,
+        _queued: &'call AtomicBool,
     ) -> BoxFuture<'call, Result<(), CodexError>> {
         Box::pin(async move {
             self.sent.send(text).map_err(|error| CodexError::Transport {

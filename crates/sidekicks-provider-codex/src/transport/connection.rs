@@ -3,17 +3,18 @@
 //! handed up, and a close that leaves no request waiting.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use serde::de::{DeserializeOwned, IgnoredAny};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
-use sidekicks_ipc::redaction::scrub_credentials;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::port::raw_provider_messages::{
     RawProviderMessages, record_raw_provider_message,
@@ -24,29 +25,32 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
-use crate::app_server_protocol::{
-    ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
-    SERVER_REQUEST_RESOLVED_METHOD,
-};
+use crate::app_server_protocol::{INITIALIZE_METHOD, INITIALIZED_METHOD};
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
-use crate::server_requests::{
-    CodexAskKind, CodexRoutedMethod, CodexServerRequestResponder, CodexTokenRefresher,
-};
+use crate::server_requests::{CodexAskKind, CodexServerRequestResponder, CodexTokenRefresher};
 use crate::session::errors::{CodexError, CodexUnansweredCause};
-use crate::transport::connection::asks::{HeldServerRequest, read_dropped_request};
-use crate::transport::diagnostics::{CodexTransportDiagnostic, CodexUnparsableMessageReason};
+use crate::transport::connection::asks::{
+    HeldServerRequest, RequestCapacity, read_dropped_request,
+};
+use crate::transport::connection::write::Outgoing;
 use crate::transport::socket::{
     CodexServiceSocketReceiver, CodexServiceSocketSender, CodexSocketEvent,
 };
 
 mod asks;
+mod receive;
 #[cfg(test)]
 pub(crate) mod scripted_service;
+mod write;
 
 /// How long a request waits for its answer before it fails with `CodexError::Unanswered`.
 pub(crate) const CODEX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+// A nonresponsive peer must not hold up stopping its service.
+const CLOSE_BOUND: Duration = Duration::from_secs(2);
 
 /// The JSON-RPC version every message names.
 const JSON_RPC_VERSION: &str = "2.0";
@@ -97,6 +101,10 @@ pub(crate) struct CodexAppServerConnection {
 
 /// What a connection, its reader and its answer tasks share.
 struct ConnectionShared {
+    /// Stops writes and privileged calls immediately while the halves still restrict descendants.
+    retired: CancellationToken,
+    /// Pending server requests and the tasks that answer them share one bound.
+    requests: RequestCapacity,
     /// The pending requests, the held asks and whether the connection closed.
     state: Mutex<ConnectionState>,
     /// The socket's sending half; `None` once closed.
@@ -115,10 +123,14 @@ struct ConnectionShared {
 struct ConnectionState {
     /// The id the next request takes.
     next_request_id: u64,
+    /// Last request taken by the writer, in actual send order.
+    written: u64,
     /// Each request waiting for its answer, by its id.
     pending: HashMap<u64, PendingRequest>,
     /// Every routed ask, reserved before intake under an opaque per-delivery key.
     held: HashMap<String, HeldServerRequest>,
+    /// Refreshes and unsupported requests share the same wire ids as routed asks.
+    automatic: HashSet<JsonRpcId>,
     /// Held asks whose answer is being sent, so a second answer cannot send another.
     answering: HashSet<String>,
     /// How the connection closed; `None` while it is open.
@@ -130,10 +142,10 @@ struct ConnectionState {
 }
 
 /// A request waiting for its answer: where the answer goes, and when the request was sent, `None`
-/// until its write is done or is cut at its deadline.
+/// until the socket has queued the request.
 struct PendingRequest {
     answer_sender: oneshot::Sender<RequestAnswer>,
-    sent_at: Option<Instant>,
+    sent_at: Option<(u64, Instant)>,
     on_answered: Option<CodexAnswerHook>,
 }
 
@@ -141,32 +153,12 @@ struct PendingRequest {
 /// which the request names its method beside.
 type RequestAnswer = Result<Box<RawValue>, ErrorAnswer>;
 
-/// The members of an error answer the request reports; `0` and empty when it sent none usable,
-/// the `reason` its `data` names as text, when it names one, and the `data` itself.
+/// An error answer and the reason its data names, if present.
 struct ErrorAnswer {
     code: i64,
     message: String,
     reason: Option<String>,
     data: Option<Box<Value>>,
-}
-
-// The members of a frame the connection reads, each kept raw so one unreadable member never
-// drops the frame; absent and `null` both read as `None`.
-#[derive(Deserialize)]
-struct InboundFrame {
-    id: Option<Box<RawValue>>,
-    method: Option<Box<RawValue>>,
-    params: Option<Box<RawValue>>,
-    result: Option<Box<RawValue>>,
-    error: Option<Box<RawValue>>,
-}
-
-// The members of an error answer the connection reads.
-#[derive(Deserialize)]
-struct InboundError {
-    code: Option<Box<RawValue>>,
-    message: Option<Box<RawValue>>,
-    data: Option<Box<RawValue>>,
 }
 
 #[derive(Serialize)]
@@ -223,6 +215,7 @@ trait ServiceMessageWriter: Send {
         &'call mut self,
         method: &'call str,
         text: String,
+        queued: &'call AtomicBool,
     ) -> BoxFuture<'call, Result<(), CodexError>>;
 
     /// Closes the socket with the closing handshake.
@@ -259,10 +252,25 @@ pub(crate) async fn open_codex_connection(
             "optOutNotificationMethods": CODEX_OPT_OUT_NOTIFICATION_METHODS.as_slice(),
         },
     });
+    let deadline = Instant::now() + handshake_timeout;
     let reply = connection
         .request_within(INITIALIZE_METHOD, &initialize, handshake_timeout)
         .await?;
-    connection.notify_initialized().await;
+    let text = json!({
+        "jsonrpc": JSON_RPC_VERSION,
+        "method": INITIALIZED_METHOD,
+        "params": {},
+    });
+    connection
+        .shared
+        .send_text(
+            INITIALIZED_METHOD,
+            text.to_string(),
+            Outgoing::Notification,
+            deadline,
+            handshake_timeout,
+        )
+        .await?;
     Ok((connection, reply))
 }
 
@@ -274,10 +282,14 @@ impl CodexAppServerConnection {
         handlers: CodexConnectionHandlers,
     ) -> Self {
         let shared = Arc::new(ConnectionShared {
+            retired: CancellationToken::new(),
+            requests: RequestCapacity::new(),
             state: Mutex::new(ConnectionState {
                 next_request_id: 1,
+                written: 0,
                 pending: HashMap::new(),
                 held: HashMap::new(),
+                automatic: HashSet::new(),
                 answering: HashSet::new(),
                 close_reason: None,
                 is_awaiting_answer: false,
@@ -293,15 +305,21 @@ impl CodexAppServerConnection {
         let raw_messages = handlers.raw_messages;
         let reader = tokio::spawn(async move {
             loop {
-                match reader.receive().await {
+                let received = tokio::select! {
+                    biased;
+                    () = reader_shared.retired.cancelled() => return,
+                    result = reader.receive() => result,
+                };
+                match received {
                     Ok(CodexSocketEvent::Message(bytes)) => {
+                        let written = reader_shared.lock_state().written;
                         record_raw_provider_message(
                             &raw_messages,
                             || DESCRIPTOR.provider_id(),
                             &bytes,
                         )
                         .await;
-                        reader_shared.receive(&bytes);
+                        reader_shared.receive(&bytes, written);
                     }
                     Ok(CodexSocketEvent::Closed { reason }) => {
                         reader_shared.handle_socket_closed(&reason);
@@ -328,7 +346,7 @@ impl CodexAppServerConnection {
             .await
     }
 
-    /// Sends a request and answers its `result` (`null` when the answer carried none), its write
+    /// Sends a request and answers its explicit `result`, its write
     /// and its answer together waiting at most `timeout`. Fails with `CodexError::ProviderRequest`
     /// when the service answered with an error, `CodexError::RequestTooLarge`, nothing sent, past
     /// the largest message the service takes, `CodexError::Transport` when the connection was
@@ -341,7 +359,23 @@ impl CodexAppServerConnection {
         params: &Params,
         timeout: Duration,
     ) -> Result<Box<RawValue>, CodexError> {
-        self.request_hooked(method, params, timeout, None).await
+        self.request_hooked(method, params, timeout, None, None)
+            .await
+    }
+
+    /// Sends a turn or review start as [`Self::request_within`] does. If a stop
+    /// wins before the writer queues it, returns [`CodexError::TurnWithdrawn`].
+    /// Once queued, the run needs the answer to interrupt the actual turn.
+    pub(crate) async fn request_turn_start<Params: Serialize + Sync>(
+        &self,
+        method: &str,
+        params: &Params,
+        timeout: Duration,
+        run_id: RunId,
+        withdrawn: &AtomicBool,
+    ) -> Result<Box<RawValue>, CodexError> {
+        self.request_hooked(method, params, timeout, None, Some((run_id, withdrawn)))
+            .await
     }
 
     /// Sends a request as [`Self::request`] does, `on_answered` run on the reader at its answer's
@@ -352,8 +386,14 @@ impl CodexAppServerConnection {
         params: &Params,
         on_answered: CodexAnswerHook,
     ) -> Result<Box<RawValue>, CodexError> {
-        self.request_hooked(method, params, CODEX_REQUEST_TIMEOUT, Some(on_answered))
-            .await
+        self.request_hooked(
+            method,
+            params,
+            CODEX_REQUEST_TIMEOUT,
+            Some(on_answered),
+            None,
+        )
+        .await
     }
 
     /// Whether the connection has closed, by either end.
@@ -366,11 +406,19 @@ impl CodexAppServerConnection {
     /// could not be sent; the connection is closed either way.
     pub(crate) async fn close(&self) -> Result<(), CodexError> {
         self.shared.mark_closed("the daemon closed the connection");
-        let writer = self.shared.writer.lock().await.take();
-        match writer {
-            Some(writer) => writer.close().await,
-            None => Ok(()),
-        }
+        self.reader.abort();
+        let close = async {
+            match self.shared.writer.lock().await.take() {
+                Some(writer) => writer.close().await,
+                None => Ok(()),
+            }
+        };
+        tokio::time::timeout(CLOSE_BOUND, close)
+            .await
+            .map_err(|error| CodexError::Transport {
+                detail: "The Codex service connection did not close in time.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?
     }
 
     async fn request_hooked<Params: Serialize + Sync>(
@@ -379,8 +427,10 @@ impl CodexAppServerConnection {
         params: &Params,
         timeout: Duration,
         on_answered: Option<CodexAnswerHook>,
+        turn: Option<(RunId, &AtomicBool)>,
     ) -> Result<Box<RawValue>, CodexError> {
-        let (answer_sender, answer) = oneshot::channel();
+        let deadline = Instant::now() + timeout;
+        let (answer_sender, mut answer) = oneshot::channel();
         let slot = self
             .shared
             .reserve_request(method, answer_sender, on_answered)?;
@@ -394,31 +444,43 @@ impl CodexAppServerConnection {
             detail: format!("The \"{method}\" request could not be encoded."),
             cause: Some(Box::new(error)),
         })?;
-        let write_began = Instant::now();
-        let deadline = write_began + timeout;
-        // A service that stops reading holds the write, and every request behind it, past any
-        // answer's wait; a write cut at the deadline may have reached it in part or whole, and is
-        // noted as an unanswered request sent when its write began, so the silence watch counts
-        // the stall and restarts a service that stalled.
-        tokio::time::timeout_at(deadline, self.shared.send_text(method, text, None))
-            .await
-            .map_err(|_elapsed| {
-                slot.note_sent(write_began);
-                self.shared.note_request_timed_out();
-                CodexError::Unanswered {
-                    method: method.to_owned(),
-                    cause: CodexUnansweredCause::Deadline { timeout },
+        let request = Outgoing::Request {
+            id: slot.request_id,
+            turn,
+        };
+        let sent = self
+            .shared
+            .send_text(method, text, request, deadline, timeout)
+            .await;
+        // The reader takes the slot only after decoding the answer, before applying its
+        // ordered effects. A deadline or interrupted flush must not overtake that commit.
+        let reply = match sent {
+            Err(error) if !matches!(error, CodexError::Unanswered { .. }) || slot.withdraw() => {
+                return Err(error);
+            }
+            Err(error) => match answer.await {
+                Ok(reply) => Ok(reply),
+                Err(_) => return Err(error),
+            },
+            Ok(()) => match tokio::time::timeout_at(deadline, &mut answer).await {
+                Ok(reply) => reply,
+                Err(_) if self.shared.withdraw_timed_out(slot.request_id) => {
+                    return Err(CodexError::Unanswered {
+                        method: method.to_owned(),
+                        cause: CodexUnansweredCause::Deadline { timeout },
+                    });
                 }
-            })??;
-        slot.note_sent(Instant::now());
-        let outcome = match tokio::time::timeout_at(deadline, answer).await {
-            Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(ErrorAnswer {
+                Err(_) => answer.await,
+            },
+        };
+        match reply {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(ErrorAnswer {
                 code,
                 message,
                 reason,
                 data,
-            }))) => {
+            })) => {
                 let refusal = CodexError::ProviderRequest {
                     method: method.to_owned(),
                     code,
@@ -434,42 +496,12 @@ impl CodexAppServerConnection {
                 Err(refusal)
             }
             // The close dropped every waiting request's sender.
-            Ok(Err(_closed)) => Err(CodexError::Unanswered {
+            Err(_closed) => Err(CodexError::Unanswered {
                 method: method.to_owned(),
                 cause: CodexUnansweredCause::ConnectionClosed {
                     reason: self.shared.close_reason(),
                 },
             }),
-            Err(_elapsed) => {
-                self.shared.note_request_timed_out();
-                Err(CodexError::Unanswered {
-                    method: method.to_owned(),
-                    cause: CodexUnansweredCause::Deadline { timeout },
-                })
-            }
-        };
-        drop(slot);
-        outcome
-    }
-
-    // Sends `initialized`; a failure is reported, not returned, since the handshake answered and
-    // the next request's failure is the one a caller acts on.
-    async fn notify_initialized(&self) {
-        let text = json!({
-            "jsonrpc": JSON_RPC_VERSION,
-            "method": INITIALIZED_METHOD,
-            "params": {},
-        });
-        if let Err(error) = self
-            .shared
-            .send_text(INITIALIZED_METHOD, text.to_string(), None)
-            .await
-        {
-            CodexTransportDiagnostic::NotificationWriteFailed {
-                method: INITIALIZED_METHOD.to_owned(),
-                error: Box::new(error),
-            }
-            .report();
         }
     }
 }
@@ -532,18 +564,19 @@ pub(crate) fn read_codex_given_text(member: &RawValue) -> Option<String> {
 }
 
 impl PendingRequestSlot<'_> {
-    // Marks the request sent at `sent_at`, which the silence of an unanswered connection counts
-    // from: when its write ended, or when a write cut at its deadline began.
-    fn note_sent(&self, sent_at: Instant) {
-        if let Some(pending) = self.shared.lock_state().pending.get_mut(&self.request_id) {
-            pending.sent_at = Some(sent_at);
-        }
+    // A reply already accepted by the reader owns its ordered callback.
+    fn withdraw(&self) -> bool {
+        self.shared
+            .lock_state()
+            .pending
+            .remove(&self.request_id)
+            .is_some()
     }
 }
 
 impl Drop for PendingRequestSlot<'_> {
     fn drop(&mut self) {
-        self.shared.lock_state().pending.remove(&self.request_id);
+        self.withdraw();
     }
 }
 
@@ -592,50 +625,31 @@ impl ConnectionShared {
         })
     }
 
-    async fn send_text(
-        &self,
-        method: &str,
-        text: String,
-        ask: Option<&str>,
-    ) -> Result<(), CodexError> {
-        let mut writer = self.writer.lock().await;
-        if ask.is_some_and(|key| !self.lock_state().held.contains_key(key)) {
-            return Err(CodexError::Transport {
-                detail: "Codex withdrew the request before the answer was sent.".to_owned(),
-                cause: None,
-            });
-        }
-        let Some(writer) = writer.as_mut() else {
-            return Err(CodexError::Transport {
-                detail: format!(
-                    "Cannot send \"{method}\": the Codex service connection is closed: {}",
-                    self.close_reason()
-                ),
-                cause: None,
-            });
-        };
-        writer.send_text(method, text).await
-    }
-
     // Marks the connection closed with `reason`: every waiting request's sender is dropped, which
-    // fails it with a transport error, and every held ask is reported let go of. Answers whether
+    // leaves sent requests unanswered, and every held ask is reported let go of. Answers whether
     // this call closed it.
     fn mark_closed(&self, reason: &str) -> bool {
-        let (pending, dropped) = {
-            let mut state = self.lock_state();
-            if state.close_reason.is_some() {
-                return false;
-            }
-            state.close_reason = Some(reason.to_owned());
-            state.answering.clear();
-            let dropped: Vec<CodexForgottenRequest> = state
-                .held
-                .drain()
-                .map(|(request_id, held)| read_dropped_request(request_id, &held))
-                .collect();
-            (std::mem::take(&mut state.pending), dropped)
-        };
+        self.close_locked(self.lock_state(), reason)
+    }
+
+    // No new write or intake can pass the transition. Wake waiters only after
+    // releasing the state lock, since their callbacks can use this connection.
+    fn close_locked(&self, mut state: MutexGuard<'_, ConnectionState>, reason: &str) -> bool {
+        if state.close_reason.is_some() {
+            return false;
+        }
+        state.close_reason = Some(reason.to_owned());
+        state.answering.clear();
+        state.automatic.clear();
+        let pending = std::mem::take(&mut state.pending);
+        let held = std::mem::take(&mut state.held);
+        drop(state);
+        self.retired.cancel();
         drop(pending);
+        let dropped: Vec<_> = held
+            .into_iter()
+            .map(|(request_id, held)| read_dropped_request(request_id, &held))
+            .collect();
         if !dropped.is_empty() {
             self.events.held_requests_dropped(dropped);
         }
@@ -645,15 +659,18 @@ impl ConnectionShared {
     // A request went unanswered: reported on an open connection, once until the service next
     // sends anything, with the time since the oldest request still unanswered was sent or the
     // service last sent a frame, whichever came later.
-    fn note_request_timed_out(&self) {
+    fn withdraw_timed_out(&self, request_id: u64) -> bool {
         let mut state = self.lock_state();
+        if !state.pending.contains_key(&request_id) {
+            return false;
+        }
         if state.close_reason.is_none() && !state.is_awaiting_answer {
             state.is_awaiting_answer = true;
             let last_frame_at = state.last_frame_at;
             let silent_for = state
                 .pending
                 .values()
-                .filter_map(|pending| pending.sent_at)
+                .filter_map(|pending| pending.sent_at.map(|(_, at)| at))
                 .min()
                 .map_or_default(|oldest_sent_at| {
                     let silent_since = last_frame_at.map_or(oldest_sent_at, |last_frame_at| {
@@ -663,127 +680,18 @@ impl ConnectionShared {
                 });
             self.events.request_timed_out(silent_for);
         }
+        state.pending.remove(&request_id);
+        true
     }
 
     // The socket closed: a close the daemon did not ask for is a drop.
     fn handle_socket_closed(&self, reason: &str) {
-        if self.mark_closed(reason) {
+        self.fail_locked(self.lock_state(), reason);
+    }
+
+    fn fail_locked(&self, state: MutexGuard<'_, ConnectionState>, reason: &str) {
+        if self.close_locked(state, reason) {
             self.events.dropped(reason);
-        }
-    }
-
-    // Reads one message and hands it on; one that is no JSON-RPC message is reported by why and
-    // how long it is, never by its content.
-    fn receive(self: &Arc<Self>, bytes: &[u8]) {
-        {
-            let mut state = self.lock_state();
-            if state.close_reason.is_some() {
-                return;
-            }
-            state.last_frame_at = Some(Instant::now());
-            // Reported under the lock, so it can never pass the timeout it answers.
-            if std::mem::take(&mut state.is_awaiting_answer) {
-                self.events.answered_after_timeout();
-            }
-        }
-        let text = decode_inbound_json(bytes);
-        let frame = match read_frame(&text) {
-            Ok(frame) => frame,
-            Err(reason) => {
-                report_unparsable(reason, &text);
-                return;
-            }
-        };
-        let Some(method) = read_member::<String>(frame.method.as_deref()) else {
-            self.receive_response(frame, &text);
-            return;
-        };
-        let params = frame.params.unwrap_or_else(|| RawValue::NULL.to_owned());
-        let Some(id) = frame.id else {
-            if method == SERVER_REQUEST_RESOLVED_METHOD {
-                self.resolve_ask(&params);
-            } else {
-                self.events.notification(&method, params);
-            }
-            return;
-        };
-        match CodexRoutedMethod::from_method(&method) {
-            Some(routed) => {
-                tokio::spawn(self.route_ask(id, routed, params));
-            }
-            None => match &self.token_refresher {
-                // Codex sends a token refresh to every initialized connection of a service running
-                // on tokens a client handed it, once a request is refused for its login; the first
-                // answer wins.
-                Some(refresher) if method == ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD => {
-                    tokio::spawn(Arc::clone(self).answer_token_refresh(id, Arc::clone(refresher)));
-                }
-                Some(_) | None => {
-                    tokio::spawn(Arc::clone(self).refuse_unrouted_request(id, method));
-                }
-            },
-        }
-    }
-
-    fn receive_response(&self, frame: InboundFrame, text: &str) {
-        let id = frame
-            .id
-            .and_then(|id| serde_json::from_str::<JsonRpcId>(id.get()).ok());
-        let response_id = match id {
-            Some(JsonRpcId::Number(number)) => number.to_string(),
-            Some(JsonRpcId::String(id_text)) => id_text,
-            Some(JsonRpcId::Null) | None => {
-                report_unparsable(CodexUnparsableMessageReason::ResponseWithoutId, text);
-                return;
-            }
-        };
-        // Matched as text, so an id the service sent back as a string still finds its request.
-        let pending = response_id
-            .parse::<u64>()
-            .ok()
-            .filter(|request_id| request_id.to_string() == response_id)
-            .and_then(|request_id| self.lock_state().pending.remove(&request_id));
-        let Some(PendingRequest {
-            answer_sender,
-            on_answered,
-            ..
-        }) = pending
-        else {
-            CodexTransportDiagnostic::UnknownResponseId { response_id }.report();
-            return;
-        };
-        let answer = match frame.error {
-            Some(error) => {
-                let error = read_codex_object::<InboundError>(error.get());
-                let data = error
-                    .as_ref()
-                    .and_then(|error| read_member::<Value>(error.data.as_deref()));
-                let reason = data
-                    .as_ref()
-                    .and_then(|data| data.get("reason"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                Err(ErrorAnswer {
-                    code: error
-                        .as_ref()
-                        .and_then(|error| read_member::<i64>(error.code.as_deref()))
-                        .unwrap_or(0),
-                    // A refusal can quote the key it refused, so its words are scrubbed here.
-                    message: error
-                        .and_then(|error| read_member::<String>(error.message.as_deref()))
-                        .map_or_default(|message| scrub_credentials(&message)),
-                    reason,
-                    data: data.map(Box::new),
-                })
-            }
-            None => Ok(frame.result.unwrap_or_else(|| RawValue::NULL.to_owned())),
-        };
-        if let Some(on_answered) = on_answered {
-            on_answered(answer.as_deref().ok());
-        }
-        if answer_sender.send(answer).is_err() {
-            // The request stopped waiting between its answer's arrival and its delivery.
-            CodexTransportDiagnostic::UnknownResponseId { response_id }.report();
         }
     }
 }
@@ -806,8 +714,11 @@ impl ServiceMessageWriter for CodexServiceSocketSender {
         &'call mut self,
         method: &'call str,
         text: String,
+        queued: &'call AtomicBool,
     ) -> BoxFuture<'call, Result<(), CodexError>> {
-        Box::pin(CodexServiceSocketSender::send_text(self, method, text))
+        Box::pin(CodexServiceSocketSender::send_text(
+            self, method, text, queued,
+        ))
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, Result<(), CodexError>> {
@@ -830,29 +741,6 @@ fn is_json_object_text(text: &str) -> bool {
 // One member read as `Member`, `None` when absent or of another type.
 fn read_member<Member: DeserializeOwned>(raw: Option<&RawValue>) -> Option<Member> {
     raw.and_then(|raw| serde_json::from_str(raw.get()).ok())
-}
-
-// A message read as a frame, or why it is none. serde's own error is dropped on purpose: it can
-// quote the frame's content, which no diagnostic carries.
-fn read_frame(text: &str) -> Result<InboundFrame, CodexUnparsableMessageReason> {
-    if !is_json_object_text(text) {
-        return Err(match serde_json::from_str::<IgnoredAny>(text) {
-            Ok(_) => CodexUnparsableMessageReason::NotAnObject,
-            Err(_not_json) => CodexUnparsableMessageReason::NotJson,
-        });
-    }
-    match serde_json::from_str(text) {
-        Ok(frame) => Ok(frame),
-        Err(_not_json) => Err(CodexUnparsableMessageReason::NotJson),
-    }
-}
-
-fn report_unparsable(reason: CodexUnparsableMessageReason, text: &str) {
-    CodexTransportDiagnostic::UnparsableMessage {
-        reason,
-        character_count: text.chars().count(),
-    }
-    .report();
 }
 
 #[cfg(test)]

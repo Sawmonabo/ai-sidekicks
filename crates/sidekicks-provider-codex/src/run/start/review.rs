@@ -22,7 +22,6 @@ use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart, wait_out_stoppe
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionInboundSender;
-use crate::thread::view::read_turn_id;
 
 impl CodexRunStart {
     /// Starts Codex's own review of `target` as the turn of the run the queue admitted in
@@ -84,31 +83,31 @@ impl CodexRunStart {
                     effort: params.effort.clone(),
                 },
                 binding_id: params.opening.binding_id.clone(),
-                withdrawn: Some(withdrawn),
+                withdrawn: Some(Arc::clone(&withdrawn)),
             };
             let send = self.begin_turn(&hold, inbound, begin, &deadline).await?;
-            let turn_id = async {
-                let reply = send
-                    .connection
-                    .request_within(
-                        REVIEW_START_METHOD,
-                        &ReviewStartParams {
-                            delivery: None,
-                            target: compose_review_target(target),
-                            thread_id: send.thread_id.clone(),
-                        },
-                        deadline.remaining(),
-                    )
-                    .await?;
+            let reply = send
+                .connection
+                .request_turn_start(
+                    REVIEW_START_METHOD,
+                    &ReviewStartParams {
+                        delivery: None,
+                        target: compose_review_target(target),
+                        thread_id: send.thread_id.clone(),
+                    },
+                    deadline.remaining(),
+                    run_id,
+                    &withdrawn,
+                )
+                .await;
+            if reply.is_ok() {
                 record_review_started(&*self.dependencies.dispatch, session_id, target).await;
-                read_turn_id(&reply, REVIEW_START_METHOD)
             }
-            .await;
             self.settle_turn(
                 inbound,
                 run_id,
                 send.accepted,
-                CodexTurnStartOutcome::of_request(turn_id),
+                CodexTurnStartOutcome::of_request(reply, REVIEW_START_METHOD),
             )
             .await
         })
