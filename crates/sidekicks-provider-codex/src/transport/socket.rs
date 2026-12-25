@@ -294,7 +294,8 @@ where
             Message::Close(close_frame) => {
                 let reason = close_frame.map_or_else(
                     || "the WebSocket closed with no code".to_owned(),
-                    |close_frame| format!("the WebSocket closed: {close_frame}"),
+                    // The reason can quote a challenge, browser URL or credential.
+                    |frame| format!("the WebSocket closed with code {}", u16::from(frame.code)),
                 );
                 return Ok(CodexSocketEvent::Closed { reason });
             }
@@ -390,7 +391,7 @@ mod tests {
         else {
             panic!("the service sends nothing but its close");
         };
-        assert!(reason.contains("service stopping"), "{reason}");
+        assert_eq!(reason, "the WebSocket closed with code 1000");
         let first = server.await.expect("the server task ends");
         assert_eq!(first, Message::Text("abc".into()));
     }

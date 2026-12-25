@@ -552,8 +552,7 @@ impl ProviderSignInObservation {
 }
 
 /// `text` as a sign-in address when it parses as an `https:` address on one of `hosts` with no
-/// port of its own, else `None`, so a flow never hands the person an address its provider did not
-/// name.
+/// port of its own or embedded credentials. Other addresses are refused.
 pub fn read_sign_in_address(
     text: &str,
     hosts: &[&str],
@@ -561,7 +560,11 @@ pub fn read_sign_in_address(
     let address = HttpsAddress::new(text)?;
     let parsed = url::Url::parse(address.as_str()).ok()?;
     let is_provider_host = parsed.host_str().is_some_and(|host| hosts.contains(&host));
-    (is_provider_host && parsed.port().is_none()).then_some(address)
+    (is_provider_host
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none())
+    .then_some(address)
 }
 
 impl std::fmt::Debug for ObservedAccountIdentity {

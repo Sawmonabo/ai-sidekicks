@@ -28,7 +28,7 @@ use sidekicks_provider::driver::run_control::DaemonTurnBindingError;
 use sidekicks_provider::port::run_host::DaemonTurnHeld;
 
 use crate::DESCRIPTOR;
-use crate::app_server_protocol::THREAD_FORK_METHOD;
+use crate::app_server_protocol::{ACCOUNT_LOGIN_START_METHOD, THREAD_FORK_METHOD};
 use crate::config_read::CodexConfigFileError;
 use crate::server_requests::CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON;
 
@@ -114,13 +114,12 @@ pub(crate) enum CodexError {
         /// The most the service takes in one message, in bytes.
         limit: usize,
     },
-    /// A request was written and no answer came: its deadline passed or the connection closed
-    /// first, so the service may still act on it.
-    #[error("The Codex service did not answer \"{method}\": {cause}")]
+    /// The service may have acted on a request whose answer was lost or unusable.
+    #[error("The Codex service did not confirm \"{method}\" because {cause}")]
     Unanswered {
         /// The request's method.
         method: String,
-        /// Why no answer came.
+        /// Why the answer is uncertain.
         cause: CodexUnansweredCause,
     },
     /// The service answered a request with a JSON-RPC error.
@@ -217,9 +216,11 @@ pub(crate) enum CodexError {
     },
 }
 
-/// Why a written request got no answer.
+/// Why a written request got no usable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodexUnansweredCause {
+    /// A reply did not confirm the operation that may already have taken effect.
+    InvalidReply,
     /// Its deadline passed.
     Deadline {
         /// How long the request waited.
@@ -373,6 +374,37 @@ impl CodexError {
         )
     }
 
+    /// Classify a private refusal before discarding all provider-controlled
+    /// detail. The daemon can still retire a service that is draining.
+    pub(crate) fn remove_private_detail(&mut self, is_sign_in: bool) {
+        let draining = self.is_service_draining();
+        if let Self::ProviderRequest {
+            method,
+            code,
+            message,
+            reason,
+            data,
+        } = self
+        {
+            *message = if draining {
+                CODEX_DRAINING_MESSAGE.to_owned()
+            } else if is_sign_in
+                && method == ACCOUNT_LOGIN_START_METHOD
+                && *code == i64::from(JsonRpcErrorCode::InternalError.code())
+                && message
+                    .strip_prefix("failed to start login server: Port 127.0.0.1:")
+                    .and_then(|text| text.strip_suffix(" is already in use"))
+                    .is_some_and(|port| port.parse::<u16>().is_ok())
+            {
+                "Another app is using the port Codex needs for browser sign-in.".to_owned()
+            } else {
+                "Codex refused the private request.".to_owned()
+            };
+            *reason = draining.then(|| CODEX_DRAINING_REASON.to_owned());
+            *data = None;
+        }
+    }
+
     /// Whether this is the service's answer that it is draining toward its exit and takes no new
     /// work, while its running turns, reads and interrupts go on: read from its `data.reason`
     /// where it carries one, and from its words where it carries none.
@@ -464,6 +496,7 @@ impl CodexSessionSlotState {
 impl std::fmt::Display for CodexUnansweredCause {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidReply => formatter.write_str("the reply was invalid"),
             Self::Deadline { timeout } => write!(formatter, "no answer came within {timeout:?}"),
             Self::ConnectionClosed { reason } => {
                 write!(
@@ -478,8 +511,8 @@ impl std::fmt::Display for CodexUnansweredCause {
 impl From<CodexError> for DriverError {
     /// A transport failure, an over-large request, and the service's overloaded (`-32001`) and
     /// draining answers refuse `provider.unavailable`; a written request with no answer is
-    /// `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable` once the
-    /// connection closed; only the overloaded and draining answers carry Codex's own words as
+    /// `Unanswered`, `provider.timeout` past its deadline and `provider.unavailable` on a closed
+    /// connection or invalid reply. Only the overloaded and draining answers carry Codex's words as
     /// `providerFailureDetail`; a failure already in the driver's shape is passed on as it is; a
     /// refused fork boundary answers `provider.capability.unsupported` on the rollback flag with
     /// Codex's refusal as `providerFailureDetail` where it gave words, and a session closed under
@@ -535,6 +568,10 @@ impl From<CodexError> for DriverError {
             )),
             CodexError::Unanswered { cause, .. } => {
                 let (message, code) = match cause {
+                    CodexUnansweredCause::InvalidReply => (
+                        "The Codex service did not confirm the request",
+                        RefusalCode::ProviderUnavailable,
+                    ),
                     CodexUnansweredCause::Deadline { .. } => (
                         "The Codex service did not answer in time",
                         RefusalCode::ProviderTimeout,

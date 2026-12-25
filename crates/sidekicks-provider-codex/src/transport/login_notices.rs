@@ -1,10 +1,11 @@
 //! The notices one Codex login waits on, on a connection of its own: each completion of a login
 //! and the connection's close, handed to the login's wait and to nothing else.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::value::RawValue;
+use sidekicks_std::mutex_lock::lock;
 use tokio::sync::mpsc;
 
 use crate::transport::connection::{CodexConnectionEvents, CodexForgottenRequest};
@@ -24,7 +25,7 @@ pub(crate) enum LoginNotice {
 /// the login's wait.
 pub(crate) struct LoginNotices {
     completed_method: &'static str,
-    sender: mpsc::Sender<LoginNotice>,
+    sender: Mutex<Option<mpsc::Sender<LoginNotice>>>,
 }
 
 impl LoginNotices {
@@ -34,19 +35,36 @@ impl LoginNotices {
         let (sender, received) = mpsc::channel(LOGIN_NOTICE_CAPACITY);
         let notices = Self {
             completed_method,
-            sender,
+            sender: Mutex::new(Some(sender)),
         };
         (Arc::new(notices), received)
     }
 
     fn forward(&self, notice: LoginNotice) {
-        if self.sender.try_send(notice).is_err() {
-            tracing::debug!("a Codex sign-in's notice came after its wait ended");
+        let mut sender = lock(&self.sender);
+        let Some(open) = sender.as_ref() else {
+            return;
+        };
+        match open.try_send(notice) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Keep each earlier completion in order. After a lost notice there
+                // might be no further event to end the wait, even on disconnect.
+                sender.take();
+                tracing::warn!("too many Codex sign-in notices arrived before the login settled");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                sender.take();
+            }
         }
     }
 }
 
 impl CodexConnectionEvents for LoginNotices {
+    fn is_private(&self) -> bool {
+        true
+    }
+
     fn notification(&self, method: &str, params: Box<RawValue>) {
         if method == self.completed_method {
             self.forward(LoginNotice::Completed(params));

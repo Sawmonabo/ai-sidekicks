@@ -13,10 +13,13 @@ use sidekicks_provider::inbound_json::decode_inbound_json;
 use tokio::time::Instant;
 
 use super::{
-    ConnectionShared, ErrorAnswer, PendingRequest, is_json_object_text, read_codex_object,
-    read_member,
+    ConnectionShared, ErrorAnswer, PendingRequest, is_json_object_text, permits_recording,
+    read_codex_object, read_member,
 };
-use crate::app_server_protocol::SERVER_REQUEST_RESOLVED_METHOD;
+use crate::app_server_protocol::{
+    ACCOUNT_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD,
+    SERVER_REQUEST_RESOLVED_METHOD,
+};
 use crate::server_requests::CodexRoutedMethod;
 use crate::transport::diagnostics::{CodexTransportDiagnostic, CodexUnparsableMessageReason};
 
@@ -51,7 +54,7 @@ struct InboundError {
 impl ConnectionShared {
     /// Reads one message and hands it on; one that is no JSON-RPC message is reported by why and
     /// how long it is, never by its content.
-    pub(super) fn receive(self: &Arc<Self>, bytes: &[u8], written: u64) {
+    pub(super) async fn receive(self: &Arc<Self>, bytes: &[u8], written: u64) {
         {
             let mut state = self.lock_state();
             if state.close_reason.is_some() || self.retired.is_cancelled() {
@@ -72,7 +75,7 @@ impl ConnectionShared {
             }
         };
         let Some(raw_method) = &frame.method else {
-            self.receive_response(frame, &text, written);
+            self.receive_response(frame, &text, bytes, written).await;
             return;
         };
         let Some(method) = read_member::<String>(Some(raw_method))
@@ -81,6 +84,20 @@ impl ConnectionShared {
             report_unparsable(CodexUnparsableMessageReason::InvalidEnvelope, &text);
             return;
         };
+        // Broadcast completions belong only to a login socket.
+        let completion = matches!(
+            method.as_str(),
+            ACCOUNT_LOGIN_COMPLETED_METHOD | MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD
+        );
+        if completion && !self.events.is_private() && frame.id.is_none() {
+            return;
+        }
+        if permits_recording(&method) {
+            self.record(bytes).await;
+            if self.retired.is_cancelled() {
+                return;
+            }
+        }
         let params = frame.params.unwrap_or_else(|| RawValue::NULL.to_owned());
         let Some(id) = frame.id else {
             if method == SERVER_REQUEST_RESOLVED_METHOD {
@@ -98,7 +115,7 @@ impl ConnectionShared {
         }
     }
 
-    fn receive_response(&self, frame: InboundFrame, text: &str, written: u64) {
+    async fn receive_response(&self, frame: InboundFrame, text: &str, bytes: &[u8], written: u64) {
         let id = frame
             .id
             .and_then(|id| serde_json::from_str::<JsonRpcId>(id.get()).ok());
@@ -144,19 +161,24 @@ impl ConnectionShared {
                 return;
             }
         };
-        // Recording and decoding may await or take time. Only a request already on
-        // the wire at receipt can be answered by this frame.
-        let pending = {
-            let mut state = self.lock_state();
-            let was_sent = state
-                .pending
-                .get(&response_id)
-                .and_then(|request| request.sent_at)
-                .is_some_and(|(order, _)| order <= written);
-            was_sent
-                .then(|| state.pending.remove(&response_id))
-                .flatten()
+        // A late or unrecognized reply may carry credentials too. Keep the
+        // slot pending during recording so cancellation still wins there.
+        let private = self
+            .lock_state()
+            .pending
+            .get(&response_id)
+            .filter(|request| request.sent_at.is_some_and(|(order, _)| order <= written))
+            .map(|request| request.is_private);
+        let Some(private) = private else {
+            CodexTransportDiagnostic::UnknownResponseId { response_id }.report();
+            return;
         };
+        if !private {
+            self.record(bytes).await;
+        }
+        // Ids only increase on this socket. After recording, a withdrawn
+        // slot cannot belong to a later request.
+        let pending = self.lock_state().pending.remove(&response_id);
         let Some(PendingRequest {
             answer_sender,
             on_answered,

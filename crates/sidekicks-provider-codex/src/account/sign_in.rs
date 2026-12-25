@@ -28,11 +28,15 @@ use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
+    read_sign_in_address,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
+use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
+use crate::DESCRIPTOR;
 use crate::account::login::CodexLoginAccountParams;
 use crate::account::{CodexAccountLegs, account_service_home};
 use crate::app_server_protocol::{
@@ -44,12 +48,9 @@ use crate::auth_status::{
 };
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
-
-/// The cancel's status for a login Codex no longer runs, as one that already ended.
-const LOGIN_NOT_FOUND_STATUS: &str = "notFound";
 
 /// The cancels held for the login, each answered before the next.
 const INPUT_CAPACITY: usize = 4;
@@ -66,9 +67,6 @@ enum CodexAccountSignInError {
     /// The sign-in takes no pasted code: its page finishes it with Codex itself.
     #[error("Codex's sign-in takes no pasted code")]
     TakesNoCode,
-    /// The sign-in has ended and takes no more input.
-    #[error("Codex's sign-in has ended")]
-    Ended,
     /// Codex's account read answered in a shape this build cannot read.
     #[error("Codex's account read answered in a shape that could not be read")]
     StatusUnreadable,
@@ -82,33 +80,37 @@ enum CodexAccountSignInError {
 pub(super) type FinishedSignInReads =
     Mutex<HashMap<ProviderAccountId, Result<ProviderSignInObservation, DriverError>>>;
 
+// Read ownership separately so even a malformed challenge or completion
+// can be canceled by its own id.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginIdentity {
+    login_id: String,
+}
+
 // The members of the start's reply the sign-in reads, by its arm.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum LoginStartReply {
     #[serde(rename = "chatgpt", rename_all = "camelCase")]
-    Chatgpt { login_id: String, auth_url: String },
+    Chatgpt { auth_url: String },
     #[serde(rename = "chatgptDeviceCode", rename_all = "camelCase")]
     ChatgptDeviceCode {
-        login_id: String,
         verification_url: String,
         user_code: String,
     },
 }
 
-// The member of a cancel's reply the sign-in reads.
+// Native cancellation has the same two outcomes as a sign-in attempt.
 #[derive(Deserialize)]
 struct CancelReply {
-    #[serde(default)]
-    status: Option<String>,
+    status: SignInAttemptCancelStatus,
 }
 
 // The members of a completion notice the sign-in reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LoginCompleted {
-    #[serde(default)]
-    login_id: Option<String>,
     success: bool,
     #[serde(default)]
     error: Option<String>,
@@ -126,6 +128,7 @@ struct CancelInput(oneshot::Sender<Result<SignInAttemptCancelStatus, CodexError>
 struct Login {
     connection: Arc<CodexAppServerConnection>,
     id: String,
+    user_code: Option<FreeFormText<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>>,
     notices: mpsc::Receiver<LoginNotice>,
     inputs: mpsc::Receiver<CancelInput>,
     end: oneshot::Sender<ProviderSignInEnd>,
@@ -188,6 +191,7 @@ pub(super) async fn start_codex_sign_in(
     let login = Login {
         connection,
         id: login_id,
+        user_code: shown.user_code.clone(),
         notices: received,
         inputs: received_inputs,
         end,
@@ -255,63 +259,7 @@ impl Login {
     // holding the service delays the end; a sign-out or removal that follows holds the home's
     // service itself, whose stop it waits for.
     async fn run(mut self) {
-        let mut is_input_open = true;
-        let end = loop {
-            // Codex's completion first, so a cancel racing it never reads a finished login as
-            // canceled.
-            tokio::select! {
-                biased;
-                notice = self.notices.recv() => match notice {
-                    Some(LoginNotice::Completed(params)) => {
-                        let Some(completed) = read_codex_object::<LoginCompleted>(params.get())
-                        else {
-                            continue;
-                        };
-                        // A completion naming no login, or another, is not this one's.
-                        if completed.login_id.as_deref() != Some(self.id.as_str()) {
-                            continue;
-                        }
-                        break if completed.success {
-                            ProviderSignInEnd::Finished
-                        } else {
-                            // Codex's own words for why, which the person reads under the failure.
-                            ProviderSignInEnd::Failed {
-                                reason: completed.error.as_deref().and_then(bound_provider_words),
-                            }
-                        };
-                    }
-                    Some(LoginNotice::Closed(_)) | None => {
-                        break ProviderSignInEnd::Failed { reason: None };
-                    }
-                },
-                input = self.inputs.recv(), if is_input_open => match input {
-                    Some(CancelInput(answer)) => {
-                        let sent = send_cancel(&self.connection, &self.id).await;
-                        // A login Codex no longer ran has ended; its completion settles it.
-                        let is_canceled = matches!(sent, Ok(true));
-                        let status = sent.map(|is_running| {
-                            if is_running {
-                                SignInAttemptCancelStatus::Canceled
-                            } else {
-                                SignInAttemptCancelStatus::NotFound
-                            }
-                        });
-                        if answer.send(status).is_err() {
-                            tracing::debug!("a Codex sign-in's cancel stopped waiting");
-                        }
-                        if is_canceled {
-                            break ProviderSignInEnd::Canceled;
-                        }
-                    }
-                    None => is_input_open = false,
-                },
-                // No one waits for the end: the login is canceled as a cancel cancels it.
-                () = self.end.closed() => {
-                    self.cancel_unasked().await;
-                    break ProviderSignInEnd::Canceled;
-                }
-            }
-        };
+        let end = self.wait_for_end().await;
         let Self {
             connection,
             end: end_sender,
@@ -319,6 +267,8 @@ impl Login {
             finish,
             ..
         } = self;
+        // A later cancel should not wait on the account read or socket close.
+        drop(self.inputs);
         let is_finished = end == ProviderSignInEnd::Finished;
         if is_finished {
             let observation = read_signed_in_account(&connection).await;
@@ -346,15 +296,113 @@ impl Login {
         held.release().await;
     }
 
-    // Cancels the login where no one asked for it, logging a cancel that failed.
-    async fn cancel_unasked(&self) {
-        if let Err(error) = send_cancel(&self.connection, &self.id).await {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "a Codex sign-in could not be canceled"
-            );
+    // Codex can acknowledge cancellation after credentials have been saved
+    // but before the matching completion is sent. Let that completion win
+    // during a bounded settlement wait. The provider owns normal expiry.
+    async fn wait_for_end(&mut self) -> ProviderSignInEnd {
+        let mut is_input_open = true;
+        let mut cancel_answer = None;
+        let mut deadline = None;
+        let mut end = loop {
+            tokio::select! {
+                biased;
+                notice = self.notices.recv() => match notice {
+                    Some(LoginNotice::Completed(params)) => {
+                        if read_login_id(params.get()).as_ref() != Some(&self.id) {
+                            continue;
+                        }
+                        let Some(completed) = read_codex_object::<LoginCompleted>(params.get())
+                        else {
+                            if deadline.is_none() {
+                                cancel_unfinished_login(&self.connection, &self.id).await;
+                            }
+                            break ProviderSignInEnd::Failed { reason: None };
+                        };
+                        break self.completion(completed);
+                    }
+                    None => {
+                        // Overflow lost a notice. Do not leave the callback open.
+                        if deadline.is_none() {
+                            cancel_unfinished_login(&self.connection, &self.id).await;
+                        }
+                        break ProviderSignInEnd::Failed { reason: None };
+                    }
+                    Some(LoginNotice::Closed(_)) => {
+                        break ProviderSignInEnd::Failed { reason: None };
+                    }
+                },
+                () = async {
+                    if let Some(at) = deadline {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if deadline.is_some() => break ProviderSignInEnd::Failed { reason: None },
+                input = self.inputs.recv(), if is_input_open => match input {
+                    Some(CancelInput(answer)) => {
+                        match send_cancel(&self.connection, &self.id).await {
+                            Ok(SignInAttemptCancelStatus::Canceled) => cancel_answer = Some(answer),
+                            status => {
+                                let _unheard = answer.send(status);
+                            }
+                        }
+                        deadline = Some(Instant::now() + CODEX_ACCOUNT_READ_TIMEOUT);
+                        is_input_open = false;
+                        self.inputs.close();
+                        while let Ok(cancel) = self.inputs.try_recv() {
+                            drop(cancel);
+                        }
+                    }
+                    None => is_input_open = false,
+                },
+                () = self.end.closed(), if deadline.is_none() => {
+                    cancel_unfinished_login(&self.connection, &self.id).await;
+                    deadline = Some(Instant::now() + CODEX_ACCOUNT_READ_TIMEOUT);
+                    is_input_open = false;
+                }
+            }
+        };
+        if let Some(answer) = cancel_answer {
+            let status = if end == ProviderSignInEnd::Finished {
+                SignInAttemptCancelStatus::NotFound
+            } else {
+                end = ProviderSignInEnd::Canceled;
+                SignInAttemptCancelStatus::Canceled
+            };
+            let _unheard = answer.send(Ok(status));
         }
+        end
     }
+
+    fn completion(&self, completed: LoginCompleted) -> ProviderSignInEnd {
+        if completed.success {
+            return ProviderSignInEnd::Finished;
+        }
+        let reason = completed.error.and_then(|message| {
+            let mut message = message.replace(&self.id, "***");
+            if let Some(code) = &self.user_code {
+                message = message.replace(code.as_str(), "***");
+            }
+            bound_provider_words(&sanitize_sign_in_failure_reason(
+                &message,
+                PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
+            ))
+        });
+        ProviderSignInEnd::Failed { reason }
+    }
+}
+
+async fn cancel_unfinished_login(connection: &CodexAppServerConnection, login_id: &str) {
+    if let Err(error) = send_cancel(connection, login_id).await {
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "an unfinished Codex sign-in could not be canceled"
+        );
+    }
+}
+
+fn read_login_id(message: &str) -> Option<String> {
+    read_codex_object::<LoginIdentity>(message)
+        .map(|login| login.login_id)
+        .filter(|id| !id.trim().is_empty())
 }
 
 impl ProviderSignInInput for CodexSignInInput {
@@ -368,13 +416,13 @@ impl ProviderSignInInput for CodexSignInInput {
     fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
         async move {
             let (answer, answered) = oneshot::channel();
-            self.inputs
-                .send(CancelInput(answer))
-                .await
-                .map_err(|_unsent| CodexAccountSignInError::Ended)?;
-            Ok(answered
-                .await
-                .map_err(|_unanswered| CodexAccountSignInError::Ended)??)
+            if self.inputs.send(CancelInput(answer)).await.is_err() {
+                return Ok(SignInAttemptCancelStatus::NotFound);
+            }
+            match answered.await {
+                Ok(result) => result.map_err(DriverError::from),
+                Err(_ended) => Ok(SignInAttemptCancelStatus::NotFound),
+            }
         }
         .boxed()
     }
@@ -382,7 +430,18 @@ impl ProviderSignInInput for CodexSignInInput {
 
 impl From<CodexAccountSignInError> for DriverError {
     fn from(error: CodexAccountSignInError) -> Self {
-        Self::Internal(Box::new(error))
+        match error {
+            CodexAccountSignInError::ReplyUnreadable
+            | CodexAccountSignInError::UserCodeUnreadable => provider_failure_refusal(
+                &DESCRIPTOR.provider_id(),
+                "Codex did not provide a usable sign-in address or code",
+                RefusalCode::ProviderAccountSignInUnsupported,
+                None,
+                error,
+            )
+            .into(),
+            _ => Self::Internal(Box::new(error)),
+        }
     }
 }
 
@@ -411,50 +470,32 @@ async fn start_login(
         .request(ACCOUNT_LOGIN_START_METHOD, &params)
         .await
         .map_err(read_start_refusal)?;
-    let reply = read_codex_object::<LoginStartReply>(reply.get())
-        .ok_or(CodexAccountSignInError::ReplyUnreadable)?;
-    let (login_id, address, user_code) = match reply {
-        LoginStartReply::Chatgpt { login_id, auth_url } => (login_id, auth_url, None),
-        LoginStartReply::ChatgptDeviceCode {
-            login_id,
-            verification_url,
-            user_code,
-        } => (login_id, verification_url, Some(user_code)),
+    let login_id = read_login_id(reply.get()).ok_or(CodexAccountSignInError::ReplyUnreadable)?;
+    let challenge = read_codex_object::<LoginStartReply>(reply.get());
+    let shown = match (arm, challenge) {
+        (ProviderSignInArm::Browser, Some(LoginStartReply::Chatgpt { auth_url })) => {
+            read_shown_login(&auth_url, None)
+        }
+        (
+            ProviderSignInArm::DeviceCode,
+            Some(LoginStartReply::ChatgptDeviceCode {
+                verification_url,
+                user_code,
+            }),
+        ) => read_shown_login(&verification_url, Some(user_code)),
+        _ => Err(CodexAccountSignInError::ReplyUnreadable),
     };
-    match read_shown_login(&address, user_code) {
+    match shown {
         Ok(shown) => Ok((login_id, shown)),
         Err(error) => {
-            if let Err(cancel) = send_cancel(connection, &login_id).await {
-                tracing::warn!(
-                    error = &cancel as &(dyn Error + 'static),
-                    "a Codex sign-in whose reply could not be shown could not be canceled"
-                );
-            }
+            cancel_unfinished_login(connection, &login_id).await;
             Err(error.into())
         }
     }
 }
 
-// Codex's refusal of a start, such as its callback port held or device code not turned on,
-// answers `provider.unavailable` with Codex's words as its failure detail, which the person reads
-// under the failure.
-fn read_start_refusal(mut error: CodexError) -> DriverError {
-    // The error itself stays in the cause chain. Strip any credentials before retaining it.
-    if let CodexError::ProviderRequest {
-        message,
-        reason,
-        data,
-        ..
-    } = &mut error
-    {
-        *message =
-            sanitize_sign_in_failure_reason(message, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN);
-        if let Some(reason) = reason {
-            *reason =
-                sanitize_sign_in_failure_reason(reason, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN);
-        }
-        *data = None;
-    }
+// The transport has already removed any verification material.
+fn read_start_refusal(error: CodexError) -> DriverError {
     error
         .refused_as(
             RefusalCode::ProviderUnavailable,
@@ -463,14 +504,20 @@ fn read_start_refusal(mut error: CodexError) -> DriverError {
         .into()
 }
 
-// What the start answered, read for the person: the address Codex names as an `https:` address and
-// the code as text.
+// The daemon removes issuer overrides before starting a managed login. Only
+// Codex's default issuer may open a browser on the person's machine.
 fn read_shown_login(
     address: &str,
     user_code: Option<String>,
 ) -> Result<ShownLogin, CodexAccountSignInError> {
-    let verification_uri =
-        HttpsAddress::new(address).ok_or(CodexAccountSignInError::ReplyUnreadable)?;
+    let verification_uri = read_sign_in_address(address, &["auth.openai.com"])
+        .ok_or(CodexAccountSignInError::ReplyUnreadable)?;
+    if user_code
+        .as_ref()
+        .is_some_and(|code| code.trim().is_empty())
+    {
+        return Err(CodexAccountSignInError::UserCodeUnreadable);
+    }
     let user_code = user_code
         .map(FreeFormText::<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>::new)
         .transpose()
@@ -486,18 +533,22 @@ fn read_shown_login(
 async fn send_cancel(
     connection: &CodexAppServerConnection,
     login_id: &str,
-) -> Result<bool, CodexError> {
+) -> Result<SignInAttemptCancelStatus, CodexError> {
     let reply = connection
-        .request(
+        .request_within(
             ACCOUNT_LOGIN_CANCEL_METHOD,
             &CancelLoginAccountParams {
                 login_id: login_id.to_owned(),
             },
+            CODEX_ACCOUNT_READ_TIMEOUT,
         )
         .await?;
-    Ok(read_codex_object::<CancelReply>(reply.get())
-        .and_then(|reply| reply.status)
-        .is_none_or(|status| status != LOGIN_NOT_FOUND_STATUS))
+    read_codex_object::<CancelReply>(reply.get())
+        .map(|reply| reply.status)
+        .ok_or_else(|| CodexError::Unanswered {
+            method: ACCOUNT_LOGIN_CANCEL_METHOD.to_owned(),
+            cause: CodexUnansweredCause::InvalidReply,
+        })
 }
 
 async fn close(connection: &CodexAppServerConnection) {

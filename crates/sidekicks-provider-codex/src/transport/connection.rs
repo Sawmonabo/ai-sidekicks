@@ -28,7 +28,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
-use crate::app_server_protocol::{INITIALIZE_METHOD, INITIALIZED_METHOD};
+use crate::app_server_protocol::{
+    ACCOUNT_LOGOUT_METHOD, ACCOUNT_READ_METHOD, CONFIG_READ_METHOD,
+    CONFIG_REQUIREMENTS_READ_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
+    MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
+};
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
 use crate::server_requests::{CodexAskKind, CodexServerRequestResponder, CodexTokenRefresher};
 use crate::session::errors::{CodexError, CodexUnansweredCause};
@@ -72,8 +76,8 @@ pub(crate) struct CodexForgottenRequest {
 }
 
 /// What one connection hands up: notifications and its close to `events`, routed asks to
-/// `responder`, token refreshes to `token_refresher`, and every message the service sends, before
-/// it is read, to `raw_messages`. With no responder, every routed ask answers its own refusal;
+/// `responder`, token refreshes to `token_refresher`, and public frames to `raw_messages`.
+/// With no responder, every routed ask answers its own refusal;
 /// with no refresher, a token refresh answers `-32601`. Both are in place from the connection's
 /// start, before its `initialize`, so no request finds them missing.
 pub(crate) struct CodexConnectionHandlers {
@@ -83,7 +87,7 @@ pub(crate) struct CodexConnectionHandlers {
     pub(crate) responder: Option<Arc<dyn CodexServerRequestResponder>>,
     /// Answers each token refresh; `None` on every service but the switching one.
     pub(crate) token_refresher: Option<Arc<dyn CodexTokenRefresher>>,
-    /// Where every message the service sends is recorded word for word, while it is recording.
+    /// Where ordinary service frames are recorded while recording is on.
     pub(crate) raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
 }
 
@@ -105,6 +109,8 @@ struct ConnectionShared {
     retired: CancellationToken,
     /// Pending server requests and the tasks that answer them share one bound.
     requests: RequestCapacity,
+    /// Sign-in connections have no raw recorder, even for malformed or delayed frames.
+    raw_messages: Option<Arc<PortRegistration<Arc<dyn RawProviderMessages>>>>,
     /// The pending requests, the held asks and whether the connection closed.
     state: Mutex<ConnectionState>,
     /// The socket's sending half; `None` once closed.
@@ -144,6 +150,7 @@ struct ConnectionState {
 /// A request waiting for its answer: where the answer goes, and when the request was sent, `None`
 /// until the socket has queued the request.
 struct PendingRequest {
+    is_private: bool,
     answer_sender: oneshot::Sender<RequestAnswer>,
     sent_at: Option<(u64, Instant)>,
     on_answered: Option<CodexAnswerHook>,
@@ -178,6 +185,11 @@ struct PendingRequestSlot<'connection> {
 /// The connection reports typed request withdrawals itself and forwards other notifications
 /// to the service for conversation routing.
 pub(crate) trait CodexConnectionEvents: Send + Sync {
+    /// Whether the socket is dedicated to a private exchange such as a sign-in.
+    fn is_private(&self) -> bool {
+        false
+    }
+
     /// A notification, with its params as sent (`null` when it sent none). Called on the
     /// connection's reader, in arrival order.
     fn notification(&self, method: &str, params: Box<RawValue>);
@@ -297,12 +309,12 @@ impl CodexAppServerConnection {
             }),
             sent_message_byte_limit: writer.sent_message_byte_limit(),
             writer: AsyncMutex::new(Some(writer)),
+            raw_messages: (!handlers.events.is_private()).then_some(handlers.raw_messages),
             events: handlers.events,
             responder: handlers.responder,
             token_refresher: handlers.token_refresher,
         });
         let reader_shared = Arc::clone(&shared);
-        let raw_messages = handlers.raw_messages;
         let reader = tokio::spawn(async move {
             loop {
                 let received = tokio::select! {
@@ -313,20 +325,19 @@ impl CodexAppServerConnection {
                 match received {
                     Ok(CodexSocketEvent::Message(bytes)) => {
                         let written = reader_shared.lock_state().written;
-                        record_raw_provider_message(
-                            &raw_messages,
-                            || DESCRIPTOR.provider_id(),
-                            &bytes,
-                        )
-                        .await;
-                        reader_shared.receive(&bytes, written);
+                        reader_shared.receive(&bytes, written).await;
                     }
                     Ok(CodexSocketEvent::Closed { reason }) => {
                         reader_shared.handle_socket_closed(&reason);
                         return;
                     }
                     Err(error) => {
-                        reader_shared.handle_socket_closed(&describe_error(&error));
+                        if reader_shared.events.is_private() {
+                            reader_shared
+                                .handle_socket_closed("The Codex sign-in connection failed.");
+                        } else {
+                            reader_shared.handle_socket_closed(&describe_error(&error));
+                        }
                         return;
                     }
                 }
@@ -481,13 +492,16 @@ impl CodexAppServerConnection {
                 reason,
                 data,
             })) => {
-                let refusal = CodexError::ProviderRequest {
+                let mut refusal = CodexError::ProviderRequest {
                     method: method.to_owned(),
                     code,
                     message,
                     reason,
                     data,
                 };
+                if self.shared.events.is_private() || is_private_method(method) {
+                    refusal.remove_private_detail(self.shared.events.is_private());
+                }
                 if let CodexError::ProviderRequest { message, .. } = &refusal
                     && refusal.is_service_draining()
                 {
@@ -504,6 +518,27 @@ impl CodexAppServerConnection {
             }),
         }
     }
+}
+
+// Account identity, sign-in material and configuration can all contain
+// credentials. A provider refusal can echo them anywhere in its payload.
+fn is_private_method(method: &str) -> bool {
+    method.starts_with("account/login/")
+        || method.starts_with(ACCOUNT_READ_METHOD)
+        || method.starts_with(CONFIG_READ_METHOD)
+        || matches!(
+            method,
+            ACCOUNT_LOGOUT_METHOD | CONFIG_REQUIREMENTS_READ_METHOD | MCP_SERVER_OAUTH_LOGIN_METHOD
+        )
+}
+
+// Exclude whole account and configuration families, including new
+// operations whose request and response shapes this build does not know.
+fn permits_recording(method: &str) -> bool {
+    !method.starts_with("account/")
+        && !method.starts_with("config/")
+        && method != MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD
+        && !is_private_method(method)
 }
 
 /// Reads `json`, text the service sent, into `Shape` when it is a JSON object, and `None`
@@ -592,6 +627,13 @@ impl ConnectionShared {
             .unwrap_or_else(|| "it closed".to_owned())
     }
 
+    // Call only for a classified frame without a login challenge or credential.
+    async fn record(&self, bytes: &[u8]) {
+        if let Some(raw_messages) = &self.raw_messages {
+            record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), bytes).await;
+        }
+    }
+
     // Takes the next request id with `answer_sender` waiting on it and `on_answered` run at its
     // answer; fails once closed.
     fn reserve_request(
@@ -614,6 +656,7 @@ impl ConnectionShared {
         state.pending.insert(
             request_id,
             PendingRequest {
+                is_private: !permits_recording(method),
                 answer_sender,
                 sent_at: None,
                 on_answered,

@@ -150,11 +150,15 @@ struct LoginReply {
 // The members of a completion notice the sign-in reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LoginCompleted {
+struct LoginIdentity {
     name: String,
     thread_id: Option<String>,
     #[serde(default)]
     login_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LoginCompleted {
     success: bool,
     #[serde(default)]
     error: Option<String>,
@@ -625,15 +629,16 @@ async fn run_login(
             while let Some(notice) = received.recv().await {
                 match notice {
                     LoginNotice::Completed(params) => {
-                        let Some(completed) = read_codex_object::<LoginCompleted>(params.get())
+                        let Some(identity) = read_codex_object::<LoginIdentity>(params.get())
                         else {
                             continue;
                         };
-                        let is_this_login = completed.name == name.as_str()
-                            && completed.thread_id == thread_id
-                            && completed.login_id == reply.login_id;
-                        if is_this_login {
-                            return Ok(completed);
+                        if identity.name == name.as_str()
+                            && identity.thread_id == thread_id
+                            && identity.login_id == reply.login_id
+                        {
+                            return read_codex_object::<LoginCompleted>(params.get())
+                                .ok_or(CodexSignInError::LoginReplyUnreadable);
                         }
                     }
                     LoginNotice::Closed(reason) => {
