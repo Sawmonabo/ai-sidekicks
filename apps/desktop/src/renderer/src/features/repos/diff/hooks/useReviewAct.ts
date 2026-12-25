@@ -1,5 +1,8 @@
-import { useMemo } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
+import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import { unwrapDaemonReply, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { ActController } from "../../acts/controller.js";
 import { useActController } from "../../acts/hooks/useActController.js";
 import type { ActSettlementReading } from "../../acts/reading.js";
@@ -11,6 +14,43 @@ export function useReviewAct(subject: object, key: string): ReviewAct {
     key,
     () => new ActController<Completed>({ label: "review" }),
   );
+  return useReviewAction(controller, reading);
+}
+
+interface NotesTransfer {
+  readonly controller: ActController<Completed>;
+  placed: readonly ReviewNote[] | undefined;
+}
+
+const NOTES_TRANSFER = new HeldValueKey<NotesTransfer>();
+
+/** Placement and deletion are one act even if the pane closes and reopens between them. */
+export function useNotesTransfer(session: SessionStore): {
+  readonly placed: readonly ReviewNote[] | undefined;
+  readonly setPlaced: (placed: readonly ReviewNote[] | undefined) => void;
+  readonly action: ReviewAct;
+} {
+  const transfer = session.heldValues.valueOf(NOTES_TRANSFER, () => ({
+    controller: new ActController<Completed>({ label: "transfer review notes" }),
+    placed: undefined,
+  }));
+  const { controller } = transfer;
+  const subscribe = useCallback((notify: () => void) => controller.subscribe(notify), [controller]);
+  const reading = useSyncExternalStore(subscribe, () => controller.snapshot);
+  const action = useReviewAction(controller, reading);
+  return {
+    action,
+    placed: transfer.placed,
+    setPlaced: (placed) => {
+      transfer.placed = placed;
+    },
+  };
+}
+
+function useReviewAction(
+  controller: ActController<Completed>,
+  reading: ActSettlementReading<Completed>,
+): ReviewAct {
   return useMemo<ReviewAct>(
     () => ({
       reading,

@@ -12,6 +12,7 @@ import {
   AGENT_DEFINITION_RESOLUTION_REFUSED_CODE,
   type AgentDefinitionResolutionRefusedDetails,
 } from "@ai-sidekicks/contracts/agent/definition";
+import { refuse, type Refusal } from "./refusal/contract.js";
 import {
   CONNECTION_UNAVAILABLE_CODE,
   type ConnectionUnavailableReason,
@@ -49,6 +50,13 @@ const ROOT_WORDS: Readonly<Record<string, string>> = {
   mcp: "MCP",
 };
 
+const FOLDER_GONE = "Working folder gone";
+
+/** A successful workspace read can still find no folder to open. */
+export function missingWorkingFolderRefusal(): Refusal {
+  return refuse("workspace", "working-folder-missing", FOLDER_GONE);
+}
+
 /** The codes that read as their own label rather than as their words. */
 const CODE_LABELS: Readonly<Record<string, string>> = {
   [WORKFLOW_DEFINITION_NOT_FOUND_CODE]: "Workflow not found",
@@ -70,11 +78,12 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [PROJECT_CLONE_REFUSED_CODE]: "Repository clone refused",
   "mcp.registry.noNetwork": "No network",
   "provider.capability.unsupported": "Provider capability unsupported",
-  "session.workingFolder.missing": "Working folder gone",
+  "working-folder-missing": FOLDER_GONE,
+  "session.workingFolder.missing": FOLDER_GONE,
   "session.workingFolder.identityMismatch": "Working folder is a different repository now",
   "session.worktree.branchGone": "Worktree and branch gone",
   "repoMount.rootResolutionFailed": "Folder unavailable",
-  "repoMount.notFound": "Working folder gone",
+  "repoMount.notFound": FOLDER_GONE,
   "repoMount.git.alreadyInitialized": "Git already initialized",
   "repoMount.git.initializeFailed": "Git could not set up this folder",
 };
@@ -176,7 +185,7 @@ const NEVER_CONNECTED_REASONS: ReadonlySet<string> = new Set<ConnectionUnavailab
 ]);
 
 /**
- * A refusal card or banner read out as it is drawn: the words line, then the message, or the
+ * A refusal banner read out as it is drawn: the words line, then the message, or the
  * message alone where the app wrote the refusal or the message is those words.
  */
 export function refusalSentence(code: string, reason: string | undefined, message: string): string {

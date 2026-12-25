@@ -231,15 +231,31 @@ pub struct SessionReviewNoteResponse {
     pub note: ReviewNote,
 }
 
-/// `session.reviewNote.update`: replaces a held note's words.
+/// The version displayed when an edit, discard or handoff began. The words
+/// distinguish edits recorded in the same millisecond.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ReviewNoteVersion {
+    /// The note.
+    pub note_id: ReviewNoteId,
+    /// The displayed words.
+    pub body: NonEmptyText,
+    /// The last edit time from the held note.
+    #[garde(dive)]
+    pub updated_at: WireInstant,
+}
+
+/// `session.reviewNote.update`: replaces the words of the note the person edited.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct SessionReviewNoteUpdateRequest {
     /// The session.
     pub session_id: SessionId,
-    /// The note.
-    pub note_id: ReviewNoteId,
+    /// The note when editing began.
+    #[garde(dive)]
+    pub original: ReviewNoteVersion,
     /// The new words.
     pub body: NonEmptyText,
 }
@@ -252,11 +268,12 @@ pub struct SessionReviewNoteUpdateRequest {
 pub struct SessionReviewNoteDeleteRequest {
     /// The session.
     pub session_id: SessionId,
-    /// The notes.
-    pub note_ids: BoundedVec<ReviewNoteId, 1, { usize::MAX }>,
+    /// Only unchanged notes from this confirmation or handoff are removed.
+    #[garde(dive)]
+    pub notes: BoundedVec<ReviewNoteVersion, 1, { usize::MAX }>,
 }
 
-/// The notes a remove discarded; an id the session did not hold is left out.
+/// The notes actually discarded. Missing and changed notes are left out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -335,6 +352,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ReviewNote>(),
         Definition::read::<SessionReviewNoteAddRequest>(),
         Definition::read::<SessionReviewNoteResponse>(),
+        Definition::read::<ReviewNoteVersion>(),
         Definition::read::<SessionReviewNoteUpdateRequest>(),
         Definition::read::<SessionReviewNoteDeleteRequest>(),
         Definition::read::<SessionReviewNoteDeleteResponse>(),

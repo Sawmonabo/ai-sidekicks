@@ -50,7 +50,7 @@ export function commandFailure(
     recordCommandFailure(origin, command.id, failure);
     return commandFailedRefusal(origin, command, undefined);
   }
-  if (refusal.code === COMMAND_FAILED) return refusal;
+  if (refusal.code === COMMAND_FAILED && refusal.origin === origin) return refusal;
   return commandFailedRefusal(origin, command, refusedActCause(refusal));
 }
 

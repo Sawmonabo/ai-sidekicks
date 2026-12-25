@@ -83,11 +83,12 @@ export function useWindowSessionActions({
       const next = current.get(sessionId);
       if (next === undefined || (next.state !== state && isRetiredSession(next))) {
         frameStore.dropSessionView(sessionId);
-        sessionStoreRegistry.close(sessionId);
+        // A retired session still owns its unsent draft and any message on the way back.
         if (next === undefined) {
+          sessionStoreRegistry.close(sessionId);
           frameStore.toasts.forgetSession(sessionId);
           const composer = findComposerRenderers();
-          if (composer !== undefined) draftStore.clear(composer.draftKey(sessionId));
+          if (composer !== undefined) draftStore.forgetSession(composer.draftKey(sessionId));
         }
         setEdit((held) => {
           if (held === undefined || held.kind === "renameGroup") return held;

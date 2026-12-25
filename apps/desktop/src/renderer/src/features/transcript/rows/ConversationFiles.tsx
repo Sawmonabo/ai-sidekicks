@@ -20,8 +20,11 @@ import {
   type SessionArtifacts,
 } from "#renderer/services/artifacts/hooks/useSessionArtifacts.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { openChanges, unavailableFile } from "#renderer/services/daemon/session/open-changes.js";
-import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import {
+  openChanges,
+  openReview,
+  unavailableFile,
+} from "#renderer/services/daemon/session/open-changes.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -207,15 +210,7 @@ function conversationFiles({
     open,
     openChanges:
       canOpenPanes && isProject
-        ? (owner) =>
-            panes.readFileOpen(sessionId, owner, async (signal) => {
-              const checkout = await readSessionWorkspace(bridge, sessionId, { signal });
-              if (isReadAbandoned(signal)) return;
-              if (checkout.status === "refused") return checkout.refusal;
-              if (!checkout.value) return unavailableFile();
-              session.composerRequests.review("changes");
-              panes.request({ sessionId, address: { kind: "diff", entity: checkout.value } });
-            })
+        ? (owner) => openReview(bridge, session, frameStore, owner, "changes")
         : undefined,
     subscribe(path, listener) {
       let entry = visible.get(path);

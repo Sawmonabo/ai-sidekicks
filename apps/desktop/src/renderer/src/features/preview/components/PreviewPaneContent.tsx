@@ -25,6 +25,8 @@ import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { PREVIEW_ZOOM_KEYS } from "../handback/chord/mirror.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useAnnounceBannerRefusal } from "#renderer/hooks/announce/useAnnounceBannerRefusal.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { usePreviewPaneActs } from "../hooks/usePreviewPaneActs.js";
@@ -230,6 +232,13 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
           ) : null}
         </form>
 
+        {props.marks?.saveRefusal && (
+          <InlineRefusal
+            code="draft-save-failed"
+            detail={refusedActWords("save draft", props.marks.saveRefusal)}
+            attempt={props.marks.saveRefusal}
+          />
+        )}
         {props.feedback?.refusal ? (
           <RefusalBanner {...props.feedback.refusal} onDismiss={props.feedback.dismiss} />
         ) : null}

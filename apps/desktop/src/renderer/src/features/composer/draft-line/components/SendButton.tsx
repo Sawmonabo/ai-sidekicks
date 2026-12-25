@@ -12,8 +12,8 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 
-import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
-import { useRefusalBannerEscalation } from "../../hooks/useRefusalBannerEscalation.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { COMPOSER_REFUSAL_ORIGIN, sendFailedLabel } from "../send/refusals.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { leadChangeFor } from "../../chips/lead-change.js";
 import { carriesNothing } from "../send/router.js";
@@ -43,9 +43,6 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
   const { controller } = props;
   // Read here, where it is drawn, so an act's change re-renders Send alone.
   const { status, refusal, lateRefusal } = useSendControllerReading(controller.readings);
-  // A send that learned the session is gone also escalates to a frame banner; the hook decides
-  // which codes qualify and raises each condition once.
-  useRefusalBannerEscalation(props.frameStore, refusal);
   const isSending = status === "sending";
   const change = leadChangeFor(props.sessionStore);
   const { isWriting } = useSyncExternalStore(change.subscribe, change.snapshot);
@@ -56,16 +53,12 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
   );
   const held = useSyncExternalStore(props.heldDraft.subscribe, props.heldDraft.snapshot);
   useSendKeybinding(props.region, controller.send);
-  const commandRefusal: ExtendedRefusal | undefined =
-    lateRefusal ??
-    (refusal?.origin === CONSOLE_COMMAND_REFUSAL_ORIGIN || refusal?.code === "command-unexecutable"
-      ? refusal
-      : undefined);
-  useDismissCommandRefusal(
-    props.region,
-    commandRefusal !== undefined,
-    controller.dismissLateRefusal,
-  );
+  const failed: ExtendedRefusal | undefined = lateRefusal ?? refusal;
+  const command =
+    lateRefusal !== undefined ||
+    failed?.origin === CONSOLE_COMMAND_REFUSAL_ORIGIN ||
+    failed?.code === "command-unexecutable";
+  useDismissCommandRefusal(props.region, command, controller.dismissLateRefusal);
 
   return (
     <>
@@ -79,16 +72,24 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
           void controller.send();
         }}
       />
-      {commandRefusal === undefined ? null : (
-        <div className="meridian-composer__send-refusal meridian-composer__send-refusal--late">
-          <RefusalWithRemedy refusal={commandRefusal} />
-        </div>
-      )}
-      {commandRefusal !== undefined || refusal === undefined ? null : (
-        // Through the remedy join: a refusal such as `session.notFound` has a next move the
-        // daemon's sentence lacks.
-        <div className="meridian-composer__send-refusal">
-          <RefusalWithRemedy refusal={refusal} />
+      {failed && (
+        <div
+          className={
+            command
+              ? "meridian-composer__send-refusal meridian-composer__send-refusal--late"
+              : "meridian-composer__send-refusal"
+          }
+        >
+          <InlineRefusal
+            code="composer-act-failed"
+            detail={
+              failed.origin === COMPOSER_REFUSAL_ORIGIN ||
+              (failed.origin === CONSOLE_COMMAND_REFUSAL_ORIGIN && failed.code === "command-failed")
+                ? failed.detail
+                : sendFailedLabel(failed)
+            }
+            attempt={failed}
+          />
         </div>
       )}
     </>

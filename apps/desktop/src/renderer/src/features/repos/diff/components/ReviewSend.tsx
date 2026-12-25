@@ -4,13 +4,15 @@ import type {
   GitReviewSubmitResponse,
   ReviewSubmitVerdict,
 } from "@ai-sidekicks/contracts/git/hosting";
-import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { requestWords } from "#renderer/lib/change-request.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { useReviewAct } from "../hooks/useReviewAct.js";
+import { reviewNoteVersion } from "#renderer/services/daemon/session/review-note.js";
+import { useDraftSaveLine } from "#renderer/store/session/hooks/useDraftSaveLine.js";
+import { useNotesTransfer, useReviewAct } from "../hooks/useReviewAct.js";
 import {
   noteLocation,
   type HostedReview,
@@ -28,59 +30,86 @@ const VERDICTS = [
 /** Hand the notes to the composer first. If deletion fails, retry only that step. */
 export function SteerWithNotes({
   review,
-  notes,
 }: {
   readonly review: ReviewSession;
-  readonly notes: readonly ReviewNote[];
 }): React.JSX.Element | null {
   const { session, bridge, sessionId, isLive } = review;
-  const [placed, setPlaced] = useState<readonly ReviewNote[]>();
-  const { pending, reading, run } = useReviewAct(session, sessionId);
+  const { notes, edits } = review.held;
+  const { placed, setPlaced, action } = useNotesTransfer(session);
+  const { pending, reading, run } = action;
+  const [standing] = useState(reading);
+  const save = useDraftSaveLine(session, sessionId);
   const [first, ...rest] = placed ?? notes;
-  if (!first) return null;
-  const disabled = isLive && placed === undefined;
+  if (!first && !save.refusal && reading.status !== "refused") return null;
+  const reason = edits.size
+    ? "Save or cancel your note edits first."
+    : isLive && placed === undefined
+      ? "Send from the chat box while the sidekick is working"
+      : undefined;
   return (
     <div className="meridian-review__line">
-      <HoverLabel
-        textRole="description"
-        text={disabled ? "Send from the chat box while the sidekick is working" : undefined}
-      >
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          aria-disabled={disabled}
-          disabled={pending}
-          onClick={() => {
-            if (disabled) return;
-            run(
-              async () => {
-                if (placed === undefined) {
-                  const words = [
-                    "Address these review notes:",
-                    ...notes.map((note) => `${noteLocation(note)} · ${note.body}`),
-                  ].join("\n");
-                  const caret = {
-                    selectionStart: words.length,
-                    selectionEnd: words.length,
-                    textLength: words.length,
-                  };
-                  const refusal = await session.composerRequests.returnToDraft({ words, caret });
-                  if (refusal) return { status: "refused", refusal } as const;
-                  setPlaced(notes);
-                }
-                return callDaemon(bridge, "session.reviewNote.delete", {
-                  sessionId,
-                  noteIds: [first.noteId, ...rest.map((note) => note.noteId)],
-                });
-              },
-              () => setPlaced(undefined),
-            );
-          }}
-        >
-          {placed ? "Clear notes added to the draft" : "Steer the sidekick"}
-        </button>
-      </HoverLabel>
-      {reading.status === "refused" && <InlineRefusal {...reading.refusal} />}
+      {first && (
+        <HoverLabel textRole="description" text={reason}>
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-disabled={reason !== undefined}
+            disabled={pending}
+            onClick={() => {
+              if (reason !== undefined) return;
+              run<unknown>(
+                async () => {
+                  if (placed === undefined) {
+                    const words = [
+                      "Address these review notes:",
+                      ...notes.map((note) => `${noteLocation(note)} · ${note.body}`),
+                    ].join("\n");
+                    const caret = {
+                      selectionStart: words.length,
+                      selectionEnd: words.length,
+                      textLength: words.length,
+                    };
+                    const refusal = await session.composerRequests.returnToDraft({
+                      words,
+                      caret,
+                      reviewNotes: true,
+                      saveFailureOwner: save.owner,
+                    });
+                    if (refusal) return { status: "refused", refusal } as const;
+                    setPlaced(notes);
+                  }
+                  return callDaemon(bridge, "session.reviewNote.delete", {
+                    sessionId,
+                    notes: [reviewNoteVersion(first), ...rest.map(reviewNoteVersion)],
+                  });
+                },
+                () => setPlaced(undefined),
+              );
+            }}
+          >
+            {placed ? "Clear notes added to the draft" : "Steer the sidekick"}
+          </button>
+        </HoverLabel>
+      )}
+      {save.refusal && (
+        <InlineRefusal
+          code="draft-save-failed"
+          detail={refusedActWords("save draft", save.refusal)}
+          attempt={save.refusal}
+        />
+      )}
+      {reading.status === "refused" && (placed || reading.refusal.code === "notes-removed") && (
+        <InlineRefusal
+          code="review-notes-failed"
+          detail={
+            placed
+              ? refusedActWords("clear review notes", reading.refusal)
+              : "Couldn’t add notes · The draft changed"
+          }
+          attempt={reading.refusal}
+          isStanding={standing === reading}
+        />
+      )}
     </div>
   );
 }
@@ -88,7 +117,6 @@ export function SteerWithNotes({
 /** Keep the send result with its original locations after posted notes leave the session. */
 export function ReviewSend({
   review,
-  notes,
   kind,
   posted,
   enabled,
@@ -98,7 +126,6 @@ export function ReviewSend({
   target,
 }: {
   readonly review: HostedReview;
-  readonly notes: readonly ReviewNote[];
   readonly kind: GitHostKind | undefined;
   readonly posted: () => void;
   readonly enabled: boolean;
@@ -108,6 +135,7 @@ export function ReviewSend({
   readonly target: ReviewTarget;
 }): React.JSX.Element {
   const { bridge, request, sessionId } = review;
+  const { notes } = review.held;
   const words = requestWords(kind);
   // Keep the review text through a reload. A verdict belongs to the reviewed tip alone.
   const { value: verdict, publish: setVerdict } = useSubjectScopedState<ReviewSubmitVerdict>(

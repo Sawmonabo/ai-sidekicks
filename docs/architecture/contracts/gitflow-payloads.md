@@ -442,9 +442,14 @@ interface SessionReviewNoteAddRequest {
   startLine?: number;
   body: string;
 }
+interface ReviewNoteVersion {
+  noteId: string;
+  body: string;
+  updatedAt: string;
+}
 interface SessionReviewNoteUpdateRequest {
   sessionId: SessionId;
-  noteId: string;
+  original: ReviewNoteVersion;
   body: string;
 }
 interface SessionReviewNoteResponse {
@@ -452,10 +457,10 @@ interface SessionReviewNoteResponse {
 }
 interface SessionReviewNoteDeleteRequest {
   sessionId: SessionId;
-  noteIds: string[]; // one press discards every note behind one question, and a steer clears every note
+  notes: ReviewNoteVersion[]; // the notes shown on confirmation or placed in the saved draft
 }
 interface SessionReviewNoteDeleteResponse {
-  removedNoteIds: string[]; // the notes this delete discarded; an id the session did not hold is left out
+  removedNoteIds: string[]; // only versions the service removed
 }
 interface SessionReviewNoteSubscribeRequest {
   sessionId: SessionId;
@@ -514,7 +519,7 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 
 **Interrupted submissions.** The session saves a receipt before publishing, including for a verdict or summary without notes. A repeated submission key with the same request returns the recorded result once settled. While the outcome is unknown, the daemon refuses new submissions to that request and edits or removal of the selected notes. `git.review.recover` checks the original host identifiers and can discard unchanged unpublished drafts without posting a second review. If the host cannot establish the outcome, the reviewer checks the original request in a browser and supplies `resolution` to settle only the confirmed items locally.
 
-**The held-note store and its verbs.** A review note is a DRAFT the daemon holds, scoped to the session, in the same session-scoped store as the composer draft and its staged files, so a half-written review reaches the person's other devices; typed unsent text is never written to renderer-local storage. `session.reviewNote.add` adds a note located at a file and a line — its path (the old path on a renamed file), its side, its line or range of lines — with its own words and the `comparison` it was written against, which is what a press on the note walks back to; `session.reviewNote.update` edits a held note's words; `session.reviewNote.delete` takes `noteIds`, an array, because one press discards every note behind one question and a steer clears every note at once; and `session.reviewNote.subscribe` is the session's notes, live. A note leaves in exactly one of three ways — composed into the composer draft as a steer, posted as part of one review through `git.review.submit`, or discarded — and nothing else. The daemon checks each held note against the diff it points into and marks a note whose line no longer exists as stranded: it stays readable, editable and deletable, and is left out of a posted review, as is a note on uncommitted lines. Once a note is posted it stops being a held note and becomes a hosting thread, which takes `git.reviewThread.reply` and `git.reviewThread.resolve` and never the note's edit and delete. What is fixed here is the store — session-scoped, daemon-held, one home per note — and the `noteId` that `git.review.submit`'s result and the adapter's `submitReview` address a note by.
+**The held-note store and its verbs.** A review note is a DRAFT the daemon holds, scoped to the session, in the same session-scoped store as the composer draft and its staged files, so a half-written review reaches the person's other devices; typed unsent text is never written to renderer-local storage. `session.reviewNote.add` adds a note located at a file and a line — its path (the old path on a renamed file), its side, its line or range of lines — with its own words and the `comparison` it was written against, which is what a press on the note walks back to. `session.reviewNote.update` replaces the words only if the version seen when editing began still matches. `session.reviewNote.delete` takes the versions the person confirmed or placed in a saved draft and removes matching notes in one write. Both operations compare the note id, edit time and original words so even edits in the same millisecond remain distinct. Missing or changed notes are omitted from `removedNoteIds`. `session.reviewNote.subscribe` follows the live set. A note leaves in exactly one of three ways — composed into the composer draft as a steer, posted as part of one review through `git.review.submit`, or discarded — and nothing else. The daemon checks each held note against the diff it points into and marks a note whose line no longer exists as stranded: it stays readable, editable and deletable, and is left out of a posted review, as is a note on uncommitted lines. Once a note is posted it stops being a held note and becomes a hosting thread, which takes `git.reviewThread.reply` and `git.reviewThread.resolve` and never the note's edit and delete. What is fixed here is the store — session-scoped, daemon-held, one home per note — and the `noteId` that `git.review.submit`'s result and the adapter's `submitReview` address a note by.
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |

@@ -15,6 +15,7 @@ import { QuestionProvider, SessionPrompts } from "../question-card/SessionQuesti
 import { childControls } from "#renderer/registries/transcript/child.js";
 import { ChildControls } from "../steer/components/ChildControls.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
+import { sessionComposition } from "../hooks/useHeldDraft.js";
 import { goalCommand } from "../command-list/goal.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
 import { DraftComposer, MessageComposer } from "../Composer.js";
@@ -40,6 +41,7 @@ export function registerComposerView(): void {
     questionOptions: QuestionOptions,
     open: (props) => createElement(MessageComposer, props),
     draftKey: composerDraftKey,
+    prepareDraft: sessionComposition,
     promote: promoteDraft,
     draft: (props) => createElement(DraftComposer, props),
     draftMessages: (props) => {

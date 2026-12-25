@@ -4,8 +4,8 @@ import { sessionMentions } from "#renderer/store/session/mentions.js";
 // running or not. A message sent mid-turn waits on the session's queue until the agent takes it
 // at its next step, so a run-addressed composer sends the same call as a session-addressed one.
 //
-// Resolution is pure and separate from dispatch. Ids are read through the wire readers, so an
-// unreadable id is a rendered refusal that names it, and a rejected call propagates. A message
+// Resolution is pure and separate from dispatch. An unreadable id refuses the send without
+// exposing the identifier, and a rejected call propagates. A message
 // with no words still goes when it carries a staged file; one carrying nothing does nothing and
 // draws no line. Trimming only decides blankness; the
 // wire gets the user's bytes, and slash rules read the raw text, so indented text starting with
@@ -110,8 +110,8 @@ export class ComposerSendRouter {
         refusal: composerRefusal(
           "reading-sessions",
           directory.status === "failed"
-            ? "Couldn’t read sessions."
-            : "Reading sessions. Try sending again in a moment.",
+            ? "Send failed · Couldn’t read sessions"
+            : "Send failed · Still reading sessions",
         ),
       };
     }
@@ -128,7 +128,7 @@ export class ComposerSendRouter {
         outcome: "refused",
         refusal: composerRefusal(
           "ambiguous-session",
-          "Several sessions share that name. Pick one from the list.",
+          "Send failed · Several sessions share that name",
         ),
       };
     }

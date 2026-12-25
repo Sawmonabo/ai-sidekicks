@@ -181,6 +181,8 @@ ts_constants! {
     PREVIEW_BROWSER_CANNOT_START_CODE = RefusalCode::PreviewBrowserCannotStart;
     /// The longest note a comment or a box carries.
     PREVIEW_MARK_NOTE_MAX_LEN = marks::PREVIEW_MARK_NOTE_MAX_LEN;
+    /// A mark cannot be staged once its frozen page has been released or replaced.
+    PREVIEW_MARK_SNAPSHOT_NOT_HELD_CODE = RefusalCode::PreviewMarkSnapshotNotHeld;
     /// The longest input message id the daemon mints.
     PREVIEW_INPUT_MESSAGE_ID_MAX_LEN = screencast::PREVIEW_INPUT_MESSAGE_ID_MAX_LEN;
     /// The longest save id the daemon mints.

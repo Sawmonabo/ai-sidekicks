@@ -5,7 +5,6 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -50,6 +49,7 @@ export function sessionComposition(
         : {
             saving: {
               clock,
+              follow: (take) => followSessionDraft(bridge, sessionId, take),
               save: (draft, expectedRevision) =>
                 callDaemon(bridge, "session.draft.update", { sessionId, draft, expectedRevision }),
             },
@@ -61,8 +61,23 @@ export function sessionComposition(
         : new ComposerStaging(stagingCallsOver(bridge, sessionId), heldDraft, () =>
             crypto.randomUUID(),
           );
+    sessionStore.composerRequests.holdDraft({
+      restoreMessage: (handBack) => heldDraft.restoreMessage(handBack),
+      hasAttachment: (id) => heldDraft.hasAttachment(id),
+      hasDraft: () => hasDraft(heldDraft, staging),
+      dispose: () => heldDraft.dispose(),
+    });
     return { heldDraft, staging };
   });
+}
+
+/** Contents being copied still need protection from an automatic restore. */
+export function hasDraft(held: ComposerHeldDraft, staging: ComposerStaging | undefined): boolean {
+  return (
+    held.hasContent ||
+    (staging?.snapshot().pending.length ?? 0) > 0 ||
+    staging?.picking !== undefined
+  );
 }
 
 /** Follow the open session's draft for the life of this composer. */
@@ -83,18 +98,13 @@ export function useHeldDraft(
     if (wireSessionId === undefined) {
       return undefined;
     }
-    heldDraft.start(() => followSessionDraft(bridge, wireSessionId, heldDraft.take));
-    const withdraw = pendingSaves.register(async () => {
-      const failure = await heldDraft.flush();
-      if (failure) throw new Error(failure.code);
-    });
+    heldDraft.start();
     const saveOnClose = (): void => {
       heldDraft.saveNow();
     };
     ownerWindow.addEventListener("pagehide", saveOnClose);
     return () => {
       ownerWindow.removeEventListener("pagehide", saveOnClose);
-      withdraw();
       heldDraft.stop();
     };
   }, [bridge, sessionId, heldDraft, ownerWindow]);

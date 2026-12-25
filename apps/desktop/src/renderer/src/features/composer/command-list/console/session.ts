@@ -5,6 +5,7 @@ import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import { showReview } from "#renderer/services/daemon/session/open-changes.js";
 import {
   inspectorRequests,
   toggleAutoMemory,
@@ -127,8 +128,7 @@ export function mountedActions(
       if (isReadAbandoned(signal)) return { status: "not-run" };
       if (changes.status === "refused") return changes;
       if (changes.value.files.length === 0) return AS_TYPED;
-      sessionStore.composerRequests.review(changes);
-      panes.request({ sessionId, address: { kind: "diff", entity: workspace.value } });
+      showReview(input.frameStore, sessionStore, workspace.value, changes);
       return APPLIED;
     } finally {
       finish();

@@ -229,6 +229,7 @@ export class OpenSessionEntry {
 
   /** Release the store subscriptions, drop every listener and dispose the queue and scheduler. */
   public dispose(): void {
+    this.store.composerRequests.dispose();
     this.#releaseCauseCapture();
     this.#releaseTailRejoin();
     this.#streamPositions.clear();

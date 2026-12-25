@@ -1,14 +1,15 @@
 import { useState } from "react";
 import { AttachmentChip } from "#renderer/components/AttachmentChip/AttachmentChip.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { HeldReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
-import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import { reviewNoteVersion } from "#renderer/services/daemon/session/review-note.js";
+import { openReview } from "#renderer/services/daemon/session/open-changes.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -22,9 +23,18 @@ export function ReviewNoteChip({
 }): React.JSX.Element {
   const { sessionStore, frameStore, bridge } = composer;
   const sessionId = heldIdAsWireId<SessionId>(sessionStore.sessionId);
-  const [discard, setDiscard] = useState<HeldReviewNotes["notes"]>();
+  const editing = held.edits.size > 0 ? "editing" : undefined;
+  const { value: confirming, publish: confirm } = useSubjectScopedState(
+    held.notes,
+    editing,
+    () => false,
+  );
   const [pending, setPending] = useState(false);
-  const [failure, setFailure] = useState<ExtendedRefusal | string>();
+  const { value: failure, publish: setFailure } = useSubjectScopedState<string | undefined>(
+    sessionStore,
+    editing,
+    () => undefined,
+  );
   const scope = useReadScope(sessionStore, sessionId);
   const name = held.notes.length === 1 ? "1 note" : `${formatCount(held.notes.length)} notes`;
 
@@ -33,49 +43,53 @@ export function ReviewNoteChip({
     setPending(true);
     setFailure(undefined);
     const owner = scope.openRound();
-    await frameStore.paneOpenRequests.readFileOpen(sessionId, owner.signal, async (signal) => {
-      const reply = await readSessionWorkspace(bridge, sessionId, { signal });
-      if (signal.aborted) return;
-      if (reply.status === "refused") return setFailure(reply.refusal);
-      if (!reply.value) return setFailure("Couldn't open review · Working folder gone");
-      sessionStore.composerRequests.review("notes");
-      frameStore.paneOpenRequests.request({
-        sessionId,
-        address: { kind: "diff", entity: reply.value },
-      });
-    });
+    const refusal = await openReview(bridge, sessionStore, frameStore, owner.signal, "notes");
+    if (!owner.isCurrent) return;
+    if (refusal) setFailure(refusedActWords("open Review", refusal));
     setPending(false);
   }
 
   async function remove(): Promise<void> {
-    if (discard !== held.notes || discard[0] === undefined || pending) return;
+    const [first, ...rest] = held.notes;
+    if (!confirming || !first || pending || editing) return;
     setPending(true);
+    const owner = scope.openRound();
     setFailure(undefined);
     const reply = await callDaemon(bridge, "session.reviewNote.delete", {
       sessionId,
-      noteIds: [discard[0].noteId, ...discard.slice(1).map((note) => note.noteId)],
+      notes: [reviewNoteVersion(first), ...rest.map(reviewNoteVersion)],
     });
+    if (!owner.isCurrent) return;
     setPending(false);
-    if (reply.status === "refused") setFailure(reply.refusal);
-    else setDiscard(undefined);
+    if (reply.status === "refused") {
+      setFailure(refusedActWords("discard notes", reply.refusal));
+      return;
+    }
+    confirm(false);
+    if (reply.value.removedNoteIds.length !== held.notes.length) {
+      setFailure("Some notes changed or were already removed. New edits were kept.");
+    }
   }
 
   return (
     <>
       {held.failed && (
-        <>
-          Couldn't load notes <TryAgainButton onPress={held.retry} />
-        </>
+        <InlineRefusal
+          isQuiet
+          code="review-notes-read"
+          detail="Couldn't load notes"
+          onTryAgain={held.retry}
+        />
       )}
       {held.notes.length > 0 &&
-        (discard === held.notes ? (
+        (confirming ? (
           <>
             Discard {name}?{" "}
             <button
               type="button"
               className="meridian-clickable-word"
               disabled={pending}
-              onClick={() => setDiscard(undefined)}
+              onClick={() => confirm(false)}
             >
               Cancel
             </button>{" "}
@@ -94,10 +108,18 @@ export function ReviewNoteChip({
             name={name}
             sizeBytes={undefined}
             open={() => void open()}
-            remove={() => setDiscard(held.notes)}
+            remove={() => {
+              if (pending) return;
+              if (editing) {
+                setFailure("Save or cancel your edits in Review before discarding notes.");
+                return;
+              }
+              setFailure(undefined);
+              confirm(true);
+            }}
           />
         ))}
-      {typeof failure === "string" ? failure : failure && <InlineRefusal {...failure} />}
+      {failure && <InlineRefusal code="review-notes-failed" detail={failure} />}
     </>
   );
 }

@@ -10,13 +10,17 @@ import type {
   RememberedScope,
 } from "@ai-sidekicks/contracts/approval";
 
-import { refusalRemedyFor } from "#renderer/lib/refusal/remedies.js";
+import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 
-/**
- * Whether the record's answers are still offered: false once it leaves `pending`, or once a
- * `settled` refusal (answered elsewhere) has landed against it.
- */
+const SETTLED_ANSWERS: ReadonlySet<string> = new Set<RefusalCode>([
+  "agent.intervention.idempotencyConflict",
+  "agent.run.notFound",
+  "session.notFound",
+  "approval.alreadyResolved",
+]);
+
+/** A settled answer withdraws the controls even before the next projection arrives. */
 export function isApprovalAnswerable(
   record: ApprovalProjectionRow,
   refusal: Refusal | undefined,
@@ -24,7 +28,7 @@ export function isApprovalAnswerable(
   if (record.state !== "pending") {
     return false;
   }
-  return refusal === undefined || refusalRemedyFor(refusal.code)?.settled !== true;
+  return refusal === undefined || !SETTLED_ANSWERS.has(refusal.code);
 }
 
 /**

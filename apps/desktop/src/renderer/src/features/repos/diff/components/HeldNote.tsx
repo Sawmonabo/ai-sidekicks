@@ -1,7 +1,8 @@
-import { useState } from "react";
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { reviewNoteVersion } from "#renderer/services/daemon/session/review-note.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
 import { noteLocation, type ReviewSession } from "../review.js";
 
@@ -10,15 +11,22 @@ export function HeldNote({
   review,
   note,
   jump,
+  removed = false,
 }: {
   readonly review: ReviewSession;
   readonly note: ReviewNote;
   readonly jump?: (note: ReviewNote) => void;
+  readonly removed?: boolean;
 }): React.JSX.Element {
-  const { bridge, sessionId } = review;
+  const { bridge, sessionId, held } = review;
   const { noteId } = note;
-  const [edit, setEdit] = useState<string>();
+  const edit = held.edits.get(noteId);
   const { pending, reading, run, clear } = useReviewAct(bridge, noteId);
+  // Keep the local words available to copy if a new reading arrives mid-edit.
+  const changed =
+    removed ||
+    (edit !== undefined &&
+      (edit.original.body !== note.body || edit.original.updatedAt !== note.updatedAt));
   return (
     <div className="meridian-review__card">
       {jump && !note.stranded ? (
@@ -35,28 +43,28 @@ export function HeldNote({
       ) : (
         <textarea
           className="meridian-form__input"
-          value={edit}
+          value={edit.body}
           aria-label="Edit note"
-          onChange={(event) => setEdit(event.currentTarget.value)}
+          onChange={(event) => held.edit(edit.original, event.currentTarget.value)}
           disabled={pending}
         />
       )}
       <div className="meridian-review__line">
-        {edit !== undefined && (
+        {edit !== undefined && !removed && (
           <button
             type="button"
             className="meridian-clickable-word"
-            disabled={pending || !edit.trim()}
+            disabled={pending || changed || !edit.body.trim()}
             onClick={() =>
-              run(
-                () =>
-                  callDaemon(bridge, "session.reviewNote.update", {
-                    sessionId,
-                    noteId,
-                    body: edit,
-                  }),
-                () => setEdit(undefined),
-              )
+              run(async () => {
+                const reply = await callDaemon(bridge, "session.reviewNote.update", {
+                  sessionId,
+                  original: reviewNoteVersion(edit.original),
+                  body: edit.body,
+                });
+                if (reply.status === "served") held.finishEdit(edit);
+                return reply;
+              })
             }
           >
             Save
@@ -68,28 +76,53 @@ export function HeldNote({
           disabled={pending}
           onClick={() => {
             clear();
-            setEdit(edit === undefined ? note.body : undefined);
+            held.edit(note, edit === undefined ? note.body : undefined);
           }}
         >
           {edit === undefined ? "Edit" : "Cancel"}
         </button>
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          disabled={pending}
-          onClick={() =>
-            run(() =>
-              callDaemon(bridge, "session.reviewNote.delete", {
-                sessionId,
-                noteIds: [noteId],
-              }),
-            )
-          }
-        >
-          Delete
-        </button>
+        {!removed && (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            disabled={pending || changed}
+            onClick={() =>
+              run(async () => {
+                const reply = await callDaemon(bridge, "session.reviewNote.delete", {
+                  sessionId,
+                  notes: [reviewNoteVersion(edit?.original ?? note)],
+                });
+                if (
+                  edit &&
+                  reply.status === "served" &&
+                  reply.value.removedNoteIds.includes(noteId)
+                ) {
+                  held.finishEdit(edit);
+                }
+                return reply;
+              })
+            }
+          >
+            Delete
+          </button>
+        )}
       </div>
-      {reading.status === "refused" && <InlineRefusal {...reading.refusal} />}
+      {changed && !pending ? (
+        <InlineRefusal
+          code="review-note-changed"
+          detail={
+            removed
+              ? "This note was removed. Copy your edit before cancelling."
+              : "This note changed. Copy your edit, then cancel to see the latest version."
+          }
+        />
+      ) : reading.status === "refused" ? (
+        <InlineRefusal
+          code="review-note-failed"
+          detail={refusedActWords("change review note", reading.refusal)}
+          attempt={reading.refusal}
+        />
+      ) : null}
     </div>
   );
 }

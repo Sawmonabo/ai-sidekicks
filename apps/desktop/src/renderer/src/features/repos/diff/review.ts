@@ -5,6 +5,7 @@ import type {
 import type { GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
 import type { ReviewNote, ReviewNoteSide } from "@ai-sidekicks/contracts/review-note";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { HeldReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
@@ -26,6 +27,7 @@ export interface ReviewSession {
   readonly session: SessionStore;
   readonly sessionId: SessionId;
   readonly isLive: boolean;
+  readonly held: HeldReviewNotes;
 }
 
 /** The host facts and actions for the request whose diff is on screen. */

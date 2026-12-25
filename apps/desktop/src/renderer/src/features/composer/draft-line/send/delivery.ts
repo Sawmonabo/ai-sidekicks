@@ -5,7 +5,7 @@ import type { SessionAttachmentSummary } from "@ai-sidekicks/contracts/session/d
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import { attachmentName } from "#renderer/lib/attachment-name.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import {
   CALL_REJECTED_FALLBACK,
@@ -229,28 +229,20 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         ...(refusal.folder === undefined ? {} : { folder: refusal.folder }),
       };
       undoEdit?.();
-      sentMessages.fail(failure);
+      const settleReturn = sentMessages.returnFailed(failure);
       if (sending === undefined) {
         staging?.restore(files.filter((file): file is PendingCopy => "source" in file));
       }
       const handBack = composerRequests.returnToDraft({
         words: request.content,
         sent: restored,
+        saveFailureOwner: "failed-send",
         ...(unanswered === undefined ? {} : { unanswered }),
         ...(caret === undefined ? {} : { caret }),
       });
       message.refused?.();
       const saveRefusal = await handBack;
-      if (
-        saveRefusal !== undefined &&
-        unanswered?.confirmed !== true &&
-        sentMessages
-          .snapshot()
-          .some((entry) => entry.key === failure.key && entry.kind === "failed")
-      ) {
-        const cause = refusalCause(saveRefusal.code, saveRefusal.reason, saveRefusal.detail);
-        sentMessages.relabel({ ...failure, label: `${failure.label} · ${cause}` });
-      }
+      settleReturn(saveRefusal && refusedActWords("save draft", saveRefusal));
     }
   };
   await send(message.copies, message.command);

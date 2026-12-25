@@ -14,7 +14,7 @@ import type { ComposerStaging } from "../attachments/staging.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
 import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
 import { ComposerHeldDraft } from "../held-draft/holder.js";
-import type { SessionComposition } from "./useHeldDraft.js";
+import { hasDraft, type SessionComposition } from "./useHeldDraft.js";
 
 interface EditComposition extends SessionComposition {
   readonly draftStore: DraftStore;
@@ -36,17 +36,18 @@ export function useServeComposerRequests(
   const { composerRequests } = sessionStore;
   const current = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
   useEffect(() => {
+    const returned = heldDraft.takeReturnedCaret();
+    if (returned && !composerRequests.editSnapshot()) lineCaret?.place(returned);
     return composerRequests.serve({
-      hasDraft: () =>
-        draftStore.read(draftKey) !== undefined ||
-        Object.keys(heldDraft.snapshot().extras).length > 0 ||
-        (staging?.snapshot().pending.length ?? 0) > 0 ||
-        staging?.picking !== undefined,
+      hasAttachment: (id) => heldDraft.hasAttachment(id),
+      hasDraft: () => hasDraft(heldDraft, staging),
       returnToDraft: async (handBack) => {
         if (handBack.unanswered?.confirmed === true) {
           return undefined;
         }
         const saved = heldDraft.restoreMessage(handBack);
+        const owner = handBack.saveFailureOwner;
+        if (owner && owner !== "failed-send" && owner.signal.aborted) return await saved;
         if (handBack.append && composerRequests.editSnapshot() === undefined) {
           const end = draftStore.read(draftKey)?.text.length ?? 0;
           lineCaret?.place({ selectionStart: end, selectionEnd: end, textLength: end }, true);

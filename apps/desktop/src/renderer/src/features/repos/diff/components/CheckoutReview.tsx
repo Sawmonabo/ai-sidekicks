@@ -2,6 +2,7 @@ import "./CheckoutReview.css";
 import { useMemo, useState } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { requestWords } from "#renderer/lib/change-request.js";
@@ -68,10 +69,10 @@ export function CheckoutReview({
       const current = run.state === undefined ? undefined : readRunState(run.state);
       return current !== undefined && isLiveRunState(current);
     });
-  const review: ReviewSession = { bridge, session, sessionId, isLive };
+  const held = useReviewNotes(session, bridge);
+  const review: ReviewSession = { bridge, session, sessionId, isLive, held };
   const branch = useBranchContext(bridge, session, sessionId, Boolean(repoMountId));
   const context = branch.state.kind === "loaded" ? branch.state.value : undefined;
-  const held = useReviewNotes(session, bridge);
   const { notes, pendingReviews } = held;
   const { value: recovered, publish: record } = useSubjectScopedState<RecoveredReview | undefined>(
     session,
@@ -264,10 +265,19 @@ export function CheckoutReview({
         />
         {moved && <div>{words.name} moved on — reload before submitting a review.</div>}
         {held.failed && (
-          <div>
-            Couldn't load notes <TryAgainButton onPress={held.retry} />
-          </div>
+          <InlineRefusal
+            isQuiet
+            code="review-notes-read"
+            detail="Couldn't load notes"
+            onTryAgain={held.retry}
+          />
         )}
+        {held.ready &&
+          Array.from(held.edits.values(), ({ original }) =>
+            notes.some((note) => note.noteId === original.noteId) ? null : (
+              <HeldNote key={original.noteId} review={review} note={original} removed />
+            ),
+          )}
         {host.failed && (
           <div>
             Couldn't load {words.name.toLowerCase()} <TryAgainButton onPress={host.retry} />
@@ -337,7 +347,7 @@ export function CheckoutReview({
               <HeldNote key={note.noteId} note={note} review={review} jump={checkout.openNote} />
             ))}
             {held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
-              <SteerWithNotes review={review} notes={notes} />
+              <SteerWithNotes review={review} />
             )}
           </>
         ) : (
@@ -358,10 +368,9 @@ export function CheckoutReview({
             initialSummary={draft.summary}
             awaitingConfirmation={hasPendingReview}
             review={hosted}
-            notes={notes}
             kind={kind}
             target={target}
-            enabled={held.ready && !host.failed && !moved && ready}
+            enabled={held.ready && !held.edits.size && !host.failed && !moved && ready}
             olderCommit={reviewingOlderCommit}
             posted={() => openRequest(hosted.request.number)}
           />

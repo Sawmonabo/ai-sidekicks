@@ -81,15 +81,13 @@ export function mountDraftLine(options: {
   if (!(line instanceof HTMLTextAreaElement)) {
     throw new Error("the send bar rendered no draft line");
   }
-  return { result, line, frameStore };
+  return { result, line };
 }
 
 /** One mounted line and Send, with the stores a case reads. */
 interface MountedDraftLine {
   readonly result: RenderResult;
   readonly line: HTMLTextAreaElement;
-  /** The window store the bar escalates into, for a case that reads its banners. */
-  readonly frameStore: WindowStore;
 }
 
 /**

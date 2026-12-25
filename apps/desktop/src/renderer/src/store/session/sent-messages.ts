@@ -92,6 +92,8 @@ export class SentMessages {
   readonly #changes = new Emitter<void>("sent messages");
   #entries: readonly SentMessageEntry[] = [];
   readonly #unanswered = new Map<string, UnansweredSend>();
+  /** An outstanding draft save may outlive its view, but never a retry of this key. */
+  readonly #returning = new Map<string, { line: FailedSend }>();
   #hasViewClosed = false;
 
   /** The entries as they stand, one array between changes. */
@@ -124,6 +126,9 @@ export class SentMessages {
 
   /** A late acknowledgment withdraws its failure and only that press's untouched hand-back. */
   public confirm(keys: ReadonlyMap<string, string>): void {
+    for (const key of this.#returning.keys()) {
+      if (keys.has(key)) this.#returning.delete(key);
+    }
     for (const [key, send] of this.#unanswered) {
       if (keys.has(key)) {
         send.confirmed = true;
@@ -157,11 +162,14 @@ export class SentMessages {
 
   /** Remove one failure whose cause the person fixed. */
   public dismiss(key: string): void {
+    this.#returning.delete(key);
     this.#publish(this.#entries.filter((entry) => entry.kind !== "failed" || entry.key !== key));
   }
 
   /** A requested move can wait until a run ends, even after this row has scrolled away. */
   public waitForFolder(key: string, pendingFolder: string): void {
+    const returning = this.#returning.get(key);
+    if (returning) returning.line = { ...returning.line, pendingFolder };
     this.#publish(
       this.#entries.map((entry) =>
         entry.kind === "failed" && entry.key === key ? { ...entry, pendingFolder } : entry,
@@ -243,6 +251,7 @@ export class SentMessages {
    * while the session's view is closed, its row leaves with no line.
    */
   public fail(failed: Omit<FailedSend, "kind">): void {
+    this.#returning.delete(failed.key);
     if (this.#hasViewClosed) {
       this.#publish(this.#entries.filter((entry) => entry.key !== failed.key));
       return;
@@ -256,18 +265,27 @@ export class SentMessages {
   }
 
   /**
-   * The failed send's line under its key reads `failed.label` from now on, standing again where
-   * its view closed over it, since a refused save of its words is said whatever the view did.
+   * A refused save of the returned words belongs to this press's line even if its view closed.
+   * Dismissing or retrying the press retires that right before another row can take the key.
    */
-  public relabel(failed: Omit<FailedSend, "kind">): void {
-    const relabeled: FailedSend = { kind: "failed", ...failed };
-    this.#publish(
-      this.#entries.some((entry) => entry.kind === "failed" && entry.key === failed.key)
-        ? this.#entries.map((entry) =>
-            entry.kind === "failed" && entry.key === failed.key ? relabeled : entry,
-          )
-        : [...this.#entries, relabeled],
-    );
+  public returnFailed(failed: Omit<FailedSend, "kind">): (saveFailure?: string) => void {
+    const { key } = failed;
+    this.fail(failed);
+    const attempt: { line: FailedSend } = { line: { ...failed, kind: "failed" } };
+    this.#returning.set(key, attempt);
+    return (saveFailure) => {
+      if (this.#returning.get(key) !== attempt) return;
+      this.#returning.delete(key);
+      if (!saveFailure) return;
+      const relabeled = { ...attempt.line, label: `${failed.label} · ${saveFailure}` };
+      this.#publish(
+        this.#entries.some((entry) => entry.key === key)
+          ? this.#entries.map((entry) =>
+              entry.kind === "failed" && entry.key === key ? relabeled : entry,
+            )
+          : [...this.#entries, relabeled],
+      );
+    };
   }
 
   /** A view of the session opened: a send that fails from now on leaves its line. */

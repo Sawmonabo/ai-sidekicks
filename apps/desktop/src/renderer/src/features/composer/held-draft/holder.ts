@@ -18,13 +18,18 @@ import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 
 import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { SessionDraftFrame } from "#renderer/services/daemon/session-draft.js";
 import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
 import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
-import type { DraftHandBack, SentDraftExtras } from "#renderer/store/session/composer-requests.js";
+import {
+  SESSION_GONE,
+  type DraftHandBack,
+  type SentDraftExtras,
+} from "#renderer/store/session/composer-requests.js";
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "../bounds.js";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
 import { mergeDrafts, skillPickKey } from "./merge.js";
@@ -36,11 +41,14 @@ export interface HeldDraftReading {
   readonly files: readonly MessageAttachmentSummary[];
   /** Why the last save was refused, until a save lands; a stale save is merged, never shown. */
   readonly saveRefusal: ExtendedRefusal | undefined;
+  readonly saveWasShown?: boolean;
 }
 
 /** How a holder saves: the daemon call, and the clock the pause is timed on. */
 export interface DraftSaving {
   readonly clock: Clock;
+  /** The regular session stream also covers a late save with no composer mounted. */
+  readonly follow?: (take: (frame: SessionDraftFrame) => void) => () => void;
   /** Save `draft` over `expectedRevision`; answers the daemon's reply, never rejects. */
   readonly save: (
     draft: SessionDraft,
@@ -65,6 +73,7 @@ export class ComposerHeldDraft {
   /** Failed presses form an ordered prefix ahead of whatever the person has typed since. */
   #returned: DraftHandBack[] = [];
   #returnedEntry: DraftEntry | undefined;
+  #pendingCaret: DraftHandBack["caret"];
   #returnedExtras: SessionDraftExtras | undefined;
   #beforeReturns: SessionDraftExtras | undefined;
   #isRestoring = false;
@@ -73,11 +82,15 @@ export class ComposerHeldDraft {
   /** The draft as the daemon last held it to this holder's knowledge. */
   #synced: SessionDraft = EMPTY_DRAFT;
   /** The draft a save in flight carries, which its echo on the stream must not merge. */
-  #inFlight: SessionDraft | undefined;
+  #inFlight: { readonly draft: SessionDraft; readonly watchers: SaveWatcher[] } | undefined;
   #saveAgain = false;
   #awaitingRevision: ExtendedRefusal | undefined;
+  #streamLost = false;
   #pause: ScheduledHandle | undefined;
   #views = 0;
+  #discarded = false;
+  #withdrawSave: (() => void) | undefined;
+  #closing: Promise<void> | undefined;
   #stopFollowing: (() => void) | undefined;
   #releaseLine: (() => void) | undefined;
   #mayRefill = false;
@@ -85,7 +98,9 @@ export class ComposerHeldDraft {
   /** The call each skill picked here wrote into the line, by the pick's key. */
   readonly #callFormByPick = new Map<string, string>();
   /** Who waits for the next save that carries the draft as it stood when they asked. */
-  #saveWatchers: ((refusal: ExtendedRefusal | undefined) => void)[] = [];
+  #saveWatchers: SaveWatcher[] = [];
+  #reportedElsewhere = false;
+  #releaseFailureOwner: (() => void) | undefined;
 
   /** The reading as it stands. Stable between changes. */
   public snapshot = (): HeldDraftReading => this.#reading;
@@ -95,21 +110,28 @@ export class ComposerHeldDraft {
 
   /** Take one delivery of the daemon's draft. A lost draft keeps what is shown. */
   public take = (frame: SessionDraftFrame): void => {
+    if (this.#discarded) return;
+    this.#streamLost = frame.kind === "lost";
     if (frame.kind === "lost") {
       if (this.#awaitingRevision) {
         this.#answerSaveWatchers(this.#saveWatchers, this.#awaitingRevision);
         this.#awaitingRevision = undefined;
+        this.#releaseIdle();
       }
       return;
     }
     if (frame.held.revision <= this.#revision) {
-      if (frame.held.revision === this.#revision && this.#reading.saveRefusal) this.saveNow();
+      if (
+        frame.held.revision === this.#revision &&
+        (this.#reading.saveRefusal || this.#reportedElsewhere)
+      )
+        this.saveNow();
       return;
     }
     this.#awaitingRevision = undefined;
     const held = frame.held.draft;
     this.#revision = frame.held.revision;
-    if (this.#inFlight !== undefined && sameDraft(held, this.#inFlight)) {
+    if (this.#inFlight !== undefined && sameDraft(held, this.#inFlight.draft)) {
       // This holder's own save, heard on the stream before its reply.
       this.#synced = held;
       return;
@@ -136,17 +158,14 @@ export class ComposerHeldDraft {
   }
 
   /** Follow the line's words, saving after each pause, until `stop` saves what is left. */
-  public start(follow?: () => () => void): void {
+  public start(): void {
+    if (this.#discarded) return;
     this.#views += 1;
     if (this.#views > 1) {
       return;
     }
-    this.#releaseLine ??= this.#draftStore.retain(this.#draftKey);
-    if (this.#mayRefill && !this.#draftStore.read(this.#draftKey)) {
-      this.#draftStore.write(this.#draftKey, this.#synced.text);
-    }
-    this.#mayRefill = false;
-    this.#stopFollowing ??= follow?.();
+    this.#closing = undefined;
+    this.#hold();
     if (!sameDraft(this.#current(), this.#synced)) {
       this.#armPause();
     }
@@ -160,21 +179,53 @@ export class ComposerHeldDraft {
 
   /** Stop following the line and save any unsaved words now: the session is being left. */
   public stop(): void {
+    if (this.#discarded) return;
     this.#views -= 1;
     if (this.#views > 0) {
       return;
     }
     this.#stopWatchingLine?.();
     this.#stopWatchingLine = undefined;
-    // A stale save needs the newer revision on the stream even after the view goes away.
-    void pendingSaves.writing(this.flush()).then((refusal) => {
-      if (this.#views > 0) return;
-      this.#stopFollowing?.();
-      this.#stopFollowing = undefined;
-      this.#mayRefill = !refusal && this.#synced.text.length > 0;
-      this.#releaseLine?.();
-      this.#releaseLine = undefined;
+    // A failed save remains registered for shutdown. The next mount sees its text and refusal.
+    void pendingSaves.writing(this.#saveForClose()).catch(() => {
+      // The holder already published the refusal. Only a successful save releases the line.
     });
+  }
+
+  /** A confirmed session deletion retires its late hand-backs and any pending save. */
+  public dispose(): void {
+    if (this.#discarded) return;
+    this.#discarded = true;
+    this.#stopWatchingLine?.();
+    this.#stopFollowing?.();
+    if (this.#saving) this.#cancelPause(this.#saving);
+    this.#releaseFailureOwner?.();
+    this.#forgetReturns();
+    this.#release();
+    this.#answerSaveWatchers(this.#saveWatchers, SESSION_GONE);
+  }
+
+  /** A dormant saved line can be evicted from the window cache and refilled on return. */
+  public get hasContent(): boolean {
+    return (
+      this.#mayRefill ||
+      this.#draftStore.read(this.#draftKey) !== undefined ||
+      Object.keys(this.#reading.extras).length > 0
+    );
+  }
+
+  /** Retrying a failed save must never reinsert a chip removed from the draft. */
+  public hasAttachment(id: string): boolean {
+    return this.#reading.extras.attachments?.some((artifactId) => artifactId === id) === true;
+  }
+
+  /** Restore the selection of an unchanged failed press once, when its composer returns. */
+  public takeReturnedCaret(): DraftHandBack["caret"] {
+    const caret = this.#pendingCaret;
+    this.#pendingCaret = undefined;
+    return this.#draftStore.read(this.#draftKey)?.text === this.#returnedEntry?.text
+      ? caret
+      : undefined;
   }
 
   /**
@@ -338,11 +389,16 @@ export class ComposerHeldDraft {
   }
 
   /** Insert a failed press after earlier returns and before the next draft, then save it. */
-  public async restoreMessage(handBack: DraftHandBack): Promise<ExtendedRefusal | undefined> {
+  public async restoreMessage({
+    saveFailureOwner,
+    ...handBack
+  }: DraftHandBack): Promise<ExtendedRefusal | undefined> {
+    if (this.#discarded) return SESSION_GONE;
+    this.#hold();
     if (handBack.append) {
       const existing = this.#draftStore.read(this.#draftKey)?.text ?? "";
       this.#draftStore.write(this.#draftKey, wordsAheadOf(existing, handBack.words));
-      return this.flush();
+      return this.flush(saveFailureOwner);
     }
     if (handBack.attachmentEdit) {
       const { previous, next } = handBack.attachmentEdit;
@@ -352,13 +408,21 @@ export class ComposerHeldDraft {
         !this.#reading.files.some((file) => file.artifactId === next.artifactId)
       )
         this.addFiles([next]);
-      return this.flush();
+      return this.flush(saveFailureOwner);
     }
     const { unanswered } = handBack;
     if (unanswered?.confirmed === true) {
+      this.#releaseIdle();
       return undefined;
     }
     this.#checkReturnedWords();
+    if (handBack.reviewNotes) {
+      // A retry can arrive through a remounted Review pane or a newly restored draft.
+      const text = this.#draftStore.read(this.#draftKey)?.text;
+      if (hasBlock(text ?? "", handBack.words)) {
+        return this.flush(saveFailureOwner, handBack.words);
+      }
+    }
     const typed = this.#typedSinceReturns();
     const { extras, files } = this.#reading;
     const { sent } = handBack;
@@ -398,6 +462,10 @@ export class ComposerHeldDraft {
       unanswered.onConfirmation = () => this.#withdraw(handBack);
     }
     this.#writeReturns(typed);
+    if (this.#views === 0 && saveFailureOwner === "failed-send") {
+      this.#pendingCaret =
+        this.#returnedEntry?.text === handBack.words ? handBack.caret : undefined;
+    }
     this.#returnedExtras = {
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(skills.length === 0 ? {} : { skills }),
@@ -409,43 +477,119 @@ export class ComposerHeldDraft {
       extras: this.#returnedExtras,
       files: attachments.flatMap((id) => available.get(id) ?? []),
     });
-    return this.flush();
+    return this.flush(saveFailureOwner, handBack.reviewNotes ? handBack.words : undefined);
   }
 
   /** Save the draft now when it differs from what the daemon holds; one save at a time. */
   public saveNow(): void {
+    if (this.#discarded) {
+      this.#answerSaveWatchers(this.#saveWatchers, SESSION_GONE);
+      return;
+    }
     const saving = this.#saving;
     if (saving === undefined) {
       this.#answerSaveWatchers(this.#saveWatchers, undefined);
       return;
     }
+    this.#hold();
     this.#cancelPause(saving);
-    if (this.#inFlight !== undefined) {
-      // The save after this one carries what the watchers wait for.
-      this.#saveAgain = true;
+    const draft = this.#current();
+    if (this.#inFlight) {
+      // Leaving a view and quitting can ask about the same edit in one turn. A refused
+      // save must reach both callers without a second write or a second failure line.
+      this.#saveAgain = !sameDraft(this.#inFlight.draft, draft);
+      if (!this.#saveAgain) {
+        this.#inFlight.watchers.push(...this.#saveWatchers);
+        this.#saveWatchers = [];
+      }
       return;
     }
-    const draft = this.#current();
     if (sameDraft(draft, this.#synced)) {
+      this.#publishRefusal(undefined);
       this.#answerSaveWatchers(this.#saveWatchers, undefined);
+      this.#releaseIdle();
       return;
     }
     const expectedRevision = this.#revision;
     const watchers = this.#saveWatchers;
     this.#saveWatchers = [];
-    this.#inFlight = draft;
+    this.#inFlight = { draft, watchers };
     void saving.save(draft, expectedRevision).then((reply) => {
       this.#inFlight = undefined;
+      if (this.#discarded) {
+        this.#answerSaveWatchers(watchers, SESSION_GONE);
+        return;
+      }
       this.#settle(draft, expectedRevision, reply, watchers);
+      this.#releaseIdle();
     });
   }
 
   /** Wait through any save already in flight until the current edit reaches the daemon. */
-  public flush(): Promise<ExtendedRefusal | undefined> {
+  public flush(
+    owner?: DraftHandBack["saveFailureOwner"],
+    reviewWords?: string,
+  ): Promise<ExtendedRefusal | undefined> {
     return new Promise<ExtendedRefusal | undefined>((resolve) => {
-      this.#saveWatchers.push(resolve);
+      this.#saveWatchers.push({ owner, reviewWords, resolve });
       this.saveNow();
     });
+  }
+
+  #hold(): void {
+    if (this.#views === 0 && !this.#saving?.follow) return;
+    this.#releaseLine ??= this.#draftStore.retain(this.#draftKey, () => this.dispose());
+    if (this.#mayRefill && !this.#draftStore.read(this.#draftKey)) {
+      this.#draftStore.write(this.#draftKey, this.#synced.text);
+      if (this.#returnedEntry?.text === this.#synced.text) {
+        this.#returnedEntry = this.#draftStore.read(this.#draftKey);
+      }
+    }
+    this.#mayRefill = false;
+    if (this.#saving?.follow && !this.#stopFollowing) {
+      this.#withdrawSave ??= pendingSaves.register(() => this.#saveForClose());
+      this.#streamLost = false;
+      this.#stopFollowing = this.#saving.follow(this.take);
+    }
+  }
+
+  #saveForClose(): Promise<void> {
+    if (this.#closing) return this.#closing;
+    const saving: Promise<void> = this.flush().then((refusal) => {
+      if (this.#discarded) return;
+      if (this.#views === 0 && this.#closing === saving) {
+        this.#closing = undefined;
+        this.#releaseIdle();
+      }
+      if (refusal) throw new Error(refusal.code);
+    });
+    if (this.#views === 0) this.#closing = saving;
+    return saving;
+  }
+
+  #releaseIdle(): void {
+    if (
+      this.#views > 0 ||
+      this.#closing ||
+      this.#inFlight ||
+      this.#awaitingRevision ||
+      this.#pause ||
+      !this.#releaseLine
+    )
+      return;
+    this.#stopFollowing?.();
+    this.#stopFollowing = undefined;
+    if (sameDraft(this.#current(), this.#synced)) {
+      this.#mayRefill = this.#synced.text.length > 0;
+      this.#release();
+    }
+  }
+
+  #release(): void {
+    this.#withdrawSave?.();
+    this.#withdrawSave = undefined;
+    this.#releaseLine?.();
+    this.#releaseLine = undefined;
   }
 
   #returnedWords(): string {
@@ -480,12 +624,13 @@ export class ComposerHeldDraft {
       return;
     }
     const prefix = this.#returnedWords();
-    if (prefix.length > 0 && !entry?.text.startsWith(`${prefix}\n`)) {
+    if (prefix.length > 0 && entry?.text !== prefix && !entry?.text.startsWith(`${prefix}\n`)) {
       this.#forgetReturns();
     }
   }
 
   #forgetReturns(): void {
+    this.#pendingCaret = undefined;
     for (const part of this.#returned) {
       part.unanswered?.forget();
     }
@@ -497,12 +642,16 @@ export class ComposerHeldDraft {
 
   // A delayed queue report owns just this press, never a newer pick or the rest of the line.
   #withdraw(part: DraftHandBack): void {
+    if (this.#discarded) return;
+    this.#hold();
     this.#checkReturnedWords();
     const before = this.#beforeReturns;
     if (before === undefined || !this.#returned.includes(part)) {
+      this.#releaseIdle();
       return;
     }
     const typed = this.#typedSinceReturns();
+    this.#pendingCaret = undefined;
     this.#returned = this.#returned.filter((each) => each !== part);
     if (this.#returned.length === 0) {
       this.#beforeReturns = undefined;
@@ -561,23 +710,27 @@ export class ComposerHeldDraft {
     draft: SessionDraft,
     expectedRevision: number,
     reply: DaemonReply<SessionDraftUpdateResponse>,
-    watchers: readonly ((refusal: ExtendedRefusal | undefined) => void)[],
+    watchers: readonly SaveWatcher[],
   ): void {
     if (reply.status === "served") {
-      this.#revision = Math.max(this.#revision, reply.value.revision);
+      if (this.#revision <= reply.value.revision) {
+        this.#revision = reply.value.revision;
+        this.#synced = draft;
+      }
       this.#awaitingRevision = undefined;
-      this.#synced = draft;
       this.#publishRefusal(undefined);
-      this.#answerSaveWatchers(watchers, undefined);
+      this.#answerSaveWatchers(watchers, undefined, draft);
     } else if (reply.refusal.code === SESSION_DRAFT_REVISION_STALE_CODE) {
       // A newer draft is held. Where the stream has brought it, `take` merged it and the draft is
       // saved again over it now; otherwise its arrival merges and saves. Either save carries what
       // the watchers wait for.
       this.#saveAgain = this.#revision > expectedRevision;
-      if (!this.#saveAgain) this.#awaitingRevision = reply.refusal;
       this.#saveWatchers = [...watchers, ...this.#saveWatchers];
+      if (!this.#saveAgain) {
+        if (this.#streamLost) this.#answerSaveWatchers(this.#saveWatchers, reply.refusal);
+        else this.#awaitingRevision = reply.refusal;
+      }
     } else {
-      this.#publishRefusal(reply.refusal);
       this.#answerSaveWatchers(watchers, reply.refusal);
     }
     if (this.#saveAgain) {
@@ -587,23 +740,42 @@ export class ComposerHeldDraft {
   }
 
   #answerSaveWatchers(
-    watchers: readonly ((refusal: ExtendedRefusal | undefined) => void)[],
+    watchers: readonly SaveWatcher[],
     refusal: ExtendedRefusal | undefined,
+    saved?: SessionDraft,
   ): void {
     if (watchers === this.#saveWatchers) {
       this.#saveWatchers = [];
     }
+    if (refusal && !this.#discarded) {
+      const owner = watchers.find(
+        (watcher) => watcher.owner !== "failed-send" && watcher.owner?.signal.aborted === false,
+      )?.owner;
+      const send = watchers.some((watcher) => watcher.owner === "failed-send");
+      this.#publishRefusal(refusal, send ? "failed-send" : owner);
+    }
     for (const watcher of watchers) {
-      watcher(refusal);
+      // Notes may have been undone while an earlier save was in flight. Only a saved draft
+      // carrying the whole block can authorize their removal from Review.
+      if (
+        !refusal &&
+        watcher.reviewWords !== undefined &&
+        !hasBlock((saved ?? this.#current()).text, watcher.reviewWords)
+      ) {
+        watcher.resolve(refuse("composer", "notes-removed", "The draft changed"));
+      } else {
+        watcher.resolve(refusal);
+      }
     }
   }
 
   /** Restart the pause after a change to the words or the extras. */
   #armPause(): void {
     const saving = this.#saving;
-    if (saving === undefined) {
+    if (this.#discarded || saving === undefined) {
       return;
     }
+    this.#hold();
     this.#cancelPause(saving);
     this.#pause = saving.clock.scheduleTimeout(() => {
       this.#pause = undefined;
@@ -624,9 +796,27 @@ export class ComposerHeldDraft {
     return { text, extras: this.extrasFor(text) };
   }
 
-  #publishRefusal(saveRefusal: ExtendedRefusal | undefined): void {
+  #publishRefusal(
+    refusal: ExtendedRefusal | undefined,
+    owner?: DraftHandBack["saveFailureOwner"],
+    saveWasShown = false,
+  ): void {
+    this.#releaseFailureOwner?.();
+    this.#releaseFailureOwner = undefined;
+    // The signal only transfers the line. A save already sent always runs to completion.
+    if (owner && owner !== "failed-send") {
+      const transfer = (): void => this.#publishRefusal(refusal, undefined, true);
+      owner.signal.addEventListener("abort", transfer, { once: true });
+      owner.publish(refusal);
+      this.#releaseFailureOwner = () => {
+        owner.signal.removeEventListener("abort", transfer);
+        if (!owner.signal.aborted) owner.publish(undefined);
+      };
+    }
+    this.#reportedElsewhere = owner !== undefined;
+    const saveRefusal = this.#reportedElsewhere ? undefined : refusal;
     if (this.#reading.saveRefusal !== saveRefusal) {
-      this.#publish({ ...this.#reading, saveRefusal });
+      this.#publish({ ...this.#reading, saveRefusal, saveWasShown });
     }
   }
 
@@ -661,3 +851,13 @@ const EMPTY_DRAFT: SessionDraft = { text: "", extras: {} };
 
 /** A draft with nothing riding with its words and no refused save. */
 const NOTHING_HELD: HeldDraftReading = { extras: {}, files: [], saveRefusal: undefined };
+
+interface SaveWatcher {
+  readonly owner: DraftHandBack["saveFailureOwner"];
+  readonly reviewWords: string | undefined;
+  readonly resolve: (refusal: ExtendedRefusal | undefined) => void;
+}
+
+function hasBlock(text: string, words: string): boolean {
+  return `\n${text}\n`.includes(`\n${words}\n`);
+}

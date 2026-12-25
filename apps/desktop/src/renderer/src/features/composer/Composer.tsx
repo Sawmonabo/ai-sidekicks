@@ -11,6 +11,7 @@ import {
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { type SubjectScopedDisposal } from "#renderer/lib/subject-scoped/disposal.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -331,7 +332,12 @@ function ComposerBody({
           }
         />
         {regular.reading.saveRefusal === undefined ? null : (
-          <InlineRefusal {...regular.reading.saveRefusal} />
+          <InlineRefusal
+            code="draft-save-failed"
+            detail={refusedActWords("save draft", regular.reading.saveRefusal)}
+            attempt={regular.reading.saveRefusal}
+            isStanding={regular.reading.saveWasShown}
+          />
         )}
         {wireSessionId === undefined || staging === undefined ? (
           <ComposerToolbar {...props} sessionContext={sessionContext} />

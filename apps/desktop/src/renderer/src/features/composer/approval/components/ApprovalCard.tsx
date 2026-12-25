@@ -22,7 +22,8 @@ import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { clampedRowIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
-import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { approvalAnswer, isApprovalAnswerable } from "../offer.js";
 import { approvalSummaryLine, type ApprovalPlace } from "../summary.js";
@@ -273,7 +274,11 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
 
       {props.refusal === undefined ? null : (
         <div className="meridian-composer-approval-refusal">
-          <RefusalWithRemedy refusal={props.refusal} />
+          <InlineRefusal
+            code="approval-answer-failed"
+            detail={refusedActWords("answer request", props.refusal)}
+            attempt={props.refusal}
+          />
         </div>
       )}
     </article>

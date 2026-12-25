@@ -29,11 +29,7 @@ export interface ComposerProps {
   /** The session the composer is addressed within. */
   readonly sessionStore: SessionStore;
   readonly bridge: PlatformBridge;
-  /**
-   * The window store a refusal that changes what the whole session can do (the session is gone)
-   * is escalated to, so it is drawn across the frame rather than under one control. Required,
-   * so a mount that forgot it cannot be mistaken for one that meant no escalation.
-   */
+  /** The window that opens sessions and panes from the composer. */
   readonly frameStore: WindowStore;
   /** Where the unsent message body lives; drafts stay out of durable storage. */
   readonly draftStore: DraftStore;
@@ -95,6 +91,13 @@ export interface ComposerRenderers {
   readonly draft: (props: DraftComposerProps) => React.ReactNode;
   /** Identify the in-memory message to discard when a session is purged. */
   readonly draftKey: (sessionId: string) => string;
+  /** An independently restored pane can hand work to a draft before its first view opens. */
+  readonly prepareDraft: (
+    bridge: PlatformBridge,
+    sessionStore: SessionStore,
+    draftStore: DraftStore,
+    clock: Clock,
+  ) => void;
   /** Transfer a draft to a newly created session before its first send. */
   readonly promote: (
     view: DraftView,

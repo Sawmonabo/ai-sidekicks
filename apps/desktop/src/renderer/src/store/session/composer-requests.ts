@@ -2,9 +2,8 @@
 // draft, with what a send took from it, a waiting message put into the draft to edit, and a waiting
 // message sent ahead of the turn. The transcript and the composer are separate features, so the
 // composer serves these requests here, on the session store both read, and the transcript reads
-// back which waiting message is being edited. A hand-back made while no composer of the session is
-// mounted waits here and reaches the next composer that mounts, once, so it lands whole in its own
-// session's draft whichever session is in view. A refusal a command's answer brings after its line
+// back which waiting message is being edited. The regular draft still saves while away. Only a
+// request arriving before that draft exists waits for its first mount. A command's refusal after its line
 // cleared waits here the same way, so the session's composer draws it whenever it is in view,
 // until the person's next key or edit in its line or its next act.
 
@@ -18,6 +17,7 @@ import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 import type { UnansweredSend } from "./sent-messages.js";
 import type { HeldValues } from "./held-values.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
 /** A literal change may only select a real diff row. A checked file can also stand alone. */
@@ -47,8 +47,18 @@ export interface SentDraftExtras {
   readonly callFormByPick: ReadonlyMap<string, string>;
 }
 
+/** A pane can show the draft holder's refusal for as long as this control is present. */
+export interface DraftSaveOwner {
+  readonly signal: AbortSignal;
+  readonly publish: (refusal: ExtendedRefusal | undefined) => void;
+}
+
 /** What goes back into the draft: words, ahead of anything typed, and what a send took too. */
 export interface DraftHandBack {
+  /** A failed send reports its own save. A pane owns the line while it is still on screen. */
+  readonly saveFailureOwner?: "failed-send" | DraftSaveOwner;
+  /** A retry of the same Review transfer must save the existing text only. */
+  readonly reviewNotes?: true;
   /** A single staged attachment edited outside the composer leaves its words untouched. */
   readonly attachmentEdit?: {
     readonly previous: string | undefined;
@@ -102,6 +112,8 @@ export type DraftEdit = MessageEdit & {
 export interface ComposerRequestHandlers {
   /** Whether the regular draft has unsent words or picks. */
   readonly hasDraft: () => boolean;
+  /** Whether a failed attachment save can be retried without staging a new attachment. */
+  readonly hasAttachment: (id: string) => boolean;
   /**
    * Puts the words back into the draft, ahead of anything typed there, and what the send took back
    * beside them. Answers the refusal of the save that carries them, or `undefined` once it lands.
@@ -132,6 +144,8 @@ export class ComposerRequests {
   readonly #changes = new Emitter<void>("composer requests");
 
   readonly #handlers: ComposerRequestHandlers[] = [];
+  #draft: SessionDraftOwner | undefined;
+  #disposed = false;
 
   #edit: DraftEdit | undefined = undefined;
 
@@ -139,7 +153,7 @@ export class ComposerRequests {
   /** Hand-backs made while no composer was mounted, in the order made, each with its answer. */
   #waitingHandBacks: {
     readonly handBack: DraftHandBack;
-    readonly answer: (refusal: Promise<ExtendedRefusal | undefined>) => void;
+    readonly answer: (refusal: Promise<ExtendedRefusal | undefined> | ExtendedRefusal) => void;
   }[] = [];
   /** The waiting message the draft is editing, or `undefined`. */
   public editSnapshot = (): DraftEdit | undefined => this.#edit;
@@ -147,6 +161,21 @@ export class ComposerRequests {
   public lateRefusalSnapshot = (): ExtendedRefusal | undefined => this.#lateRefusal;
   /** Watch which waiting message the draft is editing, and the late refusal. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
+
+  /** Keep the regular draft available when a late send settles after the view has gone. */
+  public holdDraft(draft: SessionDraftOwner): void {
+    if (this.#disposed) draft.dispose();
+    else this.#draft = draft;
+  }
+
+  /** The session disappeared or its registry shut down. A view close alone never calls this. */
+  public dispose(): void {
+    this.#disposed = true;
+    this.#draft?.dispose();
+    this.#draft = undefined;
+    for (const { answer } of this.#waitingHandBacks) answer(SESSION_GONE);
+    this.#waitingHandBacks = [];
+  }
 
   /** Hand the comparison or Notes tab that opened Review to the mounted or next pane. */
   public review(changes: ReviewDestination): void {
@@ -189,28 +218,44 @@ export class ComposerRequests {
   }
 
   /**
-   * Puts `handBack` back into the draft, at once when a composer is mounted and when the next one
-   * mounts otherwise. Answers the refusal of the save that carries it, or `undefined`.
+   * A mounted composer can also set the caret. A late reply still saves through its own draft.
    */
   public async returnToDraft(handBack: DraftHandBack): Promise<ExtendedRefusal | undefined> {
+    if (this.#disposed) return SESSION_GONE;
     const handlers = this.#handlers.at(-1);
     if (handlers !== undefined) {
       return await handlers.returnToDraft(handBack);
     }
+    if (this.#draft) return await this.#draft.restoreMessage(handBack);
     return await new Promise<ExtendedRefusal | undefined>((resolve) => {
       this.#waitingHandBacks.push({ handBack, answer: resolve });
     });
   }
 
-  /** Add formatted text below the current draft and surface any save refusal in the composer. */
+  /** Add formatted text below the current draft. Its holder reports any failed save. */
   public async appendToDraft(words: string): Promise<void> {
-    const refusal = await this.returnToDraft({ words, append: true });
-    if (refusal !== undefined) this.postLateRefusal(refusal);
+    await this.returnToDraft({ words, append: true });
   }
 
   /** Whether a restore would affect a draft the person already started. */
   public hasDraft(): boolean {
-    return this.#waitingHandBacks.length > 0 || this.#handlers.at(-1)?.hasDraft() === true;
+    const owner = this.#handlers.at(-1) ?? this.#draft;
+    return this.#waitingHandBacks.length > 0 || owner?.hasDraft() === true;
+  }
+
+  /** Retry only the save, and only while the draft still holds that exact attachment. */
+  public retryAttachmentSave(
+    id: string,
+    owner: DraftSaveOwner,
+    focus: boolean,
+  ): Promise<ExtendedRefusal | undefined> | undefined {
+    const draft = this.#handlers.at(-1) ?? this.#draft;
+    if (!draft?.hasAttachment(id)) return undefined;
+    return this.returnToDraft({
+      words: "",
+      attachmentEdit: { previous: undefined, next: undefined, focus },
+      saveFailureOwner: owner,
+    });
   }
 
   /** Put a message in the editor if its composer is still mounted after a preview. */
@@ -262,3 +307,13 @@ export class ComposerRequests {
     return handlers;
   }
 }
+
+interface SessionDraftOwner {
+  readonly restoreMessage: ComposerRequestHandlers["returnToDraft"];
+  readonly hasDraft: ComposerRequestHandlers["hasDraft"];
+  readonly hasAttachment: ComposerRequestHandlers["hasAttachment"];
+  readonly dispose: () => void;
+}
+
+/** A deleted session cannot accept a delayed draft update. */
+export const SESSION_GONE: ExtendedRefusal = refuse("composer", "session-gone", "Session gone");

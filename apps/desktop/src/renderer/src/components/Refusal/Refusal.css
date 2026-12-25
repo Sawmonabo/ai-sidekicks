@@ -1,4 +1,4 @@
-/* The four refusal shapes: inline, strip, card and banner. Red means something failed. */
+/* Inline refusals, strips and pane banners. Red means something failed. */
 
 .meridian-refusal__message {
   margin: 0;
@@ -63,24 +63,6 @@
   margin-inline-start: auto;
 }
 
-/* card: the session's history now contains this refusal. */
-.meridian-refusal--card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-2);
-  padding: var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge);
-  border-inline-start: var(--meridian-leading-edge) solid var(--meridian-red-mark);
-  border-radius: var(--meridian-radius-md);
-  background: var(--meridian-surface);
-}
-
-.meridian-refusal__head {
-  display: flex;
-  align-items: center;
-  gap: var(--meridian-space-2);
-}
-
 /*
  * banner: what the whole room can do has changed, so it spans the frame. The span comes from
  * being a block-level flex container, not `inline-size: 100%`, which plus padding would overflow
@@ -136,20 +118,4 @@
 .meridian-refusal__dismiss:hover {
   background: var(--meridian-surface);
   color: var(--meridian-text);
-}
-
-/*
- * The remedy region: what the `action` prop receives. Muted and a size down, with no box of its
- * own, since a boxed remedy beside a boxed refusal would present one fact as two.
- */
-.meridian-refusal-remedy {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
-  font-size: var(--meridian-text-xs);
-  color: var(--meridian-text-muted);
-}
-
-.meridian-refusal-remedy__move {
-  margin: 0;
 }

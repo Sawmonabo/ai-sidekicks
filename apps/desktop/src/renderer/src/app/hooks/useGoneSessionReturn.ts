@@ -34,7 +34,7 @@ export function useGoneSessionReturn(
         !canOpenSession(entry)
       ) {
         frameStore.dropSessionView(route.sessionId);
-        registry.close(route.sessionId);
+        if (!entry) registry.close(route.sessionId);
       }
     }
   }, [directory, frameStore, layout, registry]);

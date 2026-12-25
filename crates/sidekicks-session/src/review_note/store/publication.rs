@@ -12,7 +12,6 @@ use sidekicks_contracts::git::hosting::{
     GitReviewSubmitRequest, GitReviewSubmitResponse, ReviewNoteFailure,
 };
 use sidekicks_contracts::git::local::GitSettledPayload;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::review_note::{
     CommittedReviewNoteComparison, ReviewNote, ReviewNoteComparison, ReviewNoteId, ReviewNoteScope,
@@ -22,7 +21,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -36,7 +34,7 @@ use sidekicks_workspace::git::process::hosting::{HostReview, HostingError, Revie
 
 use super::{
     NoteLocation, ReviewNoteStoreError, SessionReviewNoteStore, note_of, session_exists,
-    write_while_session_exists,
+    unavailable, write_while_session_exists,
 };
 
 type Publication = (GitReviewSubmitRequest, HostReview);
@@ -371,10 +369,6 @@ impl HeldReview<'_> {
         recorded?;
         Ok(())
     }
-}
-
-fn unavailable(message: &str) -> ReviewNoteStoreError {
-    DomainError::new(message, RefusalCode::GitActionUnavailable).into()
 }
 
 fn digest(request: &GitReviewSubmitRequest) -> String {

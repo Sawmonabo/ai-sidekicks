@@ -1,14 +1,55 @@
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
+import { missingWorkingFolderRefusal } from "#renderer/lib/code-words.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { ReviewFile } from "#renderer/store/session/composer-requests.js";
+import type { ReviewDestination, ReviewFile } from "#renderer/store/session/composer-requests.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { callDaemon } from "../reply.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
+import { readSessionWorkspace, type InspectedCheckout } from "./workspace.js";
+
+/** Deliver the requested tab and its checkout to the same session, including on first open. */
+export function showReview(
+  frame: WindowStore,
+  session: SessionStore,
+  checkout: InspectedCheckout,
+  destination: ReviewDestination,
+  restoreFocus?: () => void,
+): void {
+  session.composerRequests.review(destination);
+  const { sessionsTrackList } = frame.getState();
+  if (sessionsTrackList !== undefined) frame.toggleSessionsTrackList(sessionsTrackList);
+  frame.paneOpenRequests.request({
+    sessionId: session.sessionId,
+    address: { kind: "diff", entity: checkout },
+    restoreFocus,
+  });
+}
+
+/** Header, held notes and transcript compete for one open. A later press wins. */
+export function openReview(
+  bridge: PlatformBridge,
+  session: SessionStore,
+  frame: WindowStore,
+  owner: AbortSignal,
+  destination: Exclude<ReviewDestination, { readonly value: unknown }>,
+  options?: { restoreFocus: () => void; refresh: () => void },
+): Promise<Refusal | undefined> {
+  return frame.paneOpenRequests.readFileOpen(session.sessionId, owner, async (signal) => {
+    const checkout = await readSessionWorkspace(bridge, session.sessionId, { signal });
+    if (isReadAbandoned(signal)) return;
+    if (checkout.status === "refused") return checkout.refusal;
+    if (!checkout.value) {
+      options?.refresh();
+      return missingWorkingFolderRefusal();
+    }
+    showReview(frame, session, checkout.value, destination, options?.restoreFocus);
+  });
+}
 
 /** Missing and outside names are indistinguishable at the press. */
 export function unavailableFile(): Refusal {
@@ -43,9 +84,10 @@ export async function openChanges(
   } else if (changeCandidate !== undefined) {
     return unavailableFile();
   }
-  session.composerRequests.review({ ...reply, checkout, ...(file && { file }) });
-  frameStore.paneOpenRequests.request({
-    sessionId,
-    address: { kind: "diff", entity: { kind: "workspace", id: checkout.workspaceId } },
-  });
+  showReview(
+    frameStore,
+    session,
+    { kind: "workspace", id: checkout.workspaceId },
+    { ...reply, checkout, ...(file && { file }) },
+  );
 }

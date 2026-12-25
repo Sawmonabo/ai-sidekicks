@@ -207,10 +207,7 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
       : () => {
           runAct(rowKey, "Edit", "queue-cancel", () =>
             queue.cancelItem(queued.id, async () => {
-              const saveRefusal = await composerRequests.returnToDraft(handBackOf(queued));
-              if (saveRefusal !== undefined) {
-                composerRequests.postLateRefusal(saveRefusal);
-              }
+              await composerRequests.returnToDraft(handBackOf(queued));
             }),
           );
         });

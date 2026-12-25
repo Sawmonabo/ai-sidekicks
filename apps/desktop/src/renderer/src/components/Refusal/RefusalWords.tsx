@@ -1,4 +1,4 @@
-// The first line of a refusal card or banner: a registered code and its reason as words, never
+// The first line of a refusal banner: a registered code and its reason as words, never
 // their wire spelling. Plain text in the failure color, not mono, which marks only what a person
 // wrote. A refusal the app wrote draws no line, so its sentence stands alone, and neither does a
 // refusal whose message is those same words, so they are drawn once.

@@ -1,5 +1,4 @@
-// The one refusal value the app renders; `RefusalBanner`, `InlineRefusal` and `RefusalCard`
-// read the same fields.
+// All refusal presentations read the same value.
 //
 // `code` is a plain `string`, not a union of every producer's codes: `lib/` sits below every
 // producer and must not import them. Each producer keeps its own closed union and widens into
@@ -7,7 +6,7 @@
 
 import { readGuardedProperty } from "../wire/errors.js";
 
-/** A refusal as every renderer consumes it; `detail` and the code's words reach the screen. */
+/** Keep service detail for diagnostics. Each control names the act that failed. */
 export interface Refusal {
   /** Machine-readable; drawn only as words (`lib/code-words.ts`), verbatim in diagnostics. */
   readonly code: string;

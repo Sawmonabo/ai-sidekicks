@@ -17,7 +17,7 @@ export interface DraftStoreOptions {
    */
   readonly now?: () => number;
   /**
-   * Ceiling on live drafts. Oldest is evicted past it, so a long session is bounded.
+   * Ceiling on cached drafts. Active and unsaved lines are retained separately.
    *
    * Required and supplied by the caller, whose home is `store/persistence/caps.ts`; a default
    * here would be a second home for one number. At least one, checked at construction: zero
@@ -37,7 +37,7 @@ export class DraftStore {
     }
   >();
   readonly #subscribersByKey = new Map<string, Set<(draft: DraftEntry | undefined) => void>>();
-  readonly #retained = new Set<string>();
+  readonly #retained = new Map<string, () => void>();
   readonly #now: () => number;
   readonly #maximumDraftCount: number;
 
@@ -53,12 +53,19 @@ export class DraftStore {
   }
 
   /** Never mistake eviction for the person clearing a line that is being saved. */
-  public retain(draftKey: string): () => void {
-    this.#retained.add(draftKey);
+  public retain(draftKey: string, discard: () => void): () => void {
+    this.#retained.set(draftKey, discard);
     return () => {
+      if (this.#retained.get(draftKey) !== discard) return;
       this.#retained.delete(draftKey);
       this.#evictOldestBeyondCeiling();
     };
+  }
+
+  /** Only a session removed from the directory has no draft destination left. */
+  public forgetSession(draftKey: string): void {
+    this.#retained.get(draftKey)?.();
+    this.clear(draftKey);
   }
 
   public read(draftKey: string): DraftEntry | undefined {
@@ -73,7 +80,7 @@ export class DraftStore {
     }
     const values = new HeldValues();
     this.#draftsByKey.set(draftId, { values, updatedAt: this.#now() });
-    this.#evictOldestBeyondCeiling();
+    this.#evictOldestBeyondCeiling(draftId);
     return values;
   }
 
@@ -101,7 +108,7 @@ export class DraftStore {
       entry: { draftKey, text, updatedAt },
       updatedAt,
     });
-    this.#evictOldestBeyondCeiling();
+    this.#evictOldestBeyondCeiling(draftKey);
     this.#notify(draftKey);
   }
 
@@ -139,22 +146,28 @@ export class DraftStore {
 
   /** Drop everything. The window is closing; nothing here outlives it anyway. */
   public dispose(): void {
+    for (const discard of this.#retained.values()) discard();
     this.#draftsByKey.clear();
     this.#subscribersByKey.clear();
     this.#retained.clear();
   }
 
-  #evictOldestBeyondCeiling(): void {
+  // Retained drafts cannot be evicted. Count them separately so a late stream update during
+  // an outage cannot evict a fresh pick simply because every older line is still saving.
+  #evictOldestBeyondCeiling(inserted?: string): void {
     while (this.#draftsByKey.size > this.#maximumDraftCount) {
+      let cached = 0;
       let oldestKey: string | undefined;
       let oldestUpdatedAt = Number.POSITIVE_INFINITY;
       for (const [key, entry] of this.#draftsByKey) {
-        if (!this.#retained.has(key) && entry.updatedAt < oldestUpdatedAt) {
+        if (this.#retained.has(key)) continue;
+        cached++;
+        if (key !== inserted && entry.updatedAt < oldestUpdatedAt) {
           oldestUpdatedAt = entry.updatedAt;
           oldestKey = key;
         }
       }
-      if (oldestKey === undefined) {
+      if (cached <= this.#maximumDraftCount || oldestKey === undefined) {
         return;
       }
       this.discardNewSession(oldestKey);

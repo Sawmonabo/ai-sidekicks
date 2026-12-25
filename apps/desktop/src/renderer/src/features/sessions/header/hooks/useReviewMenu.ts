@@ -7,7 +7,7 @@ import { requestWords } from "#renderer/lib/change-request.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useWorkingChanges } from "#renderer/services/daemon/session/hooks/useWorkingChanges.js";
 import { useChangeRequests } from "#renderer/services/daemon/session/hooks/useChangeRequests.js";
-import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import { openReview } from "#renderer/services/daemon/session/open-changes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { projectOfSession } from "#renderer/store/projects/list.js";
@@ -57,24 +57,19 @@ export function useReviewMenu(
     async (requestNumber?: number) => {
       if (!store || !sessionId) return;
       const owner = scope.openRound();
-      await frame.paneOpenRequests.readFileOpen(sessionId, owner.signal, async (signal) => {
-        const checkout = await readSessionWorkspace(bridge, sessionId, { signal });
-        if (signal.aborted || current.current !== store) return;
-        if (checkout.status === "refused")
-          return store.composerRequests.postLateRefusal(checkout.refusal);
-        if (!checkout.value) {
-          read?.refresh("user-request");
-          return;
-        }
-        store.composerRequests.review(requestNumber === undefined ? "changes" : { requestNumber });
-        const { sessionsTrackList } = frame.getState();
-        if (sessionsTrackList !== undefined) frame.toggleSessionsTrackList(sessionsTrackList);
-        frame.paneOpenRequests.request({
-          sessionId,
-          address: { kind: "diff", entity: checkout.value },
+      const refusal = await openReview(
+        bridge,
+        store,
+        frame,
+        owner.signal,
+        requestNumber === undefined ? "changes" : { requestNumber },
+        {
           restoreFocus: () => button.current?.focus({ preventScroll: true }),
-        });
-      });
+          refresh: () => read?.refresh("user-request"),
+        },
+      );
+      if (owner.isCurrent && current.current === store)
+        frame.reportAct("open Review", refusal, sessionId);
     },
     [store, sessionId, bridge, current, frame, read, scope],
   );

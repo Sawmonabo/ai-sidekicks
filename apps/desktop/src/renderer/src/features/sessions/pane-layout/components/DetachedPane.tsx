@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PaneControlsContext } from "#renderer/components/PaneFrame/controls.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
 import { useSessionDismissals } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
 import { closesPane } from "../acts.js";
@@ -30,6 +32,13 @@ export function DetachedPane({
   readonly onReturn: () => void;
 }): React.JSX.Element {
   const { bridge, frameStore, sessionStore, uiStateStore, draftStore, paneRegistry } = context;
+  const clock = useClock();
+  useLayoutEffect(() => {
+    // A restored pane may be the only remaining access to this session. Preparation shares
+    // the conversation's owner and opens no draft stream until an edit actually needs it.
+    if (sessionStore)
+      findComposerRenderers()?.prepareDraft(bridge, sessionStore, draftStore, clock);
+  }, [bridge, sessionStore, draftStore, clock]);
   const { directory } = useAttention();
   const entry = sessionStore && listedSessionOf(directory, sessionStore.sessionId);
   const showCommands = address.kind === "agents" && (!entry || canEditSession(entry));

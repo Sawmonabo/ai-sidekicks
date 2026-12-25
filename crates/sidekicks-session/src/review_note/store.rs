@@ -93,10 +93,14 @@ const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, not
 
 const UPDATE_BODY_SQL: &str =
     "UPDATE session_review_notes SET body = @body, updated_at = @updatedAt
-  WHERE sent = 0 AND session_id = @sessionId AND note_id = @noteId";
+  WHERE sent = 0 AND session_id = @sessionId AND note_id = @noteId
+    AND updated_at = @originalTime AND body = @originalBody";
 
 const DELETE_NOTES_SQL: &str = "DELETE FROM session_review_notes
-  WHERE sent = 0 AND session_id = @sessionId AND note_id IN (SELECT value FROM json_each(@noteIds))
+  WHERE sent = 0 AND session_id = @sessionId AND (note_id, updated_at, body) IN (
+    SELECT json_extract(value, '$.noteId'), json_extract(value, '$.updatedAt'),
+           json_extract(value, '$.body') FROM json_each(@notes)
+  )
   RETURNING note_id";
 
 /// Stops following a session's working folder when called.
@@ -270,7 +274,7 @@ impl SessionReviewNoteStore {
         })
     }
 
-    /// Replaces a held note's words unless a prior publication needs confirmation.
+    /// Replaces the original words unless the note changed or is awaiting publication.
     /// Fails on an unknown session, missing note, read or write failure.
     pub async fn update(
         &self,
@@ -278,9 +282,10 @@ impl SessionReviewNoteStore {
     ) -> Result<SessionReviewNoteResponse, ReviewNoteStoreError> {
         let SessionReviewNoteUpdateRequest {
             session_id,
-            note_id,
+            original,
             body,
         } = request;
+        let note_id = original.note_id;
         let _change = self.changes.acquire(session_id).await;
         self.require_editable(session_id, &[note_id]).await?;
         let updated_at = WireInstant::now();
@@ -289,6 +294,11 @@ impl SessionReviewNoteStore {
             bindings: StatementBindings::Named(vec![
                 text_binding("@sessionId", session_id.text().as_str()),
                 text_binding("@noteId", note_id.text().as_str()),
+                text_binding("@originalTime", original.updated_at.as_str()),
+                (
+                    Cow::Borrowed("@originalBody"),
+                    Value::Text(original.body.into_string()),
+                ),
                 (Cow::Borrowed("@body"), Value::Text(body.into_string())),
                 text_binding("@updatedAt", updated_at.as_str()),
             ]),
@@ -299,7 +309,13 @@ impl SessionReviewNoteStore {
             Err(SessionWriteError::Write(WriteError::Refused {
                 statement_index: SESSION_CHANGE_STATEMENT_INDEX,
                 ..
-            })) => return Err(review_note_not_found(note_id).into()),
+            })) => {
+                return Err(if self.read_note(session_id, note_id).await?.is_some() {
+                    unavailable("This note changed. Copy your edit before reopening the note.")
+                } else {
+                    review_note_not_found(note_id).into()
+                });
+            }
             Err(error) => return Err(error.into()),
         }
         let mut line_reader = self.folders.open_line_reader(session_id).await?;
@@ -312,8 +328,8 @@ impl SessionReviewNoteStore {
         })
     }
 
-    /// Discards the named notes in one write and answers the ids it discarded; an id the session
-    /// does not hold is passed over. Refuses pending notes and unknown sessions. Fails when
+    /// Removes unchanged notes in one write and returns the ids it discarded.
+    /// Refuses pending notes and unknown sessions. Fails when
     /// the write is not kept or a discarded id does not read.
     pub async fn delete(
         &self,
@@ -321,21 +337,16 @@ impl SessionReviewNoteStore {
     ) -> Result<SessionReviewNoteDeleteResponse, ReviewNoteStoreError> {
         let session_id = request.session_id;
         let _change = self.changes.acquire(session_id).await;
-        self.require_editable(session_id, request.note_ids.as_slice())
-            .await?;
-        let note_ids: Vec<String> = request
-            .note_ids
-            .as_slice()
-            .iter()
-            .map(|note_id| note_id.text().as_str().to_owned())
-            .collect();
+        let notes = request.notes.as_slice();
+        let ids: Vec<_> = notes.iter().map(|note| note.note_id).collect();
+        self.require_editable(session_id, &ids).await?;
         let change = WriteStatement {
             sql: Cow::Borrowed(DELETE_NOTES_SQL),
             bindings: StatementBindings::Named(vec![
                 text_binding("@sessionId", session_id.text().as_str()),
                 (
-                    Cow::Borrowed("@noteIds"),
-                    Value::Text(json!(note_ids).to_string()),
+                    Cow::Borrowed("@notes"),
+                    Value::Text(serde_json::to_string(notes).expect("note versions contain text")),
                 ),
             ]),
             expected_row_count: None,
@@ -515,6 +526,10 @@ async fn note_of(
         created_at: stored.created_at,
         updated_at: stored.updated_at,
     })
+}
+
+fn unavailable(message: &str) -> ReviewNoteStoreError {
+    DomainError::new(message, RefusalCode::GitActionUnavailable).into()
 }
 
 /// The refusal of `note_id`, which the session does not hold: it was sent, posted or deleted,
