@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use notify::Watcher;
@@ -15,7 +15,7 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
-use super::{ReattachTarget, RepoMountReattachError, RepoMountReattachService};
+use super::{RepoMountReattachError, RepoMountReattachService};
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::read_git_common_folder;
 use crate::git::worktree::creation::disk;
@@ -27,7 +27,7 @@ use crate::git::worktree::tree_records::links::{Transfer, locked_pair};
 use crate::git::worktree::tree_records::ownership::{
     RegisteredWorktree, RegistrationRead, TreeRegistration, read_registration,
 };
-use crate::git::worktree::tree_records::publication::{IssuedPointer, Publication};
+use crate::git::worktree::tree_records::publication::{IssuedLink, Publication};
 use crate::repo::mount::service::detach::MOUNT_CAN_TRANSFER;
 use crate::service::AttachedMount;
 use crate::trust_envelope::same_location;
@@ -38,12 +38,33 @@ static SELECT_LIVE_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT id, fs_root, git_registration, pending_rebuild, pending_link, {transferable}
            FROM worktrees
           WHERE repo_mount_id = @repo_mount_id AND {}
-          UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, 0 WHERE NOT ({settled})",
+            AND (@all OR (pending_link IS NOT NULL AND (@tree IS NULL OR id = @tree)))
+          UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, 0 WHERE @all AND NOT ({settled})",
         *LIVE_WORKTREE_STATE_PREDICATE,
         transferable = transferable_tree(),
         settled = MOUNT_CAN_TRANSFER.as_str(),
     )
 });
+
+/// Which rows must be identified before this operation.
+pub(super) enum TreeSet {
+    /// A mount transfer compares its entire original set at commit.
+    All,
+    /// A return to the original repository settles issued links. Run
+    /// admission selects just the relevant checkout by id.
+    Issued(Option<WorktreeId>),
+}
+
+/// The repository currently holding the registered records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Direction {
+    /// Adopt the same location after the project's identity changed.
+    SameLocation,
+    /// The person moved the repository to a new folder.
+    Moved,
+    /// The original repository returned before the mount write.
+    Return,
+}
 
 /// A live row that can move between mounts. An add in progress cannot move.
 pub(super) fn transferable_tree() -> String {
@@ -59,7 +80,7 @@ pub(super) struct LiveTree {
     root: PathBuf,
     registration: TreeRegistration,
     pending: Option<PendingRebuild>,
-    issued: Option<IssuedPointer>,
+    issued: Option<IssuedLink>,
 }
 
 impl LiveTree {
@@ -69,7 +90,7 @@ impl LiveTree {
             "id": self.id.text().as_str(),
             "root": self.root,
             "registration": self.registration.text(),
-            "issued": self.issued.as_ref().map(IssuedPointer::text),
+            "issued": self.issued.as_ref().map(IssuedLink::text),
             "pending": self.pending.as_ref().map(PendingRebuild::text),
         })
     }
@@ -90,11 +111,18 @@ impl LiveTree {
 pub(super) fn read_live_worktrees(
     connection: &Connection,
     repo_mount_id: RepoMountId,
+    selection: TreeSet,
 ) -> Result<Vec<LiveTree>, RepoMountReattachError> {
+    let (all, id) = match selection {
+        TreeSet::All => (true, None),
+        TreeSet::Issued(id) => (false, id.map(|id| id.text().as_str().to_owned())),
+    };
     connection
         .prepare_cached(&SELECT_LIVE_WORKTREES_SQL)?
         .query_map(
-            named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
+            named_params! {
+                "@repo_mount_id": repo_mount_id.text().as_str(), "@all": all, "@tree": id,
+            },
             |row| {
                 if !row.get::<_, bool>(5)? {
                     return Ok(None);
@@ -104,7 +132,7 @@ pub(super) fn read_live_worktrees(
                     root: PathBuf::from(row.get::<_, String>(1)?),
                     registration: text_column(row, 2, TreeRegistration::parse)?,
                     pending: optional_text_column(row, 3, PendingRebuild::parse)?,
-                    issued: optional_text_column(row, 4, IssuedPointer::parse)?,
+                    issued: optional_text_column(row, 4, IssuedLink::parse)?,
                 }))
             },
         )?
@@ -124,86 +152,54 @@ fn unresolved() -> RepoMountReattachError {
 }
 
 impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
-    /// A stopped move can leave only its staged receipt before the person
-    /// returns the repository to the healthy original mount. Settle only
-    /// unchanged, reciprocal registrations. Fail closed on a different owner.
-    pub(super) async fn cancel_unpublished_links(
+    /// Once the original repository is healthy again, resume just the selected
+    /// interrupted links in its direction. No other workspace needs to recover
+    /// for an active run to bind. Fails if either endpoint no longer belongs
+    /// to the checked transfer, or if the guarded row write fails.
+    pub(super) async fn restore_original_links(
         &self,
         mount: &AttachedMount,
+        tree_id: Option<WorktreeId>,
     ) -> Result<(), RepoMountReattachError> {
+        let Some(common) = mount.common_folder_anchor.as_deref() else {
+            return if tree_id.is_some() {
+                Err(unresolved())
+            } else {
+                Ok(())
+            };
+        };
+        let _hold = hold_records_in(&self.resolver.git, mount.place.as_ref(), common)
+            .await
+            .map_err(RepoMountReattachError::Folder)?;
         let id = mount.id;
-        let pending = self
+        let mut pending = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                let found: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM worktrees
-                  WHERE repo_mount_id = ? AND pending_link IS NOT NULL)",
-                    [id.text().as_str()],
-                    |row| row.get(0),
-                )?;
-                if found {
-                    read_live_worktrees(connection, id)
-                } else {
-                    Ok(Vec::new())
-                }
+                read_live_worktrees(connection, id, TreeSet::Issued(tree_id))
             })
             .await?;
         if pending.is_empty() {
             return Ok(());
         }
-        let git = &self.resolver.git;
-        let place = mount.place.as_ref();
-        let common = mount
-            .common_folder_anchor
-            .as_deref()
-            .ok_or_else(unresolved)?;
-        let _hold = hold_records_in(git, place, common)
-            .await
-            .map_err(RepoMountReattachError::Folder)?;
-        for mut tree in pending {
-            let Some(issued) = &tree.issued else { continue };
-            let path = issued.tree();
-            if path != tree.root && tree.pending.as_ref().is_none_or(|step| path != step.beside) {
-                return Err(unresolved());
-            }
-            let lock = match tree.pending.as_ref().map(|step| &step.claim) {
-                Some(RebuildClaim::Adding { reason, .. }) => Some(reason.clone()),
-                _ => None,
-            };
-            issued
-                .restore_backlink(git, place, common, lock)
-                .await
-                .map_err(RepoMountReattachError::Folder)?;
-            let current = read_registration(git, place, path, RegistrationRead::Check)
-                .await
-                .map_err(|error| RepoMountReattachError::Folder(io::Error::other(error)))?
-                .ok_or_else(unresolved)?;
-            disk::check_repository(git, place, common, &current)
-                .await
-                .map_err(RepoMountReattachError::Folder)?;
-            Publication {
-                writer: &self.writer,
-                mount: id,
-                id: tree.id,
-                folder: &tree.root,
-                registration: &tree.registration,
-                pending: tree.pending.as_ref(),
-                prior: &mut tree.issued,
-            }
-            .cancel(&current)
-            .await
-            .map_err(RepoMountReattachError::Folder)?;
-        }
+        self.reconnect(
+            mount,
+            &mount.canonical_root,
+            Some(common),
+            Direction::Return,
+            &mut pending,
+        )
+        .await?;
         Ok(())
     }
 
     /// Relinks only registered pairs under the Git record hold. Fails if a pending
     /// rebuild cannot follow the same repository or a link cannot be checked.
-    pub(super) async fn read_listed_worktrees(
+    pub(super) async fn reconnect(
         &self,
         mount: &AttachedMount,
-        target: &ReattachTarget,
-        moved: bool,
+        repository: &Path,
+        common: Option<&Path>,
+        direction: Direction,
         live: &mut [LiveTree],
     ) -> Result<Vec<Value>, RepoMountReattachError> {
         let git = &self.resolver.git;
@@ -214,30 +210,29 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             .iter()
             .filter(|tree| tree.pending.is_some() || tree.issued.is_some())
         {
-            let common = target.common_folder.as_deref().ok_or_else(unresolved)?;
-            let owner = tree
-                .pending
-                .as_ref()
-                .map(PendingRebuild::repository_owner)
-                .unwrap_or(&tree.registration);
+            let common = common.ok_or_else(unresolved)?;
+            let owner = match (&tree.pending, &tree.issued) {
+                (Some(step), Some(receipt)) if step.owner().is_none() => &receipt.owner,
+                (Some(step), _) => step.repository_owner(),
+                (None, _) => &tree.registration,
+            };
             disk::check_repository(git, place, common, owner)
                 .await
                 .map_err(RepoMountReattachError::Folder)?;
         }
-        let Some(common) = target.common_folder.as_deref() else {
+        let Some(common) = common else {
             return Ok(Vec::new());
         };
+        let moved = direction != Direction::SameLocation;
         let mut listed = HashSet::new();
-        for path in self
-            .resolver
-            .list_working_trees(place, &target.canonical_root)
-            .await?
-        {
-            listed.insert(
-                folder_key(git, place, &path)
-                    .await
-                    .map_err(RepoMountReattachError::Folder)?,
-            );
+        if direction != Direction::Return {
+            for path in self.resolver.list_working_trees(place, repository).await? {
+                listed.insert(
+                    folder_key(git, place, &path)
+                        .await
+                        .map_err(RepoMountReattachError::Folder)?,
+                );
+            }
         }
         let mut matches = Vec::new();
         for tree in live {
@@ -270,12 +265,11 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                             if !staged || placed {
                                 return Err(unresolved());
                             }
-                            let entries =
-                                read_listed_worktrees(git, place, &target.canonical_root, None)
-                                    .await
-                                    .map_err(|error| {
-                                        RepoMountReattachError::Folder(io::Error::other(error))
-                                    })?;
+                            let entries = read_listed_worktrees(git, place, repository, None)
+                                .await
+                                .map_err(|error| {
+                                    RepoMountReattachError::Folder(io::Error::other(error))
+                                })?;
                             if entries.iter().filter(|item| step.owns_add(item)).count() != 1 {
                                 return Err(unresolved());
                             }
@@ -283,9 +277,13 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                                 .common_folder_anchor
                                 .as_deref()
                                 .ok_or_else(unresolved)?;
-                            added = locked_pair(git, place, beside, old, common, reason)
-                                .await
-                                .map_err(RepoMountReattachError::Folder)?;
+                            added = if let Some(issued) = &tree.issued {
+                                issued.owner.clone()
+                            } else {
+                                locked_pair(git, place, beside, old, common, reason)
+                                    .await
+                                    .map_err(RepoMountReattachError::Folder)?
+                            };
                             lock = Some(reason.clone());
                             &added
                         }
@@ -312,6 +310,11 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 }
                 None => (&tree.registration, &tree.root, &tree.root),
             };
+            if let Some(issued) = &tree.issued
+                && !issued.belongs_to(owner, path, lock.as_deref())
+            {
+                return Err(unresolved());
+            }
             let repair = moved || prior != path || tree.issued.is_some() || lock.is_some();
             let rewritten = if repair {
                 let original = RegisteredWorktree {
@@ -344,7 +347,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             // A relative backlink can resolve to a different folder until
             // the repository is reconnected. Only trust the corrected listing.
             if repair {
-                let listed = find_listed_tree(git, place, &target.canonical_root, path)
+                let listed = find_listed_tree(git, place, repository, path)
                     .await
                     .map_err(|error| RepoMountReattachError::Folder(io::Error::other(error)))?;
                 let Some(entry) = listed else {
@@ -392,7 +395,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             if !same_location(place, common, &actual) {
                 return Err(unresolved());
             }
-            if let Some(mut step) = tree.pending.clone() {
+            let (next, pending) = if let Some(mut step) = tree.pending.clone() {
                 let (reason, head) = match step.claim {
                     RebuildClaim::Adding { reason, head, .. }
                     | RebuildClaim::Registered { reason, head, .. } => (reason, head),
@@ -402,9 +405,25 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                     reason,
                     head,
                 };
-                matches.push(tree.transferred(&tree.registration, Some(&step)));
+                (&tree.registration, Some(step))
             } else {
-                matches.push(tree.transferred(&current, None));
+                (&current, None)
+            };
+            if direction == Direction::Return {
+                Publication {
+                    writer: &self.writer,
+                    mount: mount.id,
+                    id: tree.id,
+                    folder: &tree.root,
+                    registration: &tree.registration,
+                    pending: tree.pending.as_ref(),
+                    prior: &mut tree.issued,
+                }
+                .settle(next, pending.as_ref())
+                .await
+                .map_err(RepoMountReattachError::Folder)?;
+            } else {
+                matches.push(tree.transferred(next, pending.as_ref()));
             }
         }
         Ok(matches)

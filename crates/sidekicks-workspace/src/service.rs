@@ -555,9 +555,9 @@ impl WorkspaceService {
         .await?)
     }
 
-    // Refuses a mount whose folder is out of reach (`rootUnavailable`, naming the workspace when
-    // there is one) or holds another repository (`rootMismatch`).
-    async fn refuse_unhealthy_mount(
+    /// Refuses a mount whose folder is out of reach (`rootUnavailable`, naming the workspace
+    /// when there is one) or holds another repository (`rootMismatch`).
+    pub(crate) async fn refuse_unhealthy_mount(
         &self,
         mount: &AttachedMount,
         workspace_id: Option<WorkspaceId>,

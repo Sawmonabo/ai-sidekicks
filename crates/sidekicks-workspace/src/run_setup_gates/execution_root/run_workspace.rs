@@ -37,8 +37,22 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
         mount.managed_session_id IS NOT NULL,
         json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
         mount.vcs_type, mount.canonical_root,
-        EXISTS (SELECT 1 FROM worktrees AS tree
-                 WHERE tree.repo_mount_id = mount.id AND tree.pending_link IS NOT NULL)
+        (SELECT CASE WHEN count(*) = 1 THEN min(tree.id) END FROM worktrees AS tree
+          WHERE tree.repo_mount_id = mount.id AND tree.pending_link IS NOT NULL
+            AND CASE
+                WHEN json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}')
+                     IS NOT NULL
+                THEN tree.id = json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}')
+                WHEN workspace.execution_mode = '{provisioned}'
+                THEN tree.fs_root = coalesce(workspace.fs_root,
+                         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'))
+                  AND EXISTS (SELECT 1 FROM branch_contexts AS context
+                               WHERE context.workspace_id = workspace.id
+                                 AND context.worktree_id = tree.id)
+                ELSE tree.fs_root = coalesce(
+                     json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
+                     workspace.fs_root)
+                END)
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
@@ -48,6 +62,7 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
   ORDER BY workspace.created_at DESC, workspace.id DESC
   LIMIT 1",
         archived = <&'static str>::from(WorkspaceState::Archived),
+        provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
     )
 });
 
@@ -93,8 +108,8 @@ pub(crate) struct RunWorkspace {
     pub(crate) checkout_root: Option<PathBuf>,
     /// The repository the mount was attached as; `None` on a mount that records none.
     pub(crate) mount_common_folder: Option<PathBuf>,
-    /// Whether the mount still has a link write to settle before binding.
-    pub(crate) has_pending_links: bool,
+    /// The one checkout whose link write this binding can settle.
+    pub(crate) pending_link: Option<WorktreeId>,
     /// The mount's version control at the start of this run.
     pub(crate) vcs_type: VcsType,
     /// The only execution root of a plain project.
@@ -174,7 +189,7 @@ pub(crate) fn read_run_workspace(
                     mount_common_folder: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
                     place: place_column(row, 7)?,
                     is_managed: row.get(8)?,
-                    has_pending_links: row.get(12)?,
+                    pending_link: optional_text_column(row, 12, |text| WorktreeId::new(&text))?,
                     vcs_type: text_column(row, 10, closed_word)?,
                     canonical_root: PathBuf::from(row.get::<_, String>(11)?),
                     preparing_worktree_id: optional_text_column(row, 9, |text| {

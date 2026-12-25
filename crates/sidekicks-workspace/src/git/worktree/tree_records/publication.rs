@@ -1,7 +1,7 @@
-//! A repository move can replace a checkout's last durable identity on disks
-//! with no directory birth time or generation. Record the staged pointer on
-//! the original row before rename, including when Windows owns the database
-//! and Git runs in a distribution. Keep that proof until the mount write.
+//! Record the exact pair and each staged Git link before its rename. When
+//! the repository moves again before the mount write, the same proof can
+//! finish the transfer or reconnect the checkout to its original repository.
+//! The host owns the row even when a distribution performs the rename.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,33 +17,47 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::StoredJsonFault;
 use sidekicks_store::database::writer::DatabaseWriter;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-use super::links::Pair;
+use super::links::{Pair, Transfer};
 use super::ownership::{TreeRegistration, changed};
 use crate::git::process::GitRunner;
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::copies::Task;
 use crate::git::worktree::creation::rebuild::PendingRebuild;
-use crate::git::worktree::rows::made_worktree_state_predicate;
+use crate::git::worktree::rows::{UNRELEASED_RUN_IN_WORKTREE_SQL, made_worktree_state_predicate};
 use crate::wsl::{Request, Work};
 
-/// The staged pointer and the exact reciprocal link that was checked before
-/// its publication. Neither a reused directory nor the link text alone suffice.
+/// Which half of the reciprocal pair is being replaced.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum Link {
+    /// The Git record's path to the checkout.
+    Backlink,
+    /// The checkout's path to its Git record.
+    Pointer,
+}
+
+/// The staged file and exact pair checked before publication. Neither a
+/// reused directory nor the link text alone suffice.
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct IssuedPointer {
+pub(crate) struct IssuedLink {
     /// The pair holding the original checkout.
-    pub(super) owner: TreeRegistration,
-    tree: PathBuf,
+    pub(crate) owner: TreeRegistration,
+    /// The requested checkout path on its own machine.
+    pub(super) tree: PathBuf,
+    /// The private Git lock verified for an interrupted add, when required.
+    pub(super) lock: Option<String>,
+    /// Which endpoint the rename will change.
+    pub(super) link: Link,
     /// File staged for the intended destination.
     pub(super) staged: FileFacts,
-    /// The checkout pointer's intended contents after rename.
+    /// The intended contents after rename.
     pub(super) target: String,
-    /// Old checkout pointer and the verified backlink at staging.
+    /// Both files at staging, before the final name check.
     pub(super) before: Pair,
 }
 
-impl IssuedPointer {
+impl IssuedLink {
     /// Converts the stored row without including its contents in a fault.
     pub(crate) fn parse(text: String) -> Result<Self, StoredJsonFault> {
         serde_json::from_str(&text).map_err(StoredJsonFault::from)
@@ -54,15 +68,17 @@ impl IssuedPointer {
         serde_json::to_string(self).expect("a Git link contains file facts and text")
     }
 
-    /// The checkout to which the pointer would be published.
-    pub(crate) fn tree(&self) -> &Path {
-        &self.tree
-    }
-
-    /// Replayed writes can only belong to the checkout and record that
-    /// the first transfer verified, including an add interrupted under lock.
-    pub(super) fn belongs_to(&self, owner: &TreeRegistration) -> bool {
-        self.owner.same_moved_tree(owner)
+    /// A retry must hold the same checkout and Git record as the original
+    /// transfer, including the exact private lock of an interrupted add.
+    pub(crate) fn belongs_to(
+        &self,
+        owner: &TreeRegistration,
+        tree: &Path,
+        lock: Option<&str>,
+    ) -> bool {
+        self.tree.as_os_str() == tree.as_os_str()
+            && self.lock.as_deref() == lock
+            && self.owner.same_moved_tree(owner)
     }
 
     /// A rename can advance change time. It preserves the file's identity,
@@ -79,7 +95,7 @@ impl IssuedPointer {
 
 #[derive(Serialize, Deserialize)]
 enum Response {
-    Staged(Box<IssuedPointer>),
+    Staged(Box<IssuedLink>),
     Done(Option<FileFacts>),
 }
 
@@ -98,50 +114,71 @@ pub(crate) struct Publication<'a> {
     /// The rebuild that owns the staging slot, when present.
     pub(crate) pending: Option<&'a PendingRebuild>,
     /// The last receipt. The guarded mount write compares its exact text.
-    pub(crate) prior: &'a mut Option<IssuedPointer>,
+    pub(crate) prior: &'a mut Option<IssuedLink>,
 }
 
 impl Publication<'_> {
-    /// A return to the healthy original mount can cancel a write only if
-    /// the earlier, unmodified pointer still belongs to the recorded pair.
-    /// Fails on a lost registration, stale mount or changed claim.
-    pub(crate) async fn cancel(mut self, found: &TreeRegistration) -> io::Result<()> {
-        if self
-            .prior
-            .as_ref()
-            .is_none_or(|issued| issued.owner != *found)
-        {
+    /// Commits the verified registration and releases the move's reservation
+    /// together. Fails on any intervening change to the original row.
+    pub(crate) async fn settle(
+        mut self,
+        owner: &TreeRegistration,
+        pending: Option<&PendingRebuild>,
+    ) -> io::Result<()> {
+        if self.prior.is_none() {
             return Err(changed());
         }
-        self.save(None).await
+        self.write(None, owner, pending).await
     }
 
-    async fn save(&mut self, stage: Option<IssuedPointer>) -> io::Result<()> {
+    async fn save(&mut self, stage: IssuedLink) -> io::Result<()> {
+        self.write(Some(stage), self.registration, self.pending)
+            .await
+    }
+
+    async fn write(
+        &mut self,
+        stage: Option<IssuedLink>,
+        owner: &TreeRegistration,
+        pending: Option<&PendingRebuild>,
+    ) -> io::Result<()> {
         let statement = WriteStatement {
             sql: format!(
-                "UPDATE worktrees SET pending_link = @next
-                  WHERE id = @id AND fs_root = @folder AND repo_mount_id = @mount
+                "UPDATE worktrees
+                    SET pending_link = @next, git_registration = @after,
+                        pending_rebuild = @next_pending
+                  WHERE id = @worktree_id AND fs_root = @folder AND repo_mount_id = @mount
+                    AND NOT EXISTS ({running})
+                    AND NOT EXISTS (SELECT 1 FROM removed_worktrees
+                                     WHERE original_worktree_id = @worktree_id
+                                       AND removed_at IS NULL)
                     AND git_registration = @owner AND pending_rebuild IS @pending
                     AND pending_link IS @previous AND {}
                     AND EXISTS (SELECT 1 FROM repo_mounts
                                  WHERE id = @mount AND state = '{}')",
                 made_worktree_state_predicate("worktrees"),
                 <&'static str>::from(RepoMountState::Attached),
+                running = UNRELEASED_RUN_IN_WORKTREE_SQL.as_str(),
             )
             .into(),
             bindings: StatementBindings::Named(vec![
-                nullable_text_binding("@next", stage.as_ref().map(IssuedPointer::text).as_deref()),
-                text_binding("@id", self.id.text().as_str()),
+                nullable_text_binding("@next", stage.as_ref().map(IssuedLink::text).as_deref()),
+                text_binding("@worktree_id", self.id.text().as_str()),
                 text_binding("@folder", &self.folder.to_string_lossy()),
                 text_binding("@mount", self.mount.text().as_str()),
                 text_binding("@owner", &self.registration.text()),
+                text_binding("@after", &owner.text()),
+                nullable_text_binding(
+                    "@next_pending",
+                    pending.map(PendingRebuild::text).as_deref(),
+                ),
                 nullable_text_binding(
                     "@pending",
                     self.pending.map(PendingRebuild::text).as_deref(),
                 ),
                 nullable_text_binding(
                     "@previous",
-                    self.prior.as_ref().map(IssuedPointer::text).as_deref(),
+                    self.prior.as_ref().map(IssuedLink::text).as_deref(),
                 ),
             ]),
             expected_row_count: Some(1),
@@ -154,25 +191,30 @@ impl Publication<'_> {
         Ok(())
     }
 
-    /// Processes at most one guest request, refusing any additional write.
-    /// A disconnect before the acknowledgement cannot publish a pointer.
+    /// Allows at most one publication per endpoint. Each needs a separate
+    /// acknowledgement from the host before its rename.
     pub(super) async fn exchange(
         &mut self,
         git: &GitRunner,
         place: &WslPlace,
-        task: Task,
+        transfer: Transfer,
     ) -> io::Result<Option<FileFacts>> {
+        let prior = self.prior.clone().map(Box::new);
+        let task = Task::MoveRepository(Box::new(transfer.clone()), prior);
         let mut stream = wsl::open(git.spawner(), place, &Request(Work::Copies(task))).await?;
-        match stream.read_reply().await? {
-            Response::Done(result) => return Ok(result),
-            Response::Staged(stage) => {
-                self.save(Some(*stage)).await?;
-                stream.reply(&()).await?;
+        let mut published = false;
+        loop {
+            match stream.read_reply().await? {
+                Response::Done(result) => {
+                    return IssuedLink::check_result(self.prior.as_ref(), published, result);
+                }
+                Response::Staged(stage) => {
+                    stage.check_request(&transfer, self.prior.as_ref(), published)?;
+                    self.save(*stage).await?;
+                    stream.reply(&()).await?;
+                    published = true;
+                }
             }
-        }
-        match stream.read_reply().await? {
-            Response::Done(result) => Ok(result),
-            Response::Staged(_) => Err(changed()),
         }
     }
 }
@@ -182,21 +224,21 @@ pub(crate) enum Permit<'a, 'b> {
     /// One native disk and database.
     Local(&'a mut Publication<'b>),
     /// Guest disk, host database.
-    Guest(&'a mut WslStream, Option<Box<IssuedPointer>>),
+    Guest(&'a mut WslStream, Option<Box<IssuedLink>>),
 }
 
 impl Permit<'_, '_> {
     /// The preceding attempt's durable proof, if it stopped before updating the mount.
-    pub(super) fn prior(&self) -> Option<&IssuedPointer> {
+    pub(super) fn prior(&self) -> Option<&IssuedLink> {
         match self {
             Self::Local(row) => row.prior.as_ref(),
             Self::Guest(_, prior) => prior.as_deref(),
         }
     }
 
-    async fn record(self, stage: IssuedPointer) -> io::Result<()> {
+    async fn record(&mut self, stage: IssuedLink) -> io::Result<()> {
         match self {
-            Self::Local(row) => row.save(Some(stage)).await,
+            Self::Local(row) => row.save(stage).await,
             Self::Guest(stream, _) => {
                 stream.reply(&Response::Staged(Box::new(stage))).await?;
                 stream.read_reply().await
@@ -213,29 +255,17 @@ impl Permit<'_, '_> {
     }
 }
 
-/// A single synchronous rendezvous between a staged file and its owner.
-pub(super) struct Staged(oneshot::Sender<(IssuedPointer, oneshot::Sender<()>)>);
+/// The blocking writer waits for one authorization at a time.
+pub(super) struct Staged(mpsc::Sender<(IssuedLink, oneshot::Sender<()>)>);
 
 impl Staged {
     /// Waits on the blocking thread while the staged file is still open.
     /// Fails closed on cancellation or a lost acknowledgement.
-    pub(super) fn authorize(
-        self,
-        owner: &TreeRegistration,
-        tree: &Path,
-        staged: FileFacts,
-        target: &str,
-        before: &Pair,
-    ) -> io::Result<()> {
+    pub(super) fn authorize(&self, issued: IssuedLink) -> io::Result<()> {
         let (reply, response) = oneshot::channel();
-        let issued = IssuedPointer {
-            owner: owner.clone(),
-            tree: tree.to_owned(),
-            staged,
-            target: target.to_owned(),
-            before: before.clone(),
-        };
-        self.0.send((issued, reply)).map_err(|_| changed())?;
+        self.0
+            .blocking_send((issued, reply))
+            .map_err(|_| changed())?;
         response.blocking_recv().map_err(io::Error::other)
     }
 }
@@ -246,12 +276,12 @@ pub(super) async fn publish(
     permit: Option<Permit<'_, '_>>,
     work: impl FnOnce(Option<Staged>) -> io::Result<Option<FileFacts>> + Send + 'static,
 ) -> io::Result<Option<FileFacts>> {
-    let Some(permit) = permit else {
+    let Some(mut permit) = permit else {
         return joined(tokio::task::spawn_blocking(move || work(None)).await);
     };
-    let (send, receive) = oneshot::channel();
+    let (send, mut receive) = mpsc::channel(1);
     let writing = tokio::task::spawn_blocking(move || work(Some(Staged(send))));
-    if let Ok((stage, reply)) = receive.await {
+    while let Some((stage, reply)) = receive.recv().await {
         permit.record(stage).await?;
         reply.send(()).map_err(|_| changed())?;
     }

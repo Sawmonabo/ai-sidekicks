@@ -282,12 +282,6 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         run: &RunToBind<'_>,
         before: &RunWorkspace,
     ) -> Result<(Option<RunContextBinding>, WorkspacePreparationHold<'_>), RunSetupGateError> {
-        if before.has_pending_links {
-            self.reattach
-                .check_pending_links(before.repo_mount_id)
-                .await
-                .map_err(failed)?;
-        }
         // Before the hold: a sweep takes each swept workspace's own hold, one at a time. A run's
         // setup holds no session.
         self.moves
@@ -321,6 +315,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         hold: &WorkspacePreparationHold<'_>,
     ) -> Result<Option<RunContextBinding>, RunSetupGateError> {
         let mut workspace = self.require_workspace(run).await?;
+        // A project workflow may enter here directly, or a move may have
+        // interrupted another preparation since the follow.
+        if self.settle_held(hold, &workspace).await? {
+            workspace = self.require_workspace(run).await?;
+        }
         // A re-attach moved it with its root kept: admitted again before anything binds there.
         if workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some() {
             self.reattach

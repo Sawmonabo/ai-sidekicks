@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ use sidekicks_platforms::{
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::stored_column::StoredJsonFault;
 
 use crate::file_watch::wsl::HeldDirectory;
@@ -166,10 +168,17 @@ impl TreeRegistration {
         Ok(())
     }
 
+    /// Hold the record by identity across repository renames. A canceled
+    /// transfer may still have a blocking writer on the owning filesystem.
+    pub(super) async fn hold_link_write(&self) -> KeyHold<'static, EntryIdentity> {
+        static WRITES: LazyLock<KeyedLock<EntryIdentity>> = LazyLock::new(KeyedLock::new);
+        WRITES.acquire(self.record.folder.identity).await
+    }
+
     /// Updates the pointer only for a file that this row authorized on disk.
     pub(super) fn issued(&self, facts: FileFacts) -> Self {
         Self {
-            pointer: Some(Box::new(facts)),
+            pointer: self.needs_handle().then(|| Box::new(facts)),
             ..self.clone()
         }
     }

@@ -8,7 +8,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
-use sidekicks_platforms::{create_new_file, real_path};
+use sidekicks_platforms::{PathRules, create_new_file, real_path};
 use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree};
 use tokio::task::JoinError;
 
@@ -276,6 +276,7 @@ pub(super) async fn prepare_linking_files(
     };
     let (tree_text, record_text) = (text(&tree)?, text(&record)?);
     Ok(LinkingFiles::new(
+        PathRules::NATIVE,
         &tree_text,
         &record_text,
         settings.is_relative,

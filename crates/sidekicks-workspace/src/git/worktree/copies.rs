@@ -38,7 +38,7 @@ use super::stale_record::{KeptRecord, StaleRecordTools, remove_stale_record_and_
 use super::tree_records::hold_records;
 use super::tree_records::links::{Transfer, locked_pair};
 use super::tree_records::ownership::{RegisteredWorktree, RegistrationRead, read_registration};
-use super::tree_records::publication::{IssuedPointer, Permit};
+use super::tree_records::publication::{IssuedLink, Permit};
 use super::unfinished_discards::UnfinishedKeptWorktree;
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
@@ -62,9 +62,8 @@ pub(crate) enum Task {
     RemoveLeftover(PathBuf),
     Registration(PathBuf, RegistrationRead),
     Follow(PathBuf, PathBuf, Box<RegisteredWorktree>),
-    RestoreBacklink(PathBuf, Box<IssuedPointer>, Option<String>),
     LockedPair(PathBuf, PathBuf, PathBuf, String),
-    MoveRepository(Box<Transfer>, Option<Box<IssuedPointer>>),
+    MoveRepository(Box<Transfer>, Option<Box<IssuedLink>>),
     Identify(PathBuf, RegisteredWorktree),
     Keep(
         PathBuf,
@@ -316,13 +315,6 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             {
                 remove_tree_awaited(&folder).await?;
             }
-            stream.reply(&()).await
-        }
-        Task::RestoreBacklink(common, issued, lock) => {
-            require_absolute(&common)?;
-            require_absolute(issued.tree())?;
-            let _records = super::tree_records::hold_records(&common).await?;
-            issued.restore_backlink(git, None, &common, lock).await?;
             stream.reply(&()).await
         }
         Task::LockedPair(tree, old, common, reason) => {

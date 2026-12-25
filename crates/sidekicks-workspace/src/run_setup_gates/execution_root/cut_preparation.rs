@@ -8,6 +8,9 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::run_workspace::{RunWorkspace, read_preparing_tree};
 use super::{ExecutionRootSetupGate, RunToBind, cause_of_root, failed};
+use crate::errors::WorkspaceRefusal;
+use crate::execution_root::WorkspacePreparationHold;
+use crate::repo::mount::reattach::RepoMountReattachError;
 use crate::run_setup_gates::RunSetupGateError;
 
 impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
@@ -25,12 +28,44 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         if before.cut_tree_preparation().is_none() {
             return Ok(false);
         }
-        let _hold = self.execution_roots.hold_preparation(before.id).await;
+        let hold = self.execution_roots.hold_preparation(before.id).await;
         let workspace = self.require_workspace(run).await?;
-        let workspace_id = workspace.id;
-        if workspace_id != before.id {
+        self.settle_held(&hold, &workspace).await
+    }
+
+    /// Settle a recovered link before deciding if a preparation has a
+    /// standing tree. Refuse a changed workspace or an unresolved claim.
+    pub(super) async fn settle_held(
+        &self,
+        hold: &WorkspacePreparationHold<'_>,
+        workspace: &RunWorkspace,
+    ) -> Result<bool, RunSetupGateError> {
+        let workspace_id = hold.workspace_id();
+        let unavailable = || {
+            RunSetupGateError::Refused(
+                WorkspaceRefusal::RootUnavailable {
+                    workspace_id: Some(workspace_id),
+                }
+                .into(),
+            )
+        };
+        if workspace.id != workspace_id {
+            return Err(unavailable());
+        }
+        let pending = workspace.pending_link;
+        if let Some(tree) = pending {
+            self.reattach
+                .check_pending_links(workspace.repo_mount_id, workspace_id, tree)
+                .await
+                .map_err(|error| match error {
+                    RepoMountReattachError::Refused(reason) => RunSetupGateError::Refused(reason),
+                    failure => failed(failure),
+                })?;
+        }
+        if workspace.cut_tree_preparation().is_none() {
             return Ok(false);
         }
+        let workspace = workspace.clone();
         let tree_root = self
             .reads
             .read(ReadLength::Short, move |connection| {
@@ -39,7 +74,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             .await
             .map_err(failed)?;
         let Some(tree_root) = tree_root else {
-            return Ok(false);
+            return if pending.is_some() {
+                Err(unavailable())
+            } else {
+                Ok(false)
+            };
         };
         self.workspaces
             .fail_root_preparation(workspace_id, "", Some(&tree_root))

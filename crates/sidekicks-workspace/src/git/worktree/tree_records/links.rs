@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::{
     EntryIdentity, FileFacts, PathRules, RegularFileChange, ReplacementMode, entry_identity,
-    file_facts_of, open_file_identity, path_from_program_output, real_path, relative_path,
-    replace_regular_file_while, resolve_path_against,
+    file_facts_of, path_from_program_output, real_path, relative_path, replace_regular_file_while,
+    resolve_path_against,
 };
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_path;
@@ -17,7 +17,7 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use super::ownership::{
     RegisteredWorktree, RegistrationRead, TreeRegistration, changed, open_link, sample_pair,
 };
-use super::publication::{IssuedPointer, Permit, Publication, Staged, publish};
+use super::publication::{IssuedLink, Link, Permit, Publication, publish};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::GitRunner;
 use crate::git::worktree::copies::{self, Task};
@@ -38,22 +38,16 @@ pub(crate) struct LinkingFiles {
 
 impl LinkingFiles {
     /// Formats resolved paths the same way for a new checkout and a move.
-    pub(crate) fn new(tree: &str, record: &str, relative: bool) -> Self {
+    pub(crate) fn new(rules: PathRules, tree: &str, record: &str, relative: bool) -> Self {
         if relative {
             Self {
-                tree_git_file: format!(
-                    "gitdir: {}\n",
-                    relative_path(PathRules::NATIVE, record, tree),
-                ),
-                record_gitdir: format!(
-                    "{}/{GIT_ENTRY_NAME}\n",
-                    relative_path(PathRules::NATIVE, tree, record),
-                ),
+                tree_git_file: format!("gitdir: {}\n", relative_path(rules, record, tree),),
+                record_gitdir: format!("{}/{GIT_ENTRY_NAME}\n", relative_path(rules, tree, record),),
             }
         } else {
             Self {
                 tree_git_file: format!("gitdir: {record}\n"),
-                record_gitdir: format!("{}\n", Path::new(tree).join(GIT_ENTRY_NAME).display()),
+                record_gitdir: format!("{}\n", rules.join(tree, GIT_ENTRY_NAME)),
             }
         }
     }
@@ -85,12 +79,18 @@ pub(crate) fn relink_checkout(
         read_link(folder, GIT_ENTRY_NAME)
     };
     let original = check()?;
-    replace_link(folder, GIT_ENTRY_NAME, contents, None, || {
-        if check()? != original {
-            return Err(changed());
-        }
-        Ok(())
-    })?;
+    replace_link(
+        folder,
+        GIT_ENTRY_NAME,
+        contents,
+        |_| Ok(()),
+        || {
+            if check()? != original {
+                return Err(changed());
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -149,77 +149,107 @@ fn require_lock(record: &Path, reason: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn pointer_target(tree: &Path, contents: &[u8]) -> io::Result<PathBuf> {
-    let named = parse_git_file(Path::new(GIT_ENTRY_NAME), contents)?.ok_or_else(changed)?;
-    resolve_path_against(
-        tree.to_str().ok_or_else(changed)?,
-        named.to_str().ok_or_else(changed)?,
-    )
-    .map(PathBuf::from)
-}
-
-impl IssuedPointer {
-    /// A return to the original repository can leave a relative backlink
-    /// resolved against the abandoned destination. Restore only that exact
-    /// link, while the original pointer is still intact. A retry seeing a
-    /// reciprocal pair does no write. Fails on other changes or read errors.
-    pub(crate) async fn restore_backlink(
+impl IssuedLink {
+    /// Match a guest request to the transfer checked by the host, including a
+    /// locked add. A second request must prove the first rename completed.
+    pub(super) fn check_request(
         &self,
-        git: &GitRunner,
-        place: Option<&Place>,
-        common: &Path,
-        lock: Option<String>,
+        transfer: &Transfer,
+        prior: Option<&Self>,
+        published: bool,
     ) -> io::Result<()> {
-        if let Some(distribution) = distribution_place(place) {
-            let task = Task::RestoreBacklink(common.into(), Box::new(self.clone()), lock);
-            return copies::request(git, distribution, task).await;
+        let requested = &transfer.owner.registration;
+        let expected = if let Some(previous) = prior {
+            if !previous.belongs_to(requested, &transfer.tree, transfer.lock.as_deref())
+                || !previous.authorizes(&self.before)
+                || (published
+                    && (!matches!(previous.link, Link::Backlink)
+                        || !matches!(self.link, Link::Pointer)
+                        || !previous.published_pair(&self.before)))
+            {
+                return Err(changed());
+            }
+            requested.issued(self.before.pointer)
+        } else {
+            requested.clone()
+        };
+        if self.tree.as_os_str() != transfer.tree.as_os_str()
+            || self.owner.text() != expected.text()
+            || self.owner != self.owner.issued(self.before.pointer)
+            || self.lock != transfer.lock
+            || self.staged.link_count != 1
+            || self.staged.size != self.target.len() as u64
+            || self.before.pointer.link_count != 1
+            || self.before.backlink.link_count != 1
+            || self.staged.identity == self.before.pointer.identity
+            || self.staged.identity == self.before.backlink.identity
+        {
+            return Err(changed());
         }
-        let record = self.owner.record_path(common)?;
-        let issued = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let tree = issued.tree();
-            let pair = Pair::read(tree, &record)?;
-            let require = || pair.require(&issued.owner, tree, &record, lock.as_deref());
-            require()?;
-            let pointer = tree.join(GIT_ENTRY_NAME);
-            if pair.pointer != issued.before.pointer
-                || pair.named != issued.before.named
-                || pair.pointer.identity == issued.staged.identity
-                || !components_equal(&pointer_target(tree, &pair.named)?, &record)
-            {
-                return Err(changed());
+
+        // The host's path parser cannot interpret a distribution's paths.
+        let rules = PathRules::Posix;
+        let tree = transfer.tree.to_str().ok_or_else(changed)?;
+        let common = transfer.common.to_str().ok_or_else(changed)?;
+        let records = rules.join(common, LINKED_RECORDS_FOLDER_NAME);
+        let record = rules.join(&records, &requested.git_id);
+        let directed = [true, false].into_iter().any(|relative| {
+            let links = LinkingFiles::new(rules, tree, &record, relative);
+            self.target
+                == match self.link {
+                    Link::Backlink => links.record_gitdir,
+                    Link::Pointer => links.tree_git_file,
+                }
+        });
+        if !directed {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    /// An answered pointer must be the one just authorized, or the verified
+    /// pointer recovered from an earlier attempt without another rename.
+    pub(super) fn check_result(
+        prior: Option<&Self>,
+        published: bool,
+        result: Option<FileFacts>,
+    ) -> io::Result<Option<FileFacts>> {
+        let valid = match (prior, result) {
+            (None, _) => result.is_none(),
+            (Some(last), None) => published && matches!(last.link, Link::Backlink),
+            (Some(last), Some(file)) => match last.link {
+                Link::Pointer => {
+                    last.staged_matches(file) || (!published && last.before.pointer == file)
+                }
+                Link::Backlink => last.before.pointer == file,
+            },
+        };
+        if !valid {
+            return Err(changed());
+        }
+        Ok(result)
+    }
+
+    // The last acknowledged rename may or may not have happened. In either
+    // case the other half of the pair must still match byte for byte.
+    fn authorizes(&self, pair: &Pair) -> bool {
+        self.before == *pair || self.published_pair(pair)
+    }
+
+    fn published_pair(&self, pair: &Pair) -> bool {
+        match self.link {
+            Link::Backlink => {
+                self.before.pointer == pair.pointer
+                    && self.before.named == pair.named
+                    && self.staged_matches(pair.backlink)
+                    && self.target.as_bytes() == pair.back
             }
-            if parse_gitdir(&record, &pair.back)?
-                .is_some_and(|path| components_equal(&path, &pointer))
-            {
-                return Ok(());
+            Link::Pointer => {
+                self.before.same_backlink(pair)
+                    && self.staged_matches(pair.pointer)
+                    && self.target.as_bytes() == pair.named
             }
-            let intended = pointer_target(tree, issued.target.as_bytes())?;
-            let target = crate::git::worktree::reads::common_folder_of_record(&intended)
-                .ok_or_else(changed)?;
-            if !pair.same_backlink(&issued.before)
-                || !components_equal(&issued.owner.record_path(target)?, &intended)
-                || parse_gitdir(&intended, &pair.back)?
-                    .is_none_or(|path| !components_equal(&path, &pointer))
-            {
-                return Err(changed());
-            }
-            let links = LinkingFiles::new(
-                tree.to_str().ok_or_else(changed)?,
-                record.to_str().ok_or_else(changed)?,
-                true,
-            );
-            replace_link(
-                &record,
-                RECORD_GITDIR_FILE_NAME,
-                &links.record_gitdir,
-                None,
-                require,
-            )?;
-            Ok(())
-        })
-        .await
-        .map_err(io::Error::other)?
+        }
     }
 }
 
@@ -280,7 +310,7 @@ pub(crate) async fn locked_pair(
 }
 
 /// One verified checkout crossing a repository rename.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Transfer {
     /// Last location of the checkout.
     pub(crate) old: PathBuf,
@@ -305,9 +335,7 @@ impl Transfer {
         mut row: Publication<'_>,
     ) -> io::Result<Option<FileFacts>> {
         if let Some(distribution) = distribution_place(place) {
-            let prior = row.prior.clone().map(Box::new);
-            let task = Task::MoveRepository(Box::new(self), prior);
-            return row.exchange(git, distribution, task).await;
+            return row.exchange(git, distribution, self).await;
         }
         self.relink_here(Permit::Local(&mut row)).await
     }
@@ -322,12 +350,6 @@ impl Transfer {
             common,
             lock,
         } = self;
-        if permit
-            .prior()
-            .is_some_and(|prior| prior.tree() != tree || !prior.belongs_to(&owner.registration))
-        {
-            return Err(changed());
-        }
         let record = owner.registration.record_path(&common)?;
         let expected = owner.registration.clone();
         if !read_within_ceiling(&record, move |path| expected.owns_record(path))
@@ -339,6 +361,9 @@ impl Transfer {
                 .none_if_missing()?
                 .is_none()
         {
+            if permit.prior().is_some() {
+                return Err(changed());
+            }
             return Ok(None);
         }
         if old != tree
@@ -367,6 +392,7 @@ impl RegisteredWorktree {
         permit: Option<Permit<'_, '_>>,
         lock: Option<String>,
     ) -> io::Result<Option<FileFacts>> {
+        let writing = self.registration.hold_link_write().await;
         let record = self.registration.record_path(common)?;
         let prior = self.registration.record_path(&self.common)?;
         if !components_equal(&resolve_real_path(&record).await?, &record) {
@@ -389,62 +415,78 @@ impl RegisteredWorktree {
         let rewrite_pointer = !points_to(&tree, &record)?;
         let rewrite_back = parse_gitdir(&record, back)?
             .is_none_or(|path| !components_equal(&path, &tree.join(GIT_ENTRY_NAME)));
-        if !rewrite_pointer && !rewrite_back {
-            if let Some(issued) = permit.as_ref().and_then(Permit::prior) {
-                if !issued.staged_matches(pair.pointer)
-                    || issued.target.as_bytes() != pair.named
-                    || !issued.before.same_backlink(&pair)
-                {
-                    return Err(changed());
-                }
-                let renewed = self.registration.issued(pair.pointer);
-                return read_within_ceiling(&tree, move |tree| {
-                    pair.require(&renewed, tree, &record, lock.as_deref())?;
-                    Ok(Some(pair.pointer))
-                })
-                .await;
+        let prior_write = permit.as_ref().and_then(Permit::prior);
+        let owner = if let Some(issued) = prior_write {
+            // Reversing the repository move can leave either link pointing
+            // at the former destination. The exact saved pair authorizes
+            // only its own retry. Never read a destination from those links.
+            if !issued.belongs_to(&self.registration, &tree, lock.as_deref())
+                || !issued.authorizes(&pair)
+            {
+                return Err(changed());
             }
-            return Ok(None);
-        }
-        if (rewrite_pointer && !points_to(old, &prior)?)
-            || (rewrite_back
-                && parse_gitdir(&prior, back)?
-                    .is_none_or(|path| !components_equal(&path, &old.join(GIT_ENTRY_NAME))))
-        {
-            return Err(changed());
-        }
+            self.registration.issued(pair.pointer)
+        } else {
+            if !rewrite_pointer && !rewrite_back {
+                return Ok(None);
+            }
+            if (rewrite_pointer && !points_to(old, &prior)?)
+                || (rewrite_back
+                    && parse_gitdir(&prior, back)?
+                        .is_none_or(|path| !components_equal(&path, &old.join(GIT_ENTRY_NAME))))
+            {
+                return Err(changed());
+            }
+            self.registration.clone()
+        };
+        let recovered = prior_write.is_some().then_some(pair.pointer);
         let tree_text = tree.to_str().ok_or_else(changed)?;
         let record_text = record.to_str().ok_or_else(changed)?;
-        let forward = LinkingFiles::new(tree_text, record_text, relative);
+        let forward = LinkingFiles::new(PathRules::NATIVE, tree_text, record_text, relative);
         let relative_back = !path_from_program_output(back.trim_ascii().to_vec())?.has_root();
-        let reverse = LinkingFiles::new(tree_text, record_text, relative_back);
-        let owner = self.registration.clone();
-        let permit = permit.filter(|_| rewrite_pointer && owner.needs_handle());
+        let reverse = LinkingFiles::new(PathRules::NATIVE, tree_text, record_text, relative_back);
         publish(permit, move |staged| {
+            let _writing = writing;
+            let authorize = |pair: &Pair, link, file| {
+                if let Some(permit) = &staged {
+                    permit.authorize(IssuedLink {
+                        owner: owner.clone(),
+                        tree: tree.clone(),
+                        lock: lock.clone(),
+                        link,
+                        staged: file,
+                        target: match link {
+                            Link::Backlink => reverse.record_gitdir.clone(),
+                            Link::Pointer => forward.tree_git_file.clone(),
+                        },
+                        before: pair.clone(),
+                    })?;
+                }
+                Ok(())
+            };
             pair.require(&owner, &tree, &record, lock.as_deref())?;
-            // Write the backlink first. A stop leaves the original checkout
-            // proof valid until the final pointer is published.
             if rewrite_back {
                 pair.backlink = replace_link(
                     &record,
                     RECORD_GITDIR_FILE_NAME,
                     &reverse.record_gitdir,
-                    None,
+                    |file| authorize(&pair, Link::Backlink, file),
                     || pair.require(&owner, &tree, &record, lock.as_deref()),
                 )?;
-                pair.back = reverse.record_gitdir.into_bytes();
+                pair.back = reverse.record_gitdir.as_bytes().to_vec();
             }
             if rewrite_pointer {
                 return replace_link(
                     &tree,
                     GIT_ENTRY_NAME,
                     &forward.tree_git_file,
-                    staged.map(|file| (file, &owner, &pair)),
+                    |file| authorize(&pair, Link::Pointer, file),
                     || pair.require(&owner, &tree, &record, lock.as_deref()),
                 )
                 .map(Some);
             }
-            Ok(None)
+            pair.require(&owner, &tree, &record, lock.as_deref())?;
+            Ok(recovered)
         })
         .await
     }
@@ -454,7 +496,7 @@ fn replace_link(
     folder: &Path,
     name: &str,
     contents: &str,
-    issue: Option<(Staged, &TreeRegistration, &Pair)>,
+    authorize: impl FnOnce(FileFacts) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<FileFacts> {
     let mut written = None;
@@ -464,11 +506,12 @@ fn replace_link(
         ReplacementMode::Create(0o644),
         |file| {
             file.write_all(contents.as_bytes())?;
-            written = Some(open_file_identity(file)?);
-            if let Some((staged, owner, before)) = issue {
-                staged.authorize(owner, folder, file_facts_of(file)?, contents, before)?;
-            }
-            Ok(())
+            // Pin the last write time before taking the stamp. A filesystem
+            // can otherwise defer the implicit timestamp until close.
+            file.set_modified(std::time::SystemTime::now())?;
+            let staged = file_facts_of(file)?;
+            written = Some(staged.identity);
+            authorize(staged)
         },
         || check().map(|()| RegularFileChange::Replace),
     )?;

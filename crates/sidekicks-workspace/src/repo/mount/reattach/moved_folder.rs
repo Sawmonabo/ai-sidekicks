@@ -54,8 +54,9 @@ struct WorkspacePaths {
 
 impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     /// Moves a lost mount to the picked folder if it holds any recorded first commit, answering
-    /// the new mount; the project, its sessions and every workspace keep their ids. Refuses,
-    /// writing nothing: `repoMount.notFound` for a mount that is not attached, `repoMount.managed`
+    /// the new mount. The project, sessions and workspaces retain their ids. A refusal leaves
+    /// the mount unchanged but may have repaired links. Refusals include `repoMount.notFound`
+    /// for a mount that is not attached, `repoMount.managed`
     /// for a chat's managed workspace, `repoMount.reattachRefused` when the mount reads `healthy`,
     /// the distribution refusal for a missing or unsupported distribution,
     /// `repoMount.rootResolutionFailed` for a folder attach would refuse,

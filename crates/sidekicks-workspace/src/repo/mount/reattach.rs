@@ -5,8 +5,8 @@
 //! holding its repository commits through the same write, the new row taking the picked root (see
 //! `moved_folder`).
 //!
-//! - The refusals are decided before the write and tested again inside it, so a refusal writes
-//!   nothing.
+//! - A refusal leaves the mount unchanged. Individual link repairs record their own
+//!   progress so they can resume even if the mount cannot commit.
 //! - Each workspace moves to the new mount keeping its id, mode and root. One with a root turns
 //!   `preparing` in the same write, its root kept, so no run binds it before it is admitted again;
 //!   events cannot share the mount write, so after the commit each is admitted again in place under
@@ -41,7 +41,7 @@ use sidekicks_contracts::repo::folders::{
 use sidekicks_contracts::repo::mount::{RepoMountHealth, RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::worktree::lifecycle::RunningHolder;
+use sidekicks_contracts::worktree::lifecycle::{RunningHolder, WorktreeId};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 #[cfg(test)]
@@ -142,7 +142,7 @@ pub enum RepoMountReattachFollowUpFailure {
 /// write committed, or follow-ups a committed re-attach did not finish.
 #[derive(Debug, thiserror::Error)]
 pub enum RepoMountReattachError {
-    /// The call was refused with its code; nothing was written.
+    /// The mount change was refused. Independently recorded link repairs can remain.
     #[error(transparent)]
     Refused(#[from] DomainError),
     /// The workspace service failed inside the daemon.
@@ -276,7 +276,8 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     }
 
     /// Re-attaches the mount at its root under the same project, answering the new mount.
-    /// Refuses, writing nothing: `repoMount.notFound` for a mount that is not attached,
+    /// A refusal leaves the mount unchanged, even if earlier link repairs finished.
+    /// Refusals include `repoMount.notFound` for a mount that is not attached,
     /// `repoMount.managed` for a chat's managed workspace, `repoMount.reattachRefused` when the
     /// mount does not read `identityMismatch`, `repoMount.rootResolutionFailed` when the folder is
     /// no repository (`notARepository`), resolves to another root (`rootMismatch`) or git cannot
@@ -394,11 +395,21 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         let mut live = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                trees::read_live_worktrees(connection, repo_mount_id)
+                trees::read_live_worktrees(connection, repo_mount_id, trees::TreeSet::All)
             })
             .await?;
         let listed_worktrees = self
-            .read_listed_worktrees(mount, &target, is_moved, &mut live)
+            .reconnect(
+                mount,
+                &target.canonical_root,
+                target.common_folder.as_deref(),
+                if is_moved {
+                    trees::Direction::Moved
+                } else {
+                    trees::Direction::SameLocation
+                },
+                &mut live,
+            )
             .await?;
         let old_common_dir = mount
             .common_folder_anchor
@@ -546,15 +557,19 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         })
     }
 
-    /// An active setup saw an unfinished link write. The same health check
-    /// as a move can settle it if the original repository was returned.
-    /// Fails on a changed pair, unreadable repository or lost mount.
+    /// Resumes the held workspace's interrupted link write. An unhealthy
+    /// mount must refuse setup before a missing tree can trigger a new add.
     pub(crate) async fn check_pending_links(
         &self,
         id: RepoMountId,
+        workspace: WorkspaceId,
+        tree: WorktreeId,
     ) -> Result<(), RepoMountReattachError> {
         let mount = self.require_project_mount(id).await?;
-        self.probe_health(&mount).await.map(drop)
+        self.workspaces
+            .refuse_unhealthy_mount(&mount, Some(workspace))
+            .await?;
+        self.restore_original_links(&mount, Some(tree)).await
     }
 
     // The mount's health now, read against its anchor; git that cannot answer refuses as the
@@ -570,7 +585,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         };
         match probe_repo_mount_health(&self.resolver, &health_row).await {
             Ok(health @ RepoMountHealth::Healthy { .. }) => {
-                self.cancel_unpublished_links(mount).await?;
+                self.restore_original_links(mount, None).await?;
                 Ok(health)
             }
             Ok(health) => Ok(health),
