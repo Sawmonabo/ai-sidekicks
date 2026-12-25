@@ -58,7 +58,7 @@ pub(crate) enum MachineSettingsFileError {
     Folder(#[source] io::Error),
     /// The requested destination could overwrite the service's own files.
     #[error("the backup folder cannot be used: {0}")]
-    BackupFolder(io::Error),
+    BackupFolder(#[source] io::Error),
     /// The file could not be written.
     #[error(transparent)]
     Write(#[from] AtomicWriteError),

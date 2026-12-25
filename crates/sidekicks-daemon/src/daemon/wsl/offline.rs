@@ -97,7 +97,7 @@ pub(crate) fn uninstall() -> ExitCode {
         .await
         {
             Ok(()) => DaemonModeOutcome::Result(()),
-            Err(error) => DaemonModeOutcome::failed(error.to_string()),
+            Err(error) => not_started("could not remove the distribution installations", &error),
         }
     })
 }

@@ -38,7 +38,7 @@ pub const SEARCH_INDEX_FOLDER_NAME: &str = "search-index";
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseOpenError {
     /// SQLite refused a step of the open.
-    #[error(transparent)]
+    #[error("SQLite could not open or initialize the database")]
     Sqlite(#[from] rusqlite::Error),
     /// A durability pragma read back other than it was set, as a build flag can make it.
     #[error("the database's {pragma} reads back other than the writer set it")]

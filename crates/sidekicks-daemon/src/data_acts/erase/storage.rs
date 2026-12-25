@@ -299,7 +299,10 @@ pub(crate) fn check_restore_folders(data: &Path, destinations: Vec<PathBuf>) -> 
         if !damaged {
             return Err(error);
         }
-        tracing::warn!(%error, "checking restore destinations without the damaged project registry");
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "checking restore destinations without the damaged project registry"
+        );
     }
     check_folder_contents(data, destinations)
 }

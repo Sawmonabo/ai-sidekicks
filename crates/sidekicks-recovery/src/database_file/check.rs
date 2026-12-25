@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, ErrorCode};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::connection::setup::open_database_reader;
+use sidekicks_store::database::damage::is_database_damage_error;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -101,7 +102,7 @@ fn check_database_file(
 ) -> Result<DatabaseFileCheckAnswer, DatabaseFileCheckError> {
     let connection = match open_database_reader(database_path, CHECK_STATEMENT_CAPACITY) {
         Ok(connection) => connection,
-        Err(failure) if is_damage(failure.original()) => {
+        Err(failure) if is_database_damage_error(failure.original()) => {
             return Ok(DatabaseFileCheckAnswer::Damaged(
                 failure.original().to_string(),
             ));
@@ -161,7 +162,7 @@ fn read_check_verdict(
             [only] if only == SOUND_ROW => Ok(DatabaseFileCheckAnswer::Sound),
             damage => Ok(DatabaseFileCheckAnswer::Damaged(damage.join("\n"))),
         },
-        Err(failure) if is_damage(&failure) => {
+        Err(failure) if is_database_damage_error(&failure) => {
             Ok(DatabaseFileCheckAnswer::Damaged(failure.to_string()))
         }
         Err(failure)
@@ -172,15 +173,6 @@ fn read_check_verdict(
         }
         Err(failure) => Err(DatabaseFileCheckError::Run(failure)),
     }
-}
-
-// Whether SQLite failed because the file is damaged (`SQLITE_CORRUPT`) or no database
-// (`SQLITE_NOTADB`).
-fn is_damage(failure: &rusqlite::Error) -> bool {
-    matches!(
-        failure.sqlite_error_code(),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-    )
 }
 
 #[cfg(test)]
