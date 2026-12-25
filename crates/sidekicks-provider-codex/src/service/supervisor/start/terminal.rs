@@ -90,7 +90,7 @@ pub(super) async fn start_terminal_service(
     // A planned restart's second service, on a socket of its own and a record of its own: the
     // first may still run beside it. Its crash restart first ends what its ended process left.
     if !service.socket.is_home_socket() {
-        retire_kept_record(&locked, &socket).await?;
+        retire_kept_record(&locked).await?;
         let start_lock = take_start_lock(&codex_home, dependencies.startup_timeout).await?;
         return launch_terminal_service(
             service, launch, cancel, executable, start_lock, &locked, &socket,

@@ -24,7 +24,7 @@ pub(crate) const KILL_WAIT_BOUND: Duration = Duration::from_secs(10);
 /// word, since Windows keeps no boot mark a change of the clock leaves alone).
 /// The process's exit never ends the group it leads or the job it runs in, so what it started is
 /// ended by its stop, or through the record once it is gone.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProcessRecord {
     /// The process's id, never 0.

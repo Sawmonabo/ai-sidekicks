@@ -510,8 +510,13 @@ impl CodexService {
     ) -> Result<CodexAppServerConnection, CodexError> {
         self.ensure_started(self.dependencies.startup_timeout)
             .await?;
-        self.dial_detached_connection(&self.socket.path, events, self.dependencies.startup_timeout)
-            .await
+        let socket = self.physical_socket();
+        self.dial_detached_connection(
+            socket.as_deref().unwrap_or(self.socket_path()),
+            events,
+            self.dependencies.startup_timeout,
+        )
+        .await
     }
 
     /// Dials a connection that belongs to no session on whatever listens at `socket`, with no

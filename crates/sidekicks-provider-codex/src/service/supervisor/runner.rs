@@ -204,7 +204,7 @@ impl ServiceRunner {
             }
             self.start_lock = start_lock;
             self.stop_deadline = self.stop_deadline.or(deadline);
-            self.read_process_gone(&mut event);
+            self.read_process_gone(&mut event).await;
             let actions = service.lock_supervision().transition(event);
             for action in actions {
                 self.carry_out(&service, action).await;
@@ -216,7 +216,7 @@ impl ServiceRunner {
 
     // A lasting service a former daemon started has no exit to wait on, so a drop or a failed
     // redial reads whether its pinned process is gone.
-    fn read_process_gone(&self, event: &mut SupervisorEvent) {
+    async fn read_process_gone(&mut self, event: &mut SupervisorEvent) {
         let (SupervisorEvent::Dropped {
             is_unwaited_process_gone,
             ..
@@ -231,7 +231,7 @@ impl ServiceRunner {
         if let Some(CodexServiceProcess::Lasting { service, .. }) = &self.process
             && service.exited().is_none()
         {
-            match service.has_ended() {
+            match service.has_ended().await {
                 Ok(true) => *is_unwaited_process_gone = true,
                 Ok(false) => {}
                 Err(error) => tracing::warn!(
@@ -819,29 +819,25 @@ async fn stop_process(
                     &service.dependencies.drains,
                     lasting,
                     record_file,
-                    service.socket_path(),
                     deadline,
                 )
                 .await;
             }
             LastingServiceEnd::Stop => {
-                let grace = deadline.map_or(SERVICE_STOP_GRACE, stop_grace_by);
-                match run_until(deadline, lasting.stop(grace, service.socket_path())).await {
-                    Ok(Ok(_ended)) => {}
-                    Ok(Err(error)) => report_stop_failed(error),
-                    Err(cut) => {
-                        report_stop_failed(io::Error::new(io::ErrorKind::TimedOut, cut));
-                        return false;
-                    }
-                }
-                let stopped = lasting.record().clone();
-                let removed =
-                    tokio::task::spawn_blocking(move || record_file.remove_if_naming(&stopped))
-                        .await
-                        .map_err(io::Error::other)
-                        .and_then(|removed| removed);
-                if let Err(error) = removed {
+                let stop = async {
+                    let locked = tokio::task::spawn_blocking(move || record_file.lock()).await??;
+                    let locked = Arc::new(locked);
+                    let grace = deadline.map_or(SERVICE_STOP_GRACE, stop_grace_by);
+                    lasting.stop(grace, &locked).await?;
+                    let stopped = lasting.record().clone();
+                    tokio::task::spawn_blocking(move || locked.remove_if_naming(&stopped)).await?
+                };
+                if let Err(error) = run_until(deadline, stop)
+                    .await
+                    .unwrap_or_else(|cut| Err(io::Error::new(io::ErrorKind::TimedOut, cut)))
+                {
                     report_stop_failed(error);
+                    return false;
                 }
             }
         },

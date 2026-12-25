@@ -26,8 +26,7 @@ use crate::session::errors::CodexError;
 pub(crate) enum KeptServicesStop {
     /// The daemon's own stop, which ends by `deadline`: each service's grace is what is left of
     /// it, one draining is left to its drain, its record kept for the next start, a service that
-    /// cannot be stopped is logged, its record removed, and a record whose stop the deadline cut
-    /// is kept for the next start's retire.
+    /// cannot be stopped keeps its record for the next start, including at the deadline.
     DaemonStop {
         /// When the daemon's stop runs out.
         deadline: Instant,
@@ -158,9 +157,6 @@ async fn stop_kept_record(
         Ok(None) => return Vec::new(),
         Err(failure) => return vec![failure.error],
     };
-    // A service that never answered names no socket, so where no signal stops a process its stop
-    // goes straight to the forced end.
-    let control_socket = record.physical_socket.clone().unwrap_or_default();
     let grace = match stop {
         KeptServicesStop::DaemonStop { deadline } => stop_grace_by(deadline),
         KeptServicesStop::Erase => SERVICE_STOP_GRACE,
@@ -168,7 +164,6 @@ async fn stop_kept_record(
     let ended = end_recorded_service(
         locked,
         record,
-        &control_socket,
         grace,
         matches!(stop, KeptServicesStop::Erase),
     )

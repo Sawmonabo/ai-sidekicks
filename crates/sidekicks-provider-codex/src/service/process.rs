@@ -19,9 +19,10 @@ use process_wrap::tokio::ChildWrapper;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{
-    CAN_SIGNAL_A_STOP, ChildEnd, LastingChild, LastingCommand, PinnedProcess, ProcessRecord,
-    Spawner, ask_child_tree_to_stop, connect_unix_domain_socket, end_child_tree,
-    lasting_child_asked_end, leave_daemon_scope, read_child_exit, spawn_lasting_child,
+    CAN_SIGNAL_A_STOP, ChildEnd, LastingChild, LastingCommand, PinnedProcess,
+    PinnedUnixDomainStream, ProcessRecord, Spawner, UnixDomainStream, ask_child_tree_to_stop,
+    end_child_tree, lasting_child_asked_end, leave_daemon_scope, read_child_exit,
+    spawn_lasting_child,
 };
 use sidekicks_provider::child_ending::ChildEnds;
 use sidekicks_provider::driver::child_records::{
@@ -30,13 +31,14 @@ use sidekicks_provider::driver::child_records::{
 use sidekicks_provider::process_exit::compose_process_exit;
 use sidekicks_provider::service_log::{open_provider_service_log, read_provider_service_log_tail};
 use sidekicks_std::output_tail::{OUTPUT_CHUNK_BYTES, OutputTail};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout_at};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::service::record::KeptLaunchTelemetry;
+use crate::service::record::{KeptLaunchTelemetry, LockedServiceRecord};
 use crate::service::telemetry_switches::CodexLaunchTelemetry;
 
 /// The variable that opens a lasting service's shutdown socket; Codex reads it only on Windows.
@@ -106,10 +108,13 @@ struct UnrecordedServiceError {
 
 /// Why Codex's shutdown request over a lasting service's control socket failed.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CodexShutdownRequestError {
+enum CodexShutdownRequestError {
     /// The control socket could not be reached.
     #[error("the Codex service's control socket could not be reached")]
     Connect(#[source] io::Error),
+    /// The listener changed or ended before the shutdown handshake.
+    #[error("the shutdown socket no longer belongs to the recorded Codex service")]
+    WrongListener,
     /// The control socket did not answer in time.
     #[error("the Codex service's shutdown socket did not answer in time")]
     TimedOut(#[source] tokio::time::error::Elapsed),
@@ -131,9 +136,6 @@ pub(crate) enum CodexShutdownRequestError {
         /// The process the request named.
         process_id: u32,
     },
-    /// The socket could not be closed after the acknowledgment.
-    #[error("the shutdown socket could not be closed")]
-    Close(#[source] Box<tungstenite::Error>),
 }
 
 /// The `NAME=value` entry every lasting service and what it starts carries, which marks what a
@@ -272,70 +274,153 @@ impl LastingCodexService {
 
     /// Whether the process has ended, read from the system through its pin; for a service a former
     /// daemon started, whose exit no wait answers. Fails with the system's error.
-    pub(crate) fn has_ended(&self) -> io::Result<bool> {
-        Ok(self.process.record()?.is_none())
+    pub(crate) async fn has_ended(&self) -> io::Result<bool> {
+        let process = self.process.clone();
+        tokio::task::spawn_blocking(move || process.record().map(|record| record.is_none())).await?
     }
 
-    /// Stops the service within `grace`, the bound of the whole stop, and answers how it ended:
-    /// on macOS and Linux `SIGTERM`, then `SIGKILL` once `grace` passes; on Windows first Codex's
-    /// own shutdown request over the service's control socket at `control_socket`, inside the
-    /// grace, so a running reply finishes, then the forced end once what is left of it passes. A
-    /// failed or cut shutdown request is logged and the stop goes on. Fails when the process could
-    /// not be ended or its blocking stop failed to run.
+    /// Stops the pinned service within `grace`. Windows first asks through the verified
+    /// control socket. A failed request still leaves the explicit stop its bounded wait
+    /// and forced end. Fails if the process cannot be stopped.
     pub(crate) async fn stop(
         &self,
         grace: Duration,
-        control_socket: &Path,
+        locked: &Arc<LockedServiceRecord>,
     ) -> io::Result<ChildEnd> {
         let started_at = Instant::now();
-        if !CAN_SIGNAL_A_STOP {
-            match timeout_at(started_at + grace, self.request_shutdown(control_socket)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    process_id = self.process.id(),
-                    "the Codex service's shutdown request failed; it is ended after the grace"
-                ),
-                Err(cut) => tracing::warn!(
-                    error = &cut as &(dyn Error + 'static),
-                    process_id = self.process.id(),
-                    "the Codex service's shutdown request ran past the grace; it is ended now"
-                ),
-            }
+        if !CAN_SIGNAL_A_STOP
+            && let Err(error) = self.ask_to_drain(locked, Some(started_at + grace)).await
+        {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                process_id = self.process.id(),
+                "the Codex service's shutdown request failed before its stop"
+            );
         }
         let rest_of_grace = grace.saturating_sub(started_at.elapsed());
         let process = self.process.clone();
-        tokio::task::spawn_blocking(move || process.stop(rest_of_grace))
-            .await
-            .map_err(io::Error::other)?
+        let hold = Arc::clone(locked);
+        tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            process.stop(rest_of_grace)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
-    /// Asks the service to drain, Codex's own graceful end, after which it refuses new turns,
-    /// finishes its running replies, disconnects every client and exits by itself, with no kill
-    /// after it: on macOS and Linux a hang-up through its pin, on Windows Codex's own shutdown
-    /// request over its control socket at `control_socket`, a second of which would force a
-    /// running reply, so a service is asked once. Answers whether the ask was delivered, `false`
-    /// for a service already ended. Fails with the signal's error or the request's.
-    pub(crate) async fn ask_to_drain(&self, control_socket: &Path) -> io::Result<bool> {
+    /// Asks a recorded service to finish its replies and exit. A second request can force an
+    /// immediate end, so retain the marker whenever delivery is possible, including a lost
+    /// acknowledgment. Only a failed preparation or a definitely undelivered signal is retried.
+    pub(crate) async fn ask_to_drain(
+        &self,
+        locked: &Arc<LockedServiceRecord>,
+        stop_deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        let held = Arc::clone(locked);
+        let expected = self.record.clone();
+        let mut record =
+            tokio::task::spawn_blocking(move || held.read_for_drain(&expected)).await??;
+        if record.is_draining || self.has_ended().await? {
+            return Ok(());
+        }
+        let held = Arc::clone(locked);
+        record.is_draining = true;
         if CAN_SIGNAL_A_STOP {
-            return self.process.hang_up();
+            let process = self.process.clone();
+            // Keep both the signal and any rollback under the lock even if our caller leaves.
+            return tokio::task::spawn_blocking(move || {
+                held.write(&record)?;
+                let sent = process.hang_up();
+                if !matches!(sent, Ok(true)) {
+                    record.is_draining = false;
+                    held.write(&record)?;
+                }
+                sent.map(|_delivered| ())
+            })
+            .await?;
         }
-        match self.request_shutdown(control_socket).await {
-            Ok(()) => Ok(true),
-            Err(_unreached) if self.has_ended()? => Ok(false),
-            Err(error) => Err(io::Error::other(error)),
-        }
+
+        let socket = locked.control_socket(&record)?;
+        let deadline = Instant::now() + CODEX_CONTROL_SOCKET_RESPONSE_TIMEOUT;
+        let deadline = stop_deadline.map_or(deadline, |stop| stop.min(deadline));
+        let prepared = timeout_at(deadline, self.shutdown_connection(&socket))
+            .await
+            .map_err(CodexShutdownRequestError::TimedOut)
+            .and_then(|opened| opened);
+        let websocket = match prepared {
+            Ok(websocket) => websocket,
+            Err(_error) if self.has_ended().await? => return Ok(()),
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        // The bounded send owns the lock through delivery. Cancellation of a startup or stop
+        // cannot leave a marked request between the record write and the first send.
+        let process = self.process.clone();
+        tokio::spawn(async move {
+            let process_id = process.id();
+            let writing = Arc::clone(&held);
+            tokio::task::spawn_blocking(move || {
+                writing.write(&record)?;
+                if Instant::now() >= deadline {
+                    record.is_draining = false;
+                    writing.write(&record)?;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await??;
+            let request = send_shutdown(websocket, process_id);
+            let delivery = timeout_at(deadline, request)
+                .await
+                .map_err(CodexShutdownRequestError::TimedOut)
+                .and_then(|sent| sent);
+            if let Err(error) = delivery {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    process_id,
+                    "Codex shutdown delivery is uncertain, so it will not be repeated"
+                );
+            }
+            drop((held, process));
+            Ok::<_, io::Error>(())
+        })
+        .await?
     }
 
-    // Sends Codex's own shutdown request to the service over its control socket.
-    async fn request_shutdown(
+    // Prepare the socket before marking the record. A refused dial never reserves a request.
+    async fn shutdown_connection(
         &self,
         control_socket: &Path,
-    ) -> Result<(), CodexShutdownRequestError> {
-        let connection = connect_unix_domain_socket(control_socket)
+    ) -> Result<WebSocketStream<UnixDomainStream>, CodexShutdownRequestError> {
+        let connection = PinnedUnixDomainStream::connect(control_socket)
             .await
-            .map_err(CodexShutdownRequestError::Connect)?;
-        request_codex_service_shutdown(connection, self.process.id()).await
+            .map_err(CodexShutdownRequestError::Connect)?
+            .ok_or(CodexShutdownRequestError::WrongListener)?;
+        let (stream, peer) = connection.into_parts();
+        // The listener pin lacks the launcher's job handle. Compare its process identity
+        // and independently reread the original pin against the complete launch record.
+        let expected = self.record.clone();
+        let original = self.process.clone();
+        let same = tokio::task::spawn_blocking(move || {
+            let Some(listener) = peer.record()? else {
+                return Ok::<_, io::Error>(false);
+            };
+            Ok(listener.id() == expected.id()
+                && listener.start() == expected.start()
+                && original.record()?.as_ref() == Some(&expected))
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        .map_err(CodexShutdownRequestError::Connect)?;
+        if !same {
+            return Err(CodexShutdownRequestError::WrongListener);
+        }
+        let (websocket, _response) =
+            tokio_tungstenite::client_async(CODEX_SHUTDOWN_ADDRESS, stream)
+                .await
+                .map_err(Box::new)
+                .map_err(CodexShutdownRequestError::Handshake)?;
+        Ok(websocket)
     }
 
     /// Kills the service at once, through its pin, for a test that ends a kept service it started,
@@ -350,6 +435,30 @@ impl LastingCodexService {
     pub(crate) async fn wait_for_end(&self) -> io::Result<()> {
         self.process.wait_for_end().await
     }
+}
+
+// The matching acknowledgment completes delivery. Dropping the socket lets Codex continue
+// even if its close handshake stalls or fails.
+async fn send_shutdown(
+    mut websocket: WebSocketStream<UnixDomainStream>,
+    process_id: u32,
+) -> Result<(), CodexShutdownRequestError> {
+    let expected = process_id.to_string();
+    websocket
+        .send(Message::Text(expected.clone().into()))
+        .await
+        .map_err(Box::new)
+        .map_err(CodexShutdownRequestError::Send)?;
+    let reply = websocket
+        .next()
+        .await
+        .ok_or(CodexShutdownRequestError::Closed)?
+        .map_err(Box::new)
+        .map_err(CodexShutdownRequestError::Read)?;
+    if !matches!(reply, Message::Text(answer) if answer.as_str() == expected) {
+        return Err(CodexShutdownRequestError::NotAcknowledged { process_id });
+    }
+    Ok(())
 }
 
 /// Starts a lasting Codex service, on the person's own Codex folder or an account home, on
@@ -443,52 +552,6 @@ pub(crate) fn repin_lasting_codex_service(
         exit: None,
         telemetry: None,
     }))
-}
-
-/// Sends Codex's shutdown request for `process_id` over `stream`, a connection to the service's
-/// control socket, and waits for Codex to echo the id back, all within two seconds. Fails with
-/// [`CodexShutdownRequestError`] naming the step that failed.
-pub(crate) async fn request_codex_service_shutdown<Stream>(
-    stream: Stream,
-    process_id: u32,
-) -> Result<(), CodexShutdownRequestError>
-where
-    Stream: AsyncRead + AsyncWrite + Unpin,
-{
-    tokio::time::timeout(CODEX_CONTROL_SOCKET_RESPONSE_TIMEOUT, async {
-        let (mut websocket, _response) =
-            tokio_tungstenite::client_async(CODEX_SHUTDOWN_ADDRESS, stream)
-                .await
-                .map_err(Box::new)
-                .map_err(CodexShutdownRequestError::Handshake)?;
-        let expected = process_id.to_string();
-        websocket
-            .send(Message::Text(expected.clone().into()))
-            .await
-            .map_err(Box::new)
-            .map_err(CodexShutdownRequestError::Send)?;
-        let reply = websocket
-            .next()
-            .await
-            .ok_or(CodexShutdownRequestError::Closed)?
-            .map_err(Box::new)
-            .map_err(CodexShutdownRequestError::Read)?;
-        let is_acknowledged = if let Message::Text(acknowledgment) = &reply {
-            acknowledgment.as_str() == expected
-        } else {
-            false
-        };
-        if !is_acknowledged {
-            return Err(CodexShutdownRequestError::NotAcknowledged { process_id });
-        }
-        websocket
-            .close(None)
-            .await
-            .map_err(Box::new)
-            .map_err(CodexShutdownRequestError::Close)
-    })
-    .await
-    .map_err(CodexShutdownRequestError::TimedOut)?
 }
 
 impl fmt::Debug for CodexProcessLaunch {

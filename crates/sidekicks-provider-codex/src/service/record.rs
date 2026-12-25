@@ -10,7 +10,7 @@
 //! would hand the next taker a lock on another file. A record that does not read, damaged, cut
 //! short or of another shape, is told apart by its error, which names where and how the read
 //! failed and never the text, since it holds a live token; what can still be read of it is the
-//! process and sockets it named.
+//! process, sockets and whether a shutdown might have been requested.
 
 use std::error::Error;
 use std::fs::{File, OpenOptions};
@@ -51,8 +51,7 @@ pub(crate) struct LastingServiceRecord {
     /// Where the service's socket really is, which the home's link names while the service holds
     /// it; `None` from the launch until the service answers on it.
     pub(crate) physical_socket: Option<PathBuf>,
-    /// Whether the service was asked to drain, so it ends by itself once its running replies
-    /// finish; such a service is never joined, nor is the home's link pointed at it.
+    /// Whether a drain may have reached this service. Never retry or join it after that point.
     pub(crate) is_draining: bool,
     /// Whether a service started beside it on an account's home took its place, so a later
     /// daemon's start joins that one, never this one, which it drains.
@@ -77,7 +76,7 @@ pub(crate) struct KeptLaunchTelemetry {
 }
 
 /// What a record that does not read still names, each field kept only where it reads by itself:
-/// the process it kept and the sockets it listened on.
+/// the process, the sockets and the drain marker.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceRecordRemnant {
@@ -90,6 +89,9 @@ pub(crate) struct ServiceRecordRemnant {
     /// Where the service's socket really was.
     #[serde(default, deserialize_with = "read_if_whole")]
     pub(crate) physical_socket: Option<PathBuf>,
+    /// None if an earlier shutdown can neither be confirmed nor ruled out.
+    #[serde(default, deserialize_with = "read_if_whole")]
+    pub(crate) is_draining: Option<bool>,
 }
 
 /// A kept record whose text does not read as a record: where and how the read failed, never what
@@ -197,11 +199,7 @@ impl LastingServiceRecordFile {
     /// still names that process; a record a later start wrote is left. Takes the folder's lock, so
     /// it is blocking. Fails as the lock, the read or the removal does.
     pub(crate) fn remove_if_naming(&self, ended: &ProcessRecord) -> io::Result<()> {
-        let locked = self.lock()?;
-        if locked.read()?.is_some_and(|kept| kept.process == *ended) {
-            locked.remove()?;
-        }
-        Ok(())
+        self.lock()?.remove_if_naming(ended)
     }
 
     /// Takes the lock of the Codex folder's records, waiting while another daemon or another
@@ -323,6 +321,49 @@ impl LockedServiceRecord {
         })
     }
 
+    /// Reads the service before a drain, refusing ambiguous ownership even when another
+    /// record of this process is damaged. Fails on a conflicting record or a read error.
+    pub(crate) fn read_for_drain(
+        &self,
+        process: &ProcessRecord,
+    ) -> io::Result<LastingServiceRecord> {
+        let record = self
+            .read()?
+            .filter(|record| record.process == *process)
+            .ok_or_else(|| io::Error::other("the Codex service's record changed"))?;
+        for sibling in self.others()? {
+            if sibling.read_remnant()?.process.as_ref() == Some(process) {
+                return Err(io::Error::other("the Codex service has two records"));
+            }
+        }
+        Ok(record)
+    }
+
+    /// Uses the verified socket when available. Until the first answer the record's basename
+    /// names the launched socket in the home's control folder, including a launch beside a
+    /// draining service. Refuses an incomplete path.
+    pub(crate) fn control_socket(&self, record: &LastingServiceRecord) -> io::Result<PathBuf> {
+        let path = if let Some(physical) = &record.physical_socket {
+            physical.clone()
+        } else {
+            let name = self
+                .file
+                .record
+                .file_stem()
+                .filter(|name| Path::new(name).file_name() == Some(*name))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let parent = record
+                .home_socket
+                .parent()
+                .ok_or(io::ErrorKind::InvalidData)?;
+            parent.join(name)
+        };
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(path)
+    }
+
     /// What the kept file still names, for one that does not read as a record; nothing for a
     /// file that is no JSON object or is gone. Blocking. Fails with the read's error.
     pub(crate) fn read_remnant(&self) -> io::Result<ServiceRecordRemnant> {
@@ -343,6 +384,15 @@ impl LockedServiceRecord {
             LeftoverSweep::Unswept,
         )
         .map_err(io::Error::other)
+    }
+
+    /// Removes a record still naming the ended process under the existing folder lock.
+    /// Fails on a read or removal error, leaving a newer record alone.
+    pub(crate) fn remove_if_naming(&self, ended: &ProcessRecord) -> io::Result<()> {
+        if self.read()?.is_some_and(|kept| kept.process == *ended) {
+            self.remove()?;
+        }
+        Ok(())
     }
 
     /// Removes the record, for a service that has ended; a missing record is already gone.

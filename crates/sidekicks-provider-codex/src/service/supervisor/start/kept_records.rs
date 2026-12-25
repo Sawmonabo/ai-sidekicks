@@ -8,9 +8,8 @@
 //! own. With nothing joined, a drain on the home's own socket is launched beside where the home's
 //! path is a link, and waited for where it is the socket itself. Ending the turns a restart kept
 //! only reads where a kept service listens; the stop of what the records keep is [`stop`]. A
-//! record that does not read is settled, its service asked to drain and the record removed, and
-//! reads as none to every start; the daemon's stop and the erase answer it as a failure, the stop
-//! leaving it for the next start.
+//! damaged record naming a live process is recovered as non-joinable. Its drain state is
+//! preserved so no start sends a second request after an uncertain delivery.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -240,29 +239,26 @@ async fn clear_home_link(record: &LastingServiceRecord) -> Option<CodexError> {
 }
 
 /// Retires the record `locked` holds, when one is kept: the service it names is stopped where it
-/// still runs, or what it left is ended where it is gone, and the record goes either way; one
-/// draining is left to its drain, which removes it. A service that cannot be stopped is logged.
-/// Fails as the read, the re-pin or the removal does.
+/// still runs, or what it left is ended where it is gone. One draining is left to its drain.
+/// Fails as the read, re-pin, stop or removal does, preserving a failed stop's record.
 pub(in super::super) async fn retire_kept_record(
     locked: &Arc<LockedServiceRecord>,
-    control_socket: &Path,
 ) -> Result<(), StartFailure> {
     let Some(record) = read_record(locked).await? else {
         return Ok(());
     };
-    end_recorded_service(locked, record, control_socket, SERVICE_STOP_GRACE, false)
+    end_recorded_service(locked, record, SERVICE_STOP_GRACE, false)
         .await
         .reported()
 }
 
 // The one end of the service `record`, held under `locked`, names: stopped within `grace` over
-// `control_socket` where it still runs, or what it left ended where it is gone, the home's link
-// taken off its socket once it is, and the record removed either way;
+// its own recorded socket, or what it left ended where it is gone, the home's link
+// taken off its socket and its record removed only after a confirmed end.
 // one draining is left to its drain, which removes its record, unless `ends_draining`.
 async fn end_recorded_service(
     locked: &Arc<LockedServiceRecord>,
     record: LastingServiceRecord,
-    control_socket: &Path,
     grace: Duration,
     ends_draining: bool,
 ) -> KeptRecordEnd {
@@ -274,14 +270,14 @@ async fn end_recorded_service(
     if record.is_draining && !ends_draining {
         return KeptRecordEnd::settled_only(Ok(()));
     }
-    let unended = match lasting.stop(grace, control_socket).await {
-        Ok(_) => clear_home_link(&record).await.into_iter().collect(),
-        Err(error) => {
-            vec![start_failed("A former Codex service could not be stopped.", error).error]
-        }
-    };
+    if let Err(error) = lasting.stop(grace, locked).await {
+        return KeptRecordEnd::settled_only(Err(start_failed(
+            "A former Codex service could not be stopped.",
+            error,
+        )));
+    }
     KeptRecordEnd {
-        unended,
+        unended: clear_home_link(&record).await.into_iter().collect(),
         settled: remove_record(locked).await,
     }
 }
@@ -405,7 +401,7 @@ pub(super) async fn read_kept_records(
     .map_err(|error| start_failed("The Codex services' records could not be read.", error))
 }
 
-/// The record `locked` holds, `None` when none is kept or it does not read, which is settled.
+/// The record `locked` holds, including a recovered service still draining.
 /// Fails as the read does, and as the settle does.
 pub(super) async fn read_record(
     locked: &Arc<LockedServiceRecord>,
@@ -447,7 +443,9 @@ fn find_link_holder<'record>(
 ) -> Option<usize> {
     let holder_socket = holder_socket?;
     records.into_iter().position(|record| {
-        !record.is_draining && record.physical_socket.as_deref() == Some(holder_socket)
+        !record.is_draining
+            && !record.is_replaced
+            && record.physical_socket.as_deref() == Some(holder_socket)
     })
 }
 
@@ -539,8 +537,7 @@ pub(super) async fn join_one_drain_others(
             continue;
         }
         let record_file = running.locked.file().clone();
-        let end =
-            drain_running_record(service, running.locked, running.lasting, &running.record).await?;
+        let end = drain_running_record(service, running.locked, running.lasting).await?;
         drained.push(DrainedRecord {
             record_file,
             physical_socket: running.record.physical_socket,
@@ -553,7 +550,7 @@ pub(super) async fn join_one_drain_others(
 /// Splits the reads `kept` into the records whose service still runs, re-pinned, and the
 /// processes of those whose service ended, each of which is retired as [`retire_former_service`]
 /// retires it. A record that does not read is settled, and the service it still names joins the
-/// running ones marked draining, on `home_socket` where what reads of it names no home socket.
+/// running ones barred from joining, on `home_socket` where it names no home socket.
 /// Fails as a read, a settle, a re-pin or a retire fails.
 pub(super) async fn sort_kept_records(
     kept: Vec<KeptRead>,
@@ -638,12 +635,12 @@ pub(super) async fn settle_own_records(
     deadline: Instant,
 ) -> Result<KeptRecordsOutcome, StartFailure> {
     let socket = service.socket_path();
-    retire_last_process_record(service, locked, socket).await?;
+    retire_last_process_record(service, locked).await?;
     if let Some(record) = read_record(locked).await?
         && record.is_draining
         && let Some(lasting) = repin(record.process.clone()).await?
     {
-        let end = drain_running_record(service, Arc::clone(locked), lasting, &record).await?;
+        let end = drain_running_record(service, Arc::clone(locked), lasting).await?;
         let link_target = read_socket_link(socket).map_err(|error| {
             start_failed("The Codex folder's socket link could not be read.", error)
         })?;
@@ -656,26 +653,21 @@ pub(super) async fn settle_own_records(
         return settle_launch_blocking_drains(service, vec![drain], is_link_unrecorded, deadline)
             .await;
     }
-    retire_kept_record(locked, socket).await?;
+    retire_kept_record(locked).await?;
     Ok(KeptRecordsOutcome::LaunchOnHome)
 }
 
-/// Drains the running service `lasting`, whose record `record` is kept under `locked`, through the
+/// Drains the running service `lasting`, whose record is kept under `locked`, through the
 /// driver's drains, over its recorded socket where it takes no signal. Fails as the drain does.
 pub(super) async fn drain_running_record(
     service: &CodexService,
     locked: Arc<LockedServiceRecord>,
     lasting: LastingCodexService,
-    record: &LastingServiceRecord,
 ) -> Result<LastingServiceDrainWatch, StartFailure> {
-    let control_socket = record
-        .physical_socket
-        .clone()
-        .unwrap_or_else(|| service.socket_path().to_owned());
     service
         .dependencies()
         .drains
-        .drain(&locked, lasting, &control_socket)
+        .drain(&locked, lasting)
         .await
         .map_err(|error| start_failed("A former Codex service could not be asked to drain.", error))
 }

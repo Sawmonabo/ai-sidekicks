@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_std::mutex_lock::lock;
@@ -116,11 +115,10 @@ pub(super) fn live_record_files(
 /// once that process has ended and nothing starts it again. Fails as the record's lock or its
 /// retire does.
 pub(super) async fn retire_own_record(service: &CodexService) -> Result<(), CodexError> {
-    let socket = service.socket_path().to_owned();
     let locked = lock_record(own_record_file(service)?)
         .await
         .map_err(|failure| failure.error)?;
-    retire_kept_record(&locked, &socket)
+    retire_kept_record(&locked)
         .await
         .map_err(|failure| failure.error)
 }
@@ -153,12 +151,11 @@ pub(crate) async fn mark_own_record_replaced(service: &CodexService) -> Result<(
 pub(super) async fn retire_last_process_record(
     service: &CodexService,
     locked: &LockedServiceRecord,
-    socket: &Path,
 ) -> Result<(), StartFailure> {
     if let Some(last) = service.process_record_file()
         && last != *locked.file()
     {
-        retire_kept_record(&Arc::new(locked.sibling(last)), socket).await?;
+        retire_kept_record(&Arc::new(locked.sibling(last))).await?;
     }
     Ok(())
 }

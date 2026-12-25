@@ -1,6 +1,6 @@
 //! The drains of the lasting Codex services another holds the home's link in place of, one per
 //! record across every service of a driver: Codex is asked once to drain, its own graceful end,
-//! and the record is marked draining only once the ask was delivered, so no start joins it, points
+//! and a possible delivery marks the record draining, so no start joins it, points
 //! the link at it or asks it again; one task then waits for its end with no thread while it
 //! finishes its running replies, tells every start and stop waiting on it, ends what it left and
 //! removes its record. The wait has no bound. The daemon's stop calls every wait off and leaves
@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sidekicks_platforms::ProcessRecord;
@@ -21,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 use crate::service::process::{LastingCodexService, codex_lasting_service_environment_entry};
 use crate::service::record::{LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::supervisor::runner::report_stop_failed;
-use crate::service::supervisor::start::kept_records::on_record;
 
 /// How a drain ended, as its one waiting task tells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,10 +35,12 @@ pub(crate) enum LastingServiceDrainEnd {
 /// The end of one drain as it comes: `None` while the service still drains.
 pub(crate) type LastingServiceDrainWatch = watch::Receiver<Option<LastingServiceDrainEnd>>;
 
-// The drains under way, by the file of each drained service's record.
-type DrainsUnderWay = Arc<Mutex<HashMap<LastingServiceRecordFile, LastingServiceDrainWatch>>>;
+// A record path can be reused as soon as its first process exits, before the old
+// wait completes its cleanup.
+type DrainKey = (LastingServiceRecordFile, ProcessRecord);
+type DrainsUnderWay = Arc<Mutex<HashMap<DrainKey, LastingServiceDrainWatch>>>;
 
-/// The drains under way of one driver's lasting services, one per record file, and the one
+/// The drains under way of one driver's lasting services, one per process and record, and the one
 /// call-off the registry's shutdown makes.
 #[derive(Clone, Default)]
 pub(crate) struct LastingServiceDrains {
@@ -55,34 +55,23 @@ impl LastingServiceDrains {
         self.call_off.cancel();
     }
 
-    /// Drains `lasting`, whose record `locked` holds under the folder's lock the caller holds, and
-    /// answers the watch of its end: one already under way for the record is shared and nothing
-    /// is sent; a record marked draining, asked by a former start, is only waited on; otherwise
-    /// the service is asked once, over `control_socket` where it takes no signal, and its record
-    /// marked once the ask was delivered. Fails as the ask or the mark does, the record then left
-    /// unmarked or unasked.
+    /// Shares one wait for this recorded process. Starts a drain under the folder lock,
+    /// unless the service was already asked. Fails on preparation or record errors.
     pub(super) async fn drain(
         &self,
         locked: &Arc<LockedServiceRecord>,
         lasting: LastingCodexService,
-        control_socket: &Path,
     ) -> io::Result<LastingServiceDrainWatch> {
-        if let Some(end) = self.lock().get(locked.file()) {
+        let key = (locked.file().clone(), lasting.record().clone());
+        if let Some(end) = self.lock().get(&key) {
             return Ok(end.clone());
         }
-        let process = lasting.record().clone();
-        let is_marked = on_record(locked, LockedServiceRecord::read)
-            .await?
-            .is_some_and(|kept| kept.process == process && kept.is_draining);
-        if !is_marked && lasting.ask_to_drain(control_socket).await? {
-            on_record(locked, move |locked| mark_draining(locked, &process)).await?;
-        }
+        lasting.ask_to_drain(locked, None).await?;
         let (told, end) = watch::channel(None);
-        let record_file = locked.file().clone();
-        self.lock().insert(record_file.clone(), end.clone());
+        self.lock().insert(key.clone(), end.clone());
         tokio::spawn(wait_for_drained_end(
             lasting,
-            record_file,
+            key,
             told,
             Arc::clone(&self.under_way),
             self.call_off.clone(),
@@ -90,13 +79,13 @@ impl LastingServiceDrains {
         Ok(end)
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<LastingServiceRecordFile, LastingServiceDrainWatch>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<DrainKey, LastingServiceDrainWatch>> {
         lock(&self.under_way)
     }
 }
 
 /// Drains `lasting`, whose record `record_file` keeps, as a replaced service's stop, its control
-/// socket at `control_socket`: the drain begun under the folder's lock, by `deadline` where the
+/// socket taken from the record: the drain begun under the folder's lock, by `deadline` where the
 /// daemon's stop gives one, then its end awaited with the lock let go of. Answers whether the
 /// service ended; a failure is reported, and a begin the deadline cut leaves the service
 /// draining in its record for the next start.
@@ -104,16 +93,13 @@ pub(super) async fn drain_lasting_service(
     drains: &LastingServiceDrains,
     lasting: LastingCodexService,
     record_file: LastingServiceRecordFile,
-    control_socket: &Path,
     deadline: Option<Instant>,
 ) -> bool {
     let begun = async {
         let locked = tokio::task::spawn_blocking(move || record_file.lock())
             .await
             .map_err(io::Error::other)??;
-        drains
-            .drain(&Arc::new(locked), lasting, control_socket)
-            .await
+        drains.drain(&Arc::new(locked), lasting).await
     };
     let begun = run_until(deadline, begun)
         .await
@@ -138,24 +124,12 @@ pub(super) async fn read_drain_end(
         .and_then(|end| *end)
 }
 
-// Marks the record `locked` holds draining while it names `process`. Blocking.
-fn mark_draining(locked: &LockedServiceRecord, process: &ProcessRecord) -> io::Result<()> {
-    if let Some(mut kept) = locked.read()?
-        && kept.process == *process
-        && !kept.is_draining
-    {
-        kept.is_draining = true;
-        locked.write(&kept)?;
-    }
-    Ok(())
-}
-
 // The one wait of a drain: until the service ends or the daemon's stop calls it off; tells the
 // end first, since a start waiting on it holds the folder's lock the removal takes, then ends what
 // the ended service left and removes its record from `record_file` while it still names it.
 async fn wait_for_drained_end(
     lasting: LastingCodexService,
-    record_file: LastingServiceRecordFile,
+    key: DrainKey,
     told: watch::Sender<Option<LastingServiceDrainEnd>>,
     under_way: DrainsUnderWay,
     call_off: CancellationToken,
@@ -173,8 +147,7 @@ async fn wait_for_drained_end(
     };
     told.send_replace(Some(end));
     if end == LastingServiceDrainEnd::Ended {
-        let ended = lasting.record().clone();
-        let retiring = record_file.clone();
+        let (retiring, ended) = key.clone();
         let retired =
             tokio::task::spawn_blocking(move || retire_drained_service(&ended, &retiring))
                 .await
@@ -184,7 +157,7 @@ async fn wait_for_drained_end(
             report_stop_failed(error);
         }
     }
-    lock(&under_way).remove(&record_file);
+    lock(&under_way).remove(&key);
 }
 
 // Ends what the drained service `ended` left running, then removes its record from `record_file`
@@ -269,7 +242,7 @@ mod tests {
         child.wait().expect("the shell is reaped");
         let drains = LastingServiceDrains::default();
 
-        let drained = drains.drain(&locked, lasting, folder.path()).await;
+        let drained = drains.drain(&locked, lasting).await;
         // The removal after the end waits for the lock the test still holds.
         let kept = locked.read().expect("the record reads");
         drop(locked);

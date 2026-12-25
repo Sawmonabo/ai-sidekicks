@@ -122,7 +122,7 @@ async fn settle_account_records(
     let kept = if service.socket.is_home_socket() && service.physical_socket().is_none() {
         read_kept_records(locked).await?
     } else {
-        retire_last_process_record(service, locked, service.socket_path()).await?;
+        retire_last_process_record(service, locked).await?;
         read_record(locked)
             .await?
             .map(|record| (Arc::clone(locked), Ok(Some(record))))
