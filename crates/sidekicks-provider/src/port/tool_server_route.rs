@@ -4,8 +4,8 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
 use rmcp::ErrorData;
@@ -13,6 +13,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientRequest, InitializeResult, ServerResult,
 };
 use sidekicks_contracts::machine::settings::MachineSettings;
+use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -24,7 +25,7 @@ use uuid::Uuid;
 
 use crate::driver::callback_tool::CallbackToolDispatcher;
 use crate::driver::mcp_server::resources::McpServerReach;
-use crate::driver::mcp_server::status::McpServerStatusProducer;
+use crate::driver::mcp_server::status::{McpBindingLifetime, McpServerStatusProducer};
 use crate::port::hook_tool_server::HookToolServer;
 
 /// One server the provider is allowed to reach on this conversation, after the driver's
@@ -35,6 +36,11 @@ pub struct FrontedServer {
     pub provider_name: McpServerName,
     /// The declaration selected for this session.
     pub binding: McpServerBindingRef,
+    /// The declaration's lifetime at the time the driver read its grants.
+    pub lifetime: Option<McpBindingLifetime>,
+    /// The settings enforced by the daemon on this route. Native settings keep their
+    /// provider-defined lifetime instead.
+    pub live_overrides: Option<Arc<[McpToolOverride]>>,
     /// The provider's effective transport, including any sandbox around a local command.
     pub reach: McpServerReach,
     /// The status leg of this conversation.
@@ -90,9 +96,17 @@ pub trait ToolServerProxy: Send + Sync {
     ) -> Arc<dyn FrontedConnection>;
 }
 
+/// One external server on the authenticated listener. A hook can use only this admission
+/// and cannot keep the server alive after the conversation releases its route.
+pub struct FrontedToolServer {
+    /// Address and headers for the provider.
+    pub entry: ToolServerRouteEntry,
+    /// The same grant used by the listener.
+    pub connection: Weak<dyn FrontedConnection>,
+}
+
 /// Registers the conversation's external servers on the same authenticated listener.
-pub type RegisterServers =
-    dyn Fn(Vec<FrontedServer>, u16) -> Vec<ToolServerRouteEntry> + Send + Sync;
+pub type RegisterServers = dyn Fn(Vec<FrontedServer>, u16) -> Vec<FrontedToolServer> + Send + Sync;
 
 /// Which live conversation of a session a spawn runs, so that two at once each keep an entry of
 /// their own: the session's own conversation is keyed by the session's id whichever spawn runs it,
@@ -218,7 +232,7 @@ impl OpenedToolServerRoute {
 
     /// Replaces the external servers admitted on this conversation. Returned in declaration
     /// order, with the original names and the listener address usable from this conversation.
-    pub fn front(&self, servers: Vec<FrontedServer>) -> Vec<ToolServerRouteEntry> {
+    pub fn front(&self, servers: Vec<FrontedServer>) -> Vec<FrontedToolServer> {
         let Some((port, register)) = &self.registration else {
             return Vec::new();
         };

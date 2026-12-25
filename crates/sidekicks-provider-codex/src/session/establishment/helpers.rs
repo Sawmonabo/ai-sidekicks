@@ -88,7 +88,10 @@ pub(crate) fn bind_codex_helper_run(
             CodexHelperRoute {
                 approval_policy: record.approval_policy(),
                 session_id: record.session_id,
+                role: child.role.clone(),
+                is_admitted: child.admitted_run == Some(bound.child_run_id),
                 thread_id: thread_id.clone(),
+                turn_id: child.hook_turn_id.clone(),
                 binding_id: child.binding_id.clone(),
                 provider_account_id: record.provider_account_id.clone(),
                 tools,
@@ -103,27 +106,30 @@ pub(crate) fn bind_codex_helper_run(
         .insert(thread_id, child);
 }
 
-/// Restores a helper re-attached after a restart on the session's task, as an adoption restores
-/// one it reopened: bound to its existing child run on the session's binding, then registered in
-/// the session's routing beneath its conversation on `model`, its usage based on `prior_emitted`,
-/// what was already metered on it. A helper the routing knows already is left as it is; a
-/// conversation no run named a binding for binds no run; `multi_agent_version` is the tools Codex
-/// reports it was started with. Answers the frames that waited for the helper.
+/// Reattaches a helper to its existing run with the role, turn and model from the
+/// reopen reply. Previously metered usage stays charged. A known helper is left alone
+/// and a session without a binding cannot authorize a helper run. Returns held frames.
 pub(crate) async fn restore_reattached_codex_helper(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexSessionCallDependencies,
     helper: ReattachedHelper,
     prior_emitted: UsageAxisCounts,
-    model: Option<String>,
-    role: Option<String>,
-    multi_agent_version: CodexMultiAgentVersion,
+    reopened: CodexReopenedHelper,
 ) -> CodexRoutedFrames {
+    let CodexReopenedHelper {
+        model,
+        role,
+        newest_turn,
+        multi_agent_version,
+    } = reopened;
     let thread_id = helper.subagent_id.as_str().to_owned();
     if task.routing.is_helper_thread(&thread_id) {
         return CodexRoutedFrames::default();
     }
     if let Some(binding_id) = task.record.binding_id.clone() {
         let child = CodexChildRun {
+            admitted_run: Some(helper.run_id),
+            hook_turn_id: newest_turn.map(|turn| turn.id),
             turn_cap: task
                 .record
                 .thread_settings

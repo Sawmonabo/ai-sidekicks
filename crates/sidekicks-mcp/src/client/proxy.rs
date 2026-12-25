@@ -2,6 +2,7 @@
 //! configuration, policy, hooks and tool names. Only a request on its authenticated entry
 //! opens the actual transport, shared by discovery, resource reads and tool calls.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -12,7 +13,8 @@ use rmcp::model::{
     CallToolRequestParams, ClientRequest, InitializeResult, ListToolsRequest, ServerResult, Tool,
 };
 use rmcp::service::ServiceError;
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
+use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
@@ -21,7 +23,8 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpListedTool, McpServerReading, McpServerStatusEmission, McpToolAnnotations, SessionSwitchOffs,
+    McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
+    McpServerStatusSink, McpToolAnnotations, SessionSwitchOffs,
 };
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_provider::port::tool_server_route::{
@@ -60,10 +63,98 @@ pub(crate) struct ConfiguredServer {
     key: StandingKey,
     standing: McpStandingConnection,
     opening: tokio::sync::Mutex<()>,
-    retired: Arc<AtomicBool>,
+    route: Arc<RouteLifetime>,
     status: Mutex<McpServerStatusEmission>,
     listing: Mutex<ToolPages>,
     changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// A connection can outlast its registration while an accepted task finishes. New work
+/// requires both the original registration and the original declaration to remain live.
+pub(super) struct RouteLifetime {
+    retired: AtomicBool,
+    declaration: Option<McpBindingLifetime>,
+    overrides: Option<Arc<[McpToolOverride]>>,
+    status: Option<Weak<dyn McpServerStatusSink>>,
+}
+
+impl RouteLifetime {
+    /// A remove and re-add invalidates the old route even before the provider refreshes.
+    pub(super) fn is_current(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+            && self
+                .declaration
+                .as_ref()
+                .is_none_or(McpBindingLifetime::is_current)
+    }
+
+    /// A queued call can lose a grant while waiting for a listing or receipt. Recheck
+    /// withdrawals only, never expanding the original conversation's tool filters.
+    pub(super) async fn check(
+        &self,
+        name: &McpServerName,
+        binding: &McpServerBindingRef,
+        tool: Option<&str>,
+    ) -> Result<(), ErrorData> {
+        if !self.is_current() {
+            return Err(closed());
+        }
+        let Some(status) = &self.status else {
+            return Ok(());
+        };
+        let sink = status.upgrade().ok_or_else(closed)?;
+        if sink
+            .read_servers_off_for_runs()
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?
+            .contains(binding)
+            || match sink.read_switch_offs().await {
+                SessionSwitchOffs::Project => false,
+                SessionSwitchOffs::Chat(names) => names.contains(name),
+                SessionSwitchOffs::Unread => {
+                    return Err(ErrorData::internal_error(
+                        "The session's tool server settings are unavailable",
+                        None,
+                    ));
+                }
+            }
+        {
+            return Err(ErrorData::invalid_request(
+                "This server is switched off",
+                None,
+            ));
+        }
+        if let (Some(declaration), Some(original), Some(tool)) =
+            (&self.declaration, &self.overrides, tool)
+        {
+            let settings = sink
+                .read_tool_overrides(HashMap::from([(name.clone(), binding.clone())]))
+                .await
+                .map_err(|error| ErrorData::internal_error(error, None))?;
+            if settings.lifetimes.get(name) != Some(declaration) {
+                return Err(closed());
+            }
+            let before = original.iter().find(|row| row.tool_name.as_str() == tool);
+            let now = settings
+                .overrides
+                .get(name)
+                .and_then(|rows| rows.iter().find(|row| row.tool_name.as_str() == tool));
+            if now.and_then(|row| row.enabled) == Some(false)
+                || (before.and_then(|row| row.enabled) == Some(true)
+                    && now.and_then(|row| row.enabled) != Some(true))
+                || before.and_then(|row| row.approval_mode) != now.and_then(|row| row.approval_mode)
+            {
+                return Err(ErrorData::invalid_request(
+                    "The tool's permission settings changed. Try again on the updated connection.",
+                    None,
+                ));
+            }
+        }
+        if !self.is_current() {
+            return Err(closed());
+        }
+        Ok(())
+    }
 }
 
 // Only publish a list after the provider reads the final page. Cap a broken cursor chain
@@ -175,11 +266,16 @@ impl ToolServerProxy for McpProxy {
         });
         let connection = Arc::new(ConfiguredServer {
             services: Arc::clone(&self.0),
+            route: Arc::new(RouteLifetime {
+                retired: AtomicBool::new(false),
+                declaration: server.lifetime.clone(),
+                overrides: server.live_overrides.clone(),
+                status: server.status.as_ref().map(Arc::downgrade),
+            }),
             server,
             key: key.clone(),
             standing,
             opening: tokio::sync::Mutex::new(()),
-            retired: Arc::new(AtomicBool::new(false)),
             status,
             listing: Mutex::default(),
             changed,
@@ -199,7 +295,7 @@ impl McpClient {
         binding: &McpServerBindingRef,
     ) -> Option<Result<(), String>> {
         let server = self.fronts(session_id).into_iter().find(|front| {
-            !front.retired.load(Ordering::Acquire)
+            front.route.is_current()
                 && front.server.binding == *binding
                 && front
                     .server
@@ -221,6 +317,29 @@ impl McpClient {
             .collect()
     }
 
+    /// Resolve a saved hook against the exact admitted route, including parallel forks.
+    /// Fails if the route was replaced, retired, disabled or cannot open this tool.
+    pub(super) async fn hook_connection(
+        &self,
+        session_id: SessionId,
+        name: &McpServerName,
+        tool: &str,
+        grant: &Arc<dyn FrontedConnection>,
+    ) -> Result<McpStandingConnection, ErrorData> {
+        let front = self
+            .fronts(session_id)
+            .into_iter()
+            .find(|front| {
+                let registered: Arc<dyn FrontedConnection> = front.clone();
+                front.server.provider_name == *name
+                    && front.server.lifetime.is_some()
+                    && Arc::ptr_eq(&registered, grant)
+            })
+            .ok_or_else(closed)?;
+        front.open_for_tool(tool).await?;
+        Ok(front.standing.clone())
+    }
+
     /// A resource chosen on the provider's reported server uses its authenticated connection.
     pub(super) async fn configured_resource(
         &self,
@@ -229,12 +348,12 @@ impl McpClient {
         reach: &McpServerReach,
     ) -> Result<Option<Arc<McpServerConnection>>, ErrorData> {
         let front = self.fronts(session_id).into_iter().find(|front| {
-            !front.retired.load(Ordering::Acquire)
+            front.route.is_current()
                 && front.server.binding == *binding
                 && &front.server.reach == reach
         });
         match front {
-            Some(front) => front.open(false).await.map(Some),
+            Some(front) => front.open(false, None).await.map(Some),
             None => Ok(None),
         }
     }
@@ -291,41 +410,44 @@ impl ConfiguredServer {
             reading.tools = tools;
             reading.clone()
         };
-        if !self.retired.load(Ordering::Acquire)
+        if self.route.is_current()
             && let Some(sink) = &self.server.status
         {
             sink.report_status(current);
         }
     }
 
-    async fn open(&self, reconnect: bool) -> Result<Arc<McpServerConnection>, ErrorData> {
-        let _opening = self.opening.lock().await;
-        if self.retired.load(Ordering::Acquire)
-            || self.standing.is_stopping()
-            || self.standing.is_closed()
-        {
+    async fn open_for_tool(&self, name: &str) -> Result<(), ErrorData> {
+        if !self.allows(name) {
+            return Err(ErrorData::invalid_request(
+                "This tool is switched off",
+                None,
+            ));
+        }
+        self.open(false, Some(name)).await?;
+        if !self.route.is_current() {
             return Err(closed());
         }
+        Ok(())
+    }
+
+    async fn open(
+        &self,
+        reconnect: bool,
+        tool: Option<&str>,
+    ) -> Result<Arc<McpServerConnection>, ErrorData> {
+        let _opening = self.opening.lock().await;
+        if !self.route.is_current() || self.standing.is_stopping() || self.standing.is_closed() {
+            return Err(closed());
+        }
+        let client = &self.services.client;
+        let name = self.server.provider_name.clone();
+        self.route.check(&name, &self.server.binding, tool).await?;
         if !reconnect && let Some(live) = self.standing.current() {
             if live.service.is_closed() {
                 return Err(self.request_error(ServiceError::TransportClosed));
             }
             return Ok(live);
-        }
-        let client = &self.services.client;
-        let name = self.server.provider_name.clone();
-        if let Some(sink) = &self.server.status
-            && (sink
-                .read_servers_off_for_runs()
-                .await
-                .map_err(|error| ErrorData::internal_error(error, None))?
-                .contains(&self.server.binding)
-                || matches!(sink.read_switch_offs().await, SessionSwitchOffs::Chat(names) if names.contains(&name)))
-        {
-            return Err(ErrorData::invalid_request(
-                "This server is switched off",
-                None,
-            ));
         }
         self.report(McpServerStatus::Starting, None, None);
         if reconnect && matches!(self.server.reach, McpServerReach::Stdio { .. }) {
@@ -340,7 +462,7 @@ impl ConfiguredServer {
         let mut scope = client.connection_scope(self.key.0, name);
         scope.binding = Some(self.server.binding.clone());
         scope.changed = Some(Arc::clone(&self.changed));
-        scope.retired = Some(Arc::clone(&self.retired));
+        scope.route = Some(Arc::clone(&self.route));
         let opening = McpServerConnection::reach(
             scope,
             self.server.reach.clone(),
@@ -376,7 +498,7 @@ impl ConfiguredServer {
         let published = lock(&client.standing)
             .connections
             .get(&self.key)
-            .filter(|_| !self.retired.load(Ordering::Acquire))
+            .filter(|_| self.route.is_current())
             .map(|(_, feed)| feed.publish(Some(Arc::clone(&connection))));
         match published {
             None => {
@@ -437,7 +559,10 @@ impl ConfiguredServer {
 
 impl FrontedConnection for ConfiguredServer {
     fn matches(&self, server: &FrontedServer) -> bool {
-        self.server.binding == server.binding
+        self.route.is_current()
+            && self.server.binding == server.binding
+            && self.server.lifetime == server.lifetime
+            && self.server.live_overrides == server.live_overrides
             && self.server.provider_name == server.provider_name
             && self.server.reach == server.reach
             && self.server.enabled_tools == server.enabled_tools
@@ -445,7 +570,7 @@ impl FrontedConnection for ConfiguredServer {
     }
 
     fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
+        self.route.retired.store(true, Ordering::Release);
         self.services.client.prompt_watchers.notify(self.key.0);
     }
 
@@ -456,7 +581,7 @@ impl FrontedConnection for ConfiguredServer {
     fn reconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         async move {
             let connection = self
-                .open(true)
+                .open(true, None)
                 .await
                 .map_err(|error| error.message.to_string())?;
             if connection
@@ -491,7 +616,7 @@ impl FrontedConnection for ConfiguredServer {
 
     fn initialize(&self) -> BoxFuture<'_, Result<InitializeResult, ErrorData>> {
         async move {
-            let connection = self.open(false).await?;
+            let connection = self.open(false, None).await?;
             let mut info = connection
                 .service
                 .peer()
@@ -526,7 +651,7 @@ impl FrontedConnection for ConfiguredServer {
 
     fn read(&self, request: ClientRequest) -> BoxFuture<'_, Result<ServerResult, ErrorData>> {
         async move {
-            let connection = self.open(false).await?;
+            let connection = self.open(false, None).await?;
             let cursor = if let ClientRequest::ListToolsRequest(page) = &request {
                 page.params
                     .as_ref()
@@ -571,13 +696,7 @@ impl FrontedConnection for ConfiguredServer {
         progress: tokio::sync::watch::Sender<Option<rmcp::model::ProgressNotificationParam>>,
     ) -> BoxFuture<'static, AgentCallResult> {
         async move {
-            if !self.allows(&request.name) {
-                return Err(ErrorData::invalid_request(
-                    "This tool is switched off",
-                    None,
-                ));
-            }
-            self.open(false).await?;
+            self.open_for_tool(&request.name).await?;
             let mut status = self.services.call_status(self.key.0, tool_call_id);
             status.progress = Some(progress);
             AgentDispatch {

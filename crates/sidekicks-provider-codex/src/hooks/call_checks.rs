@@ -84,15 +84,13 @@ pub(crate) struct CodexHookCallRun {
 
 /// What the checks read about the session and the run a call belongs to.
 pub(crate) trait CodexCallRuns: Send + Sync {
-    /// The session holding the conversation `thread_id`, a side question's copy included, or
-    /// `None` when no session does.
-    fn find_call_session(&self, thread_id: &str) -> Option<SessionId>;
-
-    /// Whether the calling conversation is a read-only copy answering a side question.
-    fn is_side_question(&self, thread_id: &str) -> bool;
-
-    /// The run a call in `thread_id`'s turn `turn_id` belongs to, or `None` when none is known.
-    fn find_call_run(&self, thread_id: &str, turn_id: Option<&str>) -> Option<CodexHookCallRun>;
+    /// The registered run for the caller's session, conversation and turn.
+    fn find_call_run(
+        &self,
+        session_id: SessionId,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<CodexHookCallRun>;
 
     /// The active conversation's MCP calls, where available.
     fn proxy(&self, _session_id: SessionId) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
@@ -211,7 +209,20 @@ impl CodexCallChecks {
         input: &CodexHookInput,
     ) -> Result<Option<CodexHookAnswer>, CodexError> {
         let runs = &self.dependencies.runs;
-        let run = runs.find_call_run(&input.thread_id, input.turn_id.as_deref());
+        // A side question runs on a read-only copy with no run. Every other
+        // pre-tool call must still have its exact turn after registration.
+        let run = if input.owner.is_side_question {
+            None
+        } else {
+            let Some(run) = input.turn_id.as_deref().and_then(|turn_id| {
+                runs.find_call_run(input.owner.session_id, &input.thread_id, turn_id)
+            }) else {
+                return Ok(Some(CodexHookAnswer::Deny {
+                    reason: "The hook's conversation is no longer available.".to_owned(),
+                }));
+            };
+            Some(run)
+        };
         if let Some(reason) = run.as_ref().and_then(|run| runs.read_limit_refusal(run)) {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
@@ -567,7 +578,9 @@ mod tests {
 
     use super::{CodexCallChecks, CodexCallChecksDependencies, CodexCallRuns, CodexHookCallRun};
     use crate::DESCRIPTOR;
-    use crate::hooks::server::{CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent};
+    use crate::hooks::server::{
+        CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent, CodexHookOwner,
+    };
     use crate::lifecycle::compose_hook_answerers;
     use crate::run::stopped_helpers::CodexStoppedHelpers;
 
@@ -580,20 +593,13 @@ mod tests {
     }
 
     impl CodexCallRuns for OneRun {
-        fn is_side_question(&self, _thread_id: &str) -> bool {
-            false
-        }
-
-        fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
-            Some(self.run.session_id)
-        }
-
         fn find_call_run(
             &self,
+            session_id: SessionId,
             _thread_id: &str,
-            _turn_id: Option<&str>,
+            _turn_id: &str,
         ) -> Option<CodexHookCallRun> {
-            Some(self.run)
+            (self.run.session_id == session_id).then_some(self.run)
         }
 
         fn read_limit_refusal(&self, run: &CodexHookCallRun) -> Option<String> {
@@ -601,14 +607,13 @@ mod tests {
         }
     }
 
-    // One run of a minted session, at its token limit or below it.
+    // One run of the test session, at its token limit or below it.
     fn one_run(is_at_limit: bool) -> OneRun {
         OneRun {
             run: CodexHookCallRun {
                 approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
                 tools: None,
-                session_id: SessionId::try_from(mint_uuid_v7())
-                    .expect("a minted UUID is a session id"),
+                session_id: sidekicks_provider::driver::test_registry::fixed_session_id(),
                 run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
             },
             is_at_limit,
@@ -707,6 +712,10 @@ mod tests {
             panic!("the arguments are an object");
         };
         CodexHookCall {
+            owner: CodexHookOwner {
+                session_id: sidekicks_provider::driver::test_registry::fixed_session_id(),
+                is_side_question: false,
+            },
             arguments,
             meta: Map::from_iter([("threadId".to_owned(), json!("thread-1"))]),
         }

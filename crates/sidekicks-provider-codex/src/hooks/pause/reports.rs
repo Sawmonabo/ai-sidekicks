@@ -15,7 +15,6 @@ use tokio_util::task::TaskTracker;
 
 use super::{CodexHookPause, CodexPauseRunControl, CodexRunPauses};
 use crate::DESCRIPTOR;
-use crate::hooks::call_checks::CodexCallRuns;
 use crate::hooks::server::CodexHookEvent;
 use crate::run::routes::CodexRunRoutes;
 
@@ -31,7 +30,6 @@ impl CodexRunPauses {
     pub(crate) fn for_runs(
         ports: &DriverPorts,
         routes: &Arc<CodexRunRoutes>,
-        runs: Arc<dyn CodexCallRuns>,
         tasks: &TaskTracker,
     ) -> Self {
         Self::new(
@@ -42,7 +40,6 @@ impl CodexRunPauses {
                 tasks: tasks.clone(),
             }),
             Arc::clone(&ports.agent_tree_lookup),
-            runs,
             Arc::clone(&routes.helper_holds),
         )
     }

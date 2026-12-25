@@ -155,20 +155,25 @@ struct DispatchTool {
 
 impl DispatchTool {
     fn is_current(&self, standing: &McpStandingConnection) -> bool {
-        let Some(revision) = self.approval_revision else {
-            return true;
-        };
         !self.connection.service.is_closed()
-            && self.connection.has_tool_revision(revision)
-            && self
-                .connection
-                .scope
-                .workflow
-                .as_ref()
-                .is_some_and(|server| server.lifetime.is_current())
             && standing
                 .current()
                 .is_some_and(|live| Arc::ptr_eq(&live, &self.connection))
+            && self
+                .connection
+                .scope
+                .route
+                .as_ref()
+                .is_none_or(|route| route.is_current())
+            && self.approval_revision.is_none_or(|revision| {
+                self.connection.has_tool_revision(revision)
+                    && self
+                        .connection
+                        .scope
+                        .workflow
+                        .as_ref()
+                        .is_some_and(|server| server.lifetime.is_current())
+            })
     }
 }
 
@@ -192,10 +197,9 @@ impl McpToolDispatch {
     /// the session's close during that wait writes its end unknown. An agent's stop waits
     /// until it can reach the accepted task. A workflow's deadline ends the wait.
     ///
-    /// Fails, writing nothing, when `cancellation` fires, the session's connections close or the
-    /// client stops before the call is sent, when no connection is live, when the server's tools
-    /// cannot be read, or when the receipt is not written; and with `ClientStopping`, the receipt
-    /// left in flight, when the call ended without the server's answer as the client stopped.
+    /// A failed selection or cancellation before the claim writes no receipt. Once claimed,
+    /// even an unsent cancellation or withdrawal settles the receipt. If the client stops
+    /// before an answer, `ClientStopping` leaves the claim in flight for recovery.
     pub(crate) async fn call(
         &self,
         standing: &McpStandingConnection,
@@ -248,7 +252,19 @@ impl McpToolDispatch {
         // The claim orders this call before any waiting edit. No transport waits hold this lock.
         drop(binding_hold);
         // A withdrawal while the claim was queued must never send or replay the call.
-        if tool.approval_revision.is_some() {
+        if tool.approval_revision.is_some() || tool.connection.scope.route.is_some() {
+            let scope = &tool.connection.scope;
+            let policy = if let Some(route) = &scope.route {
+                let binding = scope.binding.as_ref().expect("a front has a binding");
+                tokio::select! {
+                    biased;
+                    () = standing.closed() => Ok(()),
+                    () = cancellation.cancelled(), if call.claimed.is_none() => Ok(()),
+                    result = route.check(&scope.server_name, binding, Some(&call.dispatch.tool_name)) => result,
+                }
+            } else {
+                Ok(())
+            };
             let race = if standing.is_stopping() {
                 Some(CallRace::ClientStopping)
             } else if standing.is_closed() {
@@ -256,10 +272,14 @@ impl McpToolDispatch {
                     Ok(McpToolCallEnd::Canceled),
                     CommandOutcome::Unknown,
                 ))
-            } else if cancellation.is_cancelled() {
+            } else if cancellation.is_cancelled() && call.claimed.is_none() {
                 Some(CallRace::Canceled)
             } else if !tool.is_current(standing) {
                 Some(CallRace::Ended(Ok(McpToolCallEnd::ConnectionClosed)))
+            } else if let Err(error) = policy {
+                Some(CallRace::Ended(Err(McpToolCallError::Service(
+                    ServiceError::McpError(error),
+                ))))
             } else {
                 None
             };

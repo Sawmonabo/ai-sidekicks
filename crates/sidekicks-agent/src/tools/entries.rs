@@ -16,7 +16,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::tools::group::{BrowserTools, ToolGroupLoading};
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -33,6 +32,7 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
+use crate::tools::group::{BrowserTools, ToolGroupLoading};
 use crate::tools::secret_key::ToolServerSecretKey;
 use crate::tools::server::ToolServerPath;
 
@@ -432,6 +432,12 @@ pub(super) struct ServerRegistration {
 }
 
 impl ServerRegistration {
+    /// The grant behind this spawn's external path, without extending its lifetime.
+    pub(super) fn connection(&self, name: &str) -> Option<Weak<dyn FrontedConnection>> {
+        let server = self.entry.upgrade()?.server(name)?;
+        server.external.as_ref().map(Arc::downgrade)
+    }
+
     /// Names the declaration, including provider, place and scope, in one URL-safe segment.
     pub(super) fn path(&self, server: &FrontedServer) -> ToolServerPath {
         let bytes = serde_json::to_vec(&server.binding).expect("a server binding writes");

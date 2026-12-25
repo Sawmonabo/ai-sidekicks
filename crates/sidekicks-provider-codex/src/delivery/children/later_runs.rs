@@ -84,21 +84,31 @@ impl CodexFrameDelivery {
         &self,
         record: &mut CodexSessionRecord,
         helper_thread_id: &str,
+        turn_id: &str,
     ) {
-        let delivery = &record.delivery;
-        if delivery
-            .child_run_by_thread_id
-            .contains_key(helper_thread_id)
-            || !delivery
-                .resting_helper_by_thread_id
-                .contains_key(helper_thread_id)
-            || self
-                .dependencies
-                .stopped_helpers
-                .is_stopped_with_every_agent(helper_thread_id)
+        let delivery = &mut record.delivery;
+        if let Some(child) = delivery.child_run_by_thread_id.get(helper_thread_id) {
+            if let Some(bound) = &child.bound {
+                self.dependencies
+                    .run_routes
+                    .note_helper_turn(bound.child_run_id, turn_id);
+            }
+            return;
+        }
+        let Some(resting) = delivery
+            .resting_helper_by_thread_id
+            .get_mut(helper_thread_id)
+        else {
+            return;
+        };
+        if self
+            .dependencies
+            .stopped_helpers
+            .is_stopped_with_every_agent(helper_thread_id)
         {
             return;
         }
+        resting.hook_turn_id = Some(turn_id.to_owned());
         let message = record
             .delivery
             .helper_message_by_thread_id
@@ -184,7 +194,7 @@ impl CodexFrameDelivery {
             .deliver_child_start(
                 record,
                 helper_thread_id,
-                &child,
+                &mut child,
                 carrier.run_id,
                 parent_subagent_id,
                 helper_start,

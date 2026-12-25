@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::tool_server_route::{
-    OpenedToolServerRoute, ToolServerRoute, ToolServerRouteEntry, ToolServerSpawn,
+    FrontedToolServer, OpenedToolServerRoute, ToolServerRoute, ToolServerRouteEntry,
+    ToolServerSpawn,
 };
 use sidekicks_std::mutex_lock::lock;
 
@@ -99,7 +100,7 @@ impl AgentToolServerRoute {
                 for server in servers {
                     let path = registration.path(&server);
                     let token = key.secret_of(&path);
-                    entries.push(ToolServerRouteEntry {
+                    let entry = ToolServerRouteEntry {
                         server_name: server.provider_name.as_str().to_owned(),
                         url: format!("http://127.0.0.1:{port}{path}"),
                         http_headers: vec![(
@@ -107,11 +108,18 @@ impl AgentToolServerRoute {
                             (*token.header_value()).clone(),
                         )],
                         tool_input_schema_max_bytes: 0,
-                    });
+                    };
+                    entries.push((path.server_name.clone(), entry));
                     admitted.push((server, path, token));
                 }
                 registration.replace(proxy.as_ref(), admitted, &[]);
                 entries
+                    .into_iter()
+                    .filter_map(|(name, entry)| {
+                        let connection = registration.connection(&name)?;
+                        Some(FrontedToolServer { entry, connection })
+                    })
+                    .collect()
             }),
         ))
     }

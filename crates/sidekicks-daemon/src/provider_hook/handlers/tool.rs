@@ -11,13 +11,13 @@ use sidekicks_provider::port::agent_hook::AgentHookRequest;
 use sidekicks_workflow::engine::ports::tool_call::{StepToolCall, StepToolCallEnd, ToolCommandId};
 use tokio_util::sync::CancellationToken;
 
-use super::{Failure, HookServices, read_answer};
+use super::{Failure, HookServices, blocks, read_answer};
 
 static FIELD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{([^{}]+)\}").expect("a fixed field pattern"));
 
 impl HookServices {
-    /// Substitutes event fields into arguments and asks the session’s connected tool.
+    /// Expands event fields and calls only the exact grant captured by this conversation.
     pub(super) async fn call_tool(
         &self,
         request: &AgentHookRequest,
@@ -26,8 +26,14 @@ impl HookServices {
         mut arguments: Option<Map<String, Value>>,
         cancel: &CancellationToken,
     ) -> Result<Value, Failure> {
+        let grant = request
+            .tools
+            .connection(&server)
+            .ok_or("This conversation has no active grant for the hook’s server.")?;
         let (_, run_id) = self.binding(request).await?;
-        if let Some(arguments) = &mut arguments {
+        if let Some(expanded) = &request.expanded_arguments {
+            arguments = Some(expanded.clone());
+        } else if let Some(arguments) = &mut arguments {
             for value in arguments.values_mut() {
                 expand(value, &request.input)?;
             }
@@ -41,23 +47,33 @@ impl HookServices {
             command_id: ToolCommandId::Independent(mint_uuid_v7().to_string()),
             cancel: cancel.clone(),
         };
-        match self.tools.call_tool(call).await? {
+        match self.tools.call_tool(call, &grant).await? {
             StepToolCallEnd::Answered { result } => {
                 if result.get("isError").and_then(Value::as_bool) == Some(true) {
                     return Err("The hook tool reported a failure.".into());
-                }
-                if let Some(Value::Object(object)) = result.get("structuredContent") {
-                    return Ok(Value::Object(object.clone()));
                 }
                 let text = result
                     .get("content")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
                     .filter_map(|item| item.get("text")?.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                read_answer(text.as_bytes())
+                // Native hooks read text as stdout. A second representation must never
+                // replace a denial there.
+                let structured = result
+                    .get("structuredContent")
+                    .filter(|value| value.is_object());
+                if let Some(denial) = structured.filter(|value| blocks(value)) {
+                    return Ok(denial.clone());
+                }
+                let answer = read_answer(text.as_bytes())?;
+                if blocks(&answer) || !answer.is_null() && request.expanded_arguments.is_some() {
+                    return Ok(answer);
+                }
+                Ok(structured.cloned().unwrap_or(answer))
             }
             StepToolCallEnd::Canceled => Err("The hook tool call was canceled.".into()),
             StepToolCallEnd::Failed { .. } => Err("The hook tool failed.".into()),
@@ -70,22 +86,32 @@ impl HookServices {
 fn expand(value: &mut Value, input: &Map<String, Value>) -> Result<(), Failure> {
     match value {
         Value::String(text) => {
+            let field = |path: &str| {
+                let mut parts = path.split('.');
+                let first = input.get(parts.next()?)?;
+                parts.try_fold(first, |value, part| value.get(part))
+            };
+            if let Some(found) = FIELD.captures(text)
+                && found
+                    .get(0)
+                    .is_some_and(|matched| matched.as_str() == text.as_str())
+            {
+                let resolved = field(&found[1])
+                    .ok_or("The hook names a field missing from its input.")?
+                    .clone();
+                *value = resolved;
+                return Ok(());
+            }
             let mut missing = false;
-            let expanded = FIELD.replace_all(text, |captures: &Captures<'_>| {
-                let mut parts = captures[1].split('.');
-                let mut found = parts.next().and_then(|part| input.get(part));
-                for part in parts {
-                    found = found.and_then(|value| value.get(part));
-                }
-                match found {
+            let expanded =
+                FIELD.replace_all(text, |captures: &Captures<'_>| match field(&captures[1]) {
                     Some(Value::String(value)) => value.clone(),
                     Some(value) => value.to_string(),
                     None => {
                         missing = true;
                         String::new()
                     }
-                }
-            });
+                });
             if missing {
                 return Err("The hook names a field missing from its input.".into());
             }

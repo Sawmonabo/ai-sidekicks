@@ -50,6 +50,14 @@ pub(crate) struct CodexHookRow {
     pub(crate) handler: Map<String, Value>,
 }
 
+/// Only a transport Codex controls can receive an ordinary native tool hook.
+pub(crate) enum ToolHookRoute {
+    /// The provider's final server name, after collision handling.
+    Native(String),
+    /// The daemon must complete this call inline on the conversation's own connection.
+    Fronted,
+}
+
 /// The daemon's own rows: per event it answers, one `mcp_tool` row calling that event's tool on
 /// the hooks entry. Only the selected event fields cross the tool boundary.
 pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
@@ -113,7 +121,7 @@ impl super::CodexThreadSettings {
     pub(crate) fn agent_hook_rows(
         &self,
         servers: &Map<String, Value>,
-        resolve: impl Fn(&McpServerName, &McpToolName) -> Option<String>,
+        resolve: impl Fn(&McpServerName, &McpToolName) -> Option<ToolHookRoute>,
     ) -> Vec<CodexHookRow> {
         let Some(hooks) = &self.agent_hooks else {
             return Vec::new();
@@ -121,7 +129,8 @@ impl super::CodexThreadSettings {
         hooks
             .rows
             .iter()
-            .filter_map(|row| {
+            .enumerate()
+            .filter_map(|(index, row)| {
                 if row.handler.get("type")?.as_str()? != "mcp_tool" {
                     return Some(row.clone());
                 }
@@ -131,12 +140,18 @@ impl super::CodexThreadSettings {
                 }
                 let name = McpServerName::new(server.to_owned()).ok()?;
                 let tool = McpToolName::new(row.handler.get("tool")?.as_str()?.to_owned()).ok()?;
-                let wire = resolve(&name, &tool)?;
-                let mut saved = row.clone();
-                saved
-                    .handler
-                    .insert("server".to_owned(), Value::String(wire));
-                Some(saved)
+                match resolve(&name, &tool)? {
+                    ToolHookRoute::Fronted => {
+                        sends_codex_daemon_hook_rows(servers).then(|| hooks.fronted_gate(index))
+                    }
+                    ToolHookRoute::Native(wire) => {
+                        let mut saved = row.clone();
+                        saved
+                            .handler
+                            .insert("server".to_owned(), Value::String(wire));
+                        Some(saved)
+                    }
+                }
             })
             .collect()
     }

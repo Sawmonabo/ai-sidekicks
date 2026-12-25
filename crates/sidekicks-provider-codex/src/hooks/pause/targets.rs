@@ -66,13 +66,13 @@ impl CodexRunPauses {
         input: &CodexHookInput,
     ) -> Option<CodexHookAnswer> {
         let target = aimed_target(input)?;
-        let is_copy = self.call_runs.is_side_question(&input.thread_id);
+        let session_id = input.owner.session_id;
+        let is_copy = input.owner.is_side_question;
         if let AimedTarget::Thread(thread_id) = &target
-            && (!is_copy || self.is_helper_held(thread_id))
+            && (!is_copy || self.is_helper_held(session_id, thread_id))
         {
-            return self.held_denial(thread_id);
+            return self.held_denial(session_id, thread_id);
         }
-        let session_id = self.call_runs.find_call_session(&input.thread_id)?;
         if !is_copy && !self.holds_helper_of(session_id) {
             return None;
         }
@@ -92,7 +92,7 @@ impl CodexRunPauses {
                 if is_copy && let Some(reason) = side_question_denial(&helper) {
                     return Some(CodexHookAnswer::Deny { reason });
                 }
-                self.held_denial(&helper.subagent_id)
+                self.held_denial(session_id, &helper.subagent_id)
             }
             Ok(None) => None,
             Err(error) => Some(CodexHookAnswer::Deny {
@@ -101,8 +101,8 @@ impl CodexRunPauses {
         }
     }
 
-    fn held_denial(&self, thread_id: &str) -> Option<CodexHookAnswer> {
-        self.is_helper_held(thread_id)
+    fn held_denial(&self, session_id: SessionId, thread_id: &str) -> Option<CodexHookAnswer> {
+        self.is_helper_held(session_id, thread_id)
             .then(|| CodexHookAnswer::Deny {
                 reason: HELD_TARGET_REASON.to_owned(),
             })
@@ -110,12 +110,12 @@ impl CodexRunPauses {
 
     // Whether a pause holds the helper conversation `thread_id`; a pause outliving its run, which
     // the helper's own next call lets go, holds nothing. Run control is asked outside the lock.
-    fn is_helper_held(&self, thread_id: &str) -> bool {
+    fn is_helper_held(&self, session_id: SessionId, thread_id: &str) -> bool {
         let run_id = self
             .lock()
             .pauses
             .get(&thread_id.to_owned())
-            .filter(|pause| pause.role() == PausedRole::Helper)
+            .filter(|pause| *pause.session_id() == session_id && pause.role() == PausedRole::Helper)
             .map(|pause| pause.detail().run_id);
         run_id.is_some_and(|run_id| self.run_control.is_run_live(&run_id))
     }
@@ -161,7 +161,7 @@ async fn find_target_helper(
     let path = match reference {
         PathReference::Absolute(path) => path,
         PathReference::Relative(reference) => {
-            let caller_path = if input.session_id.as_deref() == Some(input.thread_id.as_str()) {
+            let caller_path = if input.root_thread_id.as_deref() == Some(input.thread_id.as_str()) {
                 ROOT_PATH.to_owned()
             } else {
                 let caller = lookup
@@ -204,11 +204,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{CODEX_FOLLOWUP_TASK_TOOL, CODEX_INTERRUPT_AGENT_TOOL, CODEX_SEND_MESSAGE_TOOL};
-    use crate::hooks::call_checks::{CodexCallRuns, CodexHookCallRun};
-    use crate::hooks::pause::CodexRunPauses;
-    use crate::hooks::pause::tests::{RecordingRunControl, pause, pauses_over};
+    use crate::hooks::pause::tests::{pause, pauses_over};
     use crate::hooks::server::{
-        CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput,
+        CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput, CodexHookOwner,
     };
 
     const LEAD: &str = "0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b00";
@@ -267,9 +265,13 @@ mod tests {
     // One pre-tool call of `tool_name` by the helper caller, its input naming `target`.
     fn aimed_call(tool_name: &str, target: &str) -> CodexHookInput {
         CodexHookInput {
+            owner: CodexHookOwner {
+                session_id: fixed_session_id(),
+                is_side_question: false,
+            },
             event: CodexHookEvent::PreToolUse,
             thread_id: CALLER.to_owned(),
-            session_id: Some(LEAD.to_owned()),
+            root_thread_id: Some(LEAD.to_owned()),
             turn_id: Some("turn-1".to_owned()),
             tool_name: Some(tool_name.to_owned()),
             tool_use_id: Some("call-1".to_owned()),
@@ -326,31 +328,6 @@ mod tests {
         assert_eq!(answer, expected);
     }
 
-    /// A side question's copy: a conversation of the fixed session that runs no run.
-    struct CopyRuns;
-
-    impl CodexCallRuns for CopyRuns {
-        fn is_side_question(&self, _thread_id: &str) -> bool {
-            true
-        }
-
-        fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
-            Some(fixed_session_id())
-        }
-
-        fn find_call_run(
-            &self,
-            _thread_id: &str,
-            _turn_id: Option<&str>,
-        ) -> Option<CodexHookCallRun> {
-            None
-        }
-
-        fn read_limit_refusal(&self, _run: &CodexHookCallRun) -> Option<String> {
-            None
-        }
-    }
-
     // A side question's copy, its own root and no node of the tree, messaging a paused helper by
     // its path gets the answer the session's own call gets. Killed by the call's session read
     // from its run (the copy has none, so its message passes).
@@ -362,16 +339,12 @@ mod tests {
         agent_tree
             .register(Arc::new(Tree))
             .expect("the first registration");
-        let pauses = CodexRunPauses::new(
-            Arc::new(RecordingRunControl::default()),
-            agent_tree,
-            Arc::new(CopyRuns),
-            Arc::default(),
-        );
+        let (pauses, _run_control) = pauses_over(agent_tree);
         pauses.pause(HELD_CHILD, PausedRole::Helper, pause());
         let mut copys_message = aimed_call(CODEX_SEND_MESSAGE_TOOL, "/root/caller/worker");
         copys_message.thread_id = COPY.to_owned();
-        copys_message.session_id = Some(COPY.to_owned());
+        copys_message.owner.is_side_question = true;
+        copys_message.root_thread_id = Some(COPY.to_owned());
 
         let answer = pauses
             .answer(&copys_message, &CancellationToken::new())

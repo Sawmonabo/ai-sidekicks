@@ -20,7 +20,6 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::hooks::call_checks::CodexCallRuns;
 use crate::hooks::server::{CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput};
 use crate::session::errors::CodexError;
 
@@ -85,25 +84,21 @@ pub(crate) struct CodexRunPauses {
     run_control: Arc<dyn CodexPauseRunControl>,
     /// The session's agent tree, once registered, where a collaboration call's path is resolved.
     agent_tree: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>>,
-    /// The run each call belongs to, which names the call's session.
-    call_runs: Arc<dyn CodexCallRuns>,
     /// Never held across an await.
     state: Arc<Mutex<PauseState>>,
 }
 
 impl CodexRunPauses {
     /// Pauses that tell `run_control` when each takes effect, resolving a collaboration call's
-    /// target through `agent_tree` in the session `call_runs` names.
+    /// target through `agent_tree` in the registered session.
     pub(crate) fn new(
         run_control: Arc<dyn CodexPauseRunControl>,
         agent_tree: Arc<PortRegistration<Arc<dyn AgentTreeLookup>>>,
-        call_runs: Arc<dyn CodexCallRuns>,
         state: Arc<Mutex<PauseState>>,
     ) -> Self {
         Self {
             run_control,
             agent_tree,
-            call_runs,
             state,
         }
     }
@@ -380,7 +375,6 @@ pub(super) mod tests {
 
     use serde_json::{Map, Value};
     use sidekicks_contracts::run::id::RunId;
-    use sidekicks_contracts::session::id::SessionId;
     use sidekicks_provider::driver::hook_pauses::PausedRole;
     use sidekicks_provider::driver::test_registry::fixed_session_id;
     use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
@@ -389,10 +383,9 @@ pub(super) mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{CodexHookPause, CodexPauseRunControl, CodexRunPauses, paused_denial};
-    use crate::hooks::call_checks::{CodexCallRuns, CodexHookCallRun};
     use crate::hooks::server::{
         CodexHookAnswer, CodexHookAnswerer, CodexHookCall, CodexHookDispatch, CodexHookEvent,
-        CodexHookInput,
+        CodexHookInput, CodexHookOwner,
     };
 
     const LEAD: &str = "thread-lead";
@@ -424,36 +417,6 @@ pub(super) mod tests {
         RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e").expect("a valid run id")
     }
 
-    /// Every call's run is one run of the fixed session.
-    struct OneSessionRuns;
-
-    impl CodexCallRuns for OneSessionRuns {
-        fn is_side_question(&self, _thread_id: &str) -> bool {
-            false
-        }
-
-        fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
-            Some(fixed_session_id())
-        }
-
-        fn find_call_run(
-            &self,
-            _thread_id: &str,
-            _turn_id: Option<&str>,
-        ) -> Option<CodexHookCallRun> {
-            Some(CodexHookCallRun {
-                approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
-                tools: None,
-                session_id: fixed_session_id(),
-                run_id: run_id(),
-            })
-        }
-
-        fn read_limit_refusal(&self, _run: &CodexHookCallRun) -> Option<String> {
-            None
-        }
-    }
-
     /// The pause of a run of the fixed session.
     pub(super) fn pause() -> CodexHookPause {
         CodexHookPause {
@@ -470,7 +433,6 @@ pub(super) mod tests {
         let pauses = Arc::new(CodexRunPauses::new(
             run_control.clone(),
             agent_tree,
-            Arc::new(OneSessionRuns),
             Arc::default(),
         ));
         (pauses, run_control)
@@ -493,6 +455,10 @@ pub(super) mod tests {
             CodexHookEvent::PostToolUse => "PostToolUse",
         };
         let hook_call = CodexHookCall {
+            owner: CodexHookOwner {
+                session_id: fixed_session_id(),
+                is_side_question: false,
+            },
             arguments: Map::from_iter([
                 ("hook_event_name".to_owned(), Value::from(event_name)),
                 ("session_id".to_owned(), Value::from(LEAD)),
@@ -551,9 +517,13 @@ pub(super) mod tests {
             let token = token.clone();
             async move {
                 let input = CodexHookInput {
+                    owner: CodexHookOwner {
+                        session_id: fixed_session_id(),
+                        is_side_question: false,
+                    },
                     event: CodexHookEvent::PreToolUse,
                     thread_id: HELPER.to_owned(),
-                    session_id: None,
+                    root_thread_id: None,
                     turn_id: None,
                     tool_name: None,
                     tool_use_id: None,

@@ -304,16 +304,10 @@ impl CodexSessions {
         let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
         let run_routes = Arc::new(CodexRunRoutes::new(Arc::clone(&ports.background_tasks)));
         let runs = Arc::new(CodexEngineCallRuns::new(
-            Arc::clone(registry),
             Arc::clone(&run_routes),
             Arc::clone(&ports.run_engine),
         ));
-        let helper_pauses = Arc::new(CodexRunPauses::for_runs(
-            ports,
-            &run_routes,
-            Arc::clone(&runs) as _,
-            tasks,
-        ));
+        let helper_pauses = Arc::new(CodexRunPauses::for_runs(ports, &run_routes, tasks));
         let call_checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
             agent,
             permission_asks: Arc::clone(&ports.permission_asks),

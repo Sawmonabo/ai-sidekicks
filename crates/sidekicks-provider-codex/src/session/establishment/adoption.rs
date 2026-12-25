@@ -702,11 +702,9 @@ fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<Adop
         .collect()
 }
 
-// Reads each of `helpers`' newest turns on `connection`, in their order: a loaded one reopened,
-// so its frames reach the daemon's connection, with the model its reply names, an unloaded one
-// listed, which loads nothing. A read Codex refuses is logged and leaves the helper with no turn,
-// which reads `Gone`; a loaded one's running turn is then interrupted, so it does not run on with
-// no run to answer for it.
+// Read each helper's newest turn in order. Reopen a loaded helper to receive its frames
+// and current model. Listing leaves an unloaded helper at rest. Log a failed read, treat
+// the turn as gone and interrupt a loaded helper so it cannot run without an owner.
 async fn read_helper_newest_turns(
     connection: &CodexAppServerConnection,
     record: &CodexSessionRecord,
@@ -822,13 +820,9 @@ fn answer_live_runs(
         .collect()
 }
 
-// Binds a helper Codex runs, or whose newest turn is over, to its child run, started beneath its
-// parent, so its rows and asks land on that run and its end completes it, and routes the run to
-// the helper's conversation, which an interrupt of the run reaches; a helper held on the person is
-// bound the same, a newest turn of it that is over marked held, so that turn's end is written as
-// the daemon's and the run keeps waiting, while one still running runs on as the run's own.
-// Answers it restored, with its newest turn. Any other helper's turn is gone, and a loaded one's
-// conversation is let go on `service`.
+// Restore the child run and route its asks, rows and interrupts to the helper. A turn that
+// ended while waiting on the person is recorded as held so the answer can continue its run.
+// A live turn continues on that run. Release the loaded conversation if restoration fails.
 fn restore_helper(
     record: &mut CodexSessionRecord,
     helper: AdoptedHelper,
@@ -845,6 +839,8 @@ fn restore_helper(
         return None;
     };
     let child = CodexChildRun {
+        admitted_run: Some(helper.run_id),
+        hook_turn_id: Some(newest_turn.id.clone()),
         turn_cap: record
             .thread_settings
             .helper_definition(helper.role.as_deref())

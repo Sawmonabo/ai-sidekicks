@@ -16,6 +16,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::RunStateChangeState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -180,6 +181,8 @@ pub(crate) struct CodexTurnMove {
     pub(crate) turn_id: String,
     /// Its run.
     pub(crate) run_id: RunId,
+    /// The original binding, even if another run now holds this session.
+    pub(crate) binding_id: RuntimeBindingId,
     /// How the turn's run stood when the frame arrived.
     pub(crate) ending: CodexTurnEnding,
     /// The end to record separately when an interrupt, pause or retry owns the run's move.

@@ -50,8 +50,14 @@ pub(crate) struct CodexHelperRoute {
     pub(crate) approval_policy: CodexApprovalPolicy,
     /// The session the helper runs in.
     pub(crate) session_id: SessionId,
+    /// The role observed when Codex registered this helper.
+    pub(crate) role: Option<String>,
+    /// Whether the engine accepted this run for work beyond absorbing its frames.
+    pub(crate) is_admitted: bool,
     /// The helper's own conversation, which its turns run on.
     pub(crate) thread_id: String,
+    /// The provider turn confirmed by the start event or by the resume reply.
+    pub(crate) turn_id: Option<String>,
     /// The binding the helper's first held call reports its pause on.
     pub(crate) binding_id: RuntimeBindingId,
     /// The account on which the helper started.
@@ -101,6 +107,8 @@ pub(crate) struct CodexRunRoutes {
     pub(crate) helper_holds: Arc<Mutex<PauseState>>,
     /// Told each time a goal's claim on a session's next turn is let go.
     goal_turn_claims_taken: Notify,
+    /// A saved hook may reach the daemon before its run or turn registration.
+    hook_ready: Notify,
 }
 
 // Each by run.
@@ -111,9 +119,8 @@ struct Routes {
     output_speeds_for_turn: HashMap<RunId, String>,
     output_schemas: HashMap<RunId, Value>,
     helpers: HashMap<RunId, CodexHelperRoute>,
-    // By Codex's turn id, each live lead turn's session and run, which a hook call names its turn
-    // by.
-    turn_runs: HashMap<String, (String, CodexHookCallRun)>,
+    // A provider turn id can recur on a different service.
+    turn_runs: HashMap<(SessionId, String), (String, CodexHookCallRun)>,
     proxies: HashMap<SessionId, std::sync::Weak<crate::mcp::proxy::CodexProxy>>,
     // By session.
     goal_turn_claims: HashMap<SessionId, RunId>,
@@ -151,6 +158,7 @@ impl CodexRunRoutes {
     /// until the run ends, through every turn the run takes.
     pub(crate) fn bind_run_delivery(&self, run_id: RunId, binding: CodexRunBinding) {
         self.lock().bindings.insert(run_id, binding);
+        self.hook_ready.notify_waiters();
     }
 
     /// The binding a run's deliveries go on, or `None` once the run ended.
@@ -208,7 +216,9 @@ impl CodexRunRoutes {
             return;
         };
         let mut routes = self.lock();
-        routes.turn_runs.remove(turn_id);
+        routes
+            .turn_runs
+            .remove(&(record.session_id, turn_id.to_owned()));
         if record.newest_active_turn_for_run(run_id).is_none() {
             routes.sessions.remove(&run_id);
         }
@@ -242,7 +252,7 @@ impl CodexRunRoutes {
                 .insert(record.session_id, Arc::downgrade(proxy));
         }
         routes.turn_runs.insert(
-            turn_id.to_owned(),
+            (record.session_id, turn_id.to_owned()),
             (
                 record.thread_id.clone(),
                 CodexHookCallRun {
@@ -253,6 +263,8 @@ impl CodexRunRoutes {
                 },
             ),
         );
+        drop(routes);
+        self.hook_ready.notify_waiters();
     }
 
     /// The current conversation's tool identities, held only for its lifetime.
@@ -272,6 +284,9 @@ impl CodexRunRoutes {
     ) -> Option<CodexHookCallRun> {
         let routes = self.lock();
         if let Some((run_id, route)) = routes.helper_on(session_id, thread_id) {
+            if turn_id.is_some() && turn_id != route.turn_id.as_deref() {
+                return None;
+            }
             return Some(CodexHookCallRun {
                 approval_policy: route.approval_policy,
                 session_id,
@@ -281,8 +296,8 @@ impl CodexRunRoutes {
         }
         routes
             .turn_runs
-            .get(turn_id?)
-            .filter(|(thread, run)| thread == thread_id && run.session_id == session_id)
+            .get(&(session_id, turn_id?.to_owned()))
+            .filter(|(thread, _)| thread == thread_id)
             .map(|(_, run)| *run)
     }
 
@@ -290,6 +305,37 @@ impl CodexRunRoutes {
     /// ends.
     pub(crate) fn bind_helper_run(&self, run_id: RunId, route: CodexHelperRoute) {
         self.lock().helpers.insert(run_id, route);
+        self.hook_ready.notify_waiters();
+    }
+
+    /// A spawned helper can be bound before its first turn starts. Never use an
+    /// earlier or later run of that same helper to answer a turn-scoped call.
+    pub(crate) fn note_helper_turn(&self, run_id: RunId, turn_id: &str) {
+        if let Some(route) = self.lock().helpers.get_mut(&run_id) {
+            route.turn_id = Some(turn_id.to_owned());
+            self.hook_ready.notify_waiters();
+        }
+    }
+
+    /// Wait for the exact turn and its execution binding, including during adoption.
+    /// The caller bounds the wait by its registration deadline and connection lifetime.
+    pub(crate) async fn wait_for_hook_run(
+        &self,
+        session_id: SessionId,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> CodexHookCallRun {
+        loop {
+            let mut ready = pin!(self.hook_ready.notified());
+            ready.as_mut().enable();
+            if let Some(run) = self.hook_run(session_id, thread_id, Some(turn_id))
+                && (self.helper_route(run.run_id).is_some()
+                    || self.binding_for(run.run_id).is_some())
+            {
+                return run;
+            }
+            ready.await;
+        }
     }
 
     /// The native helper reached by the run, until its turn ends.
@@ -459,7 +505,7 @@ impl CodexRunRoutes {
             }
             true
         });
-        turn_runs.retain(|_, (_, run)| run.session_id != session_id);
+        turn_runs.retain(|(owner, _), _| *owner != session_id);
         bindings.retain(|run_id, binding| {
             let is_kept = binding.session_id != session_id;
             if !is_kept {

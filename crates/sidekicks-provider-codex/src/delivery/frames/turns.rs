@@ -87,9 +87,7 @@ impl CodexFrameDelivery {
             return;
         };
         if thread_id != record.thread_id {
-            // A helper's conversation: a resting one opens its next own run, clearing a token-limit
-            // stop first, and one still stopped alone runs no further turn.
-            self.start_next_own_run(record, thread_id).await;
+            self.start_next_own_run(record, thread_id, &turn_id).await;
             self.dependencies
                 .stopped_helpers
                 .interrupt_started_turn(record, thread_id, &turn_id);
@@ -282,6 +280,7 @@ impl CodexFrameDelivery {
                 dispatch.turns_ended.push(CodexTurnMove {
                     turn_id: turn_id.clone(),
                     run_id: turn_run.run_id,
+                    binding_id: turn_run.binding.binding_id.clone(),
                     ending: turn_run.ending,
                     turn_end,
                 });
@@ -480,9 +479,8 @@ impl CodexFrameDelivery {
             .await;
     }
 
-    // Opens the turn's execution and its numbered turn on the run, once, with the message that
-    // opened it where a `turn/start` carried one; the start's later messages, which Codex took as
-    // the turn started and never echoes, land right after it in send order.
+    // Open the execution and numbered turn once. Append every message accepted with
+    // `turn/start` in send order because Codex does not echo the later ones.
     async fn open_turn(
         &self,
         record: &mut CodexSessionRecord,
@@ -545,9 +543,8 @@ impl CodexFrameDelivery {
         }
     }
 
-    // Ends the held continuation `turn_id` as the daemon's restart cut it, the end the cut turns
-    // before it got, never as Codex's, which would end its run while the person's answer is owed;
-    // the run's deliveries' binding goes, as an interrupted turn's does. A failed write is logged.
+    // Attribute the cut to the daemon so the run still waits for the person's answer.
+    // Drop the interrupted turn's binding and log any write failure.
     async fn end_held_continuation(
         &self,
         record: &mut CodexSessionRecord,
@@ -638,10 +635,8 @@ impl CodexFrameDelivery {
         else {
             return;
         };
-        // A turn too long for the model's window is cut out of the conversation before its
-        // failure is sent, and the failure says whether the cut landed. The refusal is written
-        // first, so a run that ends any other way, a restart's settle among them, still has the
-        // turn cut and handed back.
+        // Persist the refusal before cutting the oversized turn so even restart recovery
+        // can return it to the person. Report whether the cut succeeded with the failure.
         if is_too_long && matches!(&terminal.change.entry, RunStateEntry::Failed { .. }) {
             let refusal = InboundDelivery::RunMarker {
                 binding: DeliveryBinding {

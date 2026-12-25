@@ -96,10 +96,14 @@ impl ClaudeRunControls {
             })
             .await;
         let notify = || {
-            if let Some((_, route)) = &route
+            if let Some((run_id, route)) = &route
                 && !lock(&self.pauses).has_reported_interrupt(&session_id, agent_id)
             {
-                live.interrupt_hooks.notify(&live, Some(route), false);
+                live.interrupt_hooks.notify(
+                    &live,
+                    Some((*run_id, ClaudeRunRoute::Child(route.clone()))),
+                    false,
+                );
             }
         };
         match stopped {

@@ -17,7 +17,7 @@ use super::{ChildRunLookup, CodexHelperStart};
 use crate::DESCRIPTOR;
 use crate::delivery::rows::{CodexRowRun, test_row_run};
 use crate::hooks::server::{
-    CodexHookAnswer, CodexHookAnswerer as _, CodexHookEvent, CodexHookInput,
+    CodexHookAnswer, CodexHookAnswerer as _, CodexHookEvent, CodexHookInput, CodexHookOwner,
 };
 use crate::run::routes::CodexRunBinding;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -104,7 +104,10 @@ async fn a_refused_helpers_running_turn_is_interrupted() {
     let answer = delivery
         .dependencies
         .stopped_helpers
-        .answer(&pre_tool_call(HELPER_THREAD), &CancellationToken::new())
+        .answer(
+            &pre_tool_call(session.task.record.session_id, HELPER_THREAD),
+            &CancellationToken::new(),
+        )
         .await
         .expect("the stopped helpers never fail");
     assert_eq!(
@@ -270,7 +273,10 @@ async fn a_followup_runs_a_helper_stopped_at_its_token_limit_again(
         CodexHookAnswer::Deny { reason: sentence }
     };
     let answer = stopped_helpers
-        .answer(&pre_tool_call(HELPER_THREAD), &CancellationToken::new())
+        .answer(
+            &pre_tool_call(session.task.record.session_id, HELPER_THREAD),
+            &CancellationToken::new(),
+        )
         .await
         .expect("the stopped helpers never fail");
     assert_eq!(answer, Some(expected_answer));
@@ -331,11 +337,18 @@ async fn helper_usage_deltas(
 }
 
 /// A pre-tool call on `thread_id`.
-fn pre_tool_call(thread_id: &str) -> CodexHookInput {
+fn pre_tool_call(
+    session_id: sidekicks_contracts::session::id::SessionId,
+    thread_id: &str,
+) -> CodexHookInput {
     CodexHookInput {
+        owner: CodexHookOwner {
+            session_id,
+            is_side_question: false,
+        },
         event: CodexHookEvent::PreToolUse,
         thread_id: thread_id.to_owned(),
-        session_id: None,
+        root_thread_id: None,
         turn_id: None,
         tool_name: None,
         tool_use_id: None,

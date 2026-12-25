@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rmcp::model::{
@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::calls::CallsInFlight;
 use crate::client::idle_window::ToolCallActivity;
 use crate::client::prompts::PromptWatchers;
+use crate::client::proxy::RouteLifetime;
 use crate::client::raw_copy::{
     DetachedRequests, INITIALIZE_METHOD, RawCopyTransport, RawReplyCopy,
 };
@@ -132,7 +133,7 @@ pub(crate) struct McpConnectionScope {
     /// Notifies this conversation's provider when a configured tool list changes.
     pub(crate) changed: Option<Arc<dyn Fn() + Send + Sync>>,
     /// A withdrawn route can finish its calls but no longer lists prompts for the session.
-    pub(crate) retired: Option<Arc<AtomicBool>>,
+    pub(super) route: Option<Arc<RouteLifetime>>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
     /// The listeners of each session's prompts.
@@ -601,11 +602,11 @@ impl ClientHandler for McpClientHandler {
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.tool_revision.fetch_add(1, Ordering::Release);
-        if !self
+        if self
             .scope
-            .retired
+            .route
             .as_ref()
-            .is_some_and(|retired| retired.load(Ordering::Acquire))
+            .is_none_or(|route| route.is_current())
             && let Some(changed) = &self.scope.changed
         {
             changed();

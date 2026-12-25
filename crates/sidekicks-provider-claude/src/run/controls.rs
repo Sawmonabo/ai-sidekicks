@@ -205,6 +205,7 @@ impl ClaudeRunControls {
         if self.start.routes.stop_apart_run(run_id, false) {
             return Ok(());
         }
+        let route = self.start.routes.route_of(run_id);
         let live = self.start.live_session_for_run(run_id)?;
         let stream = self.start.streams.get(live.session_id);
         if settle_claude_choice(
@@ -217,7 +218,7 @@ impl ClaudeRunControls {
         {
             return Ok(());
         }
-        interrupt_claude_turn(&live, stream.as_deref(), run_id).await?;
+        interrupt_claude_turn(&live, stream.as_deref(), run_id, route).await?;
         Ok(())
     }
 

@@ -4,9 +4,6 @@
 //! thread, are delivered on the child run between the two, in frame order. The helper outlives
 //! that run: a later message opens a new own run on it.
 
-pub(crate) mod background;
-pub(crate) mod later_runs;
-
 use std::time::Duration;
 
 use serde_json::value::RawValue;
@@ -39,6 +36,9 @@ use crate::session::establishment::helpers::bind_codex_helper_run;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
 use crate::turn_evidence::{CodexTurnStatus, compose_codex_child_terminal};
+
+pub(crate) mod background;
+pub(crate) mod later_runs;
 
 /// What a helper's child run carries from Codex: its names and path, the ask it was spawned with,
 /// and the model and effort it runs on, each `None` where Codex gives none or one the contract
@@ -252,6 +252,8 @@ impl CodexFrameDelivery {
             (lead.agent_id, lead.binding_id, Some(lead.run_id))
         };
         let mut child = CodexChildRun {
+            admitted_run: None,
+            hook_turn_id: None,
             turn_cap: record
                 .thread_settings
                 .helper_definition(
@@ -278,7 +280,7 @@ impl CodexFrameDelivery {
                 .deliver_child_start(
                     record,
                     child_thread_id,
-                    &child,
+                    &mut child,
                     parent_run_id,
                     parent_subagent_id,
                     helper_start,
@@ -355,6 +357,7 @@ impl CodexFrameDelivery {
             child_thread_id.to_owned(),
             CodexChildRun {
                 bound: None,
+                hook_turn_id: None,
                 ..child.clone()
             },
         );
@@ -404,7 +407,7 @@ impl CodexFrameDelivery {
         }
         let end = InboundDelivery::RunLifecycle {
             binding: DeliveryBinding {
-                binding_id: child.binding_id,
+                binding_id: child.binding_id.clone(),
                 operation: Some(DeliveryOperation {
                     correlation_key: child_thread_id,
                     is_opening: false,
@@ -421,7 +424,7 @@ impl CodexFrameDelivery {
         self.send(record, end, TURN_COMPLETED_METHOD).await;
         if let Some(hook) = crate::hooks::agents::AgentHookTarget::on(record, Some(child_thread_id))
         {
-            hook.notify_idle();
+            hook.notify_idle(bound.child_run_id, child.binding_id);
         }
     }
 
@@ -451,7 +454,7 @@ impl CodexFrameDelivery {
         &self,
         record: &mut CodexSessionRecord,
         child_thread_id: &str,
-        child: &CodexChildRun,
+        child: &mut CodexChildRun,
         parent_run_id: RunId,
         parent_subagent_id: Option<SubagentId>,
         helper_start: CodexHelperStart,
@@ -479,9 +482,11 @@ impl CodexFrameDelivery {
                 start_call_id: None,
             },
         };
+        child.admitted_run = None;
         let mut turn_number = None;
         let child_run_id = match self.send(record, start, method).await {
             Some(InboundOutcome::ChildRunStarted { run_id }) => {
+                child.admitted_run = Some(run_id);
                 turn_number = sidekicks_provider::port::run_host::AgentRounds::open_helper(
                     self.dependencies.engine.as_ref(),
                     run_id,

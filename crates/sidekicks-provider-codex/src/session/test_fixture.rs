@@ -64,7 +64,6 @@ use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDeliveryDependencies, CodexFrameEffects,
 };
 use crate::delivery::rows::CodexRowRun;
-use crate::hooks::call_checks::runs::CodexEngineCallRuns;
 use crate::hooks::pause::CodexRunPauses;
 use crate::hooks::tools::CodexHookTools;
 use crate::lifecycle::account_move::CodexBindingMove;
@@ -305,11 +304,6 @@ impl TestCodexSession {
             helper_pauses: Arc::new(CodexRunPauses::for_runs(
                 &ports,
                 &run_routes,
-                Arc::new(CodexEngineCallRuns::new(
-                    Arc::clone(&calls.forks.services),
-                    Arc::clone(&run_routes),
-                    Arc::clone(&ports.run_engine),
-                )),
                 &TaskTracker::new(),
             )),
             slots: Arc::clone(&slots),

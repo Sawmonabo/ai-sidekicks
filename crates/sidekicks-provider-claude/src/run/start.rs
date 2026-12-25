@@ -313,7 +313,8 @@ impl ClaudeRunStart {
                 async move {
                     let live = interrupt.live_session(session_id)?;
                     let stream = interrupt.streams.get(session_id);
-                    interrupt_claude_turn(&live, stream.as_deref(), run_id).await?;
+                    let route = interrupt.routes.route_of(run_id);
+                    interrupt_claude_turn(&live, stream.as_deref(), run_id, route).await?;
                     Ok(())
                 }
                 .boxed()

@@ -132,7 +132,7 @@ impl LiveClaudeSession {
                     }
                 }
             }
-            readings.lifetimes = lifetimes;
+            readings.lifetimes.clone_from(&lifetimes);
             readings.bindings.clone_from(&bindings);
             blocked.extend(readings.blocked_until_relaunch.iter().cloned());
             readings.blocked_for_runs.clone_from(&blocked);
@@ -199,9 +199,14 @@ impl LiveClaudeSession {
             let server = FrontedServer {
                 provider_name: name.clone(),
                 binding: binding.clone(),
+                lifetime: lifetimes.get(&name).cloned(),
+                live_overrides: overrides
+                    .as_ref()
+                    .map(|rows| rows.get(&name).cloned().unwrap_or_default().into()),
                 reach: reach.clone(),
                 status: Some(Arc::clone(sink)),
-                enabled_tools: None,
+                // An unreadable grant must not expose every tool on the signed-in route.
+                enabled_tools: overrides.is_none().then(Vec::new),
                 disabled_tools,
             };
             if installed.contains(name.as_str())

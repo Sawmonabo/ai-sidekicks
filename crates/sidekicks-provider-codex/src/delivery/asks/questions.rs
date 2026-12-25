@@ -3,15 +3,14 @@
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::question::{QuestionKind, QuestionOption, QuestionPrompt};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::mcp::elicitation_form::read_elicitation_questions;
 use sidekicks_provider::record_readers::read_non_empty_string;
+use tokio_util::sync::CancellationToken;
 
 use crate::hooks::agents::AgentHookTarget;
 use crate::server_requests::{CodexInboundServerRequest, CodexRoutedMethod};
-use crate::session::state::CodexSessionRecord;
-use sidekicks_contracts::session::id::SessionId;
-use tokio_util::sync::CancellationToken;
 
 /// One `item/tool/requestUserInput` question the card shows, with the id its answer goes under.
 pub(crate) struct CodexUserInputQuestion<'params> {
@@ -134,7 +133,7 @@ pub(super) struct ElicitationHook {
 impl ElicitationHook {
     /// Only tool server forms and approval requests can have an elicitation result.
     pub(super) fn of(
-        record: &CodexSessionRecord,
+        target: Option<&AgentHookTarget>,
         request: &CodexInboundServerRequest,
         params: &Map<String, Value>,
     ) -> Option<Self> {
@@ -142,7 +141,7 @@ impl ElicitationHook {
             return None;
         }
         Some(Self {
-            target: AgentHookTarget::on(record, read_non_empty_string(params, "threadId"))?,
+            target: target?.clone(),
             server: read_non_empty_string(params, "serverName").map(str::to_owned),
         })
     }

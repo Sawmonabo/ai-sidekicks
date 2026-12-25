@@ -31,6 +31,8 @@ mod http;
 mod model;
 mod tool;
 
+pub(super) use sidekicks_provider::port::agent_hook::block;
+
 /// A single answer's maximum size. Commands and HTTP use the same bound.
 pub(super) const OUTPUT_BYTES: usize = 1024 * 1024;
 const PARALLEL_HANDLERS: usize = 12;
@@ -290,15 +292,10 @@ fn blocks(answer: &Value) -> bool {
             .pointer("/hookSpecificOutput/permissionDecision")
             .and_then(Value::as_str)
             == Some("deny")
-}
-
-/// Formats a blocking decision in the form accepted for this event.
-pub(super) fn block(event: &str, reason: &str) -> Value {
-    if event == "PreToolUse" {
-        json!({"hookSpecificOutput":{"hookEventName":event,"permissionDecision":"deny","permissionDecisionReason":reason}})
-    } else {
-        json!({"decision":"block","reason":reason})
-    }
+        || answer
+            .pointer("/hookSpecificOutput/decision/behavior")
+            .and_then(Value::as_str)
+            == Some("deny")
 }
 
 /// Reads a hook answer as structured output or a plain message.

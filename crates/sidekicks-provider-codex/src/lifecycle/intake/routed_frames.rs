@@ -176,6 +176,7 @@ pub(crate) async fn apply_codex_routed_frames(
             // By turn id, never run id, so a stale end cannot retire a newer turn.
             intake.run_routes.retire_turn_route(record, &ended.turn_id);
             record.forget_interrupted_run(&ended.turn_id);
+            let idle = crate::hooks::agents::AgentHookTarget::on(record, None);
             // A pause's stopped turn is let go first, so an owed fork starts here, ahead of its
             // continue.
             intake
@@ -184,9 +185,9 @@ pub(crate) async fn apply_codex_routed_frames(
                 .await;
             intake.config_forks.note_turn_settled(record);
             if !record.is_turn_in_flight(None)
-                && let Some(hook) = crate::hooks::agents::AgentHookTarget::on(record, None)
+                && let Some(hook) = idle
             {
-                hook.notify_idle();
+                hook.notify_idle(ended.run_id, ended.binding_id);
             }
         }
     }

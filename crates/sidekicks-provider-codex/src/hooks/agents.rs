@@ -3,15 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentHooks;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::port::agent_hook::{AgentHookRequest, matching_handlers};
+use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink as _;
+use sidekicks_provider::port::agent_hook::{AgentHookRequest, AgentHookTools, matching_handlers};
 use sidekicks_provider::port::hook_tool_server::HookToolAnswer;
 use sidekicks_provider::tool_server_name::{
     DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
@@ -19,13 +22,14 @@ use sidekicks_provider::tool_server_name::{
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
+use crate::run::routes::CodexRunRoutes;
 use crate::service::command_line::{CODEX_HOOK_TIMEOUT, compose_agent_hook_command};
 use crate::service::hook_listing::{CodexHookListTarget, list_hooks};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::hook_rows::CodexHookRow;
-use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::settings::tool_servers::{CodexDaemonToolServers, ExternalServers};
 
 /// The gate only saved hook rows invoke. It stays off all model tool surfaces.
 pub(super) const AGENT_HOOK_TOOL: &str = "agent_hook";
@@ -44,8 +48,21 @@ pub(crate) struct CodexAgentHooks {
     working_folder: PathBuf,
     command_environment: Arc<[(String, String)]>,
     lead: Option<AgentHooks>,
-    helpers: BTreeMap<String, AgentHooks>,
+    helpers: BTreeMap<String, SavedHelper>,
+    external: Weak<ExternalServers>,
+    proxy: Weak<crate::mcp::proxy::CodexProxy>,
     native_kinds: BTreeSet<String>,
+}
+
+struct SavedHelper {
+    hooks: AgentHooks,
+    tools: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
+struct HookOwner {
+    run_id: Option<RunId>,
+    binding_id: Option<RuntimeBindingId>,
 }
 
 fn kind(handler: &JsonRecord) -> &str {
@@ -77,7 +94,13 @@ pub(crate) async fn prepare(
         .subagent_policy
         .iter()
         .flat_map(sidekicks_provider::driver::session_control::SubagentPolicy::definitions)
-        .filter_map(|helper| Some((helper.name.clone(), helper.hooks.clone()?)))
+        .filter_map(|helper| {
+            let saved = SavedHelper {
+                hooks: helper.hooks.clone()?,
+                tools: helper.tools.clone(),
+            };
+            Some((helper.name.clone(), saved))
+        })
         .collect();
     if lead.is_none() && helpers.is_empty() {
         return Ok(());
@@ -92,6 +115,12 @@ pub(crate) async fn prepare(
         command_environment: Arc::clone(&settings.command_environment),
         lead,
         helpers,
+        external: servers
+            .map(|opened| Arc::downgrade(&opened.external))
+            .unwrap_or_default(),
+        proxy: servers
+            .map(|opened| Arc::downgrade(&opened.callback_tools.proxy))
+            .unwrap_or_default(),
         native_kinds: BTreeSet::from(["command".to_owned(), "mcp_tool".to_owned()]),
     };
     hooks.load_native_rows(service).await?;
@@ -112,6 +141,63 @@ pub(crate) async fn prepare(
 }
 
 impl CodexAgentHooks {
+    /// Keep the native matcher, deadline, failure policy and argument template on the
+    /// provider. The private gate dispatches synchronously, with no background handle.
+    pub(crate) fn fronted_gate(&self, index: usize) -> CodexHookRow {
+        let mut gate = self.rows[index].clone();
+        let mut input = Map::from_iter([
+            (
+                "hook_event_name".to_owned(),
+                Value::from(gate.event.as_str()),
+            ),
+            ("hook_index".to_owned(), Value::from(index)),
+            ("target_server".to_owned(), gate.handler["server"].clone()),
+            ("target_tool".to_owned(), gate.handler["tool"].clone()),
+        ]);
+        if gate.event != "SessionStart" {
+            input.insert("turn_id".to_owned(), Value::from("${turn_id}"));
+        }
+        if let Some(arguments) = gate.handler.remove("input") {
+            input.insert("arguments".to_owned(), arguments);
+        }
+        gate.handler.insert(
+            "server".to_owned(),
+            Value::from(DAEMON_HOOKS_TOOL_SERVER_NAME),
+        );
+        gate.handler
+            .insert("tool".to_owned(), Value::from(AGENT_HOOK_TOOL));
+        gate.handler
+            .insert("input".to_owned(), Value::Object(input));
+        gate
+    }
+
+    // The provider expands only the arguments. The saved declaration still chooses the
+    // destination, and the original grant must remain current at dispatch.
+    fn fronted_handler(
+        &self,
+        event: &str,
+        input: &mut Map<String, Value>,
+    ) -> Option<(JsonRecord, Option<Map<String, Value>>)> {
+        let index = usize::try_from(input.remove("hook_index")?.as_u64()?).ok()?;
+        let row = self.rows.get(index)?;
+        let server = row.handler.get("server")?;
+        if row.event != event
+            || row.handler.get("type")? != "mcp_tool"
+            || input.get("target_server")? != server
+            || input.get("target_tool")? != row.handler.get("tool")?
+            || DAEMON_TOOL_SERVER_NAMES.contains(&server.as_str()?)
+        {
+            return None;
+        }
+        let arguments = match (row.handler.get("input"), input.remove("arguments")) {
+            (Some(Value::Object(_)), Some(Value::Object(expanded))) => Some(expanded),
+            (None, None) => None,
+            _ => return None,
+        };
+        let handler = serde_json::from_value(Value::Object(row.handler.clone())).ok()?;
+        Some((handler, arguments))
+    }
+
     /// A helper inherits the lead's hook configuration. Only its own gate should match it.
     pub(crate) fn bind_lead(&self, thread_id: &str) {
         self.lead_thread.get_or_init(|| thread_id.to_owned());
@@ -193,9 +279,9 @@ impl CodexAgentHooks {
         let mut commands = Map::new();
         let mut command_events = BTreeSet::new();
         let mut gated_events = BTreeSet::new();
-        for (name, hooks) in &self.helpers {
+        for (name, helper) in &self.helpers {
             let mut events = Map::new();
-            for (event, groups) in hooks.as_map() {
+            for (event, groups) in helper.hooks.as_map() {
                 let event = event.as_str();
                 // Codex's Interrupt input has no agent_type. The targeted hold or stop fires it.
                 if direct_event(event) || matches!(event, "Interrupt" | "SessionEnd") {
@@ -273,6 +359,8 @@ impl CodexAgentHooks {
         self: &Arc<Self>,
         service: &Arc<CodexService>,
         thread_id: &str,
+        run_id: Option<RunId>,
+        routes: &CodexRunRoutes,
         mut input: Map<String, Value>,
         token: &CancellationToken,
     ) -> HookToolAnswer {
@@ -284,17 +372,49 @@ impl CodexAgentHooks {
             return HookToolAnswer::NoSuchTool;
         };
         let is_helper = input.remove("for_helper").as_ref().and_then(Value::as_bool) == Some(true);
-        let helper = if is_helper {
-            let Some(role) = input.get("agent_type").and_then(Value::as_str) else {
+        let route = run_id.and_then(|run| routes.helper_route(run));
+        let lead = self.lead_thread.get();
+        let binding_id = if let Some(route) = &route {
+            if !route.is_admitted
+                || route.thread_id != thread_id
+                || route.session_id != self.session_id
+            {
+                return HookToolAnswer::NoSuchTool;
+            }
+            Some(route.binding_id.clone())
+        } else if let Some(run) = run_id {
+            let Some(binding) = routes.binding_for(run) else {
                 return HookToolAnswer::NoSuchTool;
             };
-            Some(role.to_owned())
+            if binding.session_id != self.session_id || lead.is_none_or(|id| id != thread_id) {
+                return HookToolAnswer::NoSuchTool;
+            }
+            Some(binding.binding_id)
+        } else {
+            // Only the lead's own start can precede the thread and turn registrations.
+            if event != "SessionStart"
+                || is_helper
+                || lead.is_some_and(|id| id != thread_id)
+                || input.contains_key("agent_type")
+                || input.contains_key("agent_id")
+            {
+                return HookToolAnswer::NoSuchTool;
+            }
+            self.proxy.upgrade().and_then(|proxy| proxy.binding_id())
+        };
+        let owner = HookOwner { run_id, binding_id };
+        let helper = if is_helper {
+            // The same row runs on the lead. Only a registered helper selects a definition.
+            let Some(role) = route.and_then(|route| route.role) else {
+                return HookToolAnswer::Answered(String::new());
+            };
+            input.insert("agent_type".to_owned(), Value::from(role.as_str()));
+            input.insert("agent_id".to_owned(), Value::from(thread_id));
+            Some(role)
         } else {
             // A helper's own context can fill the lead template as well. Its events about
             // starting and finishing are the two events the lead subscribes to explicitly.
-            if !matches!(event.as_str(), "SubagentStart" | "SubagentStop")
-                && self.lead_thread.get().is_some_and(|lead| lead != thread_id)
-            {
+            if route.is_some() && !matches!(event.as_str(), "SubagentStart" | "SubagentStop") {
                 return HookToolAnswer::Answered(String::new());
             }
             None
@@ -305,10 +425,11 @@ impl CodexAgentHooks {
         let service = Arc::clone(service);
         let hooks = Arc::clone(self);
         let cancel = token.clone();
+        let blocking_event = event.clone();
         let result = tasks
             .spawn(async move {
                 hooks
-                    .fire(&service, helper.as_deref(), &event, input, cancel)
+                    .fire(&service, owner, helper.as_deref(), &event, input, cancel)
                     .await
             })
             .await;
@@ -322,25 +443,50 @@ impl CodexAgentHooks {
             Err(error) => error.to_string(),
         };
         tracing::warn!(%reason,"a saved hook failed");
-        HookToolAnswer::Answered(json!({"decision":"block","reason":reason}).to_string())
+        HookToolAnswer::Answered(
+            sidekicks_provider::port::agent_hook::block(&blocking_event, &reason).to_string(),
+        )
     }
 
     async fn fire(
         &self,
         service: &CodexService,
+        owner: HookOwner,
         helper: Option<&str>,
         event: &str,
         mut input: Map<String, Value>,
         cancel: CancellationToken,
     ) -> Result<Value, DriverError> {
         let hooks = match helper {
-            Some(name) => self.helpers.get(name),
+            Some(name) => self.helpers.get(name).map(|helper| &helper.hooks),
             None => self.lead.as_ref(),
         };
         let Some(hooks) = hooks else {
             return Ok(Value::Null);
         };
-        let mut handlers = matching_handlers(hooks, event, &input)?;
+        let (mut handlers, expanded_arguments) = if input.contains_key("hook_index") {
+            let Some((handler, arguments)) = self
+                .fronted_handler(event, &mut input)
+                .filter(|_| helper.is_none())
+            else {
+                return Err(DriverError::Internal(
+                    "The tool hook does not match this conversation.".into(),
+                ));
+            };
+            (vec![handler], arguments)
+        } else {
+            let mut matching = matching_handlers(hooks, event, &input)?;
+            matching.retain(|handler| {
+                if helper.is_some() {
+                    direct_event(event)
+                        || matches!(event, "Interrupt" | "SessionEnd")
+                        || kind(handler) != "command"
+                } else {
+                    !self.is_native(event, kind(handler))
+                }
+            });
+            (matching, None)
+        };
         if helper.is_some() {
             let own_event = match event {
                 "SubagentStart" => Some("SessionStart"),
@@ -348,28 +494,20 @@ impl CodexAgentHooks {
                 _ => None,
             };
             if let Some(own_event) = own_event {
-                handlers.extend(matching_handlers(hooks, own_event, &input)?);
+                handlers.extend(
+                    matching_handlers(hooks, own_event, &input)?
+                        .into_iter()
+                        .filter(|handler| kind(handler) != "command"),
+                );
             }
         }
-        handlers.retain(|handler| {
-            if helper.is_some() {
-                direct_event(event)
-                    || matches!(event, "Interrupt" | "SessionEnd")
-                    || kind(handler) != "command"
-            } else {
-                !self.is_native(event, kind(handler))
-            }
-        });
         if handlers.is_empty() {
             return Ok(Value::Null);
         }
-        // A session can have two conversations on different servers during a fork. The
-        // session-only dispatcher cannot select this conversation's credential or grants.
-        if handlers.iter().any(|handler| kind(handler) == "mcp_tool") {
-            return Err(DriverError::Internal(
-                "Codex cannot verify which conversation would receive this tool hook.".into(),
-            ));
-        }
+        let allowed = helper.and_then(|name| self.helpers.get(name)?.tools.as_deref());
+        let tools = AgentHookTools::capture(&handlers, allowed, |name| {
+            self.external.upgrade()?.connection(name)
+        });
         input.insert("hook_event_name".to_owned(), Value::from(event));
         let runner = service
             .dependencies()
@@ -379,6 +517,10 @@ impl CodexAgentHooks {
         runner
             .fire(AgentHookRequest {
                 session_id: self.session_id,
+                run_id: owner.run_id,
+                binding_id: owner.binding_id,
+                tools,
+                expanded_arguments,
                 provider: DESCRIPTOR.provider_id(),
                 provider_account_id: service
                     .provider_account_id()
@@ -434,7 +576,7 @@ fn gate_row(event: &str, helper: bool) -> CodexHookRow {
         }
         _ => {}
     }
-    if helper || matches!(event, "SubagentStart" | "SubagentStop") {
+    if !helper && matches!(event, "SubagentStart" | "SubagentStop") {
         members.extend(["agent_type", "agent_id"]);
     }
     let mut input: Map<String, Value> = members
@@ -469,6 +611,7 @@ pub(crate) struct AgentHookTarget {
     hooks: Arc<CodexAgentHooks>,
     service: Arc<CodexService>,
     conversation: String,
+    owner: HookOwner,
     helper: Option<(String, String)>,
     model: String,
 }
@@ -479,7 +622,14 @@ impl AgentHookTarget {
         record: &crate::session::state::CodexSessionRecord,
         thread_id: Option<&str>,
     ) -> Option<Self> {
+        if record.needs_hook_fork {
+            return None;
+        }
         let hooks = record.thread_settings.agent_hooks.as_ref()?;
+        let mut owner = HookOwner {
+            run_id: record.sole_active_run(),
+            binding_id: record.binding_id.clone(),
+        };
         let helper = if let Some(thread) = thread_id.filter(|thread| *thread != record.thread_id) {
             let child = record
                 .delivery
@@ -488,6 +638,8 @@ impl AgentHookTarget {
                 .or_else(|| record.delivery.resting_helper_by_thread_id.get(thread))?;
             let role = child.role.as_ref()?;
             hooks.helpers.get(role)?;
+            owner.run_id = Some(child.admitted_run?);
+            owner.binding_id = Some(child.binding_id.clone());
             Some((role.clone(), thread.to_owned()))
         } else {
             hooks.lead.as_ref()?;
@@ -506,8 +658,27 @@ impl AgentHookTarget {
             hooks: Arc::clone(hooks),
             service: Arc::clone(&record.service),
             conversation: record.thread_id.clone(),
+            owner,
             helper,
         })
+    }
+
+    /// Pin every hook for an accepted ask to its attributed run, even when multiple
+    /// lead runs are live or the answer arrives after a turn change.
+    pub(crate) fn for_ask(
+        record: &crate::session::state::CodexSessionRecord,
+        thread_id: Option<&str>,
+        owner: &crate::server_requests::CodexAskOwner,
+    ) -> Option<Self> {
+        let mut target = Self::on(record, thread_id)?;
+        if target.helper.is_some() && target.owner.run_id != Some(owner.run_id) {
+            return None;
+        }
+        target.owner = HookOwner {
+            run_id: Some(owner.run_id),
+            binding_id: Some(owner.binding_id.clone()),
+        };
+        Some(target)
     }
 
     /// Codex sends `SessionEnd` only on the root conversation. Each retained helper's handlers
@@ -530,7 +701,9 @@ impl AgentHookTarget {
     }
 
     /// Fires the notification for an agent whose turn returned control to its caller.
-    pub(crate) fn notify_idle(self) {
+    pub(crate) fn notify_idle(mut self, ended: RunId, binding: RuntimeBindingId) {
+        self.owner.binding_id = Some(binding);
+        self.owner.run_id = Some(ended);
         self.notify(
             "Notification",
             json!({"notification_type":"idle_prompt","message":"Waiting for input."}),
@@ -540,7 +713,7 @@ impl AgentHookTarget {
     /// Sends a lifecycle event on the service's task tracker, leaving frame intake unblocked.
     pub(crate) fn notify(self, event: &'static str, input: Value) {
         let hooks = match &self.helper {
-            Some((role, _)) => self.hooks.helpers.get(role),
+            Some((role, _)) => self.hooks.helpers.get(role).map(|helper| &helper.hooks),
             None => self.hooks.lead.as_ref(),
         };
         if hooks.is_some_and(|hooks| hooks.as_map().keys().any(|name| name.as_str() == event)) {
@@ -570,10 +743,21 @@ impl AgentHookTarget {
         });
         if let Err(error) = self
             .hooks
-            .fire(&self.service, role, event, input, CancellationToken::new())
+            .fire(
+                &self.service,
+                self.owner,
+                role,
+                event,
+                input,
+                CancellationToken::new(),
+            )
             .await
         {
-            tracing::warn!(%error, %event, "a saved lifecycle hook failed");
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                %event,
+                "a saved lifecycle hook failed"
+            );
         }
     }
 }

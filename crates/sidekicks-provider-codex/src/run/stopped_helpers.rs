@@ -234,7 +234,9 @@ mod tests {
     use tokio_util::task::TaskTracker;
 
     use super::CodexStoppedHelpers;
-    use crate::hooks::server::{CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent};
+    use crate::hooks::server::{
+        CodexHookAnswer, CodexHookCall, CodexHookDispatch, CodexHookEvent, CodexHookOwner,
+    };
 
     /// The helper's own conversation, which is its id.
     const HELPER_THREAD: &str = "helper-thread";
@@ -266,22 +268,46 @@ mod tests {
         });
         for _ in 0..2 {
             assert_eq!(
-                hook_call(&stopped, CodexHookEvent::PreToolUse, HELPER_THREAD).await,
+                hook_call(
+                    &stopped,
+                    session_id,
+                    CodexHookEvent::PreToolUse,
+                    HELPER_THREAD
+                )
+                .await,
                 denied
             );
         }
         assert_eq!(sentence.contains("permission level"), names_the_level);
         assert_eq!(
-            hook_call(&stopped, CodexHookEvent::PreToolUse, LEAD_THREAD).await,
+            hook_call(
+                &stopped,
+                session_id,
+                CodexHookEvent::PreToolUse,
+                LEAD_THREAD
+            )
+            .await,
             Some(CodexHookAnswer::Pass)
         );
         assert_eq!(
-            hook_call(&stopped, CodexHookEvent::PostToolUse, HELPER_THREAD).await,
+            hook_call(
+                &stopped,
+                session_id,
+                CodexHookEvent::PostToolUse,
+                HELPER_THREAD
+            )
+            .await,
             Some(CodexHookAnswer::Pass)
         );
         stopped.forget_session(session_id);
         assert_eq!(
-            hook_call(&stopped, CodexHookEvent::PreToolUse, HELPER_THREAD).await,
+            hook_call(
+                &stopped,
+                session_id,
+                CodexHookEvent::PreToolUse,
+                HELPER_THREAD
+            )
+            .await,
             Some(CodexHookAnswer::Pass)
         );
     }
@@ -316,7 +342,13 @@ mod tests {
             CodexHookAnswer::Deny { reason: sentence }
         };
         assert_eq!(
-            hook_call(&stopped, CodexHookEvent::PreToolUse, HELPER_THREAD).await,
+            hook_call(
+                &stopped,
+                session_id,
+                CodexHookEvent::PreToolUse,
+                HELPER_THREAD
+            )
+            .await,
             Some(expected)
         );
         assert_eq!(
@@ -330,6 +362,7 @@ mod tests {
     // `_meta` tells a helper's call.
     async fn hook_call(
         stopped: &Arc<CodexStoppedHelpers>,
+        session_id: sidekicks_contracts::session::id::SessionId,
         event: CodexHookEvent,
         thread_id: &str,
     ) -> Option<CodexHookAnswer> {
@@ -338,6 +371,10 @@ mod tests {
             CodexHookEvent::PostToolUse => "PostToolUse",
         };
         let call = CodexHookCall {
+            owner: CodexHookOwner {
+                session_id,
+                is_side_question: false,
+            },
             arguments: Map::from_iter([
                 ("hook_event_name".to_owned(), Value::from(event_name)),
                 ("session_id".to_owned(), Value::from(LEAD_THREAD)),

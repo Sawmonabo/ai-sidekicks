@@ -261,7 +261,7 @@ impl McpClient {
             sandbox: None,
             distribution: None,
             changed: None,
-            retired: None,
+            route: None,
             http: self.http.clone(),
             prompt_watchers: Arc::clone(&self.prompt_watchers),
             task_watches: Arc::clone(&self.task_watches),
@@ -279,11 +279,11 @@ impl McpClient {
             })
             .filter_map(|(_, (_, feed))| feed.current())
             .filter(|connection| {
-                !connection
+                connection
                     .scope
-                    .retired
+                    .route
                     .as_ref()
-                    .is_some_and(|retired| retired.load(std::sync::atomic::Ordering::Acquire))
+                    .is_none_or(|route| route.is_current())
             })
             .collect()
     }

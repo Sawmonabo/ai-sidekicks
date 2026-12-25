@@ -89,6 +89,11 @@ pub(crate) struct CodexBoundChildRun {
 /// A helper Codex started, as its child run, and the spawn call and binding it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexChildRun {
+    /// The admitted run, kept while resting for its final hooks. A refused run can still
+    /// absorb frames through `bound` but never authorizes handlers.
+    pub(crate) admitted_run: Option<RunId>,
+    /// The observed turn to bind when a start or reattachment opens this helper.
+    pub(crate) hook_turn_id: Option<String>,
     /// Role named by the provider. Only this role's hooks may answer the helper.
     pub(crate) role: Option<String>,
     /// The saved helper's model rounds per turn, retained across sends.

@@ -226,12 +226,15 @@ impl CodexAskHandOff {
         {
             proxy.restore_server(&mut params, "serverName");
         }
+        let target =
+            AgentHookTarget::for_ask(record, read_non_empty_string(&params, "threadId"), &owner);
+        let mut elicitation = ElicitationHook::of(target.as_ref(), request, &params);
         // An unsupported server request raises no card and is declined.
         if request.ask_kind == CodexAskKind::Question
             && request.method == CodexRoutedMethod::ElicitationRequest
             && !is_supported_elicitation(&Value::Object(params.clone()))
         {
-            if let Some(hook) = ElicitationHook::of(record, request, &params) {
+            if let Some(hook) = elicitation {
                 hook.answered(serde_json::json!({"action":"decline"}));
             }
             return CodexServerRequestDecision::Answer(CodexServerRequestAnswer::Replied {
@@ -241,7 +244,7 @@ impl CodexAskHandOff {
         let approval = match request.ask_kind {
             CodexAskKind::Approval => {
                 match self
-                    .read_approval(record, owner.run_id, request, &params)
+                    .read_approval(record, owner.run_id, request, &params, elicitation.take())
                     .await
                 {
                     Ok(approval) => Some(approval),
@@ -271,8 +274,8 @@ impl CodexAskHandOff {
             ));
         }
         match approval {
-            Some(approval) => self.hand_approval(record, request, params, approval),
-            None => self.hand_question(record, owner.run_id, request, &params),
+            Some(approval) => self.hand_approval(record, request, params, approval, target),
+            None => self.hand_question(record, owner.run_id, request, &params, elicitation),
         }
     }
 
@@ -418,6 +421,7 @@ impl CodexAskHandOff {
         run_id: RunId,
         request: &CodexInboundServerRequest,
         params: &Map<String, Value>,
+        elicitation: Option<ElicitationHook>,
     ) -> Result<CodexHeldApproval, CodexServerRequestDecision> {
         let changed_paths = read_non_empty_string(params, "itemId")
             .and_then(|item_id| record.delivery.changed_paths_by_item_id.get(item_id))
@@ -457,7 +461,7 @@ impl CodexAskHandOff {
         }
         Ok(CodexHeldApproval {
             mcp_tool,
-            elicitation: ElicitationHook::of(record, request, params),
+            elicitation,
             turn_id: read_non_empty_string(params, "turnId").map(str::to_owned),
             run_id,
             action: reading.action,
@@ -474,6 +478,7 @@ impl CodexAskHandOff {
         request: &CodexInboundServerRequest,
         params: Map<String, Value>,
         mut approval: CodexHeldApproval,
+        target: Option<AgentHookTarget>,
     ) -> CodexServerRequestDecision {
         let session_id = record.session_id;
         let correction_key = compose_correction_key(&approval.action);
@@ -521,7 +526,6 @@ impl CodexAskHandOff {
             .or_else(|| read_non_empty_string(&params, "message"))
             .map(str::to_owned);
         let tool_call_id = read_non_empty_string(&params, "itemId").map(str::to_owned);
-        let target = AgentHookTarget::on(record, read_non_empty_string(&params, "threadId"));
         let ask = ProviderPermissionAsk {
             // Codex still asked after applying its native mode, or supplied no identity.
             is_provider_flagged: request.method == CodexRoutedMethod::ElicitationRequest
@@ -577,6 +581,7 @@ impl CodexAskHandOff {
         run_id: RunId,
         request: &CodexInboundServerRequest,
         params: &Map<String, Value>,
+        elicitation: Option<ElicitationHook>,
     ) -> CodexServerRequestDecision {
         let session_id = record.session_id;
         let provider_account_id = record.provider_account_id.clone();
@@ -597,7 +602,7 @@ impl CodexAskHandOff {
                     .map(|question| (replaced_id, question))
             });
             let question = PendingQuestion {
-                elicitation: ElicitationHook::of(record, request, params),
+                elicitation,
                 pending_on_turn,
                 let_go: let_go.clone(),
             };

@@ -10,6 +10,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::mcp_server::resources::{McpServerLaunch, McpServerReach};
+use sidekicks_provider::port::tool_server_route::FrontedConnection;
 use sidekicks_provider::run::posture::{CURATED_CREDENTIAL_POLICY_REF, ExecutionPostureService};
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, ReservedEnvironmentNames, SessionEnvironment,
@@ -56,16 +57,33 @@ impl McpStepToolCaller {
         Self { client, dispatch }
     }
 
-    /// Dispatches `call` and writes its end; a cancel before the call was sent ends it canceled,
-    /// and the client's stop ends it stopping, writing nothing.
-    pub async fn call_tool(&self, mut call: StepToolCall) -> Result<StepToolCallEnd, PortError> {
-        let standing = self
-            .client
-            .standing_connection(call.session_id, &call.server);
+    /// Dispatches a saved hook on the conversation's captured grant. Fails if its exact
+    /// route no longer admits this call. Cancellation before the claim writes no receipt.
+    pub async fn call_tool(
+        &self,
+        call: StepToolCall,
+        grant: &Arc<dyn FrontedConnection>,
+    ) -> Result<StepToolCallEnd, PortError> {
+        let standing = tokio::select! {
+            biased;
+            () = call.cancel.cancelled() => return Ok(StepToolCallEnd::Canceled),
+            () = self.client.stopping.cancelled() => return Ok(StepToolCallEnd::Stopping),
+            result = self.client.hook_connection(
+                call.session_id, &call.server, call.tool.as_str(), grant,
+            ) => result.map_err(|failure| failure.message.into_owned())?,
+        };
+        self.dispatch_call(&standing, call).await
+    }
+
+    async fn dispatch_call(
+        &self,
+        standing: &McpStandingConnection,
+        mut call: StepToolCall,
+    ) -> Result<StepToolCallEnd, PortError> {
         let contact = watch::Sender::new(McpTaskContact::Reached);
         let answer = self
             .dispatch
-            .call(&standing, take_call(&mut call), &contact, &call.cancel)
+            .call(standing, take_call(&mut call), &contact, &call.cancel)
             .await;
         finish(answer, &call.command_id, None).await
     }
@@ -456,13 +474,16 @@ mod tests {
             cancel: CancellationToken::new(),
         };
 
+        let standing = fixture
+            .client
+            .standing_connection(fixture.session_id, &fixture.name);
         let end = caller
-            .call_tool(step_call("command-1"))
+            .dispatch_call(&standing, step_call("command-1"))
             .await
             .expect("the call ends");
         fixture.client.stop().await;
         let stopped = caller
-            .call_tool(step_call("command-2"))
+            .dispatch_call(&standing, step_call("command-2"))
             .await
             .expect("a call the stop ends is no failure");
 

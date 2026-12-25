@@ -148,16 +148,17 @@ pub(crate) async fn interrupt_claude_turn(
     live: &LiveClaudeSession,
     stream: Option<&ClaudeSessionStream>,
     run_id: RunId,
+    route: Option<ClaudeRunRoute>,
 ) -> Result<(), ClaudeSessionError> {
     if let Some(stream) = stream {
         stream.mark_interrupted(run_id);
     }
     let is_running = stream.is_some_and(|stream| stream.has_open_turn(run_id));
     let sent = send_claude_interrupt(live, false).await;
-    if is_running && let Ok(outcome) = &sent {
+    if is_running && let (Ok(outcome), Some(route)) = (&sent, route) {
         live.interrupt_hooks.notify(
             live,
-            None,
+            Some((run_id, route)),
             matches!(outcome, ClaudeInterruptOutcome::Stopped),
         );
     }
@@ -290,8 +291,9 @@ impl ClaudeInterventions {
         if routes.stop_apart_run(run_id, true) {
             return Ok(applied());
         }
-        if let Some(ClaudeRunRoute::Child(route)) = routes.route_of(run_id) {
-            return self.interrupt_helper(run_id, &route).await;
+        let route = routes.route_of(run_id);
+        if let Some(ClaudeRunRoute::Child(child)) = &route {
+            return self.interrupt_helper(run_id, child).await;
         }
         let live = self.writer.start.live_session_for_run(run_id)?;
         let session_id = live.session_id;
@@ -388,8 +390,12 @@ impl ClaudeInterventions {
             }
         }
         let is_stopped = matches!(outcome, Ok(ClaudeInterruptOutcome::Stopped));
-        if is_running && outcome.is_ok() {
-            live.interrupt_hooks.notify(&live, None, is_stopped);
+        if is_running
+            && outcome.is_ok()
+            && let Some(route) = route
+        {
+            live.interrupt_hooks
+                .notify(&live, Some((run_id, route)), is_stopped);
         }
         let mut response = match outcome {
             Ok(ClaudeInterruptOutcome::Answered(receipt)) => {
@@ -484,7 +490,11 @@ impl ClaudeInterventions {
         if is_every_command_stopped {
             if lock(&self.pauses).mark_helper_interrupt(&route.session_id, route.agent_id.as_str())
             {
-                live.interrupt_hooks.notify(&live, Some(route), false);
+                live.interrupt_hooks.notify(
+                    &live,
+                    Some((run_id, ClaudeRunRoute::Child(route.clone()))),
+                    false,
+                );
             }
             return Ok(applied());
         }

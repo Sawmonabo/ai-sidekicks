@@ -249,9 +249,7 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::RestoreHelper {
             helper,
             prior_emitted,
-            model,
-            role,
-            multi_agent_version,
+            reopened,
             reply,
         } => {
             routed = restore_reattached_codex_helper(
@@ -259,9 +257,7 @@ pub(crate) async fn run_codex_session_call(
                 dependencies,
                 *helper,
                 prior_emitted,
-                model,
-                role,
-                multi_agent_version,
+                *reopened,
             )
             .await;
             let _unheard = reply.send(());

@@ -276,7 +276,7 @@ impl CodexRunControl {
                 reply,
             })
             .await?;
-            let reopened = match reopened {
+            let mut reopened = match reopened {
                 Ok(reply) => CodexReopenedHelper::of_reply(&reply),
                 Err(error) => {
                     tracing::warn!(
@@ -300,7 +300,7 @@ impl CodexRunControl {
             )
             .await;
             // The reopen names the model the helper runs on now, else its node names its first.
-            let model = reopened.model.or_else(|| {
+            reopened.model = reopened.model.or_else(|| {
                 helper
                     .model_id
                     .as_ref()
@@ -309,9 +309,7 @@ impl CodexRunControl {
             let restored = call_codex_session(&inbound, |reply| CodexSessionCall::RestoreHelper {
                 helper: Box::new(helper.clone()),
                 prior_emitted,
-                model,
-                role: reopened.role,
-                multi_agent_version: reopened.multi_agent_version,
+                reopened: Box::new(reopened),
                 reply,
             })
             .await;
@@ -582,6 +580,9 @@ mod tests {
             crate::run::routes::CodexHelperRoute {
                 approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
                 session_id: params.session_id,
+                role: None,
+                is_admitted: true,
+                turn_id: None,
                 thread_id: HELPER_THREAD.to_owned(),
                 binding_id: session.record_binding().await,
                 provider_account_id: session.task.record.provider_account_id.clone(),

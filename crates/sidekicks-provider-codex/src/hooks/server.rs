@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::bound_failure_detail;
 use sidekicks_provider::port::hook_tool_server::HookTool;
@@ -89,6 +90,15 @@ pub(crate) enum CodexHookEvent {
     PostToolUse,
 }
 
+/// The service's own registration of a conversation, independent of the provider's input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexHookOwner {
+    /// The session holding this conversation.
+    pub(crate) session_id: SessionId,
+    /// Whether this is the read-only copy for a side question.
+    pub(crate) is_side_question: bool,
+}
+
 /// One tool hook call as the dispatch point reads it: the hook event's members the row's template
 /// carries, and the conversation from the call's `_meta`.
 #[expect(
@@ -97,12 +107,14 @@ pub(crate) enum CodexHookEvent {
 )]
 #[derive(Debug)]
 pub(crate) struct CodexHookInput {
+    /// The session identified by the service that received the hook.
+    pub(crate) owner: CodexHookOwner,
     /// The event the input is for.
     pub(crate) event: CodexHookEvent,
     /// The conversation the call runs in: the session's own thread or a helper's.
     pub(crate) thread_id: String,
     /// The session's root conversation, which a helper's call names too.
-    pub(crate) session_id: Option<String>,
+    pub(crate) root_thread_id: Option<String>,
     /// The turn the call runs in.
     pub(crate) turn_id: Option<String>,
     /// The tool called.
@@ -158,6 +170,8 @@ pub(crate) struct CodexHookDispatch {
 /// Codex adds the owning conversation's id.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexHookCall {
+    /// The session identified by the service that received the hook.
+    pub(crate) owner: CodexHookOwner,
     /// The call's `arguments` object.
     pub(crate) arguments: Map<String, Value>,
     /// The call's `_meta` object, empty when the call carries none.
@@ -392,9 +406,10 @@ fn read_hook_input(
         });
     }
     Ok(CodexHookInput {
+        owner: call.owner,
         event,
         thread_id,
-        session_id: filter_non_empty(arguments.session_id),
+        root_thread_id: filter_non_empty(arguments.session_id),
         turn_id: filter_non_empty(arguments.turn_id),
         tool_name: filter_non_empty(arguments.tool_name),
         tool_use_id: filter_non_empty(arguments.tool_use_id),
@@ -414,11 +429,12 @@ mod tests {
     use futures::future::BoxFuture;
     use rstest::rstest;
     use serde_json::{Map, Value, json};
+    use sidekicks_provider::driver::test_registry::fixed_session_id;
     use tokio_util::sync::CancellationToken;
 
     use super::{
         CodexHookAnswer, CodexHookAnswerer, CodexHookCall, CodexHookDispatch, CodexHookEvent,
-        CodexHookInput, HOOK_INPUT_UNREADABLE_REASON,
+        CodexHookInput, CodexHookOwner, HOOK_INPUT_UNREADABLE_REASON,
     };
     use crate::session::errors::CodexError;
 
@@ -463,6 +479,10 @@ mod tests {
 
     fn call(arguments: Map<String, Value>) -> CodexHookCall {
         CodexHookCall {
+            owner: CodexHookOwner {
+                session_id: fixed_session_id(),
+                is_side_question: false,
+            },
             arguments,
             meta: object(json!({ "threadId": "thread-1", "progressToken": 7 })),
         }
@@ -539,6 +559,10 @@ mod tests {
     #[case::no_conversation(
         CodexHookEvent::PreToolUse,
         CodexHookCall {
+            owner: CodexHookOwner {
+                session_id: fixed_session_id(),
+                is_side_question: false,
+            },
             arguments: pre_tool_arguments(),
             meta: object(json!({ "progressToken": 7 })),
         },
@@ -548,6 +572,10 @@ mod tests {
     #[case::thread_id_not_text(
         CodexHookEvent::PreToolUse,
         CodexHookCall {
+            owner: CodexHookOwner {
+                session_id: fixed_session_id(),
+                is_side_question: false,
+            },
             arguments: pre_tool_arguments(),
             meta: object(json!({ "threadId": 7 })),
         },

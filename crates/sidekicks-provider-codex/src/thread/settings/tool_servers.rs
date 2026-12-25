@@ -3,9 +3,8 @@
 //! up-front tools' entry, the deferred tools' entry, and the hooks entry whose tools only the
 //! conversation's hook rows call.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use crate::agent_list::CodexCallbackTools;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpawnRequest};
@@ -18,8 +17,8 @@ use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::native_helpers::BridgeListing;
 use sidekicks_provider::port::hook_tool_server::HookToolServer;
 use sidekicks_provider::port::tool_server_route::{
-    FrontedServer, OpenedToolServerRoute, ToolServerConversation, ToolServerRoute,
-    ToolServerRouteEntry, ToolServerSpawn,
+    FrontedConnection, FrontedServer, FrontedToolServer, OpenedToolServerRoute,
+    ToolServerConversation, ToolServerRoute, ToolServerSpawn,
 };
 use sidekicks_provider::tool_server_name::{
     DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
@@ -28,6 +27,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
+use crate::agent_list::CodexCallbackTools;
 use crate::hooks::tools::CodexHookTools;
 use crate::mcp::config::server_entry::{
     CODEX_DEFAULT_TOOL_INPUT_SCHEMA_MAX_BYTES, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
@@ -58,14 +58,25 @@ pub(crate) struct CodexDaemonToolServers {
     /// The spawn's entries.
     route: OpenedToolServerRoute,
     /// Exact external grants already installed on this spawn's authenticated route.
-    external: Mutex<Option<ExternalServers>>,
+    pub(crate) external: Arc<ExternalServers>,
     /// The spawn's installation, whose dispatcher the entries answer calls through.
     binding: CallbackToolSpawnBinding,
 }
 
-struct ExternalServers {
-    servers: Vec<FrontedServer>,
-    entries: Arc<[ToolServerRouteEntry]>,
+/// The route's installed addresses and grants. Only its owner can replace them.
+#[derive(Default)]
+pub(crate) struct ExternalServers(Mutex<Option<Arc<[FrontedToolServer]>>>);
+
+impl ExternalServers {
+    /// The grant for the original server name, before Codex's collision aliases.
+    pub(crate) fn connection(&self, name: &str) -> Option<Weak<dyn FrontedConnection>> {
+        let held = lock(&self.0);
+        let server = held
+            .as_ref()?
+            .iter()
+            .find(|server| server.entry.server_name == name)?;
+        Some(server.connection.clone())
+    }
 }
 
 impl CodexDaemonToolServers {
@@ -146,7 +157,7 @@ impl CodexDaemonToolServers {
 
     /// Even a route that admitted no external servers must preserve that decision on reuse.
     pub(crate) fn has_installed_servers(&self) -> bool {
-        lock(&self.external).is_some()
+        lock(&self.external.0).is_some()
     }
 
     /// Install a new spawn's servers. A helper or lookup shares the live route, so it may
@@ -156,38 +167,27 @@ impl CodexDaemonToolServers {
         &self,
         servers: Vec<FrontedServer>,
         retained: bool,
-    ) -> Result<Arc<[ToolServerRouteEntry]>, CodexError> {
-        let mut external = lock(&self.external);
-        if retained {
-            let Some(held) = external.as_ref() else {
-                return Err(changed_route());
-            };
-            if held.servers.len() != servers.len()
-                || !held.servers.iter().zip(&servers).all(|(old, current)| {
-                    old.provider_name == current.provider_name
-                        && old.binding == current.binding
-                        && old.reach == current.reach
-                        && old.enabled_tools == current.enabled_tools
-                        && old.disabled_tools == current.disabled_tools
-                })
-            {
-                return Err(changed_route());
-            }
-            return Ok(Arc::clone(&held.entries));
-        }
-        let entries: Arc<[_]> = self.route.front(servers.clone()).into();
+    ) -> Result<Arc<[FrontedToolServer]>, CodexError> {
+        let mut external = lock(&self.external.0);
+        let entries = if retained {
+            external.as_ref().cloned().ok_or_else(changed_route)?
+        } else {
+            self.route.front(servers.clone()).into()
+        };
         if entries.len() != servers.len()
-            || entries
-                .iter()
-                .zip(&servers)
-                .any(|(entry, server)| entry.server_name != server.provider_name.as_str())
+            || entries.iter().zip(&servers).any(|(registration, server)| {
+                registration.entry.server_name != server.provider_name.as_str()
+                    || !registration
+                        .connection
+                        .upgrade()
+                        .is_some_and(|grant| grant.matches(server))
+            })
         {
             return Err(changed_route());
         }
-        *external = Some(ExternalServers {
-            servers,
-            entries: Arc::clone(&entries),
-        });
+        if !retained {
+            *external = Some(Arc::clone(&entries));
+        }
         Ok(entries)
     }
 
@@ -241,7 +241,7 @@ impl CodexDaemonToolServers {
         Ok(Some(Self {
             callback_tools,
             route,
-            external: Mutex::default(),
+            external: Arc::default(),
             binding,
         }))
     }

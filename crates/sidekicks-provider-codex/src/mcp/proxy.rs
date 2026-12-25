@@ -36,7 +36,7 @@ use crate::permission_level::codex_repository_root;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
-use crate::thread::settings::hook_rows::CodexHookRow;
+use crate::thread::settings::hook_rows::{CodexHookRow, ToolHookRoute};
 use crate::thread::settings::tool_servers::{CodexDaemonToolServers, changed_route};
 
 type ToolHintsByServer = HashMap<McpServerName, Vec<(McpToolName, McpToolAnnotations)>>;
@@ -193,7 +193,7 @@ impl McpServerStatusSink for CodexProxy {
     fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
         match lock(&self.status).as_ref() {
             Some(sink) => sink.read_switch_offs(),
-            None => Box::pin(std::future::ready(SessionSwitchOffs::Project)),
+            None => Box::pin(std::future::ready(SessionSwitchOffs::Unread)),
         }
     }
 
@@ -202,7 +202,21 @@ impl McpServerStatusSink for CodexProxy {
     ) -> BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
         match lock(&self.status).as_ref() {
             Some(sink) => sink.read_servers_off_for_runs(),
-            None => Box::pin(std::future::ready(Ok(Vec::new()))),
+            None => Box::pin(std::future::ready(Err(
+                "The tool server leg ended.".to_owned()
+            ))),
+        }
+    }
+
+    fn read_tool_overrides(
+        &self,
+        bindings: HashMap<McpServerName, McpServerBindingRef>,
+    ) -> BoxFuture<'static, Result<McpToolSettings, String>> {
+        match lock(&self.status).as_ref() {
+            Some(sink) => sink.read_tool_overrides(bindings),
+            None => Box::pin(std::future::ready(Err(
+                "The tool server leg ended.".to_owned()
+            ))),
         }
     }
 
@@ -411,6 +425,16 @@ impl RoutingPolicy {
             candidates.push(FrontedServer {
                 provider_name: binding.server_name().clone(),
                 binding: binding.clone(),
+                lifetime: self.tools.lifetimes.get(binding.server_name()).cloned(),
+                live_overrides: (plugin || matches!(binding, McpServerBindingRef::Managed { .. }))
+                    .then(|| {
+                        self.tools
+                            .overrides
+                            .get(binding.server_name())
+                            .cloned()
+                            .unwrap_or_default()
+                            .into()
+                    }),
                 reach,
                 status: Some(status),
                 enabled_tools: filters.enabled_tools,
@@ -423,7 +447,8 @@ impl RoutingPolicy {
             .transpose()?
             .unwrap_or_default();
         let mut names = HashMap::new();
-        for ((original, mut entry), route) in routes.into_iter().zip(entries.iter()) {
+        for ((original, mut entry), registration) in routes.into_iter().zip(entries.iter()) {
+            let route = &registration.entry;
             let name = original.as_str();
             let wire = if loaded.is_loaded(name) {
                 let alias = alias_for(name, loaded, servers);
@@ -499,7 +524,14 @@ impl RoutingPolicy {
             {
                 return None;
             }
-            Some(wire)
+            if entries
+                .iter()
+                .any(|registered| registered.entry.server_name == name.as_str())
+            {
+                Some(ToolHookRoute::Fronted)
+            } else {
+                Some(ToolHookRoute::Native(wire))
+            }
         });
         if let Some(proxy) = proxy {
             let mut bindings = lock(&proxy.bindings);

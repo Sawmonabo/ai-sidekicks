@@ -1,27 +1,90 @@
 //! Handlers the daemon runs when a provider has no native event or handler of its own.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentHooks;
+use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::contract::error::DriverError;
+use crate::port::tool_server_route::FrontedConnection;
 
 /// The daemon registers its hook runner once, shared by all providers and agent runs.
 pub type AgentHookPort = Arc<PortRegistration<Arc<dyn AgentHookHandler>>>;
+
+/// A blocking decision in the format the provider expects for this event.
+pub fn block(event: &str, reason: &str) -> Value {
+    let reason = if reason.trim().is_empty() {
+        "A hook blocked this action."
+    } else {
+        reason
+    };
+    match event {
+        "PreToolUse" => json!({"hookSpecificOutput": {
+            "hookEventName":event, "permissionDecision":"deny", "permissionDecisionReason":reason
+        }}),
+        "PermissionRequest" => json!({"hookSpecificOutput": {
+            "hookEventName":event, "decision":{"behavior":"deny","message":reason}
+        }}),
+        _ => json!({"decision":"block","reason":reason}),
+    }
+}
+
+/// The grants held by this event's conversation when the driver received it.
+pub struct AgentHookTools(BTreeMap<String, Weak<dyn FrontedConnection>>);
+
+impl AgentHookTools {
+    /// Captures only the servers named by matching tool handlers. A later replacement
+    /// of the same name cannot answer an earlier event.
+    pub fn capture(
+        handlers: &[JsonRecord],
+        helper_tools: Option<&[String]>,
+        connection: impl Fn(&str) -> Option<Weak<dyn FrontedConnection>>,
+    ) -> Self {
+        let mut grants = BTreeMap::new();
+        for handler in handlers {
+            let fields = handler.as_map();
+            if fields.get("type").and_then(|value| value.0.as_str()) == Some("mcp_tool")
+                && let Some(name) = fields.get("server").and_then(|value| value.0.as_str())
+                && helper_tools.is_none_or(|tools| tools.iter().any(|tool| tool == name))
+                && let Some(grant) = connection(name)
+            {
+                grants.insert(name.to_owned(), grant);
+            }
+        }
+        Self(grants)
+    }
+
+    /// The original grant, if the conversation still holds it.
+    pub fn connection(&self, name: &McpServerName) -> Option<Arc<dyn FrontedConnection>> {
+        self.0.get(name.as_str())?.upgrade()
+    }
+}
 
 /// One occurrence of a saved event. Only matching handlers that need the daemon are included.
 pub struct AgentHookRequest {
     /// Session that owns the agent.
     pub session_id: SessionId,
+    /// The emitting run, captured even for an event delivered just after it ends.
+    pub run_id: Option<RunId>,
+    /// The conversation's binding, shared with its native helpers.
+    pub binding_id: Option<RuntimeBindingId>,
+    /// The emitting conversation's own tool connections.
+    pub tools: AgentHookTools,
+    /// Arguments the provider has expanded for a single tool hook. Never substitute
+    /// event fields into these values a second time.
+    pub expanded_arguments: Option<Map<String, Value>>,
     /// Provider and account on whose behalf the hook runs.
     pub provider: ProviderId,
     /// Account to charge for a model response.

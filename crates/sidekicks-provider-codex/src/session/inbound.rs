@@ -40,11 +40,11 @@ use crate::run::start::record::{
 use crate::run::steer::CodexSteerSend;
 use crate::run::turn_end_waiters::{CodexTurnWait, CodexTurnWaitAnswer};
 use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecision};
-use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::CodexSessionReading;
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexInPlaceOutcome;
+use crate::session::establishment::helpers::CodexReopenedHelper;
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::session::recovery::dropped_turns::CodexDroppedTurns;
 use crate::session::recovery::in_place_resume::CodexInPlaceResumeCall;
@@ -271,12 +271,8 @@ pub(crate) enum CodexSessionCall {
         helper: Box<ReattachedHelper>,
         /// What was already metered on its conversation, which its usage is based on.
         prior_emitted: UsageAxisCounts,
-        /// The model its reopen named, else its node's, which its usage readings name.
-        model: Option<String>,
-        /// The original role recorded on the thread.
-        role: Option<String>,
-        /// The multi-agent tools its reopen reports it was started with.
-        multi_agent_version: CodexMultiAgentVersion,
+        /// The role, turn, model and multi-agent tools named by this very reopen.
+        reopened: Box<CodexReopenedHelper>,
         /// Answered once it is restored.
         reply: oneshot::Sender<()>,
     },
