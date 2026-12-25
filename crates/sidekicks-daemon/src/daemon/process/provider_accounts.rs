@@ -244,10 +244,8 @@ pub(crate) async fn build_provider_account_plane(
         .with_notification_publisher(Arc::clone(&publisher) as _),
     );
     let reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
-        Arc::clone(&reads),
+        &registry,
         Arc::clone(&provider_tokens),
-        registry.observed_auth_modes(),
-        find_descriptor,
     ));
     let ProviderAccountLegSet {
         account: account_legs,
@@ -271,12 +269,6 @@ pub(crate) async fn build_provider_account_plane(
             "the provider tokens a stop left were not all swept; the next start sweeps the rest"
         );
     }
-    remove_sign_in_move_leftovers(&account_legs, &registry).await;
-    let home_setup = tokio::spawn(set_up_account_homes(
-        Arc::clone(&registry),
-        home_setup_legs,
-        project_changes,
-    ));
     let home_lock = Arc::new(AccountHomeLock::default());
     let accounts_in_flight = Arc::new(AccountsInFlight::default());
     let live_turns: Arc<dyn AccountLiveTurns> = Arc::clone(&binding_cursors) as _;
@@ -320,6 +312,13 @@ pub(crate) async fn build_provider_account_plane(
         sweep,
     )
     .await;
+    // Reconcile any interrupted replacement before touching registered profiles.
+    remove_sign_in_move_leftovers(&account_legs, &registry).await;
+    let home_setup = tokio::spawn(set_up_account_homes(
+        Arc::clone(&registry),
+        home_setup_legs,
+        project_changes,
+    ));
     let account_switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
         accounts: Arc::clone(&registry),
         accounts_in_flight: Arc::clone(&accounts_in_flight),

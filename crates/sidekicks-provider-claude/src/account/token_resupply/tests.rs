@@ -3,7 +3,6 @@ use std::sync::Arc;
 use secrecy::SecretString;
 use serde_json::Map;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::ProviderTokenStatusLegs;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
@@ -44,10 +43,7 @@ async fn a_resupplied_token_relaunches_each_live_session_on_the_account() {
         .starts
         .script_session(Arc::new(ScriptedChannel::default()));
     let legs = test_account_legs(&fixture.services, Arc::downgrade(&parts.establishment));
-    let folders = ProviderAccountFolders {
-        configuration_folder: fixture.folder.path().join("home"),
-        credential_store_folder: fixture.folder.path().join("store"),
-    };
+    let folders = fixture.default_folders();
 
     legs.hand_resupplied_token(&account, &folders, &SecretString::from("new-setup-token"))
         .await

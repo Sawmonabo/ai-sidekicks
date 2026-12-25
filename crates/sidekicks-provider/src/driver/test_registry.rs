@@ -213,6 +213,7 @@ impl TestProviderAccounts {
     /// The folders it answers for every account, `None` where it holds no folder.
     pub fn account_folders(&self) -> Option<ProviderAccountFolders> {
         self.folder.clone().map(|folder| ProviderAccountFolders {
+            identity: None,
             configuration_folder: folder.clone(),
             credential_store_folder: folder,
         })

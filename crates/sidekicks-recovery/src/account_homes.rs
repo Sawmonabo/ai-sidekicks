@@ -65,19 +65,36 @@ impl LeftoverMintedHomes {
         };
         // A removal publishes its mark before deleting the row. Check the rows first
         // so a removal completing during this read cannot slip between both checks.
-        let protected: HashSet<_> = accounts
-            .registered
-            .into_iter()
-            .chain(accounts.marked)
-            .collect();
+        let registered: HashSet<_> = accounts.registered.into_iter().collect();
+        let removing: HashSet<_> = accounts.marked.into_iter().collect();
+        let mut checked = Vec::with_capacity(minted.len());
+        for home in minted {
+            if registered.contains(&home.account_id) {
+                if let Err(error) = registry.reconcile_minted_home(&home).await {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "a registered home's recovery could not finish"
+                    );
+                }
+                continue;
+            }
+            if !removing.contains(&home.account_id) && home.replaces().is_some() {
+                // A replacement belongs to a previously registered account. Absence
+                // of its row can never turn it into an abandoned first sign-in.
+                continue;
+            }
+            checked.push(home);
+        }
         let folder = data_folder.clone();
         let homes = run_on_blocking_thread(move || {
-            minted
+            checked
                 .into_iter()
                 .map(|home| {
-                    let retained = protected.contains(&home.account_id)
-                        || has_removed_mark(&folder, &home.account_id)?;
-                    Ok((home, retained))
+                    let retained = has_removed_mark(&folder, &home.account_id)?;
+                    if !retained && removing.contains(&home.account_id) {
+                        return Ok(None);
+                    }
+                    Ok(Some((home, retained)))
                 })
                 .collect::<std::io::Result<Vec<_>>>()
         })
@@ -85,6 +102,7 @@ impl LeftoverMintedHomes {
         let homes = match homes {
             Ok(rows) => rows
                 .into_iter()
+                .flatten()
                 .map(|(home, retained)| {
                     let descriptor = registry.provider_descriptor(&home.provider);
                     (home, descriptor, retained)

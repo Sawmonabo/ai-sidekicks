@@ -89,13 +89,13 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         )) as Arc<dyn ProviderAccountReader>)
         .expect("the accounts port is registered once");
     let legs = test_account_legs(&services, Weak::new());
-    let folders = ProviderAccountFolders {
-        configuration_folder: root.join("account"),
-        credential_store_folder: root.join("account").join("store"),
-    };
-    tokio::fs::create_dir_all(&folders.credential_store_folder)
+    let configuration = root.join("account");
+    let store = configuration.join("store");
+    tokio::fs::create_dir_all(&store)
         .await
         .expect("the account's store is made");
+    let folders = ProviderAccountFolders::existing(&configuration, &store)
+        .expect("the account's folders are identified");
 
     let answer = legs
         .start_window(test_provider_account_id(), folders.clone(), None)

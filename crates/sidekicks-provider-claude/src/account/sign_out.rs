@@ -116,10 +116,12 @@ mod tests {
 
     // The folders of `name`'s account under `root`.
     fn account_folders(root: &Path, name: &str) -> ProviderAccountFolders {
-        ProviderAccountFolders {
-            configuration_folder: root.join(name).join("config"),
-            credential_store_folder: root.join(name).join("credentials"),
-        }
+        let configuration = root.join(name).join("config");
+        let store = root.join(name).join("credentials");
+        std::fs::create_dir_all(&configuration).expect("the account's configuration exists");
+        std::fs::create_dir_all(&store).expect("the account's store exists");
+        ProviderAccountFolders::existing(&configuration, &store)
+            .expect("the account's folders are identified")
     }
 
     // The driver's services over a stand-in `claude` under `root` that appends its configuration

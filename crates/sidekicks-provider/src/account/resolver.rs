@@ -11,6 +11,8 @@
 
 use std::borrow::Cow;
 use std::error::Error;
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -28,11 +30,10 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 
-use crate::account::credential_home::{
-    CredentialHome, CredentialHomeCondition, classify_credential_home,
-};
+use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observed_auth_modes::{ObservedAuthModeRead, ObservedAuthModes};
+use crate::account::registry::ProviderAccountRegistry;
 use crate::account::registry::record::query_registered_account;
 use crate::account::token_custody::read_sealed_token;
 use crate::driver::{
@@ -62,24 +63,22 @@ pub struct ProviderAccounts {
     provider_tokens: Arc<dyn SecretKeychain>,
     observed_auth_modes: Arc<ObservedAuthModes>,
     find_descriptor: ProviderDescriptorLookup,
+    data: PathBuf,
 }
 
 impl ProviderAccounts {
-    /// A reader over `reads`, sized with [`PROVIDER_ACCOUNTS_STATEMENT_CAPACITY`] among the rest,
-    /// reading sealed tokens from `provider_tokens`, caching each account's kind of sign-in in
-    /// `observed_auth_modes`, which the registry writing the same database drops, and finding an
-    /// account's provider through `find_descriptor`.
+    /// Resolve an account using the same registry that admitted it. Its read pool
+    /// includes [`PROVIDER_ACCOUNTS_STATEMENT_CAPACITY`] among the other readers.
     pub fn new(
-        reads: Arc<DatabaseReadPool>,
+        registry: &ProviderAccountRegistry,
         provider_tokens: Arc<dyn SecretKeychain>,
-        observed_auth_modes: Arc<ObservedAuthModes>,
-        find_descriptor: ProviderDescriptorLookup,
     ) -> Self {
         Self {
-            reads,
+            reads: Arc::clone(&registry.reads),
             provider_tokens,
-            observed_auth_modes,
-            find_descriptor,
+            observed_auth_modes: registry.observed_auth_modes(),
+            find_descriptor: Arc::clone(&registry.find_descriptor),
+            data: registry.data_folder().to_path_buf(),
         }
     }
 }
@@ -163,6 +162,7 @@ pub fn credential_home_folders(
         .iter()
         .fold(configuration_folder.clone(), |path, part| path.join(part));
     ProviderAccountFolders {
+        identity: home.1,
         configuration_folder,
         credential_store_folder,
     }
@@ -176,22 +176,27 @@ impl ProviderAccountReader for ProviderAccounts {
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>> {
         let find_descriptor = Arc::clone(&self.find_descriptor);
+        let data = self.data.clone();
         async move {
             self.reads
                 .read(ReadLength::Short, move |connection| {
                     let account = query_registered_account(connection, &provider_account_id)
                         .map_err(|error| AccountFoldersError::Read(Box::new(error)))?
                         .ok_or(AccountFoldersError::NotFound)?;
-                    let stored_health = account.health.map(|health| health.state);
-                    match classify_credential_home(&account.credential_home, stored_health) {
-                        Ok(
-                            CredentialHomeCondition::Absent | CredentialHomeCondition::NotAFolder,
-                        ) => Err(AccountFoldersError::CredentialHomeUnavailable),
-                        Ok(CredentialHomeCondition::Husked | CredentialHomeCondition::SignedIn) => {
-                            Ok(credential_home_folders(
-                                find_descriptor(account.provider.as_str()),
-                                &account.credential_home,
-                            ))
+                    let descriptor = find_descriptor(account.provider.as_str());
+                    let home = &account.credential_home;
+                    match home.verify(&data, &account.account_id, descriptor) {
+                        Ok(true) => Ok(credential_home_folders(descriptor, home)),
+                        Ok(false) => Err(AccountFoldersError::CredentialHomeUnavailable),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::InvalidData
+                                    | ErrorKind::NotFound
+                                    | ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            Err(AccountFoldersError::CredentialHomeUnavailable)
                         }
                         Err(error) => Err(AccountFoldersError::Read(Box::new(error))),
                     }
@@ -296,10 +301,9 @@ mod tests {
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_store::credential_store::service::KeychainService;
     use sidekicks_store::credential_store::test_keychain::test_keychain;
-    use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
 
-    use super::{PROVIDER_ACCOUNTS_STATEMENT_CAPACITY, ProviderAccounts, select_current_account};
+    use super::{ProviderAccounts, select_current_account};
     use crate::account::errors::is_account_not_found;
     use crate::account::registry::tests::{create_workflow_steps_table, register};
     use crate::account::registry::{
@@ -311,20 +315,9 @@ mod tests {
     use crate::driver::test_registry::{first_provider, second_provider};
     use crate::driver::{AccountFoldersError, ProviderAccountReader};
 
-    fn accounts_over(
-        database: &TestDatabase,
-        registry: &ProviderAccountRegistry,
-    ) -> (tempfile::TempDir, ProviderAccounts) {
+    fn accounts_over(registry: &ProviderAccountRegistry) -> (tempfile::TempDir, ProviderAccounts) {
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
-        let accounts = ProviderAccounts::new(
-            Arc::new(DatabaseReadPool::new(
-                database.path(),
-                PROVIDER_ACCOUNTS_STATEMENT_CAPACITY,
-            )),
-            keychain,
-            registry.observed_auth_modes(),
-            Arc::new(stand_in_descriptor_of),
-        );
+        let accounts = ProviderAccounts::new(registry, keychain);
         (keychain_folder, accounts)
     }
 
@@ -350,7 +343,7 @@ mod tests {
             .await
             .expect("the current account is marked for removal");
         let connection = Connection::open(database.path()).expect("the test opens the database");
-        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&registry);
 
         let for_create = select_current_account(&connection, &first_provider())
             .expect("the current account is read");
@@ -404,7 +397,7 @@ mod tests {
             stored.health.map(|health| health.state),
             Some(ProviderAccountHealthState::Authenticated)
         );
-        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&registry);
 
         let unregistered = ProviderAccountId::new("0".repeat(32)).expect("an account id");
         assert!(matches!(
@@ -447,7 +440,7 @@ mod tests {
         let account = register(&registry, provider).await;
         let home = account.credential_home.path();
 
-        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&registry);
         let folders = accounts
             .resolve_account_folders(account.account_id.clone())
             .await
@@ -477,7 +470,7 @@ mod tests {
         .await;
         let first = register(&registry, first_provider()).await;
         let second = register(&registry, first_provider()).await;
-        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&registry);
 
         let (first_folders, second_folders) = tokio::join!(
             accounts.resolve_account_folders(first.account_id.clone()),
@@ -510,7 +503,7 @@ mod tests {
         )
         .await;
         let account = register(&registry, second_provider()).await;
-        let (_keychain_folder, accounts) = accounts_over(&database, &registry);
+        let (_keychain_folder, accounts) = accounts_over(&registry);
         let account_id = &account.account_id;
         assert_eq!(
             accounts

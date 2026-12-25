@@ -39,10 +39,8 @@ async fn a_codex_api_key_status_read_runs_apart_from_the_account_home() {
             records_folder,
         })
     });
-    let folders = ProviderAccountFolders {
-        configuration_folder: account_home.clone(),
-        credential_store_folder: account_home.clone(),
-    };
+    let folders = ProviderAccountFolders::existing(&account_home, &account_home)
+        .expect("the account's folders are identified");
 
     let read = legs
         .read_token_status(

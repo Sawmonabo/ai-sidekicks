@@ -465,12 +465,8 @@ impl MethodInputs {
         let (keychain_folder, _, keychain) = test_keychain(KeychainService::ProviderTokens);
         let provider_tokens = Arc::new(CountingKeychain::new(keychain));
         let keychain: Arc<dyn SecretKeychain> = Arc::clone(&provider_tokens) as _;
-        let account_reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
-            Arc::clone(&reads),
-            Arc::clone(&keychain),
-            accounts.observed_auth_modes(),
-            Arc::new(stand_in_descriptor_of),
-        ));
+        let account_reader: Arc<dyn ProviderAccountReader> =
+            Arc::new(ProviderAccounts::new(&accounts, Arc::clone(&keychain)));
         let token_custody = Arc::new(ProviderTokenCustody::new(
             Arc::clone(&accounts),
             keychain,

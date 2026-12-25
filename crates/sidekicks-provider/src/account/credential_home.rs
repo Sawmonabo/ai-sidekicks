@@ -21,8 +21,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    HeldFolder, PathRules, check_mount_path, create_missing_private_folders,
-    create_new_private_folder, entry_identity, make_folder_link, real_path, remove_tree, wsl,
+    HeldFolder, PathRules, check_mount_path, create_missing_private_folders, entry_identity,
+    make_folder_link, real_path, remove_tree, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -31,6 +31,8 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
+pub use self::identity::CredentialHomeIdentity;
+use self::identity::HomePresence;
 use self::marks::{MarkedHome, clear_minted_mark};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
@@ -45,7 +47,9 @@ use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
 
+mod identity;
 pub mod marks;
+mod provision;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_legs;
 
@@ -61,7 +65,7 @@ pub const ACCOUNT_SIGN_OUT_BOUND: Duration = Duration::from_secs(30);
 /// One account's credential home, always the folder minted for it under the daemon's data folder,
 /// an absolute path. Its `Debug` names no path, so a log line that prints it carries none.
 #[derive(Clone, PartialEq, Eq)]
-pub struct CredentialHome(PathBuf);
+pub struct CredentialHome(PathBuf, pub(super) Option<CredentialHomeIdentity>);
 
 /// Whether a registered account's home is there to run in: missing, present but holding no
 /// sign-in its last observation found, or present and signed in when last observed. Read from the
@@ -153,14 +157,22 @@ impl CredentialHome {
     }
 
     /// The home a registered account's row names.
-    pub(super) fn from_stored(path: String) -> Self {
-        Self(PathBuf::from(path))
+    pub(super) fn from_stored(path: PathBuf, identity: Option<CredentialHomeIdentity>) -> Self {
+        Self(path, identity)
+    }
+
+    /// Bind a test's existing account folders to the same identity as a newly created home.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn existing(path: PathBuf, descriptor: Option<&ProviderDescriptor>) -> io::Result<Self> {
+        let mut home = Self(path, None);
+        home.1 = Some(home.furnished(descriptor)?);
+        Ok(home)
     }
 
     /// A home at `path`, for a driver's test that runs its legs on a folder of its own.
     #[cfg(any(test, feature = "test-support"))]
     pub fn at(path: PathBuf) -> Self {
-        Self(path)
+        Self(path, None)
     }
 }
 
@@ -277,6 +289,7 @@ pub fn check_managed_home(
             if !has_folder(&store)? {
                 break;
             }
+            check_mount_path(&real_path(home)?, &real_path(&store)?)?;
         }
     }
     Ok(true)
@@ -292,6 +305,7 @@ pub(super) fn create_credential_home(
     descriptor: Option<&ProviderDescriptor>,
     account_id: &ProviderAccountId,
     provider: &ProviderId,
+    previous: Option<CredentialHomeIdentity>,
 ) -> io::Result<MarkedHome> {
     account_name(account_id)?;
     if data_folder.to_str().is_none() || !data_folder.is_absolute() {
@@ -303,43 +317,22 @@ pub(super) fn create_credential_home(
     has_folder(&homes)?;
     let root = real_path(&homes)?;
     check_mount_path(&root, &root)?;
-    let home = CredentialHome(home_path(data_folder, account_id));
-    create_new_private_folder(home.path())?;
-    let held = Arc::new(HeldFolder::open(home.path())?);
-    held.require_named_entry(home.path())?;
-    // Only the empty directory can exist before its identity is durable. No
-    // settings, memory link or credential is written without a matching mark.
-    let mut marked = match MarkedHome::begin(
+    let home = CredentialHome(home_path(data_folder, account_id), None);
+    let (mut marked, held) = MarkedHome::begin(
         data_folder,
         account_id,
         provider,
-        home.clone(),
-        Arc::clone(&held),
-    ) {
-        Ok(marked) => marked,
-        Err(error) => {
-            // Never remove anything in a directory whose mark failed. Only
-            // the original, still empty directory can be given up.
-            let cleanup = held
-                .require_named_entry(home.path())
-                .and_then(|()| fs::remove_dir(home.path()));
-            if let Err(cleanup) = cleanup {
-                tracing::warn!(
-                    error = &cleanup as &(dyn std::error::Error + 'static),
-                    "an unmarked account directory could not be released"
-                );
-            }
-            return Err(error);
-        }
-    };
-    let verify = || {
-        marked
-            .check_minted(data_folder, descriptor)?
-            .map(drop)
-            .ok_or_else(|| io::ErrorKind::NotFound.into())
-    };
-    if let Err(error) = furnish_credential_home(data_folder, descriptor, &marked.home, verify) {
-        let cleanup = remove_held_home(data_folder, &marked, descriptor, &held)
+        home,
+        previous,
+        descriptor,
+    )?;
+    let result = marked
+        .require_mint(data_folder, descriptor)
+        .and_then(|()| link_agent_memory(data_folder, descriptor, marked.home.path()))
+        .and_then(|()| marked.finish(data_folder, descriptor));
+    if let Err(error) = result {
+        let cleanup = marked
+            .retire_preparation(data_folder, descriptor, &held)
             .and_then(|()| clear_minted_mark(data_folder, &marked));
         if let Err(cleanup) = cleanup {
             tracing::warn!(
@@ -349,7 +342,6 @@ pub(super) fn create_credential_home(
         }
         return Err(error);
     }
-    marked.finish(data_folder)?;
     Ok(marked)
 }
 
@@ -390,6 +382,9 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
     legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>, S>>,
     bound: Duration,
 ) -> bool {
+    if marked.replaces().is_some() {
+        return false;
+    }
     let provider = &marked.provider;
     let root = data.to_owned();
     let record = marked.clone();
@@ -444,8 +439,15 @@ pub async fn remove_unadmitted_home<S: BuildHasher>(
     };
     let root = data.to_owned();
     let record = marked.clone();
-    match run_on_blocking_thread(move || remove_held_home(&root, &record, descriptor, &held)).await
-    {
+    let cleanup = run_on_blocking_thread(move || {
+        if record.needs_sign_out() {
+            remove_held_home(&root, &record, descriptor, &held)
+        } else {
+            record.retire_preparation(&root, descriptor, &held)
+        }
+    })
+    .await;
+    match cleanup {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(
@@ -474,7 +476,9 @@ pub async fn reset_credential_home(
     if account.has_pasted_credential() {
         token_custody.destroy_token(&account_id).await?;
     } else {
-        let folders = make_missing_credential_home(registry, &account, &hold).await?;
+        let home = make_missing_credential_home(registry, &account, &hold).await?;
+        let folders =
+            credential_home_folders(registry.provider_descriptor(&account.provider), &home);
         let legs = driver.account_legs();
         let sign_out = legs.sign_out_home(account_id.clone(), folders);
         tokio::time::timeout_at(deadline, sign_out)
@@ -547,43 +551,57 @@ pub(crate) fn prepare_guest_home(
 
 fn open_guest_home(data: &Path, account: &ProviderAccountId) -> io::Result<PathBuf> {
     account_name(account)?;
-    let home = CredentialHome(home_path(data, account));
+    let home = CredentialHome(home_path(data, account), None);
     make_missing_home(data, &home)?;
     Ok(home.0)
 }
 
-/// Makes `account`'s home again where it went missing, as its registration made it, under `_hold`,
-/// the caller's hold on that home, which it keeps until this answers: readable by its owner alone,
-/// with the memory link and the credential store folder its provider names; a home that stands is
-/// left as it is. Answers the home's folders. Fails with
-/// [`ProviderAccountRegistryError::CredentialHome`] when the home cannot be made, or a link or file
-/// stands in its place.
+/// Under an explicit change's home lock, rebuild a missing home or just its
+/// separate sign-in directory. A different occupant is always refused. A
+/// surviving configuration and its conversations stay in place.
 pub(crate) async fn make_missing_credential_home(
     registry: &ProviderAccountRegistry,
     account: &RegisteredAccount,
-    _hold: &KeyHold<'_, ProviderAccountId>,
-) -> Result<ProviderAccountFolders, ProviderAccountRegistryError> {
+    hold: &KeyHold<'_, ProviderAccountId>,
+) -> Result<CredentialHome, ProviderAccountRegistryError> {
+    if hold.key() != &account.account_id {
+        return Err(ProviderAccountRegistryError::NotFound);
+    }
     let descriptor = registry.provider_descriptor(&account.provider);
-    let data_folder = registry.data_folder().to_path_buf();
-    let home = account.credential_home.clone();
-    let account_id = account.account_id.clone();
-    run_on_blocking_thread(move || {
-        check_managed_home(&data_folder, &account_id, home.path(), descriptor)?;
-        if make_missing_home(&data_folder, &home)? {
-            let held = HeldFolder::open(home.path())?;
-            furnish_credential_home(&data_folder, descriptor, &home, || {
-                check_managed_home(&data_folder, &account_id, home.path(), descriptor)?;
-                held.require_named_entry(home.path())
-            })?;
+    let home = registry.recover_registered_home(account).await?;
+    let data = registry.data_folder().to_path_buf();
+    let id = account.account_id.clone();
+    let provider = account.provider.clone();
+    let selected = home.clone();
+    let rebuilt = run_on_blocking_thread(move || {
+        let previous = selected.identity()?;
+        match selected.presence(&data, &id, descriptor)? {
+            HomePresence::Missing => {
+                create_credential_home(&data, descriptor, &id, &provider, Some(previous)).map(Some)
+            }
+            HomePresence::ConfigurationOnly => {
+                let (mut marked, _held) =
+                    MarkedHome::begin(&data, &id, &provider, selected, Some(previous), descriptor)?;
+                marked.finish(&data, descriptor)?;
+                Ok(Some(marked))
+            }
+            HomePresence::Complete => Ok(None),
         }
-        Ok(())
+    })
+    .await?;
+    let Some(rebuilt) = rebuilt else {
+        return Ok(home);
+    };
+    let selected = registry.reconcile_minted_home(&rebuilt).await?;
+    let data = registry.data_folder().to_path_buf();
+    run_on_blocking_thread(move || {
+        if selected != rebuilt.home || !selected.verify(&data, &rebuilt.account_id, descriptor)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(selected)
     })
     .await
-    .map_err(ProviderAccountRegistryError::from)?;
-    Ok(credential_home_folders(
-        descriptor,
-        &account.credential_home,
-    ))
+    .map_err(Into::into)
 }
 
 /// Signs every account of `accounts` out in its home through the provider's own sign-out that
@@ -725,23 +743,6 @@ fn make_missing_home(data: &Path, home: &CredentialHome) -> io::Result<bool> {
     } else {
         Err(io::ErrorKind::NotADirectory.into())
     }
-}
-
-// Makes what an empty `home` holds before any sign-in: the memory link and the folder its
-// provider's `descriptor` keeps the account's sign-in in, readable by its owner alone.
-fn furnish_credential_home(
-    data_folder: &Path,
-    descriptor: Option<&ProviderDescriptor>,
-    home: &CredentialHome,
-    verify: impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
-    verify()?;
-    link_agent_memory(data_folder, descriptor, home.path())?;
-    verify()?;
-    create_missing_private_folders(
-        &credential_home_folders(descriptor, home).credential_store_folder,
-    )?;
-    verify()
 }
 
 /// Checks the managed home's memory link before its process starts. A regular file or folder

@@ -336,20 +336,24 @@ impl ScriptedDriver {
         account: ProviderAccountId,
         auth_mode: Option<ProviderAuthMode>,
     ) -> ProviderAccountFolders {
-        let home = CredentialHome::at(home_path(&self.services.data_folder, &account));
+        let path = home_path(&self.services.data_folder, &account);
+        std::fs::create_dir_all(path.join("store")).expect("the account is made");
+        let home = CredentialHome::existing(path, Some(&DESCRIPTOR))
+            .expect("the account's own folders are identified");
         let folders = credential_home_folders(Some(&DESCRIPTOR), &home);
-        std::fs::create_dir_all(&folders.credential_store_folder).expect("the account is made");
+        let identity = home.identity().expect("the new home is recorded");
         self.database
             .reader()
             .execute(
                 "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
-                       billing_mode, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 'subscription', '2026-01-01T00:00:00.000Z',
+                       credential_home_identity, billing_mode, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'subscription', '2026-01-01T00:00:00.000Z',
                        '2026-01-01T00:00:00.000Z')",
                 rusqlite::params![
                     account.as_str(),
                     DESCRIPTOR.id,
-                    home.path().to_string_lossy()
+                    home.path().to_str().expect("the folder name is text"),
+                    identity.to_stored().expect("the identity is recorded")
                 ],
             )
             .expect("the account is registered");

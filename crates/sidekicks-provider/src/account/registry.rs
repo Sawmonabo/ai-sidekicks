@@ -45,7 +45,7 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use self::record::{query_accounts, query_registered_account};
-use crate::account::credential_home::marks::{MarkedHome, clear_minted_mark};
+use crate::account::credential_home::marks::{ACCOUNT_ID_BYTES, MarkedHome, clear_minted_mark};
 use crate::account::credential_home::{
     ACCOUNT_SIGN_OUT_BOUND, CredentialHome, create_credential_home, remove_unadmitted_home,
 };
@@ -67,18 +67,16 @@ pub mod removal;
 /// account's window resets and its last window-start turn.
 pub const PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY: usize = 9;
 
-// The random bytes of a minted account id, written as hexadecimal.
-const ACCOUNT_ID_BYTES: usize = 16;
-
 // The provider's first account becomes its current one; a later one leaves the mark where it is.
 static INSERT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO provider_accounts (account_id, provider, display_label, display_label_folded,
-                                       credential_home_path, billing_mode, is_default,
+                                       credential_home_path, credential_home_identity,
+                                       billing_mode, is_default,
                                        health_state, health_observed_at, known_health_state,
                                        observed_auth_mode, created_at, updated_at)
   SELECT @account_id, @provider, @display_label, @display_label_folded, @credential_home_path,
-         @billing_mode,
+         @credential_home_identity, @billing_mode,
          NOT EXISTS (SELECT 1 FROM provider_accounts WHERE provider = @provider AND is_default = 1),
          @health_state, @health_observed_at, {KNOWN_HEALTH_STATE_SQL}, @observed_auth_mode,
          {DATABASE_NOW_SQL}, {DATABASE_NOW_SQL}"
@@ -267,11 +265,11 @@ pub struct RegisteredAccount {
 /// The registry of provider accounts, over the daemon's read connections and its one writer; it
 /// holds no write handle of its own.
 pub struct ProviderAccountRegistry {
-    reads: Arc<DatabaseReadPool>,
+    pub(super) reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     data_folder: PathBuf,
     observed_auth_modes: Arc<ObservedAuthModes>,
-    find_descriptor: ProviderDescriptorLookup,
+    pub(super) find_descriptor: ProviderDescriptorLookup,
     publisher: Option<Arc<dyn ProviderAccountNotificationPublisher>>,
 }
 
@@ -328,7 +326,7 @@ impl ProviderAccountRegistry {
         let data_folder = self.data_folder.clone();
         let descriptor = self.provider_descriptor(&provider);
         run_on_blocking_thread(move || {
-            create_credential_home(&data_folder, descriptor, &account_id, &provider)
+            create_credential_home(&data_folder, descriptor, &account_id, &provider, None)
                 .map(MintedAccount)
         })
         .await
@@ -366,6 +364,11 @@ impl ProviderAccountRegistry {
         let home_path = minted.home().path().to_str().ok_or_else(|| {
             ProviderAccountRegistryError::CredentialHome(std::io::ErrorKind::InvalidData.into())
         })?;
+        let identity = minted
+            .home()
+            .identity()
+            .and_then(|identity| identity.to_stored())
+            .map_err(ProviderAccountRegistryError::CredentialHome)?;
         let display_label = admission.display_label.as_ref().map(DisplayLabel::as_str);
         let display_label_folded = display_label.map(fold_name);
         let mut statements = vec![WriteStatement {
@@ -376,6 +379,7 @@ impl ProviderAccountRegistry {
                 nullable_text_binding("@display_label", display_label),
                 nullable_text_binding("@display_label_folded", display_label_folded.as_deref()),
                 text_binding("@credential_home_path", home_path),
+                text_binding("@credential_home_identity", &identity),
                 text_binding("@billing_mode", admission.billing_mode.into()),
                 nullable_text_binding(
                     "@health_state",
@@ -795,15 +799,6 @@ impl MintedAccount {
     pub fn home(&self) -> &CredentialHome {
         &self.0.home
     }
-}
-
-/// Check the exact registry spelling so recovery cannot delete through an alias.
-pub(super) fn is_minted_id(account: &ProviderAccountId) -> bool {
-    let id = account.as_str();
-    id.len() == ACCOUNT_ID_BYTES * 2
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 // A statement that matched no registered account, or the write's own failure.

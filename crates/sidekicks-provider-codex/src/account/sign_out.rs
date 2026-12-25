@@ -165,10 +165,9 @@ mod tests {
             Arc::new(PortRegistration::new("account home lock")),
         );
         let codex_home = scripted.service.home().codex_home.clone();
-        let named = ProviderAccountFolders {
-            configuration_folder: codex_home.clone(),
-            credential_store_folder: codex_home,
-        };
+        std::fs::create_dir_all(&codex_home).expect("the service's own account folder exists");
+        let named = ProviderAccountFolders::existing(&codex_home, &codex_home)
+            .expect("the named account's folders are identified");
 
         let answered = async {
             let request = scripted.next_request("account/logout").await;
@@ -182,10 +181,8 @@ mod tests {
         signed_out.expect("the named home's service signs out");
 
         let other = tempfile::tempdir().expect("a scratch folder is made");
-        let other_folders = ProviderAccountFolders {
-            configuration_folder: other.path().to_path_buf(),
-            credential_store_folder: other.path().to_path_buf(),
-        };
+        let other_folders = ProviderAccountFolders::existing(other.path(), other.path())
+            .expect("the other account's folders are identified");
         let other_account = ProviderAccountId::new("account-2".to_owned()).expect("a valid id");
         legs.sign_out_home(other_account, other_folders)
             .await
@@ -233,15 +230,11 @@ mod tests {
         let legs = CodexHelperModeLegs::new(&helper_mode_services_over(&services));
         let home_of = |name: &str| {
             let home = root.path().join(name);
-            ProviderAccountFolders {
-                configuration_folder: home.clone(),
-                credential_store_folder: home,
-            }
+            std::fs::create_dir_all(&home).expect("the account's home is made");
+            ProviderAccountFolders::existing(&home, &home)
+                .expect("the account's folders are identified")
         };
         let (named, refusing) = (home_of("one"), home_of("two"));
-        tokio::fs::create_dir_all(&refusing.configuration_folder)
-            .await
-            .expect("the refusing home is made");
         tokio::fs::write(refusing.configuration_folder.join("refuse"), "")
             .await
             .expect("the refusal is planted");

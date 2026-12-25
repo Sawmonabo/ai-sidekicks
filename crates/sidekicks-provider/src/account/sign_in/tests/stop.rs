@@ -111,6 +111,8 @@ async fn a_stop_cancels_a_new_accounts_open_flow_and_signs_out_and_removes_its_h
         .expect("the sign-in starts");
     let flow = fixture.flows.next().await.expect("the flow starts");
     assert!(flow.home.exists(), "the minted home is made");
+    let selected = CredentialHome::existing(flow.home.clone(), Some(STAND_IN_PROVIDERS[0]))
+        .expect("the opened flow holds a real account home");
 
     assert!(
         fixture.broker.stop(STOP_BOUND).await,
@@ -122,10 +124,7 @@ async fn a_stop_cancels_a_new_accounts_open_flow_and_signs_out_and_removes_its_h
         fixture.sign_outs.signed_out(),
         [(
             flow.account_id.clone(),
-            credential_home_folders(
-                Some(STAND_IN_PROVIDERS[0]),
-                &CredentialHome::at(flow.home.clone()),
-            ),
+            credential_home_folders(Some(STAND_IN_PROVIDERS[0]), &selected,),
         )],
         "the home is signed out in its own folders"
     );

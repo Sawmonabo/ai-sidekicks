@@ -529,12 +529,8 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         Arc::clone(&reads),
         Arc::clone(&log.writer),
     ));
-    let account_reader: Arc<dyn ProviderAccountReader> = Arc::new(ProviderAccounts::new(
-        Arc::clone(&reads),
-        Arc::new(NoTokens),
-        accounts.observed_auth_modes(),
-        Arc::new(stand_in_descriptor_of),
-    ));
+    let account_reader: Arc<dyn ProviderAccountReader> =
+        Arc::new(ProviderAccounts::new(&accounts, Arc::new(NoTokens)));
     let clock: Arc<dyn WallClock> = Arc::new(TestWallClock::default());
     // No provider here has a limits read, so a switch's read of a sign-in fails.
     let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {

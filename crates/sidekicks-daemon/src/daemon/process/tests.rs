@@ -31,7 +31,7 @@ use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::{
     CAN_BIND_A_SOCKET_LISTENER, CredentialStore, DaemonRunFolder, LeftoverSweep, SocketPathRefused,
     askpass_socket_path, check_socket_path, create_missing_private_folders, pin_running_process,
-    process_identity, replace_file_atomically,
+    process_identity, replace_file_atomically, short_socket_folder,
 };
 use sidekicks_provider::account::credential_home::HomesSignOut;
 use sidekicks_provider::driver::ProviderRegistration;
@@ -147,7 +147,7 @@ fn crash_monitor_stand_in() {
 
 impl TestHome {
     fn new() -> Self {
-        let home = tempfile::tempdir().expect("a temporary home");
+        let home = short_socket_folder().expect("a home with room for account sockets");
         let run_folder_path = home.path().join("run");
         Self::with_run_folder(home, run_folder_path)
     }

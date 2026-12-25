@@ -95,9 +95,9 @@ impl ProviderAccountReader for AccountHomes {
         let folders = self
             .homes
             .get(&provider_account_id)
-            .map(|home| ProviderAccountFolders {
-                configuration_folder: home.clone(),
-                credential_store_folder: home.clone(),
+            .map(|home| {
+                ProviderAccountFolders::existing(home, home)
+                    .expect("the scripted account uses its own folder")
             })
             .ok_or(AccountFoldersError::NotFound);
         async move { folders }.boxed()

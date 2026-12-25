@@ -175,18 +175,28 @@ impl ProviderTokenCustody {
             return Err(TokenCustodyError::NotTokenAccount);
         }
         let status_legs = self.status_legs(&account.provider)?;
-        let folders = make_missing_credential_home(&self.registry, &account, hold).await?;
+        let home = make_missing_credential_home(&self.registry, &account, hold).await?;
+        let descriptor = self.registry.provider_descriptor(&account.provider);
+        let folders = credential_home_folders(descriptor, &home);
         let (health, observed_auth_mode) =
             read_token_status(status_legs, &account.account_id, &folders, token).await?;
         let account_id = &account.account_id;
         let previous = read_sealed_token(self.keychain.as_ref(), account_id)
             .await
             .map_err(TokenCustodyError::Sealing)?;
+        folders
+            .verify()
+            .await
+            .map_err(ProviderAccountRegistryError::from)?;
         let committed = async {
             self.keychain
                 .write_verified(account_id.as_str(), token)
                 .await
                 .map_err(TokenCustodyError::Sealing)?;
+            folders
+                .verify()
+                .await
+                .map_err(ProviderAccountRegistryError::from)?;
             self.registry
                 .record_token_replacement(account_id, &health, observed_auth_mode)
                 .await

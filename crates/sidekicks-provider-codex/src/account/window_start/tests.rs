@@ -152,10 +152,9 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
         Arc::new(PortRegistration::new("account home lock")),
     );
     let account_home = root.join("account");
-    let folders = ProviderAccountFolders {
-        configuration_folder: account_home.clone(),
-        credential_store_folder: account_home.clone(),
-    };
+    std::fs::create_dir_all(&account_home).expect("the account's folder exists");
+    let folders = ProviderAccountFolders::existing(&account_home, &account_home)
+        .expect("the account's folders are identified");
 
     let exported_turn = async {
         let written = root.join("record-written");

@@ -82,6 +82,12 @@ async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
     fs::write(home.join("settings.json"), b"{}").expect("the settings are kept");
     fs::write(home.join("agent-memory/notes.md"), b"learned").expect("a memory is kept");
     let folders = ProviderAccountFolders {
+        identity: Some(
+            account
+                .credential_home
+                .identity()
+                .expect("registered identity"),
+        ),
         configuration_folder: home.to_owned(),
         credential_store_folder: home.join("store"),
     };
@@ -172,6 +178,7 @@ fn a_home_s_agent_memory_resolves_to_the_all_projects_folder() {
         Some(STAND_IN_PROVIDERS[0]),
         &account_id,
         &first_provider(),
+        None,
     )
     .expect("the home is made")
     .home;
@@ -228,8 +235,14 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         .await
         .expect("an account is minted");
     let gone = ProviderAccountId::new("f".repeat(32)).expect("a test account id");
-    mark_removed(data_folder.path(), &gone, &first_provider())
-        .expect("a home with no folder is marked");
+    mark_removed(
+        data_folder.path(),
+        &gone,
+        &first_provider(),
+        Some(STAND_IN_PROVIDERS[0]),
+        super::CredentialHome::at(super::home_path(data_folder.path(), &gone)),
+    )
+    .expect("a home with no folder is marked");
     writer
         .write(vec![WriteStatement {
             sql: Cow::Borrowed(

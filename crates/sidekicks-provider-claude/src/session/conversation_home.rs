@@ -10,10 +10,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::account::credential_home::marks::removed_provider;
-use sidekicks_provider::account::credential_home::{
-    check_managed_home, home_account, home_path, prepare_setup_home,
-};
+use sidekicks_provider::account::credential_home::marks::removed_home;
+use sidekicks_provider::account::credential_home::{home_account, home_path, prepare_setup_home};
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -99,16 +97,16 @@ impl ClaudeSpawnSources {
         }
         let folders = credential_home_folders(Some(&DESCRIPTOR), &record.credential_home);
         let data = self.data_folder.clone();
-        run_on_blocking_thread(move || {
-            check_managed_home(
-                &data,
-                &record.account_id,
-                record.credential_home.path(),
-                Some(&DESCRIPTOR),
-            )
+        if !run_on_blocking_thread(move || {
+            record
+                .credential_home
+                .verify(&data, &record.account_id, Some(&DESCRIPTOR))
         })
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        {
+            return Err(AccountFoldersError::CredentialHomeUnavailable.into());
+        }
         Ok(Some(folders))
     }
 
@@ -128,10 +126,10 @@ impl ClaudeSpawnSources {
             account
         };
         if self.registered_folders(&account).await?.is_none() {
-            let removed = removed_provider(&self.data_folder, &account)
+            let removed = removed_home(&self.data_folder, &account, &DESCRIPTOR)
                 .await
                 .map_err(internal)?;
-            if removed != Some(DESCRIPTOR.provider_id()) {
+            if removed.is_none() {
                 return Err(AccountFoldersError::NotFound.into());
             }
             check_local_home(&self.data_folder, &home_path(&self.data_folder, &account))

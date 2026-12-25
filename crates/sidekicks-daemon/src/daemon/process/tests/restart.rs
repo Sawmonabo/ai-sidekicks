@@ -6,17 +6,19 @@ use serde_json::json;
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint};
 use sidekicks_contracts::daemon::lifecycle::DaemonRestart;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_platforms::{create_missing_private_folders, short_socket_folder};
+use sidekicks_platforms::create_missing_private_folders;
+use sidekicks_provider::account::credential_home::{CredentialHomeIdentity, home_path};
 use sidekicks_provider::runtime_binding::store::{
     RUNTIME_BINDING_STORE_STATEMENT_CAPACITY, RuntimeBindingStore, mint_runtime_binding_id,
 };
-use sidekicks_provider::runtime_binding::test_store::{bind_resumable, test_provider_account_id};
+use sidekicks_provider::runtime_binding::test_store::resumable_binding_input;
 use sidekicks_provider_codex::{
     CodexServiceStandIn, RESUMED_TURN_NAME, serve_as_codex_service_stand_in, stand_in_codex_service,
 };
@@ -50,7 +52,7 @@ pub(super) struct SeededCodexRun {
     session_id: SessionId,
     pub(super) run_id: RunId,
     account_home: PathBuf,
-    _folders: [TempDir; 2],
+    _repository: TempDir,
 }
 
 // The Codex service the daemons in these tests launch: this test binary, run through the
@@ -72,6 +74,11 @@ pub(super) fn stand_in_test() -> String {
     )
 }
 
+// A registry account uses the same id in its home, row, event and resumable binding.
+fn seeded_account_id() -> ProviderAccountId {
+    ProviderAccountId::new("01".repeat(16)).expect("a minted account spelling")
+}
+
 impl SeededCodexRun {
     // Seeds the run in `home`'s store, made with the daemon's schema.
     pub(super) async fn seed(home: &TestHome) -> Self {
@@ -80,10 +87,8 @@ impl SeededCodexRun {
         let database_path = data_folder.join(DAEMON_DATABASE_FILE_NAME);
         let schema = schema_parts().into_schema();
         let connection = open_database(&database_path, &schema).expect("the store opens");
-        // Its own short folder, since the services on it listen on sockets inside it.
-        let account_folder = short_socket_folder().expect("the account's folder is made");
-        let account_home = account_folder.path().join("account");
-        std::fs::create_dir(&account_home).expect("the account's home is made");
+        let account_home = home_path(&data_folder, &seeded_account_id());
+        create_missing_private_folders(&account_home).expect("the account's home is made");
         let repository = tempfile::tempdir().expect("the repository's folder is made");
         // Through the runner, which drops a caller's `GIT_DIR`, so the init stays in this folder.
         git_in(&test_git_runner(), repository.path(), &["init", "--quiet"]).await;
@@ -115,18 +120,21 @@ impl SeededCodexRun {
             )),
             Arc::clone(&writer),
         );
-        bind_resumable(
-            &bindings,
+        let mut binding = resumable_binding_input(
             run_id,
             ProviderId::new("codex".to_owned()).expect("a provider id"),
-        )
-        .await;
+        );
+        binding.spawn_config.provider_account_id = seeded_account_id();
+        bindings
+            .create(binding)
+            .await
+            .expect("the run's binding is recorded");
         writer.close(None).await.expect("the writer closes");
         Self {
             session_id,
             run_id,
             account_home,
-            _folders: [account_folder, repository],
+            _repository: repository,
         }
     }
 
@@ -167,12 +175,15 @@ pub(super) fn seed_rows(
     connection
         .execute(
             "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
-               billing_mode, is_default, created_at, updated_at)
-             VALUES (?1, 'codex', ?2, 'unknown', 1, ?3, ?3)",
+               credential_home_identity, billing_mode, is_default, created_at, updated_at)
+             VALUES (?1, 'codex', ?2, ?4, 'unknown', 1, ?3, ?3)",
             params![
-                test_provider_account_id().as_str(),
+                seeded_account_id().as_str(),
                 account_home.to_str().expect("the home's path is text"),
                 now.as_str(),
+                CredentialHomeIdentity::read(account_home, account_home)
+                    .and_then(CredentialHomeIdentity::to_stored)
+                    .expect("the seeded account has a real home"),
             ],
         )
         .expect("the account is stored");
@@ -216,7 +227,7 @@ pub(super) fn seed_rows(
                 "binding": {
                     "providerName": "codex",
                     "modelId": "gpt-5",
-                    "providerAccountId": test_provider_account_id().as_str(),
+                    "providerAccountId": seeded_account_id().as_str(),
                     "effort": null,
                 },
                 "ancestry": [],
@@ -438,7 +449,7 @@ async fn a_run_the_recovery_pass_ends_has_its_binding_cursors_dropped_at_the_nex
             mint_runtime_binding_id(),
             seeded.run_id,
             ProviderId::new("codex".to_owned()).expect("a provider id"),
-            test_provider_account_id(),
+            seeded_account_id(),
         )
         .await;
     let is_resumed_cursor_open = resumed_binding

@@ -464,6 +464,8 @@ pub struct ProviderAccountFolders {
     pub configuration_folder: PathBuf,
     /// The account's credential store.
     pub credential_store_folder: PathBuf,
+    /// Directory identities recorded at creation, absent for an unverified path.
+    pub identity: Option<crate::account::credential_home::CredentialHomeIdentity>,
 }
 
 /// Resolves where a session's provider process runs. The daemon registers it on

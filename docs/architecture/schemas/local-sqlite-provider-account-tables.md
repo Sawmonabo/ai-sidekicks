@@ -14,6 +14,12 @@ CREATE TABLE provider_accounts (
   display_label         TEXT,  -- the name the person typed, present only on an account added from a pasted token or API key, where it is required; NULL on every other account, which its provider-reported identity names (Spec-025 §The account registry). Treated as personal data. Unique per provider by its fold, by the index below, and renamed only where one is carried
   display_label_folded  TEXT,  -- the full Unicode case fold of `display_label`, written by the store with the contracts' name fold (`crates/sidekicks-contracts/src/name_fold.rs`) on every insert and rename, the fold whose TypeScript twin, `foldName` in `crates/sidekicks-contracts/js/src/name-fold.ts`, the screen's own check calls, both held to one case table, so the table and the screen never disagree on whether two names match; NULL exactly where `display_label` is. A stored fold rather than SQLite's `NOCASE`, which folds only ASCII, for the reason [Agent Definition Tables](local-sqlite-agent-definition-tables.md) gives for `name_folded`
   credential_home_path  TEXT NOT NULL,  -- absolute path to this account's isolated credential home; the daemon constructs the spawn environment from it and never inherits ambient provider credentials (I-023-4)
+  -- Directory identities for the managed home and any separate credential store.
+  -- A missing identity authorizes no access. The record contains no credentials.
+  credential_home_identity TEXT CHECK(credential_home_identity IS NULL
+                                      OR json_valid(credential_home_identity)),
+  -- Distributions with local configuration copies, in order of first use.
+  distribution_homes    TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(distribution_homes)),
   credential_generation INTEGER NOT NULL DEFAULT 1
                         CHECK(credential_generation >= 1),  -- monotonic, starts at 1; bumped at every credential-home lifecycle transition (I-023-2). The CHECK makes the floor enforced rather than asserted: a zero or negative generation sorts BEFORE a freshly registered account, so a reading stamped with one would read as newer than the account it describes and invert the staleness comparison the stamp exists for. A fractional generation never reaches the column: a `STRICT` INTEGER column stores `2.0` and `'3'` as integers and refuses `1.5`, so a monotonic counter cannot become divisible.
   billing_mode          TEXT NOT NULL

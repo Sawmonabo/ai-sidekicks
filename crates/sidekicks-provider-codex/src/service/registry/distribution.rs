@@ -9,7 +9,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::credential_home::home_path;
-use sidekicks_provider::account::credential_home::marks::removed_provider;
+use sidekicks_provider::account::credential_home::marks::removed_home;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::{GuestHome, account_guest};
 
@@ -103,7 +103,7 @@ impl CodexServiceRegistry {
         account: &ProviderAccountId,
         home: CodexConversationHome,
     ) -> Result<HeldServiceOnHome, DriverError> {
-        let removed = removed_provider(self.data_folder(), account)
+        let removed = removed_home(self.data_folder(), account, &crate::DESCRIPTOR)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
         let guest = self
@@ -112,12 +112,15 @@ impl CodexServiceRegistry {
                 (removed.is_none() && home == CodexConversationHome::Account).then_some(account),
             )
             .await?;
-        if let Some(provider) = removed {
-            if provider != crate::DESCRIPTOR.provider_id() {
-                return Err(DriverError::Internal(
-                    "the removed account belongs to another provider".into(),
-                ));
-            }
+        if let Some(original) = removed {
+            let folders = sidekicks_provider::account::resolver::credential_home_folders(
+                Some(&crate::DESCRIPTOR),
+                &original,
+            );
+            folders
+                .verify()
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
             let data = guest.as_ref().map_or_else(
                 || self.data_folder().to_owned(),
                 |guest| guest.host_path(&guest.data),

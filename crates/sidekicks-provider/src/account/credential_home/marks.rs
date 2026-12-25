@@ -19,9 +19,13 @@ use sidekicks_platforms::{
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 
-use super::{CredentialHome, check_managed_home, has_folder, home_path};
-use crate::account::registry::is_minted_id;
+use super::identity::HomePresence;
+use super::provision::StagedFolder;
+use super::{CredentialHome, CredentialHomeIdentity, check_managed_home, has_folder, home_path};
 use crate::driver::ProviderDescriptor;
+
+/// The random bytes of a minted account id, written as hexadecimal.
+pub(in crate::account) const ACCOUNT_ID_BYTES: usize = 16;
 
 /// The folder of minted marks under the data folder, one file per minted account.
 pub const MINTED_MARKS_FOLDER_NAME: &str = "minted-accounts";
@@ -35,15 +39,18 @@ pub const REMOVED_MARKS_FOLDER_NAME: &str = "removed-accounts";
 struct Record {
     account: ProviderAccountId,
     provider: ProviderId,
+    previous: Option<CredentialHomeIdentity>,
     state: State,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum State {
     // Only the service has used this folder. Cleanup cannot launch the provider.
+    Publishing(StagedFolder),
     Preparing(DirectoryIdentity),
-    Minted(DirectoryIdentity),
-    Removed(Option<DirectoryIdentity>),
+    Installing(StagedFolder),
+    Minted(CredentialHomeIdentity),
+    Removed(Option<CredentialHomeIdentity>),
 }
 
 /// A marked account and the folder the mark names. During a new sign-in the
@@ -56,8 +63,19 @@ pub struct MarkedHome {
     pub provider: ProviderId,
     /// The account's location in the service data folder.
     pub home: CredentialHome,
+    previous: Option<CredentialHomeIdentity>,
     state: State,
     held: Option<Arc<HeldFolder>>,
+}
+
+impl State {
+    fn identity(self) -> Option<CredentialHomeIdentity> {
+        match self {
+            Self::Publishing(_) | Self::Preparing(_) | Self::Installing(_) => None,
+            Self::Minted(identity) => Some(identity),
+            Self::Removed(identity) => identity,
+        }
+    }
 }
 
 impl Record {
@@ -87,48 +105,153 @@ impl std::fmt::Debug for MarkedHome {
 }
 
 impl MarkedHome {
-    /// Record a newly created, empty directory before populating it.
+    /// Record a new configuration before giving it its final name. When only
+    /// the store is missing, the registered configuration stays in place.
     pub(super) fn begin(
         data: &Path,
         account: &ProviderAccountId,
         provider: &ProviderId,
-        home: CredentialHome,
-        held: Arc<HeldFolder>,
-    ) -> io::Result<Self> {
-        let state = State::Preparing(DirectoryIdentity::read(home.path())?);
-        let marked = Self {
+        mut home: CredentialHome,
+        previous: Option<CredentialHomeIdentity>,
+        descriptor: Option<&ProviderDescriptor>,
+    ) -> io::Result<(Self, Arc<HeldFolder>)> {
+        let (state, held) = match home.1.take() {
+            Some(original) if Some(original) == previous => (
+                State::Preparing(original.home),
+                HeldFolder::open(home.path())?,
+            ),
+            Some(_) => return Err(io::ErrorKind::InvalidData.into()),
+            None => {
+                let (stage, held) = StagedFolder::create(home.path())?;
+                (State::Publishing(stage), held)
+            }
+        };
+        let held = Arc::new(held);
+        let mut marked = Self {
             account_id: account.clone(),
             provider: provider.clone(),
             home,
+            previous,
             state,
-            held: Some(held),
+            held: Some(Arc::clone(&held)),
         };
-        write_mark(data, &marked, None)?;
-        Ok(marked)
+        if let Err(error) = write_mark(data, &marked, None, descriptor) {
+            if let State::Publishing(stage) = state
+                && let Err(cleanup) = stage.retire(marked.home.path())
+            {
+                tracing::warn!(
+                    error = &cleanup as &(dyn std::error::Error + 'static),
+                    "an unmarked account directory could not be released"
+                );
+            }
+            return Err(error);
+        }
+        if let State::Publishing(stage) = state {
+            marked.require_mint(data, descriptor)?;
+            stage.publish(marked.home.path(), &held)?;
+            marked.state = State::Preparing(stage.entry);
+            write_mark(data, &marked, Some(state), descriptor)?;
+        }
+        Ok((marked, held))
     }
 
-    /// Publish that the provider may use this home. A failed transition cannot
-    /// turn another account's or a replacement folder's mark into this one.
-    pub(super) fn finish(&mut self, data: &Path) -> io::Result<()> {
-        let previous = self.state;
-        let State::Preparing(identity) = previous else {
+    /// Bind a distinct store to its own identity before publishing its name.
+    /// Only a completed pair may be handed to a provider.
+    pub(super) fn finish(
+        &mut self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+    ) -> io::Result<()> {
+        let State::Preparing(root) = self.state else {
             return Err(io::ErrorKind::InvalidData.into());
         };
+        self.require_mint(data, descriptor)?;
+        let identity = if let Some(target) = self.home.separate_store(descriptor) {
+            let (stage, held) = StagedFolder::create(&target)?;
+            if stage.parent != root {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let previous = self.state;
+            self.state = State::Installing(stage);
+            write_mark(data, self, Some(previous), descriptor)?;
+            self.require_mint(data, descriptor)?;
+            stage.publish(&target, &held)?;
+            self.require_mint(data, descriptor)?;
+            CredentialHomeIdentity {
+                home: root,
+                store: Some(stage.entry),
+            }
+        } else {
+            self.home.furnished(descriptor)?
+        };
+        if identity.home != root {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let previous = self.state;
+        self.home.1 = Some(identity);
         self.state = State::Minted(identity);
-        write_mark(data, self, Some(previous))
+        write_mark(data, self, Some(previous), descriptor)
+    }
+
+    fn store(&self, descriptor: Option<&ProviderDescriptor>) -> io::Result<std::path::PathBuf> {
+        self.home
+            .separate_store(descriptor)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    /// A pending store repair owns only its new store. Never remove the retained
+    /// configuration folder, its conversations or the previous sign-in's settings.
+    pub(in crate::account) fn retire_preparation(
+        &self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+        held: &HeldFolder,
+    ) -> io::Result<()> {
+        self.require_mint(data, descriptor)?;
+        let root = match self.state {
+            State::Publishing(stage) => return stage.retire(self.home.path()),
+            State::Preparing(root) => root,
+            State::Installing(stage) => {
+                stage.retire(&self.store(descriptor)?)?;
+                stage.parent
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        if self.previous.is_some_and(|previous| previous.home == root) {
+            return Ok(());
+        }
+        super::remove_held_home(data, self, descriptor, held)
+    }
+
+    /// A live setup requires the original folder at every effect.
+    pub(super) fn require_mint(
+        &self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+    ) -> io::Result<()> {
+        self.check_minted(data, descriptor)?
+            .map(drop)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     fn record(&self) -> Record {
         Record {
             account: self.account_id.clone(),
             provider: self.provider.clone(),
+            previous: self.previous,
             state: self.state,
         }
     }
 
+    /// An explicit account change may rebuild an absent home. Only that same
+    /// registration may take the new identity if the write was interrupted.
+    pub fn replaces(&self) -> Option<CredentialHomeIdentity> {
+        self.previous
+    }
+
     /// Whether a provider could have run in this folder.
     pub(in crate::account) fn needs_sign_out(&self) -> bool {
-        !matches!(self.state, State::Preparing(_))
+        matches!(self.state, State::Minted(_) | State::Removed(_))
     }
 
     /// Hold the selected directory, checking the original name and disk evidence.
@@ -139,15 +262,48 @@ impl MarkedHome {
         descriptor: Option<&ProviderDescriptor>,
     ) -> io::Result<Option<Arc<HeldFolder>>> {
         let path = self.home.path();
-        if !check_managed_home(data, &self.account_id, path, descriptor)? {
+        let present = check_managed_home(data, &self.account_id, path, descriptor)?;
+        if let State::Publishing(stage) = self.state {
+            return stage
+                .locate(path)?
+                .map(|selected| self.pin(&selected, stage.entry))
+                .transpose();
+        }
+        if !present {
             return Ok(None);
         }
         let expected = match self.state {
-            State::Preparing(identity)
-            | State::Minted(identity)
-            | State::Removed(Some(identity)) => identity,
-            State::Removed(None) => return Err(io::ErrorKind::InvalidData.into()),
+            State::Preparing(identity) => {
+                if let Some(store) = self.home.separate_store(descriptor)
+                    && has_folder(&store)?
+                {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                identity
+            }
+            State::Installing(stage) => {
+                let _location = stage.locate(&self.store(descriptor)?)?;
+                stage.parent
+            }
+            State::Minted(identity) | State::Removed(Some(identity)) => {
+                match self.home.presence(data, &self.account_id, descriptor)? {
+                    HomePresence::Complete => {}
+                    HomePresence::Missing => return Ok(None),
+                    HomePresence::ConfigurationOnly if matches!(self.state, State::Removed(_)) => {
+                        return Ok(None);
+                    }
+                    HomePresence::ConfigurationOnly => return Err(io::ErrorKind::NotFound.into()),
+                }
+                identity.home
+            }
+            State::Removed(None) | State::Publishing(_) => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         };
+        self.pin(path, expected).map(Some)
+    }
+
+    fn pin(&self, path: &Path, expected: DirectoryIdentity) -> io::Result<Arc<HeldFolder>> {
         let held = match &self.held {
             Some(held) => Arc::clone(held),
             None if expected.is_ambiguous() => return Err(io::ErrorKind::InvalidData.into()),
@@ -157,7 +313,7 @@ impl MarkedHome {
             return Err(io::ErrorKind::InvalidData.into());
         }
         held.require_named_entry(path)?;
-        Ok(Some(held))
+        Ok(held)
     }
 
     /// Where both records survived a stop, they must describe the same home.
@@ -176,12 +332,34 @@ impl MarkedHome {
         data: &Path,
         descriptor: Option<&ProviderDescriptor>,
     ) -> io::Result<Option<Arc<HeldFolder>>> {
+        self.require_record(data)?;
+        self.hold(data, descriptor)
+    }
+
+    /// An existing registration can reconcile the original configuration when
+    /// its store later disappeared. This cannot authorize a provider launch.
+    pub(in crate::account) fn check_recovery(
+        &self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+    ) -> io::Result<Option<Arc<HeldFolder>>> {
+        self.require_record(data)?;
+        if let State::Minted(pair) = self.state
+            && self.home.presence(data, &self.account_id, descriptor)?
+                == HomePresence::ConfigurationOnly
+        {
+            return self.pin(self.home.path(), pair.home).map(Some);
+        }
+        self.hold(data, descriptor)
+    }
+
+    fn require_record(&self, data: &Path) -> io::Result<()> {
         if has_removed_mark(data, &self.account_id)?
             || read_mark(data, MINTED_MARKS_FOLDER_NAME, &self.account_id)? != Some(self.record())
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.hold(data, descriptor)
+        Ok(())
     }
 }
 
@@ -192,44 +370,49 @@ pub fn mark_minted(
     data: &Path,
     account: &ProviderAccountId,
     provider: &ProviderId,
+    descriptor: Option<&ProviderDescriptor>,
 ) -> io::Result<()> {
-    let home = CredentialHome(home_path(data, account));
+    let mut home = CredentialHome(home_path(data, account), None);
     let held = Arc::new(HeldFolder::open(home.path())?);
-    let state = State::Minted(DirectoryIdentity::read(home.path())?);
+    let identity = home.furnished(descriptor)?;
+    home.1 = Some(identity);
     let marked = MarkedHome {
         account_id: account.clone(),
         provider: provider.clone(),
         home,
-        state,
+        previous: None,
+        state: State::Minted(identity),
         held: Some(held),
     };
-    write_mark(data, &marked, None)
+    write_mark(data, &marked, None, descriptor)
 }
 
-/// Mark a removed account before its row goes. An already missing home is
-/// recorded as such. A later directory at that name cannot inherit the mark.
+/// Mark a removed account before its row goes. Preserve the registered identity
+/// even if the folder or store disappeared. A later occupant cannot inherit it.
 pub fn mark_removed(
     data: &Path,
     account: &ProviderAccountId,
     provider: &ProviderId,
+    descriptor: Option<&ProviderDescriptor>,
+    home: CredentialHome,
 ) -> io::Result<()> {
-    let home = CredentialHome(home_path(data, account));
-    let present = check_managed_home(data, account, home.path(), None)?;
+    let present = home.presence(data, account, descriptor)? == HomePresence::Complete;
     let held = present
         .then(|| HeldFolder::open(home.path()))
         .transpose()?
         .map(Arc::new);
-    let identity = present
-        .then(|| DirectoryIdentity::read(home.path()))
-        .transpose()?;
+    // Keep the registered identity through a disappearance and all removal
+    // retries. A new occupant can never inherit the removed account.
+    let identity = home.1;
     let marked = MarkedHome {
         account_id: account.clone(),
         provider: provider.clone(),
         home,
+        previous: None,
         state: State::Removed(identity),
         held,
     };
-    write_mark(data, &marked, None)?;
+    write_mark(data, &marked, None, descriptor)?;
     // An interrupted admission can leave its original minted record. Only
     // the same provider's removal of the same directory supersedes it.
     if let Some(record) = read_mark(data, MINTED_MARKS_FOLDER_NAME, account)? {
@@ -269,6 +452,18 @@ pub fn has_removed_mark(data_folder: &Path, account: &ProviderAccountId) -> io::
     ))
 }
 
+/// A reservation may arrive after an interrupted recreation, before a restart.
+pub(in crate::account) fn pending_mint(
+    data: &Path,
+    account: &ProviderAccountId,
+) -> io::Result<Option<MarkedHome>> {
+    if !is_minted_id(account) {
+        return Ok(None);
+    }
+    read_mark(data, MINTED_MARKS_FOLDER_NAME, account)
+        .map(|record| record.map(|record| marked_home(data, record)))
+}
+
 /// Read the minted homes under `data_folder`. Blocks on disk. A missing
 /// folder gives an empty list. Unreadable records fail the inventory.
 pub fn read_minted_homes(data_folder: &Path) -> io::Result<Vec<MarkedHome>> {
@@ -281,12 +476,13 @@ pub fn read_removed_homes(data_folder: &Path) -> io::Result<Vec<MarkedHome>> {
     read_marks(REMOVED_MARKS_FOLDER_NAME, data_folder)
 }
 
-/// The provider of a removed account, if marked. A purge may open its kept conversation
-/// folder without admitting the account again. Fails if the mark cannot be read.
-pub async fn removed_provider(
+/// Select the retained home of a removed account for this provider. Never
+/// authorize a new directory under the name of a missing or redirected one.
+pub async fn removed_home(
     data_folder: &Path,
     account_id: &ProviderAccountId,
-) -> io::Result<Option<ProviderId>> {
+    descriptor: &'static ProviderDescriptor,
+) -> io::Result<Option<CredentialHome>> {
     if !is_minted_id(account_id) {
         return Ok(None);
     }
@@ -300,10 +496,23 @@ pub async fn removed_provider(
             return Ok(None);
         };
         let marked = marked_home(&data, record);
-        let _held = marked.hold(&data, None)?;
-        Ok(Some(marked.provider))
+        if marked.provider != descriptor.provider_id()
+            || marked.hold(&data, Some(descriptor))?.is_none()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(marked.home))
     })
     .await?
+}
+
+/// Check the exact registry spelling so recovery cannot delete through an alias.
+pub(in crate::account) fn is_minted_id(account: &ProviderAccountId) -> bool {
+    let id = account.as_str();
+    id.len() == ACCOUNT_ID_BYTES * 2
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 // A mark can authorize a later removal. Reject aliases even for a typed, opaque id.
@@ -326,7 +535,12 @@ fn check_marks_folder(data: &Path, name: &str) -> io::Result<bool> {
 
 // A new mark never replaces an existing one. Only the exact provisioning
 // record may be updated, while the original home remains held and verified.
-fn write_mark(data: &Path, marked: &MarkedHome, previous: Option<State>) -> io::Result<()> {
+fn write_mark(
+    data: &Path,
+    marked: &MarkedHome,
+    previous: Option<State>,
+    descriptor: Option<&ProviderDescriptor>,
+) -> io::Result<()> {
     let account = &marked.account_id;
     let folder = if matches!(marked.state, State::Removed(_)) {
         REMOVED_MARKS_FOLDER_NAME
@@ -351,7 +565,7 @@ fn write_mark(data: &Path, marked: &MarkedHome, previous: Option<State>) -> io::
             return Err(io::ErrorKind::NotFound.into());
         }
         held.require_named_entry(&root)?;
-        if marked.hold(data, None)?.is_some() != marked.held.is_some() {
+        if marked.hold(data, descriptor)?.is_some() != marked.held.is_some() {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(())
@@ -400,7 +614,7 @@ fn read_mark(data: &Path, folder: &str, account: &ProviderAccountId) -> io::Resu
             }
             // The record has bounded ids, one identity and a state. It never holds credentials.
             let mut bytes = Vec::new();
-            (&file).take(1024).read_to_end(&mut bytes)?;
+            (&file).take(2048).read_to_end(&mut bytes)?;
             if file_facts_of(&file)? != facts || facts.size != bytes.len() as u64 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -422,9 +636,10 @@ fn read_mark(data: &Path, folder: &str, account: &ProviderAccountId) -> io::Resu
 
 fn marked_home(data: &Path, record: Record) -> MarkedHome {
     MarkedHome {
-        home: CredentialHome(home_path(data, &record.account)),
+        home: CredentialHome(home_path(data, &record.account), record.state.identity()),
         account_id: record.account,
         provider: record.provider,
+        previous: record.previous,
         state: record.state,
         held: None,
     }

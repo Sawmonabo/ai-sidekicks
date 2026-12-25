@@ -28,9 +28,9 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{returned_parsed, text_column};
 
 use super::record::ACCOUNT_ORDER_SQL;
-use super::{ProviderAccountRegistry, StoredValueRefused, is_minted_id, refusal_or_failure};
-use crate::account::credential_home::home_path;
-use crate::account::credential_home::marks::mark_removed;
+use super::{ProviderAccountRegistry, StoredValueRefused, refusal_or_failure};
+use crate::account::credential_home::marks::{is_minted_id, mark_removed};
+use crate::account::credential_home::{CredentialHome, home_path};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::observer::AccountLiveTurns;
@@ -44,8 +44,9 @@ const SELECT_ACCOUNT_REMOVAL_INTENTS_SQL: &str =
     "SELECT account_id, removal_intent, credential_home_path FROM provider_accounts
       ORDER BY account_id";
 
-const SELECT_MARKED_ACCOUNT_PROVIDER_SQL: &str =
-    "SELECT provider FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 1";
+const SELECT_MARKED_ACCOUNT_SQL: &str =
+    "SELECT provider, credential_home_path, credential_home_identity
+       FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 1";
 
 const DELETE_MARKED_ACCOUNT_SQL: &str =
     "DELETE FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 1";
@@ -177,6 +178,18 @@ impl ProviderAccountRegistry {
         if let Some(sessions) = BoundedVec::new(live_turns.sessions_with_live_turns(account_id)) {
             return Err(ProviderAccountRemovalError::SessionsRunning(sessions));
         }
+        // A previous sign-in may have published a new home before its row write
+        // completed. Recover it while the same account lock still excludes renewals.
+        let account = self.read(account_id.clone()).await?;
+        let selected = self.recover_registered_home(&account).await?;
+        let data = self.data_folder.clone();
+        let descriptor = self.provider_descriptor(&account.provider);
+        let id = account.account_id;
+        // Missing entries need no provider authority. A replaced configuration
+        // or store must be refused before hiding the row or deleting a token.
+        run_on_blocking_thread(move || selected.presence(&data, &id, descriptor).map(drop))
+            .await
+            .map_err(ProviderAccountRegistryError::from)?;
         // The mark's guard refuses a step parked since the read, which the next read then names.
         let marked = loop {
             if let Some(runs) = BoundedVec::new(self.read_waiting_workflow_runs(account_id).await?)
@@ -272,17 +285,18 @@ impl ProviderAccountRegistry {
         account_id: &ProviderAccountId,
     ) -> Result<(), ProviderAccountRegistryError> {
         let marked = account_id.clone();
-        let provider = self
+        let (provider, home) = self
             .reads
             .read(ReadLength::Short, move |connection| {
                 connection
                     .query_row(
-                        SELECT_MARKED_ACCOUNT_PROVIDER_SQL,
+                        SELECT_MARKED_ACCOUNT_SQL,
                         rusqlite::named_params! { "@account_id": marked.as_str() },
                         |row| {
-                            text_column(row, 0, |text| {
+                            let provider = text_column(row, 0, |text| {
                                 ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
-                            })
+                            })?;
+                            Ok((provider, CredentialHome::from_row(row, 1, 2)?))
                         },
                     )
                     .optional()?
@@ -290,12 +304,15 @@ impl ProviderAccountRegistry {
             })
             .await?;
         let (data_folder, marked) = (self.data_folder.clone(), account_id.clone());
-        run_on_blocking_thread(move || mark_removed(&data_folder, &marked, &provider))
-            .await
-            .map_err(|failure| match failure {
-                BlockingStepError::Step(error) => ProviderAccountRegistryError::RemovedMark(error),
-                BlockingStepError::Ended(ended) => ProviderAccountRegistryError::TaskEnded(ended),
-            })?;
+        let descriptor = self.provider_descriptor(&provider);
+        run_on_blocking_thread(move || {
+            mark_removed(&data_folder, &marked, &provider, descriptor, home)
+        })
+        .await
+        .map_err(|failure| match failure {
+            BlockingStepError::Step(error) => ProviderAccountRegistryError::RemovedMark(error),
+            BlockingStepError::Ended(ended) => ProviderAccountRegistryError::TaskEnded(ended),
+        })?;
         let account_binding =
             || StatementBindings::Named(vec![text_binding("@account_id", account_id.as_str())]);
         self.write(vec![

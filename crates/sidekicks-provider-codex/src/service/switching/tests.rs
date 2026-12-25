@@ -374,6 +374,7 @@ impl Fixture {
             &compose_access_token(WORKSPACE_LEFT),
         );
         let key_home = folder.path().join("home-of-the-key-account");
+        std::fs::create_dir(&key_home).expect("the key account has its own home");
         let scripted = start_scripted_switching_service();
         AccountHomes {
             homes: HashMap::from([

@@ -3,6 +3,7 @@
 //! undecided account goes without the time its health was observed.
 
 use std::borrow::Cow;
+use std::io;
 use std::sync::LazyLock;
 
 use rusqlite::types::Value;
@@ -18,11 +19,15 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_store::database::statement::nullable_text_binding;
+use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 
-use super::{HealthObservation, RegisteredAccount, StoredValueRefused};
+use super::{HealthObservation, ProviderAccountRegistry, RegisteredAccount, StoredValueRefused};
 use crate::account::credential_home::CredentialHome;
+use crate::account::credential_home::marks::{MarkedHome, clear_minted_mark, pending_mint};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::driver::contract::account::ObservedAccountIdentity;
 
@@ -41,7 +46,7 @@ const ACCOUNT_COLUMNS_SQL: &str = "
          observed_account_email, observed_account_plan, observed_account_org_id,
          observed_account_org_name, logged_in_at, last_refresh_observed_at,
          memory_import_outcome, memory_import_count, memory_imported_at, distribution_homes,
-         sign_in_needed_at_estimate
+         sign_in_needed_at_estimate, credential_home_identity
     FROM provider_accounts
    WHERE removal_intent = 0";
 
@@ -57,6 +62,94 @@ static SELECT_PROVIDER_ACCOUNTS_SQL: LazyLock<String> =
 
 static SELECT_ACCOUNT_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{ACCOUNT_COLUMNS_SQL} AND account_id = ?"));
+
+impl ProviderAccountRegistry {
+    /// Finish a pending replacement before another account change takes the row.
+    pub(in crate::account) async fn recover_registered_home(
+        &self,
+        account: &RegisteredAccount,
+    ) -> Result<CredentialHome, ProviderAccountRegistryError> {
+        let data = self.data_folder.clone();
+        let id = account.account_id.clone();
+        match run_on_blocking_thread(move || pending_mint(&data, &id)).await? {
+            Some(prior) => self.reconcile_minted_home(&prior).await,
+            None => Ok(account.credential_home.clone()),
+        }
+    }
+
+    /// Reconcile an interrupted registration or recreation before admitting a new
+    /// sign-in. Retire only an unfinished, positively identified preparation. A
+    /// missing replacement leaves the prior row eligible for a fresh attempt.
+    pub async fn reconcile_minted_home(
+        &self,
+        marked: &MarkedHome,
+    ) -> Result<CredentialHome, ProviderAccountRegistryError> {
+        let account = self.read(marked.account_id.clone()).await?;
+        let descriptor = self.provider_descriptor(&account.provider);
+        let data = self.data_folder.clone();
+        let selected = marked.clone();
+        let registered = account.credential_home;
+        let provider = account.provider;
+        let (home, change) = run_on_blocking_thread(move || {
+            if provider != selected.provider
+                || registered.path().as_os_str() != selected.home.path().as_os_str()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let held = selected.check_recovery(&data, descriptor)?;
+            let previous = registered.identity()?;
+            if registered == selected.home {
+                return Ok((registered, None));
+            }
+            if selected.replaces() != Some(previous) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let Some(held) = held else {
+                return Ok((registered, None));
+            };
+            if !selected.needs_sign_out() {
+                selected.retire_preparation(&data, descriptor, &held)?;
+                return Ok((registered, None));
+            }
+            let current = selected.home.identity()?.to_stored()?;
+            Ok((selected.home, Some((previous.to_stored()?, current, held))))
+        })
+        .await?;
+        if let Some((previous, current, _held)) = change {
+            let path = marked.home.path().to_str().ok_or_else(|| {
+                ProviderAccountRegistryError::CredentialHome(io::ErrorKind::InvalidData.into())
+            })?;
+            self.write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE provider_accounts SET credential_home_identity = @current
+                     WHERE account_id = @id AND provider = @provider AND removal_intent = 0
+                       AND credential_home_path = @path AND credential_home_identity = @previous",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@id", marked.account_id.as_str()),
+                    text_binding("@provider", marked.provider.as_str()),
+                    text_binding("@path", path),
+                    text_binding("@previous", &previous),
+                    text_binding("@current", &current),
+                ]),
+                expected_row_count: Some(1),
+            }])
+            .await?;
+        }
+        let data = self.data_folder.clone();
+        let marked = marked.clone();
+        run_on_blocking_thread(move || {
+            let present = marked.check_recovery(&data, descriptor)?.is_some();
+            if present && marked.needs_sign_out() && marked.home != home {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            clear_minted_mark(&data, &marked)?;
+            Ok(home)
+        })
+        .await
+        .map_err(Into::into)
+    }
+}
 
 impl ObservedAccountIdentity {
     /// The fields a provider supplied, for a write using `RECORD_IDENTITY_SQL`.
@@ -174,7 +267,7 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
         provider: text_column(row, 1, |text| {
             ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
         })?,
-        credential_home: CredentialHome::from_stored(row.get(2)?),
+        credential_home: CredentialHome::from_row(row, 2, 24)?,
         distribution_homes: text_column(row, 22, |value| serde_json::from_str(&value))?,
         credential_generation: super::credential_generation(3, row.get(3)?)?,
         billing_mode: text_column(row, 4, closed_word)?,

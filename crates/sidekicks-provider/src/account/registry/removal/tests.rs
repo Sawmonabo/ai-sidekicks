@@ -304,6 +304,9 @@ async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
         fixture.data_folder.path(),
         fixture.account_id(),
         &fixture.account.provider,
+        fixture
+            .registry
+            .provider_descriptor(&fixture.account.provider),
     )
     .expect("the stale minted mark is written");
     let home_before = snapshot(&home);

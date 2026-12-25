@@ -51,8 +51,14 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
         .mint(first_provider())
         .await
         .expect("a removed account is minted");
-    mark_removed(data_folder.path(), removed.account_id(), &first_provider())
-        .expect("the removed account carries a removed mark");
+    mark_removed(
+        data_folder.path(),
+        removed.account_id(),
+        &first_provider(),
+        Some(STAND_IN_PROVIDERS[0]),
+        removed.home().clone(),
+    )
+    .expect("the removed account carries a removed mark");
     let unmade = registry
         .mint(first_provider())
         .await
@@ -78,8 +84,13 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
         .await
         .expect("the account is admitted");
     // A stop between the row's write and the mark's clear leaves the admitted home marked.
-    mark_minted(data_folder.path(), &admitted.account_id, &first_provider())
-        .expect("the admitted account is marked");
+    mark_minted(
+        data_folder.path(),
+        &admitted.account_id,
+        &first_provider(),
+        Some(STAND_IN_PROVIDERS[0]),
+    )
+    .expect("the admitted account is marked");
     let legs = Arc::new(RecordedSignOuts::refusing([refused.account_id().clone()]));
 
     LeftoverMintedHomes::read(&registry, data_folder.path().to_path_buf())

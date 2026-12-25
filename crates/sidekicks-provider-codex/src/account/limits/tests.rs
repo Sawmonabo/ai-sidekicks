@@ -79,6 +79,7 @@ impl Fixture {
             .expect("the account is admitted");
         let scripted = start_scripted_account_service_for(account_id.clone());
         let codex_home = scripted.service.home().codex_home.clone();
+        std::fs::create_dir_all(&codex_home).expect("the scripted account folder exists");
         let other_home = OneHome(CodexServiceHome {
             codex_home: data_folder.path().join("unpinned"),
             kind: CodexHomeKind::Account(test_provider_account_id()),
@@ -98,10 +99,8 @@ impl Fixture {
             _database: database,
             scripted,
             account_id,
-            folders: ProviderAccountFolders {
-                configuration_folder: codex_home.clone(),
-                credential_store_folder: codex_home,
-            },
+            folders: ProviderAccountFolders::existing(&codex_home, &codex_home)
+                .expect("the account's folders are identified"),
             _data_folder: data_folder,
         }
     }

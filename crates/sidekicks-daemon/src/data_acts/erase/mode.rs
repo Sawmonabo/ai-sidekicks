@@ -392,6 +392,7 @@ fn describe_sweep_failures(sweep: OrphanSweepResult) -> impl Iterator<Item = Str
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -401,6 +402,7 @@ mod tests {
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_platforms::{CredentialStore, Spawner, UnendedProcess};
+    use sidekicks_provider::account::credential_home::CredentialHome;
     use sidekicks_provider::account::credential_home::marks::{mark_minted, mark_removed};
     use sidekicks_provider::command_search::ProviderCommandSearch;
     use sidekicks_provider::driver::HelperModeServices;
@@ -446,7 +448,7 @@ mod tests {
         .expect("the store opens");
         let now = WireInstant::now();
         for home in &homes {
-            tokio::fs::create_dir_all(home)
+            tokio::fs::create_dir_all(home.join("store"))
                 .await
                 .expect("the account's home is made");
             tokio::fs::write(home.join(".credentials.json"), "kept")
@@ -456,14 +458,22 @@ mod tests {
         let claude = ProviderId::new("claude".to_owned()).expect("the Claude Code provider id");
         let marked = [removed.as_str(), unfinished.as_str()]
             .map(|account| ProviderAccountId::new(account.to_owned()).expect("a test account id"));
-        mark_removed(&data, &marked[0], &claude).expect("the removed account is marked");
-        mark_minted(&data, &marked[1], &claude).expect("the unfinished sign-in is marked");
+        let descriptor = crate::provider_table::descriptor_of(claude.as_str());
+        let select = |home: &Path| {
+            CredentialHome::existing(home.to_owned(), descriptor)
+                .expect("the account's directories are identified")
+        };
+        mark_removed(&data, &marked[0], &claude, descriptor, select(&homes[2]))
+            .expect("the removed account is marked");
+        mark_minted(&data, &marked[1], &claude, descriptor)
+            .expect("the unfinished sign-in is marked");
         for (home, is_default) in homes.iter().zip([1, 0]) {
+            let identity = select(home).identity().expect("the home is selected");
             connection
                 .execute(
                     "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
-                       billing_mode, is_default, created_at, updated_at)
-                     VALUES (?1, 'claude', ?2, 'unknown', ?3, ?4, ?4)",
+                       credential_home_identity, billing_mode, is_default, created_at, updated_at)
+                     VALUES (?1, 'claude', ?2, ?5, 'unknown', ?3, ?4, ?4)",
                     params![
                         home.file_name()
                             .expect("the home has a name")
@@ -471,7 +481,8 @@ mod tests {
                             .expect("the home's name is text"),
                         home.to_str().expect("the home's path is text"),
                         is_default,
-                        now.as_str()
+                        now.as_str(),
+                        identity.to_stored().expect("the identity is recorded")
                     ],
                 )
                 .expect("the account is stored");

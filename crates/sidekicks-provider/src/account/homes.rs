@@ -22,14 +22,16 @@ use sidekicks_store::database::stored_column::text_column;
 
 use crate::account::credential_home::marks::{read_minted_homes, read_removed_homes};
 use crate::account::credential_home::{
-    ACCOUNT_HOMES_FOLDER_NAME, CredentialHome, HomeSignOut, check_managed_home, has_folder,
+    ACCOUNT_HOMES_FOLDER_NAME, CredentialHome, CredentialHomeIdentity, HomeSignOut,
+    check_managed_home, has_folder,
 };
 use crate::account::resolver::credential_home_folders;
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
 
 const ACCOUNT_HOMES_SQL: &str =
-    "SELECT account_id, provider, credential_home_path, removal_intent, distribution_homes
+    "SELECT account_id, provider, credential_home_path, removal_intent, distribution_homes,
+            credential_home_identity
        FROM provider_accounts";
 
 /// Why the account homes could not be read.
@@ -61,6 +63,7 @@ pub struct AccountHome {
     pub provider: String,
     /// The account's home folder.
     pub home: PathBuf,
+    identity: Option<CredentialHomeIdentity>,
     /// The distributions with a local copy of this registered account's configuration.
     pub distribution_homes: Vec<WslPlace>,
     /// Whether the account's removal has begun.
@@ -132,6 +135,11 @@ impl HeldAccountHome {
             return Err(io::ErrorKind::NotFound.into());
         }
         let store = &folders.credential_store_folder;
+        if let Some(expected) = folders.identity
+            && CredentialHomeIdentity::read(home, store)? != expected
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         if let Some(held) = &self.store {
             held.require_named_entry(store)?;
         } else if home != store && has_folder(store)? {
@@ -149,11 +157,26 @@ impl AccountHome {
         data: &Path,
         find_descriptor: &ProviderDescriptorLookup,
     ) -> Result<Option<&'static ProviderDescriptor>, AccountHomesReadError> {
+        let (descriptor, present) = self.selection(data, find_descriptor)?;
+        if !present {
+            return Err(AccountHomesReadError::Homes(io::ErrorKind::NotFound.into()));
+        }
+        Ok(descriptor)
+    }
+
+    // Erase also inventories a listed account whose original folder is absent.
+    fn selection(
+        &self,
+        data: &Path,
+        find_descriptor: &ProviderDescriptorLookup,
+    ) -> Result<(Option<&'static ProviderDescriptor>, bool), AccountHomesReadError> {
         let (id, provider) = self.ids()?;
         let descriptor = find_descriptor(provider.as_str());
-        check_managed_home(data, &id, &self.home, descriptor)
+        let present = self
+            .credential_home()
+            .verify(data, &id, descriptor)
             .map_err(AccountHomesReadError::Homes)?;
-        Ok(descriptor)
+        Ok((descriptor, present))
     }
 
     fn ids(&self) -> Result<(ProviderAccountId, ProviderId), AccountHomesReadError> {
@@ -179,9 +202,12 @@ impl AccountHome {
 
     // The account's folders as the account of the provider `descriptor` describes.
     fn folders_of(&self, descriptor: Option<&ProviderDescriptor>) -> ProviderAccountFolders {
-        // The home was read as text, so the round trip back to text loses nothing.
-        let home = CredentialHome::from_stored(self.home.to_string_lossy().into_owned());
-        credential_home_folders(descriptor, &home)
+        credential_home_folders(descriptor, &self.credential_home())
+    }
+
+    /// The same original directory selection as an ordinary registered account read.
+    pub fn credential_home(&self) -> CredentialHome {
+        CredentialHome::from_stored(self.home.clone(), self.identity)
     }
 
     fn unnamed(&self) -> AccountHomesReadError {
@@ -221,10 +247,12 @@ pub fn query_account_homes(
     let mut statement = connection.prepare_cached(ACCOUNT_HOMES_SQL)?;
     let homes = statement
         .query_map([], |row| {
+            let credential_home = CredentialHome::from_row(row, 2, 5)?;
             Ok(AccountHome {
                 account_id: row.get(0)?,
                 provider: row.get(1)?,
-                home: PathBuf::from(row.get::<_, String>(2)?),
+                home: credential_home.path().to_path_buf(),
+                identity: credential_home.1,
                 has_removal_begun: row.get(3)?,
                 distribution_homes: text_column(row, 4, |value| serde_json::from_str(&value))?,
             })
@@ -273,9 +301,9 @@ pub fn homes_to_erase(
     let mut homes = Vec::with_capacity(rows.len());
     let mut selected = HashSet::new();
     for home in rows {
-        let (descriptor, held) = match home.check_location(data_folder, find_descriptor) {
-            Ok(descriptor) => {
-                let held = if has_folder(&home.home)? {
+        let (descriptor, held) = match home.selection(data_folder, find_descriptor) {
+            Ok((descriptor, present)) => {
+                let held = if present {
                     Some(HeldAccountHome::select(
                         data_folder,
                         &home,
@@ -321,6 +349,7 @@ pub fn homes_to_erase(
             if !mark.needs_sign_out()
                 || winner.home.provider != mark.provider.as_str()
                 || winner.held.is_some() != held.is_some()
+                || winner.home.identity != mark.home.1
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -332,17 +361,20 @@ pub fn homes_to_erase(
         let Some(held) = held else {
             continue;
         };
+        // A checked preparation may still have only a temporary sibling.
+        // The provider cannot have started there.
+        if !mark.needs_sign_out() {
+            continue;
+        }
         let home = AccountHome {
             account_id: mark.account_id.as_str().to_owned(),
             provider: mark.provider.as_str().to_owned(),
             home: mark.home.path().to_path_buf(),
+            identity: mark.home.1,
             distribution_homes: Vec::new(),
             has_removal_begun: listing == DataEraseAccountListing::Removed,
         };
         let held = HeldAccountHome::select(data_folder, &home, descriptor, held, &mut selected)?;
-        if !mark.needs_sign_out() {
-            continue;
-        }
         named.insert(home.account_id.clone(), homes.len());
         homes.push(HomeToErase {
             descriptor,

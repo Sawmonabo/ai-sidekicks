@@ -100,11 +100,14 @@ impl Reservation {
             let read = match registry.read(self.account_id.clone()).await {
                 Ok(account) => make_missing_credential_home(registry, &account, &hold)
                     .await
-                    .map(|_folders| account),
+                    .map(|home| (account.credential_generation, home)),
                 Err(error) => Err(error),
             };
             match read {
-                Ok(account) => self.started_generation = Some(account.credential_generation),
+                Ok((generation, home)) => {
+                    self.started_generation = Some(generation);
+                    self.home = home;
+                }
                 Err(error) => {
                     self.release().await;
                     drop(hold);
