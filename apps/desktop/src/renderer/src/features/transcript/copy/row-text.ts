@@ -26,7 +26,6 @@ import { classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptRowDensity } from "../rows/renderer.js";
 import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
 import {
-  holdsToolInput,
   isShortToolOutput,
   toolResultLine,
   toolRowHeadingOf,
@@ -231,17 +230,19 @@ function readToolRowText(
   }
   const reading = toolRowHeadingOf(row);
   if (reading.patchCall && sources.patches && sources.densityOf(row.id) === "expanded") {
+    // The copy lends a large body only for this call. Keep it through the layout read.
+    const loaded =
+      reading.outputId && row.content?.status === "large"
+        ? sources.fullBodyOf(reading.outputId)
+        : undefined;
+    const result = loaded ? { ...row, content: loaded } : row;
     return sources.patches
       .measure({
-        location: {
-          sessionId: row.sessionId,
-          toolCallId: reading.patchCall,
-          rowId: row.toolResult?.id ?? row.id,
-        },
+        location: reading.patchCall,
         heading: reading,
         inRun: sources.transcriptWindow.runGroupKeyByRowId.has(row.id),
       })
-      .then((patch) => readToolResult(row, sources, reading, patch));
+      .then((patch) => readToolResult(result, sources, reading, patch));
   }
   return readToolResult(row, sources, reading);
 }
@@ -255,12 +256,12 @@ function readToolResult(
   const counts =
     patch?.counts ??
     (reading.patchCall && sources.densityOf(row.id) === "collapsed"
-      ? sources.patches?.foldedCounts.get(row.toolResult?.id ?? row.id)
+      ? sources.patches?.foldedCounts.get(reading.patchCall.rowId)
       : undefined);
   const line = toolRowHeadingText(reading, counts);
   const body = rowBodyOf(row, sources);
-  const live = reading.patchCall ? undefined : sources.reveal.publishedTextFor(row.id);
-  const stored = holdsToolInput(row) || reading.patchCall ? undefined : storedBodyOf(row.content);
+  const live = sources.reveal.publishedTextFor(row.id);
+  const stored = reading.outputId === undefined ? undefined : storedBodyOf(row.content);
   const summary =
     body === undefined || reading.failed || reading.outcome !== undefined
       ? toolResultLine(reading, live ?? stored)
@@ -271,8 +272,9 @@ function readToolResult(
     flavor: "text",
     ...(patch ? { preformatted: true } : {}),
     ...joinIntoPieces([
-      heading,
+      line,
       ...(patch?.changes.text.length ? ["\n", ...patch.changes.pieces] : []),
+      ...(result ? ["\n", result] : []),
       ...(output ? ["\n", ...output.pieces] : []),
     ]),
   });
@@ -311,9 +313,9 @@ function rowBodyOf(row: ProjectedTranscriptRow, sources: RowBodySources): RowBod
         : { from: "drawing", text: drawn.text, flavor: drawn.flavor };
     }
     case "tool-call": {
-      if (row.sessionTool || row.toolDecision || toolRowHeadingOf(row).patchCall) return undefined;
+      if (row.sessionTool || row.toolDecision) return undefined;
       const liveText = sources.reveal.publishedTextFor(row.id);
-      if (!liveText && holdsToolInput(row)) return undefined;
+      if (!liveText && toolRowHeadingOf(row).outputId === undefined) return undefined;
       const isOpen =
         isFoldableCall(row, liveText !== undefined) && sources.densityOf(row.id) === "expanded";
       return !isOpen

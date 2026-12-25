@@ -301,7 +301,7 @@ async fn a_command_ending_is_stored_with_a_summary_only_when_it_failed() {
 
     let reader = database.reader();
     let page = SessionEventReads::new(&reader, |_: &SessionId| None)
-        .read_page_hydrated(&session_id, -1)
+        .read_page_hydrated(&session_id, -1, None)
         .expect("the stored endings read");
     assert_eq!(page.events.len(), 3);
     let summary_length = SafeInt::new(SUMMARY.len() as u64);

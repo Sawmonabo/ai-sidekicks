@@ -16,17 +16,23 @@ use sidekicks_provider::driver::unified_diff::{count_unified_diff, mark_every_li
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
 use sidekicks_store::transcript::whole_patch::WholePatchFile;
 
-use crate::delivery::file_tool_writes::is_failed_notebook_edit;
+use crate::delivery::file_tool_writes::ClaudeFileTool;
 
 // A patch with the lines it adds and removes.
 type CountedPatch = (String, u64, u64);
 
 /// The patch one file-changing call's result carries, read in this order: `gitDiff`, a created
 /// file's `content`, a notebook cell's sources, then `structuredPatch`, which reads `Absent` when
-/// missing or empty and `Unreadable` when malformed. `None` for a result that names no file, or a
-/// path the wire refuses (a NUL, past the cap). `tool_use_result` is untrusted provider output.
-pub(crate) fn read_claude_patch_file(tool_use_result: &Value) -> Option<WholePatchFile> {
+/// missing or empty and `Unreadable` when malformed. Returns `None` for a staged or failed write
+/// and a missing or unrepresentable path.
+pub(crate) fn read_claude_patch_file(
+    tool: ClaudeFileTool,
+    tool_use_result: &Value,
+) -> Option<WholePatchFile> {
     let result = tool_use_result.as_object()?;
+    if tool.left_file_unchanged(result) {
+        return None;
+    }
     let path = read_non_empty_string(result, "filePath")
         .or_else(|| read_non_empty_string(result, "notebook_path"))?;
     let path = FilesystemPath::new(path.to_owned()).ok()?;
@@ -101,9 +107,6 @@ fn read_created_file(result: &Map<String, Value>) -> Option<CountedPatch> {
 // A notebook edit's one cell, from its old source to its new: an inserted cell from nothing, a
 // deleted one to nothing. A failed edit, which changed nothing, reads no patch.
 fn read_notebook_cell_edit(result: &Map<String, Value>) -> Option<CountedPatch> {
-    if is_failed_notebook_edit(result) {
-        return None;
-    }
     let old_source = || result.get("old_source")?.as_str();
     let new_source = result.get("new_source")?.as_str()?;
     let (old_source, new_source) = match result.get("edit_mode")?.as_str()? {

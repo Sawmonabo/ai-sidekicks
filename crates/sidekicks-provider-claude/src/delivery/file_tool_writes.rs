@@ -194,7 +194,7 @@ impl ClaudeFileToolWrites {
             if !self.is_open(call_id) {
                 continue;
             }
-            let tool_use_result = (!is_error)
+            let tool_use_result = (!is_error && is_lone_result)
                 .then(|| frame.tool_use_result())
                 .flatten()
                 .and_then(|result| serde_json::from_str::<Value>(result.get()).ok());
@@ -272,6 +272,17 @@ impl ClaudeFileTool {
         })
     }
 
+    /// A staged write is waiting for review. A failed notebook edit names its error even
+    /// when the tool result block does not flag the failure.
+    pub(super) fn left_file_unchanged(self, result: &Map<String, Value>) -> bool {
+        result.get("staged").and_then(Value::as_bool) == Some(true)
+            || (self == Self::NotebookEdit
+                && result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|error| !error.is_empty()))
+    }
+
     // The file the call's raw input names. The input is untrusted provider output; every other
     // member, a written file's text among them, is skipped unread.
     fn read_path(self, input: &RawValue) -> Option<PathBuf> {
@@ -283,8 +294,7 @@ impl ClaudeFileTool {
     // What the call's lone, unfailed result says it left, `None` for a shape none of these reads.
     fn read_outcome(self, result: &Map<String, Value>) -> Option<FileToolWriteOutcome> {
         let text = |member: &str| result.get(member).and_then(Value::as_str);
-        // A write held for the machine owner's review left the file unchanged.
-        if result.get("staged").and_then(Value::as_bool) == Some(true) {
+        if self.left_file_unchanged(result) {
             return Some(FileToolWriteOutcome::NotWritten);
         }
         let claimed = |text: String| FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(text));
@@ -338,10 +348,6 @@ impl ClaudeFileTool {
                 Some(claimed(result))
             }
             Self::NotebookEdit => {
-                // A failed edit leaves both files empty.
-                if is_failed_notebook_edit(result) {
-                    return Some(FileToolWriteOutcome::NotWritten);
-                }
                 // A result passed on from another process empties the updated file.
                 Some(match text("updated_file")? {
                     "" => FileToolWriteOutcome::Unread,
@@ -350,13 +356,4 @@ impl ClaudeFileTool {
             }
         }
     }
-}
-
-/// Whether a `NotebookEdit` result says the edit failed: a successful edit carries an empty
-/// `error`, a failed one names it.
-pub(crate) fn is_failed_notebook_edit(result: &Map<String, Value>) -> bool {
-    result
-        .get("error")
-        .and_then(Value::as_str)
-        .is_some_and(|error| !error.is_empty())
 }

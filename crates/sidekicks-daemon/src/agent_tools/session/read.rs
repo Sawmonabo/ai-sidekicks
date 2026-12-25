@@ -18,9 +18,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::{TranscriptBodyReadResponse, TranscriptRowContent};
-use sidekicks_contracts::transcript::operations::{
-    TranscriptReadLimit, TranscriptReadRequest, TranscriptReadResponse,
-};
+use sidekicks_contracts::transcript::operations::{TranscriptReadRequest, TranscriptReadResponse};
 use sidekicks_contracts::transcript::row::TranscriptReadRow;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_session::service::SessionService;
@@ -28,6 +26,9 @@ use sidekicks_session::transcript::window::TranscriptReadError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::SESSION_EVENTS_TABLE;
 use sidekicks_store::events::session::read::session_read_bound;
+use sidekicks_store::transcript::whole_patch::{
+    PATCH_OUTPUT_PAYLOAD_KEY, has_patch_files, named_patches,
+};
 
 use crate::agent_tools::AgentToolError;
 use crate::agent_tools::session::read::output::{LineCursor, LineCursorKey, LinePlace};
@@ -40,9 +41,6 @@ pub(crate) mod output;
 /// The most text one result carries, in UTF-8 bytes, so a read stays a small part of the calling
 /// model's context; the rest follows a page at a time.
 const READ_PAGE_MAX_BYTES: usize = 64 * 1024;
-
-/// The limit of a transcript window that holds only the row it stands around.
-const ONE_ROW: TranscriptReadLimit = TranscriptReadLimit::new(1).expect("one row is a limit");
 
 // One session being read: the directory and store it is read through, the key its line cursors
 // are drawn under, its id and the name a result uses.
@@ -94,7 +92,6 @@ struct RowParts<'row> {
     event_type: &'row str,
     payload: &'row Map<String, Value>,
     content: &'row TranscriptRowContent,
-    changed_paths: Vec<&'row str>,
 }
 
 /// `session_read` for a call `caller` makes, its line cursors drawn under `cursor_key`. Refuses,
@@ -152,14 +149,14 @@ pub(crate) async fn read_session(
     let (rows, continues_after) = if let Some(cursor) = &arguments.cursor {
         let after = reading.event_cursor(cursor.as_str())?;
         let window = reading
-            .read_window(Some(after), None, None, None, cursor.as_str())
+            .read_window(Some(after), None, None, cursor.as_str())
             .await?;
         let continues_after = window.has_more.then_some(window.next_cursor).flatten();
         (window.rows, continues_after)
     } else if let Some(around) = &arguments.around {
         let anchor = reading.event_cursor(around.as_str())?;
         let window = reading
-            .read_window(None, None, Some(anchor), None, around.as_str())
+            .read_window(None, None, Some(anchor), around.as_str())
             .await?;
         (window.rows, None)
     } else {
@@ -181,14 +178,12 @@ impl SessionReading<'_> {
             .ok_or_else(|| AgentToolError::Refused(position_unknown(text, &self.name)))
     }
 
-    // One window of the session's rows, of at most `limit` rows where it names one; a position the
-    // session does not hold is refused naming `position`, the text the model passed.
+    // A position the session does not hold is refused naming the text the model passed.
     async fn read_window(
         &self,
         after_cursor: Option<EventCursor>,
         before_cursor: Option<EventCursor>,
         around_cursor: Option<EventCursor>,
-        limit: Option<TranscriptReadLimit>,
         position: &str,
     ) -> Result<Window, AgentToolError> {
         let request = TranscriptReadRequest {
@@ -196,7 +191,7 @@ impl SessionReading<'_> {
             after_cursor,
             before_cursor,
             around_cursor,
-            limit,
+            limit: None,
         };
         let response = self
             .sessions
@@ -262,7 +257,7 @@ impl SessionReading<'_> {
         while let Some(cursor) = before.take() {
             let position = cursor.as_str().to_owned();
             let window = self
-                .read_window(None, Some(cursor), None, None, &position)
+                .read_window(None, Some(cursor), None, &position)
                 .await?;
             let mut older = window.rows;
             older.append(&mut rows);
@@ -432,7 +427,7 @@ impl SessionReading<'_> {
         if !is_tool_end {
             return Ok(None);
         }
-        let mut text = if includes(Include::Outputs) {
+        let mut text = if includes(Include::Outputs) && !is_patch_body(parts.payload) {
             match parts.content {
                 TranscriptRowContent::Available { body, .. } => {
                     format!("output {}: {}", parts.id, body.as_str())
@@ -450,7 +445,7 @@ impl SessionReading<'_> {
         };
         let mut served = None;
         if includes(Include::Changes)
-            && let Some(changed) = changed_files_text(parts)
+            && let Some(changed) = changed_files_text(event_type, parts.payload)?
         {
             if !text.is_empty() {
                 text.push('\n');
@@ -522,36 +517,26 @@ impl SessionReading<'_> {
 }
 
 fn parts_of(row: &TranscriptReadRow) -> Option<RowParts<'_>> {
-    let (id, event_type, payload, content, omitted) = match row {
+    let (id, event_type, payload, content) = match row {
         TranscriptReadRow::RollbackBoundary(_) => return None,
         TranscriptReadRow::Run(entry) => (
             entry.id.as_str(),
             entry.event_type.as_str(),
             &entry.payload,
             &entry.content,
-            entry.omitted_patches.as_ref(),
         ),
         TranscriptReadRow::General(entry) => (
             entry.id.as_str(),
             entry.event_type.as_str(),
             &entry.payload,
             &entry.content,
-            entry.omitted_patches.as_ref(),
         ),
     };
-    let changed_paths = omitted.map_or_default(|patches| {
-        patches
-            .as_slice()
-            .iter()
-            .map(|patch| patch.path.as_str())
-            .collect()
-    });
     Some(RowParts {
         id,
         event_type,
         payload,
         content,
-        changed_paths,
     })
 }
 
@@ -590,32 +575,29 @@ fn message_text_of(payload: &Map<String, Value>) -> &str {
         .unwrap_or_default()
 }
 
-// The files a tool call's row says it changed, as one list: the ones its row leaves out, then the
-// ones a file list it carries whole names; `None` for a row that names none.
-fn changed_files_text(parts: &RowParts<'_>) -> Option<String> {
-    let mut paths = parts.changed_paths.clone();
-    let inline_files = match parts.content {
-        TranscriptRowContent::Available { body, .. } => changed_files_of(body.as_str()),
-        TranscriptRowContent::Large { .. } | TranscriptRowContent::Unavailable { .. } => Vec::new(),
-    };
-    paths.extend(inline_files.iter().map(String::as_str));
-    (!paths.is_empty()).then(|| paths.join(", "))
+// Patch-only bodies are storage envelopes, never printed tool output.
+fn is_patch_body(payload: &Map<String, Value>) -> bool {
+    has_patch_files(payload) && !payload.contains_key(PATCH_OUTPUT_PAYLOAD_KEY)
 }
 
-// The paths of a tool completion's file list a row carries whole: `{"files": [{"path": …}]}`.
-fn changed_files_of(body: &str) -> Vec<String> {
-    let Ok(Value::Object(list)) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
-    };
-    list.get("files")
-        .and_then(Value::as_array)
-        .map_or_default(|files| {
-            files
-                .iter()
-                .filter_map(|file| file.get("path").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect()
-        })
+// Use the completion's declared paths for both inline and paged results. A tool can
+// print arbitrary JSON, including an unrelated object with a list called "files".
+fn changed_files_text(
+    event_type: &str,
+    payload: &Map<String, Value>,
+) -> Result<Option<String>, AgentToolError> {
+    if event_type != SessionEventType::AgentToolCallCompleted.as_str() {
+        return Ok(None);
+    }
+    let files = named_patches(payload).map_err(AgentToolError::failed)?;
+    Ok(files.map(|patches| {
+        patches
+            .as_slice()
+            .iter()
+            .map(|patch| patch.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }))
 }
 
 #[cfg(test)]

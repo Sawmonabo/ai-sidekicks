@@ -57,8 +57,8 @@ pub(crate) struct ClaudeMessageFrame {
     uuid: Option<String>,
     #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
     pub(super) merged_send_uuids: Option<LenientList<String>>,
-    /// Claude Code's structured result of a lone tool result, relayed unread until a patch is read.
-    #[serde(default)]
+    /// A lone tool's structured result, in the stream or the saved conversation.
+    #[serde(default, alias = "toolUseResult")]
     tool_use_result: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "read_lenient")]
     error: Option<String>,
@@ -248,8 +248,13 @@ pub(crate) enum ClaudeMessageRowKind {
 pub(crate) enum ClaudeMessageBody {
     /// The message's text, the call's input as JSON, or the result's words.
     Text(String),
-    /// The change the call made.
-    Patch(WholePatchFile),
+    /// The change and any words the tool returned separately from the structured patch.
+    Patch {
+        /// The changed file.
+        file: WholePatchFile,
+        /// The result's printed text, possibly empty.
+        output: String,
+    },
 }
 
 /// The rows of one `user` frame of the lead, the tool calls it answered with an error and the
@@ -272,7 +277,7 @@ pub(crate) struct ClaudeToolCallClose {
     pub(crate) session_id: SessionId,
     /// Whether the call failed.
     pub(crate) is_error: bool,
-    /// The result's words or patch.
+    /// The result's words and any patch.
     pub(crate) body: ClaudeMessageBody,
 }
 
@@ -635,14 +640,14 @@ pub(crate) fn read_claude_user_rows(
             reading.failed_results.push((call_id.clone(), text.clone()));
         }
         let opened = open_tool_calls.remove(call_id);
-        let is_file_change = opened
+        let file_tool = opened
             .as_ref()
-            .is_some_and(|opened| ClaudeFileTool::of(opened.tool_name.as_str()).is_some());
+            .and_then(|opened| ClaudeFileTool::of(opened.tool_name.as_str()));
         // Claude Code's structured result rides the frame beside a lone tool result, read once
         // for the patch and the file tool's write.
         let reads_structured_result = !is_error
             && is_lone_result
-            && (is_file_change || live.is_some_and(|(_, writes)| writes.is_open(call_id)));
+            && (file_tool.is_some() || live.is_some_and(|(_, writes)| writes.is_open(call_id)));
         let tool_use_result: Option<serde_json::Value> = if reads_structured_result {
             frame
                 .tool_use_result
@@ -663,10 +668,9 @@ pub(crate) fn read_claude_user_rows(
         let Some(mut opened) = opened else {
             continue;
         };
-        let patch = is_file_change
-            .then_some(tool_use_result.as_ref())
-            .flatten()
-            .and_then(read_claude_patch_file);
+        let patch = file_tool
+            .zip(tool_use_result.as_ref())
+            .and_then(|(tool, result)| read_claude_patch_file(tool, result));
         if is_tracing
             && let Some(trace) = opened.take_trace(session_id, call_id, || {
                 read_raw_value(block.content.as_deref())
@@ -677,7 +681,10 @@ pub(crate) fn read_claude_user_rows(
         let closed = ClaudeToolCallClose {
             session_id,
             is_error,
-            body: patch.map_or(ClaudeMessageBody::Text(text), ClaudeMessageBody::Patch),
+            body: match patch {
+                Some(file) => ClaudeMessageBody::Patch { file, output: text },
+                None => ClaudeMessageBody::Text(text),
+            },
         };
         reading
             .rows
@@ -701,8 +708,10 @@ fn close_claude_tool_call(
         ClaudeToolCallOutcome::Completed
     };
     let mut row = close_opened_call(opened, call_id, closed.session_id, outcome, now)?;
-    if let (LateAppendableRow::AgentToolCallCompleted(activity), ClaudeMessageBody::Patch(file)) =
-        (&mut row, &closed.body)
+    if let (
+        LateAppendableRow::AgentToolCallCompleted(activity),
+        ClaudeMessageBody::Patch { file, .. },
+    ) = (&mut row, &closed.body)
     {
         activity.omitted_patches = BoundedVec::new(omitted_patches_of(std::slice::from_ref(file)));
     }

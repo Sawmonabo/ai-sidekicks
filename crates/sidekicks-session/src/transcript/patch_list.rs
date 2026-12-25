@@ -36,13 +36,14 @@ use sidekicks_store::transcript::whole_patch::{
 
 use crate::transcript::window::{TranscriptReadError, read_transcript_head};
 
-// The call's newest readable completion row, found by the call the insert stamped on it: its
-// sequence and the files it names.
+// The original completion, or the newest readable one for a call-only request. The
+// completion must also match the session and call stamped by the insert.
 static COMPLETION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT event.sequence, json_extract(event.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}')
        FROM session_events AS event
       WHERE event.session_id = @session_id AND event.tool_call_id = @tool_call_id
+        AND (@row_id IS NULL OR event.id = @row_id)
         AND {readable}
       ORDER BY event.sequence DESC
       LIMIT 1",
@@ -296,6 +297,7 @@ where
             named_params! {
                 "@session_id": request.session_id.text().as_str(),
                 "@tool_call_id": request.tool_call_id.as_str(),
+                "@row_id": request.row_id.as_ref().map(|id| id.as_str()),
                 "@read_bound": read_bound,
             },
             |row| Ok((row.get(0)?, row.get(1)?)),

@@ -23,7 +23,6 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::transcript::row::TranscriptOmittedPatch;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -227,7 +226,7 @@ pub(crate) fn read_codex_tool_start_row(
     method: &'static str,
 ) -> Option<CodexItemRow> {
     let tool_call_id = read_non_empty_string(item, "id")?;
-    let mut payload = tool_activity(item, run, tool_call_id, None, None)?;
+    let mut payload = tool_activity(item, run, tool_call_id, None)?;
     payload.action = Some(read_codex_tool_call_action(
         item,
         &payload.tool_name,
@@ -272,11 +271,24 @@ pub(crate) fn read_codex_item_completed_row(
             .zip(completed_at_ms)
             .map(|(started, completed)| completed.saturating_sub(started))
     });
-    let mut payload = tool_activity(item, run, item_id, duration_ms, read_omitted_patches(item))?;
+    let mut payload = tool_activity(item, run, item_id, duration_ms)?;
     if is_act_unnamed {
         payload.action = read_codex_named_tool_call_action(item, line_shells);
     }
-    let result = read_result_body(item);
+    // A fileChange reports files and status. Its structured changes are never printed output.
+    let result = if item_type(item) == Some(FILE_CHANGE_ITEM_TYPE) {
+        if is_failed {
+            None
+        } else {
+            let files = read_codex_patch_files(item);
+            (!files.is_empty()).then(|| {
+                payload.omitted_patches = BoundedVec::new(omitted_patches_of(&files));
+                stored_patch_files_body(&files, "")
+            })
+        }
+    } else {
+        read_result_body(item)
+    };
     let (row, body) = if is_failed {
         (
             LateAppendableRow::AgentToolCallFailed(payload.into_failed(None)),
@@ -394,7 +406,6 @@ fn tool_activity(
     run: &CodexRowRun,
     tool_call_id: &str,
     duration_ms: Option<u64>,
-    omitted_patches: Option<Vec<TranscriptOmittedPatch>>,
 ) -> Option<ToolActivityPayload> {
     let tool_name = event_text(&read_tool_name(item))?;
     let mcp_server_label = (item_type(item) == Some(MCP_TOOL_CALL_ITEM_TYPE))
@@ -447,7 +458,8 @@ fn tool_activity(
             .ok()?,
         ),
         duration_ms: duration_ms.and_then(SafeInt::new),
-        omitted_patches: omitted_patches.and_then(BoundedVec::new),
+        omitted_patches: None,
+        patch_output: None,
         action: None,
         content_length: None,
         content_encoding: None,
@@ -513,18 +525,10 @@ fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
     })
 }
 
-// The files a file change's end names, so its body is stored in parts; none on another item.
-fn read_omitted_patches(item: &Map<String, Value>) -> Option<Vec<TranscriptOmittedPatch>> {
-    (item_type(item)? == FILE_CHANGE_ITEM_TYPE)
-        .then(|| omitted_patches_of(&read_codex_patch_files(item)))
-}
-
-// What a tool call's end shows: the output, the patches in the shape the patch read answers, or
-// the result or error the tool returned.
+// The output or the result or error a tool returned.
 fn read_result_body(item: &Map<String, Value>) -> Option<String> {
     match item_type(item)? {
         COMMAND_EXECUTION_ITEM_TYPE => stringify(item.get("aggregatedOutput")),
-        FILE_CHANGE_ITEM_TYPE => Some(stored_patch_files_body(&read_codex_patch_files(item))),
         MCP_TOOL_CALL_ITEM_TYPE => stringify(
             item.get("error")
                 .filter(|error| !error.is_null())

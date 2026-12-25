@@ -11,13 +11,12 @@ use std::sync::LazyLock;
 
 use garde::Validate as _;
 use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, ffi, named_params, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, ffi, params};
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::envelope::{
-    EventCategory, EventEnvelope, EventEnvelopeType, EventOccurredAt, HydratedSessionEvent,
+    EventCategory, EventEnvelope, EventEnvelopeType, EventOccurredAt,
 };
 use sidekicks_contracts::event::version::{EVENT_FIELD_MAX_LEN, EventEnvelopeVersion};
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::event_cursor::{
     EventCursor, START_OF_LOG_POSITION, SessionEventCursorUnresolvable, decode_event_cursor,
 };
@@ -27,16 +26,15 @@ use sidekicks_contracts::wire::record::RecordKey;
 use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::database::schema::SESSION_EVENTS_TYPE_INDEX;
-use crate::events::content::codec::{
-    BodyStreamError, StoredBodyPlace, out_of_memory_read_failure, stored_body_place_sql,
-};
-use crate::events::content::read::{
-    StoredEventContentRow, hydrate_stored_event, joined_content_length,
-};
+use crate::events::content::codec::{BodyStreamError, out_of_memory_read_failure};
 use crate::events::session::skipped_ranges::outside_skipped_ranges_sql;
-use crate::transcript::rejoin::{row_condition_sql, stored_patch_part_sql};
+use crate::transcript::rejoin::stored_patch_part_sql;
 
+mod completion;
+mod hydration;
 pub mod tool_call_closes;
+
+pub use self::hydration::{HYDRATED_PAGE_TEXT_BYTES, HydratedPage, UnloadedBodyEvent};
 
 /// The envelope's columns, in the order [`SessionEventReads::read_envelopes`] reads them; a
 /// statement naming them reads its rows' table as `event`.
@@ -108,74 +106,6 @@ static AT_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
         stored_patch_part_sql("event"),
     )
 });
-
-// A page of a run's rows of the given types, each once per stored body it joins: its own and those
-// of the readable pieces that join it after it, in log order, or once with no body when none has
-// one; each body is selected by its place, never loaded. The page is the run's first `@limit` rows
-// after `@after_position`.
-static RUN_PAGE_HYDRATED_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {SELECTED_COLUMNS}, {member_body}
-       FROM session_events AS event
-       LEFT JOIN session_events AS member
-         ON member.session_id = event.session_id
-        AND (member.sequence = event.sequence
-          OR (member.joins_sequence = coalesce(event.joins_sequence, event.sequence)
-              AND member.sequence > event.sequence))
-        AND member.content_payload IS NOT NULL
-        AND {readable_member}
-      WHERE event.session_id = @session_id
-        AND event.sequence IN (
-          SELECT page.sequence FROM session_events AS page
-           WHERE page.session_id = @session_id AND page.run_id = @run_id
-             AND page.sequence > @after_position
-             AND page.type IN (SELECT value FROM json_each(@event_types))
-             AND {readable_page} AND {page_row}
-           ORDER BY page.sequence ASC
-           LIMIT @limit)
-      ORDER BY event.sequence ASC, member.sequence ASC",
-        member_body = stored_body_place_sql("member"),
-        readable_member = readable_event_sql("member"),
-        readable_page = readable_event_sql("page"),
-        page_row = row_condition_sql("page"),
-    )
-});
-
-// A page of a session's rows, every type and run, each once per stored body it joins as
-// RUN_PAGE_HYDRATED_SQL joins them; the page is its first `@limit` rows after `@after_position`.
-static SESSION_PAGE_HYDRATED_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {SELECTED_COLUMNS}, {member_body}
-       FROM session_events AS event
-       LEFT JOIN session_events AS member
-         ON member.session_id = event.session_id
-        AND (member.sequence = event.sequence
-          OR (member.joins_sequence = coalesce(event.joins_sequence, event.sequence)
-              AND member.sequence > event.sequence))
-        AND member.content_payload IS NOT NULL
-        AND {readable_member}
-      WHERE event.session_id = @session_id
-        AND event.sequence IN (
-          SELECT page.sequence FROM session_events AS page
-           WHERE page.session_id = @session_id AND page.sequence > @after_position
-             AND {readable_page} AND {page_row}
-           ORDER BY page.sequence ASC
-           LIMIT @limit)
-      ORDER BY event.sequence ASC, member.sequence ASC",
-        member_body = stored_body_place_sql("member"),
-        readable_member = readable_event_sql("member"),
-        readable_page = readable_event_sql("page"),
-        page_row = row_condition_sql("page"),
-    )
-});
-
-/// The most rows one hydrated page holds.
-const HYDRATED_PAGE_ROWS: i64 = 64;
-
-/// The most text, in UTF-8 bytes as the payloads state it, one hydrated page loads: 8 MiB, so a
-/// reader holds a few pages of text at most whatever the bodies' sizes, and an export, which holds
-/// one page at a time, stays within its 64 MiB budget.
-pub const HYDRATED_PAGE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 
 static EVENT_BY_ID_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -260,27 +190,6 @@ pub struct SessionEventFilter<'types> {
     /// such as a projection rebuild, leaves it false and walks the sequence index. It does nothing
     /// when `event_types` is `None`.
     pub is_sparse: bool,
-}
-
-/// One page of hydrated rows: the rows whose bodies together stay within
-/// [`HYDRATED_PAGE_TEXT_BYTES`], loaded, and, when the next row's body alone passes it, that row
-/// unloaded, for its reader to take a frame at a time or load by itself.
-#[derive(Debug, Default)]
-pub struct HydratedPage {
-    /// The rows loaded, in log order.
-    pub events: Vec<HydratedSessionEvent>,
-    /// The row after them whose body alone passes the page's text, unloaded.
-    pub oversized: Option<UnloadedBodyEvent>,
-}
-
-/// A row whose body is too long to load with others: the event and where each stored piece of its
-/// body sits, in order.
-#[derive(Debug)]
-pub struct UnloadedBodyEvent {
-    /// The event, checked as an envelope.
-    pub event: EventEnvelope,
-    /// Its own body's place, then those of the pieces that join it.
-    pub pieces: Vec<StoredBodyPlace>,
 }
 
 /// A `session_events` row as the reads select it, before it is checked; its payload is parsed
@@ -485,69 +394,6 @@ where
         ))
     }
 
-    /// A page of run `run_id`'s rows of one of `event_types` with a sequence greater than
-    /// `after_position` and, where `before_sequence` is given, below it, each paired with its body:
-    /// its own stored body joined with those of the pieces that continue it, below the same bound.
-    pub fn read_run_page_hydrated(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        after_position: i64,
-        event_types: &[&str],
-        before_sequence: Option<i64>,
-    ) -> Result<HydratedPage, SessionLogReadError> {
-        let read_bound = self.read_bound(session_id, before_sequence);
-        self.read_hydrated_page(
-            &RUN_PAGE_HYDRATED_SQL,
-            named_params! {
-                "@session_id": session_id.text().as_str(),
-                "@run_id": run_id.text().as_str(),
-                "@after_position": after_position,
-                "@event_types": serde_json::to_string(event_types)
-                    .expect("a list of strings serializes"),
-                "@read_bound": read_bound,
-                "@limit": HYDRATED_PAGE_ROWS,
-            },
-        )
-    }
-
-    /// A page of the session's rows after `after_position`, of every type and run, each paired
-    /// with its body as [`Self::read_run_page_hydrated`] pairs it.
-    pub fn read_page_hydrated(
-        &self,
-        session_id: &SessionId,
-        after_position: i64,
-    ) -> Result<HydratedPage, SessionLogReadError> {
-        self.read_hydrated_rows(session_id, after_position, HYDRATED_PAGE_ROWS)
-    }
-
-    /// Reads up to one page after a position, limiting body hydration for sparse readers.
-    pub fn read_hydrated_rows(
-        &self,
-        session_id: &SessionId,
-        after_position: i64,
-        limit: i64,
-    ) -> Result<HydratedPage, SessionLogReadError> {
-        let read_bound = self.read_bound(session_id, None);
-        self.read_hydrated_page(
-            &SESSION_PAGE_HYDRATED_SQL,
-            named_params! {
-                "@session_id": session_id.text().as_str(),
-                "@after_position": after_position,
-                "@read_bound": read_bound,
-                "@limit": limit.clamp(1, HYDRATED_PAGE_ROWS),
-            },
-        )
-    }
-
-    /// `unloaded`'s row paired with its body loaded whole. Fails as a hydrated page does.
-    pub fn load_body(
-        &self,
-        unloaded: UnloadedBodyEvent,
-    ) -> Result<HydratedSessionEvent, SessionLogReadError> {
-        self.hydrate_pieces(unloaded.event, &unloaded.pieces)
-    }
-
     /// The events with a sequence from `from_sequence` to `to_sequence`, both included.
     pub fn read_window(
         &self,
@@ -607,88 +453,6 @@ where
             session_id,
             before_sequence,
         )
-    }
-
-    /// Runs one of the statements that select a row once per stored body it joins, those places
-    /// after its own columns, and checks each row as an envelope. Rows are taken in order while
-    /// their bodies' stated lengths stay within [`HYDRATED_PAGE_TEXT_BYTES`]; the statement is
-    /// stepped no further than the row that passes it, which comes back unloaded when it is the
-    /// first. Only then are the taken rows' bodies loaded and joined.
-    fn read_hydrated_page(
-        &self,
-        sql: &str,
-        bindings: impl rusqlite::Params,
-    ) -> Result<HydratedPage, SessionLogReadError> {
-        let mut taken: Vec<(EventEnvelope, Vec<StoredBodyPlace>)> = Vec::new();
-        let mut oversized = None;
-        {
-            let mut statement = self.reader.prepare_cached(sql)?;
-            let mut rows = statement.query(bindings)?;
-            let mut text_bytes: u64 = 0;
-            let mut held: Option<(StoredEventRow, Vec<StoredBodyPlace>)> = None;
-            loop {
-                let next = match rows.next()? {
-                    Some(row) => Some((
-                        StoredEventRow::from_row(row)?,
-                        StoredBodyPlace::read(row, STORED_EVENT_COLUMN_COUNT)?,
-                    )),
-                    None => None,
-                };
-                if let (Some((event, pieces)), Some((stored, piece))) = (&mut held, &next)
-                    && event.sequence == stored.sequence
-                {
-                    pieces.extend(piece.clone());
-                    continue;
-                }
-                if let Some((event, pieces)) = held.take() {
-                    let body_bytes: u64 = pieces
-                        .iter()
-                        .map(|piece| piece.content_length.unwrap_or(0))
-                        .sum();
-                    if text_bytes + body_bytes > HYDRATED_PAGE_TEXT_BYTES {
-                        if taken.is_empty() {
-                            oversized = Some(UnloadedBodyEvent {
-                                event: event.into_envelope()?,
-                                pieces,
-                            });
-                        }
-                        break;
-                    }
-                    text_bytes += body_bytes;
-                    taken.push((event.into_envelope()?, pieces));
-                }
-                let Some((stored, piece)) = next else { break };
-                held = Some((stored, piece.into_iter().collect()));
-            }
-        }
-        let events = taken
-            .into_iter()
-            .map(|(envelope, pieces)| self.hydrate_pieces(envelope, &pieces))
-            .collect::<Result<Vec<_>, SessionLogReadError>>()?;
-        Ok(HydratedPage { events, oversized })
-    }
-
-    /// `envelope` paired with the text of `pieces`, the stored pieces of its body, decoded and
-    /// joined in order, unavailable when there are none. Fails with
-    /// [`SessionLogReadError::Malformed`] on a piece that does not decode to the length its
-    /// payload states.
-    fn hydrate_pieces(
-        &self,
-        envelope: EventEnvelope,
-        pieces: &[StoredBodyPlace],
-    ) -> Result<HydratedSessionEvent, SessionLogReadError> {
-        let mut content_payload: Option<String> = None;
-        for piece in pieces {
-            let text = piece
-                .decode(self.reader)
-                .map_err(|error| body_read_error(&envelope, error))?;
-            content_payload.get_or_insert_default().push_str(&text);
-        }
-        Ok(hydrate_stored_event(StoredEventContentRow {
-            envelope,
-            content_payload,
-            content_length: joined_content_length(pieces),
-        }))
     }
 
     /// Runs a statement selecting [`SELECTED_COLUMNS`] and checks each row as an envelope, in the
@@ -881,18 +645,6 @@ fn distance_sql(index: &str, type_filter: &str) -> String {
         outside_skipped_ranges_sql("event"),
         stored_patch_part_sql("event"),
     )
-}
-
-impl HydratedPage {
-    /// The sequence of the page's last row, loaded or not; `None` for an empty page, which ends
-    /// the read.
-    pub fn last_sequence(&self) -> Option<i64> {
-        self.oversized
-            .as_ref()
-            .map(|unloaded| &unloaded.event)
-            .or_else(|| self.events.last().map(|event| &event.event))
-            .map(|event| i64::from(event.sequence))
-    }
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
+use sidekicks_store::events::content::append::remove_content_description;
 use sidekicks_store::events::projection::{SessionProjection, SessionProjectionFold};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
@@ -84,6 +85,7 @@ struct Prefix {
     lead_run: Option<RunId>,
     ids: HashMap<String, String>,
     sequences: HashMap<i64, SafeInt<0>>,
+    next_sequence: usize,
     runs: BTreeMap<RunId, CopiedRun>,
     run_rows: Box<dyn SessionProjectionFold>,
     helpers: Box<dyn SessionProjectionFold>,
@@ -104,6 +106,8 @@ fn read_history(
         lead_run: None,
         ids: HashMap::from([(parent.to_string(), fork.to_string())]),
         sequences: HashMap::new(),
+        // The fork's own session.created occupies sequence zero.
+        next_sequence: 1,
         runs: BTreeMap::new(),
         run_rows: RunsProjection.fold(&fork),
         helpers: AgentTreeProjection.fold(&fork),
@@ -113,21 +117,17 @@ fn read_history(
     let events = SessionEventReads::new(reader, damaged);
     let mut last = -1;
     while last < through {
-        let page = events.read_page_hydrated(&parent, last)?;
-        let mut rows = page.events;
-        if let Some(next) = page.oversized
-            && i64::from(next.event.sequence) <= through
-        {
-            rows.push(events.load_body(next)?);
-        }
+        let page = events.read_page_hydrated(&parent, last, Some(through))?;
         let start = last;
-        for row in rows {
+        for row in page.events {
             let sequence = i64::from(row.event.sequence);
-            if sequence > through {
-                break;
-            }
-            prefix.copy_row(reader, row)?;
+            prefix.copy_row(reader, row, 1)?;
             last = sequence;
+        }
+        if let Some(next) = page.oversized {
+            last = i64::from(next.event.sequence);
+            let width = next.append_width();
+            prefix.copy_row(reader, events.load_body(next)?, width)?;
         }
         if last == start {
             return Err(refused("The selected message is no longer readable"));
@@ -172,6 +172,7 @@ impl Prefix {
         &mut self,
         reader: &Connection,
         row: HydratedSessionEvent,
+        append_width: usize,
     ) -> Result<(), ForkError> {
         let mut envelope = row.event;
         let original = SessionEvent::from_envelope(&envelope)?;
@@ -215,6 +216,7 @@ impl Prefix {
             None
         };
         self.rekey(&mut envelope.payload);
+        remove_content_description(&mut envelope.payload);
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
         let event = SessionEvent::from_payload(kind, &envelope.payload)?;
@@ -227,7 +229,8 @@ impl Prefix {
                 &changed.switch_id,
             ));
         }
-        let current = SafeInt::from_usize(self.appends.len() + 1);
+        let current = SafeInt::from_usize(self.next_sequence);
+        self.next_sequence += append_width;
         self.sequences.insert(sequence, current);
         envelope.sequence = current;
         self.run_rows

@@ -2,8 +2,8 @@
 //! `session_events.content_payload` beside the event, with the description members it adds to
 //! `payload` (its length, and its encoding once it is stored compressed), and the check that
 //! refuses a payload seeding those members. A tool completion whose
-//! body holds file patches is stored across rows: its own keeps the opening of the file list, and
-//! each part of each file is a row that joins it, so a range of one file is read without the rest.
+//! body holds patches stores each file in parts, so a range of one file reads only those parts.
+//! The completion itself stores the printed text or, for a patch alone, the file list's opening.
 //! The log service writes the rows; this module touches no database.
 
 use serde::Deserialize;
@@ -16,21 +16,22 @@ use sidekicks_contracts::event::registry::SessionEventType;
 
 use crate::events::content::codec::StoredBody;
 use crate::transcript::whole_patch::{
-    OMITTED_PATCHES_PAYLOAD_KEY, PATCH_FILES_OPENING, WholePatchFile, patch_file_parts,
+    OMITTED_PATCHES_PAYLOAD_KEY, PATCH_FILES_OPENING, PATCH_OUTPUT_PAYLOAD_KEY, WholePatchFile,
+    has_patch_files, patch_file_parts,
 };
 
 /// The `payload` members only this module may set; `contentType` is the producer's.
-const CONTENT_DESCRIPTION_PAYLOAD_KEYS: [&str; 2] =
-    [CONTENT_LENGTH_PAYLOAD_KEY, CONTENT_ENCODING_PAYLOAD_KEY];
+const CONTENT_DESCRIPTION_PAYLOAD_KEYS: [&str; 3] = [
+    CONTENT_LENGTH_PAYLOAD_KEY,
+    CONTENT_ENCODING_PAYLOAD_KEY,
+    PATCH_OUTPUT_PAYLOAD_KEY,
+];
 
 /// A producer pre-seeded a content description member; it names the key only.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{refuser} refuses an event whose payload already carries {seeded_key}: the append path is \
-     the only producer of {} and {}, each set from the body it actually stores. Pass the prose \
-     as the content body; contentType is the producer's member and is unaffected.",
-    CONTENT_LENGTH_PAYLOAD_KEY,
-    CONTENT_ENCODING_PAYLOAD_KEY
+    "{refuser} refuses an event whose payload already carries {seeded_key}: the append path \
+     sets that member from the body it actually stores. Pass the prose as the content body."
 )]
 pub struct ContentDescriptionSeededError {
     /// Who refused, as the append path names itself.
@@ -99,7 +100,7 @@ pub(crate) struct PatchPartRow {
 
 /// A patch-bearing completion's body as its rows store it.
 pub(crate) struct PatchFileRows {
-    /// The completion's own stored body: the opening of the file list.
+    /// The printed output or the opening of a patch-only file list.
     pub(crate) opening: StoredBody,
     /// Every part of every file, in the body's order.
     pub(crate) parts: Vec<PatchPartRow>,
@@ -111,6 +112,15 @@ pub(crate) struct PatchFileRows {
 struct PatchFilesBody<'body> {
     #[serde(borrow)]
     files: Vec<&'body RawValue>,
+    #[serde(default)]
+    output: String,
+}
+
+/// A copied event is a fresh append. Its new body determines these description members.
+pub fn remove_content_description(payload: &mut Map<String, Value>) {
+    for key in CONTENT_DESCRIPTION_PAYLOAD_KEYS {
+        payload.remove(key);
+    }
 }
 
 /// Refuses a payload that pre-seeds a content description member, so a false length or encoding
@@ -175,11 +185,7 @@ fn describe_stored_body(payload: &mut Map<String, Value>, body: StoredBody) -> S
 /// Whether an event of `event_type` with `payload` is a tool completion naming one or more files
 /// its body's patches cover, whose body is stored in parts of each file; an empty list names none.
 pub(crate) fn is_patch_bearing(event_type: SessionEventType, payload: &Map<String, Value>) -> bool {
-    event_type == SessionEventType::AgentToolCallCompleted
-        && payload
-            .get(OMITTED_PATCHES_PAYLOAD_KEY)
-            .and_then(Value::as_array)
-            .is_some_and(|named| !named.is_empty())
+    event_type == SessionEventType::AgentToolCallCompleted && has_patch_files(payload)
 }
 
 /// A file's place or a text offset of a `PatchPartPlace` as its column stores it; panics only on
@@ -188,18 +194,14 @@ pub fn stored_index(index: usize) -> i64 {
     i64::try_from(index).expect("a file's place or a text offset lies far below 2^63")
 }
 
-/// Cuts `body`, the `{"files": [...]}` body of a tool completion whose `payload` names each of its
-/// files in `omittedPatches`, into the parts that store it, describing the completion's own body in
-/// `payload`: the parts' bodies joined read as the file list again, every file whole, and each
-/// part holds at most a page of UTF-8. Fails when the body is not a
-/// file list, holds another count of files than the payload names, or holds a file of no shape.
+/// Cuts a completion into its own body and its bounded indexed file parts. Refuses a malformed
+/// list or file, or a different file count from the payload.
 pub(crate) fn compose_patch_file_rows(
     payload: &mut Map<String, Value>,
     body: &str,
 ) -> Result<PatchFileRows, PatchFilesRefusedError> {
-    let files = serde_json::from_str::<PatchFilesBody<'_>>(body)
-        .map_err(PatchFilesRefusedError::Body)?
-        .files;
+    let PatchFilesBody { files, output } =
+        serde_json::from_str(body).map_err(PatchFilesRefusedError::Body)?;
     let named = payload
         .get(OMITTED_PATCHES_PAYLOAD_KEY)
         .and_then(Value::as_array)
@@ -229,6 +231,12 @@ pub(crate) fn compose_patch_file_rows(
             });
         }
     }
-    let opening = describe_stored_body(payload, StoredBody::new(PATCH_FILES_OPENING.to_owned()));
+    let body = if output.is_empty() {
+        PATCH_FILES_OPENING.to_owned()
+    } else {
+        payload.insert(PATCH_OUTPUT_PAYLOAD_KEY.to_owned(), Value::Bool(true));
+        output
+    };
+    let opening = describe_stored_body(payload, StoredBody::new(body));
     Ok(PatchFileRows { opening, parts })
 }

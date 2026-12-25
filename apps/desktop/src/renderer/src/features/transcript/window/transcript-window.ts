@@ -11,6 +11,7 @@
 // A whole derivation carries each stretch's count of the rows the store let go to the next one.
 
 import { hasToolBody } from "../rows/kind.js";
+import { canOpenCommand } from "#renderer/store/session/commands.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type {
   WorkflowResultsPostedPayload,
@@ -198,6 +199,8 @@ class WindowAccumulation {
   readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
   readonly #callOpenings = new Map<string, number>();
+  // A file edit may reuse an id before the previous background command ends.
+  readonly #commandOpenings = new Map<string, number>();
   readonly #callByApproval = new Map<string, { position: number; requestEventId: string }>();
   readonly #replyIndex = new ReplyIndex();
   #supersededRowIds: ReadonlySet<string> = new Set<string>();
@@ -509,16 +512,18 @@ class WindowAccumulation {
     const key = callKey(row, row.runId, callId);
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
       this.#callOpenings.set(key, this.#rows.length);
+      if (canOpenCommand(row)) this.#commandOpenings.set(key, this.#rows.length);
       return row;
     }
-    const position = this.#callOpenings.get(key);
+    const command = row.type === "agent.command.ended";
+    const position = (command ? this.#commandOpenings : this.#callOpenings).get(key);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
     if (opening.sessionTool || row.hasSessionOpening) return row;
+    if (command && !canOpenCommand(opening)) return row;
 
     // A command can report its full output before or after the provider's shortened copy.
     // The body keeps its source id for a large read while the opening keeps its fold and place.
-    const command = row.type === "agent.command.ended";
     const ending = command
       ? (row.payload as unknown as AgentCommandEndedPayload)
       : opening.commandEnd;
@@ -538,13 +543,15 @@ class WindowAccumulation {
         toolResult: {
           id: keepOutput ? prior.id : row.id,
           payload,
-          failed: row.type === "agent.toolCall.failed" || prior?.failed === true,
+          failed: command ? prior?.failed === true : row.type === "agent.toolCall.failed",
           arguments: prior ? prior.arguments : content,
         },
       },
       row,
     );
-    if (payload && ending) this.#callOpenings.delete(key);
+    if (ending) this.#commandOpenings.delete(key);
+    if (payload && ending && position === this.#callOpenings.get(key))
+      this.#callOpenings.delete(key);
     return { ...row, hasToolOpening: true };
   }
 

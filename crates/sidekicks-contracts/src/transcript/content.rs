@@ -400,6 +400,14 @@ pub struct TranscriptPatchListRequest {
     pub session_id: SessionId,
     /// The tool call.
     pub tool_call_id: ToolCallId,
+    /// The original completion's event id. Without it, read the newest matching completion.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+    pub row_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// Where the part starts; the first file's start when absent.
     #[serde(
         default,

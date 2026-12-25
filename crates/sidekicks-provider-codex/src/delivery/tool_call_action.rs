@@ -53,8 +53,7 @@ pub(super) fn read_codex_named_tool_call_action(
     read_codex_item_action(item, line_shells).filter(|action| action.subject.is_some())
 }
 
-// What the item's own members say it does: a web search is a search before Codex names its
-// query; `None` for an item no kind covers or one that names no subject.
+// A search or file edit can start before the item names its query or path.
 fn read_codex_item_action(
     item: &Map<String, Value>,
     line_shells: &[PathBuf],
@@ -83,18 +82,7 @@ fn read_codex_item_action(
                 )
             })
         }
-        Some(FILE_CHANGE_ITEM_TYPE) => item.get("changes")?.as_array()?.iter().find_map(|change| {
-            let change = change.as_object()?;
-            match read_change_kind(change) {
-                Some(CodexPatchChangeKind::Update(CodexFileMove::To(path))) => {
-                    compose_tool_call_action(ToolCallActionKind::FileChange, path.as_str())
-                }
-                _ => compose_tool_call_action(
-                    ToolCallActionKind::FileChange,
-                    read_non_empty_string(change, "path")?,
-                ),
-            }
-        }),
+        Some(FILE_CHANGE_ITEM_TYPE) => Some(read_file_action(item)),
         Some(IMAGE_VIEW_ITEM_TYPE) => read("path")
             .and_then(|path| compose_tool_call_action(ToolCallActionKind::FileRead, path)),
         Some(WEB_SEARCH_ITEM_TYPE) => Some(read_codex_web_search_action(item)),
@@ -103,6 +91,30 @@ fn read_codex_item_action(
         }
         Some(_) | None => None,
     }
+}
+
+// The first changed file by its new name, or an edit waiting for its first path.
+fn read_file_action(item: &Map<String, Value>) -> ToolCallAction {
+    let kind = ToolCallActionKind::FileChange;
+    item.get("changes")
+        .and_then(Value::as_array)
+        .and_then(|changes| {
+            changes.iter().find_map(|change| {
+                let change = change.as_object()?;
+                match read_change_kind(change) {
+                    Some(CodexPatchChangeKind::Update(CodexFileMove::To(path))) => {
+                        compose_tool_call_action(kind, path.as_str())
+                    }
+                    _ => compose_tool_call_action(kind, read_non_empty_string(change, "path")?),
+                }
+            })
+        })
+        .unwrap_or(ToolCallAction {
+            kind,
+            subject: None,
+            line: None,
+            column: None,
+        })
 }
 
 // A web search item's act: a page it opens reaches that page's host; any other is a search for

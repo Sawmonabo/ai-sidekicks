@@ -97,18 +97,18 @@ export class ToolPatchReads {
 
 async function readPatch(
   bridge: PlatformBridge,
-  { sessionId, toolCallId }: PatchLocation,
+  location: PatchLocation,
   signal: AbortSignal,
 ): Promise<DaemonReply<DiffModel>> {
   try {
     const pages: TranscriptPatchListResponse[] = [];
-    let request: TranscriptPatchListRequest = { sessionId, toolCallId };
+    let request: TranscriptPatchListRequest = location;
     for (;;) {
       const reply = await callDaemon(bridge, "transcript.patch.list", request, { signal });
       if (reply.status === "refused") return reply;
       pages.push(reply.value);
       if (!reply.value.next) break;
-      request = { sessionId, toolCallId, cursor: reply.value.next };
+      request = { ...location, cursor: reply.value.next };
     }
     const { diffModelFromPatchList } = await import("./read-model.js");
     if (isReadAbandoned(signal)) return { status: "refused", refusal: abandonedReadRefusal() };

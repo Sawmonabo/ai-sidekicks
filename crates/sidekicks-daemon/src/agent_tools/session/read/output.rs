@@ -15,7 +15,6 @@ use sidekicks_agent::tools::session::read::{
 use sidekicks_agent::tools::session::{PageCursor, more_trailer};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::session::event_cursor::encode_event_cursor;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::BodyReadOffsetRefused;
 use sidekicks_store::credential_store::seed_item::Seed;
@@ -23,8 +22,8 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::SessionEventReads;
 
 use super::{
-    ONE_ROW, READ_PAGE_MAX_BYTES, SessionReading, changed_files_text, message_text_of, page_cut,
-    parts_of,
+    READ_PAGE_MAX_BYTES, SessionReading, changed_files_text, is_patch_body, message_text_of,
+    page_cut,
 };
 use crate::agent_tools::AgentToolError;
 
@@ -259,19 +258,7 @@ impl SessionReading<'_> {
             .read_session_event(output)
             .await?
             .ok_or_else(not_found)?;
-        let anchor = i64::try_from(event.sequence.get())
-            .map_err(AgentToolError::failed)
-            .and_then(|sequence| encode_event_cursor(sequence).map_err(AgentToolError::failed))?;
-        let position = anchor.as_str().to_owned();
-        let window = self
-            .read_window(None, None, Some(anchor), Some(ONE_ROW), &position)
-            .await?;
-        let changed = window
-            .rows
-            .iter()
-            .filter_map(parts_of)
-            .find(|parts| parts.id == output)
-            .and_then(|parts| changed_files_text(&parts))
+        let changed = changed_files_text(event.event_type.0.as_str(), &event.payload)?
             .ok_or_else(not_found)?;
         let rest = usize::try_from(offset)
             .ok()
@@ -308,16 +295,16 @@ impl SessionReading<'_> {
         offset: u64,
         mut each: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Option<ControlFlow<()>>, AgentToolError> {
-        if let Some(flow) = self.read_body_parts(output, offset, &mut each).await? {
-            return Ok(Some(flow));
-        }
-        let message = self.read_session_event(output).await?.filter(|event| {
-            event.event_type.0.as_str() == SessionEventType::UserMessageSent.as_str()
-        });
-        let Some(message) = message else {
+        let Some(event) = self.read_session_event(output).await? else {
             return Ok(None);
         };
-        let text = message_text_of(&message.payload);
+        if is_patch_body(&event.payload) {
+            return Ok(None);
+        }
+        if event.event_type.0.as_str() != SessionEventType::UserMessageSent.as_str() {
+            return self.read_body_parts(output, offset, each).await;
+        }
+        let text = message_text_of(&event.payload);
         let part = usize::try_from(offset)
             .ok()
             .and_then(|start| text.get(start..))

@@ -94,7 +94,9 @@ export function useTranscriptFindAndJump(inputs: {
     () =>
       showCommand?.subscribe((request) => {
         if (request.childRunId !== childRunId) return;
-        const row = rows.find((candidate) => opensCommand(candidate, request.command));
+        const row =
+          rows.find((candidate) => candidate.commandEnd?.commandId === request.command.commandId) ??
+          rows.findLast((candidate) => opensCommand(candidate, request.command));
         locate(row === undefined ? request.command.commandId : undefined);
         if (row !== undefined) {
           showRow(row.id);

@@ -337,6 +337,7 @@ impl BackgroundResult {
             duration_ms,
             action: None,
             omitted_patches: None,
+            patch_output: None,
             source_epoch: None,
             source_position: None,
             content_length: None,

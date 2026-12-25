@@ -90,6 +90,9 @@ export function ToolLine(props: ToolLineProps): React.JSX.Element {
             ) : null}
           </div>
         </div>
+        {open && props.patches ? (
+          <div className="meridian-transcript-tool__details">{props.patches}</div>
+        ) : null}
         {props.result ? (
           <div className="meridian-tool-card__result" data-failed={props.failed || undefined}>
             <div>{props.result}</div>
@@ -113,6 +116,7 @@ interface ToolLineProps {
   readonly isSession?: boolean;
   readonly isQuiet?: boolean;
   readonly changes?: React.ReactNode;
+  readonly patches?: React.ReactNode;
   readonly elapsed: string | undefined;
   readonly failed: boolean;
   readonly open: boolean;

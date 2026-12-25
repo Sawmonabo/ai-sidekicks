@@ -102,9 +102,9 @@ interface TranscriptEventRowBase {
   actor?: string;
   timestamp: string;
   childRunSummary?: ChildRunSummary; // if this is a summarized child-run row
-  // Present, with at least one entry, on a tool call's row that left out one or more patches: the
-  // row draws like one whose patch traveled, and `transcript.patch.list` fetches every left-out
-  // patch of the call in one read.
+  // A completion names each patch the row omits. With payload.patchOutput === true the
+  // row body contains only printed output, and the files are always read separately.
+  // A patch-only completion keeps its file list as the body for reconstruction and handoff.
   omittedPatches?: TranscriptOmittedPatch[];
   // The row's body, read for the whole window in one statement beside its events. Absent on a row a
   // client projects from a stream change, which carries no body; required on a TranscriptReadRow.
@@ -446,12 +446,14 @@ type TranscriptBodyReadResponse =
     }
   | { status: "unavailable"; reason: HydratedContentUnavailableReason };
 
-// `transcript.patch.list`: every patch one tool call did not carry, in one read,
-// so a call with several missing files is drawn from one reply and looks exactly like a call whose
-// patches traveled; the rows it fills are the ones the projection marks with `omittedPatches`.
+// `transcript.patch.list` pages the files named by a completion's payload.omittedPatches
+// in their original order, independently of the completion's printed output.
 interface TranscriptPatchListRequest {
   sessionId: SessionId;
   toolCallId: string;
+  // A displayed call supplies its original completion id on every page. It must match both
+  // the session and the tool call. A call-only request reads the newest readable completion.
+  rowId?: string;
   // Where the part starts: the left-out file's index in the call's `omittedPatches` order and a
   // UTF-8 byte offset into its patch or raw text, on a code-point boundary; the first file's start
   // when absent.

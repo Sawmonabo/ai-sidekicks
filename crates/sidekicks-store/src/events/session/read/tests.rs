@@ -105,6 +105,7 @@ fn a_hydrated_read_joins_each_rows_decoded_bodies() {
             -1,
             &["agent.message.sent", "agent.toolCall.completed"],
             None,
+            None,
         )
         .expect("the run reads");
     assert!(page.oversized.is_none());
@@ -155,19 +156,19 @@ fn a_hydrated_page_stays_within_its_text() {
     };
 
     let page = reads
-        .read_page_hydrated(&log.session_id, -1)
+        .read_page_hydrated(&log.session_id, -1, None)
         .expect("the first page reads");
     assert_eq!(sequences(&page), [first]);
     assert!(page.oversized.is_none());
 
     let page = reads
-        .read_page_hydrated(&log.session_id, first)
+        .read_page_hydrated(&log.session_id, first, None)
         .expect("the second page reads");
     assert_eq!(sequences(&page), [second]);
     assert!(page.oversized.is_none());
 
     let page = reads
-        .read_page_hydrated(&log.session_id, second)
+        .read_page_hydrated(&log.session_id, second, None)
         .expect("the long row's page reads");
     assert_eq!(sequences(&page), Vec::<i64>::new());
     let unloaded = page.oversized.expect("the long row comes back unloaded");
@@ -175,7 +176,7 @@ fn a_hydrated_page_stays_within_its_text() {
     assert_eq!(unloaded.pieces.len(), 1);
 
     let page = reads
-        .read_page_hydrated(&log.session_id, long)
+        .read_page_hydrated(&log.session_id, long, None)
         .expect("the last page reads");
     assert_eq!(sequences(&page), [last]);
 }
@@ -190,7 +191,7 @@ fn a_body_that_cannot_be_read_is_a_failed_read_or_a_malformed_row() {
     log.reply("m1", None, "a reply");
     let reader = log.reader();
     let page = SessionEventReads::new(&reader, |_: &SessionId| None)
-        .read_page_hydrated(&log.session_id, -1)
+        .read_page_hydrated(&log.session_id, -1, None)
         .expect("the page reads");
 
     for failure in [

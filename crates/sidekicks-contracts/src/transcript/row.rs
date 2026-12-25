@@ -253,8 +253,8 @@ pub struct SupersededMarker {
     pub target_position: SourcePosition,
 }
 
-/// One file whose patch a tool call's row left out, and the patch's size in bytes;
-/// `transcript.patch.list` fetches every left-out patch of the call in one read.
+/// One file a completion names and the UTF-8 size of its patch.
+/// `transcript.patch.list` pages the call's files in this order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscriptOmittedPatch {

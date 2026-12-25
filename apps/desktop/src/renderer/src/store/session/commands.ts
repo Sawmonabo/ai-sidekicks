@@ -1,5 +1,6 @@
 import { createContext, type Context } from "react";
 import type { AgentCommandBackgroundTarget, RunningCommand } from "@ai-sidekicks/contracts/command";
+import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
@@ -31,12 +32,28 @@ export const RunningCommandsContext: Context<RunningCommandsReading | undefined>
   RunningCommandsReading | undefined
 >(undefined);
 
-/** The opening in this run, matched by the call the provider associated with its command. */
+/** A command may present as Read or Search, but never as a file write or a session tool. */
+export function canOpenCommand(row: ProjectedTranscriptRow): boolean {
+  if (row.kind !== "run" || row.type !== TOOL_CALL_OPENING_EVENT_TYPE) return false;
+  const invocation = row.payload as unknown as ToolActivityPayload;
+  const result = row.toolResult?.payload;
+  return (
+    !row.sessionTool &&
+    !row.toolDecision &&
+    !result?.omittedPatches?.length &&
+    invocation.action?.kind !== "fileChange" &&
+    result?.action?.kind !== "fileChange"
+  );
+}
+
+/** Match a live command to an eligible opening. After it ends only its own command id matches. */
 export function opensCommand(row: ProjectedTranscriptRow, command: RunningCommand): boolean {
+  if (row.commandEnd) return row.commandEnd.commandId === command.commandId;
   return (
     command.toolCallId !== undefined &&
     row.kind === "run" &&
-    row.type === TOOL_CALL_OPENING_EVENT_TYPE &&
+    row.superseded === undefined &&
+    canOpenCommand(row) &&
     row.runId === command.runId &&
     transcriptToolCallIdOf(row.category, row.payload) === command.toolCallId
   );

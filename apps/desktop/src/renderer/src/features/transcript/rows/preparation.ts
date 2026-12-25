@@ -23,6 +23,7 @@ import { outputKindOf } from "./bodies/output-kinds.js";
 import { DrawnBlockWaits } from "./drawn-block-waits.js";
 import { type RowParse } from "./prepared-bodies.js";
 import { classifyTranscriptRow, isFoldableCall } from "./kind.js";
+import { toolRowHeadingOf } from "./tool-heading.js";
 import { userMessageMarkdownOf } from "./user-message.js";
 import { JsonReply } from "./markdown/json-reply.js";
 import { MarkdownBodyBlocks } from "./markdown/body-blocks/reader.js";
@@ -398,7 +399,8 @@ class ToolRowPreparation implements TranscriptRowPreparation {
     // A folded call draws no output, so it waits on no parse until it opens.
     const isFolded =
       this.#sources.isCallFolded(rowId) && isFoldableCall(this.#row, liveText !== undefined);
-    const content = this.#row.content;
+    const content =
+      toolRowHeadingOf(this.#row).outputId === undefined ? undefined : this.#row.content;
     this.#output.read(
       isFolded
         ? undefined

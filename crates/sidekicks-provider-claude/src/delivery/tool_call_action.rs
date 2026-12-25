@@ -164,6 +164,7 @@ impl ClaudeToolHeading {
             tool_call_id: Some(tool_call_id),
             duration_ms,
             omitted_patches: None,
+            patch_output: None,
             action,
             source_epoch: None,
             source_position: None,

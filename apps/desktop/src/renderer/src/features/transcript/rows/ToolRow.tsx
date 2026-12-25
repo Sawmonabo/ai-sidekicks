@@ -62,9 +62,8 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const inputOnly = holdsToolInput(row);
   const input = inputOnly ? row.content : row.toolResult?.arguments;
   const hasOutput =
-    !heading.patchCall &&
     !row.toolDecision &&
-    (liveText !== undefined || (!inputOnly && hasToolBody(row)));
+    (liveText !== undefined || (heading.outputId !== undefined && hasToolBody(row)));
   const output = hasOutput
     ? (liveText ?? (row.content?.status === "available" ? row.content.body : undefined))
     : undefined;
@@ -78,7 +77,8 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       const text = withoutResidualEscapesInPieces(output, ownerWindow);
       return text instanceof Promise ? text.then((stripped) => ({ text: stripped })) : { text };
     }
-    return fullReads!.readFullBody(row.toolResult?.id ?? row.id).then(async (reply) => {
+    if (!fullReads || heading.outputId === undefined) throw new Error("Output unavailable");
+    return fullReads.readFullBody(heading.outputId).then(async (reply) => {
       if (reply.status === "refused") throw new RefusalError(reply.refusal);
       if (reply.value.status === "unavailable") throw new Error("Output unavailable");
       return {
@@ -105,7 +105,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
         content={row.content}
         liveText={liveText}
         sourceId={row.id}
-        largeBodyId={row.toolResult?.id}
+        largeBodyId={heading.outputId}
         footnotes={props.footnotes}
         label={`Output of ${word}`}
         opening={props.outputOpening}
@@ -148,9 +148,9 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
       failed={failed}
       open={open}
       onToggle={hasDetails ? props.onDensityToggle : undefined}
+      patches={changes}
       result={reason ?? body}
     >
-      {changes}
       {hasReason ? body : null}
       {canCopy || moreInput ? (
         <div className="meridian-transcript-tool__actions">
@@ -164,9 +164,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const patches = inlineCardRegistry.render(
     {
       kind: "patches",
-      sessionId: row.sessionId,
-      toolCallId: patchCall,
-      rowId: row.toolResult?.id ?? row.id,
+      ...patchCall,
       held: toggles?.cardFolds,
       open,
       renderChanges,

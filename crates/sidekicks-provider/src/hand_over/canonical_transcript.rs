@@ -267,7 +267,7 @@ where
         let HydratedPage {
             mut events,
             oversized,
-        } = read_run_close(reads, session_id, run_id, sequence)?;
+        } = read_run_close(reads, session_id, run_id, sequence, bound.before_sequence())?;
         match events.pop() {
             Some(event) => Ok::<_, SessionLogReadError>(event),
             None => reads.load_body(
@@ -285,6 +285,7 @@ where
             after_position,
             TRANSCRIPT_EVENT_TYPES.as_slice(),
             bound.before_sequence(),
+            None,
         )?;
         let Some(last) = page.last_sequence() else {
             break;
@@ -329,6 +330,7 @@ pub(crate) fn read_run_close<DamagedFrom>(
     session_id: &SessionId,
     run_id: &RunId,
     sequence: i64,
+    before_sequence: Option<i64>,
 ) -> Result<HydratedPage, SessionLogReadError>
 where
     DamagedFrom: Fn(&SessionId) -> Option<i64>,
@@ -338,7 +340,8 @@ where
         run_id,
         sequence - 1,
         TOOL_CALL_CLOSE_TYPES.as_slice(),
-        Some(sequence + 1),
+        before_sequence,
+        Some(1),
     )
 }
 
@@ -418,10 +421,8 @@ pub type QueuedMessageReader<'reader> =
 pub(crate) struct TurnFold<'fold, 'reader> {
     read_message: &'fold mut QueuedMessageReader<'reader>,
     open_role: Option<CanonicalTranscriptRole>,
-    /// The run's calls with a stand-in or several closes, by call id.
-    folded_calls: HashMap<String, ToolCallCloses>,
-    /// Each call's last close by its first, for the calls answered more than once.
-    last_closes: HashMap<i64, i64>,
+    /// Result positions to replace with a later close, or to omit once superseded.
+    folded_calls: HashMap<i64, Option<i64>>,
 }
 
 /// A row's stored body as the fold meets it.
@@ -462,28 +463,23 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
         closes: Vec<ToolCallCloses>,
         read_message: &'fold mut QueuedMessageReader<'reader>,
     ) -> Self {
-        let last_closes = closes
-            .iter()
-            .filter_map(|call| {
-                let (first, last) = (call.first_close?, call.last_close?);
-                (first != last).then_some((first, last))
-            })
-            .collect();
         Self {
             read_message,
             open_role: None,
             folded_calls: closes
                 .into_iter()
-                .map(|call| (call.tool_call_id.clone(), call))
+                .map(|call| (call.position, call.replace_with))
                 .collect(),
-            last_closes,
         }
     }
 
     /// The sequence of the last close of the call `event` first closes, when a later close of it
     /// follows; its reader reads that row and folds it with [`TurnFold::add_in_place_of`].
     pub(crate) fn last_close_for(&self, event: &EventEnvelope) -> Option<i64> {
-        self.last_closes.get(&i64::from(event.sequence)).copied()
+        self.folded_calls
+            .get(&i64::from(event.sequence))
+            .copied()
+            .flatten()
     }
 
     /// Folds one row of the run, its body loaded, handing on what it opens and adds. Fails with
@@ -563,21 +559,10 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
         Ok(None)
     }
 
-    /// Whether a result of call `tool_call_id` placed at `position` stands: a close only at its
-    /// call's first close, and a stand-in only while no close follows.
-    fn is_result_standing(
-        &self,
-        tool_call_id: Option<&ToolCallId>,
-        is_stand_in: bool,
-        position: u64,
-    ) -> bool {
-        let Some(call) = tool_call_id.and_then(|id| self.folded_calls.get(id.as_str())) else {
-            return true;
-        };
-        if is_stand_in {
-            return call.first_close.is_none();
-        }
-        call.first_close == i64::try_from(position).ok()
+    /// A replacement occupies its first close's place. Its original place drops out.
+    fn is_result_standing(&self, position: u64) -> bool {
+        let position = i64::try_from(position).expect("a sequence is a safe integer");
+        !matches!(self.folded_calls.get(&position), Some(None))
     }
 
     /// What the row `event` adds placed at `position`, its body `body`; `None` for a result that
@@ -648,7 +633,7 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
                 TranscriptEventKind::ToolCallBackgrounded => {
                     let moved =
                         read_payload::<ToolCallBackgroundedPayload>(sequence, &event.payload)?;
-                    if !self.is_result_standing(Some(&moved.tool_call_id), true, position) {
+                    if !self.is_result_standing(position) {
                         return Ok(None);
                     }
                     let result = ToolResultRow {
@@ -660,7 +645,7 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
                 }
                 TranscriptEventKind::ToolCallCompleted => {
                     let tool = read_payload::<ToolActivityPayload>(sequence, &event.payload)?;
-                    if !self.is_result_standing(tool.tool_call_id.as_ref(), false, position) {
+                    if !self.is_result_standing(position) {
                         return Ok(None);
                     }
                     let result = ToolResultRow {
@@ -672,7 +657,7 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
                 }
                 TranscriptEventKind::ToolCallFailed => {
                     let tool = read_payload::<ToolCallFailedPayload>(sequence, &event.payload)?;
-                    if !self.is_result_standing(tool.tool_call_id.as_ref(), false, position) {
+                    if !self.is_result_standing(position) {
                         return Ok(None);
                     }
                     // A call that ended with no result carries no body by design, which is no loss.

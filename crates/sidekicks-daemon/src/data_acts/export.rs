@@ -15,11 +15,9 @@
 //! folder the person moved or reused keeps every file in it.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write as _};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -43,9 +41,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::events::content::codec::{BodyStreamError, out_of_memory_read_failure};
-use sidekicks_store::events::content::read::{
-    StoredEventContentRow, hydrate_stored_event, joined_content_length,
-};
+use sidekicks_store::events::content::read::{StoredEventContentRow, hydrate_stored_event};
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, SessionEventReads, SessionLogReadError, UnloadedBodyEvent,
     malformed_body,
@@ -516,7 +512,7 @@ fn write_session(
         if stop.is_cancelled() {
             break;
         }
-        let page = reads.read_page_hydrated(session_id, after_position)?;
+        let page = reads.read_page_hydrated(session_id, after_position, None)?;
         let Some(last) = page.last_sequence() else {
             break;
         };
@@ -554,11 +550,10 @@ fn write_streamed_line(
     connection: &Connection,
     unloaded: UnloadedBodyEvent,
 ) -> Result<(), ExportError> {
-    let UnloadedBodyEvent { event, pieces } = unloaded;
     let shell = serde_json::to_vec(&hydrate_stored_event(StoredEventContentRow {
-        envelope: event.clone(),
+        envelope: unloaded.event.clone(),
         content_payload: Some(String::new()),
-        content_length: joined_content_length(&pieces),
+        content_length: unloaded.content_length(),
     }))?;
     // The body is the line's last text member, so its empty form is the last match.
     let body_start = shell
@@ -569,24 +564,21 @@ fn write_streamed_line(
         - 1;
     file.write_all(&shell[..body_start])?;
     let mut escaped = Vec::new();
-    for piece in &pieces {
-        let ControlFlow::Continue(()) = piece
-            .stream(connection, |frame| {
-                escaped.clear();
-                serde_json::to_writer(&mut escaped, frame).map_err(io::Error::from)?;
-                // The frame's text, without the quotes JSON writes around a string.
-                file.write_all(&escaped[1..escaped.len() - 1])?;
-                Ok(ControlFlow::<Infallible>::Continue(()))
-            })
-            .map_err(|error| match error {
-                BodyStreamError::Read(error) => ExportError::Query(error),
-                BodyStreamError::OutOfMemory => ExportError::Query(out_of_memory_read_failure()),
-                BodyStreamError::Write(error) => ExportError::Write(error),
-                damaged @ BodyStreamError::Damaged(_) => {
-                    ExportError::Log(malformed_body(&event, damaged).into())
-                }
-            })?;
-    }
+    unloaded
+        .stream(connection, |frame| {
+            escaped.clear();
+            serde_json::to_writer(&mut escaped, frame).map_err(io::Error::from)?;
+            // The frame's text, without the quotes JSON writes around a string.
+            file.write_all(&escaped[1..escaped.len() - 1])
+        })
+        .map_err(|error| match error {
+            BodyStreamError::Read(error) => ExportError::Query(error),
+            BodyStreamError::OutOfMemory => ExportError::Query(out_of_memory_read_failure()),
+            BodyStreamError::Write(error) => ExportError::Write(error),
+            damaged @ BodyStreamError::Damaged(_) => {
+                ExportError::Log(malformed_body(&unloaded.event, damaged).into())
+            }
+        })?;
     file.write_all(&shell[body_start..])?;
     file.write_all(b"\n")?;
     Ok(())

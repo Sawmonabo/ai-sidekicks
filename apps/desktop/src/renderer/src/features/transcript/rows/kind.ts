@@ -121,18 +121,14 @@ export function isFoldableCall(row: ProjectedTranscriptRow, hasLiveText: boolean
 /** Whether the service recorded a body for this tool activity. */
 export function hasToolBody(row: ProjectedTranscriptRow): boolean {
   const { content, toolResult } = row;
+  if ((toolResult?.payload?.omittedPatches ?? row.omittedPatches)?.length) return true;
   if (content?.status === "available") return content.body.length > 0;
   if (
     content?.status === "large" ||
     (content?.status === "unavailable" && content.reason !== "absent")
   )
     return true;
-  if (toolResult) {
-    return (
-      (toolResult.payload?.contentLength ?? 0) > 0 ||
-      (toolResult.payload?.omittedPatches?.length ?? 0) > 0
-    );
-  }
+  if (toolResult) return (toolResult.payload?.contentLength ?? 0) > 0;
   return (readWireCount(projectedPayload(row), CONTENT_LENGTH_PAYLOAD_KEY) ?? 0) > 0;
 }
 

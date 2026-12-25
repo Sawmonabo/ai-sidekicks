@@ -45,11 +45,13 @@ export class SessionToolRows {
     const id = payload["toolCallId"];
     if (typeof run !== "string" || typeof id !== "string") return row;
     const key = callKey(row, run, id);
-    const position = this.#calls.get(key);
-    if (position === undefined) {
-      if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) this.#calls.set(key, this.#rows.length);
+    if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
+      // The provider can reuse an id within the same run. Only a new opening starts a new call.
+      this.#calls.set(key, this.#rows.length);
       return row;
     }
+    const position = this.#calls.get(key);
+    if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
     if (opening.sessionTool === undefined) return row;
     const durationMs = readWireCount(payload, "durationMs");

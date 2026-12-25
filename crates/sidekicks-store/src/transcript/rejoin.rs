@@ -32,6 +32,7 @@ use crate::events::session::read::{
     SELECTED_COLUMNS, SessionEventReads, SessionLogReadError, payload_damage_of, readable_event_sql,
 };
 use crate::events::session::skipped_ranges::outside_skipped_ranges_sql;
+use crate::transcript::whole_patch::{OMITTED_PATCHES_PAYLOAD_KEY, PATCH_OUTPUT_PAYLOAD_KEY};
 
 // The event types after which no later piece joins a run's row, so its row has ended: a turn's
 // end and the run's rollback. The run's own end is not one: a run the daemon ends keeps taking its
@@ -56,6 +57,29 @@ pub fn is_row_ending_event_type(event_type: &str) -> bool {
 /// joins the completion's row and is no event of its own.
 pub fn stored_patch_part_sql(event_alias: &str) -> String {
     format!("{event_alias}.patch_file_index IS NOT NULL")
+}
+
+/// Indexed patch parts reconstruct the body only for a completion without printed output.
+/// Window reads, body paging and hydrated history must all join the same pieces.
+pub(crate) fn body_member_sql(anchor: &str, member: &str) -> String {
+    format!(
+        "({member}.patch_file_index IS NULL OR \
+          json_extract({anchor}.payload, '$.{PATCH_OUTPUT_PAYLOAD_KEY}') IS NULL)"
+    )
+}
+
+/// The indexed parts immediately follow the completion. Look up the last sequence
+/// once on its anchor, before filtering skipped or damaged pieces from the join.
+pub(crate) fn expected_patch_parts_sql() -> String {
+    format!(
+        "CASE WHEN json_array_length(event.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}') > 0
+           THEN coalesce((SELECT last.sequence - event.sequence
+                             FROM session_events AS last
+                            WHERE last.session_id = event.session_id
+                              AND last.joins_sequence = event.sequence
+                            ORDER BY last.sequence DESC LIMIT 1), 0)
+         END"
+    )
 }
 
 /// Whether the event aliased `event_alias` stands as a row: it starts one, or it is a piece that
@@ -134,31 +158,43 @@ static ROW_MEMBERS_SQL: LazyLock<String> = LazyLock::new(|| {
         stored_body_length_sql("event"),
     );
     format!(
-        "WITH row_anchor(row_sequence, anchor_sequence) AS (
-         SELECT sequence, coalesce(joins_sequence, sequence) FROM session_events
+        "WITH row_anchor(row_sequence, anchor_sequence, payload) AS (
+         SELECT sequence, coalesce(joins_sequence, sequence), payload FROM session_events
           WHERE session_id = @session_id AND sequence IN (SELECT value FROM json_each(@rows))
        ),
-       member(row_sequence, sequence, content_payload, content_encoding, content_length) AS (
-         SELECT row_anchor.row_sequence, {member_columns}
+       member(row_sequence, sequence, content_payload, content_encoding, content_length,
+              expected_parts) AS (
+         SELECT row_anchor.row_sequence, {member_columns},
+                CASE WHEN json_extract(event.payload, '$.{PATCH_OUTPUT_PAYLOAD_KEY}') IS NULL
+                     THEN {expected_parts} END
            FROM row_anchor
            JOIN session_events AS event
              ON event.session_id = @session_id AND event.sequence = row_anchor.row_sequence
          UNION ALL
-         SELECT row_anchor.row_sequence, {member_columns}
+         SELECT row_anchor.row_sequence, {member_columns}, NULL
            FROM row_anchor
            JOIN session_events AS event
              ON event.session_id = @session_id
             AND event.joins_sequence = row_anchor.anchor_sequence
             AND event.sequence > row_anchor.row_sequence
-          WHERE event.sequence <= @head AND {readable}
+          WHERE event.sequence <= @head AND {readable} AND {body_member}
+       ),
+       joined AS (
+         SELECT row_sequence, sequence,
+                CASE WHEN sum(content_length) OVER pieces <= @load_max_bytes
+                     THEN content_payload END AS body,
+                content_encoding, content_length,
+                max(expected_parts) OVER pieces AS expected, count(*) OVER pieces AS held
+           FROM member
+          WHERE content_payload IS NOT NULL
+         WINDOW pieces AS (PARTITION BY row_sequence)
        )
-     SELECT row_sequence, sequence,
-            CASE WHEN sum(content_length) OVER (PARTITION BY row_sequence) <= @load_max_bytes
-                 THEN content_payload END,
-            content_encoding, content_length
-       FROM member
-      WHERE content_payload IS NOT NULL
+     SELECT row_sequence, sequence, body, content_encoding, content_length
+       FROM joined
+      WHERE expected IS NULL OR (expected > 0 AND expected + 1 = held)
       ORDER BY row_sequence, sequence",
+        expected_parts = expected_patch_parts_sql(),
+        body_member = body_member_sql("row_anchor", "event"),
         readable = readable_event_sql("event"),
     )
 });

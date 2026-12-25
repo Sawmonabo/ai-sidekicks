@@ -7,7 +7,7 @@ import type {
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import type { PublishedText } from "#renderer/lib/text/published.js";
-import type { PatchProjection } from "#renderer/registries/inline-cards/registry.js";
+import type { PatchLocation, PatchProjection } from "#renderer/registries/inline-cards/registry.js";
 import { formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -35,6 +35,14 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
   const word = result?.toolWord ?? input.toolWord ?? originalName ?? (ending ? "Command" : "Tool");
   const subject = action?.kind === "tool" ? undefined : action?.subject;
   const patches = result?.omittedPatches ?? input.omittedPatches ?? row.omittedPatches;
+  const toolCallId = result?.toolCallId ?? input.toolCallId;
+  // A command's full output may supply the body while the completion still owns the patches.
+  const bodyId = row.toolResult?.id ?? row.id;
+  const rowId = row.toolSourceIds?.["agent.toolCall.completed"] ?? bodyId;
+  const patchCall =
+    patches?.length && toolCallId && row.type !== "agent.toolCall.failed" && !row.toolResult?.failed
+      ? { sessionId: row.sessionId, toolCallId, rowId }
+      : undefined;
   const file =
     action && subject && (action.kind === "fileRead" || action.kind === "fileChange")
       ? {
@@ -62,7 +70,13 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
     originalName,
     argument,
     file,
-    patchCall: patches?.length ? (result?.toolCallId ?? input.toolCallId) : undefined,
+    patchCall,
+    outputId:
+      (!!patches?.length && rowId === bodyId && !(result ?? input).patchOutput) ||
+      decision ||
+      holdsToolInput(row)
+        ? undefined
+        : bodyId,
     server: result?.mcpServerLabel ?? input.mcpServerLabel,
     elapsed: duration === undefined ? undefined : formatToolDuration(duration),
     failed: failed || decision !== undefined,
@@ -140,7 +154,9 @@ interface ToolRowHeading {
   readonly server: string | undefined;
   readonly argument: string;
   readonly file: TranscriptFile | undefined;
-  readonly patchCall: ToolActivityPayload["toolCallId"];
+  readonly patchCall: PatchLocation | undefined;
+  /** The event holding the printed result. A file list and call input are not output. */
+  readonly outputId: string | undefined;
   readonly elapsed: string | undefined;
   readonly failed: boolean;
   readonly exit: string | undefined;

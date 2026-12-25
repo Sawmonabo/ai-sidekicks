@@ -12,37 +12,46 @@ use super::{SessionEventReads, SessionLogReadError, payload_damage_of, readable_
 use crate::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use crate::transcript::rejoin::row_condition_sql;
 
-/// One of a run's tool calls whose result folds: where its closes, its `completed` and `failed`
-/// rows, sit in the log.
+/// One result whose position the fold changes. A new invocation starts a new call even
+/// when the provider reuses an id in the same run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCallCloses {
-    /// The provider's id of the call.
-    pub tool_call_id: String,
-    /// The sequence of the call's first close; `None` for a held call no close has answered.
-    pub first_close: Option<i64>,
-    /// The sequence of the call's last close; `None` as `first_close` is.
-    pub last_close: Option<i64>,
+    /// The sequence of a result or a stand-in.
+    pub position: i64,
+    /// The last close to place here, or none when this position disappears.
+    pub replace_with: Option<i64>,
 }
 
-// A run's calls with a `backgrounded` row or more than one close, grouped by the call id in the
-// payload. Each type is a literal so the run-and-type index serves the read; a row with no call id
-// is left out, and a row counts only where the page reads take it as a row.
+// Count openings separately within each id. The last close replaces the first one,
+// superseding later closes and the backgrounded stand-in. A call still running keeps
+// its stand-in. No result belonging to another opening participates in that decision.
 static TOOL_CALL_CLOSES_SQL: LazyLock<String> = LazyLock::new(|| {
+    let invoked = SessionEventType::AgentToolCallInvoked.as_str();
     let backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str();
     let completed = SessionEventType::AgentToolCallCompleted.as_str();
     let failed = SessionEventType::AgentToolCallFailed.as_str();
     format!(
-        "SELECT json_extract(event.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}'),
-            MIN(CASE WHEN event.type <> '{backgrounded}' THEN event.sequence END),
-            MAX(CASE WHEN event.type <> '{backgrounded}' THEN event.sequence END)
-       FROM session_events AS event
-      WHERE event.session_id = @session_id AND event.run_id = @run_id
-        AND event.type IN ('{backgrounded}', '{completed}', '{failed}')
-        AND json_extract(event.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}') IS NOT NULL
-        AND {readable} AND {row}
-      GROUP BY json_extract(event.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
-     HAVING MAX(event.type = '{backgrounded}')
-         OR COUNT(CASE WHEN event.type <> '{backgrounded}' THEN 1 END) > 1",
+        "WITH calls AS (
+           SELECT event.sequence, event.type,
+                  json_extract(event.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}') AS call_id,
+                  SUM(event.type = '{invoked}') OVER (
+                    PARTITION BY json_extract(event.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+                    ORDER BY event.sequence) AS opening
+             FROM session_events AS event
+            WHERE event.session_id = @session_id AND event.run_id = @run_id
+              AND event.type IN ('{invoked}', '{backgrounded}', '{completed}', '{failed}')
+              AND {readable} AND {row}
+         ), results AS (
+           SELECT sequence,
+                  MIN(CASE WHEN type <> '{backgrounded}' THEN sequence END) OVER call_rows AS first,
+                  MAX(CASE WHEN type <> '{backgrounded}' THEN sequence END) OVER call_rows AS last
+             FROM calls
+            WHERE call_id IS NOT NULL AND type <> '{invoked}'
+           WINDOW call_rows AS (PARTITION BY call_id, opening)
+         )
+         SELECT sequence, CASE WHEN sequence = first THEN last END
+           FROM results
+          WHERE first IS NOT NULL AND (sequence <> first OR first <> last)",
         readable = readable_event_sql("event"),
         row = row_condition_sql("event"),
     )
@@ -52,10 +61,8 @@ impl<DamagedFrom> SessionEventReads<'_, DamagedFrom>
 where
     DamagedFrom: Fn(&SessionId) -> Option<i64>,
 {
-    /// Run `run_id`'s tool calls below the read bound `before_sequence` sets, as
-    /// [`Self::read_bound`] answers it, that have a `backgrounded` row or more than one close, in
-    /// no set order. Fails as every read does, naming the first row whose payload no JSON function
-    /// reads, as [`payload_damage_of`] names it.
+    /// The result positions the fold replaces or skips below the given bound.
+    /// Reports the damaged event if SQLite cannot read its JSON.
     pub fn read_run_tool_call_closes(
         &self,
         session_id: &SessionId,
@@ -74,9 +81,8 @@ where
                     },
                     |row| {
                         Ok(ToolCallCloses {
-                            tool_call_id: row.get(0)?,
-                            first_close: row.get(1)?,
-                            last_close: row.get(2)?,
+                            position: row.get(0)?,
+                            replace_with: row.get(1)?,
                         })
                     },
                 )?

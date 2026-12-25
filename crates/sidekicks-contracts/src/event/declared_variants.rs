@@ -20,10 +20,10 @@ use crate::session::id::SessionId;
 use crate::transcript::row::TranscriptOmittedPatch;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::voice::MessageOrigin;
-use crate::wire::Never;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::text::FreeFormText;
+use crate::wire::{Never, True};
 
 /// How a stored body's bytes are encoded when they are not its UTF-8 as it is: a body of 1 KiB or
 /// more is compressed, and its payload names the encoding so a reader decodes it.
@@ -402,11 +402,8 @@ macro_rules! tool_activity_payload {
                 )]
                 #[schemars(with = "SafeInt<0>")]
                 pub duration_ms: Option<SafeInt<0>>,
-                /// On a completion whose body holds its file patches, every file in the body's
-                /// order with its patch's UTF-8 size, so a row whose body is too large to travel
-                /// still names them; set by the producer. A body naming files is stored in bounded
-                /// parts of each file, which the patch read pages; an empty list names none, and
-                /// its body is stored as any other.
+                /// The producer names each changed file and its patch's UTF-8 size in order.
+                /// The patch read pages the indexed files independently of any printed text.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
@@ -423,7 +420,17 @@ macro_rules! tool_activity_payload {
 tool_activity_payload! {
     /// The payload of `agent.toolCall.invoked` and `agent.toolCall.completed`; the call's
     /// arguments or result body is kept apart from it. It takes the epoch stamp.
-    pub struct ToolActivityPayload {}
+    pub struct ToolActivityPayload {
+        /// The completion's body holds the tool's printed output alongside separately indexed
+        /// patches. A patch-only completion's body reconstructs its file list.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        pub patch_output: Option<True>,
+    }
 }
 
 tool_activity_payload! {
@@ -457,8 +464,8 @@ tool_call_payload! {
 }
 
 impl ToolActivityPayload {
-    /// The same call's `agent.toolCall.failed` payload, every member carried across, with why it
-    /// ended where it ended with no result.
+    /// The call's failure payload, without a successful completion's printed-output marker.
+    /// A call that ended without a result carries its cause.
     pub fn into_failed(self, end_cause: Option<ToolCallEndCause>) -> ToolCallFailedPayload {
         ToolCallFailedPayload {
             session_id: self.session_id,

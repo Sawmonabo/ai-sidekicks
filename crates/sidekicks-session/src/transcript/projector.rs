@@ -20,17 +20,18 @@ use sidekicks_contracts::transcript::content::TranscriptRowContent;
 use sidekicks_contracts::transcript::limits::TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES;
 use sidekicks_contracts::transcript::row::{
     RollbackBoundaryType, RunLifecycleCategory, RunScopedTranscriptEntry, TranscriptEntry,
-    TranscriptOmittedPatch, TranscriptReadRow, TranscriptRollbackBoundary,
+    TranscriptReadRow, TranscriptRollbackBoundary,
 };
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::integer::count_bound;
-use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_store::events::session::read::{
     MalformedStoredEventError, MalformedStoredEventFault, SessionEventReads, readable_event_sql,
     session_read_bound,
 };
 use sidekicks_store::transcript::rejoin::{RowReads, joined_body_of, joined_row_content_of};
-use sidekicks_store::transcript::whole_patch::OMITTED_PATCHES_PAYLOAD_KEY;
+use sidekicks_store::transcript::whole_patch::{
+    OmittedPatches, PATCH_OUTPUT_PAYLOAD_KEY, named_patches,
+};
 
 use crate::messaging::exchanges::ended_exchange_sql;
 use crate::run::agent::read_session_lead;
@@ -267,36 +268,25 @@ fn row_of(
     })
 }
 
-/// The patches a tool completion's row names as left out.
-type OmittedPatches = BoundedVec<TranscriptOmittedPatch, 1, { usize::MAX }>;
-
-// The patches a tool completion's row leaves out: every file its producer named, when its body is
-// too large to travel with the row and the list names one. A list that does not read is a malformed
-// stored row.
+// Only a small, available patch-only body already carries its files. A completion with
+// printed output keeps every patch separate even when the output itself travels inline.
 fn omitted_patches_of(
     event: &EventEnvelope,
     content: &TranscriptRowContent,
 ) -> Result<Option<OmittedPatches>, MalformedStoredEventError> {
     if event.event_type.0.as_str() != SessionEventType::AgentToolCallCompleted.as_str()
-        || !matches!(content, TranscriptRowContent::Large { .. })
+        || (matches!(content, TranscriptRowContent::Available { .. })
+            && !event.payload.contains_key(PATCH_OUTPUT_PAYLOAD_KEY))
     {
         return Ok(None);
     }
-    let Some(patches) = event.payload.get(OMITTED_PATCHES_PAYLOAD_KEY) else {
-        return Ok(None);
-    };
-    if patches.as_array().is_some_and(Vec::is_empty) {
-        return Ok(None);
-    }
-    serde_json::from_value(patches.clone())
-        .map(Some)
-        .map_err(|cause| MalformedStoredEventError {
-            event_id: event.id.as_str().to_owned(),
-            session_id: event.session_id.to_string(),
-            sequence: i64::from(event.sequence),
-            fault: MalformedStoredEventFault::Column {
-                column: "payload",
-                cause: Some(Box::new(cause)),
-            },
-        })
+    named_patches(&event.payload).map_err(|cause| MalformedStoredEventError {
+        event_id: event.id.as_str().to_owned(),
+        session_id: event.session_id.to_string(),
+        sequence: i64::from(event.sequence),
+        fault: MalformedStoredEventFault::Column {
+            column: "payload",
+            cause: Some(Box::new(cause)),
+        },
+    })
 }

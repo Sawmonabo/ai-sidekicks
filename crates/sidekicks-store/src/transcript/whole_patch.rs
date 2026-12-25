@@ -1,12 +1,13 @@
 //! One file's whole patch as a driver reads it from a provider's file change and as a tool
 //! completion stores it, before the patch read pages it into the bounded pieces a client reads. A
 //! completion's file list `{"files": [...]}` is stored in parts: the completion's own row keeps the
-//! list's opening, and each file is a header part, holding the file up to its text, the parts of
-//! its text, each at most one stored body's cap, and a tail closing it, so the parts' bodies joined
-//! read as the list again and a read of a range of one file's text loads only the parts it covers.
+//! printed output if present, otherwise the list's opening. Each file has a header up to its text,
+//! the parts of its text, each at most one stored body's cap, and a tail closing it. A range of
+//! one file's text loads only the parts it covers.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::transcript::content::{
@@ -14,12 +15,37 @@ use sidekicks_contracts::transcript::content::{
 };
 use sidekicks_contracts::transcript::row::TranscriptOmittedPatch;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::list::BoundedVec;
 
-/// The payload member of a tool completion that names the files its body's patches cover; a
-/// completion naming one or more stores its body in parts of each file.
+/// The completion payload member naming files whose patches are stored in indexed parts.
 pub const OMITTED_PATCHES_PAYLOAD_KEY: &str = "omittedPatches";
 
-/// What a patch-bearing completion's own row stores: the file list's opening.
+/// The completion's body is the printed text and its patches are read separately.
+pub const PATCH_OUTPUT_PAYLOAD_KEY: &str = "patchOutput";
+
+/// The files a completion identifies for indexed reads.
+pub type OmittedPatches = BoundedVec<TranscriptOmittedPatch, 1, { usize::MAX }>;
+
+/// Whether this payload names any patches, without copying the list.
+pub fn has_patch_files(payload: &Map<String, Value>) -> bool {
+    payload
+        .get(OMITTED_PATCHES_PAYLOAD_KEY)
+        .and_then(Value::as_array)
+        .is_some_and(|files| !files.is_empty())
+}
+
+/// Reads the named files, rejecting malformed entries and treating an empty list as absent.
+pub fn named_patches(
+    payload: &Map<String, Value>,
+) -> Result<Option<OmittedPatches>, serde_json::Error> {
+    payload
+        .get(OMITTED_PATCHES_PAYLOAD_KEY)
+        .filter(|named| !named.as_array().is_some_and(Vec::is_empty))
+        .map(OmittedPatches::deserialize)
+        .transpose()
+}
+
+/// What a patch-only completion's own row stores: the file list's opening.
 pub(crate) const PATCH_FILES_OPENING: &str = "{\"files\":[";
 
 /// What stands between two files of the list.
@@ -139,10 +165,17 @@ impl WholePatchFile {
     }
 }
 
-/// The body a tool completion whose patches cover `files` carries before it is stored in parts:
-/// the file list `{"files": [...]}`, each file whole.
-pub fn stored_patch_files_body(files: &[WholePatchFile]) -> String {
-    serde_json::json!({ "files": files }).to_string()
+/// The provider's files and any separately printed output, before the append partitions them.
+/// The temporary envelope is never the body of a completion with printed output.
+pub fn stored_patch_files_body(files: &[WholePatchFile], output: &str) -> String {
+    #[derive(Serialize)]
+    struct Completion<'a> {
+        files: &'a [WholePatchFile],
+        #[serde(skip_serializing_if = "str::is_empty")]
+        output: &'a str,
+    }
+
+    serde_json::to_string(&Completion { files, output }).expect("a file list serializes")
 }
 
 /// What a tool completion's payload names for each of `files`, so the append stores its body in

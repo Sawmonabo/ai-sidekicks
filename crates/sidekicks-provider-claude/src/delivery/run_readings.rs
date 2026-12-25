@@ -134,7 +134,7 @@ pub(crate) struct ClaudeRowDelivery {
     pub(crate) operation: Option<(String, bool)>,
     /// The row.
     pub(crate) row: ClaudeRow,
-    /// The prose or patch the row carries, stored beside its payload.
+    /// The prose and any patch the row carries, stored beside its payload.
     pub(crate) body: Option<String>,
     /// The message or streamed block the row came from, whose events a choice names later.
     pub(crate) message_key: Option<ClaudeMessageKey>,
@@ -163,8 +163,8 @@ impl ClaudeRowDelivery {
                 ClaudeRow::Late(row),
                 Some(match body {
                     ClaudeMessageBody::Text(text) => text,
-                    ClaudeMessageBody::Patch(file) => {
-                        stored_patch_files_body(std::slice::from_ref(&file))
+                    ClaudeMessageBody::Patch { file, output } => {
+                        stored_patch_files_body(std::slice::from_ref(&file), &output)
                     }
                 }),
             ),

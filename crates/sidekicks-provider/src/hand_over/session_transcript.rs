@@ -202,6 +202,7 @@ where
             after_position,
             TRANSCRIPT_EVENT_TYPES.as_slice(),
             None,
+            None,
         )
     }
 
@@ -220,7 +221,7 @@ where
         run_id: &RunId,
         sequence: i64,
     ) -> Result<HydratedPage, SessionLogReadError> {
-        read_run_close(self.reads, session_id, run_id, sequence)
+        read_run_close(self.reads, session_id, run_id, sequence, None)
     }
 
     fn stream_body<Stop>(
