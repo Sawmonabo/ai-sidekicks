@@ -225,7 +225,7 @@ function selectedContentOf(
   }
   // A file path, address or row label remains part of the selected text when it's pressable.
   for (const link of content.querySelectorAll(
-    "button.meridian-web-link, button[data-copy-as-text]",
+    ".meridian-web-link[data-address], button[data-copy-as-text]",
   )) {
     const address = link.getAttribute("data-address");
     if (address === null) {

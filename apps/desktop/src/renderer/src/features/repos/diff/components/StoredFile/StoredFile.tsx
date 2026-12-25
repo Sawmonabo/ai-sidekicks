@@ -10,6 +10,7 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
+import { isSavedFolder } from "#renderer/lib/wire/artifact.js";
 import { formatCount, formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { WorkerPort } from "#renderer/lib/worker-port.js";
 import { readArtifactPayload } from "#renderer/services/artifacts/payload-read.js";
@@ -223,9 +224,7 @@ async function readVersion(
       number: reply.versionNumber,
       count: reply.versionCount,
       text:
-        reply.manifest.metadata["mediaType"] !== "inode/directory" &&
-        content.status === "text" &&
-        !content.text.includes("\0")
+        !isSavedFolder(reply.manifest) && content.status === "text" && !content.text.includes("\0")
           ? content.text
           : undefined,
     },

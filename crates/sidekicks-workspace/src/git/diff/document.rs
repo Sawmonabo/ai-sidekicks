@@ -1,6 +1,7 @@
 //! A reply uses the session's working directory. Review uses the checkout's spelling of a
 //! path, even when the session started in a subdirectory. Resolve both on the owning disk.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
+use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{
@@ -17,7 +19,7 @@ use sidekicks_contracts::repo::git_reads::{
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::path::{
-    SavedPathAction, SavedPathPresence, TranscriptFile, TranscriptPath,
+    SavedPathAction, SavedPathPresence, TRANSCRIPT_PATH_BATCH, TranscriptFile, TranscriptPath,
     TranscriptPathResolveRequest,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -26,6 +28,7 @@ use sidekicks_platforms::{PathRules, entry_identity, real_path};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use unicode_normalization::UnicodeNormalization as _;
 
 use super::DiffError;
 use super::editor::{
@@ -49,6 +52,7 @@ pub async fn resolve_paths(
     request: Option<TranscriptPathResolveRequest>,
 ) -> io::Result<Option<(ReviewCheckout, Vec<TranscriptPath>)>> {
     let root = repository.checkout();
+    let is_managed = !repository.is_project();
     let checked = if let Some(distribution) = distribution_place(place) {
         let passive = matches!(
             request,
@@ -58,7 +62,12 @@ pub async fn resolve_paths(
                     ..
                 })
         );
-        let work = Request(Work::ReplyPaths(root.to_owned(), folder, request));
+        let work = Request(Work::ReplyPaths(
+            root.to_owned(),
+            folder,
+            is_managed,
+            request,
+        ));
         if passive {
             // Rendering prose or a saved version never needs to start a distribution.
             wsl::request_if_running(git.spawner(), distribution, &work)
@@ -68,7 +77,7 @@ pub async fn resolve_paths(
             wsl::request(git.spawner(), distribution, &work).await?
         }
     } else {
-        local_paths(root, folder, request).await?
+        local_paths(root, folder, is_managed, request).await?
     };
     let Some((disk, paths)) = checked else {
         return Ok(None);
@@ -206,6 +215,7 @@ fn stale_target() -> io::Error {
 pub(crate) async fn local_paths(
     root: &Path,
     folder: PathBuf,
+    is_managed: bool,
     request: Option<TranscriptPathResolveRequest>,
 ) -> io::Result<Option<(Sha256Hex, Vec<TranscriptPath>)>> {
     read_within_ceiling(root, move |root| {
@@ -225,16 +235,22 @@ pub(crate) async fn local_paths(
                 (vec![path], true, Some(action))
             }
         };
+        let absent = (!literal).then(|| absent_words(&folder, &paths));
         let paths = paths
             .into_iter()
-            .map(|path| {
+            .enumerate()
+            .map(|(index, path)| {
                 let target = TranscriptPath {
                     path,
                     file: None,
                     change_candidate: None,
                     presence: None,
                 };
-                resolve_one(root, &folder, target, literal, saved)
+                if absent.as_ref().is_some_and(|missing| missing[index]) {
+                    Ok(target)
+                } else {
+                    resolve_one(root, &folder, target, is_managed, literal, saved)
+                }
             })
             .collect::<io::Result<_>>();
         match checkout_identity(root, &folder) {
@@ -245,6 +261,48 @@ pub(crate) async fn local_paths(
         }
     })
     .await
+}
+
+// A name without an extension can also be an ordinary word in a paragraph. Rule out
+// missing words with one directory listing, retaining only the batch's own candidates.
+// A possible match still needs the same containment and file checks as an explicit path.
+fn absent_words(folder: &Path, paths: &[FilesystemPath]) -> Vec<bool> {
+    let mut absent = vec![false; paths.len()];
+    let mut words = HashMap::<String, Vec<usize>>::new();
+    let key = |name: &str| {
+        let native = PathRules::NATIVE.environment_name_key(name);
+        fold_name(&native.nfd().collect::<String>())
+    };
+    for (index, path) in paths.iter().enumerate() {
+        let name = path.as_str();
+        if name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            words.entry(key(name)).or_default().push(index);
+        }
+    }
+    if words.len() < 2 {
+        return absent;
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return absent;
+    };
+    // An incomplete or very large directory falls back to checking the names directly.
+    let limit = words.len().saturating_mul(TRANSCRIPT_PATH_BATCH);
+    for (index, entry) in entries.enumerate() {
+        if index >= limit || words.is_empty() {
+            return absent;
+        }
+        let Ok(entry) = entry else { return absent };
+        if let Some(name) = entry.file_name().to_str() {
+            words.remove(&key(name));
+        }
+    }
+    for index in words.into_values().flatten() {
+        absent[index] = true;
+    }
+    absent
 }
 
 // An id alone can survive a rename or be recycled. Include the resolved names, on the
@@ -282,6 +340,7 @@ fn resolve_one(
     root: &Path,
     folder: &Path,
     mut target: TranscriptPath,
+    is_managed: bool,
     literal: bool,
     saved: Option<SavedPathAction>,
 ) -> io::Result<TranscriptPath> {
@@ -299,7 +358,7 @@ fn resolve_one(
         }
     };
     let joined = folder.join(text);
-    let Ok(relative) = joined.strip_prefix(root) else {
+    let Some(relative) = checkout_relative(root, &joined)? else {
         return Ok(target);
     };
     if !is_checkout_path(relative) {
@@ -340,7 +399,7 @@ fn resolve_one(
         }
         return Ok(target);
     }
-    target.file = checked_file(root, &joined, line, column)?;
+    target.file = checked_file(root, &joined, is_managed, line, column)?;
     if literal {
         // Keep only the supplied name in checkout coordinates. A missing file, a link
         // outside the checkout and a denied read all give the same lexical answer.
@@ -350,9 +409,28 @@ fn resolve_one(
     Ok(target)
 }
 
+// A drive or folder can be printed in another case. Check only a prefix the native
+// rules consider equal and verify it names this checkout before resolving a child.
+fn checkout_relative<'a>(root: &Path, path: &'a Path) -> io::Result<Option<&'a Path>> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Ok(Some(relative));
+    }
+    if !PathRules::NATIVE.is_within(root, path) {
+        return Ok(None);
+    }
+    let mut parts = path.components();
+    let prefix: PathBuf = parts.by_ref().take(root.components().count()).collect();
+    match real_path(&prefix) {
+        Ok(resolved) => Ok((resolved == root).then_some(parts.as_path())),
+        Err(error) if unavailable(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn checked_file(
     root: &Path,
     joined: &Path,
+    is_managed: bool,
     line: Option<SafeInt<1>>,
     column: Option<SafeInt<1>>,
 ) -> io::Result<Option<TranscriptFile>> {
@@ -363,7 +441,11 @@ fn checked_file(
     };
     match open_checkout_file(root, &path) {
         Ok(None) => return Ok(None),
-        Ok(Some(_)) => {}
+        Ok(Some(file)) => {
+            if is_managed && ManagedFile::checked_facts(&file)?.is_none() {
+                return Ok(None);
+            }
+        }
         Err(error) if unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
     };

@@ -1,8 +1,15 @@
 import { type Context, createContext, useMemo } from "react";
 import type { ArtifactListEntry } from "@ai-sidekicks/contracts/artifacts/operations";
+import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { isSavedFolder } from "#renderer/lib/wire/artifact.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { unavailableFile } from "#renderer/services/daemon/session/open-changes.js";
+import { sameCheckout } from "#renderer/services/daemon/session/workspace.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -62,21 +69,60 @@ export async function openChatFile(
   open: ReturnType<typeof useOpenArtifact>,
   whenListed: SessionArtifacts["whenListed"] | undefined,
   signal: AbortSignal,
-  path: string,
-  line: number | undefined,
+  checkout: ReviewCheckout,
+  file: TranscriptFile,
 ): Promise<Refusal | undefined> {
-  const find = (list: ArtifactsSectionState): ArtifactListEntry | undefined =>
-    list.kind === "listed"
-      ? list.rows.find((item) => item.kind === "file" && item.path === path)
-      : undefined;
-  const state = whenListed
-    ? await whenListed(signal, (list) => find(list) !== undefined)
-    : await readArtifactList(artifactOperations(bridge).listArtifacts, session.sessionId, signal);
-  if (!state || isReadAbandoned(signal)) return;
-  if (state.kind === "failed") return state.refusal;
-  const entry = find(state);
-  if (!entry) return unavailableFile();
-  openEntry(open, session.sessionId, entry, line);
+  const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
+  const { path, line } = file;
+  // The disk notice can precede the saved version. Join one list refresh if the
+  // store already has a newer manifest than the one the pane would open.
+  for (const refresh of [false, true]) {
+    const ready = (list: ArtifactsSectionState): boolean =>
+      !refresh &&
+      list.kind === "listed" &&
+      list.rows.some((item) => item.kind === "file" && item.path === path);
+    const state = whenListed
+      ? await whenListed(signal, ready)
+      : await readArtifactList(artifactOperations(bridge).listArtifacts, session.sessionId, signal);
+    if (!state || isReadAbandoned(signal)) return;
+    if (state.kind === "failed") return state.refusal;
+    if (state.kind !== "listed") return unavailableFile();
+    let failure: Refusal | undefined;
+    let stale = false;
+    for (const entry of state.rows) {
+      if (entry.kind !== "file" || entry.path !== path) continue;
+      // A chat can hold the same name on more than one mount. The daemon checks the
+      // manifest against this session's current mount without giving editor access.
+      const reply = await callDaemon(
+        bridge,
+        "transcript.path.resolve",
+        { sessionId, artifactId: entry.manifest.id, path, action: "presence" },
+        { signal },
+      );
+      if (isReadAbandoned(signal)) return;
+      if (reply.status === "refused") {
+        failure = reply.refusal;
+        continue;
+      }
+      const current = reply.value.paths[0];
+      if (
+        !sameCheckout(checkout, reply.value.checkout) ||
+        current?.path !== path ||
+        current.presence?.kind !== "present"
+      ) {
+        return unavailableFile();
+      }
+      if (entry.versionCount !== reply.value.versionCount) {
+        stale = true;
+        break;
+      }
+      if (isSavedFolder(entry.manifest)) return unavailableFile();
+      openEntry(open, session.sessionId, entry, line);
+      return;
+    }
+    if (!stale) return failure ?? unavailableFile();
+  }
+  return unavailableFile();
 }
 
 function openEntry(

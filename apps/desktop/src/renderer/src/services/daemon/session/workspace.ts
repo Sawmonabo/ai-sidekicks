@@ -1,6 +1,6 @@
 // Session panes and folder recovery share the same choice of a ready workspace.
 
-import type { WorkingTreeChange } from "@ai-sidekicks/contracts/repo/git-reads";
+import type { ReviewCheckout, WorkingTreeChange } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { WorkspaceListEntry } from "@ai-sidekicks/contracts/repo/workspace";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -22,6 +22,11 @@ export const NO_INSPECTED_CHECKOUT_SENTENCE = "This session has no workspace to 
 
 /** The checkout the inspector opens on. */
 export type InspectedCheckout = PaneAddressOf<"inspector">["entity"];
+
+/** Both the stored workspace and the disk it resolved to must still agree. */
+export function sameCheckout(left: ReviewCheckout, right: ReviewCheckout): boolean {
+  return left.workspaceId === right.workspaceId && left.version === right.version;
+}
 
 /**
  * Reads the session's workspace: the first one ready, else the first not archived; `undefined`

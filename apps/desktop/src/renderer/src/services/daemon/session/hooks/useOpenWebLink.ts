@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
+import { isLocalServer } from "#renderer/lib/text/printed-address.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -15,7 +16,7 @@ export function useOpenWebLink(
   session: SessionStore | undefined,
 ): (address: URL, inPreview?: boolean) => Promise<Refusal | undefined> {
   return useCallback(
-    async (address: URL, inPreview = isLocal(address)) => {
+    async (address: URL, inPreview = isLocalServer(address)) => {
       if (inPreview && session && session.snapshot().shape !== "chat") {
         const sessionId = session.sessionId as SessionId;
         const reply = await callDaemon(bridge, "preview.page.open", {
@@ -37,17 +38,5 @@ export function useOpenWebLink(
       }
     },
     [bridge, frameStore, session],
-  );
-}
-
-function isLocal(address: URL): boolean {
-  const host = address.hostname;
-  return (
-    host === "localhost" ||
-    host === "localhost." ||
-    host === "[::1]" ||
-    host === "[::]" ||
-    host === "0.0.0.0" ||
-    /^127(?:\.\d+){3}$/u.test(host)
   );
 }

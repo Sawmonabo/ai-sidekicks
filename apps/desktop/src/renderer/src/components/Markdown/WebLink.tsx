@@ -1,15 +1,21 @@
-import { createContext, useContext, useMemo, useState } from "react";
+import { createContext, useContext, useMemo } from "react";
 import { parseAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import {
+  PRINTED_ADDRESS,
+  printedLinkText,
+  webDestination,
+} from "#renderer/lib/text/printed-address.js";
 import { navigationRoute } from "#renderer/routing/readers.js";
 import { KeyboardConventionContext } from "../ChordHint/ChordHint.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 import { RouteLink, type RouteNavigation } from "../RouteLink/RouteLink.js";
 
-import { renderWorkspaceFiles } from "./WorkspaceFile.js";
+import { WorkspaceFile } from "./WorkspaceFile.js";
+import { useWorkspaceOpen } from "./hooks/useWorkspaceOpen.js";
 import "./WebLink.css";
 
 interface LinkActions {
@@ -38,7 +44,7 @@ export function WebLink(props: {
 }): React.JSX.Element {
   const links = useContext(LinkContext);
   const convention = useContext(KeyboardConventionContext);
-  const [refusal, setRefusal] = useState<Refusal | undefined>(undefined);
+  const { run, refusal } = useWorkspaceOpen(links ?? LinkContext, props.address, "open link");
   if (!links) return <span className="meridian-markdown__link--inert">{props.children}</span>;
   const { labelText } = props;
   const showsAddress =
@@ -59,7 +65,8 @@ export function WebLink(props: {
       </HoverLabel>
     );
   }
-  const address = URL.parse(props.address);
+  const destination = webDestination(props.address);
+  const address = URL.parse(destination);
   if (!address || webAddressFault(address) !== null) {
     const blocked = address && address.protocol !== "mailto:";
     return (
@@ -72,7 +79,7 @@ export function WebLink(props: {
     );
   }
   // A literal link can still mask its host behind user information or a Unicode spelling.
-  const authority = props.address.split(/[/?#]/u, 4)[2];
+  const authority = destination.split(/[/?#]/u, 4)[2];
   const showsOrigin = labelText === address.origin || (showsAddress && authority === address.host);
   return (
     <>
@@ -84,20 +91,20 @@ export function WebLink(props: {
           onClick={(event) => {
             event.stopPropagation();
             const modifier = convention && event.getModifierState(convention.applicationModifier);
-            void links.open(address, props.isOutput ? undefined : modifier).then(setRefusal);
+            run(() => links.open(address, props.isOutput ? undefined : modifier));
           }}
         >
           {props.children}
         </button>
       </HoverLabel>
-      {refusal ? <InlineRefusal {...refusal} /> : null}
+      {refusal && (
+        <span data-copy-excluded="">
+          <InlineRefusal {...refusal} />
+        </span>
+      )}
     </>
   );
 }
-
-// A tool can print several URLs in one styled run. A loopback host can omit its scheme.
-const PRINTED_ADDRESS =
-  /(?<![\w./@-])(?:https?:\/\/[^\s<>"'`]+|(?:localhost|127\.0\.0\.1|\[::1\]):\d+\b(?:[/?#][^\s<>"'`]*)?)/giu;
 
 /** Marks printed links without changing surrounding whitespace or punctuation. */
 export function renderPrintedLinks(
@@ -105,23 +112,20 @@ export function renderPrintedLinks(
   isOutput: boolean,
   checksFiles = false,
 ): React.ReactNode {
-  const prose = (value: string): React.ReactNode =>
-    checksFiles ? renderWorkspaceFiles(value) : value;
+  const prose = (value: string, start = 0): React.ReactNode =>
+    checksFiles && value ? <WorkspaceFile key={`prose:${start}`} prose={value} /> : value;
   if (!text.includes(":")) return prose(text);
   const parts: React.ReactNode[] = [];
   let offset = 0;
   for (const match of text.matchAll(PRINTED_ADDRESS)) {
-    let end = match[0].length;
-    while (end > 0 && ".,;:!?)]}".includes(match[0].charAt(end - 1))) end -= 1;
-    const label = match[0].slice(0, end);
-    const address = /^https?:/iu.test(label) ? label : `http://${label}`;
-    parts.push(prose(text.slice(offset, match.index)));
+    const label = printedLinkText(match[0]);
+    parts.push(prose(text.slice(offset, match.index), offset));
     parts.push(
-      <WebLink key={match.index} address={address} labelText={label} isOutput={isOutput}>
+      <WebLink key={match.index} address={label} labelText={label} isOutput={isOutput}>
         {label}
       </WebLink>,
     );
     offset = match.index + label.length;
   }
-  return offset === 0 ? prose(text) : [...parts, prose(text.slice(offset))];
+  return offset === 0 ? prose(text) : [...parts, prose(text.slice(offset), offset)];
 }

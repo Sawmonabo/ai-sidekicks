@@ -177,8 +177,8 @@ function conversationFiles({
               openArtifact,
               whenListed,
               signal,
-              checked.path,
-              checked.line,
+              checkout,
+              checked,
             );
           }
           return unavailableFile();
@@ -192,7 +192,7 @@ function conversationFiles({
       canOpenPanes && isProject
         ? (owner) => openReview(bridge, session, frameStore, owner, "changes")
         : undefined,
-    subscribe: (path, listener) => files.subscribe(ownerWindow, path, listener),
+    subscribe: (paths, listener) => files.subscribe(ownerWindow, paths, listener),
     file: (path) => files.file(path),
   };
 }

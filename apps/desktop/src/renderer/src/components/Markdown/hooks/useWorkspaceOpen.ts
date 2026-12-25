@@ -4,10 +4,13 @@ import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 
-/** Keep the failure beside the pressed file. A recycled row drops its pending press and words. */
+/** Keep the failure beside the pressed link. A recycled row drops its pending press and words. */
 export function useWorkspaceOpen(
   subject: object,
   path: string | undefined,
+  action: "open file" | "open link" | "open Review" = path === undefined
+    ? "open Review"
+    : "open file",
 ): {
   readonly run: (open: (signal: AbortSignal) => Promise<Refusal | undefined>) => void;
   readonly refusal: InlineRefusalProps | undefined;
@@ -21,7 +24,7 @@ export function useWorkspaceOpen(
   return {
     refusal: value && {
       code: value.code,
-      detail: refusedActWords(path === undefined ? "open Review" : "open file", value),
+      detail: refusedActWords(action, value),
       attempt: value,
       isQuiet: true,
     },

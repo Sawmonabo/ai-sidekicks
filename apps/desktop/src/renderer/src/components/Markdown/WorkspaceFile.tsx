@@ -1,9 +1,10 @@
-import { createContext, useContext, useLayoutEffect, useRef } from "react";
+import { createContext, useContext, useLayoutEffect, useMemo, useRef } from "react";
 import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { isFileDestination, printedLinkText } from "#renderer/lib/text/printed-address.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 import { paintWhenUnselected } from "./highlight/selection.js";
@@ -18,7 +19,7 @@ export type CheckedFile = TranscriptFile & {
 /** The session checks only names visible in the conversation. */
 export interface WorkspaceFileLinks {
   readonly isProject: boolean;
-  readonly subscribe: (path: string, listener: () => void) => () => void;
+  readonly subscribe: (paths: ReadonlySet<string>, listener: () => void) => () => void;
   readonly file: (path: string) => CheckedFile | undefined;
   readonly open:
     | ((file: CheckedFile | TranscriptFile, signal: AbortSignal) => Promise<Refusal | undefined>)
@@ -32,14 +33,11 @@ export const WorkspaceFiles: React.Context<WorkspaceFileLinks | undefined> = cre
   WorkspaceFileLinks | undefined
 >(undefined);
 
-/** Keep the label verbatim while the workspace answers or if the candidate is not a file. */
-export function WorkspaceFile(props: WorkspaceFileProps): React.JSX.Element {
+/** Keep the text verbatim until the session confirms the names of files in this passage. */
+export function WorkspaceFile(source: FileSource): React.JSX.Element {
   const links = useContext(WorkspaceFiles);
-  const path = props.path;
-  if (!links?.open || !path || path.includes("\0") || [...path].length > FILE_PATH_MAX_LEN) {
-    return <>{props.children}</>;
-  }
-  return <CandidateLink {...props} links={links} open={links.open} />;
+  if (!links?.open) return <>{"prose" in source ? source.prose : source.children}</>;
+  return <CandidateLinks source={source} links={links} open={links.open} />;
 }
 
 interface WorkspaceFileProps {
@@ -48,67 +46,119 @@ interface WorkspaceFileProps {
   readonly children: React.ReactNode;
 }
 
-function CandidateLink({
+type FileSource = WorkspaceFileProps | { readonly prose: string };
+type OpenFile = NonNullable<WorkspaceFileLinks["open"]>;
+
+function CandidateLinks({
+  source,
   links,
   open,
-  ...props
-}: WorkspaceFileProps & {
+}: {
+  readonly source: FileSource;
   readonly links: WorkspaceFileLinks;
-  readonly open: NonNullable<WorkspaceFileLinks["open"]>;
+  readonly open: OpenFile;
 }): React.JSX.Element {
   const label = useRef<HTMLSpanElement>(null);
-  const path = props.path;
-  const { value: file, publish } = useSubjectScopedState(links, path, () => links.file(path));
+  const isProse = "prose" in source;
+  const text = isProse ? source.prose : source.path;
+  const mentions = useMemo(() => mentionsIn(text, isProse), [text, isProse]);
+  const paths = useMemo(() => new Set(mentions.map(({ path }) => path)), [mentions]);
+  const key = isProse ? `prose:${text}` : `path:${text}`;
+  const { value: files, publish } = useSubjectScopedState(links, key, () =>
+    checkedFiles(links, paths),
+  );
   useLayoutEffect(() => {
+    if (paths.size === 0) return;
     let cancel: (() => void) | undefined;
     const refresh = (): void => {
       cancel?.();
-      cancel = paintWhenUnselected(label.current, () => publish(links.file(path)));
+      cancel = paintWhenUnselected(label.current, () =>
+        publish((previous) => checkedFiles(links, paths, previous)),
+      );
     };
-    const detach = links.subscribe(path, refresh);
+    const detach = links.subscribe(paths, refresh);
     refresh();
     return () => {
       cancel?.();
       detach();
     };
-  }, [links, path, publish]);
+  }, [links, paths, publish]);
+
+  if (isProse) {
+    return <span ref={label}>{drawFiles(text, mentions, files, open)}</span>;
+  }
+  const file = files.get(text);
   return (
     <span ref={label}>
-      {file ? <FileLink {...props} file={file} open={open} /> : props.children}
+      {file ? <FileLink {...source} file={file} open={open} /> : source.children}
     </span>
   );
+}
+
+function checkedFiles(
+  links: WorkspaceFileLinks,
+  paths: ReadonlySet<string>,
+  previous?: ReadonlyMap<string, CheckedFile>,
+): ReadonlyMap<string, CheckedFile> {
+  const files = new Map<string, CheckedFile>();
+  let unchanged = true;
+  for (const path of paths) {
+    const file = links.file(path);
+    if (file) files.set(path, file);
+    if (file !== previous?.get(path)) unchanged = false;
+  }
+  return previous && unchanged ? previous : files;
 }
 
 function FileLink(
   props: WorkspaceFileProps & {
     readonly file: CheckedFile;
-    readonly open: NonNullable<WorkspaceFileLinks["open"]>;
+    readonly open: OpenFile;
   },
 ): React.JSX.Element {
   const { file, path } = props;
   const { run, refusal } = useWorkspaceOpen(file, path);
   const action = `Open ${path}`;
-  const button = (
-    <button
-      type="button"
+  // A workspace file has no browser address. Keep the text selectable and give the
+  // link its normal keyboard action without exposing a filesystem URL.
+  const link = (
+    <span
+      role="link"
+      tabIndex={0}
       className="meridian-web-link"
+      data-address={props.isNamed ? path : undefined}
       aria-label={props.isNamed ? undefined : action}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) event.currentTarget.click();
+      }}
       onClick={(event) => {
         event.stopPropagation();
+        const selection = event.currentTarget.ownerDocument.getSelection();
+        if (
+          event.detail !== 0 &&
+          selection &&
+          !selection.isCollapsed &&
+          selection.containsNode(event.currentTarget, true)
+        ) {
+          return;
+        }
         run((signal) => props.open(file, signal));
       }}
     >
       {props.children}
-    </button>
+    </span>
   );
   return (
     <>
       {props.isNamed ? (
-        <HoverLabel text={action} textRole="name">
-          {button}
+        <HoverLabel text={action} textRole="description">
+          {link}
         </HoverLabel>
       ) : (
-        button
+        link
       )}
       {refusal && (
         <span data-copy-excluded="">
@@ -119,29 +169,73 @@ function FileLink(
   );
 }
 
-// Keep sentence punctuation outside the link. Inline code and Markdown destinations can name
-// arbitrary files, including names with spaces. Plain prose needs at least one path cue.
-const CANDIDATE = /(?<![^\s([{"'`])[^\s<>"'`()[\]{}]+/gu;
+interface Mention {
+  readonly start: number;
+  readonly path: string;
+}
 
-/** Distinguish possible paths from ordinary prose before asking the session. */
-export function renderWorkspaceFiles(text: string): React.ReactNode {
+// Keep sentence punctuation outside the link. Inline code and Markdown destinations can
+// name arbitrary files, including names with spaces.
+const CANDIDATE = /[^\s<>]+/gu;
+const WRAPPERS = new Map([
+  ["(", ")"],
+  ["[", "]"],
+  ["{", "}"],
+  ["'", "'"],
+  ['"', '"'],
+  ["`", "`"],
+  ["“", "”"],
+  ["‘", "’"],
+]);
+
+function fitsPath(path: string): boolean {
+  if (!path || path.includes("\0")) return false;
+  return (
+    path.length <= FILE_PATH_MAX_LEN ||
+    (path.length <= FILE_PATH_MAX_LEN * 2 && [...path].length <= FILE_PATH_MAX_LEN)
+  );
+}
+
+function mentionsIn(text: string, isProse: boolean): readonly Mention[] {
+  if (!isProse) return fitsPath(text) && isFileDestination(text) ? [{ start: 0, path: text }] : [];
+  const mentions: Mention[] = [];
+  for (const match of text.matchAll(CANDIDATE)) {
+    const candidate = printedLinkText(match[0]);
+    let left = 0;
+    let right = candidate.length;
+    while (
+      left + 1 < right &&
+      WRAPPERS.get(candidate.charAt(left)) === candidate.charAt(right - 1)
+    ) {
+      left += 1;
+      right -= 1;
+    }
+    const path = left === 0 ? candidate : printedLinkText(candidate.slice(left, right));
+    if (!fitsPath(path) || !isFileDestination(path)) continue;
+    mentions.push({ start: match.index + left, path });
+  }
+  return mentions;
+}
+
+function drawFiles(
+  text: string,
+  mentions: readonly Mention[],
+  files: ReadonlyMap<string, CheckedFile>,
+  open: OpenFile,
+): React.ReactNode {
+  if (files.size === 0) return text;
   const parts: React.ReactNode[] = [];
   let offset = 0;
-  for (const match of text.matchAll(CANDIDATE)) {
-    const path = match[0].replace(/[.,;:!?]+$/u, "");
-    if (
-      !path ||
-      path.includes("://") ||
-      (!/[./\\]/u.test(path) && !/^@.|:\d+$|^[A-Z][\w-]*[A-Z]|file$/u.test(path))
-    )
-      continue;
-    parts.push(text.slice(offset, match.index));
+  for (const { start, path } of mentions) {
+    const file = files.get(path);
+    if (!file) continue;
+    parts.push(text.slice(offset, start));
     parts.push(
-      <WorkspaceFile key={match.index} path={path}>
+      <FileLink key={start} path={path} file={file} open={open}>
         {path}
-      </WorkspaceFile>,
+      </FileLink>,
     );
-    offset = match.index + path.length;
+    offset = start + path.length;
   }
-  return offset === 0 ? text : [...parts, text.slice(offset)];
+  return [...parts, text.slice(offset)];
 }

@@ -8,7 +8,7 @@ import type { FilePathRef } from "#shared/preload-api.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { watchWorkingFolder } from "#renderer/services/daemon/session/workspace.js";
+import { sameCheckout, watchWorkingFolder } from "#renderer/services/daemon/session/workspace.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -110,8 +110,7 @@ function savedPathAfter(
   if (action === "presence") {
     if (path?.presence?.kind !== "present") return UNAVAILABLE;
     return previous.kind === "current" &&
-      previous.checkout.workspaceId === checkout.workspaceId &&
-      previous.checkout.version === checkout.version &&
+      sameCheckout(previous.checkout, checkout) &&
       previous.entry === path.presence.entry
       ? previous
       : { kind: "changed" };

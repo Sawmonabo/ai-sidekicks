@@ -58,6 +58,7 @@ pub(crate) enum Work {
     ReplyPaths(
         PathBuf,
         PathBuf,
+        bool,
         Option<sidekicks_contracts::transcript::path::TranscriptPathResolveRequest>,
     ),
     Translate(PathBuf),
@@ -123,10 +124,11 @@ pub async fn serve(
             require_absolute(&root)?;
             crate::git::diff::document::serve(git, &root, request, stream).await
         }
-        Work::ReplyPaths(root, folder, request) => {
+        Work::ReplyPaths(root, folder, is_managed, request) => {
             require_absolute(&root)?;
             require_absolute(&folder)?;
-            let reply = crate::git::diff::document::local_paths(&root, folder, request).await?;
+            let reply =
+                crate::git::diff::document::local_paths(&root, folder, is_managed, request).await?;
             stream.reply(&reply).await
         }
         Work::ReviewFiles(root, paths) => {

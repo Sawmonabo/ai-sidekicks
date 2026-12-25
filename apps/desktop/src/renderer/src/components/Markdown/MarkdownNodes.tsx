@@ -1,4 +1,4 @@
-// HTML nodes stay literal. Checked app links and web links open in transcripts only.
+// HTML nodes stay literal. Only a session can open app, web and checked file links.
 // Math and diagrams show their source until the block settles.
 
 import "./MarkdownNodes.css";
@@ -14,6 +14,7 @@ import type {
 } from "mdast";
 import { Fragment } from "react";
 
+import { isFileDestination } from "#renderer/lib/text/printed-address.js";
 import { readDeferredFenceKind } from "./rules.js";
 import type { BlockCopyRenderer } from "./block-copy-offer.js";
 import {
@@ -187,21 +188,20 @@ function renderNode(
       if (address === undefined || context.isReasoning || context.isLinkLabel) {
         return <span className="meridian-markdown__link--inert">{label}</span>;
       }
-      const labelText = linkLabelTextOf(node);
-      if (
-        address &&
-        context.isSettled &&
-        (!URL.canParse(address) || /^[a-z]:[\\/]/iu.test(address))
-      ) {
+      const written = linkLabelTextOf(node);
+      const hasLabel = written.trim().length > 0;
+      const labelText = hasLabel ? written : address;
+      const visible = hasLabel ? label : address;
+      if (context.isSettled && isFileDestination(address)) {
         return (
           <WorkspaceFile path={address} isNamed={labelText !== address}>
-            {label}
+            {visible}
           </WorkspaceFile>
         );
       }
       return (
         <WebLink address={address} labelText={labelText}>
-          {label}
+          {visible}
         </WebLink>
       );
     }

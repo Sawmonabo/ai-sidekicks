@@ -7,7 +7,7 @@ import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
 import type { ReadRound } from "#renderer/lib/reads/scope.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { watchWorkingFolder } from "#renderer/services/daemon/session/workspace.js";
+import { sameCheckout, watchWorkingFolder } from "#renderer/services/daemon/session/workspace.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import {
   NO_TRIGGERING_EVENT_KINDS,
@@ -24,6 +24,7 @@ export class FileCandidates implements ReadTriggerTarget {
   readonly #sessionId: SessionId;
   readonly #clock: Clock;
   readonly #retries: ReadRetries;
+  readonly #changes = new Emitter<ReadonlySet<string>>("workspace files");
   readonly #visible = new Map<string, Candidate>();
   readonly #pending = new Set<string>();
   readonly #failed = new Set<string>();
@@ -52,22 +53,35 @@ export class FileCandidates implements ReadTriggerTarget {
     this.#scheduler?.request(reason);
   }
 
-  public subscribe(owner: Window, path: string, listener: () => void): () => void {
+  public subscribe(owner: Window, paths: ReadonlySet<string>, listener: () => void): () => void {
+    if (paths.size === 0) return () => undefined;
     let focus = this.#windows.get(owner);
     if (!focus) {
       focus = { readers: 0, stop: requestReadOnWindowFocus(this, owner) };
       this.#windows.set(owner, focus);
     }
     focus.readers += 1;
-    let entry = this.#visible.get(path);
-    if (!entry) {
-      entry = { listeners: new Emitter<void>("workspace file"), file: undefined };
-      this.#visible.set(path, entry);
-      this.#pending.add(path);
-      if (!this.#scheduler) this.#start();
-      if (this.#pending.size === 1) this.requestRead("subscribe");
+    const hadPending = this.#pending.size > 0;
+    for (const path of paths) {
+      const entry = this.#visible.get(path);
+      if (entry) {
+        entry.readers += 1;
+      } else {
+        this.#visible.set(path, { readers: 1, file: undefined });
+        this.#pending.add(path);
+      }
     }
-    const detach = entry.listeners.subscribe(() => listener());
+    // A single paragraph can name many files. Redraw it once per changed batch.
+    const detach = this.#changes.subscribe((changed) => {
+      for (const path of changed) {
+        if (paths.has(path)) {
+          listener();
+          return;
+        }
+      }
+    });
+    if (!this.#scheduler) this.#start();
+    if (!hadPending && this.#pending.size > 0) this.requestRead("subscribe");
     let active = true;
     return () => {
       if (!active) return;
@@ -78,16 +92,21 @@ export class FileCandidates implements ReadTriggerTarget {
         focus.stop();
         this.#windows.delete(owner);
       }
-      if (!entry.listeners.hasSinks) {
-        this.#visible.delete(path);
-        this.#pending.delete(path);
-        if (this.#failed.delete(path) && this.#failed.size === 0) this.#retries.noteRead();
-        if (this.#visible.size === 0) {
-          this.#stop?.();
-          this.#stop = undefined;
-          this.#scheduler?.dispose();
-          this.#scheduler = undefined;
+      for (const path of paths) {
+        const entry = this.#visible.get(path);
+        if (!entry) continue;
+        entry.readers -= 1;
+        if (entry.readers === 0) {
+          this.#visible.delete(path);
+          this.#pending.delete(path);
+          if (this.#failed.delete(path) && this.#failed.size === 0) this.#retries.noteRead();
         }
+      }
+      if (this.#visible.size === 0) {
+        this.#stop?.();
+        this.#stop = undefined;
+        this.#scheduler?.dispose();
+        this.#scheduler = undefined;
       }
     };
   }
@@ -133,6 +152,7 @@ export class FileCandidates implements ReadTriggerTarget {
       );
       if (!round.isCurrent) return;
       const result = reply.status === "served" ? reply.value : undefined;
+      const changed = new Set<string>();
       for (const [index, path] of paths.entries()) {
         const entry = this.#visible.get(path);
         if (!entry || this.#pending.has(path)) continue;
@@ -149,8 +169,9 @@ export class FileCandidates implements ReadTriggerTarget {
             : undefined;
         if (sameTarget(entry.file, next)) continue;
         entry.file = next;
-        entry.listeners.emit();
+        changed.add(path);
       }
+      if (changed.size > 0) this.#changes.emit(changed);
     }
     if (this.#failed.size === 0) {
       this.#retries.noteRead();
@@ -161,17 +182,17 @@ export class FileCandidates implements ReadTriggerTarget {
 }
 
 interface Candidate {
-  readonly listeners: Emitter<void>;
+  readers: number;
   file: CheckedFile | undefined;
 }
 
 // A fresh reading of the same file must not reset the link's pending press or refusal.
 function sameTarget(previous: CheckedFile | undefined, next: CheckedFile | undefined): boolean {
+  if (!previous || !next) return previous === next;
   return (
-    previous?.path === next?.path &&
-    previous?.line === next?.line &&
-    previous?.column === next?.column &&
-    previous?.checkout.workspaceId === next?.checkout.workspaceId &&
-    previous?.checkout.version === next?.checkout.version
+    previous.path === next.path &&
+    previous.line === next.line &&
+    previous.column === next.column &&
+    sameCheckout(previous.checkout, next.checkout)
   );
 }
