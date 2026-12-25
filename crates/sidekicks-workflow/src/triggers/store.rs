@@ -8,6 +8,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::workflow::definition::builder::WorkflowWebhookFireOutcome;
 use sidekicks_contracts::workflow::definition::content_hash::hash_canonical_json;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowName, WorkflowTriggerNode, WorkflowVersionId,
@@ -21,7 +22,8 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
-use super::TriggerServices;
+use super::paused::QueuedFire;
+use super::{TriggerServices, webhook};
 use crate::engine::ports::PortError;
 
 const DEFINITION_SQL: &str = "
@@ -70,7 +72,7 @@ pub(super) struct Definition {
     pub(super) next: Option<WireInstant>,
     pub(super) last: Option<WireInstant>,
     pub(super) cursor: i64,
-    pub(super) waiting: Option<serde_json::Value>,
+    pub(super) waiting: Option<QueuedFire>,
     unchanged: bool,
 }
 
@@ -250,6 +252,11 @@ impl TriggerServices {
         let mut statements = Vec::new();
         if !definition.unchanged {
             statements.push(clear_state(id));
+            statements.push(webhook::settle_waiting(
+                id,
+                None,
+                WorkflowWebhookFireOutcome::Refused,
+            ));
             statements.push(WriteStatement {
                 sql: "DELETE FROM workflow_triggers WHERE definition_id=@id AND node_id<>@node"
                     .into(),
@@ -298,12 +305,30 @@ impl TriggerServices {
                 },
             )
             .await?;
+        if !definition.unchanged && definition.kind == WorkflowTriggerKind::Webhook {
+            self.engine
+                .definitions
+                .changes_for_clients
+                .webhook(Some(id));
+        }
         Ok(())
     }
 
     /// Disables the current trigger and drops its cursor and pending fires.
     pub(super) async fn disarm(&self, id: WorkflowDefinitionId) -> Result<(), PortError> {
-        self.writer.write(disarm_statements(id).into()).await?;
+        let mut statements = Vec::from(disarm_statements(id));
+        statements.push(webhook::settle_waiting(
+            id,
+            None,
+            WorkflowWebhookFireOutcome::Disabled,
+        ));
+        let results = self.writer.write(statements).await?;
+        if results.last().is_some_and(|result| result.row_count != 0) {
+            self.engine
+                .definitions
+                .changes_for_clients
+                .webhook(Some(id));
+        }
         Ok(())
     }
 

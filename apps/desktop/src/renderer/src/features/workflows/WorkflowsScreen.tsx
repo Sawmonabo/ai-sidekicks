@@ -110,7 +110,7 @@ function AnsweredWorkflowsScreen(props: {
     },
     [backToList],
   );
-  const isPaused = screen.feedState.kind === "open" && screen.feedState.pause?.held === true;
+  const isPaused = screen.feedState.kind === "open" && screen.feedState.pause.held;
   function edit(
     definitionId?: string,
     selected?: WorkflowVersionsHandoff,

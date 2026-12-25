@@ -23,6 +23,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// A pending change to one row or to the steps a single cancellation settled together.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Row {
+    /// A changed listener or a saved workflow's latest token or fire.
+    Webhook(Option<WorkflowDefinitionId>),
     /// A changed summary in the library.
     Definition(WorkflowDefinitionId),
     /// A workflow deleted from the library.
@@ -125,6 +127,13 @@ impl Listener {
         event: &CommittedEvent,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let envelope = &event.envelope;
+        if self
+            .request
+            .session_id
+            .is_some_and(|session| session != envelope.session_id())
+        {
+            return Ok(());
+        }
         let kind = envelope.event_type();
         let payload = envelope.payload();
         let run = if let Some(id) = envelope.workflow_run_id() {
@@ -147,15 +156,10 @@ impl Listener {
             if !self.follows(id) {
                 return Ok(());
             }
-            // The library includes the run count and the most recent run's status.
-            self.row(Row::Definition(id));
-        }
-        if self
-            .request
-            .session_id
-            .is_some_and(|session| session != envelope.session_id())
-        {
-            return Ok(());
+            // The library includes machine-wide run counts, beyond a session's history.
+            if self.request.session_id.is_none() {
+                self.row(Row::Definition(id));
+            }
         }
         if kind == SessionEventType::WorkflowRunDeleted {
             self.row(Row::RemovedRun(run));
@@ -232,10 +236,11 @@ impl WorkflowChanges {
         Ok(Changes { feed })
     }
 
-    fn publish(&self, id: WorkflowDefinitionId, send: impl Fn(&Listener)) {
+    fn publish(&self, id: Option<WorkflowDefinitionId>, send: impl Fn(&Listener)) {
         lock(&self.listeners).retain(|weak| {
             if let Some(listener) = weak.upgrade() {
-                if listener.follows(id) {
+                if listener.request.session_id.is_none() && id.is_none_or(|id| listener.follows(id))
+                {
                     send(&listener);
                 }
                 true
@@ -245,14 +250,21 @@ impl WorkflowChanges {
         });
     }
 
+    /// A missing id refreshes the shared listener in every open workflow inspector.
+    pub(crate) fn webhook(&self, id: Option<WorkflowDefinitionId>) {
+        self.publish(id, |listener| listener.row(Row::Webhook(id)));
+    }
+
     /// Publishes a committed library change, including settings saved without a new version.
     pub(crate) fn definition(&self, id: WorkflowDefinitionId) {
-        self.publish(id, |listener| listener.row(Row::Definition(id)));
+        self.publish(Some(id), |listener| listener.row(Row::Definition(id)));
     }
 
     /// A delete has its own key so an older outstanding read cannot swallow it.
     pub(crate) fn removed(&self, id: WorkflowDefinitionId) {
-        self.publish(id, |listener| listener.row(Row::RemovedDefinition(id)));
+        self.publish(Some(id), |listener| {
+            listener.row(Row::RemovedDefinition(id))
+        });
     }
 
     /// Publishes a committed schedule transition and the library row it changes. A reader
@@ -266,7 +278,7 @@ impl WorkflowChanges {
         scheduled_at: WireInstant,
         next_fire_at: Option<WireInstant>,
     ) {
-        self.publish(id, |listener| {
+        self.publish(Some(id), |listener| {
             listener.send(Change::Schedule {
                 definition_id: id,
                 node_id: node.clone(),

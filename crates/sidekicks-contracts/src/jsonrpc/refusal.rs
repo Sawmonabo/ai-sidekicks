@@ -831,16 +831,16 @@ refusal_codes! {
     WorkflowStepValueTooLarge = "workflow.step.valueTooLarge" (ResourceExhausted, 422);
     /// A trigger that cannot be armed.
     WorkflowTriggerUnarmable = "workflow.trigger.unarmable" (FailedPrecondition, 409);
-    /// A `workflow.version.diff.read` naming two versions of different workflows; nothing is
-    /// compared.
+    /// A diff cannot compare versions of different workflows.
     WorkflowVersionDiffCrossWorkflow = "workflow.version.diffCrossWorkflow" (InvalidArgument, 422);
     /// A workflow version that does not exist.
     WorkflowVersionNotFound = "workflow.version.notFound" (NotFound, 404);
     /// A save against a stale definition version.
     WorkflowVersionStale = "workflow.version.stale" (Aborted, 409);
-    /// A webhook call with the wrong token or an unknown hook id, or any call while no token
-    /// exists.
+    /// An unknown webhook or a missing or incorrect token.
     WorkflowWebhookTokenMismatch = "workflow.webhookToken.mismatch" (Unauthenticated, 401);
+    /// The webhook or token changed since the person opened or confirmed the control.
+    WorkflowWebhookTokenStale = "workflow.webhookToken.stale" (Aborted, 409);
     /// A wire-initiated (pre-run) `workspace.executionRoot.prepare` for a `provisionedWorktree`
     /// omitted `branchName`: the slug rule's derivation inputs (queue-item summary / run id) exist
     /// only on the run-setup gate path, so wire prepares must carry the branch.

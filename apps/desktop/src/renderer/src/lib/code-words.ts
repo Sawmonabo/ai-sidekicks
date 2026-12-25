@@ -36,6 +36,7 @@ import {
   WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE,
   WORKFLOW_RUN_STILL_RUNNING_CODE,
 } from "@ai-sidekicks/contracts/workflow/run/control";
+import { WORKFLOW_WEBHOOK_TOKEN_STALE_CODE } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import { WORKFLOW_RUN_NOT_DELETABLE_CODE } from "@ai-sidekicks/contracts/workflow/run/records";
 import {
   WORKFLOW_STEP_NOT_WAITING_CODE,
@@ -76,6 +77,7 @@ export function missingWorkingFolderRefusal(): Refusal {
 /** The codes that read as their own label rather than as their words. */
 const CODE_LABELS: Readonly<Record<string, string>> = {
   [WORKFLOW_DEFINITION_NOT_FOUND_CODE]: "Workflow not found",
+  [WORKFLOW_WEBHOOK_TOKEN_STALE_CODE]: "The workflow or token changed",
   [WORKFLOW_VERSION_NOT_FOUND_CODE]: "Version not found",
   [WORKFLOW_RUN_NOT_FOUND_CODE]: "Run not found",
   [WORKFLOW_STEP_NOT_FOUND_CODE]: "Step not found",

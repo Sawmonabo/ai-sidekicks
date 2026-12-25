@@ -10,6 +10,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::internal::branded::branded_uuid_id;
+use crate::jsonrpc::refusal::RefusalCode;
 use crate::provider::id::ProviderId;
 use crate::session::controls::methods::PermissionLevel;
 use crate::tag::TagList;
@@ -19,11 +21,13 @@ use crate::wire::integer::{Port, SafeInt};
 use crate::wire::text::NonEmptyText;
 use crate::wire::{AnyValue, False, Never, True};
 use crate::workflow::definition::document::{
-    WorkflowDefinitionId, WorkflowDraftDocument, WorkflowLayout, WorkflowNodeId,
+    WorkflowDefinitionId, WorkflowDraftDocument, WorkflowLayout, WorkflowNodeId, WorkflowVersionId,
 };
 use crate::workflow::definition::item::WorkflowPinnedItem;
 
 ts_constants! {
+    /// A create or rotation whose saved webhook or token has changed.
+    WORKFLOW_WEBHOOK_TOKEN_STALE_CODE = RefusalCode::WorkflowWebhookTokenStale;
     /// Wire members a reply-logging transport redacts before writing a record: the webhook token a
     /// rotation shows once.
     pub const WORKFLOW_WEBHOOK_TOKEN_REDACTED_WIRE_MEMBERS: [&str; 1] = ["token"];
@@ -483,6 +487,11 @@ pub enum WorkflowExpressionPreviewResponse {
 
 // The webhook token and the listener
 
+branded_uuid_id! {
+    /// The identity of one issued webhook token. It carries no authority or secret.
+    WorkflowWebhookGenerationId
+}
+
 /// The `workflow.webhookToken.rotate` input: create the workflow's webhook token, or replace it.
 /// The old token is refused from that moment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -491,6 +500,16 @@ pub enum WorkflowExpressionPreviewResponse {
 pub struct WorkflowWebhookTokenRotateRequest {
     /// The workflow.
     pub definition_id: WorkflowDefinitionId,
+    /// The saved webhook version the person saw.
+    pub workflow_version_id: WorkflowVersionId,
+    /// The generation shown in the inspector. Omit only when creating the first token.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowWebhookGenerationId")]
+    pub expected_generation_id: Option<WorkflowWebhookGenerationId>,
 }
 
 /// A workflow's webhook token, shown once in its rotation's reply and never logged: only its hash
@@ -534,11 +553,123 @@ impl JsonSchema for WorkflowWebhookToken {
 pub struct WorkflowWebhookTokenRotateResponse {
     /// The workflow.
     pub definition_id: WorkflowDefinitionId,
+    /// Identifies this generation even when the wall clock goes backwards.
+    pub generation_id: WorkflowWebhookGenerationId,
     /// The token.
     pub token: WorkflowWebhookToken,
     /// When it was made.
     #[garde(dive)]
     pub created_at: WireInstant,
+}
+
+/// What became of a call to the webhook, including refusals before a run could start.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
+pub enum WorkflowWebhookFireOutcome {
+    /// A run started.
+    Started,
+    /// Skipped, because a run was still going.
+    Skipped,
+    /// Waiting for a running predecessor or for the machine hold to lift.
+    Waiting,
+    /// Refused for a token that did not match the kept hash.
+    TokenMismatch,
+    /// The trigger was disabled before the call could start.
+    Disabled,
+    /// An authenticated call with an unreadable body.
+    InvalidBody,
+    /// The saved version changed or the engine could not admit the call.
+    Refused,
+}
+
+/// The last call to a workflow's webhook address and what became of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowWebhookLastFire {
+    /// The original occurrence time, retained when a waiting call starts or is refused.
+    #[garde(dive)]
+    pub at: WireInstant,
+    /// What became of it.
+    pub outcome: WorkflowWebhookFireOutcome,
+}
+
+/// The listener's own status in Settings, plus a saved webhook's activity in the inspector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowWebhookListenerReadRequest {
+    /// The saved workflow shown in the inspector. Settings omits this.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowDefinitionId")]
+    pub definition_id: Option<WorkflowDefinitionId>,
+}
+
+/// The dates of the current token. Its value never appears in a read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowWebhookDates {
+    /// The generation these dates describe.
+    pub generation_id: WorkflowWebhookGenerationId,
+    /// When this token was issued.
+    #[garde(dive)]
+    pub created_at: WireInstant,
+    /// Absent until a request authenticates with this token. Rotation resets it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WireInstant")]
+    #[garde(dive)]
+    pub last_used_at: Option<WireInstant>,
+}
+
+/// What the inspector may read without loading the entire workflow document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowWebhookActivity {
+    /// The workflow.
+    pub definition_id: WorkflowDefinitionId,
+    /// Its current saved version.
+    pub workflow_version_id: WorkflowVersionId,
+    /// Absent before the first token is created.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowWebhookDates")]
+    #[garde(dive)]
+    pub dates: Option<WorkflowWebhookDates>,
+    /// The latest call, including a refusal before any token existed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowWebhookLastFire")]
+    #[garde(dive)]
+    pub last_fire: Option<WorkflowWebhookLastFire>,
 }
 
 /// Outcome of binding the configured webhook port on loopback.
@@ -563,6 +694,15 @@ pub struct WorkflowWebhookListenerReadResponse {
     pub port: Port,
     /// Whether it listens.
     pub state: WorkflowWebhookListenerState,
+    /// Present only for a request naming a saved webhook.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowWebhookActivity")]
+    #[garde(dive)]
+    pub activity: Option<WorkflowWebhookActivity>,
 }
 
 /// The TypeScript module of the state kept beside a workflow's versions.
@@ -600,8 +740,14 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowExpressionResolved>(),
         Definition::read::<WorkflowExpressionUnresolved>(),
         Definition::read::<WorkflowExpressionPreviewResponse>(),
+        Definition::read::<WorkflowWebhookGenerationId>(),
         Definition::read::<WorkflowWebhookTokenRotateRequest>(),
         Definition::read::<WorkflowWebhookTokenRotateResponse>(),
+        Definition::read::<WorkflowWebhookFireOutcome>(),
+        Definition::read::<WorkflowWebhookLastFire>(),
+        Definition::read::<WorkflowWebhookListenerReadRequest>(),
+        Definition::read::<WorkflowWebhookDates>(),
+        Definition::read::<WorkflowWebhookActivity>(),
         Definition::read::<WorkflowWebhookListenerState>(),
         Definition::read::<WorkflowWebhookListenerReadResponse>(),
     ],

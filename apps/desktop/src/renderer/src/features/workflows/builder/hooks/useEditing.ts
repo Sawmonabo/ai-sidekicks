@@ -416,8 +416,15 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
         setSaved((latest) => {
           if (latest === undefined) return latest;
           const { tags } = latest.document;
+          // The inspector follows the saved webhook independently of the draft.
+          const {
+            webhookTokenCreatedAt: _created,
+            webhookTokenLastUsedAt: _used,
+            webhookLastFire: _fire,
+            ...withoutWebhook
+          } = latest;
           return {
-            ...latest,
+            ...withoutWebhook,
             ...version,
             name: ready.name,
             document: { ...ready, pinData, ...(tags === undefined ? {} : { tags }) },
@@ -522,13 +529,9 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     },
     pin,
     setting: (patch) => {
-      setSaved((latest) => {
-        if (latest === undefined) return undefined;
-        const changed = { ...latest, ...patch } as WorkflowDefinitionReadResponse;
-        if (patch.webhookTokenCreatedAt === undefined) return changed;
-        const { webhookTokenLastUsedAt: _previousUse, ...definition } = changed;
-        return definition;
-      });
+      setSaved((latest) =>
+        latest === undefined ? latest : ({ ...latest, ...patch } as WorkflowDefinitionReadResponse),
+      );
     },
     undo:
       previous === undefined

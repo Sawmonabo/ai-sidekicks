@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -24,11 +25,15 @@ export function useWorkflowNoticeFeed(
   bridge: PlatformBridge,
   clock: Clock,
   isOpen: boolean,
+  sessionId?: SessionId,
 ): WorkflowNoticeFeedHold {
   const { value: feed } = useSubjectScopedResource(
     bridge,
-    undefined,
-    () => new WorkflowNoticeFeed((onFrame) => subscribeWorkflowNotices(bridge, clock, onFrame)),
+    sessionId,
+    () =>
+      new WorkflowNoticeFeed((onFrame, onDetached) =>
+        subscribeWorkflowNotices(bridge, clock, onFrame, onDetached, sessionId),
+      ),
     CONTROLLER_DISPOSAL,
   );
   useEffect(() => {

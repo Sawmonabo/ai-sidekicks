@@ -204,7 +204,12 @@ function SessionRuns({
   const bridge = usePlatformBridge();
   const clock = useClock();
   const locale = useClockLocale();
-  const { feed, state: feedState } = useWorkflowNoticeFeed(bridge, clock, true);
+  const { feed, state: feedState } = useWorkflowNoticeFeed(
+    bridge,
+    clock,
+    true,
+    activity.kind === "history" ? activity.sessionId : undefined,
+  );
   const sources = useMemo(() => ({ bridge, clock, feed }), [bridge, clock, feed]);
   const {
     listRead,

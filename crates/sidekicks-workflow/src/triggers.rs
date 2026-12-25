@@ -12,7 +12,8 @@ use sidekicks_contracts::wire::integer::{Port, SafeInt};
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::builder::{
     WorkflowEnabledUpdateRequest, WorkflowEnabledUpdateResponse,
-    WorkflowWebhookListenerReadResponse, WorkflowWebhookTokenRotateResponse,
+    WorkflowWebhookListenerReadResponse, WorkflowWebhookTokenRotateRequest,
+    WorkflowWebhookTokenRotateResponse,
 };
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::methods::{
@@ -25,7 +26,7 @@ use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationE
 use sidekicks_policy::authorizer::{Authorizer, PolicyDecision};
 use sidekicks_policy::workflow_start::{WorkflowStart, check_workflow_author};
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle, Scheduler};
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventDraft};
@@ -36,6 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use self::store::Definition;
+use crate::definitions::library::WorkflowLibrary;
 use crate::engine::{SessionForWorkflow, WorkflowEngine};
 use crate::not_found::WorkflowNotFound;
 
@@ -88,6 +90,7 @@ pub struct WorkflowTriggers {
     /// The workflow screen and the trigger worker see the same committed session events.
     pub(crate) followers: Arc<SessionEventFollowers>,
     commands: mpsc::Sender<Command>,
+    pool: Arc<DatabaseReadPool>,
     listener: watch::Receiver<Option<webhook::Binding>>,
     configured_port: Arc<dyn Fn() -> (Port, u64) + Send + Sync>,
     ready: Arc<Notify>,
@@ -100,7 +103,7 @@ enum Command {
         oneshot::Sender<Result<WorkflowEnabledUpdateResponse, HandlerError>>,
     ),
     Rotate(
-        WorkflowDefinitionId,
+        WorkflowWebhookTokenRotateRequest,
         oneshot::Sender<Result<WorkflowWebhookTokenRotateResponse, HandlerError>>,
     ),
     Hook(webhook::Call),
@@ -164,6 +167,7 @@ impl WorkflowTriggers {
         let handle = Self {
             followers: Arc::clone(&services.followers),
             commands: commands.clone(),
+            pool: Arc::clone(&services.pool),
             listener,
             configured_port: Arc::new(move || port_of(&configured.borrow())),
             ready: Arc::clone(&ready),
@@ -234,7 +238,7 @@ impl WorkflowTriggers {
             async move {
                 let (send, answer) = oneshot::channel();
                 commands
-                    .send(Command::Rotate(request.definition_id, send))
+                    .send(Command::Rotate(request, send))
                     .await
                     .map_err(|_stopped| HandlerError::Canceled)?;
                 answer.await.map_err(|_stopped| HandlerError::Canceled)?
@@ -243,26 +247,40 @@ impl WorkflowTriggers {
         })?;
         let listener = self.listener.clone();
         let configured = Arc::clone(&self.configured_port);
-        builder.register::<WorkflowWebhookListenerRead, _>(move |_, _| {
+        let pool = Arc::clone(&self.pool);
+        builder.register::<WorkflowWebhookListenerRead, _>(move |request, _| {
             let mut listener = listener.clone();
             let configured = Arc::clone(&configured);
+            let pool = Arc::clone(&pool);
             async move {
-                // A read immediately after Save must describe the new port's actual bind.
-                let state = listener
-                    .wait_for(|state| {
-                        state
-                            .as_ref()
-                            .is_some_and(|binding| binding.setting == configured())
-                    })
-                    .await
-                    .map_err(|_stopped| HandlerError::Canceled)?;
-                let binding = state
-                    .as_ref()
-                    .expect("the requested listener has an answer");
-                Ok(WorkflowWebhookListenerReadResponse {
-                    port: binding.setting.0,
-                    state: binding.state,
-                })
+                // Read activity after any pending bind. If the port changes during that
+                // read, refresh both before answering for the new setting.
+                loop {
+                    let binding = listener
+                        .wait_for(|state| {
+                            state.is_some_and(|binding| binding.setting == configured())
+                        })
+                        .await
+                        .map_err(|_stopped| HandlerError::Canceled)?
+                        .expect("the requested listener has an answer");
+                    let activity = match request.definition_id {
+                        None => None,
+                        Some(id) => Some(
+                            pool.read(ReadLength::Short, move |reader| {
+                                WorkflowLibrary::new(reader).webhook(id)
+                            })
+                            .await?,
+                        ),
+                    };
+                    let changed = listener.has_changed().map_err(|_| HandlerError::Canceled)?;
+                    if !changed && binding.setting == configured() {
+                        return Ok(WorkflowWebhookListenerReadResponse {
+                            port: binding.setting.0,
+                            state: binding.state,
+                            activity,
+                        });
+                    }
+                }
             }
             .boxed()
         })
@@ -303,8 +321,8 @@ impl Worker {
                         let answer = self.enable(request).await;
                         let _unheard = reply.send(answer);
                     }
-                    Some(Command::Rotate(id,reply)) => {
-                        let _unheard = reply.send(webhook::rotate(&self.services,id).await);
+                    Some(Command::Rotate(request,reply)) => {
+                        let _unheard = reply.send(webhook::rotate(&self.services,request).await);
                     }
                     Some(Command::Hook(call)) => self.webhook(call).await,
                     None => break,
@@ -450,6 +468,9 @@ impl Worker {
         if let Some(armed) = self.armed.get_mut(&id)
             && armed.definition.same_trigger(&definition)
         {
+            if definition.waiting.is_some() && definition.version != armed.definition.version {
+                self.events.notify_one();
+            }
             armed.definition = definition;
             return Ok(());
         }

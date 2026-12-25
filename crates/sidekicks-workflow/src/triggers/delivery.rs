@@ -8,9 +8,9 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_contracts::workflow::definition::builder::WorkflowWebhookFireOutcome;
 use sidekicks_contracts::workflow::definition::events::WorkflowTriggerFiredPayload;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
-use sidekicks_contracts::workflow::definition::methods::WorkflowWebhookFireOutcome;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind,
@@ -86,42 +86,29 @@ pub(super) enum Delivery {
 }
 
 impl Armed {
-    /// Consumes a fire according to its overlap policy or releases a collapsed wait.
+    /// Consumes a new fire according to the machine hold and its own overlap policy.
     pub(super) async fn deliver(
         &mut self,
         services: &TriggerServices,
         mut fire: Occurrence,
-        release: bool,
     ) -> Result<Delivery, PortError> {
         let definition = &self.definition;
         let id = definition.id;
         let webhook = definition.kind == WorkflowTriggerKind::Webhook;
         let overlap = (webhook || self.schedule.is_some())
             && !matches!(self.options.overlap, Overlap::Alongside);
-        // A pause queues each new fire before overlap can skip or collapse it. A previous
-        // overlap wait still has to clear its own running predecessor before it can join.
-        let mut paused = if release {
-            None
-        } else {
-            services.engine.starts.pending(None)
-        };
+        // A pause queues each new fire before overlap can skip or collapse it.
+        let paused = services.engine.starts.pending(None);
         let running = if overlap && paused.is_none() {
             services.running(id).await?
         } else {
             None
         };
-        if release {
-            if running.is_some() {
-                return Ok(Delivery::Waiting);
-            }
-            paused = services.engine.starts.pending(None);
-        }
 
         // Multiple events can share a millisecond. The row's compare-and-swap and the log cursor
         // protect replay, and the next representable instant distinguishes their fired events.
         if let Some(previous) = &definition.last
             && fire.at.as_str() <= previous.as_str()
-            && (!release || self.schedule.is_none())
         {
             let last = previous
                 .timestamp()
@@ -130,9 +117,7 @@ impl Armed {
                 WireInstant::from_timestamp(last.checked_add(std::time::Duration::from_millis(1))?)
                     .ok_or("fire time overflow")?;
         }
-        let next = if release {
-            definition.next.clone()
-        } else if let Some(schedule) = &self.schedule {
+        let next = if let Some(schedule) = &self.schedule {
             Some(
                 schedule.next(
                     fire.at
@@ -144,23 +129,13 @@ impl Armed {
         } else {
             None
         };
-        // Releasing an older overlap wait must preserve any newer paused schedule cursor.
-        let last = if release && self.schedule.is_some() {
-            definition
-                .last
-                .clone()
-                .ok_or("A waiting schedule lost its last fire.")?
-        } else {
-            fire.at.clone()
-        };
+        let last = fire.at.clone();
+        let event = fire.event;
         let wait = matches!(self.options.overlap, Overlap::Wait);
         let mut statements =
             vec![definition.advance(&last, next.as_ref(), running.as_ref().filter(|_| !wait))];
-        if let Some(row) = fire.event {
+        if let Some(row) = event {
             statements.push(definition.state("event", &row.to_string()));
-        }
-        if release {
-            statements.push(definition.clear_state("waiting"));
         }
         let outcome = match (running.is_some(), wait) {
             (false, _) if paused.is_some() => WorkflowWebhookFireOutcome::Waiting,
@@ -168,18 +143,15 @@ impl Armed {
             (true, false) => WorkflowWebhookFireOutcome::Skipped,
             (false, _) => WorkflowWebhookFireOutcome::Started,
         };
-        if webhook && !release {
-            statements.push(webhook::record(id, outcome));
+        if webhook {
+            statements.push(webhook::record(id, definition.version, &last, outcome));
         }
         let delivery = if let Some(pending) = paused {
             self.defer(services, pending, &fire, statements).await?;
-            if release {
-                self.definition.waiting = None;
-            }
             Delivery::Waiting
         } else if running.is_some() {
             let pending = if wait {
-                let pending = json!({"at":fire.at,"input":fire.input});
+                let pending = self.queued(fire);
                 statements.push(definition.state("waiting", &serde_json::to_string(&pending)?));
                 Some(pending)
             } else {
@@ -190,6 +162,13 @@ impl Armed {
             if wait {
                 Delivery::Waiting
             } else {
+                if webhook {
+                    services
+                        .engine
+                        .definitions
+                        .changes_for_clients
+                        .definition(id);
+                }
                 Delivery::Skipped
             }
         } else {
@@ -197,9 +176,6 @@ impl Armed {
                 self.hold(services, &fire, None).await?;
                 return Ok(Delivery::Waiting);
             };
-            if release {
-                self.definition.waiting = None;
-            }
             if webhook && matches!(self.options.respond, Response::OnFinish) {
                 Delivery::Finish(run)
             } else {
@@ -209,9 +185,9 @@ impl Armed {
         if let Some(upcoming) = &next {
             let (event, at) = match delivery {
                 Delivery::Waiting => (WorkflowScheduleChange::Armed, upcoming),
-                Delivery::Skipped => (WorkflowScheduleChange::Skipped, &fire.at),
+                Delivery::Skipped => (WorkflowScheduleChange::Skipped, &last),
                 Delivery::Started(_) | Delivery::Finish(_) => {
-                    (WorkflowScheduleChange::Fired, &fire.at)
+                    (WorkflowScheduleChange::Fired, &last)
                 }
             };
             services.engine.definitions.changes_for_clients.schedule(
@@ -224,7 +200,7 @@ impl Armed {
         }
         self.definition.last = Some(last);
         self.definition.next = next;
-        if let Some(row) = fire.event {
+        if let Some(row) = event {
             self.definition.cursor = row;
         }
         Ok(delivery)
@@ -279,28 +255,6 @@ impl Armed {
         };
         Ok(services.engine.fire(start, receipt).await?)
     }
-
-    /// Starts the most recent pending fire once no run of this workflow remains active.
-    pub(super) async fn release_wait(
-        &mut self,
-        services: &TriggerServices,
-    ) -> Result<(), PortError> {
-        if let Some(pending) = &self.definition.waiting {
-            let at = serde_json::from_value(pending["at"].clone())?;
-            let by = if self.schedule.is_some() {
-                WorkflowStartedBy::Schedule {}
-            } else {
-                WorkflowStartedBy::Webhook {}
-            };
-            self.deliver(
-                services,
-                Occurrence::new(at, pending["input"].clone(), by),
-                true,
-            )
-            .await?;
-        }
-        Ok(())
-    }
 }
 
 impl Worker {
@@ -330,7 +284,6 @@ impl Worker {
                 .deliver(
                     &self.services,
                     Occurrence::new(at.clone(), input, WorkflowStartedBy::Schedule {}),
-                    false,
                 )
                 .await
             {

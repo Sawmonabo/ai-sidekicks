@@ -1,9 +1,11 @@
-import { useId, useState } from "react";
-import type { WorkflowWebhookListenerReadResponse } from "@ai-sidekicks/contracts/workflow/definition/builder";
+import { Popover } from "@base-ui/react/popover";
+import { useCallback, useEffect, useId, useState, useSyncExternalStore } from "react";
 import type {
-  WorkflowDefinitionReadResponse,
   WorkflowWebhookFireOutcome,
-} from "@ai-sidekicks/contracts/workflow/definition/methods";
+  WorkflowWebhookListenerReadResponse,
+  WorkflowWebhookTokenRotateRequest,
+} from "@ai-sidekicks/contracts/workflow/definition/builder";
+import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
@@ -22,49 +24,78 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { ActionButton } from "../../components/ActionButton.js";
+import { WorkflowPopover } from "../../components/WorkflowPopover.js";
 import { useRunTimesNow } from "../../hooks/useRunTimesNow.js";
 import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
-import type { WorkflowEditing } from "../hooks/useEditing.js";
+import type { WorkflowNoticeFeed } from "../../notice-feed.js";
 
 /** The address never includes the bearer token. Only the rotation reply can show it. */
-export function Webhook({
-  saved,
-  setting,
-}: {
+export function Webhook({ saved, feed }: WebhookProps): React.JSX.Element {
+  const clock = useClock();
+  const subscribe = useCallback((notify: () => void) => feed.onChange(notify), [feed]);
+  const state = useSyncExternalStore(subscribe, () => feed.state);
+  if (state.kind === "failed") {
+    return (
+      <InlineRefusal isQuiet code={state.refusal.code} detail="Couldn't follow webhook changes" />
+    );
+  }
+  if (state.kind === "opening") {
+    return <LoadingNotice clock={clock} title="Loading…" />;
+  }
+  // A gap retires the one-time reply, even on a synchronous reconnect.
+  return <ActiveWebhook key={state.attachment} saved={saved} feed={feed} />;
+}
+
+interface WebhookProps {
   readonly saved: WorkflowDefinitionReadResponse;
-  readonly setting: WorkflowEditing["setting"];
-}): React.JSX.Element {
+  readonly feed: WorkflowNoticeFeed;
+}
+
+function ActiveWebhook({ saved, feed }: WebhookProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const locale = useClockLocale();
-  const { listener, refusal, retry } = useWorkflowListener();
-  const created = saved.webhookTokenCreatedAt;
-  const used = saved.webhookTokenLastUsedAt;
-  const fire = saved.webhookLastFire;
+  const [revision, recheck] = useState(0);
+  const { listener, refusal, retry, missing } = useWorkflowListener(revision, {
+    feed,
+    definitionId: saved.id,
+  });
+  const activity = listener?.activity;
+  const current = activity?.workflowVersionId === saved.workflowVersionId;
+  const created = activity?.dates?.createdAt;
+  const generation = activity?.dates?.generationId;
+  const used = activity?.dates?.lastUsedAt;
+  const fire = activity?.lastFire;
   const now = useRunTimesNow({
     drawn: [created, used, fire?.at],
     isTicking: false,
     isPartOfDayShown: false,
     namesDays: created !== undefined || fire !== undefined,
   });
-  const [confirm, setConfirm] = useState<typeof created>();
+  const [confirm, setConfirm] = useState<typeof generation>();
   const warning = useId();
-  const rotate = useWorkflowCall(async (definitionId: typeof saved.id) => {
-    const result = await callDaemon(bridge, "workflow.webhookToken.rotate", { definitionId });
-    // Keep the date on the definition even if this inspector closed during the write.
-    if (result.status === "served" && result.value.definitionId === definitionId) {
-      setting({ webhookTokenCreatedAt: result.value.createdAt });
-    }
+  const rotate = useWorkflowCall(async (request: WorkflowWebhookTokenRotateRequest) => {
+    const result = await callDaemon(bridge, "workflow.webhookToken.rotate", request);
+    // Confirm the generation independently, including after a reply lost in transit.
+    recheck((previous) => previous + 1);
     return result;
   });
   const sending = rotate.state.kind === "sending";
   const revealed =
+    current &&
     rotate.state.kind === "done" &&
     rotate.state.result.definitionId === saved.id &&
-    rotate.state.result.createdAt === created
+    rotate.state.result.generationId === generation
       ? rotate.state.result.token
       : undefined;
-  const confirming = created !== undefined && confirm === created;
+  const confirming = generation !== undefined && confirm === generation;
+  // Drop the one-time reply from memory after a later save or rotation.
+  const expired =
+    rotate.state.kind === "done" && (missing || (activity !== undefined && revealed === undefined));
+  const reset = rotate.reset;
+  useEffect(() => {
+    if (expired) reset();
+  }, [expired, reset]);
   useAnnounceWhenChanged(
     revealed === undefined
       ? null
@@ -76,13 +107,19 @@ export function Webhook({
 
   function closeToken(): void {
     setConfirm(undefined);
-    rotate.reset();
+    reset();
   }
 
   return (
     <fieldset className="meridian-workflow-fields meridian-workflow-webhook">
       <legend>Address</legend>
-      {listener ? (
+      {missing || (listener && !current) ? (
+        <AnnouncedLine
+          element="span"
+          words="The workflow changed · Reopen it to see the current webhook"
+          politeness="polite"
+        />
+      ) : listener ? (
         <Listener listener={listener} id={saved.id} />
       ) : refusal ? (
         <InlineRefusal
@@ -94,7 +131,7 @@ export function Webhook({
       ) : (
         <LoadingNotice clock={clock} title="Loading…" />
       )}
-      {revealed !== undefined ? (
+      {!current ? null : revealed !== undefined ? (
         <NewToken token={revealed} done={closeToken} />
       ) : (
         <>
@@ -113,31 +150,50 @@ export function Webhook({
               )}
             </small>
           )}
-          {confirming && (
-            <AnnouncedLine
-              element="span"
-              id={warning}
-              words="The old token stops working at once."
-              politeness="assertive"
-            />
-          )}
-          <div className="meridian-workflow-line">
-            {confirming && (
-              <ActionButton disabled={sending} onClick={closeToken}>
-                Cancel
-              </ActionButton>
-            )}
+          {generation === undefined ? (
             <ActionButton
               disabled={sending}
-              aria-describedby={confirming ? warning : undefined}
               onClick={() => {
-                if (created !== undefined && !confirming) setConfirm(created);
-                else rotate.take(saved.id);
+                rotate.take({ definitionId: saved.id, workflowVersionId: saved.workflowVersionId });
               }}
             >
-              {created === undefined ? "Create token" : "Rotate token"}
+              Create token
             </ActionButton>
-          </div>
+          ) : (
+            <WorkflowPopover
+              label="Rotate token"
+              disabled={sending}
+              open={confirming}
+              onOpenChange={(open) => {
+                if (sending) return;
+                setConfirm(open ? generation : undefined);
+                reset();
+              }}
+            >
+              <div className="meridian-workflow-line">
+                <Popover.Close disabled={sending}>Cancel</Popover.Close>
+                <ActionButton
+                  disabled={sending || !confirming}
+                  aria-describedby={warning}
+                  onClick={() => {
+                    rotate.take({
+                      definitionId: saved.id,
+                      workflowVersionId: saved.workflowVersionId,
+                      expectedGenerationId: generation,
+                    });
+                  }}
+                >
+                  Rotate token
+                </ActionButton>
+              </div>
+              <AnnouncedLine
+                element="span"
+                id={warning}
+                words="The old token stops working at once."
+                politeness="assertive"
+              />
+            </WorkflowPopover>
+          )}
           {rotate.state.kind === "refused" && (
             <AnnouncedLine
               className="meridian-workflow-webhook__failure"
@@ -145,33 +201,38 @@ export function Webhook({
               politeness="assertive"
               attempt={rotate.state.refusal}
               words={refusedActWords(
-                created === undefined ? "create token" : "rotate token",
+                confirm === undefined ? "create token" : "rotate token",
                 rotate.state.refusal,
               )}
             />
           )}
         </>
       )}
-      {fire !== undefined && (
+      {current && fire !== undefined && (
         <small
           className={
-            fire.outcome === "tokenMismatch" ? "meridian-workflow-webhook__failure" : undefined
+            FIRE_WORDS[fire.outcome].refused ? "meridian-workflow-webhook__failure" : undefined
           }
         >
           Last fire · <DayClockFigure at={fire.at} nowMs={now} locale={locale} />
           {" · "}
-          {FIRE_WORDS[fire.outcome]}
+          {FIRE_WORDS[fire.outcome].words}
         </small>
       )}
     </fieldset>
   );
 }
 
-const FIRE_WORDS: Readonly<Record<WorkflowWebhookFireOutcome, string>> = {
-  started: "Run started",
-  skipped: "Skipped",
-  waiting: "Waiting",
-  tokenMismatch: "Refused · Webhook token mismatch",
+const FIRE_WORDS: Readonly<
+  Record<WorkflowWebhookFireOutcome, { readonly words: string; readonly refused?: boolean }>
+> = {
+  started: { words: "Run started" },
+  skipped: { words: "Skipped" },
+  waiting: { words: "Waiting" },
+  tokenMismatch: { words: "Refused · Webhook token mismatch", refused: true },
+  disabled: { words: "Refused · Workflow disabled", refused: true },
+  invalidBody: { words: "Refused · Couldn't read the request body", refused: true },
+  refused: { words: "Couldn't start the workflow", refused: true },
 };
 
 function Listener({

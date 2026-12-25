@@ -271,7 +271,7 @@ impl Armed {
             else {
                 continue;
             };
-            if let Err(error) = self.deliver(services, fire, false).await {
+            if let Err(error) = self.deliver(services, fire).await {
                 tracing::error!(
                     id=%self.definition.id,%error,"a session event could not start its workflow"
                 );

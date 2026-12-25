@@ -47,14 +47,12 @@ CREATE TABLE workflow_definitions (
   -- the definition only, so a pin mints no version; NULL = nothing pinned.
   pin_data_json        TEXT
                        CHECK(pin_data_json IS NULL OR (json_valid(pin_data_json) AND json_type(pin_data_json) = 'object')),
-  -- The last call to the workflow's webhook address and what became of it, which the trigger's
-  -- Address section reads: it started a run, the overlap choice skipped it, it waits for the going
-  -- run, or it was refused for a token that does not match (also while no token exists, so it lives
-  -- here and not on workflow_webhook_tokens). Written by the webhook listener; both NULL until the
-  -- address is first called.
+  -- The saved webhook's latest call, including refusals before a token exists. A queued call
+  -- retains its original fire time and can change outcome only while it is still the latest.
+  -- Both fields are NULL before the first call and after removing or replacing the trigger.
   webhook_last_fire_at       TEXT,
   webhook_last_fire_outcome  TEXT
-                             CHECK(webhook_last_fire_outcome IS NULL OR webhook_last_fire_outcome IN ('started','skipped','waiting','tokenMismatch')),
+                             CHECK(webhook_last_fire_outcome IS NULL OR webhook_last_fire_outcome IN ('started','skipped','waiting','tokenMismatch','disabled','invalidBody','refused')),
   -- The workflow's own session, where every run no chat asked for lives: stored here when that
   -- session is made, on the workflow's first such run; NULL until then. The end-of-run results
   -- row skips a run in this session, and a child run.
@@ -356,7 +354,7 @@ CREATE INDEX idx_workflow_triggers_due ON workflow_triggers(next_fire_at)
   WHERE enabled = 1 AND next_fire_at IS NOT NULL;  -- the arming sweep's only scan
 
 -- ========================================================================
--- 8. workflow_webhook_tokens — one row per workflow with a webhook trigger
+-- 8. workflow_webhook_tokens — one row per saved webhook that has a token
 --     (MUTABLE TRUTH)
 -- ========================================================================
 -- Owner: Plan-014
@@ -364,9 +362,10 @@ CREATE INDEX idx_workflow_triggers_due ON workflow_triggers(next_fire_at)
 -- yield a working token, and the listener compares a hash to a hash.
 CREATE TABLE workflow_webhook_tokens (
   definition_id     TEXT PRIMARY KEY REFERENCES workflow_definitions(id),
+  generation_id     TEXT NOT NULL,                 -- new UUID on creation and each rotation
   token_hash        TEXT NOT NULL,
   created_at        TEXT NOT NULL,
-  last_used_at      TEXT                           -- NULL until the address is first called
+  last_used_at      TEXT                           -- NULL until this token authenticates a call
 ) STRICT;
 
 -- ========================================================================
@@ -386,6 +385,8 @@ CREATE TABLE workflow_webhook_tokens (
 -- removed right after that write commits, as is the file of a value a step of a deleted workflow kept, which
 -- keeps no row; a removal that fails is recorded beside the run's turn or answered beside the clear or delete,
 -- and no sweep follows.
+-- The overlap slot (waiting) and paused starts (start:*) store the version and original occurrence.
+-- A webhook release checks the saved version and current start policy, independent of token rotation.
 CREATE TABLE workflow_node_state (
   definition_id     TEXT NOT NULL REFERENCES workflow_definitions(id),
   node_id           TEXT NOT NULL,               -- '' for a kept value, which belongs to the workflow rather than to one node

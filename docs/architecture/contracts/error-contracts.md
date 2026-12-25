@@ -428,6 +428,7 @@ Every refusal point of the workflow surface carries its own code, registered in 
 | `workflow.run.notDeletable` | `Delete run` on a run that is `new`, `running` or `waiting` or is a run parked on a failed or stopped step, or on a chain's first run while a later run of its chain is one of those, drawn `Cancel it first.`; nothing is deleted | `failedPrecondition` | 409 |
 | `workflow.trigger.unarmable` | A trigger that cannot be armed in the state it meets; the same request succeeds once that state is fixed | `failedPrecondition` | 409 |
 | `workflow.webhookToken.mismatch` | A webhook call with a wrong or missing token, any call while no token exists, or a call to a hook id that does not exist: one answer, with `WWW-Authenticate: Bearer`, so the listener never says which ids exist | `unauthenticated` | 401 |
+| `workflow.webhookToken.stale` | A request to create or rotate a token no longer names the current saved webhook version and token generation. The current token stays in effect. | `aborted` | 409 |
 | `workflow.definition.importSchemaUnknown` | An import whose schema version is unknown | `invalidArgument` | 422 |
 | `workflow.secret.nameInvalid` | A secret name refused at save because it breaks the pattern | `invalidArgument` | 422 |
 | `workflow.secret.nameTaken` | A secret name refused at save because another secret already holds it | `alreadyExists` | 409 |

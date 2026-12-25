@@ -505,6 +505,7 @@ mod tests {
     })))]
     #[case::token_rotate(&debug_of::<WorkflowWebhookTokenRotateResponse>(json!({
         "definitionId": RECORD_ID,
+        "generationId": RECORD_ID,
         "token": SECRET,
         "createdAt": "2026-10-13T12:00:00.000Z",
     })))]

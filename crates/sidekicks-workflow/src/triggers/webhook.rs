@@ -16,22 +16,29 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
+use sidekicks_contracts::canonical_json::check_json_depth;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_contracts::workflow::definition::builder::{
-    WorkflowWebhookListenerState, WorkflowWebhookToken, WorkflowWebhookTokenRotateResponse,
+    WorkflowWebhookFireOutcome, WorkflowWebhookGenerationId, WorkflowWebhookListenerState,
+    WorkflowWebhookToken, WorkflowWebhookTokenRotateRequest, WorkflowWebhookTokenRotateResponse,
 };
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
-use sidekicks_contracts::workflow::definition::methods::WorkflowWebhookFireOutcome;
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDefinitionId, WorkflowVersionId,
+};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
 use sidekicks_contracts::workflow::run::trigger::{WorkflowStartedBy, WorkflowTriggerKind};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::database::writer::WriteError;
 use subtle::ConstantTimeEq as _;
 use tokio::{
     net::TcpListener,
@@ -43,6 +50,7 @@ use super::{
     Command, TriggerServices, Worker,
     delivery::{Delivery, Occurrence},
 };
+use crate::definitions::library::live_definition_statement;
 use crate::engine::WorkflowEngine;
 use crate::engine::ports::PortError;
 use crate::not_found::WorkflowNotFound;
@@ -53,7 +61,7 @@ type Reply = (StatusCode, Json<Value>);
 pub(super) struct Call {
     id: String,
     digest: blake3::Hash,
-    body: Bytes,
+    body: Result<Bytes, StatusCode>,
     reply: oneshot::Sender<Result<Delivery, Reply>>,
 }
 
@@ -104,6 +112,14 @@ pub(super) async fn listen<Configuration: Send + Sync + 'static>(
     endpoint: Endpoint,
 ) {
     let stop = &endpoint.stop;
+    let publish = |binding| {
+        status.send_replace(Some(binding));
+        endpoint
+            .engine
+            .definitions
+            .changes_for_clients
+            .webhook(None);
+    };
     while !stop.is_cancelled() {
         let mut setting = port_of(&ports.borrow_and_update());
         let port = setting.0;
@@ -121,10 +137,10 @@ pub(super) async fn listen<Configuration: Send + Sync + 'static>(
                     .with_graceful_shutdown(shutdown.clone().cancelled_owned());
                 let mut serving = std::pin::pin!(async { serve.await });
                 loop {
-                    status.send_replace(Some(Binding {
+                    publish(Binding {
                         setting,
                         state: WorkflowWebhookListenerState::Listening,
-                    }));
+                    });
                     let next = tokio::select! {
                         () = stop.cancelled() => None,
                         result = &mut serving => {
@@ -175,7 +191,7 @@ pub(super) async fn listen<Configuration: Send + Sync + 'static>(
             }
         };
         if let Some(state) = state {
-            status.send_replace(Some(Binding { setting, state }));
+            publish(Binding { setting, state });
             tokio::select! {
                 () = stop.cancelled() => return,
                 changed = ports.wait_for(|current| port_of(current) != setting) => {
@@ -234,10 +250,10 @@ async fn respond(
     digest: blake3::Hash,
     request: Request,
 ) -> Result<Reply, PortError> {
-    let body = match Bytes::from_request(request, &()).await {
-        Ok(body) => body,
-        Err(error) => return Ok((error.status(), Json(json!({"message":error.body_text()})))),
-    };
+    // Authenticate even a rejected body. No extractor diagnostic or raw input crosses the wire.
+    let body = Bytes::from_request(request, &())
+        .await
+        .map_err(|error| error.status());
     let (reply, answer) = oneshot::channel();
     let call = Call {
         id,
@@ -296,41 +312,70 @@ async fn result(endpoint: &Endpoint, run: WorkflowRunId) -> Result<Option<Reply>
     })
 }
 
-/// Replaces the saved digest and returns the new secret exactly once.
+/// Replaces only the displayed generation on the displayed saved webhook.
+/// A stale request leaves the token unchanged. Only a successful write returns the new secret.
 pub(super) async fn rotate(
     services: &TriggerServices,
-    definition_id: WorkflowDefinitionId,
+    request: WorkflowWebhookTokenRotateRequest,
 ) -> Result<WorkflowWebhookTokenRotateResponse, HandlerError> {
+    let definition_id = request.definition_id;
     let mut random = [0; 32];
     getrandom::fill(&mut random)
         .map_err(|error| HandlerError::Internal(error.to_string().into()))?;
     let token = URL_SAFE_NO_PAD.encode(random);
     let digest = blake3::hash(token.as_bytes());
     let created_at = WireInstant::now();
+    let generation_id = WorkflowWebhookGenerationId::try_from(mint_uuid_v7())
+        .expect("a minted UUID is a webhook generation id");
+    let expected = request.expected_generation_id.map(|id| id.text());
     let insert = WriteStatement {
-        sql: "INSERT INTO workflow_webhook_tokens(definition_id,token_hash,created_at)
-             SELECT id,@hash,@at FROM workflow_definitions WHERE id=@id AND deleted_at IS NULL
-                AND json_extract(definition_body,'$.trigger.kind')='trigger.webhook'
+        sql: "INSERT INTO workflow_webhook_tokens
+                (definition_id,generation_id,token_hash,created_at)
+             SELECT d.id,@generation,@hash,@at FROM workflow_definitions d
+             LEFT JOIN workflow_webhook_tokens t ON t.definition_id=d.id
+             WHERE d.id=@id AND json_extract(d.definition_body,'$.trigger.kind')='trigger.webhook'
+                AND @version=(SELECT id FROM workflow_versions WHERE definition_id=d.id
+                              ORDER BY version_number DESC LIMIT 1)
+                AND t.generation_id IS @expected
              ON CONFLICT(definition_id) DO UPDATE
-                SET token_hash=@hash,created_at=@at,last_used_at=NULL"
+                SET generation_id=@generation,token_hash=@hash,created_at=@at,last_used_at=NULL"
             .into(),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", definition_id.text().as_str()),
+            text_binding("@version", request.workflow_version_id.text().as_str()),
+            nullable_text_binding("@expected", expected.as_ref().map(UuidText::as_str)),
+            text_binding("@generation", generation_id.text().as_str()),
             text_binding("@hash", digest.to_hex().as_str()),
             text_binding("@at", created_at.as_str()),
         ]),
         expected_row_count: None,
     };
-    let result = services
+    let result = match services
         .writer
-        .write(vec![insert])
+        .write(vec![live_definition_statement(definition_id), insert])
         .await
-        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-    if result[0].row_count == 0 {
-        return Err(DomainError::from(WorkflowNotFound::Definition { definition_id }).into());
+    {
+        Ok(results) => results,
+        Err(WriteError::Refused { .. }) => {
+            return Err(DomainError::from(WorkflowNotFound::Definition { definition_id }).into());
+        }
+        Err(error) => return Err(HandlerError::Internal(Box::new(error))),
+    };
+    if result[1].row_count == 0 {
+        return Err(DomainError::new(
+            "The webhook or its token has changed.",
+            RefusalCode::WorkflowWebhookTokenStale,
+        )
+        .into());
     }
+    services
+        .engine
+        .definitions
+        .changes_for_clients
+        .webhook(Some(definition_id));
     Ok(WorkflowWebhookTokenRotateResponse {
         definition_id,
+        generation_id,
         token: WorkflowWebhookToken::new(token).expect("32 bytes make a nonempty token"),
         created_at,
     })
@@ -339,17 +384,43 @@ pub(super) async fn rotate(
 /// Records the latest call, including refusals before any token exists.
 pub(super) fn record(
     id: WorkflowDefinitionId,
+    version: WorkflowVersionId,
+    at: &WireInstant,
     outcome: WorkflowWebhookFireOutcome,
 ) -> WriteStatement {
     WriteStatement {
         sql: "UPDATE workflow_definitions SET webhook_last_fire_at=@at,
                 webhook_last_fire_outcome=@outcome
                 WHERE id=@id AND deleted_at IS NULL
-                AND json_extract(definition_body,'$.trigger.kind')='trigger.webhook'"
+                AND json_extract(definition_body,'$.trigger.kind')='trigger.webhook'
+                AND @version=(SELECT id FROM workflow_versions WHERE definition_id=@id
+                              ORDER BY version_number DESC LIMIT 1)"
             .into(),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", id.text().as_str()),
-            text_binding("@at", WireInstant::now().as_str()),
+            text_binding("@version", version.text().as_str()),
+            text_binding("@at", at.as_str()),
+            text_binding("@outcome", <&'static str>::from(outcome)),
+        ]),
+        expected_row_count: None,
+    }
+}
+
+/// Completes the original waiting call only while it is still the latest. A disarm or
+/// reconfiguration drops the whole queue, so it settles whichever call was waiting.
+pub(super) fn settle_waiting(
+    id: WorkflowDefinitionId,
+    at: Option<&WireInstant>,
+    outcome: WorkflowWebhookFireOutcome,
+) -> WriteStatement {
+    WriteStatement {
+        sql: "UPDATE workflow_definitions SET webhook_last_fire_outcome=@outcome
+              WHERE id=@id AND webhook_last_fire_outcome='waiting'
+                AND (@at IS NULL OR webhook_last_fire_at=@at)"
+            .into(),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", id.text().as_str()),
+            nullable_text_binding("@at", at.map(WireInstant::as_str)),
             text_binding("@outcome", <&'static str>::from(outcome)),
         ]),
         expected_row_count: None,
@@ -382,42 +453,66 @@ impl Worker {
         &mut self,
         address: String,
         digest: blake3::Hash,
-        body: Bytes,
+        body: Result<Bytes, StatusCode>,
     ) -> Result<Result<Delivery, Reply>, PortError> {
-        let id = WorkflowDefinitionId::new(&address).ok();
-        let saved: Option<String> = self
+        let saved = self
             .services
             .pool
             .read(ReadLength::Short, move |connection| {
                 Ok::<_, PortError>(
                     connection
                         .prepare_cached(
-                            "SELECT token_hash FROM workflow_webhook_tokens t
-                JOIN workflow_definitions d ON t.definition_id=d.id
-                WHERE d.id=?1 AND d.deleted_at IS NULL
-                  AND json_extract(d.definition_body,'$.trigger.kind')='trigger.webhook'",
+                            "SELECT d.id,
+                                (SELECT id FROM workflow_versions WHERE definition_id=d.id
+                                    ORDER BY version_number DESC LIMIT 1),
+                                t.token_hash
+                             FROM workflow_definitions d
+                             LEFT JOIN workflow_webhook_tokens t ON t.definition_id=d.id
+                             WHERE d.id=?1 AND d.deleted_at IS NULL
+                                AND json_extract(d.definition_body,'$.trigger.kind')
+                                    ='trigger.webhook'",
                         )?
-                        .query_row([address], |row| row.get(0))
+                        .query_row([address], |row| {
+                            Ok((
+                                text_column(row, 0, |text| WorkflowDefinitionId::new(&text))?,
+                                text_column(row, 1, |text| WorkflowVersionId::new(&text))?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        })
                         .optional()?,
                 )
             })
             .await?;
-        let kept = saved.as_deref().map(blake3::Hash::from_hex).transpose()?;
+        let kept = saved
+            .as_ref()
+            .and_then(|(_, _, hash)| hash.as_deref())
+            .map(blake3::Hash::from_hex)
+            .transpose()?;
         let expected = kept.unwrap_or_else(|| blake3::Hash::from_bytes([0; 32]));
         let matches = bool::from(expected.as_bytes().ct_eq(digest.as_bytes()));
-        let Some(id) = id.filter(|_| matches && kept.is_some()) else {
-            if let Some(id) = id {
-                self.services
-                    .writer
-                    .write(vec![record(id, WorkflowWebhookFireOutcome::TokenMismatch)])
-                    .await?;
+        let Some((id, version, Some(_))) = saved.as_ref().filter(|_| matches) else {
+            if let Some((id, version, _)) = saved {
+                let mismatch = record(
+                    id,
+                    version,
+                    &WireInstant::now(),
+                    WorkflowWebhookFireOutcome::TokenMismatch,
+                );
+                match self.services.writer.write(vec![mismatch]).await {
+                    Ok(result) if result[0].row_count != 0 => self.publish_call(id),
+                    Ok(_) => {}
+                    // The caller must receive the same refusal even if recording it failed.
+                    Err(error) => tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        "a refused webhook call could not be recorded"
+                    ),
+                }
             }
-            return Ok(Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"code":RefusalCode::WorkflowWebhookTokenMismatch.as_str()})),
-            )));
+            return Ok(Err(unauthorized()));
         };
-        self.services
+        let (id, version) = (*id, *version);
+        let used = self
+            .services
             .writer
             .write(vec![WriteStatement {
                 sql: "UPDATE workflow_webhook_tokens SET last_used_at=@at
@@ -428,33 +523,93 @@ impl Worker {
                     text_binding("@at", WireInstant::now().as_str()),
                     text_binding("@hash", digest.to_hex().as_str()),
                 ]),
-                expected_row_count: Some(1),
+                expected_row_count: None,
             }])
             .await?;
+        if used[0].row_count == 0 {
+            return Ok(Err(unauthorized()));
+        }
+        // Accepted calls persist their outcome in the trigger transaction. Record refusals
+        // separately against this saved version, so a replacement never inherits them.
+        let result = self.deliver_webhook(id, version, body).await;
+        let refusal = match &result {
+            Ok(Ok(_)) => None,
+            Ok(Err((outcome, _))) => Some(*outcome),
+            Err(_) => Some(WorkflowWebhookFireOutcome::Refused),
+        };
+        if let Some(outcome) = refusal {
+            let refused = record(id, version, &WireInstant::now(), outcome);
+            let updated = self.services.writer.write(vec![refused]).await;
+            self.publish_call(id);
+            updated?;
+        } else {
+            self.publish_call(id);
+        }
+        Ok(result?.map_err(|(_, reply)| reply))
+    }
+
+    fn publish_call(&self, id: WorkflowDefinitionId) {
+        self.services
+            .engine
+            .definitions
+            .changes_for_clients
+            .webhook(Some(id));
+    }
+
+    async fn deliver_webhook(
+        &mut self,
+        id: WorkflowDefinitionId,
+        version: WorkflowVersionId,
+        body: Result<Bytes, StatusCode>,
+    ) -> Result<Result<Delivery, (WorkflowWebhookFireOutcome, Reply)>, PortError> {
         let Some(armed) = self
             .armed
             .get_mut(&id)
             .filter(|armed| armed.definition.kind == WorkflowTriggerKind::Webhook)
         else {
             return Ok(Err((
-                StatusCode::CONFLICT,
-                Json(json!({"outcome":"disabled"})),
+                WorkflowWebhookFireOutcome::Disabled,
+                (StatusCode::CONFLICT, Json(json!({"outcome":"disabled"}))),
             )));
         };
-        let input = if body.is_empty() {
-            json!({})
-        } else {
-            match serde_json::from_slice(&body) {
-                Ok(input) => input,
-                Err(_) => {
-                    return Ok(Err((
+        if armed.definition.version != version {
+            return Err("The saved workflow changed before delivery.".into());
+        }
+        let input = body.and_then(|bytes| {
+            if bytes.is_empty() {
+                Ok(json!({}))
+            } else {
+                serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
+            }
+        });
+        let input = match input {
+            // Leave room for the occurrence, durable queue and run input containers. A
+            // body that only just fits the parser on its own can block every later start.
+            Ok(input) if check_json_depth(&input).is_ok() => input,
+            Ok(_) => {
+                return Ok(Err((
+                    WorkflowWebhookFireOutcome::InvalidBody,
+                    (
                         StatusCode::BAD_REQUEST,
-                        Json(json!({"message":"Send a JSON body."})),
-                    )));
-                }
+                        Json(json!({"message":"Send JSON with fewer nested objects or arrays."})),
+                    ),
+                )));
+            }
+            Err(status) => {
+                return Ok(Err((
+                    WorkflowWebhookFireOutcome::InvalidBody,
+                    (status, Json(json!({"message":"Send a JSON body."}))),
+                )));
             }
         };
         let fire = Occurrence::new(WireInstant::now(), input, WorkflowStartedBy::Webhook {});
-        Ok(Ok(armed.deliver(&self.services, fire, false).await?))
+        Ok(Ok(armed.deliver(&self.services, fire).await?))
     }
+}
+
+fn unauthorized() -> Reply {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"code":RefusalCode::WorkflowWebhookTokenMismatch.as_str()})),
+    )
 }

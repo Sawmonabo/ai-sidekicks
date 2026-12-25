@@ -43,7 +43,7 @@ pub enum CanonicalizationRefusal {
 /// `value`'s RFC 8785 bytes. Refuses a value nesting containers deeper than
 /// `CANONICAL_JSON_MAX_DEPTH`, and one the serializer refuses.
 pub fn canonicalize_json(value: &Value) -> Result<CanonicalBytes, CanonicalizationRefusal> {
-    refuse_over_deep(value)?;
+    check_json_depth(value)?;
     Ok(CanonicalBytes(serde_json_canonicalizer::to_vec(value)?))
 }
 
@@ -53,9 +53,9 @@ pub fn digest_canonical_json(value: &Value) -> Result<Sha256Hex, Canonicalizatio
     Ok(canonicalize_json(value)?.digest())
 }
 
-/// Refuses `value` when it nests containers deeper than [`CANONICAL_JSON_MAX_DEPTH`], walking it
-/// with a list rather than recursion, so the check itself cannot exhaust the stack.
-fn refuse_over_deep(value: &Value) -> Result<(), CanonicalizationRefusal> {
+/// Checks the container nesting limit of [`canonicalize_json`] without serializing the value.
+/// The iterative walk returns [`CanonicalizationRefusal::TooDeep`] on excessive nesting.
+pub fn check_json_depth(value: &Value) -> Result<(), CanonicalizationRefusal> {
     let is_container = |node: &&Value| node.is_array() || node.is_object();
     let mut pending = vec![(value, 1)];
     while let Some((node, depth)) = pending.pop() {

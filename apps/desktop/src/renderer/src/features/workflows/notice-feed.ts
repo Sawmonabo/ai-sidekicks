@@ -2,16 +2,17 @@
 // per row or per read. It keeps the start hold the stream opens with and every later hold frame,
 // and turns each run, step and removal frame into a signal naming the run it moved, so the runs
 // list, the attention list and an open run's page each read again on the frames that concern
-// them. A schedule frame moves none of them, so it is not signaled.
+// them. The webhook inspector refreshes separately, without reloading those lists.
 //
 // A subscription that cannot open is the feed's failed state, rendered where the hold switch
 // stands; the reads beside it still answer, they only stop refreshing. So is a stream that ended
 // and could not open again, until a re-open works: the hold it opens with sets the feed open.
 //
 // The feed lives as long as the screen and its reads: the stream is closed while nothing on
-// screen draws from it and opened again when something does, and each opening after the first
-// signals every run, since anything may have moved while it was closed.
+// screen draws from it and opened again when something does. Even the first reads can finish
+// before the stream attaches, so every opening hold signals all runs.
 
+import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowNewRunHoldState } from "@ai-sidekicks/contracts/workflow/run/new-run-hold";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -22,7 +23,11 @@ import type { WorkflowNoticeFrame } from "#renderer/services/daemon/workflow-not
 /** Where the feed stands: opening, open with the hold as last told, or refused while it is down. */
 export type WorkflowNoticeFeedState =
   | { readonly kind: "opening" }
-  | { readonly kind: "open"; readonly pause: WorkflowNewRunHoldState | undefined }
+  | {
+      readonly kind: "open";
+      readonly attachment: number;
+      readonly pause: WorkflowNewRunHoldState;
+    }
   | { readonly kind: "failed"; readonly refusal: Refusal };
 
 /**
@@ -40,6 +45,7 @@ export type WorkflowRunSignal =
  */
 export type SubscribeWorkflowNotices = (
   onFrame: (frame: WorkflowNoticeFrame) => void,
+  onDetached: () => void,
 ) => Unsubscribe;
 
 /** The workflow stream as the workflows screens hear it: the hold, and which runs moved. */
@@ -47,9 +53,10 @@ export class WorkflowNoticeFeed {
   readonly #subscribe: SubscribeWorkflowNotices;
   readonly #changes = new Emitter<void>("workflow notice feed");
   readonly #runSignals = new Emitter<WorkflowRunSignal>("workflow run signal");
+  readonly #webhookSignals = new Emitter<WorkflowDefinitionId | undefined>("workflow webhook");
   #state: WorkflowNoticeFeedState = { kind: "opening" };
   #release: Unsubscribe | undefined;
-  #hasOpened = false;
+  #attachment = 0;
   #disposed = false;
 
   public constructor(subscribe: SubscribeWorkflowNotices) {
@@ -76,30 +83,31 @@ export class WorkflowNoticeFeed {
     return this.#runSignals.subscribe(listener);
   }
 
+  /** Refresh one workflow when its details change or the shared listener moves. */
+  public onWebhookSignal(id: WorkflowDefinitionId, listener: () => void): Unsubscribe {
+    return this.#webhookSignals.subscribe((changed) => {
+      if (changed === undefined || changed === id) listener();
+    });
+  }
+
   /**
-   * Open the stream, signaling every run when it opens again after a close. Idempotent while it
-   * is open; a no-op once disposed.
+   * Open the stream once until stopped. Every confirmed attachment refreshes the reads.
    */
   public start(): void {
     if (this.#disposed || this.#release !== undefined) {
       return;
     }
-    const release = this.#subscribe((frame) => {
-      this.#receive(frame);
-    });
+    const release = this.#subscribe(
+      (frame) => this.#receive(frame),
+      () => {
+        if (!this.#disposed) this.#settle({ kind: "opening" });
+      },
+    );
     if (this.#disposed) {
       release();
       return;
     }
     this.#release = release;
-    // A first open refused while it was being made has already settled the feed as failed.
-    if (this.#state.kind === "opening") {
-      this.#settle({ kind: "open", pause: undefined });
-    }
-    if (this.#hasOpened) {
-      this.#runSignals.emit({ scope: "all" });
-    }
-    this.#hasOpened = true;
   }
 
   /** Close the stream and go back to `opening`, keeping every listener for the next start. */
@@ -124,6 +132,7 @@ export class WorkflowNoticeFeed {
     release?.();
     this.#changes.clear();
     this.#runSignals.clear();
+    this.#webhookSignals.clear();
   }
 
   #receive(frame: WorkflowNoticeFrame): void {
@@ -134,16 +143,20 @@ export class WorkflowNoticeFeed {
       this.#settle({ kind: "failed", refusal: frame.refusal });
       return;
     }
-    // A stream opened again after a gap: any run may have moved unheard, so every read reads again.
+    // Only the opening hold confirms attachment. A local handle alone cannot prove it.
     if (frame.kind === "reopened") {
-      this.#runSignals.emit({ scope: "all" });
       return;
     }
     const { notice } = frame;
     switch (notice.kind) {
       case "newRunHold":
+        if (this.#state.kind !== "open") {
+          this.#attachment += 1;
+          this.#runSignals.emit({ scope: "all" });
+        }
         this.#settle({
           kind: "open",
+          attachment: this.#attachment,
           pause: { held: notice.held, waitingStartCount: notice.waitingStartCount },
         });
         return;
@@ -162,8 +175,14 @@ export class WorkflowNoticeFeed {
           this.#runSignals.emit({ scope: "run", workflowRunId });
         }
         return;
-      case "definition":
+      case "webhookChanged":
+        this.#webhookSignals.emit(notice.definitionId);
+        return;
       case "definitionRemoved":
+        this.#webhookSignals.emit(notice.definitionId);
+        this.#runSignals.emit({ scope: "all" });
+        return;
+      case "definition":
         this.#runSignals.emit({ scope: "all" });
         return;
       case "schedule":

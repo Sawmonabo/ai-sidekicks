@@ -1,6 +1,5 @@
-//! The one live stream the workflows screens read, `workflow.subscribe`: the hold on starting new
-//! runs, run, step and schedule changes, and a definition changed or removed, with its method
-//! table.
+//! The workflows screens share `workflow.subscribe` for the hold on new runs and changes to
+//! runs, steps, webhooks, schedules and definitions.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,7 +23,8 @@ use crate::workflow::run::step::record::WorkflowStep;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct WorkflowSubscribeRequest {
-    /// The session whose runs it follows; absent for every run.
+    /// Follow only this session's runs and the shared scheduler hold. Omit for machine-wide
+    /// workflow changes, including definitions, webhooks and schedules.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -58,9 +58,9 @@ pub enum WorkflowScheduleChange {
 }
 
 /// One `workflow.subscribe` frame: the hold first, then state frames (`newRunHold`, `run`, `step`,
-/// `definition`, a schedule `armed` or `disarmed`), each its key's newest value, so a slow reader
-/// may miss a state. A removal and a schedule `fired` or `skipped` are events, each sent and never
-/// folded into a later one; there is no cursor and no dropped mark.
+/// `definition`, `webhookChanged`, a schedule `armed` or `disarmed`), each its key's newest value.
+/// A removal and a schedule `fired` or `skipped` are events, each sent and never folded into a
+/// later one. There is no cursor and no dropped mark.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "kind",
@@ -117,6 +117,17 @@ pub enum WorkflowSubscribeNotification {
         #[garde(dive)]
         next_fire_at: Option<WireInstant>,
     },
+    /// Refresh the webhook inspector. Only feeds without a session filter receive this signal.
+    WebhookChanged {
+        /// Present for that workflow's activity, absent for a change of the shared listener.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowDefinitionId")]
+        definition_id: Option<WorkflowDefinitionId>,
+    },
     /// A workflow's newest summary.
     Definition {
         /// The workflow.
@@ -133,8 +144,8 @@ pub enum WorkflowSubscribeNotification {
 methods! {
     /// The `workflow.subscribe` method's table.
     pub const WORKFLOW_SUBSCRIPTION_METHOD_DESCRIPTORS = [
-        /// Follows the runs, steps, schedules and definitions the workflows screens show; the hold
-        /// on starting new runs comes first.
+        /// Follows the runs, steps, webhooks, schedules and definitions on the workflow screens.
+        /// The hold on starting new runs comes first.
         WorkflowSubscribe = subscription "workflow.subscribe" {
             mutating: false,
             params: WorkflowSubscribeRequest,
@@ -148,9 +159,8 @@ methods! {
 /// The TypeScript module of `workflow.subscribe`.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "workflow/subscription",
-    doc: "The one live stream the workflows screens read, `workflow.subscribe`: the hold on \
-          starting new runs, run, step and schedule changes, and a definition changed or removed, \
-          with its method table.",
+    doc: "The workflows screens share `workflow.subscribe` for the hold on new runs and changes \
+          to runs, steps, webhooks, schedules and definitions.",
     definitions: &[
         Definition::read::<WorkflowSubscribeRequest>(),
         Definition::read::<WorkflowScheduleChange>(),

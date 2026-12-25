@@ -36,7 +36,7 @@ pub(crate) use changes::WorkflowChanges;
 /// Directory lookup supplied by the owner of the session table.
 pub(crate) type SessionExists = fn(&Connection, &SessionId) -> rusqlite::Result<bool>;
 
-/// Registers the shared run, step, definition and schedule subscription.
+/// Registers the shared run, step, definition, webhook and schedule subscription.
 pub(crate) fn register(
     builder: &mut MethodRegistryBuilder,
     engine: &Arc<WorkflowEngine>,
@@ -197,6 +197,9 @@ impl WorkflowFeed {
                             })
                     })
                     .await?
+            }
+            Change::Row(Row::Webhook(definition_id)) => {
+                Some(Notification::WebhookChanged { definition_id })
             }
             Change::Row(Row::Definition(id)) => {
                 self.pool

@@ -1,15 +1,21 @@
 //! A paused trigger commits the occurrence with its cursor. On release its run and removal
 //! commit together. Only the worker changes this part of the queue.
 
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::workflow::definition::builder::WorkflowWebhookFireOutcome;
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDefinitionId, WorkflowVersionId,
+};
+use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
 use sidekicks_contracts::workflow::subscription::WorkflowScheduleChange;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
+use sidekicks_store::database::writer::WriteError;
 
 use super::delivery::Occurrence;
-use super::{Armed, TriggerServices, Worker};
+use super::{Armed, TriggerServices, Worker, webhook};
 use crate::engine::WorkflowEngine;
 use crate::engine::ports::PortError;
 use crate::engine::start::WorkflowRunStartError;
@@ -23,7 +29,41 @@ fn position(key: String) -> Result<u64, std::num::ParseIntError> {
     key.trim_start_matches("start:").parse()
 }
 
+/// A wait keeps the accepted version and original occurrence through restart and rotation.
+#[derive(Serialize, Deserialize)]
+pub(super) struct QueuedFire<T = Occurrence> {
+    version: WorkflowVersionId,
+    fire: T,
+}
+
+enum Release {
+    Consumed,
+    HeldOnChain,
+}
+
+// The same cursor guard runs inside the start event or alone with a refusal.
+fn missed_guard(error: &PortError) -> bool {
+    let write = match error.downcast_ref::<HandlerError>() {
+        Some(HandlerError::Internal(fault)) => {
+            match fault.downcast_ref::<WorkflowRunStartError>() {
+                Some(WorkflowRunStartError::Append(error)) => error.write_error(),
+                _ => None,
+            }
+        }
+        _ => error.downcast_ref::<WriteError>(),
+    };
+    matches!(write, Some(WriteError::Refused { row_count: 0, .. }))
+}
+
 impl Armed {
+    /// The overlap slot owns its occurrence. A paused start can serialize it by reference.
+    pub(super) fn queued<T>(&self, fire: T) -> QueuedFire<T> {
+        QueuedFire {
+            version: self.definition.version,
+            fire,
+        }
+    }
+
     /// Records a waiting start without keeping a webhook body or a whole event in memory.
     pub(super) async fn defer(
         &self,
@@ -32,19 +72,117 @@ impl Armed {
         fire: &Occurrence,
         mut statements: Vec<WriteStatement>,
     ) -> Result<(), PortError> {
-        statements.push(
-            self.definition
-                .state(&key(start.position), &serde_json::to_string(fire)?),
-        );
+        let value = serde_json::to_string(&self.queued(fire))?;
+        statements.push(self.definition.state(&key(start.position), &value));
         services.writer.write(statements).await?;
         start.stored();
         Ok(())
+    }
+
+    /// Only the latest overlap wait survives. It can join the machine hold once its
+    /// predecessor finishes, keeping its original time and any newer trigger cursor.
+    pub(super) async fn release_wait(
+        &mut self,
+        services: &TriggerServices,
+    ) -> Result<(), PortError> {
+        let Some(queued) = &self.definition.waiting else {
+            return Ok(());
+        };
+        if services.running(self.definition.id).await?.is_some() {
+            return Ok(());
+        }
+        let pause = services.engine.starts.pending(None);
+        match self.release(services, queued, "waiting", pause).await? {
+            Release::Consumed => self.definition.waiting = None,
+            Release::HeldOnChain => {
+                return Err("an independent trigger needed chain approval".into());
+            }
+        }
+        Ok(())
+    }
+
+    // Both queues use the normal start checks against current policy. An accepted webhook
+    // may survive a token change, but its input must never run a different saved version.
+    async fn release(
+        &self,
+        services: &TriggerServices,
+        queued: &QueuedFire,
+        key: &str,
+        pause: Option<PendingStart>,
+    ) -> Result<Release, PortError> {
+        let definition = &self.definition;
+        let last = definition
+            .last
+            .as_ref()
+            .ok_or("A waiting trigger lost its last fire.")?;
+        let fire = &queued.fire;
+        let webhook = definition.kind == WorkflowTriggerKind::Webhook;
+        let consume = |outcome| {
+            let mut statements = vec![
+                definition.advance(last, definition.next.as_ref(), None),
+                definition.clear_state(key),
+            ];
+            if webhook && let Some(outcome) = outcome {
+                statements.push(webhook::settle_waiting(
+                    definition.id,
+                    Some(&fire.at),
+                    outcome,
+                ));
+            }
+            statements
+        };
+        let changes = &services.engine.definitions.changes_for_clients;
+        if !webhook || queued.version == definition.version {
+            if let Some(start) = pause {
+                self.defer(services, start, fire, consume(None)).await?;
+                return Ok(Release::Consumed);
+            }
+            let statements = consume(Some(WorkflowWebhookFireOutcome::Started));
+            match self.submit(services, fire, statements).await {
+                Ok(Some(_)) => {
+                    if self.schedule.is_some() {
+                        changes.schedule(
+                            definition.id,
+                            &definition.node.id,
+                            WorkflowScheduleChange::Fired,
+                            fire.at.clone(),
+                            definition.next.clone(),
+                        );
+                    } else if webhook {
+                        changes.webhook(Some(definition.id));
+                    }
+                    return Ok(Release::Consumed);
+                }
+                Ok(None) => return Ok(Release::HeldOnChain),
+                Err(error) => {
+                    // Database faults and shutdown leave the occurrence queued for retry.
+                    match error.downcast_ref::<HandlerError>() {
+                        Some(HandlerError::Refused(_)) => {}
+                        Some(HandlerError::Internal(fault))
+                            if matches!(
+                                fault.downcast_ref::<WorkflowRunStartError>(),
+                                Some(WorkflowRunStartError::ChainRootMissing { .. })
+                            ) => {}
+                        _ => return Err(error),
+                    }
+                    tracing::error!(%error,id=%definition.id,"a waiting workflow start was refused");
+                }
+            }
+        }
+        services
+            .writer
+            .write(consume(Some(WorkflowWebhookFireOutcome::Refused)))
+            .await?;
+        if webhook {
+            changes.webhook(Some(definition.id));
+        }
+        Ok(Release::Consumed)
     }
 }
 
 struct WaitingFire {
     id: WorkflowDefinitionId,
-    occurrence: Occurrence,
+    queued: QueuedFire,
     next: Option<u64>,
 }
 
@@ -64,9 +202,7 @@ impl TriggerServices {
                         .query_row([key(number)], |row| {
                             Ok(WaitingFire {
                                 id: text_column(row, 0, |id| WorkflowDefinitionId::new(&id))?,
-                                occurrence: text_column(row, 1, |text| {
-                                    serde_json::from_str(&text)
-                                })?,
+                                queued: text_column(row, 1, |text| serde_json::from_str(&text))?,
                                 next: optional_text_column(row, 2, position)?,
                             })
                         })
@@ -116,54 +252,34 @@ impl Worker {
         let Some(_turn) = services.engine.starts.release_fire(number) else {
             return Ok(());
         };
-        let fire = waiting.occurrence;
         let key = key(number);
-        let definition = &armed.definition;
-        let last = definition
-            .last
-            .as_ref()
-            .ok_or("A paused trigger lost its last fire.")?;
-        let guard = definition.advance(last, definition.next.as_ref(), None);
-        let clear = definition.clear_state(&key);
-        match armed.submit(services, &fire, vec![guard, clear]).await {
-            Ok(Some(_)) => {
-                if armed.schedule.is_some() {
-                    services.engine.definitions.changes_for_clients.schedule(
-                        definition.id,
-                        &definition.node.id,
-                        WorkflowScheduleChange::Fired,
-                        fire.at,
-                        definition.next.clone(),
-                    );
-                }
-            }
-            Ok(None) => {
-                // An approval can arrive while the gate opens and put this fire at the
-                // back of the line. Read the new head before releasing the next start.
-                armed.hold(services, &fire, Some(&key)).await?;
-                return services.engine.restore_starts().await;
-            }
-            Err(error) => {
-                // A refused start or a deleted chain root ends only this occurrence.
-                // Database faults and shutdown leave it queued for the next release.
-                match error.downcast_ref::<HandlerError>() {
-                    Some(HandlerError::Refused(_)) => {}
-                    Some(HandlerError::Internal(fault))
-                        if matches!(
-                            fault.downcast_ref::<WorkflowRunStartError>(),
-                            Some(WorkflowRunStartError::ChainRootMissing { .. })
-                        ) => {}
-                    _ => return Err(error),
-                }
-                let guard = definition.advance(last, definition.next.as_ref(), None);
-                services
-                    .writer
-                    .write(vec![guard, definition.clear_state(&key)])
+        match armed.release(services, &waiting.queued, &key, None).await {
+            Ok(Release::Consumed) => services.engine.starts.consumed(waiting.next),
+            Ok(Release::HeldOnChain) => {
+                // An approval can put this fire back in the queue before the gate opens.
+                armed
+                    .hold(services, &waiting.queued.fire, Some(&key))
                     .await?;
-                tracing::error!(%error,id=%definition.id,"a paused workflow start was refused");
+                services.engine.restore_starts().await?;
             }
+            Err(error)
+                if armed.definition.kind == WorkflowTriggerKind::Webhook
+                    && missed_guard(&error) =>
+            {
+                // A concurrent save can invalidate the start before its commit. Reload the
+                // arm and queue so the next turn refuses that version without pausing everyone.
+                let version = armed.definition.version;
+                self.reconcile().await;
+                if self
+                    .armed
+                    .get(&waiting.id)
+                    .is_some_and(|current| current.definition.version == version)
+                {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
         }
-        services.engine.starts.consumed(waiting.next);
         Ok(())
     }
 }

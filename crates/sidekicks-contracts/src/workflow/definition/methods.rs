@@ -4,7 +4,6 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use strum::{IntoStaticStr, VariantArray};
 
 use crate::free_form_string::FilesystemPath;
 use crate::method::methods;
@@ -28,8 +27,9 @@ use crate::workflow::definition::builder::{
     WorkflowLayoutUpdateRequest, WorkflowPermissionLevelUpdateRequest,
     WorkflowPermissionLevelUpdateResponse, WorkflowPinDataUpdateRequest,
     WorkflowPinDataUpdateResponse, WorkflowProviderUpdateRequest, WorkflowProviderUpdateResponse,
-    WorkflowTagsUpdateRequest, WorkflowWebhookListenerReadResponse,
-    WorkflowWebhookTokenRotateRequest, WorkflowWebhookTokenRotateResponse,
+    WorkflowTagsUpdateRequest, WorkflowWebhookLastFire, WorkflowWebhookListenerReadRequest,
+    WorkflowWebhookListenerReadResponse, WorkflowWebhookTokenRotateRequest,
+    WorkflowWebhookTokenRotateResponse,
 };
 use crate::workflow::definition::document::{
     WorkflowContentHash, WorkflowDefinitionId, WorkflowDocument, WorkflowNodeKindId,
@@ -174,46 +174,6 @@ pub struct WorkflowDefinitionReadRequest {
     pub version: Option<SafeInt<1>>,
 }
 
-/// What a webhook fire came to: a run started, skipped because a run was still going, waiting to
-/// run once the going run finishes, or refused for a token that did not match.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    IntoStaticStr,
-    VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-#[strum(serialize_all = "camelCase")]
-pub enum WorkflowWebhookFireOutcome {
-    /// A run started.
-    Started,
-    /// Skipped, because a run was still going.
-    Skipped,
-    /// Waiting to run once the going run finishes.
-    Waiting,
-    /// Refused for a token that did not match the kept hash.
-    TokenMismatch,
-}
-
-/// The last call to a workflow's webhook address and what became of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct WorkflowWebhookLastFire {
-    /// When the call came.
-    #[garde(dive)]
-    pub at: WireInstant,
-    /// What became of it.
-    pub outcome: WorkflowWebhookFireOutcome,
-}
-
 /// Declares an arm of [`WorkflowDefinitionReadResponse`]: the members a definition read carries
 /// whatever its webhook token, spelled here once, then the arm's token dates.
 macro_rules! workflow_definition_read {
@@ -259,7 +219,7 @@ macro_rules! workflow_definition_read {
             /// When the workflow was made.
             #[garde(dive)]
             pub created_at: WireInstant,
-            /// The last call to the workflow's webhook address and what became of it.
+            /// The latest saved webhook's last call. Absent on historical versions.
             #[serde(
                 default,
                 skip_serializing_if = "Option::is_none",
@@ -284,13 +244,12 @@ macro_rules! workflow_definition_read {
 }
 
 workflow_definition_read! {
-    /// A definition read of a workflow that holds a webhook token: when it was made, and when a
-    /// call last presented it.
+    /// The latest saved webhook has a token. The read carries its dates.
     pub struct WorkflowDefinitionReadWithWebhookToken {
         /// When the webhook token was made.
         #[garde(dive)]
         pub webhook_token_created_at: WireInstant,
-        /// When a call last presented the token; absent until one has.
+        /// The last authentication with this token. Absent until its first use.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -301,10 +260,9 @@ workflow_definition_read! {
         pub webhook_token_last_used_at: Option<WireInstant>,
     }
 
-    /// A definition read of a workflow that holds no webhook token, so no call to its address is
-    /// taken.
+    /// A historical version or a current workflow without a webhook token.
     pub struct WorkflowDefinitionReadWithoutWebhookToken {
-        /// Never present: there is no token.
+        /// Absent on this read.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -312,7 +270,7 @@ workflow_definition_read! {
         )]
         #[schemars(with = "Never")]
         pub webhook_token_created_at: Option<Never>,
-        /// Never present: there is no token.
+        /// Absent on this read.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -332,7 +290,7 @@ workflow_definition_read! {
 pub enum WorkflowDefinitionReadResponse {
     /// The workflow holds a webhook token.
     WithWebhookToken(#[garde(dive)] WorkflowDefinitionReadWithWebhookToken),
-    /// The workflow holds none.
+    /// Only the latest version of a webhook can carry token dates.
     WithoutWebhookToken(#[garde(dive)] WorkflowDefinitionReadWithoutWebhookToken),
 }
 
@@ -818,14 +776,14 @@ methods! {
             mutating: true,
             params: WorkflowWebhookTokenRotateRequest,
             result: WorkflowWebhookTokenRotateResponse,
-            refusals: [WorkflowDefinitionNotFound],
+            refusals: [WorkflowDefinitionNotFound, WorkflowWebhookTokenStale],
         },
-        /// Reads the webhook listener's port and whether it listens.
+        /// Reads the listener and, for the selected workflow, its webhook activity.
         WorkflowWebhookListenerRead = query "workflow.webhookListener.read" {
             mutating: false,
-            params: EmptyPayload,
+            params: WorkflowWebhookListenerReadRequest,
             result: WorkflowWebhookListenerReadResponse,
-            refusals: [],
+            refusals: [WorkflowDefinitionNotFound],
         },
     ];
 }
@@ -842,8 +800,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowDefinitionCreateRequest>(),
         Definition::read::<WorkflowDefinitionCreateResponse>(),
         Definition::read::<WorkflowDefinitionReadRequest>(),
-        Definition::read::<WorkflowWebhookFireOutcome>(),
-        Definition::read::<WorkflowWebhookLastFire>(),
         Definition::read::<WorkflowDefinitionReadWithWebhookToken>(),
         Definition::read::<WorkflowDefinitionReadWithoutWebhookToken>(),
         Definition::read::<WorkflowDefinitionReadResponse>(),

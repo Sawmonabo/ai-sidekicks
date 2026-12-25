@@ -12,6 +12,10 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_contracts::workflow::definition::builder::{
+    WorkflowWebhookActivity, WorkflowWebhookDates, WorkflowWebhookGenerationId,
+    WorkflowWebhookLastFire,
+};
 use sidekicks_contracts::workflow::definition::document::{
     WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowName, WorkflowVersionId,
 };
@@ -19,7 +23,7 @@ use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionLastRun, WorkflowDefinitionListCursor, WorkflowDefinitionListRequest,
     WorkflowDefinitionListResponse, WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse,
     WorkflowDefinitionReadWithWebhookToken, WorkflowDefinitionReadWithoutWebhookToken,
-    WorkflowDefinitionSummary, WorkflowSkippedFire, WorkflowWebhookLastFire,
+    WorkflowDefinitionSummary, WorkflowSkippedFire,
 };
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::registry::HandlerError;
@@ -38,9 +42,8 @@ use crate::packages::locks::CodeLocks;
 use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
 use crate::runs::record::column;
 
-/// The statements a `WorkflowLibrary` prepares on a read connection: the name holder, the
-/// definition read, the definition list and the list cursor's check, a changed row and a subscription's filter.
-pub const WORKFLOW_LIBRARY_STATEMENT_CAPACITY: usize = 6;
+/// The name holder, document and webhook reads, list and cursor check, changed row and feed filter.
+pub const WORKFLOW_LIBRARY_STATEMENT_CAPACITY: usize = 7;
 
 // A definition never has the empty id, so binding it excludes no workflow.
 const NO_DEFINITION_EXCLUDED: &str = "";
@@ -56,6 +59,18 @@ const LIVE_DEFINITION_SQL: &str =
 // cursor naming the last of a page still finds it.
 const CREATED_DEFINITION_SQL: &str = "SELECT 1 FROM workflow_definitions WHERE id = @definition_id";
 
+// The inspector follows live calls without copying the workflow document, layout or locks.
+const WEBHOOK_SQL: &str = "SELECT version.id AS version_id,
+    definition.webhook_last_fire_at, definition.webhook_last_fire_outcome,
+    token.generation_id, token.created_at AS webhook_token_created_at,
+    token.last_used_at AS webhook_token_last_used_at
+  FROM workflow_definitions definition
+  JOIN workflow_versions version ON version.definition_id = definition.id
+  LEFT JOIN workflow_webhook_tokens token ON token.definition_id = definition.id
+  WHERE definition.id = @definition_id AND definition.deleted_at IS NULL
+    AND json_extract(definition.definition_body, '$.trigger.kind') = 'trigger.webhook'
+  ORDER BY version.version_number DESC LIMIT 1";
+
 // One statement, so the definition, its version and its token are read from one snapshot. The
 // layout a read serves is the definition's own at the latest version and the snapshot otherwise.
 const READ_DEFINITION_SQL: &str = "SELECT definition.name,
@@ -68,7 +83,8 @@ const READ_DEFINITION_SQL: &str = "SELECT definition.name,
     version.version_number = (
       SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = definition.id
     ) AS is_latest,
-    token.created_at AS webhook_token_created_at, token.last_used_at AS webhook_token_last_used_at
+    token.generation_id, token.created_at AS webhook_token_created_at,
+    token.last_used_at AS webhook_token_last_used_at
   FROM workflow_definitions definition
   JOIN workflow_versions version ON version.definition_id = definition.id
   LEFT JOIN workflow_webhook_tokens token ON token.definition_id = definition.id
@@ -286,6 +302,22 @@ impl<'connection> WorkflowLibrary<'connection> {
         })
     }
 
+    /// Reads the saved webhook, refusing a removed workflow or a different trigger.
+    pub(crate) fn webhook(
+        &self,
+        definition_id: WorkflowDefinitionId,
+    ) -> Result<WorkflowWebhookActivity, WorkflowLibraryError> {
+        Ok(self
+            .reader
+            .prepare_cached(WEBHOOK_SQL)?
+            .query_row(
+                named_params! { "@definition_id": definition_id.text().as_str() },
+                |row| webhook_from_row(definition_id, row),
+            )
+            .optional()?
+            .ok_or(WorkflowNotFound::Definition { definition_id })?)
+    }
+
     /// Reads the requested version with its current or historical layout from one snapshot.
     pub(super) fn with_version<T>(
         &self,
@@ -432,8 +464,59 @@ fn read_definition_from_row(
         pin_data_json: pin_data_json.as_deref(),
         tags_json: Some(&tags_json),
     })?;
+    let webhook = webhook_from_row(definition_id, row)?;
+    let is_webhook = row.get::<_, bool>(column(row, "is_latest")?)?
+        && document.trigger.kind.0.as_str() == "trigger.webhook";
+    let locks: CodeLocks = text_column(row, column(row, "code_locks_json")?, |text| {
+        serde_json::from_str(&text)
+    })?;
+    let read = WorkflowDefinitionReadWithoutWebhookToken {
+        package_warnings: locks.warnings(&document.nodes),
+        id: definition_id,
+        name: text_column(row, column(row, "name")?, closed_word)?,
+        version_number: safe_int_column(row, column(row, "version_number")?)?,
+        workflow_version_id: webhook.workflow_version_id,
+        content_hash: text_column(row, column(row, "content_hash")?, closed_word)?,
+        document,
+        permission_level: text_column(row, column(row, "permission_level")?, closed_word)?,
+        background_browser: text_column(row, column(row, "background_browser")?, closed_word)?,
+        provider: optional_text_column(row, column(row, "provider")?, closed_word::<ProviderId>)?,
+        created_at: text_column(row, column(row, "created_at")?, WireInstant::try_from)?,
+        webhook_last_fire: if is_webhook { webhook.last_fire } else { None },
+        deleted_at: optional_text_column(row, column(row, "deleted_at")?, WireInstant::try_from)?,
+        webhook_token_created_at: None,
+        webhook_token_last_used_at: None,
+    };
+    Ok(match webhook.dates.filter(|_| is_webhook) {
+        None => WorkflowDefinitionReadResponse::WithoutWebhookToken(read),
+        Some(dates) => WorkflowDefinitionReadResponse::WithWebhookToken(
+            WorkflowDefinitionReadWithWebhookToken {
+                id: read.id,
+                name: read.name,
+                version_number: read.version_number,
+                workflow_version_id: read.workflow_version_id,
+                content_hash: read.content_hash,
+                document: read.document,
+                package_warnings: read.package_warnings,
+                permission_level: read.permission_level,
+                background_browser: read.background_browser,
+                provider: read.provider,
+                created_at: read.created_at,
+                webhook_last_fire: read.webhook_last_fire,
+                deleted_at: read.deleted_at,
+                webhook_token_created_at: dates.created_at,
+                webhook_token_last_used_at: dates.last_used_at,
+            },
+        ),
+    })
+}
+
+fn webhook_from_row(
+    definition_id: WorkflowDefinitionId,
+    row: &Row<'_>,
+) -> rusqlite::Result<WorkflowWebhookActivity> {
     // The table keeps the two last-fire columns both set or both null.
-    let webhook_last_fire = match optional_text_column(
+    let last_fire = match optional_text_column(
         row,
         column(row, "webhook_last_fire_at")?,
         WireInstant::try_from,
@@ -444,61 +527,31 @@ fn read_definition_from_row(
             outcome: text_column(row, column(row, "webhook_last_fire_outcome")?, closed_word)?,
         }),
     };
-    let locks: CodeLocks = text_column(row, column(row, "code_locks_json")?, |text| {
-        serde_json::from_str(&text)
-    })?;
-    let read = WorkflowDefinitionReadWithoutWebhookToken {
-        package_warnings: locks.warnings(&document.nodes),
-        id: definition_id,
-        name: text_column(row, column(row, "name")?, closed_word)?,
-        version_number: safe_int_column(row, column(row, "version_number")?)?,
-        workflow_version_id: text_column(row, column(row, "version_id")?, |text| {
-            WorkflowVersionId::new(&text)
-        })?,
-        content_hash: text_column(row, column(row, "content_hash")?, closed_word)?,
-        document,
-        permission_level: text_column(row, column(row, "permission_level")?, closed_word)?,
-        background_browser: text_column(row, column(row, "background_browser")?, closed_word)?,
-        provider: optional_text_column(row, column(row, "provider")?, closed_word::<ProviderId>)?,
-        created_at: text_column(row, column(row, "created_at")?, WireInstant::try_from)?,
-        webhook_last_fire,
-        deleted_at: optional_text_column(row, column(row, "deleted_at")?, WireInstant::try_from)?,
-        webhook_token_created_at: None,
-        webhook_token_last_used_at: None,
-    };
-    let webhook_token_created_at = optional_text_column(
+    let dates = match optional_text_column(
         row,
         column(row, "webhook_token_created_at")?,
         WireInstant::try_from,
-    )?;
-    Ok(match webhook_token_created_at {
-        None => WorkflowDefinitionReadResponse::WithoutWebhookToken(read),
-        Some(webhook_token_created_at) => {
-            let webhook_token_last_used_at = optional_text_column(
+    )? {
+        None => None,
+        Some(created_at) => Some(WorkflowWebhookDates {
+            generation_id: text_column(row, column(row, "generation_id")?, |id| {
+                WorkflowWebhookGenerationId::new(&id)
+            })?,
+            created_at,
+            last_used_at: optional_text_column(
                 row,
                 column(row, "webhook_token_last_used_at")?,
                 WireInstant::try_from,
-            )?;
-            WorkflowDefinitionReadResponse::WithWebhookToken(
-                WorkflowDefinitionReadWithWebhookToken {
-                    id: read.id,
-                    name: read.name,
-                    version_number: read.version_number,
-                    workflow_version_id: read.workflow_version_id,
-                    content_hash: read.content_hash,
-                    document: read.document,
-                    package_warnings: read.package_warnings,
-                    permission_level: read.permission_level,
-                    background_browser: read.background_browser,
-                    provider: read.provider,
-                    created_at: read.created_at,
-                    webhook_last_fire: read.webhook_last_fire,
-                    deleted_at: read.deleted_at,
-                    webhook_token_created_at,
-                    webhook_token_last_used_at,
-                },
-            )
-        }
+            )?,
+        }),
+    };
+    Ok(WorkflowWebhookActivity {
+        definition_id,
+        workflow_version_id: text_column(row, column(row, "version_id")?, |text| {
+            WorkflowVersionId::new(&text)
+        })?,
+        dates,
+        last_fire,
     })
 }
 

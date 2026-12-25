@@ -14,8 +14,9 @@ use std::sync::LazyLock;
 
 use sidekicks_contracts::approval::ApprovalDecision;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::workflow::definition::builder::WorkflowBackgroundBrowser;
-use sidekicks_contracts::workflow::definition::methods::WorkflowWebhookFireOutcome;
+use sidekicks_contracts::workflow::definition::builder::{
+    WorkflowBackgroundBrowser, WorkflowWebhookFireOutcome,
+};
 use sidekicks_contracts::workflow::run::gate_resolution::{
     WorkflowGateApprovalCategory, WorkflowGateKind,
 };
@@ -120,10 +121,9 @@ CREATE TABLE workflow_definitions (
   pin_data_json        TEXT
                        CHECK(pin_data_json IS NULL
                          OR (json_valid(pin_data_json) AND json_type(pin_data_json) = 'object')),
-  -- The last call to the workflow's webhook address and what became of it. It
-  -- lives here rather than on workflow_webhook_tokens because a call while no
-  -- token exists is recorded too. Written by the webhook listener; both NULL
-  -- until the address is first called.
+  -- The saved webhook's latest call, including refusals before a token exists.
+  -- A queued call keeps its original fire time. Its outcome can change on release
+  -- only while it is the latest call. Removing the trigger clears both fields.
   webhook_last_fire_at       TEXT,
   webhook_last_fire_outcome  TEXT
                              CHECK(webhook_last_fire_outcome IS NULL
@@ -571,14 +571,15 @@ CREATE INDEX idx_workflow_triggers_due ON workflow_triggers(next_fire_at)
   WHERE enabled = 1 AND next_fire_at IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
--- workflow_webhook_tokens: one row per workflow with a webhook trigger.
+-- workflow_webhook_tokens: one row per saved webhook that has a token.
 -- ---------------------------------------------------------------------------
--- Only the hash is stored, so a stolen database yields no working token.
+-- Only the hash can verify the bearer. The generation identifies the token for rotation.
 CREATE TABLE workflow_webhook_tokens (
   definition_id     TEXT PRIMARY KEY REFERENCES workflow_definitions(id),
+  generation_id     TEXT NOT NULL,
   token_hash        TEXT NOT NULL,
   created_at        TEXT NOT NULL,
-  last_used_at      TEXT                           -- NULL until the address is first called
+  last_used_at      TEXT                           -- NULL until this token authenticates a call
 ) STRICT;
 
 -- ---------------------------------------------------------------------------
@@ -587,6 +588,7 @@ CREATE TABLE workflow_webhook_tokens (
 -- Trigger cursors live here and never on the document, so a fire changes no
 -- content hash. It also holds the values a Keep for later runs step keeps, which
 -- belong to the workflow rather than to a version.
+-- Both the overlap slot and paused starts store the version and original occurrence.
 CREATE TABLE workflow_node_state (
   definition_id     TEXT NOT NULL REFERENCES workflow_definitions(id),
   -- '' for a kept value, which belongs to the workflow rather than to one node.

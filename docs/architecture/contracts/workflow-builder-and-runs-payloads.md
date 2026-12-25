@@ -74,21 +74,22 @@ interface WorkflowDefinitionReadResponse {
   // chosen.
   provider?: ProviderId;
   createdAt: string;
-  // The webhook token's dates, present only where the document's trigger is a webhook and a token
-  // exists. The token itself is never read back — only its hash is kept, and
-  // workflow.webhookToken.rotate shows a new one once — so the trigger's Address section reads
-  // `Created <date>` and `Last used <time>` from here. With no token, every call to the workflow's
-  // address is refused; `webhookTokenLastUsedAt` is absent until a call has presented the token,
-  // and never present without `webhookTokenCreatedAt`.
+  // Only the latest saved webhook has live details. The inspector reads dates through
+  // workflow.webhookListener.read. Last use requires creation and resets on rotation.
   webhookTokenCreatedAt?: string;
   webhookTokenLastUsedAt?: string;
-  // The last call to the webhook address and what became of it: it started a run, the trigger's
-  // overlap choice skipped it because a run was still going, it waits to run once the going run
-  // finishes, or it was refused for a token that does not match the kept hash
-  // (`workflow.webhookToken.mismatch`).
+  // Includes refusals before token creation. Queued calls keep their time and update
+  // the displayed outcome on start, disable or refusal only while still the latest call.
   webhookLastFire?: {
     at: string;
-    outcome: "started" | "skipped" | "waiting" | "tokenMismatch";
+    outcome:
+      | "started"
+      | "skipped"
+      | "waiting"
+      | "tokenMismatch"
+      | "disabled"
+      | "invalidBody"
+      | "refused";
   };
   // When the workflow was deleted, absent while it is not. A deleted workflow still reads, as its
   // versions do through workflow.version.read, so the run filter names it by its real name and the
@@ -192,7 +193,7 @@ interface WorkflowEnabledUpdateResponse {
 // above it is unfiltered, which is why the runs that need someone are workflow.run.attention.list,
 // a separate read rather than a filtered slice of this one.
 interface WorkflowRunListRequest {
-  sessionId?: SessionId; // omit for every run this daemon ran
+  sessionId?: SessionId; // restrict the list to runs in this session
   definitionId?: WorkflowDefinitionId;
   // The version scope Show runs hands in: only runs pinned to this version. Sent only with
   // `definitionId`, which Show runs sets to the same workflow.
@@ -391,17 +392,15 @@ interface WorkflowResultsPostResponse {
   posted: true;
 }
 
-// WorkflowSubscribe — workflow.subscribe. Run, step, schedule and definition notifications for the runs
-// table, the Workflows tab and the canvas overlay: ONE subscription for the whole surface rather than one
-// per row, which is what keeps a long table from opening a subscription per run. Its first notification is
-// the scheduler hold and its waiting count as they stand, and every change to them rides it after, so a
-// hold set on one device shows on another without a poll. A definition's change and a run's removal ride it
-// too, so no open view keeps a row that is gone. Its state frames may be sent newest per key, but a
-// removal, and a schedule's `fired` or `skipped` frame, is an event and is never coalesced. A
-// Notify step mints nothing here: it is one informational
-// entry on the attention projection (attention-payloads.md §Plan-016 — Notifications And Attention Model).
+// WorkflowSubscribe — workflow.subscribe. One stream serves the Runs table, Workflows tab,
+// inspector and canvas. Each attachment starts with the shared hold and waiting count.
+// That first frame refreshes runs and attention even when the initial connection took retries.
+// Further hold changes update the switch. Run, step, definition and schedule changes, removals
+// and webhook refresh signals follow. State frames can coalesce by key. Removals and schedule
+// `fired` and `skipped` events cannot. A Notify step writes to the attention projection
+// (attention-payloads.md §Plan-016 — Notifications And Attention Model).
 interface WorkflowSubscribeRequest {
-  sessionId?: SessionId; // omit for every run this daemon ran
+  sessionId?: SessionId; // only that session's runs, steps and run removals, plus the shared hold
   definitionId?: WorkflowDefinitionId;
 }
 type WorkflowSubscribeNotification =
@@ -409,6 +408,9 @@ type WorkflowSubscribeNotification =
   | { kind: "runsRemoved"; workflowRunIds: [WorkflowRunId, ...WorkflowRunId[]] }
   | { kind: "definition"; definition: WorkflowDefinitionSummary }
   | { kind: "definitionRemoved"; definitionId: WorkflowDefinitionId }
+  // Only without a session filter. A changed binding refreshes all inspectors. Otherwise only
+  // the named workflow needs to reread its saved version, token dates and latest call.
+  | { kind: "webhookChanged"; definitionId?: WorkflowDefinitionId }
   | { kind: "step"; workflowRunId: WorkflowRunId; step: WorkflowStep }
   // A schedule armed, disarmed, or fired — and a fire the overlap policy SKIPPED, which shows on the
   // workflow's row and on that trigger's panel and is deliberately never a run.
@@ -778,28 +780,46 @@ type WorkflowRunAttentionEntry =
       resumeAt?: string; // where the wait armed one
     };
 
-// WorkflowWebhookTokenRotate — workflow.webhookToken.rotate. Creates a workflow's webhook token, or
-// replaces it. The token is in this reply and in no other: only its hash is kept, so a rotation
-// makes the old token invalid from that moment, and while no token exists every call to the
-// workflow's address is refused. A call whose token does not match the kept hash, compared in
-// constant time, is refused with `workflow.webhookToken.mismatch`.
+// WorkflowWebhookTokenRotate — workflow.webhookToken.rotate. Only this reply carries the token.
+// The listener compares hashes in constant time. A wrong or absent token, a workflow with no
+// token and an unknown hook all receive workflow.webhookToken.mismatch (401, Bearer challenge).
+// Rotation retires the old token immediately. Already accepted calls retain their place and
+// recheck the saved version and current permission to start when released.
+// Before admission the listener rejects malformed JSON or more than 64 nested containers
+// with HTTP 400 and records invalidBody. A queued input must remain readable after restart.
 interface WorkflowWebhookTokenRotateRequest {
   definitionId: WorkflowDefinitionId;
+  workflowVersionId: WorkflowVersionId;
+  // Omit only to create the first token. Both operations require the current saved version.
+  // A version or generation mismatch returns workflow.webhookToken.stale (409) without a write.
+  expectedGenerationId?: WorkflowWebhookGenerationId;
 }
 interface WorkflowWebhookTokenRotateResponse {
   definitionId: WorkflowDefinitionId;
   token: string; // shown once
+  generationId: WorkflowWebhookGenerationId; // opaque UUID, independent of the creation time
   createdAt: string;
 }
 
-// WorkflowWebhookListenerRead — workflow.webhookListener.read. The daemon's loopback webhook
-// listener: the one port every workflow's address uses, set in Settings, and whether it listens. It
-// reports an occupied port as portTaken and a different listener failure as unavailable.
-// Neither tries another port. Each trigger shows the reason in place of the address.
-// The request is `EmptyPayload`: it takes no members.
+// WorkflowWebhookListenerRead — workflow.webhookListener.read. All addresses use the loopback
+// port set in Settings. Triggers show portTaken for an occupied port or unavailable for other
+// bind failures in place of the address. The listener never switches ports on its own.
+// Settings omits definitionId. The inspector names a saved webhook, including a disabled one.
+interface WorkflowWebhookListenerReadRequest {
+  definitionId?: WorkflowDefinitionId;
+}
 interface WorkflowWebhookListenerReadResponse {
   port: number; // 1 to 65535
   state: "listening" | "portTaken" | "unavailable";
+  // Present for a saved webhook. A missing workflow or a different trigger kind returns
+  // workflow.definition.notFound. A replacement webhook has its own version and starts
+  // without its predecessor's token or activity.
+  activity?: {
+    definitionId: WorkflowDefinitionId;
+    workflowVersionId: WorkflowVersionId;
+    dates?: { generationId: WorkflowWebhookGenerationId; createdAt: string; lastUsedAt?: string }; // Last use requires authentication with this token.
+    lastFire?: WorkflowDefinitionReadResponse["webhookLastFire"];
+  };
 }
 
 // ---- Workflow secrets. A secret's value is sealed in the keychain, or secrets.json (ADR-036), and

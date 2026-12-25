@@ -13,7 +13,7 @@ use sidekicks_contracts::workflow::definition::methods::WorkflowDefinitionDelete
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::WriteError;
 
-use super::{WorkflowDefinitionStore, WorkflowDefinitionStoreError};
+use super::{WorkflowDefinitionStore, WorkflowDefinitionStoreError, retire_webhook};
 use crate::definitions::drafts::clear_workflow_draft_statement;
 use crate::definitions::kept_values::{
     KeptArtifactReads, KeptArtifactsLeftBehind, clear_kept_values_statements, remove_dropped,
@@ -73,6 +73,7 @@ impl WorkflowDefinitionStore {
                 expected_row_count: None,
             },
         ]);
+        statements.extend(retire_webhook(definition_id, None));
         let results = match self.writer.write(statements).await {
             Ok(results) => results,
             Err(WriteError::Refused { .. }) => {

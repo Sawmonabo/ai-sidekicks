@@ -139,7 +139,7 @@ const LATEST_VERSION_SQL: &str = "SELECT deleted_at,
 // version's check among a Duplicate's, and of the read of the saved version among a save's.
 const NAME_CHECK_INDEX: usize = 0;
 const COPIED_VERSION_INDEX: usize = 1;
-const SAVED_VERSION_INDEX: usize = 3;
+const SAVED_VERSION_INDEX: usize = 5;
 // How many free copy names a Duplicate reads, each followed by one write, so a name taken between
 // a read and its write is read past once before the Duplicate is refused.
 const DUPLICATE_NAME_READS: usize = 2;
@@ -539,8 +539,13 @@ impl WorkflowDefinitionStore {
             )]),
             expected_row_count: Some(1),
         };
+        let retained = (document.trigger.kind.0.as_str() == "trigger.webhook")
+            .then(|| document.trigger.id.as_str());
+        let [remove_token, forget_calls] = retire_webhook(definition_id, retained);
         let mut statements = vec![
             name_holder_statement(&name_folded, Some(definition_id)),
+            remove_token,
+            forget_calls,
             update_body,
             insert_version,
             read_saved_version,
@@ -564,6 +569,7 @@ impl WorkflowDefinitionStore {
         self.changes_for_clients.definition(definition_id);
         let saved = saved_version_of(&results);
         if saved.workflow_version_id == workflow_version_id {
+            self.changes_for_clients.webhook(Some(definition_id));
             self.changes.send_replace(());
             self.packages
                 .prune(&self.pool, definition_id)
@@ -738,6 +744,31 @@ impl WorkflowDefinitionStore {
             Err(error) => error,
         }
     }
+}
+
+// Run against the previous document, inside the same write as the guarded save or delete.
+// Ordinary edits keep the same webhook. A replacement must never accept its predecessor's token.
+fn retire_webhook(id: WorkflowDefinitionId, retained_trigger: Option<&str>) -> [WriteStatement; 2] {
+    const RETIRED: &str = "SELECT id FROM workflow_definitions
+        WHERE id = @id AND json_extract(definition_body, '$.trigger.kind') = 'trigger.webhook'
+          AND json_extract(definition_body, '$.trigger.id') IS NOT @retained";
+    let statement = |sql: String| WriteStatement {
+        sql: Cow::Owned(sql),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", id.text().as_str()),
+            nullable_text_binding("@retained", retained_trigger),
+        ]),
+        expected_row_count: None,
+    };
+    [
+        statement(format!(
+            "DELETE FROM workflow_webhook_tokens WHERE definition_id IN ({RETIRED})"
+        )),
+        statement(format!(
+            "UPDATE workflow_definitions SET webhook_last_fire_at = NULL,
+               webhook_last_fire_outcome = NULL WHERE id IN ({RETIRED})"
+        )),
+    ]
 }
 
 // The row the save's own read returned, which the writer refuses the write without. The table

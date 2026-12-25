@@ -341,7 +341,7 @@ impl Worker {
             .expect("the completing watch is armed")
             .active = None;
         let delivered = match outcome {
-            Ok(Some(fire)) => armed.deliver(&self.services, fire, false).await.map(drop),
+            Ok(Some(fire)) => armed.deliver(&self.services, fire).await.map(drop),
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
