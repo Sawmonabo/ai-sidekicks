@@ -113,12 +113,6 @@ pub(crate) fn add_line(
     Ok((line.len() <= INTERACTIVE_LINE_LIMIT).then_some(line))
 }
 
-/// Starts the tool from the thread the call runs on: a credential-store call's tool, which is
-/// waited on before the call returns.
-pub(crate) fn start_here(mut command: Command) -> io::Result<Child> {
-    command.spawn()
-}
-
 /// Runs `program` through `start` with `arguments`, `line` written to its standard input and
 /// closed, and reads the stream `capture` names to its end, all within `bound`. Blocks. Fails with
 /// [`KeychainItemRefusal::Unanswered`] past the bound, the tool ended and reaped first, as while a

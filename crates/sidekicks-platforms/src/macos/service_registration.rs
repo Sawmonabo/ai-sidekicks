@@ -424,16 +424,18 @@ pub(crate) fn run_launchctl(
     step: &'static str,
     arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<LaunchctlAnswer, ServiceRegistrationError> {
+    let mut command = Command::new(LAUNCHCTL_PROGRAM);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let Output {
         status,
         stdout,
         stderr,
-    } = Command::new(LAUNCHCTL_PROGRAM)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    } = crate::macos::secret_pipe::spawn_tool(command)
+        .and_then(std::process::Child::wait_with_output)
         .map_err(|source| ServiceRegistrationError::Start { step, source })?;
     Ok(LaunchctlAnswer {
         status,

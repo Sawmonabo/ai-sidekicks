@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use sidekicks_std::standard_error::write_error_line;
 
-use crate::command::channel::party::{ChannelParty, PartyStart};
+use crate::command::channel::party::{ChannelParty, PartyLaunch, PartyStart};
 use crate::command::channel::{ACKNOWLEDGMENT_WAIT, DaemonRequest, PartyRecord};
 
 /// The name of the link git and ssh run as their askpass, which reaches this mode.
@@ -67,7 +67,7 @@ pub fn command_prompt_environment(askpass_program: &Path) -> [(&'static str, Str
 /// Joins the channel, tells the daemon the prompt is open, and waits for its answer; `None` for
 /// no channel or the end of input. Fails with the channel's error.
 fn ask_daemon(process_arguments: &[OsString]) -> io::Result<Option<String>> {
-    let party = match ChannelParty::join(process_arguments, false)? {
+    let party = match PartyLaunch::read(process_arguments)?.join(false)? {
         PartyStart::Joined(party) => party,
         PartyStart::Unchanneled => return Ok(None),
     };

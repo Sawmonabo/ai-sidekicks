@@ -39,7 +39,8 @@
               the available-memory reads (macOS's `mach_host_self` and \
               `host_statistics64`, Windows' `GlobalMemoryStatusEx`), macOS's process list \
               (`proc_listpids`) and process start read (`sysctl` of `KERN_PROCARGS2`), its \
-              descriptor path read (`fcntl` of `F_GETPATH`), a command \
+              descriptor path read (`fcntl` of `F_GETPATH`), an inherited bootstrap pipe's \
+              secure duplication (`fcntl`, `from_raw_fd`), a command \
               wrapper's read of its standard input's window size (`TIOCGWINSZ`), a released \
               terminal's wait for its program (`waitid`, and its exit event's registration), \
               mimalloc's `mi_collect`, tree-sitter's `set_allocator`, and the power notifications \
@@ -822,6 +823,9 @@ pub use windows::xdg_data_folders::XDG_DEFAULT_DATA_FOLDERS;
 #[cfg(target_os = "windows")]
 pub use windows::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 pub use wsl::{DistributionPath, distribution_of, drive_path_of};
+
+// The maximum key buffered before a command party starts reading its bootstrap pipe.
+const COMMAND_PARTY_SECRET_LIMIT: usize = 256;
 
 /// The operating system running this program, in the spelling used on the wire.
 pub const fn native_platform() -> sidekicks_contracts::platform::Platform {

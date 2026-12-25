@@ -46,9 +46,6 @@ use crate::windows::process_start::launch::{
 use crate::windows::process_user::{UserOnlyDescriptor, read_user_sid_text};
 use crate::windows::wide_text::wide_text;
 
-// Key transport is not a stream: the full message fits in this much anonymous pipe storage.
-const SECRET_LIMIT: usize = 256;
-
 // An inherited handle number, removed when the protected wrapper claims it.
 const PARTY_EXIT_VARIABLE: &str = "SIDEKICKS_COMMAND_PARTY_EXIT_HANDLE";
 
@@ -167,7 +164,7 @@ pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
         return Err(io::Error::last_os_error());
     }
     let available = usize::try_from(available).expect("a u32 fits a usize");
-    if !(1..=SECRET_LIMIT).contains(&available) {
+    if !(1..=crate::COMMAND_PARTY_SECRET_LIMIT).contains(&available) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "invalid command party key length",
@@ -347,13 +344,13 @@ fn take_inherited_pipe(variable: &str) -> io::Result<Option<File>> {
 }
 
 fn private_pipe(secret: SecretBox<[u8]>) -> io::Result<OwnedHandle> {
-    if !(1..=SECRET_LIMIT).contains(&secret.expose_secret().len()) {
+    if !(1..=crate::COMMAND_PARTY_SECRET_LIMIT).contains(&secret.expose_secret().len()) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "invalid command party key length",
         ));
     }
-    let (reader, writer) = create_private_pipe(SECRET_LIMIT)?;
+    let (reader, writer) = create_private_pipe(crate::COMMAND_PARTY_SECRET_LIMIT)?;
     let mut writer = File::from(writer);
     writer.write_all(secret.expose_secret())?;
     drop(secret);

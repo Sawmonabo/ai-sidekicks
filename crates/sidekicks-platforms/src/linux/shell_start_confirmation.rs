@@ -7,15 +7,15 @@
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::unistd::getuid;
 use rustix_openpty::rustix::termios::Winsize;
 
+use crate::posix::secret_pipe::inherited_pipe;
 use crate::posix::shell_start_confirmation::{WriterCheck, socklen_of};
 use crate::posix::spawn::{
     CHILD_READ_DESCRIPTOR, CHILD_WRITE_DESCRIPTOR, above_placed_descriptors, inherited_environment,
@@ -146,18 +146,6 @@ pub(crate) fn receive_protected(parent: u32) -> io::Result<(crate::ShellStart, F
     check_pipe(parent, RawFd::from_be_bytes(descriptor), &reply)?;
     reply.write_all(&confirmed)?;
     Ok((crate::ShellStart::read_from(&mut input)?, reply))
-}
-
-fn inherited_pipe(descriptor: RawFd) -> io::Result<File> {
-    let info = std::fs::metadata(format!("/proc/self/fd/{descriptor}"))?;
-    if !info.file_type().is_fifo() || info.uid() != getuid().as_raw() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    // SAFETY: the descriptor was inherited specifically by this single-threaded bootstrap.
-    // Its pipe type and owner were checked before taking it.
-    let pipe = unsafe { File::from_raw_fd(descriptor) };
-    fcntl(&pipe, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
-    Ok(pipe)
 }
 
 fn check_pipe(parent: u32, descriptor: RawFd, pipe: &File) -> io::Result<()> {

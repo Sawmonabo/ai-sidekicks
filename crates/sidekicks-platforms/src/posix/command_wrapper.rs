@@ -13,11 +13,12 @@ use std::process::{Command, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::WindowSize;
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcgetsid, tcsetattr};
 use nix::unistd::{Pid, isatty, tcgetpgrp, tcsetpgrp};
 use polling::{Event, Events, PollMode, Poller};
+use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretBox};
 #[cfg(target_os = "linux")]
 use signal_hook::consts::SIGCHLD;
@@ -26,7 +27,7 @@ use signal_hook::iterator::Signals;
 
 use crate::posix::ctrl_c::end_by_default_action;
 use crate::posix::process::group::{signal_group, signal_group_once};
-use crate::posix::secret_pipe::make_secret_pipe;
+use crate::posix::secret_pipe::{inherited_pipe, make_secret_pipe};
 use crate::posix::shell_start::take_controlling_terminal;
 use crate::posix::terminal::posix_signal;
 use crate::posix::terminal::pty::Pty;
@@ -126,32 +127,44 @@ pub fn restart_with_secret(
     if let Some((name, words)) = arguments.split_first() {
         command.arg0(name).args(words);
     }
+    if !(1..=crate::COMMAND_PARTY_SECRET_LIMIT).contains(&secret.expose_secret().len()) {
+        return io::ErrorKind::InvalidInput.into();
+    }
     let reader = match make_secret_pipe(secret.expose_secret()) {
         Ok(reader) => reader,
         Err(error) => return error,
     };
     drop(secret);
     command.env(secret_variable, reader.as_raw_fd().to_string());
+    // The wrapper and askpass replace themselves before starting any other threads.
+    if let Err(error) = fcntl(&reader, FcntlArg::F_SETFD(FdFlag::empty())) {
+        return error.into();
+    }
     command.exec()
 }
 
-/// Reads to its end and closes the descriptor a start through [`restart_with_secret`] or
-/// [`SecretPipe::spawn_with_secret`](crate::SecretPipe::spawn_with_secret) left open and
-/// `variable` names. Fails with `InvalidInput` for a missing descriptor or with the read's error.
+/// Reads the inherited command party key at startup and bars further inheritance.
+/// Rejects missing or invalid descriptors and unbounded or incomplete handoffs.
 pub fn take_inherited_secret(variable: &str) -> io::Result<SecretBox<[u8]>> {
     let descriptor = std::env::var_os(variable)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party secret named"))?;
     let number: i32 = descriptor
         .to_str()
         .and_then(|text| text.parse().ok())
-        .filter(|number| *number > 2)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no secret descriptor named"))?;
-    // Opening the descriptor's own path makes a second descriptor on the pipe, so the inherited
-    // one is closed by its number without taking it as owned.
-    let mut secret = Vec::new();
-    File::open(format!("/dev/fd/{number}"))?.read_to_end(&mut secret)?;
-    nix::unistd::close(number).map_err(io::Error::from)?;
-    Ok(SecretBox::new(secret.into_boxed_slice()))
+    let pipe = inherited_pipe(number)?;
+    if fcntl(&pipe, FcntlArg::F_GETFL)? & libc::O_ACCMODE != libc::O_RDONLY {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    // The writer closed before exec. An unexpected open writer must not block bootstrap.
+    fcntl(&pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    let limit = crate::COMMAND_PARTY_SECRET_LIMIT;
+    let mut secret = Zeroizing::new(Vec::with_capacity(limit + 1));
+    pipe.take((limit + 1) as u64).read_to_end(&mut secret)?;
+    if !(1..=limit).contains(&secret.len()) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(SecretBox::new(secret.as_slice().into()))
 }
 
 /// Starts `command` under `name` as the name its program reads as its own. Never fails on macOS

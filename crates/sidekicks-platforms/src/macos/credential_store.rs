@@ -26,8 +26,9 @@ use crate::credential_store::KEYCHAIN_CALL_TIMEOUT;
 use crate::macos::keychain_tool::printed_form::{listed_items, password_from_errors};
 use crate::macos::keychain_tool::{
     Capture, INTERACTIVE_LINE_LIMIT, SECURITY_PROGRAM, ToolAnswer, ToolEnd, add_line, run_tool,
-    start_here, tool_answer,
+    tool_answer,
 };
+use crate::macos::secret_pipe::spawn_tool;
 
 /// What holds the items, for the service log.
 pub(crate) const DESCRIPTION: &str = "the login keychain, through the security tool";
@@ -127,7 +128,7 @@ impl CredentialStoreApi for KeychainToolStore {
             ));
         };
         let ended = run_tool(
-            start_here,
+            spawn_tool,
             &self.program,
             &[OsStr::new("dump-keychain")],
             None,
@@ -161,7 +162,7 @@ impl ToolItem {
         let names = [command, "-a", &self.account, "-s", &self.service];
         let arguments: Vec<&OsStr> = names.iter().chain(rest).map(OsStr::new).collect();
         run_tool(
-            start_here,
+            spawn_tool,
             &self.program,
             &arguments,
             None,
@@ -193,7 +194,7 @@ impl CredentialApi for ToolItem {
             .expect("the buffer holds twice the value's bytes");
         let line = self.add_line(hex)?;
         let status = run_tool(
-            start_here,
+            spawn_tool,
             &self.program,
             &[OsStr::new("-i")],
             Some(&line),

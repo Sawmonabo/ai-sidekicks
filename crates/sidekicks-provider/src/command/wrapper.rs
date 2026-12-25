@@ -29,7 +29,7 @@ use sidekicks_std::standard_error::write_error_line;
 
 use self::terminal::{run_in_terminal, run_observed};
 use crate::command::channel::party::{
-    ChannelParty, PartyRecords, PartyRequests, PartyStart, RequestError, own_arguments,
+    PartyLaunch, PartyRecords, PartyRequests, PartyStart, RequestError, own_arguments,
 };
 use crate::command::channel::{
     ACKNOWLEDGMENT_WAIT, DaemonRequest, PARTY_SECRET_VARIABLE, PartyRecord,
@@ -131,6 +131,10 @@ pub(crate) fn run_command_wrapper_with(
     inner_program: fn() -> io::Result<PathBuf>,
     find_descriptor: &ProviderDescriptorLookup,
 ) -> ExitCode {
+    let launch = match PartyLaunch::read(process_arguments) {
+        Ok(launch) => launch,
+        Err(error) => return exec_failed(&error),
+    };
     let Some(form) = read_form(own_arguments) else {
         write_error_line(
             "sidekicks-command-wrapper takes one line, or the relay's flags and words",
@@ -155,7 +159,7 @@ pub(crate) fn run_command_wrapper_with(
                 ))),
                 Some((shell_variable, command)) => {
                     let shell = named_shell(shell_variable);
-                    run_line_command(process_arguments, &shell, &line, command)
+                    run_line_command(launch, &shell, &line, command)
                 }
             }
         }
@@ -165,7 +169,7 @@ pub(crate) fn run_command_wrapper_with(
             is_tty,
             words,
         } => run_relayed_command(
-            process_arguments,
+            launch,
             inner_program,
             &process,
             arg0.as_deref(),
@@ -186,12 +190,12 @@ pub(crate) fn run_command_wrapper_with(
 /// acknowledgment comes within [`ACKNOWLEDGMENT_WAIT`]. A stop before `go` ends the wrapper
 /// unrun. Once the command runs a stop kills its process group.
 fn run_line_command(
-    process_arguments: &[OsString],
+    launch: PartyLaunch<'_>,
     shell: &Path,
     line: &OsStr,
     command: String,
 ) -> ExitCode {
-    let (records, requests) = join_channel(process_arguments, false);
+    let (records, requests) = join_channel(launch, false);
     let state = command_group(&records);
     let stdout_path = read_descriptor_path(io::stdout()).ok();
     send_record(
@@ -257,14 +261,15 @@ fn run_piped(
 /// Reports a relayed command by its process handle, then runs it in the requested terminal or
 /// directly as the wrapper's child.
 fn run_relayed_command(
-    process_arguments: &[OsString],
+    launch: PartyLaunch<'_>,
     inner_program: fn() -> io::Result<PathBuf>,
     process: &str,
     arg0: Option<&OsStr>,
     is_tty: bool,
     words: &[OsString],
 ) -> ExitCode {
-    let (records, requests) = join_channel(process_arguments, is_tty);
+    let process_arguments = launch.arguments;
+    let (records, requests) = join_channel(launch, is_tty);
     let state = if is_tty {
         None
     } else {
@@ -418,10 +423,10 @@ fn exec_failed(error: &io::Error) -> ExitCode {
 /// Joins the conversation's channel: its records and its requests, both `None`, the command then
 /// run uncovered, when no channel is named or joining fails, which is said on standard error.
 fn join_channel(
-    process_arguments: &[OsString],
+    launch: PartyLaunch<'_>,
     report_exit_early: bool,
 ) -> (SharedRecords, Option<PartyRequests>) {
-    let (records, requests) = match ChannelParty::join(process_arguments, report_exit_early) {
+    let (records, requests) = match launch.join(report_exit_early) {
         Ok(PartyStart::Joined(party)) => (Some(party.records), Some(party.requests)),
         Ok(PartyStart::Unchanneled) => (None, None),
         Err(error) => {

@@ -24,6 +24,13 @@ use super::{
     record_name, seal, write_record,
 };
 
+/// The arguments and any key handed to this invocation on restart.
+pub(crate) struct PartyLaunch<'a> {
+    /// The full argument list, including the program and any restart marker.
+    pub(crate) arguments: &'a [OsString],
+    inherited: Option<(&'a str, SecretBox<[u8]>)>,
+}
+
 /// A channel as a party holds it: what it writes to the daemon and what it reads back, each usable
 /// from a thread of its own.
 pub(crate) struct ChannelParty {
@@ -75,16 +82,26 @@ pub(crate) enum RequestError {
     Watch(#[source] io::Error),
 }
 
-impl ChannelParty {
+impl<'a> PartyLaunch<'a> {
+    /// Secures a restart's key before any command can run. On the first launch
+    /// there is no marker and an unrelated descriptor variable has no effect.
+    /// A failed handoff must end this invocation before it starts any child.
+    pub(crate) fn read(arguments: &'a [OsString]) -> io::Result<Self> {
+        let inherited = match party_key_argument(arguments) {
+            Some(key) => Some((key, take_inherited_secret(PARTY_SECRET_VARIABLE)?)),
+            None => None,
+        };
+        Ok(Self {
+            arguments,
+            inherited,
+        })
+    }
+
     /// Joins the channel the environment names, restarting this program once with a key pair of
     /// its own first: the public half as its first argument, the private half on a pipe, its name
-    /// and its other `process_arguments` kept. Answers [`PartyStart::Unchanneled`] when no channel
-    /// is named; returns only once joined after the restart. Fails when the restart, the key's
-    /// read or the requests' watch fails.
-    pub(crate) fn join(
-        process_arguments: &[OsString],
-        report_exit_early: bool,
-    ) -> io::Result<PartyStart> {
+    /// and its other arguments kept. Answers [`PartyStart::Unchanneled`] when no channel
+    /// is named. Fails if the restart, key validation or requests watch fails.
+    pub(crate) fn join(self, report_exit_early: bool) -> io::Result<PartyStart> {
         let (Some(folder), Some(daemon_key)) = (
             std::env::var_os(COMMAND_CHANNEL_VARIABLE),
             std::env::var_os(COMMAND_CHANNEL_KEY_VARIABLE),
@@ -95,12 +112,11 @@ impl ChannelParty {
             .to_str()
             .and_then(parse_public_key)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no channel key named"))?;
-        let Some(own_key) = party_key_argument(process_arguments) else {
-            return Err(restart_with_key(process_arguments, report_exit_early));
+        let Some((own_key, secret)) = self.inherited else {
+            return Err(restart_with_key(self.arguments, report_exit_early));
         };
         let public_key = parse_public_key(own_key)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no party key named"))?;
-        let secret = take_inherited_secret(PARTY_SECRET_VARIABLE)?;
         let private_key =
             ChannelPrivateKey::from_bytes(secret.expose_secret()).map_err(io::Error::other)?;
         if ChannelKem::sk_to_pk(&private_key) != public_key {
@@ -112,7 +128,7 @@ impl ChannelParty {
         let folder = PathBuf::from(folder);
         let requests = folder.join(REQUESTS_FOLDER);
         let watch = FolderArrivalWait::watch(&requests)?;
-        Ok(PartyStart::Joined(Box::new(Self {
+        Ok(PartyStart::Joined(Box::new(ChannelParty {
             records: PartyRecords {
                 folder,
                 keys: (private_key.clone(), public_key.clone()),
