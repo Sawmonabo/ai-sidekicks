@@ -798,9 +798,11 @@ impl ProviderDriver for CodexDriver {
     fn forget_account(
         &self,
         provider_account_id: &ProviderAccountId,
+        owner: Option<sidekicks_contracts::provider::id::ProviderId>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         self.model_windows.forget_account(provider_account_id);
-        self.account_legs.forget_account(provider_account_id)
+        self.account_legs
+            .release_account(provider_account_id, owner)
     }
 
     fn expire_account_home_diagnostics(

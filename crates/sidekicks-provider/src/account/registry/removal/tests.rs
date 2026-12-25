@@ -274,7 +274,7 @@ async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
         .returning(|| Arc::new(RecordedSignOuts::default()));
     stopping
         .expect_forget_account()
-        .returning(|_| Box::pin(std::future::pending()));
+        .returning(|_, _| Box::pin(std::future::pending()));
     tokio::time::pause();
     let failure = reset_credential_home(
         &fixture.registry,
@@ -314,9 +314,9 @@ async fn a_removal_shreds_what_the_account_kept_and_leaves_its_home() {
     let forgotten = fixture.account_id().clone();
     driver
         .expect_forget_account()
-        .withf(move |account_id| *account_id == forgotten)
+        .withf(move |id, owner| *id == forgotten && *owner == Some(first_provider()))
         .times(1)
-        .returning(|_| Box::pin(async { Ok(()) }));
+        .returning(|_, _| Box::pin(async { Ok(()) }));
     let drivers = registry_of_first_provider(Arc::new(driver));
 
     fixture
@@ -362,7 +362,7 @@ async fn a_removal_waits_for_the_account_s_home() {
     let mut driver = MockProviderDriver::new();
     driver
         .expect_forget_account()
-        .returning(|_| Box::pin(async { Ok(()) }));
+        .returning(|_, _| Box::pin(async { Ok(()) }));
     let drivers = registry_of_first_provider(Arc::new(driver));
     let held = fixture.home_lock.hold(fixture.account_id().clone()).await;
 

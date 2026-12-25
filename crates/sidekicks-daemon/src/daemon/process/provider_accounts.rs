@@ -41,7 +41,7 @@ use sidekicks_provider::account::sign_in::{
     AccountsInFlight, ProviderAccountNotificationPublisher, ProviderSignInBroker,
     SignedInAccountWatcher,
 };
-use sidekicks_provider::account::token_custody::ProviderTokenCustody;
+use sidekicks_provider::account::token_custody::{ProviderTokenCustody, ProviderTokenSweepError};
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, SystemWakeHelper};
 use sidekicks_provider::driver::contract::account::{
     ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs, ProviderObserveLegs,
@@ -170,6 +170,13 @@ pub(super) struct ProviderAccountLegSet {
     pub(super) home_setup: HashMap<ProviderId, Arc<dyn ProviderHomeSetupLegs>>,
 }
 
+// A retained service may only be able to confirm its current account after rejoining.
+struct PendingRemovals {
+    failure: ProviderTokenSweepError,
+    tokens: Arc<ProviderTokenCustody>,
+    providers: Arc<ProviderRegistry>,
+}
+
 /// The background observer, and its follow of each metered turn and each quota reading once
 /// started, beside the sign-ins and the sweep of new accounts' homes the stop ends, the switch
 /// that moves the sessions a stop left behind and the legs that join the processes it left running.
@@ -195,6 +202,7 @@ pub(crate) struct ProviderAccountObservation {
     // That join, run beside the start once it began; a home's first use shares the join of its
     // service, so nothing waits on this task.
     kept_joins: Option<JoinHandle<()>>,
+    pending_removals: Option<PendingRemovals>,
 }
 
 /// Builds the account plane over `start` and sweeps the provider tokens a stop left, then what
@@ -263,12 +271,17 @@ pub(crate) async fn build_provider_account_plane(
         provider_tokens,
         token_status_legs,
     ));
-    if let Err(error) = token_custody.sweep(&providers).await {
+    let pending_removals = token_custody.sweep(&providers).await.err().map(|failure| {
         tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            "the provider tokens a stop left were not all swept; the next start sweeps the rest"
+            error = &failure as &(dyn std::error::Error + 'static),
+            "some provider credentials remain pending cleanup"
         );
-    }
+        PendingRemovals {
+            failure,
+            tokens: Arc::clone(&token_custody),
+            providers: Arc::clone(&providers),
+        }
+    });
     let home_lock = Arc::new(AccountHomeLock::default());
     let accounts_in_flight = Arc::new(AccountsInFlight::default());
     let live_turns: Arc<dyn AccountLiveTurns> = Arc::clone(&binding_cursors) as _;
@@ -381,6 +394,7 @@ pub(crate) async fn build_provider_account_plane(
             accounts: registry,
             account_legs,
             kept_joins: None,
+            pending_removals,
         },
     }
 }
@@ -454,8 +468,27 @@ impl ProviderAccountObservation {
         followers: &Arc<SessionEventFollowers>,
     ) -> Result<(), DaemonStartError> {
         let (account_legs, accounts) = (self.account_legs.clone(), Arc::clone(&self.accounts));
+        let pending = self.pending_removals.take();
+        let sign_in = Arc::clone(&self.sign_in);
         self.kept_joins = Some(tokio::spawn(async move {
             join_kept_services(&account_legs, &accounts).await;
+            let Some(pending) = pending else {
+                return;
+            };
+            let Ok(_change) = sign_in.begin_account_change() else {
+                // Erase or shutdown owns the remaining inventory.
+                return;
+            };
+            if let Err(error) = pending
+                .failure
+                .retry_marked(&pending.tokens, &pending.providers)
+                .await
+            {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "an account removal remains marked for the next start"
+                );
+            }
         }));
         // Before the start admits the runs the stop left waiting, so none begins on the old
         // account.

@@ -145,26 +145,7 @@ impl ProviderAccountLegs for ClaudeAccountLegs {
         &self,
         account: &ProviderAccountId,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.usage_probe_models.forget(account);
-        let command = sidekicks_std::mutex_lock::lock(&self.finished_sign_ins).remove(account);
-        let account = account.clone();
-        async move {
-            let stopping = self.stop_account_sessions(&account);
-            self.own_setup.forget_account(&account).await;
-            if let Some(folder) = command.and_then(|command| command.temporary) {
-                folder.remove().await;
-            }
-            let forgotten = crate::spawn::own_setup::distribution::forget_in_distributions(
-                &self.sources.0.spawner,
-                &account,
-            )
-            .await;
-            if let Some(stopping) = stopping {
-                stopping.await.map_err(crate::lifecycle::internal)?;
-            }
-            forgotten
-        }
-        .boxed()
+        self.release_account(account, Some(DESCRIPTOR.provider_id()))
     }
 
     fn remove_sign_in_move_leftovers<'call>(
@@ -308,6 +289,39 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
 }
 
 impl ClaudeAccountLegs {
+    /// Clears account caches and known sessions across providers. Only Claude's
+    /// own account can have setup copies to withdraw from distribution servers.
+    pub(crate) fn release_account(
+        &self,
+        account: &ProviderAccountId,
+        owner: Option<sidekicks_contracts::provider::id::ProviderId>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.usage_probe_models.forget(account);
+        let command = sidekicks_std::mutex_lock::lock(&self.finished_sign_ins).remove(account);
+        let account = account.clone();
+        async move {
+            let stopping = self.stop_account_sessions(&account);
+            self.own_setup.forget_account(&account).await;
+            if let Some(folder) = command.and_then(|command| command.temporary) {
+                folder.remove().await;
+            }
+            let forgotten = if owner.is_some_and(|id| id == DESCRIPTOR.provider_id()) {
+                crate::spawn::own_setup::distribution::forget_in_distributions(
+                    &self.sources.0.spawner,
+                    &account,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            if let Some(stopping) = stopping {
+                stopping.await.map_err(crate::lifecycle::internal)?;
+            }
+            forgotten
+        }
+        .boxed()
+    }
+
     fn stop_account_sessions(
         &self,
         account: &ProviderAccountId,

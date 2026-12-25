@@ -486,7 +486,8 @@ pub async fn reset_credential_home(
             .unwrap_or_else(timed_out)
             .map_err(CredentialHomeResetError::SignOut)?;
     }
-    let cleanup = tokio::time::timeout_at(deadline, driver.forget_account(&account_id))
+    let withdrawal = driver.forget_account(&account_id, Some(account.provider));
+    let cleanup = tokio::time::timeout_at(deadline, withdrawal)
         .await
         .unwrap_or_else(timed_out);
     let generation = registry

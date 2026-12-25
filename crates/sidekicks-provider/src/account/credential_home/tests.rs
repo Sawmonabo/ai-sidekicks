@@ -130,7 +130,7 @@ async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
     driver
         .expect_forget_account()
         .times(1)
-        .returning(|_| Box::pin(async { Ok(()) }));
+        .returning(|_, _| Box::pin(async { Ok(()) }));
 
     let generation = reset_credential_home(
         &registry,
@@ -227,7 +227,10 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         .await
         .expect("the removal begins");
     registry
-        .delete_marked_account(&removed.account_id)
+        .record_marked_removal(&removed.account_id)
+        .await
+        .expect("the home is retained")
+        .delete()
         .await
         .expect("the row goes");
     let unfinished = registry

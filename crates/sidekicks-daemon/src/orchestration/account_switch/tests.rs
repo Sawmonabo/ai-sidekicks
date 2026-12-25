@@ -458,7 +458,10 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
                 .expect("the removal is marked");
             fixture
                 .accounts
-                .delete_marked_account(&old)
+                .record_marked_removal(&old)
+                .await
+                .expect("the home is retained")
+                .delete()
                 .await
                 .expect("the removed account's row goes");
             let made_current = matches!(mark_left, MarkLeft::ByRemoval).then(|| current.clone());

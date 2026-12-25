@@ -101,7 +101,7 @@ impl CodexServiceRegistry {
             cause: Some(Box::new(error)),
         };
         if let Some(id) = hold.key().provider_account_id()
-            && let Some(stopping) = self.withdraw_account(id, true)?
+            && let Some(stopping) = self.withdraw_account(id, super::retire::Withdrawal::Retry)?
         {
             stopping.await.map_err(failed)??;
         }

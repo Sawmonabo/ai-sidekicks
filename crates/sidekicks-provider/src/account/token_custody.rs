@@ -33,6 +33,29 @@ use crate::driver::contract::account::ProviderTokenStatusLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::registry::ProviderRegistry;
 
+/// A startup sweep failure and the exact marks that were still unfinished.
+/// Unregistered credentials are inventoried only before new registrations.
+#[derive(Debug, thiserror::Error)]
+#[error("the provider account sweep did not finish")]
+pub struct ProviderTokenSweepError {
+    #[source]
+    cause: ProviderAccountRemovalError,
+    pending: Vec<ProviderAccountId>,
+}
+
+impl ProviderTokenSweepError {
+    /// Retry only the startup marks after providers rejoin retained services.
+    /// Fails on an unconfirmed withdrawal or incomplete credential cleanup.
+    pub async fn retry_marked(
+        self,
+        custody: &ProviderTokenCustody,
+        drivers: &ProviderRegistry,
+    ) -> Result<(), ProviderAccountRemovalError> {
+        let mut pending = self.pending;
+        custody.finish_removals(drivers, &mut pending).await
+    }
+}
+
 /// What a pasted-token registration writes beside its minted id and home.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenAccountRegistration {
@@ -262,23 +285,46 @@ impl ProviderTokenCustody {
     /// Before serving requests, retry marked removals and destroy unregistered
     /// items. If one service cannot release its account, keep the mark for
     /// the next start and still attempt the other withdrawals.
-    pub async fn sweep(
+    pub async fn sweep(&self, drivers: &ProviderRegistry) -> Result<(), ProviderTokenSweepError> {
+        let mut pending = Vec::new();
+        self.sweep_accounts(drivers, &mut pending)
+            .await
+            .map_err(|cause| ProviderTokenSweepError { cause, pending })
+    }
+
+    // Keep only unconfirmed rows in this startup inventory. A later keychain
+    // failure must not lose the withdrawal retry after providers rejoin.
+    async fn finish_removals(
         &self,
         drivers: &ProviderRegistry,
+        pending: &mut Vec<ProviderAccountId>,
     ) -> Result<(), ProviderAccountRemovalError> {
-        let accounts = self.registry.read_account_ids_by_removal_intent().await?;
         let mut result = Ok(());
-        for account_id in &accounts.marked {
+        for account_id in std::mem::take(pending) {
             let finished = self
                 .registry
-                .finish_marked_removal(account_id, self, drivers)
+                .finish_marked_removal(&account_id, self, drivers)
                 .await;
+            if finished.is_err() {
+                pending.push(account_id);
+            }
             result = result.and(finished);
         }
+        result
+    }
+
+    async fn sweep_accounts(
+        &self,
+        drivers: &ProviderRegistry,
+        pending: &mut Vec<ProviderAccountId>,
+    ) -> Result<(), ProviderAccountRemovalError> {
+        let accounts = self.registry.read_account_ids_by_removal_intent().await?;
+        *pending = accounts.marked;
+        let mut result = self.finish_removals(drivers, pending).await;
         let tracked: HashSet<&str> = accounts
             .registered
             .iter()
-            .chain(&accounts.marked)
+            .chain(pending.iter())
             .map(ProviderAccountId::as_str)
             .collect();
         let items = self

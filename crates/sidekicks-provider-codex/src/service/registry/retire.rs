@@ -10,11 +10,21 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::task::JoinHandle;
 
 use super::transient::{retire_transient, withdrawn_refusal};
-use super::{CodexServiceRegistry, RegisteredServices};
+use super::{CodexServiceRegistry, RegisteredServices, switching_home};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::refusals::shut_down_refusal;
 use crate::service::supervisor::start::kept_records::stop::confirm_account_stop;
 use crate::session::errors::CodexError;
+
+/// Which work an account release can reach.
+pub(super) enum Withdrawal {
+    /// A cached login or transient session without a retained home.
+    Known,
+    /// The registered provider must also verify its retained services.
+    Registered,
+    /// Reuse the scope of an unconfirmed withdrawal.
+    Retry,
+}
 
 /// What can publish a service for this account.
 pub(super) enum AccountAdmission {
@@ -23,7 +33,10 @@ pub(super) enum AccountAdmission {
     /// A withdrawal task is still running.
     Withdrawing,
     /// A failed withdrawal must finish before the home can be used again.
-    Unconfirmed,
+    Unconfirmed {
+        /// Only the account's registered provider checks its retained services.
+        retained: bool,
+    },
 }
 
 /// A home resolution in flight. Withdrawal invalidates it under the registry lock.
@@ -92,7 +105,7 @@ impl RegisteredServices {
         }) || account.is_some_and(|account| {
             matches!(
                 self.admissions.get(account),
-                Some(AccountAdmission::Withdrawing | AccountAdmission::Unconfirmed)
+                Some(AccountAdmission::Withdrawing | AccountAdmission::Unconfirmed { .. })
             ) || self.withdrawing.values().any(|id| id == account)
         }) {
             return Err(withdrawn_refusal());
@@ -108,8 +121,14 @@ impl CodexServiceRegistry {
     pub(crate) fn stop_account_services(
         &self,
         account: &ProviderAccountId,
+        retained: bool,
     ) -> Result<JoinHandle<Result<(), CodexError>>, CodexError> {
-        self.withdraw_account(account, false)?
+        let scope = if retained {
+            Withdrawal::Registered
+        } else {
+            Withdrawal::Known
+        };
+        self.withdraw_account(account, scope)?
             .ok_or_else(withdrawn_refusal)
     }
 
@@ -119,22 +138,21 @@ impl CodexServiceRegistry {
     pub(super) fn withdraw_account(
         &self,
         account: &ProviderAccountId,
-        retry_only: bool,
+        scope: Withdrawal,
     ) -> Result<Option<JoinHandle<Result<(), CodexError>>>, CodexError> {
         let mut holders = Vec::new();
-        let (lasting, transients) = {
+        let (lasting, transients, retained) = {
             let mut registered = self.lock();
             if registered.is_shutting_down {
                 return Err(shut_down_refusal());
             }
-            if retry_only
-                && !matches!(
-                    registered.admissions.get(account),
-                    Some(AccountAdmission::Unconfirmed)
-                )
-            {
-                return Ok(None);
-            }
+            let retained = match registered.admissions.get(account) {
+                Some(AccountAdmission::Unconfirmed { retained }) => {
+                    *retained || matches!(scope, Withdrawal::Registered)
+                }
+                _ if matches!(scope, Withdrawal::Retry) => return Ok(None),
+                _ => matches!(scope, Withdrawal::Registered),
+            };
             if matches!(
                 registered
                     .admissions
@@ -167,7 +185,7 @@ impl CodexServiceRegistry {
             for service in lasting.iter().chain(&transients) {
                 registered.withdrawing.insert(service.id(), account.clone());
             }
-            (lasting, transients)
+            (lasting, transients, retained)
         };
         // Dropping the last holder registers its cleanup under the same lock.
         drop(holders);
@@ -196,7 +214,27 @@ impl CodexServiceRegistry {
                         .map(|service| retire_transient(&services, service))
                 ),
             );
-            let confirmed = confirm_account_stop(data, withdrawing.clone(), &drains).await;
+            let confirmed = if retained {
+                let home = switching_home(&data);
+                confirm_account_stop(&data, &withdrawing, &drains, || {
+                    let registered = lock(&services);
+                    registered
+                        .by_home
+                        .get(&home)
+                        .into_iter()
+                        .chain(
+                            registered
+                                .replaced
+                                .iter()
+                                .filter(|s| s.home().codex_home == home),
+                        )
+                        .cloned()
+                        .collect()
+                })
+                .await
+            } else {
+                Ok(())
+            };
             let result: Result<(), CodexError> = lasting
                 .into_iter()
                 .chain(transient)
@@ -208,7 +246,7 @@ impl CodexServiceRegistry {
             } else {
                 registered
                     .admissions
-                    .insert(withdrawing, AccountAdmission::Unconfirmed);
+                    .insert(withdrawing, AccountAdmission::Unconfirmed { retained });
             }
             result
         })))

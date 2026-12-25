@@ -314,7 +314,7 @@ async fn the_start_sweep_finishes_every_crash_point() {
     driver
         .expect_forget_account()
         .times(2)
-        .returning(|_| Box::pin(async { Ok(()) }));
+        .returning(|_, _| Box::pin(async { Ok(()) }));
     let drivers = registry_of_first_provider(Arc::new(driver));
     fixture
         .custody
@@ -468,9 +468,9 @@ async fn signing_out_destroys_the_pasted_credential_and_allows_resupply(
     let forgotten = account_id.clone();
     driver
         .expect_forget_account()
-        .withf(move |id| *id == forgotten)
+        .withf(move |id, owner| *id == forgotten && *owner == Some(first_provider()))
         .times(1)
-        .returning(|_| Box::pin(async { Ok(()) }));
+        .returning(|_, _| Box::pin(async { Ok(()) }));
 
     reset_credential_home(
         &fixture.registry,

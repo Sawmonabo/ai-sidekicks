@@ -118,6 +118,27 @@ impl CodexAccountLegs {
         })
     }
 
+    /// Drop cached state and stop this account's known services. Only a
+    /// verified Codex registration can authorize a check of retained homes.
+    /// Fails if withdrawal or its receipt fails.
+    pub(crate) fn release_account(
+        &self,
+        account: &ProviderAccountId,
+        owner: Option<sidekicks_contracts::provider::id::ProviderId>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        lock(&self.dead_renewals).remove(account);
+        lock(&self.finished_sign_ins).remove(account);
+        let retained = owner.is_some_and(|provider| provider == DESCRIPTOR.provider_id());
+        let stopping = self.registry.stop_account_services(account, retained);
+        async move {
+            stopping?
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+                .map_err(DriverError::from)
+        }
+        .boxed()
+    }
+
     // The account registry. Fails while it is not registered.
     fn accounts(&self) -> Result<&Arc<ProviderAccountRegistry>, DriverError> {
         self.accounts
@@ -139,16 +160,7 @@ impl ProviderAccountLegs for CodexAccountLegs {
         &self,
         provider_account_id: &ProviderAccountId,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        lock(&self.dead_renewals).remove(provider_account_id);
-        lock(&self.finished_sign_ins).remove(provider_account_id);
-        let stopping = self.registry.stop_account_services(provider_account_id);
-        async move {
-            stopping?
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?
-                .map_err(DriverError::from)
-        }
-        .boxed()
+        self.release_account(provider_account_id, None)
     }
 
     fn remove_sign_in_move_leftovers<'call>(

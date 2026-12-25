@@ -4,7 +4,7 @@
 //! record names, a draining one too, and answers every failure rather than logging it.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -15,61 +15,82 @@ use sidekicks_std::file::real_location::real_location;
 use tokio::time::Instant;
 
 use super::{
-    end_recorded_service, lock_record, on_record, read_kept_records, read_record_untouched,
-    record_read_failed, repin_kept_records, retire_former_service,
+    RunningRecord, end_recorded_service, lock_record, on_record, read_kept_records,
+    read_record_untouched, record_read_failed, repin_kept_records, retire_former_service,
 };
 use crate::service::record::{
     LastingServiceRecordFile, LockedServiceRecord, one_recorded_file_per_folder,
 };
-use crate::service::registry::home_socket_path;
+use crate::service::registry::{home_socket_path, switching_home};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::drain::{LastingServiceDrains, finish_drain};
 use crate::service::supervisor::runner::{SERVICE_STOP_GRACE, stop_grace_by};
 use crate::service::supervisor::start::{StartFailure, start_failed};
 use crate::session::errors::CodexError;
 
-/// Confirm that a withdrawn native account has no retained Codex service, even
-/// if its supervisor could not start. Withdraw and drain verified listeners
-/// before releasing the account. A timeout leaves the drain under supervision.
-/// Fails if the managed home, its records or process identities cannot be verified.
+// Read the retained records of a managed account or the shared switching
+// home. A deleted folder can still have records under the daemon's data.
+async fn retained_services(
+    data: &Path,
+    account: Option<ProviderAccountId>,
+) -> Result<Vec<RunningRecord>, StartFailure> {
+    let data = data.to_owned();
+    let (socket, locked) = tokio::task::spawn_blocking(move || {
+        let (home, resolved) = if let Some(account) = account {
+            let home = home_path(&data, &account);
+            check_managed_home(&data, &account, &home, Some(&crate::DESCRIPTOR))?;
+            let resolved = real_location(&home)?;
+            (home, resolved)
+        } else {
+            let home = switching_home(&data);
+            let resolved = real_location(&home)?;
+            if resolved != switching_home(&real_location(&data)?) {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            (home, resolved)
+        };
+        let socket = home_socket_path(&home);
+        let file = LastingServiceRecordFile::on_resolved_home(&data, &resolved, &socket)?;
+        Ok::<_, io::Error>((socket, file.lock_existing()?))
+    })
+    .await
+    .map_err(io::Error::other)
+    .and_then(|result| result)
+    .map_err(|error| start_failed("The Codex account home could not be checked.", error))?;
+    let Some(locked) = locked else {
+        return Ok(Vec::new());
+    };
+    let mut records = Vec::new();
+    for (held, read) in read_kept_records(&Arc::new(locked)).await? {
+        if let Some(record) = read.map_err(record_read_failed)? {
+            if record.home_socket != socket {
+                return Err(start_failed(
+                    "The Codex service record does not belong to this home.",
+                    io::Error::from(io::ErrorKind::InvalidData),
+                ));
+            }
+            records.push((held, record));
+        }
+    }
+    let (running, ended) = repin_kept_records(records).await?;
+    for (held, record) in ended {
+        retire_former_service(&held, record).await?;
+    }
+    Ok(running)
+}
+
+/// Drain verified services on the withdrawn account's own home. A timeout
+/// leaves the drain under supervision. A shared listener must be proven to
+/// serve another account before removal can finish. Fail without signaling
+/// that listener when ownership or its current login cannot be verified.
 pub(crate) async fn confirm_account_stop(
-    data: PathBuf,
-    account: ProviderAccountId,
+    data: &Path,
+    account: &ProviderAccountId,
     drains: &LastingServiceDrains,
+    switching: impl FnOnce() -> Vec<Arc<CodexService>>,
 ) -> Result<(), CodexError> {
     let checked = async {
-        let (socket, locked) = tokio::task::spawn_blocking(move || {
-            let home = home_path(&data, &account);
-            // A removed home can still have records under the daemon's data folder.
-            check_managed_home(&data, &account, &home, Some(&crate::DESCRIPTOR))?;
-            let socket = home_socket_path(&home);
-            let file =
-                LastingServiceRecordFile::on_resolved_home(&data, &real_location(&home)?, &socket)?;
-            Ok::<_, io::Error>((socket, file.lock_existing()?))
-        })
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result)
-        .map_err(|error| start_failed("The Codex account home could not be checked.", error))?;
-        let Some(locked) = locked else {
-            return Ok(());
-        };
-        let mut records = Vec::new();
-        for (held, read) in read_kept_records(&Arc::new(locked)).await? {
-            if let Some(record) = read.map_err(record_read_failed)? {
-                if record.home_socket != socket {
-                    return Err(start_failed(
-                        "The Codex service record does not belong to this account.",
-                        io::Error::from(io::ErrorKind::InvalidData),
-                    ));
-                }
-                records.push((held, record));
-            }
-        }
-        let (running, ended) = repin_kept_records(records).await?;
-        for (held, record) in ended {
-            retire_former_service(&held, record).await?;
-        }
+        let running = retained_services(data, Some(account.clone())).await?;
         let mut endings = Vec::new();
         for mut service in running {
             if !service.record.is_replaced {
@@ -98,6 +119,35 @@ pub(crate) async fn confirm_account_stop(
                 return Err(start_failed(
                     "The daemon stopped waiting for a retained Codex service.",
                     io::Error::from(io::ErrorKind::Interrupted),
+                ));
+            }
+        }
+        // The switching records have no payer. Keep their lock until the
+        // registered supervisor confirms the exact process and current login.
+        let shared = retained_services(data, None).await?;
+        let current = switching();
+        for running in shared {
+            if !current.iter().any(|service| {
+                let Ok(dial) = service.connection() else {
+                    return false;
+                };
+                service.owns_record(running.locked.file(), &running.record.process)
+                    // A payer shared by distinct supervisors cannot identify
+                    // which credentials this specific listener actually received.
+                    && !current.iter().any(|other| {
+                        other.id() != service.id()
+                            && Arc::ptr_eq(
+                                &other.dependencies().switching,
+                                &service.dependencies().switching,
+                            )
+                    })
+                    && service.provider_account_id().is_some_and(|id| &id != account)
+                    && service.connection().is_ok_and(|live| Arc::ptr_eq(&live, &dial))
+                    && !dial.is_closed()
+            }) {
+                return Err(start_failed(
+                    "The retained Codex service's account is not confirmed.",
+                    io::Error::from(io::ErrorKind::WouldBlock),
                 ));
             }
         }

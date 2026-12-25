@@ -805,11 +805,12 @@ pub trait ProviderDriver:
     /// The provider's operations on one account's home, shared by the account services.
     fn account_legs(&self) -> Arc<dyn ProviderAccountLegs>;
 
-    /// Drops cached state and waits for the account's services to stop in every place without
-    /// signing out or deleting files. Fails if a stop task ends prematurely.
+    /// Stop known services and clear cached state. Only `owner` may inspect retained services.
+    /// Fails on unconfirmed withdrawal. Leaves the account's files and sign-in in place.
     fn forget_account(
         &self,
         provider_account_id: &ProviderAccountId,
+        owner: Option<sidekicks_contracts::provider::id::ProviderId>,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Prunes diagnostic rows older than `cutoff` outside the descriptor's log folders.

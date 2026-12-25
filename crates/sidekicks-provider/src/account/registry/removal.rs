@@ -124,6 +124,35 @@ pub struct MarkedRemoval {
     pub new_current: Option<ProviderAccountId>,
 }
 
+/// The registry row whose retained home was verified and published. The
+/// account stays marked in the registry until provider withdrawal succeeds.
+pub struct VerifiedRemoval<'a> {
+    registry: &'a ProviderAccountRegistry,
+    account_id: &'a ProviderAccountId,
+    provider: ProviderId,
+}
+
+impl VerifiedRemoval<'_> {
+    /// Delete this marked row and its usage after releasing the account.
+    /// Fails if the marking write was superseded or the database refuses the write.
+    pub async fn delete(self) -> Result<(), ProviderAccountRegistryError> {
+        let account_id = self.account_id;
+        let account_binding =
+            || StatementBindings::Named(vec![text_binding("@account_id", account_id.as_str())]);
+        self.registry
+            .write(vec![
+                WriteStatement {
+                    sql: Cow::Borrowed(DELETE_MARKED_ACCOUNT_SQL),
+                    bindings: account_binding(),
+                    expected_row_count: Some(1),
+                },
+                release_account_sightings_statement(account_id),
+            ])
+            .await
+            .map(drop)
+    }
+}
+
 /// Why an account's removal failed; a refusal leaves the account registered as it was.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderAccountRemovalError {
@@ -158,9 +187,9 @@ pub enum ProviderAccountRemovalError {
 impl ProviderAccountRegistry {
     /// Removes `account_id` holding its home in `home_lock` throughout, so no sign-in or renewal
     /// writes there meanwhile: refused while `live_turns` names a session on it, then its intent
-    /// marked with its provider's next account made current, its services stopped, its token
-    /// destroyed and a mark naming its provider written beside the homes before deleting its
-    /// row, quota readings and usage turns. Its home stays untouched.
+    /// marked with its provider's next account made current. Mark the retained home,
+    /// stop the account's services and destroy its token before deleting its row,
+    /// quota readings and usage turns. Its home stays untouched.
     /// Answers what it marked: the account's provider and the account made
     /// current. Fails with [`ProviderAccountRemovalError::SessionsRunning`],
     /// [`ProviderAccountRemovalError::StepsWaiting`] or [`ProviderAccountRegistryError::NotFound`]
@@ -221,13 +250,23 @@ impl ProviderAccountRegistry {
         token_custody: &ProviderTokenCustody,
         drivers: &ProviderRegistry,
     ) -> Result<(), ProviderAccountRemovalError> {
+        let marked = self.record_marked_removal(account_id).await;
+        let owner = marked.as_ref().ok().map(|row| &row.provider);
         let mut released = Ok(());
+        // Clear caches and stop active work even when publishing the mark
+        // failed. Only its verified owner can inspect retained services.
         for (_, driver) in drivers.drivers() {
-            released = released.and(driver.forget_account(account_id).await);
+            released = released.and(driver.forget_account(account_id, owner.cloned()).await);
         }
+        let marked = marked?;
         released?;
+        // A missing driver never confirmed withdrawal. Its installed command
+        // and capabilities are irrelevant to the registered driver's cleanup.
+        drivers
+            .descriptor(&marked.provider)
+            .map_err(DriverError::from)?;
         token_custody.destroy_token(account_id).await?;
-        self.delete_marked_account(account_id).await?;
+        marked.delete().await?;
         Ok(())
     }
 
@@ -286,17 +325,13 @@ impl ProviderAccountRegistry {
             .await
     }
 
-    /// Writes a mark naming the provider of `account_id`, whose removal has begun, beside the
-    /// homes and clears any minted mark left beside it, so no start's sweep takes the home, then
-    /// deletes its row, its quota readings and usage turns going with it; its home stays on disk,
-    /// and the mark keeps it known to the erase. A stop between the two leaves both, and the row
-    /// wins. Fails with [`ProviderAccountRegistryError::NotFound`] when no marked row of that id
-    /// is stored, and with [`ProviderAccountRegistryError::RemovedMark`] when the marks cannot be
-    /// written, the row kept.
-    pub async fn delete_marked_account(
-        &self,
-        account_id: &ProviderAccountId,
-    ) -> Result<(), ProviderAccountRegistryError> {
+    /// Publish the retained configuration from a recorded removal intent.
+    /// A repeated attempt must find the same provider, home and placements.
+    /// Fails if the marked row is missing or its home cannot be verified.
+    pub async fn record_marked_removal<'a>(
+        &'a self,
+        account_id: &'a ProviderAccountId,
+    ) -> Result<VerifiedRemoval<'a>, ProviderAccountRegistryError> {
         let marked = account_id.clone();
         let (provider, home, places) = self
             .reads
@@ -319,27 +354,20 @@ impl ProviderAccountRegistry {
             .await?;
         let (data_folder, marked) = (self.data_folder.clone(), account_id.clone());
         let descriptor = self.provider_descriptor(&provider);
-        run_on_blocking_thread(move || {
-            mark_removed(&data_folder, &marked, &provider, descriptor, home, places)
+        let provider = run_on_blocking_thread(move || {
+            mark_removed(&data_folder, &marked, &provider, descriptor, home, places)?;
+            Ok::<_, io::Error>(provider)
         })
         .await
         .map_err(|failure| match failure {
             BlockingStepError::Step(error) => ProviderAccountRegistryError::RemovedMark(error),
             BlockingStepError::Ended(ended) => ProviderAccountRegistryError::TaskEnded(ended),
         })?;
-        let account_binding =
-            || StatementBindings::Named(vec![text_binding("@account_id", account_id.as_str())]);
-        self.write(vec![
-            WriteStatement {
-                sql: Cow::Borrowed(DELETE_MARKED_ACCOUNT_SQL),
-                bindings: account_binding(),
-                expected_row_count: Some(1),
-            },
-            // The account's usage sightings, which name it by value, gone in the same write.
-            release_account_sightings_statement(account_id),
-        ])
-        .await
-        .map(drop)
+        Ok(VerifiedRemoval {
+            registry: self,
+            account_id,
+            provider,
+        })
     }
 
     /// Marks `account_id` for removal, the first write of its removal: refused while a workflow

@@ -815,8 +815,10 @@ impl ProviderDriver for ClaudeDriver {
     fn forget_account(
         &self,
         provider_account_id: &ProviderAccountId,
+        owner: Option<sidekicks_contracts::provider::id::ProviderId>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.account_legs.forget_account(provider_account_id)
+        self.account_legs
+            .release_account(provider_account_id, owner)
     }
 
     fn sign_in_with_own_client(
