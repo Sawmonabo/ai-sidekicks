@@ -5,8 +5,9 @@
 // no dependency list for the same reason; a commit that moved nothing finds the selection in place,
 // or none to keep, and writes nothing.
 
-import { useCallback, useLayoutEffect, useRef } from "react";
+import { useCallback, useContext, useLayoutEffect, useRef } from "react";
 
+import { DrawnWindowSourcesContext } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { useViewportSelectionTracker } from "./useViewportSelectionTracker.js";
 
 /** What a row attaches: a ref callback, and nothing it has to remember to call. */
@@ -18,6 +19,7 @@ export type RowSelectionAttach = (element: HTMLElement | null) => void;
  */
 export function usePreservedRowSelection(rowKey: string): RowSelectionAttach {
   const tracker = useViewportSelectionTracker();
+  const drawnSources = useContext(DrawnWindowSourcesContext);
   const rowElementRef = useRef<HTMLElement | undefined>(undefined);
 
   useLayoutEffect(() => {
@@ -38,9 +40,9 @@ export function usePreservedRowSelection(rowKey: string): RowSelectionAttach {
       const rowElement = rowElementRef.current;
       rowElementRef.current = undefined;
       if (rowElement !== undefined) {
-        tracker.removeRow(rowElement);
+        tracker.removeRow(rowElement, drawnSources);
       }
     },
-    [tracker, rowKey],
+    [tracker, rowKey, drawnSources],
   );
 }

@@ -54,3 +54,7 @@ export const UNDRAWN_TEXT_SOURCE_ATTRIBUTE = "data-undrawn-text-source";
 /** The attributes a text window's spacer carries the first and last item it stands for on. */
 export const FIRST_UNDRAWN_ITEM_ATTRIBUTE = "data-first-undrawn-item";
 export const LAST_UNDRAWN_ITEM_ATTRIBUTE = "data-last-undrawn-item";
+
+/** A diff's steps restart at zero in each file. Together these indexes locate a selection. */
+export const DIFF_FLOW_FILE_ATTRIBUTE = "data-diff-flow-file";
+export const DIFF_FLOW_STEP_ATTRIBUTE = "data-diff-flow-step";

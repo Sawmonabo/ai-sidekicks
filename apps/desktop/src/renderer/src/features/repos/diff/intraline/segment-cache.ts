@@ -2,6 +2,7 @@
 // comparison runs here and a longer one on the window's worker. The whole-line wash carries
 // a pending comparison, an unavailable result, or a line that changed too much to mark.
 
+import { Emitter } from "#renderer/lib/emitter.js";
 import { DIFF_INTRALINE_CACHE_ENTRY_CAP } from "../caps.js";
 import {
   diffLineText,
@@ -24,8 +25,8 @@ export interface IntralineReading {
 /**
  * The intraline segmentations of one diff, computed on demand and held bounded. Keyed per
  * model, not per row index: a gap expansion or view-mode toggle builds a new `DiffRowIndex`
- * without changing any line's text, and must not discard the segmentations. Its long pairs go to
- * the window's alignment worker; `dispose` drops the ones still there.
+ * without changing any line's text, and must not discard the segmentations. Only the mounted
+ * readers of a long pair keep its work on the window's alignment worker.
  */
 export class IntralineSegmentCache {
   readonly #model: DiffModel;
@@ -39,22 +40,19 @@ export class IntralineSegmentCache {
   /** Each hunk's line partners, built in one walk the first time one of its rows is read. */
   readonly #partnersByHunk = new Map<DiffHunk, Int32Array>();
   /** The long pairs on the worker whose marks have not landed yet, by key. */
-  readonly #pendingPairs = new Map<string, LinePair>();
+  readonly #pendingPairs = new Map<string, PendingPair>();
   /** The long pairs the worker failed on, which draw their whole lines from then on. */
   readonly #failedPairs = new Set<string>();
   /**
-   * When each long pair's marks last changed (they landed, the worker failed on it, or `dispose`
-   * dropped it), by hunk and by the pair's first line, as a number that only grows, so a row reads
+   * When each long pair's marks last changed (they landed or the worker failed on it),
+   * by hunk and by the pair's first line, as a number that only grows, so a row reads
    * a change by comparing it. Not evicted with the readings: an eviction draws nothing new.
    */
   readonly #landingByPair = new Map<DiffHunk, Map<number, number>>();
-  readonly #listeners = new Set<() => void>();
   #landingCount = 0;
-  #pairsInFlight = new AbortController();
 
   /**
-   * Which landing of a row's marks it reads: a value that changes when its pair's marks land, when
-   * the worker fails on its pair, and when `dispose` drops its pair in flight. Map lookups only.
+   * Which landing of a row's marks it reads. Changes only when the pair lands or fails.
    */
   public readonly landingFor = (row: DiffRow): number => {
     if (row.kind !== "line" || row.source === "preceding-context") {
@@ -65,14 +63,6 @@ export class IntralineSegmentCache {
     return partner < 0
       ? 0
       : (this.#landingByPair.get(hunk)?.get(Math.min(row.lineIndex, partner)) ?? 0);
-  };
-
-  /** Be told when any long pair's marks change. Returns the unsubscribe. */
-  public readonly subscribe = (listener: () => void): (() => void) => {
-    this.#listeners.add(listener);
-    return () => {
-      this.#listeners.delete(listener);
-    };
   };
 
   public constructor(model: DiffModel, alignmentWorker: AlignmentWorker) {
@@ -93,23 +83,41 @@ export class IntralineSegmentCache {
       // says. Not cached; deriving it is one string join.
       return wholeLineReading(diffLineText(line));
     }
-    const reading = this.#readingByPair.get(pair.key) ?? this.#computedPair(pair);
+    let reading = this.#readingByPair.get(pair.key);
+    if (!reading) {
+      const work = comparisonOf(pair);
+      if (work === "worker") return wholeLineReading(diffLineText(line));
+      reading =
+        work === "window"
+          ? readingOf(pair, intralineSegments(pair.deletedText, pair.insertedText))
+          : wholePair(pair);
+    }
     this.#remember(pair.key, reading);
     return line.kind === "delete" ? reading.deleted : reading.inserted;
   }
 
   /**
-   * Drop the pairs still on the worker, so it ends once no other diff has one there. Not terminal:
-   * a row read again asks for its pair again, so a remount of the same view keeps its marks.
+   * A committed row asks for its pair. Both sides share one job and the last reader to leave
+   * cancels it. An abandoned render never subscribes, so it can never dispatch work.
    */
-  public dispose(): void {
-    this.#pairsInFlight.abort();
-    this.#pairsInFlight = new AbortController();
-    for (const pair of this.#pendingPairs.values()) {
-      this.#markLanded(pair.hunk, pair.pairStart);
+  public subscribe(row: DiffLineRow, listener: () => void): () => void {
+    const pair = this.#pairOf(row, row.lineIndex);
+    if (
+      !pair ||
+      this.#readingByPair.has(pair.key) ||
+      this.#failedPairs.has(pair.key) ||
+      comparisonOf(pair) !== "worker"
+    ) {
+      return () => undefined;
     }
-    this.#pendingPairs.clear();
-    this.#notify();
+    const pending = this.#pendingPairs.get(pair.key) ?? this.#start(pair);
+    const release = pending.readers.subscribe(listener);
+    return () => {
+      release();
+      if (pending.readers.hasSinks || this.#pendingPairs.get(pair.key) !== pending) return;
+      this.#pendingPairs.delete(pair.key);
+      pending.controller.abort();
+    };
   }
 
   /** The pair a line belongs to, or `undefined` for a line no other line replaced. */
@@ -145,51 +153,24 @@ export class IntralineSegmentCache {
     return partners;
   }
 
-  /**
-   * One pair's comparison, here when it is short, or asked of the worker when it is long and the
-   * worker has not failed on it.
-   */
-  #computedPair(pair: LinePair): IntralinePairReading {
-    const before = pair.deletedText.length;
-    const after = pair.insertedText.length;
-    // If one line more than doubles, even a perfect alignment would mark most of it.
-    if (
-      Math.max(before, after) > MAX_MARKED_LINE_LENGTH ||
-      Math.max(before, after) > 2 * Math.min(before, after) ||
-      pair.deletedText === pair.insertedText
-    ) {
-      return wholePair(pair);
-    }
-    if (before + after <= WINDOW_THREAD_PAIR_CHARACTERS) {
-      // The deleted line is always the first argument so one comparison yields both sides;
-      // two comparisons could disagree about which words survived.
-      return readingOf(pair, intralineSegments(pair.deletedText, pair.insertedText));
-    }
-    if (!this.#pendingPairs.has(pair.key) && !this.#failedPairs.has(pair.key)) {
-      this.#pendingPairs.set(pair.key, pair);
-      this.#alignmentWorker
-        .align(pair.deletedText, pair.insertedText, this.#pairsInFlight.signal)
-        .then(
-          (segments) => {
-            if (this.#pendingPairs.get(pair.key) !== pair) return;
-            this.#pendingPairs.delete(pair.key);
-            this.#remember(pair.key, readingOf(pair, segments));
-            this.#markLanded(pair.hunk, pair.pairStart);
-            this.#notify();
-          },
-          () => {
-            if (this.#pendingPairs.get(pair.key) !== pair) return;
-            // The worker recorded its failure in the window's diagnostics; this pair keeps its
-            // whole-line wash, and every other pair is still marked.
-            this.#pendingPairs.delete(pair.key);
-            this.#failedPairs.add(pair.key);
-            this.#markLanded(pair.hunk, pair.pairStart);
-            this.#notify();
-          },
-        );
-    }
-    // Not remembered: the marks replace it when they land.
-    return wholePair(pair);
+  #start(pair: LinePair): PendingPair {
+    const pending = {
+      controller: new AbortController(),
+      readers: new Emitter<void>("word comparison"),
+    };
+    this.#pendingPairs.set(pair.key, pending);
+    const finish = (segments: IntralineSegmentPair | undefined): void => {
+      if (this.#pendingPairs.get(pair.key) !== pending) return;
+      this.#pendingPairs.delete(pair.key);
+      if (segments) this.#remember(pair.key, readingOf(pair, segments));
+      else this.#failedPairs.add(pair.key);
+      this.#markLanded(pair.hunk, pair.pairStart);
+      pending.readers.emit();
+    };
+    void this.#alignmentWorker
+      .align(pair.deletedText, pair.insertedText, pending.controller.signal)
+      .then(finish, () => finish(undefined));
+    return pending;
   }
 
   #markLanded(hunk: DiffHunk, pairStart: number): void {
@@ -204,9 +185,6 @@ export class IntralineSegmentCache {
 
   /** Hold one pair as the most recently read, dropping the oldest past the cap. */
   #remember(key: string, reading: IntralinePairReading): void {
-    if (this.#pendingPairs.has(key) || this.#failedPairs.has(key)) {
-      return;
-    }
     this.#readingByPair.delete(key);
     this.#readingByPair.set(key, reading);
     if (this.#readingByPair.size > DIFF_INTRALINE_CACHE_ENTRY_CAP) {
@@ -216,12 +194,11 @@ export class IntralineSegmentCache {
       }
     }
   }
+}
 
-  #notify(): void {
-    for (const listener of this.#listeners) {
-      listener();
-    }
-  }
+interface PendingPair {
+  readonly controller: AbortController;
+  readonly readers: Emitter<void>;
 }
 
 /**
@@ -232,6 +209,20 @@ const WINDOW_THREAD_PAIR_CHARACTERS = 1_000;
 
 /** Beyond this many UTF-16 units on either side, keep only the row wash. */
 const MAX_MARKED_LINE_LENGTH = 4_096;
+
+function comparisonOf(pair: LinePair): "none" | "window" | "worker" {
+  const before = pair.deletedText.length;
+  const after = pair.insertedText.length;
+  // If one line more than doubles, even a perfect alignment would mark most of it.
+  if (
+    Math.max(before, after) > MAX_MARKED_LINE_LENGTH ||
+    Math.max(before, after) > 2 * Math.min(before, after) ||
+    pair.deletedText === pair.insertedText
+  ) {
+    return "none";
+  }
+  return before + after <= WINDOW_THREAD_PAIR_CHARACTERS ? "window" : "worker";
+}
 
 /** A replaced line and the line that replaced it, keyed by where the pair sits. */
 interface LinePair {

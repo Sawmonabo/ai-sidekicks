@@ -14,6 +14,7 @@ import AlignmentWorkerScript from "./script.js?worker";
 export class AlignmentWorker {
   readonly #pendingById = new Map<number, PendingAlignment>();
   #worker: Worker | undefined;
+  #posted: number | undefined;
   #nextRequestId = 0;
 
   /**
@@ -34,23 +35,14 @@ export class AlignmentWorker {
       };
       signal.addEventListener("abort", onAbort, { once: true });
       this.#pendingById.set(requestId, {
+        request: { requestId, previousText, nextText },
         resolve,
         reject,
         detach: () => {
           signal.removeEventListener("abort", onAbort);
         },
       });
-      const request: AlignmentRequest = { requestId, previousText, nextText };
-      try {
-        this.#started().postMessage(request);
-      } catch (cause) {
-        // A rejected dispatch belongs to this pair. Leave other posted requests running.
-        const pending = this.#settle(requestId);
-        if (!pending) return;
-        const error = new Error("could not start the intraline alignment", { cause });
-        pending.reject(error);
-        recordWorkerFailure(error);
-      }
+      this.#postNext();
     });
   }
 
@@ -63,6 +55,27 @@ export class AlignmentWorker {
     this.#end();
   }
 
+  // Keep queued work here where a row leaving the viewport can still remove it. At most
+  // the one comparison already running can outlive a row while other rows need the worker.
+  #postNext(): void {
+    while (this.#posted === undefined) {
+      const next = this.#pendingById.values().next();
+      if (next.done) return;
+      const { request } = next.value;
+      this.#posted = request.requestId;
+      try {
+        this.#started().postMessage(request);
+      } catch (cause) {
+        // A rejected dispatch belongs to this pair. Keep the other readers' requests.
+        this.#posted = undefined;
+        const pending = this.#settle(request.requestId);
+        const error = new Error("could not start the intraline alignment", { cause });
+        pending?.reject(error);
+        recordWorkerFailure(error);
+      }
+    }
+  }
+
   #started(): Worker {
     if (this.#worker !== undefined) {
       return this.#worker;
@@ -70,8 +83,10 @@ export class AlignmentWorker {
     const worker = new AlignmentWorkerScript();
     this.#worker = worker;
     worker.addEventListener("message", (event: MessageEvent<AlignmentReply>) => {
-      if (this.#worker !== worker) return;
+      if (this.#worker !== worker || event.data.requestId !== this.#posted) return;
+      this.#posted = undefined;
       this.#settle(event.data.requestId)?.resolve(event.data.pair);
+      this.#postNext();
     });
     // A worker that cannot load or throws fails every alignment it holds; none is dropped.
     worker.addEventListener("error", (event: ErrorEvent) => {
@@ -110,6 +125,7 @@ export class AlignmentWorker {
   #end(): void {
     const worker = this.#worker;
     this.#worker = undefined;
+    this.#posted = undefined;
     worker?.terminate();
   }
 }
@@ -119,6 +135,7 @@ function recordWorkerFailure(error: Error): void {
 }
 
 interface PendingAlignment {
+  readonly request: AlignmentRequest;
   readonly resolve: (pair: IntralineSegmentPair) => void;
   readonly reject: (error: Error) => void;
   /** Stop listening for the pair's abort. */

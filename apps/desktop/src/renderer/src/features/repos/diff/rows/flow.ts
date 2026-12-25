@@ -18,6 +18,8 @@ import type { DiffRow } from "./model.js";
 
 /** One file's rows in the flow, and what its block's cut, footer and gutter are read from. */
 export interface DiffFlowRows {
+  /** Position in the original comparison, including repeated paths. */
+  readonly fileIndex: number;
   /** The index the rows address, over a model holding this one file. */
   readonly index: DiffRowIndex;
   /** The rows drawn, in order: a file header where needed, then lines and separators. */
@@ -73,7 +75,7 @@ export class DiffFlowRowsByFile {
     if (file === undefined) {
       throw new Error(`No file ${String(fileIndex)} in the diff.`);
     }
-    const rows = diffFlowRowsOf(this.#diff, file);
+    const rows = diffFlowRowsOf(this.#diff, file, fileIndex);
     this.#rowsByFile[fileIndex] = rows;
     return rows;
   }
@@ -127,15 +129,12 @@ export function diffFlowDrawnFileCount(
   return drawnFileCount;
 }
 
-/** The attribute each step of a block's rows carries, holding the step's index in the block. */
-export const DIFF_FLOW_STEP_ATTRIBUTE = "data-diff-flow-step";
-
 /**
  * The flow's rows of one file of `diff`. A hunk after the first opens with the separator that
  * stands for the lines skipped above it. A single file with lines takes its name from the tool
  * row. In a change to several files each block names its own file.
  */
-function diffFlowRowsOf(diff: DiffModel, file: DiffFile): DiffFlowRows {
+function diffFlowRowsOf(diff: DiffModel, file: DiffFile, fileIndex: number): DiffFlowRows {
   const index = new DiffRowIndex({ baseRef: diff.baseRef, headRef: diff.headRef, files: [file] });
   const noLines = file.hunks.length === 0;
   const rows: DiffRow[] = [];
@@ -168,6 +167,7 @@ function diffFlowRowsOf(diff: DiffModel, file: DiffFile): DiffFlowRows {
   }
   const unshownReason = diffFileUnshownReason(file);
   return {
+    fileIndex,
     index,
     rows,
     lineCount,

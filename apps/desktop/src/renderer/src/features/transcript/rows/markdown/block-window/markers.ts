@@ -4,6 +4,10 @@
 // table and rows, and the markdown sheet reads the final mark to drop a paragraph's last margin
 // only where the body ends.
 
+import {
+  DIFF_FLOW_FILE_ATTRIBUTE,
+  DIFF_FLOW_STEP_ATTRIBUTE,
+} from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { ANSI_LINE_CHUNK_INDEX_ATTRIBUTE } from "../../ansi/lines/markers.js";
 
 /**
@@ -34,10 +38,12 @@ export const MARKDOWN_LAST_UNDRAWN_ROW_ATTRIBUTE = "data-markdown-last-undrawn-r
 
 /**
  * Every index attribute a window marks its drawn elements with, outermost window first: a body's
- * blocks, a table's rows, and a command output's chunks of lines.
+ * blocks, a table's rows, a command output's chunks of lines and each diff file's steps.
  */
 export const WINDOWED_ELEMENT_INDEX_ATTRIBUTES: readonly string[] = [
   MARKDOWN_BLOCK_INDEX_ATTRIBUTE,
   MARKDOWN_TABLE_ROW_INDEX_ATTRIBUTE,
   ANSI_LINE_CHUNK_INDEX_ATTRIBUTE,
+  DIFF_FLOW_FILE_ATTRIBUTE,
+  DIFF_FLOW_STEP_ATTRIBUTE,
 ];

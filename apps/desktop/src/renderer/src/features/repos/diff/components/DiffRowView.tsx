@@ -1,19 +1,15 @@
-import { memo, useSyncExternalStore } from "react";
+import { memo } from "react";
 import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import {
-  diffFileChangeCounts,
-  diffFileChangeNotes,
-  diffFileUnshownReason,
-  type DiffViewMode,
-} from "../model.js";
+import { diffFileChangeNotes, diffFileUnshownReason, type DiffViewMode } from "../model.js";
 import type { DiffRow } from "../rows/model.js";
 import type { DiffRowIndex } from "../rows/flat-index.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
 import type { DiffSyntax } from "../syntax.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
+import { useIntralineLanding } from "../hooks/useIntralineLanding.js";
 import { LineNotes } from "./LineNotes.js";
 import { DiffFileHeader } from "./DiffFileHeader.js";
 import { DiffSplitCell } from "./DiffSplitCell.js";
@@ -25,6 +21,7 @@ import {
   DIFF_NO_NEWLINE_AT_END_LABEL,
   DIFF_SKIPPED_LINES_LABEL,
   DIFF_SKIPPED_LINES_MARK,
+  flowFileCounts,
 } from "../rows/row-text.js";
 
 /**
@@ -77,13 +74,13 @@ export const DiffRowView: React.MemoExoticComponent<
   const { row, index, rowIndex } = props;
   // A long pair's marks land after the row first draws; reading the landing re-renders this row
   // alone when they do.
-  const marks = row.kind === "line" ? props.intraline : undefined;
-  useSyncExternalStore(marks?.subscribe ?? subscribeToNothing, () => marks?.landingFor(row));
-  // `data-index` is the virtualizer's contract for a measured node; it paints nothing.
+  const marks = props.intraline;
+  useIntralineLanding(marks, row);
+  // Only Review measures individual rows. The flow's outer transcript row owns this index.
   const rowProps: RowElementProps = {
     role: "row",
     "aria-rowindex": rowIndex + 1,
-    "data-index": rowIndex,
+    "data-index": props.look === "review" ? rowIndex : undefined,
     ref: props.rowElementRef,
   } as const;
 
@@ -91,8 +88,7 @@ export const DiffRowView: React.MemoExoticComponent<
     const file = index.model.files[row.fileIndex];
     // In the flow, files without lines carry notes beneath their headers. Multi-file patches
     // keep the counts beside each name to distinguish them from the call's totals.
-    const counts =
-      props.look === "flow" && file?.hunks.length ? diffFileChangeCounts(file) : undefined;
+    const counts = props.look === "flow" && file ? flowFileCounts(file) : undefined;
     const changeNotes =
       file === undefined || props.look === "flow" ? [] : diffFileChangeNotes(file, "header");
     return (
@@ -112,8 +108,8 @@ export const DiffRowView: React.MemoExoticComponent<
               {file?.path ?? ""}
               {counts ? (
                 <span className="meridian-repos-flow__counts">
-                  <span>+{formatCount(counts.insertions)}</span>{" "}
-                  <span>−{formatCount(counts.deletions)}</span>
+                  {" "}
+                  <span>{counts.insertions}</span> <span>{counts.deletions}</span>
                 </span>
               ) : null}
             </>
@@ -185,7 +181,7 @@ export const DiffRowView: React.MemoExoticComponent<
       data-side={row.missingNewline}
     >
       {row.missingNewline === "base" || row.missingNewline === "head" ? (
-        <span className="meridian-visually-hidden">
+        <span className="meridian-visually-hidden" data-copy-excluded="">
           {row.missingNewline === "base" ? "Removed line. " : "Added line. "}
         </span>
       ) : null}
@@ -200,7 +196,7 @@ export const DiffRowView: React.MemoExoticComponent<
           className={`meridian-diff__side meridian-diff__side--flow meridian-diff__side--${line.kind}`}
           role="cell"
         >
-          <span className="meridian-diff__flow-gutter">
+          <span className="meridian-diff__flow-gutter" data-copy-excluded="">
             {lineNumber === undefined ? "" : String(lineNumber)}
           </span>
           <DiffLineText line={line} reading={reading} row={row} syntax={props.syntax} />
@@ -288,16 +284,11 @@ export const DiffRowView: React.MemoExoticComponent<
   );
 });
 
-/** Headers and measurement frames never wait for word marks. */
-function subscribeToNothing(): () => void {
-  return () => undefined;
-}
-
 /** What every row element carries: its role, its place among the rows, and its measurement. */
 interface RowElementProps {
   readonly role: "row";
   readonly "aria-rowindex": number;
-  readonly "data-index": number;
+  readonly "data-index": number | undefined;
   readonly ref: ((element: HTMLDivElement | null) => void) | undefined;
 }
 
@@ -310,7 +301,9 @@ function FlowSeparatorRow(props: { readonly rowProps: RowElementProps }): React.
     <div {...props.rowProps} className="meridian-diff__row">
       <span className="meridian-diff__separator" role="cell">
         <span aria-hidden="true">{DIFF_SKIPPED_LINES_MARK}</span>
-        <span className="meridian-visually-hidden">{DIFF_SKIPPED_LINES_LABEL}</span>
+        <span className="meridian-visually-hidden" data-copy-excluded="">
+          {DIFF_SKIPPED_LINES_LABEL}
+        </span>
       </span>
     </div>
   );

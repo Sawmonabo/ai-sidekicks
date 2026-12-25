@@ -32,8 +32,13 @@
 //     made it (`settling.ts`), for what acts on a finished selection rather than on each change.
 
 import type { Unsubscribe } from "#shared/preload-api.js";
+import type {
+  DrawnWindowSource,
+  DrawnWindowSources,
+} from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { selectionChanges } from "#renderer/lib/selection-change.js";
+import { KeptEndRows } from "../../copy/end-row.js";
 import {
   isAfter,
   rowEdgePoint,
@@ -85,7 +90,7 @@ export class ViewportSelectionTracker {
   readonly #recordListeners = new Set<() => void>();
   readonly #settling = new SelectionSettling(() => this.#selection !== undefined);
   /** The end rows as they were drawn when the window let them go, by row key. */
-  readonly #letGoEndRows = new Map<string, Element>();
+  readonly #letGoEndRows = new KeptEndRows();
   readonly #endRowObserver: MutationObserver;
   /** The rows the observer watches: those the browser's selection ends in. */
   #observedRows: readonly Element[] = [];
@@ -184,7 +189,6 @@ export class ViewportSelectionTracker {
   public addRow(rowElement: HTMLElement, rowKey: string): void {
     this.#rowKeyByElement.set(rowElement, rowKey);
     this.#rowElementByKey.set(rowKey, rowElement);
-    this.#letGoEndRows.delete(rowKey);
     this.#rowsRevision += 1;
   }
 
@@ -193,7 +197,7 @@ export class ViewportSelectionTracker {
    * record is copied for copy, and a browser's selection ending inside it is written again over
    * the rows that stay.
    */
-  public removeRow(rowElement: HTMLElement): void {
+  public removeRow(rowElement: HTMLElement, sources?: DrawnWindowSources): void {
     const rowKey = this.#rowKeyByElement.get(rowElement);
     const selection = this.#selection;
     if (
@@ -201,7 +205,7 @@ export class ViewportSelectionTracker {
       rowKey !== undefined &&
       anchoredRowKeys(selection).includes(rowKey)
     ) {
-      this.#letGoEndRows.set(rowKey, rowElement.cloneNode(true) as Element);
+      this.#letGoEndRows.keep(rowKey, rowElement, (key) => sources?.sourceOf(key));
     }
     this.#rowKeyByElement.delete(rowElement);
     if (rowKey !== undefined && this.#rowElementByKey.get(rowKey) === rowElement) {
@@ -302,11 +306,16 @@ export class ViewportSelectionTracker {
   }
 
   /**
-   * The row an end of the selection sits in as it was drawn: the mounted row while it is drawn,
-   * the copy taken as the window let it go otherwise. `undefined` for any other row.
+   * The row an end of the selection sits in as it was drawn. Once the window lets it go,
+   * keep the original text through any remount until that end moves.
    */
   public endRowElement(rowKey: string): Element | undefined {
-    return this.#rowElementByKey.get(rowKey) ?? this.#letGoEndRows.get(rowKey);
+    return this.#letGoEndRows.elementOf(rowKey) ?? this.#rowElementByKey.get(rowKey);
+  }
+
+  /** The source of a spacer in a row that left the window while still selected. */
+  public keptSourceOf(key: string): DrawnWindowSource | undefined {
+    return this.#letGoEndRows.sourceOf(key);
   }
 
   #readSelection(scrollContainer: HTMLElement): void {
@@ -496,15 +505,10 @@ export class ViewportSelectionTracker {
     anchorSide: RecordSide,
     outsidePoints: Partial<Record<RecordSide, SelectionPoint>>,
   ): void {
+    this.#letGoEndRows.retain(this.#selection, selection);
     this.#selection = selection;
     this.#anchorSide = anchorSide;
     this.#outsidePoints = outsidePoints;
-    const endRowKeys = anchoredRowKeys(selection);
-    for (const rowKey of this.#letGoEndRows.keys()) {
-      if (!endRowKeys.includes(rowKey)) {
-        this.#letGoEndRows.delete(rowKey);
-      }
-    }
     this.#announceRecord();
   }
 
@@ -699,9 +703,14 @@ export class ViewportSelectionTracker {
       this.#selection === undefined ||
       shown === undefined ||
       scrollContainer === undefined ||
-      browserSelection === null ||
-      this.#isShown(browserSelection)
+      browserSelection === null
     ) {
+      return;
+    }
+    if (this.#isShown(browserSelection)) {
+      // A clamped end can become addressable when a row replaces a loading notice
+      // or mounts a step, without the row itself leaving or entering the window.
+      if (this.#isClamped()) this.#writeRecord({ onlyWhenMoved: true });
       return;
     }
     const mutatedNodes = new Set(records.map((record) => record.target));

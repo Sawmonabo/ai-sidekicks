@@ -23,7 +23,9 @@ export function DiffLineText(props: {
       <span className="meridian-diff__sign" aria-hidden="true">
         {DIFF_LINE_SIGNS[line.kind]}
       </span>
-      <span className="meridian-visually-hidden">{DIFF_LINE_KIND_LABELS[line.kind]}</span>
+      <span className="meridian-visually-hidden" data-copy-excluded="">
+        {DIFF_LINE_KIND_LABELS[line.kind]}
+      </span>
       <code className="meridian-diff__code" ref={code}>
         {reading.segments.map((segment, segmentIndex) => {
           const start = offset;

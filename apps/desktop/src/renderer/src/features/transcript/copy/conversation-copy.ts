@@ -67,7 +67,7 @@ export interface ConversationCopyRows {
 
 /**
  * Where a copy's build stands: built, holding its content (`undefined` when no row holds
- * copyable text, so the platform's own copy stands), or not yet.
+ * copyable text), or not yet.
  */
 export type ConversationCopyStep =
   | { readonly isBuilt: true; readonly content: PiecedTextClipboardContent | undefined }
@@ -264,12 +264,17 @@ export class ConversationCopyBuild {
     do {
       const piece =
         making.pieces[making.htmlPieces.length] ?? throwLostPlace("a piece follows the last made");
-      making.htmlPieces.push(plainHtmlOf(piece));
+      making.htmlPieces.push(
+        part.preformatted ? toHtml({ type: "text", value: piece }) : plainHtmlOf(piece),
+      );
     } while (making.htmlPieces.length < making.pieces.length && hasTime());
     if (making.htmlPieces.length < making.pieces.length) {
       return false;
     }
-    this.#partHtml.push(joinIntoPieces(["<p>", ...making.htmlPieces, "</p>"]));
+    const html = part.preformatted
+      ? ["<pre><code>", ...making.htmlPieces, "</code></pre>"]
+      : ["<p>", ...making.htmlPieces, "</p>"];
+    this.#partHtml.push(joinIntoPieces(html));
     this.#plainHtml = undefined;
     return true;
   }
@@ -327,7 +332,12 @@ export class ConversationCopyBuild {
 
   /** Keeps `part` when it holds text, read a piece at a time up to its first that does. */
   #keep(part: SelectedPart | undefined): void {
-    if (part !== undefined && (part.pieces ?? [part.text]).some((piece) => piece.trim() !== "")) {
+    if (
+      part !== undefined &&
+      (part.pieces ?? [part.text]).some((piece) =>
+        part.preformatted ? piece.length > 0 : piece.trim() !== "",
+      )
+    ) {
       this.#parts.push(part);
       this.#isLong ||= part.flavor === "markdown" && part.text.length >= LONG_REPLY_PART_CHARACTERS;
     }

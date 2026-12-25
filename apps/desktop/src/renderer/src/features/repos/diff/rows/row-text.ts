@@ -3,10 +3,9 @@
 // whole draws only the rows near the reader, so a copy across the rows it has not drawn reads them
 // here, as the same text the rows would copy as drawn.
 
-import { toText } from "hast-util-to-text";
-
-import { diffLineText, type DiffLineKind } from "../model.js";
-import { type DiffFlowRows, diffFlowLineNumber } from "./flow.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
+import { diffFileChangeCounts, diffLineText, type DiffFile, type DiffLineKind } from "../model.js";
+import type { DiffFlowRows } from "./flow.js";
 
 /** The signs shared by both looks. A context line's cell is blank and keeps its width. */
 export const DIFF_LINE_SIGNS: Readonly<Record<DiffLineKind, string>> = {
@@ -38,56 +37,40 @@ export const DIFF_SKIPPED_LINES_MARK = "···";
 /** What a screen reader hears for the flow's separator where a file's lines are skipped. */
 export const DIFF_SKIPPED_LINES_LABEL = "Lines skipped";
 
-/**
- * The text the flow's rows `firstIndex` to before `endIndex` copy as, one line each, as a copy
- * reads them drawn: each row read from the elements it is drawn with, so its whitespace runs
- * together as it does there. Throws for a file's header or the reason it is not shown, which only a
- * file with no lines draws, and which is never opened whole.
- */
+/** Counts beside the name of each file in a multi-file patch, drawn and copied alike. */
+export function flowFileCounts(
+  file: DiffFile,
+): { readonly insertions: string; readonly deletions: string } | undefined {
+  if (!file.hunks.length) return undefined;
+  const counts = diffFileChangeCounts(file);
+  return {
+    insertions: `+${formatCount(counts.insertions)}`,
+    deletions: `−${formatCount(counts.deletions)}`,
+  };
+}
+
+/** Copy the undrawn rows as preformatted lines, including empty lines and indentation. */
 export function diffFlowRowsText(
   flowRows: DiffFlowRows,
   firstIndex: number,
   endIndex: number,
 ): string {
-  const rows: TextElement[] = [];
+  const rows: string[] = [];
   for (let rowIndex = firstIndex; rowIndex < endIndex; rowIndex += 1) {
     const row = flowRows.rows[rowIndex];
-    if (row !== undefined) {
-      rows.push(elementOf("div", [elementOf("span", rowParts(flowRows, row))]));
+    if (!row) continue;
+    if (row.kind === "file-header") {
+      const file = flowRows.index.model.files[row.fileIndex];
+      if (!file) throw new Error("A copied diff row has no file.");
+      const counts = flowFileCounts(file);
+      rows.push(counts ? `${file.path} ${counts.insertions} ${counts.deletions}` : file.path);
+    } else if (row.kind === "line") {
+      const line = flowRows.index.lineFor(row);
+      rows.push(DIFF_LINE_SIGNS[line.kind] + diffLineText(line));
+      if (line.noNewlineAtEnd) rows.push(DIFF_NO_NEWLINE_AT_END_LABEL);
+    } else {
+      rows.push(DIFF_SKIPPED_LINES_MARK);
     }
   }
-  return toText({ type: "root", children: rows });
-}
-
-/** An element of the tree a copy reads text from. */
-type TextElement = Extract<Parameters<typeof toText>[0], { type: "element" }>;
-
-/** One row's parts in the elements its cell draws them in, in their order there. */
-function rowParts(flowRows: DiffFlowRows, row: DiffFlowRows["rows"][number]): TextElement[] {
-  if (row.kind === "file-header" || row.kind === "unshown-reason") {
-    throw new Error("A diff block opened whole drew a file's header.");
-  }
-  if (row.kind === "hunk-header" || row.kind === "gap") {
-    return [
-      textElementOf("span", DIFF_SKIPPED_LINES_MARK),
-      textElementOf("span", DIFF_SKIPPED_LINES_LABEL),
-    ];
-  }
-  const line = flowRows.index.lineFor(row);
-  const lineNumber = diffFlowLineNumber(line);
-  return [
-    textElementOf("span", lineNumber === undefined ? "" : String(lineNumber)),
-    textElementOf("span", DIFF_LINE_SIGNS[line.kind]),
-    textElementOf("span", DIFF_LINE_KIND_LABELS[line.kind]),
-    textElementOf("code", diffLineText(line)),
-    ...(line.noNewlineAtEnd === true ? [textElementOf("span", DIFF_NO_NEWLINE_AT_END_LABEL)] : []),
-  ];
-}
-
-function textElementOf(tagName: string, value: string): TextElement {
-  return elementOf(tagName, [{ type: "text", value }]);
-}
-
-function elementOf(tagName: string, children: TextElement["children"]): TextElement {
-  return { type: "element", tagName, properties: {}, children };
+  return rows.join("\n");
 }

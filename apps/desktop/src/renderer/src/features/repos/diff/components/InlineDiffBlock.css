@@ -71,6 +71,7 @@
 .meridian-diff-block__footer,
 .meridian-diff-card__fold {
   display: flex;
+  user-select: none;
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--meridian-space-2);

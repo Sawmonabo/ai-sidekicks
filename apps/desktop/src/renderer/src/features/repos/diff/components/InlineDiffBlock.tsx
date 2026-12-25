@@ -33,6 +33,8 @@ import {
   type TranscriptBodyViewport,
 } from "#renderer/components/TranscriptBodyViewport/context.js";
 import {
+  DIFF_FLOW_FILE_ATTRIBUTE,
+  DIFF_FLOW_STEP_ATTRIBUTE,
   FIRST_UNDRAWN_ITEM_ATTRIBUTE,
   LAST_UNDRAWN_ITEM_ATTRIBUTE,
   UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
@@ -51,7 +53,7 @@ import { useRowsMountedInSteps } from "../hooks/useRowsMountedInSteps.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
 import { DIFF_FLOW_STEP_ROWS, DIFF_ROW_HEIGHT_REM } from "../measures.js";
 import { diffFileCopiedPatch, type DiffFile } from "../model.js";
-import { DIFF_FLOW_STEP_ATTRIBUTE, diffFlowCutRowCount, type DiffFlowRows } from "../rows/flow.js";
+import { diffFlowCutRowCount, type DiffFlowRows } from "../rows/flow.js";
 import { DiffRowView } from "./DiffRowView.js";
 
 /** What one file's block is drawn from: the file, its rows in the flow, and the flow's measures. */
@@ -143,6 +145,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
     // No section or footer: either can be a landmark, one per file in the conversation.
     <div
       className="meridian-diff-block"
+      {...{ [DIFF_FLOW_FILE_ATTRIBUTE]: flowRows.fileIndex }}
       onClick={(event) => {
         if (!openInReview || (event.target as Element).closest("button, a")) return;
         if (event.getModifierState(HOST_KEYBOARD_CONVENTION.applicationModifier)) openInReview();
@@ -185,6 +188,8 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
       {rawPatch === undefined ? null : (
         <pre
           ref={setRawElement}
+          // Anchor a selection in the raw text itself. A shorter cut must not place it in the footer.
+          {...{ [DIFF_FLOW_STEP_ATTRIBUTE]: Math.ceil(rowCount / DIFF_FLOW_STEP_ROWS) }}
           className={[
             "meridian-diff-block__raw",
             "meridian-focus-inset",
@@ -199,7 +204,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
         </pre>
       )}
       {flowRows.hasFooter ? (
-        <div className="meridian-diff-block__footer">
+        <div className="meridian-diff-block__footer" data-copy-excluded="">
           {flowRows.lineCount === 0 ? null : (
             <span>{`${formatCount(drawnLineCount)} of ${formatCount(flowRows.lineCount)} ${flowRows.lineCount === 1 ? "line" : "lines"}`}</span>
           )}

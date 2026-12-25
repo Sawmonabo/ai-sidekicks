@@ -18,12 +18,11 @@ import { primarySelectionFor } from "#renderer/services/platform/primary-selecti
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { type FullBodyReads } from "../../rows/full-body-reads.js";
-import {
-  type DrawnWindowSource,
-  type DrawnWindowSources,
-  UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
+import type {
+  DrawnWindowSource,
+  DrawnWindowSources,
 } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
-import { MARKDOWN_TABLE_KEY_ATTRIBUTE } from "../../rows/markdown/block-window/markers.js";
+import { KeptEndRows } from "../end-row.js";
 import { readRunWindowEdgeKey } from "../../runs/call-window.js";
 import { rowKeyOf, type RowSelection } from "../../viewport/selection/record.js";
 import { type ViewportSelectionTracker } from "../../viewport/selection/tracker.js";
@@ -104,12 +103,6 @@ interface HistoryCopy {
   /** Each end row as it was drawn, taken before anything waits. */
   readonly endRows: KeptEndRows;
   readonly held: HeldTranscript;
-}
-
-/** A copy's end rows as they were drawn, and the sources their spacers name, kept. */
-interface KeptEndRows {
-  readonly elements: ReadonlyMap<string, Element>;
-  readonly drawnSources: ReadonlyMap<string, DrawnWindowSource>;
 }
 
 /** The rows a copy runs across, in log order, and where each is read from. */
@@ -206,6 +199,8 @@ export function useConversationCopy(
     [],
   );
   useEffect(() => {
+    const sourceOf = (key: string): DrawnWindowSource | undefined =>
+      selectionTracker.keptSourceOf(key) ?? drawnWindowSources.sourceOf(key);
     // The rows the log holds between the selection's ends, read where they are drawn now. A run's
     // rows its window cut may be let go, so a selection reaching an edge line is read back instead,
     // unless the copy is composed with no history, where the log holds every row.
@@ -224,7 +219,7 @@ export function useConversationCopy(
         rowKeys: rowKeysWithRunWindowCuts(drawnKeys, windows.transcriptWindow),
         unfurledWindow: windows.unfurledWindow,
         endRowElement: (rowKey) => selectionTracker.endRowElement(rowKey),
-        drawnSourceOf: (sourceKey) => drawnWindowSources.sourceOf(sourceKey),
+        drawnSourceOf: sourceOf,
       };
     };
     // Whether the store's log holds each end of the conversation the selection reaches; a copy
@@ -245,27 +240,16 @@ export function useConversationCopy(
       selection: RowSelection,
       endRowElement: (rowKey: string) => Element | undefined,
     ): KeptEndRows => {
-      const elements = new Map<string, Element>();
-      const drawnSources = new Map<string, DrawnWindowSource>();
+      const rows = new KeptEndRows();
       for (const boundary of [selection.start, selection.end]) {
         const rowKey = rowKeyOf(boundary);
         const endRow = rowKey === undefined ? undefined : endRowElement(rowKey);
         if (rowKey === undefined || endRow === undefined) {
           continue;
         }
-        elements.set(rowKey, endRow.cloneNode(true) as Element);
-        for (const spacer of endRow.querySelectorAll(SPACER_SELECTOR)) {
-          const sourceKey =
-            spacer.getAttribute(MARKDOWN_TABLE_KEY_ATTRIBUTE) ??
-            spacer.getAttribute(UNDRAWN_TEXT_SOURCE_ATTRIBUTE) ??
-            "";
-          const drawnSource = drawnWindowSources.sourceOf(sourceKey);
-          if (drawnSource !== undefined) {
-            drawnSources.set(sourceKey, drawnSource);
-          }
-        }
+        rows.keep(rowKey, endRow, sourceOf);
       }
-      return { elements, drawnSources };
+      return rows;
     };
     const rowsOf = (copy: RowSpanCopy): ConversationCopyRows => ({
       selection: copy.selection,
@@ -294,8 +278,8 @@ export function useConversationCopy(
         return firstSlice;
       }
       const endRows = keptEndRows(copy.selection, copy.endRowElement);
-      endRowElement = (rowKey) => endRows.elements.get(rowKey);
-      drawnSourceOf = (sourceKey) => endRows.drawnSources.get(sourceKey);
+      endRowElement = (rowKey) => endRows.elementOf(rowKey);
+      drawnSourceOf = (sourceKey) => endRows.sourceOf(sourceKey);
       return { isBuilt: false, build };
     };
     // Everything the read back needs is taken here, before anything waits.
@@ -355,8 +339,8 @@ export function useConversationCopy(
             windows.transcriptWindow,
           ),
           unfurledWindow: windows.unfurledWindow,
-          endRowElement: (rowKey) => copy.endRows.elements.get(rowKey),
-          drawnSourceOf: (sourceKey) => copy.endRows.drawnSources.get(sourceKey),
+          endRowElement: (rowKey) => copy.endRows.elementOf(rowKey),
+          drawnSourceOf: (sourceKey) => copy.endRows.sourceOf(sourceKey),
         }),
       );
     };
@@ -415,9 +399,16 @@ export function useConversationCopy(
       // The log holds both ends, so it holds every row between.
       const heldCopy = takeHeldCopy();
       if (heldCopy !== undefined) {
-        const building = buildHeldCopy(heldCopy);
+        // An excluded control or a missing source must never fall back to a partial DOM copy.
+        event.preventDefault();
+        let building: CopyBuilding;
+        try {
+          building = buildHeldCopy(heldCopy);
+        } catch (failure: unknown) {
+          sayCopyFailed(failure);
+          return;
+        }
         if (!building.isBuilt) {
-          event.preventDefault();
           writeOnceBuilt(
             (onText) => building.build.finish(ownerWindow, isCurrent, onText),
             isCurrent,
@@ -425,7 +416,6 @@ export function useConversationCopy(
           return;
         }
         if (building.content !== undefined) {
-          event.preventDefault();
           copyReadyContent(bridge, ownerWindow, building.content).catch((failure: unknown) => {
             sayCopyFailed(failure);
           });
@@ -510,6 +500,3 @@ export function useConversationCopy(
 type TextWriteOutcome =
   | { readonly outcome: "written" | "replaced" }
   | { readonly outcome: "failed"; readonly failure: unknown };
-
-/** Every spacer a window draws in place of items a copy reads from their source. */
-const SPACER_SELECTOR = `[${MARKDOWN_TABLE_KEY_ATTRIBUTE}], [${UNDRAWN_TEXT_SOURCE_ATTRIBUTE}]`;

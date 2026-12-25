@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { markdownWorker } from "#renderer/components/Markdown/worker/connection.js";
 import {
+  DIFF_FLOW_STEP_ATTRIBUTE,
   DrawnWindowSources,
   DrawnWindowSourcesContext,
   UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
@@ -22,7 +23,6 @@ import {
   filePatch,
   type DrawnDiffCard,
 } from "#renderer/features/repos/diff/components/InlineDiffCard.test-support.js";
-import { DIFF_FLOW_STEP_ATTRIBUTE } from "#renderer/features/repos/diff/rows/flow.js";
 import { readSelectedPart } from "#renderer/features/transcript/copy/conversation-selection.js";
 import {
   SuiteWindowViewportProvider,

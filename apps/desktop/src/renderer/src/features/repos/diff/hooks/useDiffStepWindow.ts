@@ -1,12 +1,13 @@
 import { useLayoutEffect, useState } from "react";
 
 import { type TranscriptBodyViewport } from "#renderer/components/TranscriptBodyViewport/context.js";
+import { DIFF_FLOW_STEP_ATTRIBUTE } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import {
   useMeasuredItemWindow,
   type MeasuredItemWindowView,
 } from "#renderer/components/TranscriptBodyViewport/hooks/useMeasuredItemWindow.js";
 import { DIFF_FLOW_STEP_ROWS } from "../measures.js";
-import { DIFF_FLOW_STEP_ATTRIBUTE, type DiffFlowRows } from "../rows/flow.js";
+import type { DiffFlowRows } from "../rows/flow.js";
 import { diffFlowRowsText } from "../rows/row-text.js";
 import { DiffStepWindowLayout } from "../rows/step-window.js";
 

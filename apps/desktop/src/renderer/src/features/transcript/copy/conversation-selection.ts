@@ -25,16 +25,27 @@ import {
   type DrawnPartCopy,
   type MarkdownWorkerConnection,
 } from "#renderer/components/Markdown/worker/connection.js";
+import {
+  DIFF_FLOW_FILE_ATTRIBUTE,
+  DIFF_FLOW_STEP_ATTRIBUTE,
+  type DrawnWindowSource,
+  UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
+} from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import type { PiecedText } from "#renderer/lib/text/pieces.js";
-import { resolveRowTextPosition } from "../viewport/selection/preservation.js";
+import {
+  resolveRowTextPosition,
+  rowTextPositionOf,
+  type RowTextPosition,
+} from "../viewport/selection/preservation.js";
 import { type RowSelection } from "../viewport/selection/record.js";
-import { type DrawnWindowSource } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { withUndrawnItems, withUndrawnItemsText } from "./undrawn-items.js";
 
 /** One row's share of a copy: its text, and the flavor it copies as. */
 export interface SelectedPart {
   readonly flavor: CopyFlavor;
   readonly text: string;
+  /** Whitespace inside selected code is part of the text, including a selection of indentation. */
+  readonly preformatted?: true;
   /**
    * A long text the copy read in pieces, which `text` joins: work on the page reads it a piece at
    * a time, never `text` whole.
@@ -98,29 +109,28 @@ export function readSelectedPart(
   // A selection holding only the row's author line or controls clamps to nothing in its body.
   const part = clampedTo(range, body ?? row);
   const flavor = body?.getAttribute(COPY_FLAVOR_ATTRIBUTE) === "markdown" ? "markdown" : "text";
-  const reading = withUndrawnItems(
-    fromDom(selectedContentOf(part, flavor, readBodyText)),
-    flavor,
-    drawnSourceOf,
-  );
+  const content = selectedContentOf(part, flavor, readBodyText);
+  const preformatted = flavor === "text" && content.querySelector("pre") !== null;
+  const reading = withUndrawnItems(fromDom(content), flavor, drawnSourceOf);
   const drawnText = makeDrawnText(reading.tree, flavor, reading.tables, markdownWorker);
   if (reading.textRuns.length > 0) {
     const text =
       drawnText instanceof Promise ? drawnText.then((made) => made.text) : drawnText.text;
     return withUndrawnItemsText(text, reading.textRuns, viewOf(row)).then((withItems) =>
-      partOf(flavor, { text: withItems }),
+      partOf(flavor, { text: withItems }, preformatted),
     );
   }
   return drawnText instanceof Promise
-    ? drawnText.then((made) => partOf(flavor, made))
-    : partOf(flavor, drawnText);
+    ? drawnText.then((made) => partOf(flavor, made, preformatted))
+    : partOf(flavor, drawnText, preformatted);
 }
 
 /**
  * One row's part of a selection across the conversation's rows: an end row's selected part as it
  * was drawn, as `readSelectedPart` reads it, any other row's whole text, `undefined` for a row with
  * none. An end that lies outside the scroller takes its row whole, and so does an end row with no
- * drawing kept or a message row whose part reaches its large body.
+ * drawing kept or a message row whose part reaches its large body. A selected diff must still
+ * resolve to its original file and step, or the copy fails instead of taking the whole row.
  */
 export function readRowPart(
   span: RowSpanSelection,
@@ -131,17 +141,16 @@ export function readRowPart(
   const endAt = end.at === "row" && rowKey === end.rowKey ? end.position : undefined;
   const rowElement =
     startAt === undefined && endAt === undefined ? undefined : span.endRowElement(rowKey);
+  const startPosition = selectedPosition(rowElement, startAt);
+  const endPosition = selectedPosition(rowElement, endAt);
   if (rowElement === undefined) {
     return span.rowText(rowKey);
   }
   const range = rowElement.ownerDocument.createRange();
   range.selectNodeContents(rowElement);
-  const startPosition =
-    startAt === undefined ? undefined : resolveRowTextPosition(rowElement, startAt);
   if (startPosition !== undefined) {
     range.setStart(startPosition.textNode, startPosition.offsetInNode);
   }
-  const endPosition = endAt === undefined ? undefined : resolveRowTextPosition(rowElement, endAt);
   if (endPosition !== undefined) {
     range.setEnd(endPosition.textNode, endPosition.offsetInNode);
   }
@@ -163,6 +172,26 @@ export function readRowPart(
     span.markdownWorker,
     span.drawnSourceOf,
   );
+}
+
+/** A resize can fold a selected file or shorten a step while its conversation row stays drawn. */
+function selectedPosition(
+  row: Element | undefined,
+  position: RowTextPosition | undefined,
+): ReturnType<typeof resolveRowTextPosition> {
+  if (!position) return undefined;
+  const resolved = row && resolveRowTextPosition(row, position);
+  if (position.path.some(({ attribute }) => attribute === DIFF_FLOW_FILE_ATTRIBUTE)) {
+    if (
+      !row ||
+      !resolved ||
+      rowTextPositionOf(row, resolved.textNode, resolved.offsetInNode)?.characterOffset !==
+        position.characterOffset
+    ) {
+      throw new Error("The selected part of the diff is no longer available.");
+    }
+  }
+  return resolved;
 }
 
 /**
@@ -231,6 +260,37 @@ function withinItsPreformattedBox(
   commonAncestor: Node,
 ): DocumentFragment {
   const ancestor = isElement(commonAncestor) ? commonAncestor : commonAncestor.parentElement;
+  if (ancestor?.closest("[data-copy-excluded]")) {
+    return content.ownerDocument.createDocumentFragment();
+  }
+  // A partial selection inside one step loses its wrapper in cloneContents.
+  const stepSelector = `[${DIFF_FLOW_STEP_ATTRIBUTE}]`;
+  if (ancestor?.closest(stepSelector)) {
+    const wrapped = content.ownerDocument.createDocumentFragment();
+    const block = content.ownerDocument.createElement("pre");
+    block.textContent = diffStepText(content);
+    wrapped.append(block);
+    return wrapped;
+  }
+  // Keep a file's steps and spacers in one box. Adjacent blocks would collapse a
+  // selected empty line, including the break at the start or end of a step.
+  for (const step of content.querySelectorAll(stepSelector)) {
+    const parent = step.parentNode;
+    if (!parent) continue;
+    const block = content.ownerDocument.createElement("pre");
+    for (const item of Array.from(parent.children)) {
+      const spacer = item.hasAttribute(UNDRAWN_TEXT_SOURCE_ATTRIBUTE);
+      if (!spacer && !item.hasAttribute(DIFF_FLOW_STEP_ATTRIBUTE)) continue;
+      if (block.parentNode) block.append("\n");
+      else item.before(block);
+      if (spacer) {
+        block.append(item);
+      } else {
+        block.append(diffStepText(item));
+        item.remove();
+      }
+    }
+  }
   const box = ancestor?.closest("pre") ?? null;
   if (box === null) {
     return content;
@@ -240,6 +300,14 @@ function withinItsPreformattedBox(
   const wrapped = box.ownerDocument.createDocumentFragment();
   wrapped.append(boxCopy);
   return wrapped;
+}
+
+/** A flow cell is one line, including an empty line or a separate ending notice. */
+function diffStepText(step: Element | DocumentFragment): string {
+  const cells = step.querySelectorAll('[role="cell"]');
+  return cells.length === 0
+    ? (step.textContent ?? "")
+    : Array.from(cells, (cell) => cell.textContent).join("\n");
 }
 
 /**
@@ -332,11 +400,12 @@ function formulaSourceOf(formula: Element): string {
 }
 
 /** The part `made` makes in `flavor`, its pieces kept when it has more than one. */
-function partOf(flavor: CopyFlavor, made: DrawnPartCopy): SelectedPart {
+function partOf(flavor: CopyFlavor, made: DrawnPartCopy, preformatted: boolean): SelectedPart {
   const { text, pieces } = made.text;
   return {
     flavor,
     text,
+    ...(preformatted ? { preformatted: true } : {}),
     ...(pieces.length > 1 ? { pieces } : {}),
     ...(made.html === undefined ? {} : { html: made.html }),
   };

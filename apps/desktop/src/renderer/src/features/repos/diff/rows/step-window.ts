@@ -5,14 +5,18 @@
 // of undrawn steps, a row's height a row until each step is measured, drawn or off screen in a
 // slice of its own.
 
+import { getWindow } from "@floating-ui/utils/dom";
+
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { type TranscriptBodyViewport } from "#renderer/components/TranscriptBodyViewport/context.js";
+import { DIFF_FLOW_STEP_ATTRIBUTE } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { MeasuredItemWindow } from "#renderer/components/TranscriptBodyViewport/measured-item-window.js";
 import { offsetInRowPx } from "#renderer/components/TranscriptBodyViewport/scroller-window.js";
-import { observeElementResize } from "#renderer/lib/element-resize.js";
+import { watchElementsResize } from "#renderer/lib/element-resize.js";
 import { inheritedTextStyleOf } from "#renderer/lib/off-screen-measurement.js";
+import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
 import { DIFF_FLOW_STEP_ROWS } from "../measures.js";
-import { DIFF_FLOW_STEP_ATTRIBUTE, type DiffFlowRows } from "./flow.js";
+import type { DiffFlowRows } from "./flow.js";
 
 /** One block's step window layout: its measured window, and the type its rows are read at. */
 export class DiffStepWindowLayout {
@@ -21,7 +25,7 @@ export class DiffStepWindowLayout {
   #stopObservingRows: Unsubscribe | undefined;
   /** The rows' width, row height and type, read from their resize observations. */
   #type: DiffRowsType | undefined;
-  /** How far the rows' top sits below their conversation row's, read each time they resize. */
+  /** How far the rows' top sits below their conversation row's. */
   #offsetInRowPx = 0;
 
   /** The window over the block's steps, laid out against the conversation scroller. */
@@ -104,9 +108,19 @@ export class DiffStepWindowLayout {
     this.#stopObservingRows = undefined;
     this.#rowsElement = element ?? undefined;
     if (element !== null) {
-      this.#stopObservingRows = observeElementResize(element, (entries) => {
-        this.#readRows(element, entries.at(-1));
+      // Opening an earlier file moves this block without changing its own dimensions.
+      const row = element.closest(`[${WINDOWED_ROW_INDEX_ATTRIBUTE}]`);
+      const watch = watchElementsResize(getWindow(element), (entries) => {
+        if (element === this.#rowsElement) {
+          this.#readRows(
+            element,
+            entries.find((entry) => entry.target === element),
+          );
+        }
       });
+      watch.observe(element);
+      if (row) watch.observe(row);
+      this.#stopObservingRows = () => watch.disconnect();
     }
   }
 
@@ -117,9 +131,11 @@ export class DiffStepWindowLayout {
    */
   #readRows(element: HTMLElement, entry: ResizeObserverEntry | undefined): void {
     const offsetInRow = offsetInRowPx(element);
-    const type = readRowsType(element, entry?.contentBoxSize[0]?.inlineSize ?? 0);
     const previousType = this.#type;
-    const isNewType = !isSameRowsType(type, previousType);
+    const type = entry
+      ? readRowsType(element, entry.contentBoxSize[0]?.inlineSize ?? entry.contentRect.width)
+      : previousType;
+    const isNewType = type !== undefined && !isSameRowsType(type, previousType);
     if (isNewType) {
       this.#type = type;
       this.window.retype(previousType !== undefined);

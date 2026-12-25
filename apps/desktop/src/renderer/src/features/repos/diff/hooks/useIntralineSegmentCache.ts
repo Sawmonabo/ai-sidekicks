@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo } from "react";
+import { useContext, useMemo } from "react";
 
 import { type DiffModel } from "../model.js";
 import { IntralineSegmentCache } from "../intraline/segment-cache.js";
@@ -15,15 +15,5 @@ export function useIntralineSegmentCache(model: DiffModel): IntralineSegmentCach
   if (alignmentWorker === undefined) {
     throw new Error("A diff is drawn outside an AlignmentWorkerProvider, so it has no worker.");
   }
-  const cache = useMemo(
-    () => new IntralineSegmentCache(model, alignmentWorker),
-    [model, alignmentWorker],
-  );
-  useEffect(
-    () => () => {
-      cache.dispose();
-    },
-    [cache],
-  );
-  return cache;
+  return useMemo(() => new IntralineSegmentCache(model, alignmentWorker), [model, alignmentWorker]);
 }

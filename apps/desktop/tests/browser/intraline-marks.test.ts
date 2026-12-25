@@ -32,11 +32,11 @@ describe("browser — the word marks of a long replaced pair", () => {
     );
     const row = bodyRow(0);
     const firstLanding = cache.landingFor(row);
-    // The first read starts the worker and draws the whole line meanwhile.
+    // A first render draws the whole line. Its committed subscription starts the worker.
     expect(cache.readingFor(row, 0).segments).toStrictEqual([
       { text: previousText, changed: false },
     ]);
-    await nextChange(cache);
+    await nextChange(cache, row);
     expect(cache.landingFor(row)).not.toBe(firstLanding);
 
     expect(changedWords(cache, 0)).toStrictEqual(["v7", "v220", "v441"]);
@@ -65,7 +65,7 @@ describe("browser — the word marks of a long replaced pair", () => {
         new AlignmentWorker(),
       );
       cache.readingFor(bodyRow(0), 0);
-      await nextChange(cache);
+      await nextChange(cache, bodyRow(0));
 
       // The long pair keeps its whole-line wash; the short pair beside it is still marked.
       expect(cache.readingFor(bodyRow(0), 0).segments).toStrictEqual([
@@ -129,13 +129,13 @@ function changedWords(cache: IntralineSegmentCache, lineIndex: number): string[]
     .map((segment) => segment.text);
 }
 
-/** The cache's next change, or a failure once the worker has had its time. */
-async function nextChange(cache: IntralineSegmentCache): Promise<void> {
+/** The row's next change, or a failure once the worker has had its time. */
+async function nextChange(cache: IntralineSegmentCache, row: DiffLineRow): Promise<void> {
   let unsubscribe = (): void => undefined;
   try {
     await Promise.race([
       new Promise<void>((resolve) => {
-        unsubscribe = cache.subscribe(resolve);
+        unsubscribe = cache.subscribe(row, resolve);
       }),
       new Promise((_, reject) => {
         setTimeout(() => {

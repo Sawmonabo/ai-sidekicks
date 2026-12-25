@@ -116,7 +116,7 @@ function InlineDiffBlocks(props: {
         />
       ))}
       {foldedFileCount === 0 ? null : (
-        <div className="meridian-diff-card__fold">
+        <div className="meridian-diff-card__fold" data-copy-excluded="">
           <span>{`${formatCount(foldedFileCount)} more ${foldedFileCount === 1 ? "file" : "files"} changed`}</span>
           <span aria-hidden="true">·</span>
           <span>{`${formatCount(diff.files.length)} total`}</span>
