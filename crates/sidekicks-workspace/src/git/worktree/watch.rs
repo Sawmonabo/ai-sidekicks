@@ -225,8 +225,8 @@ pub enum FolderStartError {
 // How a folder's start ended, shared by every hold and subscriber that waits on it.
 type StartOutcome = Result<(), Arc<FolderStartError>>;
 
-/// One watch per working folder, its subscribers, and the branch write-back; `W` is the system's
-/// file watch, which a test swaps for one it feeds.
+/// One watch per working folder and mount, its subscribers, and the branch write-back.
+/// Tests substitute a file watch for the system watcher `W`.
 pub struct WorkingFolderWatcher<W = RecommendedWatcher> {
     shared: Arc<WatcherShared>,
     backend: PhantomData<fn() -> W>,
@@ -248,7 +248,7 @@ struct WatcherShared {
 
 #[derive(Default)]
 struct WatcherState {
-    folders: HashMap<PathBuf, FolderEntry>,
+    folders: HashMap<PathBuf, WatchedRoot>,
     subscriptions: HashMap<u64, Subscription>,
     next_id: u64,
     // The watches every folder's tree watch holds together, counted against the machine's ceiling.
@@ -261,7 +261,14 @@ struct WatcherState {
     slow_ticks_ended: watch::Sender<u64>,
 }
 
-// One watched folder.
+// A detached mount can still be releasing a hold or completing a lookup as a new mount
+// takes the same path. Neither may displace the other one's watches or branch updates.
+#[derive(Default)]
+struct WatchedRoot {
+    mounts: HashMap<RepoMountId, FolderEntry>,
+}
+
+// One watched folder on one mount.
 struct FolderEntry {
     // Tells this folder from a later one at the same key.
     id: u64,
@@ -292,6 +299,7 @@ struct FolderSignals {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FolderKey {
     key: PathBuf,
+    repo_mount_id: RepoMountId,
     id: u64,
 }
 
@@ -305,6 +313,17 @@ pub struct WatchHold {
 pub struct WatchSubscription {
     shared: Weak<WatcherShared>,
     subscription_id: u64,
+}
+
+impl WatchHold {
+    /// A replacement mount at the same path needs its own watch and branch updates.
+    pub fn belongs_to(&self, mount: RepoMountId) -> bool {
+        self.folder.repo_mount_id == mount
+            && self
+                .shared
+                .upgrade()
+                .is_some_and(|shared| shared.lock_state().entry(&self.folder).is_some())
+    }
 }
 
 impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
@@ -356,8 +375,10 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         let key = folder_key(&self.shared.deps.git, place, folder)
             .await
             .map_err(WorkingFolderError::Folder)?;
-        if let Some(entry) = self.shared.lock_state().folders.get(&key) {
-            entry.signals.rearm.notify_one();
+        if let Some(root) = self.shared.lock_state().folders.get(&key) {
+            for entry in root.mounts.values() {
+                entry.signals.rearm.notify_one();
+            }
         }
         Ok(())
     }
@@ -369,6 +390,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         &self,
         place: Option<&Place>,
         folder: &Path,
+        repo_mount_id: RepoMountId,
     ) -> Result<Option<MovedTree>, WorkingFolderError> {
         let key = folder_key(&self.shared.deps.git, place, folder)
             .await
@@ -378,6 +400,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             .lock_state()
             .folders
             .get(&key)
+            .and_then(|root| root.mounts.get(&repo_mount_id))
             .and_then(|entry| entry.held.clone());
         let Some(held) = held else {
             return Ok(None);
@@ -437,7 +460,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 std::mem::take(&mut state.subscriptions),
             )
         };
-        for entry in folders.values() {
+        for entry in folders.values().flat_map(|root| root.mounts.values()) {
             entry.signals.close.cancel();
         }
         // Dropped outside the lock, since a listener may hold anything.
@@ -456,12 +479,22 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         if state.is_stopped {
             return Err(WorkingFolderError::Stopped);
         }
-        if let Some(entry) = state.folders.get_mut(&key) {
+        let repo_mount_id = target.repo_mount_id;
+        if let Some(entry) = state
+            .folders
+            .get_mut(&key)
+            .and_then(|root| root.mounts.get_mut(&repo_mount_id))
+        {
             if target.vcs_type == VcsType::Git {
                 entry.signals.git_added.notify_one();
             }
             entry.hold_count += 1;
-            return Ok((FolderKey { key, id: entry.id }, entry.started.clone()));
+            let folder = FolderKey {
+                key,
+                repo_mount_id,
+                id: entry.id,
+            };
+            return Ok((folder, entry.started.clone()));
         }
         let id = state.take_id();
         let (started_sender, started) = watch::channel(None);
@@ -471,8 +504,8 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             rearm: Notify::new(),
             close: CancellationToken::new(),
         });
-        state.folders.insert(
-            key.clone(),
+        state.folders.entry(key.clone()).or_default().mounts.insert(
+            repo_mount_id,
             FolderEntry {
                 id,
                 hold_count: 1,
@@ -485,7 +518,11 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 feeds: tests::FolderFeeds::default(),
             },
         );
-        let folder = FolderKey { key, id };
+        let folder = FolderKey {
+            key,
+            repo_mount_id,
+            id,
+        };
         self.shared.tasks.spawn(folder::run_folder::<W>(
             Arc::clone(&self.shared),
             folder.clone(),
@@ -547,22 +584,38 @@ impl WatcherShared {
     // Lets one hold on `folder` go; the last closes the folder and gives its watches back.
     fn release(&self, folder: &FolderKey) {
         let mut state = self.lock_state();
-        let Some(entry) = state.folders.get_mut(&folder.key) else {
+        let Some(entry) = state.entry_mut(folder) else {
             return;
         };
-        if entry.id != folder.id {
-            return;
-        }
         entry.hold_count -= 1;
         if entry.hold_count > 0 {
             return;
         }
-        if let Some(entry) = state.folders.remove(&folder.key) {
-            state.held_watches -= entry.tree_watch_count;
-            entry.signals.close.cancel();
-            // Sent under the lock, so no change the folder's task sends can follow it.
-            self.send_folder_change(&folder.key, FolderWatchChangeKind::Unwatched);
+        let root = state
+            .folders
+            .get_mut(&folder.key)
+            .expect("the hold has a root");
+        let entry = root
+            .mounts
+            .remove(&folder.repo_mount_id)
+            .expect("the hold has a mount");
+        entry.signals.close.cancel();
+        if root.mounts.is_empty() {
+            state.folders.remove(&folder.key);
         }
+        state.held_watches -= entry.tree_watch_count;
+        self.publish_root(&state, &folder.key);
+    }
+
+    // Path-only readers retain a live watch until the last started mount releases or parks it.
+    fn publish_root(&self, state: &WatcherState, key: &Path) {
+        let mode = state.folders.get(key).and_then(WatchedRoot::mode);
+        self.send_folder_change(
+            key,
+            mode.map_or(FolderWatchChangeKind::Unwatched, |mode| {
+                FolderWatchChangeKind::Changed { mode }
+            }),
+        );
     }
 
     // A receiver and every started folder's mode, read under the state's lock, which every folder
@@ -573,7 +626,7 @@ impl WatcherShared {
         let modes = state
             .folders
             .iter()
-            .filter_map(|(key, entry)| entry.mode.map(|mode| (key.clone(), mode)))
+            .filter_map(|(key, root)| root.mode().map(|mode| (key.clone(), mode)))
             .collect();
         FolderChangeFeed { modes, changes }
     }
@@ -599,9 +652,39 @@ impl WatcherShared {
 }
 
 impl WatcherState {
+    fn entry(&self, folder: &FolderKey) -> Option<&FolderEntry> {
+        self.folders
+            .get(&folder.key)?
+            .mounts
+            .get(&folder.repo_mount_id)
+            .filter(|entry| entry.id == folder.id)
+    }
+
+    fn entry_mut(&mut self, folder: &FolderKey) -> Option<&mut FolderEntry> {
+        self.folders
+            .get_mut(&folder.key)?
+            .mounts
+            .get_mut(&folder.repo_mount_id)
+            .filter(|entry| entry.id == folder.id)
+    }
+
     fn take_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+}
+
+impl WatchedRoot {
+    // A path-only listing may be kept only when every running watch is immediate.
+    fn mode(&self) -> Option<WorkingTreeChangeMode> {
+        let mut result = None;
+        for mode in self.mounts.values().filter_map(|entry| entry.mode) {
+            if mode == WorkingTreeChangeMode::SlowTick {
+                return Some(mode);
+            }
+            result = Some(mode);
+        }
+        result
     }
 }
 

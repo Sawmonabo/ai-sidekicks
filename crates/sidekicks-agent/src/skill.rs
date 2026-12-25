@@ -2,6 +2,7 @@
 //! database records and refreshed lists, including changes made by another window.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -224,7 +225,10 @@ impl SkillLibrary {
                             Vec::new()
                         }
                         RegistryNotice::Failed(error) => {
-                            tracing::error!(%error,"The skill folder watch stopped");
+                            tracing::error!(
+                                error = &error as &(dyn Error + 'static),
+                                "The skill folder watch stopped"
+                            );
                             continue;
                         }
                     },
@@ -243,7 +247,10 @@ impl SkillLibrary {
                         Ok(current) if homes == current => continue,
                         Ok(current) => current,
                         Err(error) => {
-                            tracing::error!(%error, "Cannot find the selected provider accounts");
+                            tracing::error!(
+                                error = &error as &(dyn Error + 'static),
+                                "Cannot find the selected provider accounts"
+                            );
                             continue;
                         }
                     };
@@ -254,14 +261,20 @@ impl SkillLibrary {
                             home_changes = changes;
                         }
                         Err(error) => {
-                            tracing::error!(%error,"Cannot watch skill settings for the selected account");
+                            tracing::error!(
+                                error = &error as &(dyn Error + 'static),
+                                "Cannot watch skill settings for the selected account"
+                            );
                         }
                     }
                 }
                 if projects_changed
                     && let Err(error) = library.hold_projects(&folders, &mut holds).await
                 {
-                    tracing::error!(%error, "Could not follow new project skill folders");
+                    tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        "Could not follow new project skill folders"
+                    );
                 }
                 if projects_changed || accounts_changed {
                     let places = running.borrow().clone();
@@ -275,7 +288,10 @@ impl SkillLibrary {
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            tracing::warn!(%error,"Cannot read the distribution's plugin settings")
+                            tracing::warn!(
+                                error = &error as &(dyn Error + 'static),
+                                "Cannot read the distribution's plugin settings"
+                            )
                         }
                     }
                 }
@@ -314,7 +330,10 @@ impl SkillLibrary {
                     .reload(&mut roots, distribution.as_ref(), refresh)
                     .await
                 {
-                    tracing::error!(%error, "Could not refresh the skill library");
+                    tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        "Could not refresh the skill library"
+                    );
                 } else if (plugins_changed || memory_changed)
                     && Arc::ptr_eq(&before, &library.list())
                 {
@@ -361,7 +380,11 @@ impl SkillLibrary {
             match watch.register(roots.clone()).await {
                 Ok(changes) => break changes,
                 Err(RegistryWatchError::Root { root, failure }) if roots.len() > 1 => {
-                    tracing::error!(%failure, path=%root.display(), "Cannot watch this registry root");
+                    tracing::error!(
+                        error = &failure as &(dyn Error + 'static),
+                        path = %root.display(),
+                        "Cannot watch this registry root"
+                    );
                     roots.retain(|entry| entry.path != root);
                 }
                 Err(error) => return Err(internal(error)),
@@ -429,7 +452,11 @@ impl SkillLibrary {
         let mut failure = None;
         for place in std::iter::once(None).chain(guests.iter().map(|(place, _)| Some(place))) {
             if let Err(error) = self.reload(&mut roots, place, refresh()).await {
-                tracing::error!(%error, ?place, "Could not refresh every registry source");
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    ?place,
+                    "Could not refresh every registry source"
+                );
                 failure.get_or_insert(error);
             }
         }
@@ -470,10 +497,10 @@ impl SkillLibrary {
         holds: &mut HashMap<PathBuf, WatchHold>,
     ) -> Result<(), HandlerError> {
         let projects = self.attached(None).await?;
-        holds.retain(|path, _| {
-            projects
-                .iter()
-                .any(|project| project.canonical_root == *path)
+        holds.retain(|path, hold| {
+            projects.iter().any(|project| {
+                project.canonical_root == *path && hold.belongs_to(project.repo_mount_id)
+            })
         });
         for project in projects {
             let folder = project.canonical_root;
@@ -491,7 +518,11 @@ impl SkillLibrary {
                     holds.insert(folder, hold);
                 }
                 Err(error) => {
-                    tracing::warn!(%error,path=%folder.display(),"Cannot watch this project's skills");
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        path = %folder.display(),
+                        "Cannot watch this project's skills"
+                    );
                 }
             }
         }

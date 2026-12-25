@@ -25,8 +25,9 @@ pub async fn canonical_folder_path(folder: &Path) -> io::Result<PathBuf> {
         .collect())
 }
 
-/// The key of an already resolved folder in a background listing. An idle distribution stays idle.
-pub(crate) async fn listed_folder_key(
+/// Computes the key of a resolved folder without starting an idle distribution.
+/// Fails when the owning filesystem cannot resolve it.
+pub async fn listed_folder_key(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,

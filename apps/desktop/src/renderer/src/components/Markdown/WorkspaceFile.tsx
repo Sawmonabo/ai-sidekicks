@@ -1,14 +1,19 @@
-import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
+import { createContext, useContext, useLayoutEffect, useRef } from "react";
 import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
+import { paintWhenUnselected } from "./highlight/selection.js";
 import { useWorkspaceOpen } from "./hooks/useWorkspaceOpen.js";
 
 /** An already resolved Markdown link stays tied to the checkout that supplied it. */
-export type CheckedFile = TranscriptFile & { readonly checkout: ReviewCheckout };
+export type CheckedFile = TranscriptFile & {
+  readonly candidate: string;
+  readonly checkout: ReviewCheckout;
+};
 
 /** The session checks only names visible in the conversation. */
 export interface WorkspaceFileLinks {
@@ -28,35 +33,58 @@ export const WorkspaceFiles: React.Context<WorkspaceFileLinks | undefined> = cre
 >(undefined);
 
 /** Keep the label verbatim while the workspace answers or if the candidate is not a file. */
-export function WorkspaceFile(props: {
-  readonly path: string;
-  readonly isNamed?: boolean;
-  readonly children: React.ReactNode;
-}): React.JSX.Element {
+export function WorkspaceFile(props: WorkspaceFileProps): React.JSX.Element {
   const links = useContext(WorkspaceFiles);
   const path = props.path;
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      if (!links?.open || !path || path.includes("\0") || [...path].length > FILE_PATH_MAX_LEN) {
-        return () => undefined;
-      }
-      return links.subscribe(path, listener);
-    },
-    [links, path],
-  );
-  const read = (): CheckedFile | undefined => links?.file(path);
-  const file = useSyncExternalStore(subscribe, read, read);
-  if (!links?.open || !file) return <>{props.children}</>;
-  return <FileLink {...props} file={file} open={links.open} />;
+  if (!links?.open || !path || path.includes("\0") || [...path].length > FILE_PATH_MAX_LEN) {
+    return <>{props.children}</>;
+  }
+  return <CandidateLink {...props} links={links} open={links.open} />;
 }
 
-function FileLink(props: {
+interface WorkspaceFileProps {
   readonly path: string;
   readonly isNamed?: boolean;
   readonly children: React.ReactNode;
-  readonly file: CheckedFile;
+}
+
+function CandidateLink({
+  links,
+  open,
+  ...props
+}: WorkspaceFileProps & {
+  readonly links: WorkspaceFileLinks;
   readonly open: NonNullable<WorkspaceFileLinks["open"]>;
 }): React.JSX.Element {
+  const label = useRef<HTMLSpanElement>(null);
+  const path = props.path;
+  const { value: file, publish } = useSubjectScopedState(links, path, () => links.file(path));
+  useLayoutEffect(() => {
+    let cancel: (() => void) | undefined;
+    const refresh = (): void => {
+      cancel?.();
+      cancel = paintWhenUnselected(label.current, () => publish(links.file(path)));
+    };
+    const detach = links.subscribe(path, refresh);
+    refresh();
+    return () => {
+      cancel?.();
+      detach();
+    };
+  }, [links, path, publish]);
+  return (
+    <span ref={label}>
+      {file ? <FileLink {...props} file={file} open={open} /> : props.children}
+    </span>
+  );
+}
+
+function FileLink(
+  props: WorkspaceFileProps & {
+    readonly file: CheckedFile;
+    readonly open: NonNullable<WorkspaceFileLinks["open"]>;
+  },
+): React.JSX.Element {
   const { file, path } = props;
   const { run, refusal } = useWorkspaceOpen(file, path);
   const action = `Open ${path}`;

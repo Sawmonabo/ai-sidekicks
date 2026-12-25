@@ -6,12 +6,12 @@
 //!
 //! - The follower runs on the log's commit hook, so it only marks the session due and starts its
 //!   sync; a session is due at most once, and its syncs run one at a time.
-//! - A sync that fails is logged and the session keeps what it held; its next syncing event tries
-//!   again.
+//! - A failed hold leaves the previous hold in place. Subscriptions follow independently.
+//!   Either failure retries on the shared schedule until it succeeds or exhausts the waits.
 //! - The shared managed write watch already follows chats on the host and in running
 //!   distributions. Saved versions need no separate project watch.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
@@ -27,9 +27,9 @@ use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_std::file::real_location::resolve_real_path;
-use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -37,7 +37,7 @@ use sidekicks_store::database::schema::session_directory::read_session_state;
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
-use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
+use sidekicks_workspace::folder::canonical_path::listed_folder_key;
 use sidekicks_workspace::git::diff::working::PlainCapture;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::fetch::{BackgroundFetch, FetchHold, FetchedRepository};
@@ -48,6 +48,7 @@ use sidekicks_workspace::working_folder::{
     SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
 };
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -89,10 +90,8 @@ pub struct LiveSessionFoldersDeps<W = RecommendedWatcher> {
 pub struct LiveSessionFolders<W = RecommendedWatcher> {
     deps: LiveSessionFoldersDeps<W>,
     held_by_session: Mutex<HashMap<SessionId, HeldFolder>>,
-    // The sessions whose sync is started and has not yet read, each at most once.
-    due: Mutex<HashSet<SessionId>>,
-    // Each session's syncs run one at a time, so two never hold its folder at once.
-    sync_turns: KeyedLock<SessionId>,
+    // Each in-flight sync receives its own session's later commits, including during a wait.
+    due: Mutex<HashMap<SessionId, watch::Sender<()>>>,
     syncs: TaskTracker,
     attachment: Mutex<Option<FollowerAttachment>>,
     stopping: CancellationToken,
@@ -102,10 +101,11 @@ pub struct LiveSessionFolders<W = RecommendedWatcher> {
 
 // What a live session holds on its folder.
 struct HeldFolder {
-    plain_mount: Option<RepoMountId>,
+    repo_mount_id: RepoMountId,
+    vcs_type: VcsType,
     // The folder's key, as two holds of one folder compare.
     folder: PathBuf,
-    _watch: WatchHold,
+    watch: WatchHold,
     _fetch: Option<FetchHold>,
 }
 
@@ -142,8 +142,7 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         Self {
             deps,
             held_by_session: Mutex::new(HashMap::new()),
-            due: Mutex::new(HashSet::new()),
-            sync_turns: KeyedLock::new(),
+            due: Mutex::new(HashMap::new()),
             syncs: TaskTracker::new(),
             attachment: Mutex::new(None),
             stopping: CancellationToken::new(),
@@ -188,7 +187,8 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
     pub fn git_added(self: &Arc<Self>, mount_id: Option<RepoMountId>) {
         let runtime = Handle::current();
         for (&session, held) in self.lock_held().iter() {
-            if held.plain_mount.is_some() && (mount_id.is_none() || held.plain_mount == mount_id) {
+            if held.vcs_type == VcsType::None && mount_id.is_none_or(|id| held.repo_mount_id == id)
+            {
                 self.start_sync(session, &runtime);
             }
         }
@@ -205,30 +205,59 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         drop(held);
     }
 
-    // Starts `session_id`'s sync, unless one is started and has not read yet.
+    // A newer commit wakes this session immediately, even during a retry wait.
     fn start_sync(self: &Arc<Self>, session_id: SessionId, runtime: &Handle) {
-        if self.stopping.is_cancelled() || !self.lock_due().insert(session_id) {
+        let mut due = self.lock_due();
+        if self.stopping.is_cancelled() {
             return;
         }
+        if let Some(current) = due.get(&session_id) {
+            current.send_replace(());
+            return;
+        }
+        let (send, changes) = watch::channel(());
+        due.insert(session_id, send);
         let folders = Arc::clone(self);
-        self.syncs
-            .spawn_on(async move { folders.sync(session_id).await }, runtime);
+        self.syncs.spawn_on(
+            async move { folders.sync(session_id, changes).await },
+            runtime,
+        );
     }
 
-    // Holds what `session_id` works in now, after the syncs before it; a failure is logged and
-    // the session keeps what it held.
-    async fn sync(&self, session_id: SessionId) {
-        let _turn = self.sync_turns.acquire(session_id).await;
-        // An event from here on starts another sync, which reads after this one.
-        self.lock_due().remove(&session_id);
-        if !self.stopping.is_cancelled()
-            && let Err(error) = self.sync_now(&session_id).await
-        {
-            tracing::warn!(
-                session_id = %session_id,
-                error = &error as &(dyn Error + 'static),
-                "holding the working folder of a session failed; its next change tries again"
-            );
+    // A session has a single reader. Retire it under the same lock that records a new commit.
+    async fn sync(&self, session_id: SessionId, mut changes: watch::Receiver<()>) {
+        let mut waits = RETRY_WAITS.into_iter();
+        loop {
+            changes.borrow_and_update();
+            if !self.stopping.is_cancelled()
+                && let Err(error) = self.sync_now(&session_id).await
+            {
+                let wait = waits.next();
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    retrying = wait.is_some(),
+                    "following the working folder of a session failed"
+                );
+                if let Some(delay) = wait {
+                    tokio::select! {
+                        biased;
+                        () = self.stopping.cancelled() => {}
+                        _ = changes.changed() => {
+                            waits = RETRY_WAITS.into_iter();
+                            continue;
+                        }
+                        () = tokio::time::sleep(delay) => continue,
+                    }
+                }
+            }
+            let mut due = self.lock_due();
+            if !self.stopping.is_cancelled() && changes.has_changed().unwrap_or(false) {
+                waits = RETRY_WAITS.into_iter();
+                continue;
+            }
+            due.remove(&session_id);
+            break;
         }
         #[cfg(test)]
         self.synced.send_modify(|count| *count += 1);
@@ -242,25 +271,40 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
             .read(ReadLength::Short, move |connection| {
                 read_live_folder(connection, &session)
             })
-            .await?;
+            .await;
+        // Even if the new hold fails, readers must know their old checkout no longer applies.
+        let held = match live {
+            Ok(live) => self.update_hold(session_id, live).await,
+            Err(error) => Err(error),
+        };
+        let followed = self.deps.watcher.follow(session_id).await;
+        held?;
+        followed?;
+        Ok(())
+    }
+
+    async fn update_hold(
+        &self,
+        session_id: &SessionId,
+        live: Option<LiveFolder>,
+    ) -> Result<(), LiveFolderError> {
         let Some(live) = live.filter(|live| live.project.is_some()) else {
             let released = self.lock_held().remove(session_id);
             drop(released);
-            // Move open views to their managed watch or park them when a root is lost.
-            self.deps.watcher.follow(session_id).await?;
             return Ok(());
         };
-        let folder = canonical_folder_path(&live.target.folder)
-            .await
-            .map_err(LiveFolderError::Folder)?;
-        let plain_mount =
-            (live.target.vcs_type == VcsType::None).then_some(live.target.repo_mount_id);
-        if self
-            .lock_held()
-            .get(session_id)
-            .is_some_and(|held| held.folder == folder && held.plain_mount == plain_mount)
-        {
-            self.deps.watcher.follow(session_id).await?;
+        let folder = listed_folder_key(
+            &self.deps.git,
+            live.target.place.as_ref(),
+            &live.target.folder,
+        )
+        .await
+        .map_err(LiveFolderError::Folder)?;
+        if self.lock_held().get(session_id).is_some_and(|held| {
+            held.folder == folder
+                && held.watch.belongs_to(live.target.repo_mount_id)
+                && held.vcs_type == live.target.vcs_type
+        }) {
             return Ok(());
         }
         // The new folder is held before the old one goes, so what both share keeps running.
@@ -276,13 +320,13 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
             *session_id,
             HeldFolder {
                 folder,
-                plain_mount,
-                _watch: watch,
+                repo_mount_id: live.target.repo_mount_id,
+                vcs_type: live.target.vcs_type,
+                watch,
                 _fetch: fetch,
             },
         );
         drop(previous);
-        self.deps.watcher.follow(session_id).await?;
         Ok(())
     }
 
@@ -306,7 +350,7 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         lock(&self.held_by_session)
     }
 
-    fn lock_due(&self) -> MutexGuard<'_, HashSet<SessionId>> {
+    fn lock_due(&self) -> MutexGuard<'_, HashMap<SessionId, watch::Sender<()>>> {
         // The set holds no invariant a panicking holder could break.
         lock(&self.due)
     }

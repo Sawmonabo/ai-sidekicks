@@ -1,6 +1,6 @@
 import { selectionChanges } from "#renderer/lib/selection-change.js";
 
-/** Keep selected text nodes intact while late syntax colors and word marks become available. */
+/** Keep selected text nodes intact while late colors, word marks and file links arrive. */
 export function paintWhenUnselected(
   element: HTMLElement | null,
   paint: () => void,

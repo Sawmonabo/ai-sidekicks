@@ -5,6 +5,7 @@
 import { useCallback } from "react";
 
 import { type MarkdownTableOffer } from "#renderer/components/Markdown/table-offer.js";
+import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
 import { observeElementResize } from "#renderer/lib/element-resize.js";
 import { type TableMeasuringFrame } from "../markdown/table-window/measurement.js";
 import "./TableSampleFrame.css";
@@ -33,17 +34,19 @@ export function TableSampleFrame(props: TableSampleFrameProps): React.JSX.Elemen
   );
   return (
     <div className="meridian-table-sample-frame" aria-hidden="true" inert>
-      {offer.drawFrame({
-        tableRef: attachTable,
-        columns: undefined,
-        isShrunkToRoom: false,
-        rowCount: undefined,
-        headRow: frame.kind === "cell-type" ? null : offer.drawHeadRow({}),
-        bodyRows:
-          frame.kind === "cell-type"
-            ? offer.drawTypeSampleRows()
-            : frame.sampleRowIndexes.map((index) => offer.drawBodyRow(index, {})),
-      })}
+      <WorkspaceFiles value={undefined}>
+        {offer.drawFrame({
+          tableRef: attachTable,
+          columns: undefined,
+          isShrunkToRoom: false,
+          rowCount: undefined,
+          headRow: frame.kind === "cell-type" ? null : offer.drawHeadRow({}),
+          bodyRows:
+            frame.kind === "cell-type"
+              ? offer.drawTypeSampleRows()
+              : frame.sampleRowIndexes.map((index) => offer.drawBodyRow(index, {})),
+        })}
+      </WorkspaceFiles>
     </div>
   );
 }

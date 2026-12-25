@@ -187,7 +187,7 @@ pub(in crate::checkpoints) fn read_file_plan(
         .is_some_and(|mount| mount.vcs_type == VcsType::Git);
     let checkout_root = folder
         .repository
-        .map(|mount| mount.checkout_root.unwrap_or(mount.repository_root))
+        .map(|mount| mount.checkout().to_owned())
         .filter(|root| {
             folder
                 .working_folder

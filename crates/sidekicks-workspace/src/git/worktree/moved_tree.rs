@@ -248,7 +248,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         let follow_hold = self.follow_lock.acquire(gone.old_root.clone()).await;
         let held = match self
             .folder_watch
-            .locate_held_tree(gone.place.as_ref(), &gone.old_root)
+            .locate_held_tree(gone.place.as_ref(), &gone.old_root, gone.repo_mount_id)
             .await
         {
             Ok(held) => held,

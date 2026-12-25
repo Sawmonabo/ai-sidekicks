@@ -1,17 +1,14 @@
 import { createContext, useContext, useMemo } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
+import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import {
-  TRANSCRIPT_PATH_BATCH,
-  type TranscriptFile,
-} from "@ai-sidekicks/contracts/transcript/path";
-import {
-  type CheckedFile,
   WorkspaceFiles,
   type WorkspaceFileLinks,
 } from "#renderer/components/Markdown/WorkspaceFile.js";
-import { useReadScope } from "#renderer/hooks/useReadScope.js";
-import { isReadAbandoned, type ReadScope } from "#renderer/lib/reads/scope.js";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { useOpenArtifact } from "#renderer/services/artifacts/hooks/useOpenArtifact.js";
 import {
@@ -27,11 +24,14 @@ import {
 } from "#renderer/services/daemon/session/open-changes.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { FileCandidates } from "./file-candidates.js";
 
 /** One session's opener for attachments in sent and queued turns. */
 export const ConversationArtifacts: React.Context<ReturnType<typeof useOpenArtifact> | undefined> =
@@ -70,7 +70,8 @@ function SessionFiles({
   const canOpenPanes = useContext(ChildNavigationContext);
   const list = useContext(ChatArtifacts);
   const whenListed = list?.session === session ? list.whenListed : undefined;
-  const scope = useReadScope(session, shape);
+  const clock = useClock();
+  const ownerWindow = useOwnerWindow();
   const links = useMemo(
     () =>
       shape === undefined
@@ -83,9 +84,20 @@ function SessionFiles({
             isProject: shape === "project",
             canOpenPanes,
             whenListed,
-            scope,
+            clock,
+            ownerWindow,
           }),
-    [bridge, session, frameStore, openArtifact, shape, canOpenPanes, whenListed, scope],
+    [
+      bridge,
+      session,
+      frameStore,
+      openArtifact,
+      shape,
+      canOpenPanes,
+      whenListed,
+      clock,
+      ownerWindow,
+    ],
   );
   return (
     <ConversationArtifacts value={openArtifact}>
@@ -94,10 +106,9 @@ function SessionFiles({
   );
 }
 
-interface Candidate {
-  readonly listeners: Set<() => void>;
-  file?: CheckedFile;
-}
+// A conversion can reuse the session and path names, but it changes their source.
+const CHAT_FILES = new HeldValueKey<FileCandidates>();
+const PROJECT_FILES = new HeldValueKey<FileCandidates>();
 
 function conversationFiles({
   bridge,
@@ -107,7 +118,8 @@ function conversationFiles({
   isProject,
   canOpenPanes,
   whenListed,
-  scope,
+  clock,
+  ownerWindow,
 }: {
   readonly bridge: PlatformBridge;
   readonly session: SessionStore;
@@ -116,48 +128,14 @@ function conversationFiles({
   readonly isProject: boolean;
   readonly canOpenPanes: boolean;
   readonly whenListed: SessionArtifacts["whenListed"] | undefined;
-  readonly scope: ReadScope;
+  readonly clock: Clock;
+  readonly ownerWindow: Window;
 }): WorkspaceFileLinks {
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
-  const visible = new Map<string, Candidate>();
-  const pending = new Set<string>();
-  let reading = false;
-
-  function schedule(): void {
-    if (reading || pending.size === 0) return;
-    reading = true;
-    queueMicrotask(() => void resolve());
-  }
-
-  async function resolve(): Promise<void> {
-    // One in-flight batch per pane. A virtual row leaving the feed gives up its pending work.
-    const paths: string[] = [];
-    for (const path of pending) {
-      pending.delete(path);
-      paths.push(path);
-      if (paths.length === TRANSCRIPT_PATH_BATCH) break;
-    }
-    const [first, ...rest] = paths;
-    if (first !== undefined) {
-      const round = scope.openRound();
-      const reply = await callDaemon(
-        bridge,
-        "transcript.path.resolve",
-        { sessionId, paths: [first, ...rest] },
-        { signal: round.signal },
-      );
-      if (round.isCurrent && reply.status === "served") {
-        for (const { path, file } of reply.value.paths) {
-          const entry = visible.get(path);
-          if (!entry || !file || pending.has(path)) continue;
-          entry.file = { ...file, checkout: reply.value.checkout };
-          for (const listener of entry.listeners) listener();
-        }
-      }
-    }
-    reading = false;
-    schedule();
-  }
+  const files = session.heldValues.valueOf(
+    isProject ? PROJECT_FILES : CHAT_FILES,
+    () => new FileCandidates(bridge, session, sessionId, clock),
+  );
 
   const panes = frameStore.paneOpenRequests;
   const open: WorkspaceFileLinks["open"] = canOpenPanes
@@ -169,6 +147,8 @@ function conversationFiles({
           let checked: TranscriptFile | undefined;
           let candidate: string | undefined;
           if ("checkout" in file) {
+            // Selection can keep a previous link visible while its name has gone stale.
+            if (files.file(file.candidate) !== file) return unavailableFile();
             checkout = file.checkout;
             checked = file;
           } else {
@@ -212,23 +192,7 @@ function conversationFiles({
       canOpenPanes && isProject
         ? (owner) => openReview(bridge, session, frameStore, owner, "changes")
         : undefined,
-    subscribe(path, listener) {
-      let entry = visible.get(path);
-      if (!entry) {
-        entry = { listeners: new Set() };
-        visible.set(path, entry);
-        pending.add(path);
-        schedule();
-      }
-      entry.listeners.add(listener);
-      return () => {
-        entry.listeners.delete(listener);
-        if (entry.listeners.size === 0) {
-          visible.delete(path);
-          pending.delete(path);
-        }
-      };
-    },
-    file: (path) => visible.get(path)?.file,
+    subscribe: (path, listener) => files.subscribe(ownerWindow, path, listener),
+    file: (path) => files.file(path),
   };
 }

@@ -165,6 +165,7 @@ impl Fixture {
             .lock_state()
             .folders
             .get(&key)
+            .and_then(|root| root.mounts.get(&self.mount))
             .map(|entry| entry.feeds.clone())
             .expect("the folder is watched")
     }

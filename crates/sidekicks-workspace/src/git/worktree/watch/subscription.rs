@@ -16,7 +16,7 @@ use super::{
     WorkingFolderWatcher, WorkingTreeChangeListener, wait_for_start,
 };
 use crate::folder::canonical_path::folder_key;
-use crate::working_folder::read_working_folder;
+use crate::working_folder::{WorkingFolderRepository, read_working_folder};
 
 /// A listener outlives its folder and waits without a source while its session has no folder.
 pub(super) struct Subscription {
@@ -29,26 +29,38 @@ pub(super) struct Subscription {
 struct ManagedFolder {
     owner: SessionId,
     place: Option<Place>,
+    repository: Arc<WorkingFolderRepository>,
 }
 
 enum Target {
     Managed(ManagedFolder),
-    Project { key: PathBuf, target: WatchTarget },
+    Project {
+        key: PathBuf,
+        target: WatchTarget,
+        repository: Arc<WorkingFolderRepository>,
+    },
 }
 
-#[derive(PartialEq, Eq)]
 enum Source {
     Managed(ManagedFolder),
-    Project(FolderKey),
+    Project(FolderKey, Arc<WorkingFolderRepository>),
+}
+
+enum Attachment {
+    Subscribe,
+    Follow,
 }
 
 impl Subscription {
-    fn follows(&self, target: Option<&Target>) -> bool {
+    fn follows(&self, target: Option<&Target>, state: &WatcherState) -> bool {
         match (&self.source, target) {
             (Some(Source::Managed(current)), Some(Target::Managed(next))) => current == next,
-            (Some(Source::Project(current)), Some(Target::Project { key, .. })) => {
-                &current.key == key
-            }
+            (
+                Some(Source::Project(current, previous)),
+                Some(Target::Project {
+                    key, repository, ..
+                }),
+            ) => &current.key == key && previous == repository && state.entry(current).is_some(),
             (None, None) => true,
             _ => false,
         }
@@ -85,7 +97,8 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             subscription_id,
         };
         let target = self.read_target(session_id).await?;
-        self.attach(subscription_id, target.as_ref()).await?;
+        self.attach(subscription_id, target.as_ref(), Attachment::Subscribe)
+            .await?;
         Ok(subscription)
     }
 
@@ -93,29 +106,42 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     /// Fails as [`subscribe`](Self::subscribe) does.
     pub async fn follow(&self, session_id: &SessionId) -> Result<(), WorkingFolderError> {
         let _turn = self.shared.attachments.acquire(*session_id).await;
-        if !self
-            .shared
-            .lock_state()
-            .subscriptions
-            .values()
-            .any(|sub| sub.session_id == *session_id)
-        {
-            // Resolving a project key can start its distribution.
-            return Ok(());
-        }
-        let target = self.read_target(session_id).await?;
-        let moving: Vec<u64> = self
+        let listeners: Vec<u64> = self
             .shared
             .lock_state()
             .subscriptions
             .iter()
-            .filter(|(_, sub)| sub.session_id == *session_id && !sub.follows(target.as_ref()))
+            .filter(|(_, sub)| sub.session_id == *session_id)
             .map(|(id, _)| *id)
             .collect();
+        if listeners.is_empty() {
+            // Resolving a project key can start its distribution.
+            return Ok(());
+        }
+        let target = match self.read_target(session_id).await {
+            Ok(target) => target,
+            Err(error) => {
+                // Readers still need to retire a stale answer when a new folder is unreadable.
+                for id in listeners {
+                    self.shared.refresh_listener(id);
+                }
+                return Err(error);
+            }
+        };
         let mut outcome = Ok(());
-        for id in moving {
+        for id in listeners {
+            let moving = {
+                let state = self.shared.lock_state();
+                state
+                    .subscriptions
+                    .get(&id)
+                    .is_some_and(|sub| !sub.follows(target.as_ref(), &state))
+            };
+            if !moving {
+                continue;
+            }
             // A failure for one listener must not strand later listeners on the previous folder.
-            outcome = outcome.and(self.attach(id, target.as_ref()).await);
+            outcome = outcome.and(self.attach(id, target.as_ref(), Attachment::Follow).await);
         }
         outcome
     }
@@ -127,8 +153,14 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             Some(Target::Managed(folder)) => {
                 self.managed_change(folder.owner, folder.place.as_ref());
             }
-            Some(Target::Project { key, .. }) => {
-                if let Some(entry) = self.shared.lock_state().folders.get(&key) {
+            Some(Target::Project { key, target, .. }) => {
+                if let Some(entry) = self
+                    .shared
+                    .lock_state()
+                    .folders
+                    .get(&key)
+                    .and_then(|root| root.mounts.get(&target.repo_mount_id))
+                {
                     entry.signals.raise.notify_one();
                 }
             }
@@ -165,7 +197,11 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         let place = working.place;
         if let Some(owner) = repository.managed_session_id {
             // Do not open a distribution to find a key. The managed watch already owns its disk.
-            return Ok(Some(Target::Managed(ManagedFolder { owner, place })));
+            return Ok(Some(Target::Managed(ManagedFolder {
+                owner,
+                place,
+                repository: Arc::new(repository),
+            })));
         }
         let key = folder_key(&self.shared.deps.git, place.as_ref(), &folder)
             .await
@@ -178,22 +214,36 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 vcs_type: repository.vcs_type,
                 place,
             },
+            repository: Arc::new(repository),
         }))
     }
 
-    async fn attach(&self, id: u64, target: Option<&Target>) -> Result<(), WorkingFolderError> {
+    async fn attach(
+        &self,
+        id: u64,
+        target: Option<&Target>,
+        attachment: Attachment,
+    ) -> Result<(), WorkingFolderError> {
         let (source, started) = match target {
             None => (None, None),
             Some(Target::Managed(folder)) => (Some(Source::Managed(folder.clone())), None),
-            Some(Target::Project { key, target }) => {
+            Some(Target::Project {
+                key,
+                target,
+                repository,
+            }) => {
                 let (folder, started) = self.acquire(key.clone(), target)?;
                 (
-                    Some(Source::Project(folder.clone())),
+                    Some(Source::Project(folder.clone(), Arc::clone(repository))),
                     Some((folder, started)),
                 )
             }
         };
-        let (previous, refresh) = {
+        // An initial project subscription must not mark an unchanged Review stale. A saved
+        // file, however, can finish reading before the managed watch attaches.
+        let refresh =
+            matches!(attachment, Attachment::Follow) || matches!(source, Some(Source::Managed(_)));
+        let previous = {
             let mut state = self.shared.lock_state();
             let Some(sub) = state.subscriptions.get_mut(&id) else {
                 let stopped = state.is_stopped;
@@ -205,18 +255,10 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                     Ok(())
                 };
             };
-            // A saved file can finish reading before attach, or lose its mount afterward.
-            // Refresh just this listener when entering or leaving a managed folder.
-            let managed = matches!(source, Some(Source::Managed(_)))
-                || matches!(sub.source, Some(Source::Managed(_)));
-            let refresh =
-                managed.then(|| Listeners(vec![(sub.session_id, Arc::clone(&sub.on_change))]));
-            (std::mem::replace(&mut sub.source, source), refresh)
+            std::mem::replace(&mut sub.source, source)
         };
         self.shared.release_source(previous);
-        if let Some(listener) = refresh {
-            listener.send(WorkingTreeChangeMode::Watch);
-        }
+        let mut outcome = Ok(());
         if let Some((folder, started)) = started
             && let Err(error) = wait_for_start(started).await
         {
@@ -225,14 +267,19 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 .lock_state()
                 .subscriptions
                 .get_mut(&id)
-                .filter(|sub| matches!(&sub.source, Some(Source::Project(key)) if key == &folder))
+                .filter(
+                    |sub| matches!(&sub.source, Some(Source::Project(key, _)) if key == &folder),
+                )
                 .and_then(|sub| sub.source.take());
             if failed.is_some() {
                 self.shared.release_source(failed);
-                return Err(error);
+                outcome = Err(error);
             }
         }
-        Ok(())
+        if refresh {
+            self.shared.refresh_listener(id);
+        }
+        outcome
     }
 }
 
@@ -246,9 +293,31 @@ impl WatcherShared {
     }
 
     fn release_source(&self, source: Option<Source>) {
-        if let Some(Source::Project(folder)) = source {
+        if let Some(Source::Project(folder, _)) = source {
             self.release(&folder);
         }
+    }
+
+    // Moving or losing a folder invalidates just the listener following it. Never echo the
+    // change to a different session that already has the same destination folder.
+    fn refresh_listener(&self, id: u64) {
+        let (listener, mode) = {
+            let state = self.lock_state();
+            let Some(sub) = state.subscriptions.get(&id) else {
+                return;
+            };
+            let mode = match &sub.source {
+                Some(Source::Project(folder, _)) => {
+                    state.entry(folder).and_then(|entry| entry.mode)
+                }
+                Some(Source::Managed(_)) | None => None,
+            };
+            (
+                Listeners(vec![(sub.session_id, Arc::clone(&sub.on_change))]),
+                mode,
+            )
+        };
+        listener.send(mode.unwrap_or(WorkingTreeChangeMode::Watch));
     }
 }
 
@@ -258,7 +327,7 @@ pub(super) struct Listeners(Vec<(SessionId, WorkingTreeChangeListener)>);
 impl WatcherState {
     /// Match the specific folder incarnation that produced this change.
     pub(super) fn project_listeners(&self, folder: &FolderKey) -> Listeners {
-        self.listeners(|source| matches!(source, Source::Project(current) if current == folder))
+        self.listeners(|source| matches!(source, Source::Project(current, _) if current == folder))
     }
 
     fn listeners(&self, matches: impl Fn(&Source) -> bool) -> Listeners {

@@ -7,6 +7,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { WORKING_FOLDER_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { SharedFeed } from "#renderer/store/shared-feed.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
@@ -91,7 +92,7 @@ async function readWorkspaceEntries(
 type FolderNotice = { readonly change: WorkingTreeChange | undefined };
 const FOLDER_NOTICES = new HeldValueKey<SharedFeed<FolderNotice, FolderNotice | undefined>>();
 
-/** Share one folder watch across the header, Review and Inspector. Reopening implies a refresh. */
+/** An acknowledged watch refreshes early reads without marking an unchanged Review stale. */
 export function watchWorkingFolder(
   bridge: PlatformBridge,
   session: SessionStore,
@@ -104,15 +105,17 @@ export function watchWorkingFolder(
     () =>
       new SharedFeed<FolderNotice, FolderNotice | undefined>(
         (receive) =>
-          openReopeningSubscription<WorkingTreeChange>({
+          openReopeningSubscription<WorkingTreeChange | undefined>({
             signal: bridge.transportReconnect,
             subject: WORKING_FOLDER_STREAM,
             clock,
             firstOpenFailure: "refuseAndRetry",
+            retries: new ReadRetries(clock),
             open: (deliver, ended) =>
-              bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended),
+              bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended, () =>
+                deliver(undefined),
+              ),
             onFrame: (change) => receive({ change }),
-            onReopened: () => receive({ change: undefined }),
           }),
         { initial: undefined, open: () => (_previous, frame) => frame },
       ),

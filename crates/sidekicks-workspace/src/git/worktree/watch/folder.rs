@@ -32,8 +32,8 @@ use super::merged::MergedCheck;
 use super::slow_tick::{StatusEntry, read_status_digest};
 use super::tree_state::{CleanTree, StandingTree, check_merged_back, check_uncommitted_work};
 use super::{
-    FolderKey, FolderSignals, FolderStartError, FolderWatchChangeKind, StartOutcome, WatchTarget,
-    WatcherShared, WatcherState,
+    FolderKey, FolderSignals, FolderStartError, StartOutcome, WatchTarget, WatcherShared,
+    WatcherState,
 };
 use crate::file_watch::{
     FileWatchError, FileWatchNotice,
@@ -83,16 +83,18 @@ pub(super) async fn run_folder<W: Watcher + Send + 'static>(
         Err(error) => (Err(error), None),
     };
     let has_started = outcome.is_ok();
-    started.send_replace(Some(outcome.map_err(Arc::new)));
     if has_started {
         watched.announce_mode(&mut watched.shared.lock_state());
+    }
+    // Following subscribers use this mode as soon as they receive the start result.
+    started.send_replace(Some(outcome.map_err(Arc::new)));
+    if has_started {
         tokio::select! {
             biased;
             () = close.cancelled() => {}
             () = watched.watch(clean) => {}
         }
     }
-    watched.stop_tick();
 }
 
 // A read of what git ignores, under way.
@@ -154,8 +156,18 @@ impl<W> TreeWatch<W> {
 struct SlowTick {
     job: Option<ScheduledJobHandle>,
     due: Arc<Notify>,
-    // `None` until the first tick, which sets it and raises nothing.
+    last_failed: bool,
+    // A failed initial read leaves the baseline absent until the first successful tick.
     last_digest: Option<Vec<StatusEntry>>,
+}
+
+impl Drop for SlowTick {
+    fn drop(&mut self) {
+        // The last hold can disappear while the watch is still starting.
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+    }
 }
 
 // What woke the task.
@@ -201,7 +213,10 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 Ok(None) => {}
                 Ok(Some(_)) => self.announce_repository_change(),
                 Err(error) => {
-                    tracing::warn!(%error, "a plain project's .git entry could not be checked");
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "a plain project's .git entry could not be checked"
+                    );
                     self.announce_repository_change();
                 }
             }
@@ -304,6 +319,10 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 }
                 FolderEvent::IgnoredRead(read) => self.take_ignored_read(read).await,
                 FolderEvent::Flush => {
+                    if matches!(self.tree_watch, TreeWatch::RootGone) {
+                        self.send_change();
+                        continue;
+                    }
                     let clean = self.check_uncommitted_work().await;
                     self.send_change();
                     // A tree clean again may have merged back while it was dirty.
@@ -323,15 +342,15 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             Some(FileWatchNotice::Changed(paths)) => self.take_tree_changes(paths).await,
             Some(FileWatchNotice::Incomplete) => {
                 tracing::warn!("Watch limit reached, checking this folder on the slow tick");
-                self.fall_back_to_slow_tick();
+                self.fall_back_to_slow_tick().await;
                 self.is_raise_pending = true;
             }
             Some(FileWatchNotice::Failed(error)) => {
+                self.is_raise_pending = true;
                 let is_root_gone = matches!(error, FileWatchError::RootRemoved { .. });
                 // A moved tree's holders follow it to the new root.
                 if is_root_gone && self.follow_held_tree().await {
-                    self.stop_tree_watch();
-                    self.tree_watch = TreeWatch::RootGone;
+                    self.park_moved_tree();
                     return;
                 }
                 self.announce_repository_change();
@@ -339,12 +358,15 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     error = &error as &(dyn Error + 'static),
                     "a working folder's watch failed, so it is checked on a slow tick"
                 );
-                self.fall_back_to_slow_tick();
+                self.fall_back_to_slow_tick().await;
                 if is_root_gone {
                     self.tree_watch = TreeWatch::RootGone;
                 }
             }
-            None => self.tree_watch = TreeWatch::Off,
+            None => {
+                self.fall_back_to_slow_tick().await;
+                self.is_raise_pending = true;
+            }
         }
     }
 
@@ -397,6 +419,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     // A change that may move the tree's own HEAD checks the branch before the change goes out; an
     // index, config or ref change is a change.
     async fn take_git_folder_notice(&mut self, notice: Option<FileWatchNotice>) {
+        if !matches!(notice, Some(FileWatchNotice::Changed(_))) {
+            self.is_raise_pending = true;
+        }
         match notice {
             Some(FileWatchNotice::Changed(paths)) => {
                 let own_git_folder = self
@@ -435,18 +460,30 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         }
     }
 
-    // A tick compares what git status lists, with each path's length and time, against the last;
-    // the first sets the baseline only, and a failed read keeps it.
-    async fn take_tick(&mut self) {
-        let digest = read_status_digest(
-            self.target.vcs_type,
-            &self.shared.deps.git,
-            self.target.place.as_ref(),
-            &self.target.folder,
+    async fn status(shared: &WatcherShared, target: &WatchTarget) -> Option<Vec<StatusEntry>> {
+        match read_status_digest(
+            target.vcs_type,
+            &shared.deps.git,
+            target.place.as_ref(),
+            &target.folder,
         )
-        .await;
-        match digest {
-            Ok(digest) => {
+        .await
+        {
+            Ok(digest) => Some(digest),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "a working folder could not be read on the slow tick"
+                );
+                None
+            }
+        }
+    }
+
+    // Compare against the baseline taken at watch startup or the most recent successful tick.
+    async fn take_tick(&mut self) {
+        match Self::status(&self.shared, &self.target).await {
+            Some(digest) => {
                 if self.target.vcs_type == VcsType::None {
                     let entry = crate::wsl::join(
                         self.target.place.as_ref(),
@@ -469,20 +506,20 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     .as_ref()
                     .is_some_and(|last| *last != digest);
                 tick.last_digest = Some(digest);
-                self.is_raise_pending |= has_changed;
+                self.is_raise_pending |= has_changed || tick.last_failed;
+                tick.last_failed = false;
                 // A tree stands again where the root went, put back by hand or made again.
                 if matches!(self.tree_watch, TreeWatch::RootGone) {
                     self.rearm().await;
                 }
             }
             // A tree moved away fails the read at its old folder.
-            Err(error) => {
-                if !self.follow_held_tree().await {
-                    tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "a working folder on the slow tick could not be read; the next tick reads \
-                         it again"
-                    );
+            None => {
+                if self.follow_held_tree().await {
+                    self.park_moved_tree();
+                } else if let Some(tick) = &mut self.tick {
+                    self.is_raise_pending |= !tick.last_failed;
+                    tick.last_failed = true;
                 }
             }
         }
@@ -555,7 +592,10 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             Ok(None) => WatchTake::Taken,
             Ok(Some((ceiling, count))) => self.take_watches(count, ceiling),
             Err(error) => {
-                tracing::warn!(%error,"could not count folder watches, using the slow tick");
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "could not count folder watches, using the slow tick"
+                );
                 WatchTake::OverCeiling
             }
         };
@@ -563,7 +603,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             WatchTake::Taken => {}
             WatchTake::OverCeiling => {
                 self.tree_watch = TreeWatch::Off;
-                self.start_slow_tick();
+                self.start_slow_tick().await;
                 return;
             }
             WatchTake::Closed => return,
@@ -595,7 +635,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     error = &error as &(dyn Error + 'static),
                     "a working folder could not be watched, so it is checked on a slow tick"
                 );
-                self.start_slow_tick();
+                self.start_slow_tick().await;
             }
         }
     }
@@ -605,11 +645,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     fn take_watches(&self, count: u64, ceiling: u64) -> WatchTake {
         let mut state = self.shared.lock_state();
         let held = state.held_watches;
-        let Some(entry) = state
-            .folders
-            .get_mut(&self.folder.key)
-            .filter(|entry| entry.id == self.folder.id)
-        else {
+        let Some(entry) = state.entry_mut(&self.folder) else {
             return WatchTake::Closed;
         };
         if held.saturating_add(count) > ceiling {
@@ -623,11 +659,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     // Gives the tree watch's count back, when the folder is still open; a closed one gave it back.
     fn give_back_watches(&self) {
         let mut state = self.shared.lock_state();
-        let Some(entry) = state
-            .folders
-            .get_mut(&self.folder.key)
-            .filter(|entry| entry.id == self.folder.id)
-        else {
+        let Some(entry) = state.entry_mut(&self.folder) else {
             return;
         };
         let count = std::mem::take(&mut entry.tree_watch_count);
@@ -639,14 +671,24 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         self.give_back_watches();
     }
 
-    // Drops the tree watch and its count, and ticks instead, until a tree standing here again after
-    // its root went is watched again.
-    fn fall_back_to_slow_tick(&mut self) {
+    // Leave the old handle available to the move follower. No watch covers this path now.
+    fn park_moved_tree(&mut self) {
         self.stop_tree_watch();
-        self.start_slow_tick();
+        self.tree_watch = TreeWatch::RootGone;
+        self.git_watch = None;
+        self.tick = None;
+        self.ignored_read = None;
+        self.is_raise_pending = true;
     }
 
-    fn start_slow_tick(&mut self) {
+    // Drops the tree watch and its count, and ticks instead, until a tree standing here again after
+    // its root went is watched again.
+    async fn fall_back_to_slow_tick(&mut self) {
+        self.stop_tree_watch();
+        self.start_slow_tick().await;
+    }
+
+    async fn start_slow_tick(&mut self) {
         if self.mode == WorkingTreeChangeMode::Watch {
             self.mode = WorkingTreeChangeMode::SlowTick;
             // A change the slow tick finds reaches its receivers minutes late, so they hear now.
@@ -655,6 +697,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         if self.tick.is_some() {
             return;
         }
+        // Start from what the reader can see now. A first tick taken minutes later may
+        // already contain a new file, even when nothing else ever changes.
+        let last_digest = Self::status(&self.shared, &self.target).await;
         let due = Arc::new(Notify::new());
         let waking = Arc::clone(&due);
         let interval: Duration = self.shared.deps.slow_tick_interval;
@@ -683,14 +728,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         self.tick = Some(SlowTick {
             job,
             due,
-            last_digest: None,
+            last_failed: last_digest.is_none(),
+            last_digest,
         });
-    }
-
-    fn stop_tick(&mut self) {
-        if let Some(job) = self.tick.take().and_then(|tick| tick.job) {
-            job.cancel();
-        }
     }
 
     // Starts the folder's watches again once a tree stands here after its root went, as its start
@@ -707,7 +747,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         match self.start().await {
             Ok(clean) => {
                 if matches!(self.tree_watch, TreeWatch::On(_)) {
-                    self.stop_tick();
+                    self.tick = None;
                     if mode == WorkingTreeChangeMode::SlowTick {
                         self.announce_mode(&mut self.shared.lock_state());
                     }
@@ -726,7 +766,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                     "a working folder's tree could not be watched again, so it is checked on a \
                      slow tick"
                 );
-                self.start_slow_tick();
+                self.start_slow_tick().await;
             }
         }
     }
@@ -783,28 +823,23 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         self.is_raise_pending = false;
         let listeners = {
             let mut state = self.shared.lock_state();
-            self.announce_mode(&mut state);
+            if !self.announce_mode(&mut state) {
+                return;
+            }
             state.project_listeners(&self.folder)
         };
         listeners.send(self.mode);
     }
 
-    // Records how the folder's tree is followed and tells the folder-change receivers that the
-    // folder changed, with that mode; a folder already released tells nothing, so no change
-    // follows its end.
-    fn announce_mode(&self, state: &mut WatcherState) {
-        let Some(entry) = state
-            .folders
-            .get_mut(&self.folder.key)
-            .filter(|entry| entry.id == self.folder.id)
-        else {
-            return;
+    // Record how this tree is followed. A released folder tells its receivers nothing.
+    fn announce_mode(&self, state: &mut WatcherState) -> bool {
+        let Some(entry) = state.entry_mut(&self.folder) else {
+            return false;
         };
-        entry.mode = Some(self.mode);
-        self.shared.send_folder_change(
-            &self.folder.key,
-            FolderWatchChangeKind::Changed { mode: self.mode },
-        );
+        let parked = matches!(self.tree_watch, TreeWatch::RootGone) && self.tick.is_none();
+        entry.mode = (!parked).then_some(self.mode);
+        self.shared.publish_root(state, &self.folder.key);
+        true
     }
 
     fn announce_repository_change(&self) {
@@ -821,13 +856,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
 
     // Changes this folder's entry, while it is still this folder's.
     fn with_entry(&self, change: impl FnOnce(&mut super::FolderEntry)) {
-        if let Some(entry) = self
-            .shared
-            .lock_state()
-            .folders
-            .get_mut(&self.folder.key)
-            .filter(|entry| entry.id == self.folder.id)
-        {
+        if let Some(entry) = self.shared.lock_state().entry_mut(&self.folder) {
             change(entry);
         }
     }
