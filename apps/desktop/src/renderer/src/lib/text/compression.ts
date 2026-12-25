@@ -10,6 +10,7 @@
 import { recordRejectedRequest } from "../diagnostic-capture/rejected-request-record.js";
 import { queueIdleTaskIn } from "../idle-task.js";
 import { startSlice } from "../work-slices.js";
+import { decodeTextPiece } from "./pieces.js";
 
 /**
  * Chunks that wait to be packed, a text's full ones or a held tree's, as the compression asks for
@@ -163,7 +164,7 @@ export class TextCompression {
 
   /** The text a chunk holds, decoded now and kept nowhere, as `decodedChunk` reads it. */
   public decode(bytes: Uint8Array, byteLength: number, isPacked: boolean): string {
-    return UTF8_DECODER.decode(this.plainBytesOf(bytes, byteLength, isPacked));
+    return decodeTextPiece(this.plainBytesOf(bytes, byteLength, isPacked));
   }
 
   /**
@@ -311,9 +312,6 @@ const SWEEP_FLOOR = 64;
 
 /** Where a codec failure is recorded from in the window's diagnostics. */
 const TEXT_COMPRESSION_SOURCE = "lib/text/compression";
-
-/** Stateless, so one decoder serves every chunk. */
-const UTF8_DECODER = new TextDecoder();
 
 /** The functions the compression module exports. */
 const CODEC_FUNCTION_NAMES = ["plain_ptr", "packed_ptr", "compress", "decompress"] as const;

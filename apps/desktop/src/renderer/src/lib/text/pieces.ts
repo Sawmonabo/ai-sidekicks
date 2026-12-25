@@ -97,13 +97,17 @@ export function joinPieces(pieces: readonly string[]): string {
  * worker's own thread.
  */
 export function encodeTextPieces(texts: readonly string[]): ArrayBuffer[] {
-  return texts.flatMap((text) => piecesOf(text).map(utf8BytesOf));
+  return Array.from(encodedPiecesOf(texts));
 }
 
 /** The text the UTF-8 pieces in `buffers` hold, all at once, for a worker's own thread. */
 export function decodeTextPieces(buffers: readonly ArrayBuffer[]): string {
-  const decoder = new TextDecoder();
-  return joinPieces(buffers.map((buffer) => decoder.decode(buffer)));
+  return joinPieces(buffers.map(decodeTextPiece));
+}
+
+/** Decode a complete internal UTF-8 chunk. U+FEFF at any boundary is part of the string. */
+export function decodeTextPiece(bytes: ArrayBuffer | Uint8Array): string {
+  return UTF8_DECODER.decode(bytes);
 }
 
 /** The UTF-8 bytes of each of `pieces`, encoded a few pieces a slice in `view`. */
@@ -112,16 +116,16 @@ export async function encodePiecesInSlices(
   view: Window,
 ): Promise<ArrayBuffer[]> {
   const buffers: ArrayBuffer[] = [];
+  const source = encodedPiecesOf(pieces);
   await workInSlices(
     view,
     (hasTime) => {
-      for (const piece of pieces.slice(buffers.length)) {
-        buffers.push(utf8BytesOf(piece));
-        if (!hasTime()) {
-          break;
-        }
-      }
-      return buffers.length === pieces.length;
+      do {
+        const next = source.next();
+        if (next.done) return true;
+        buffers.push(next.value);
+      } while (hasTime());
+      return false;
     },
     () => false,
   );
@@ -133,13 +137,12 @@ export async function decodePiecesInSlices(
   buffers: readonly ArrayBuffer[],
   view: Window,
 ): Promise<PiecedText> {
-  const decoder = new TextDecoder();
   const pieces: string[] = [];
   await workInSlices(
     view,
     (hasTime) => {
-      for (const buffer of buffers.slice(pieces.length)) {
-        pieces.push(decoder.decode(buffer));
+      while (pieces.length < buffers.length) {
+        pieces.push(decodeTextPiece(buffers[pieces.length]!));
         if (!hasTime()) {
           break;
         }
@@ -161,8 +164,33 @@ export function isLowSurrogate(codeUnit: number): boolean {
   return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
 }
 
+/** Every piece is decoded in full, with no stream state between calls. */
+const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
+
 /** Stateless, so one encoder serves every caller. */
 const UTF8_ENCODER = new TextEncoder();
+
+/** A surrogate pair can straddle the texts supplied by two different sources. */
+function* encodedPiecesOf(texts: readonly string[]): Generator<ArrayBuffer, void> {
+  let high = "";
+  for (const text of texts) {
+    for (const piece of piecesOf(text)) {
+      let start = 0;
+      if (high !== "") {
+        start = isLowSurrogate(piece.charCodeAt(0)) ? 1 : 0;
+        yield utf8BytesOf(high + piece.slice(0, start));
+        high = "";
+      }
+      let end = piece.length;
+      if (isHighSurrogate(piece.charCodeAt(end - 1))) {
+        end -= 1;
+        high = piece.slice(end);
+      }
+      if (end > start) yield utf8BytesOf(piece.slice(start, end));
+    }
+  }
+  if (high !== "") yield utf8BytesOf(high);
+}
 
 /** The UTF-8 bytes of `piece`, in a buffer of their own that can be moved. */
 function utf8BytesOf(piece: string): ArrayBuffer {

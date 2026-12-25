@@ -2,9 +2,9 @@ import { COMMAND_OUTPUT_TAIL_BYTES, type RunningCommand } from "@ai-sidekicks/co
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "./emitter.js";
+import { decodeTextPiece } from "./text/pieces.js";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 /** A command's provider facts, its output and the refusal of its latest control. */
 export interface LiveCommand {
@@ -34,7 +34,7 @@ export class CommandTail {
       this.#value = joined;
     } else {
       while ((bytes[start]! & 0xc0) === 0x80) start++;
-      this.#value = decoder.decode(bytes.subarray(start));
+      this.#value = decodeTextPiece(bytes.subarray(start));
     }
     this.#changes.emit();
   }
