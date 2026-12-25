@@ -1,39 +1,51 @@
-// The app's system-clipboard copies whose content is not yet written, held on the bridge so a
-// paste in any window waits for them and pastes what the person copied last, or nothing when that
-// copy failed and the clipboard still holds what came before it.
+import type { ClipboardContent } from "#shared/preload-api.js";
 
 /**
- * How a pending copy ended: written, given up for a newer copy that took the clipboard, or failed,
- * leaving the clipboard as it was.
+ * The content just written, a copy which had no content, or a failure or replacement
+ * where the previous clipboard must not be pasted.
  */
-export type PendingCopyOutcome = "written" | "given-up" | "failed";
+export type PendingCopyOutcome = ClipboardContent | "given-up" | "failed";
 
-/**
- * The system-clipboard copies asked for whose content is not yet written: the ones a paste in this
- * app waits for, so it pastes what the person copied last.
- */
+/** A held paste follows the latest system copy, even when an earlier build is still busy. */
 export class PendingClipboardCopies {
-  readonly #pending = new Set<Promise<PendingCopyOutcome>>();
+  #pending: Promise<PendingCopyOutcome> | undefined;
+  #replace: (() => void) | undefined;
+  #waiting: Promise<PendingCopyOutcome> | undefined;
+  #release: ((outcome: PendingCopyOutcome) => void) | undefined;
 
-  /** Whether a copy is pending now. */
   public get isPending(): boolean {
-    return this.#pending.size > 0;
+    return this.#pending !== undefined;
   }
 
-  /**
-   * Resolves once every copy pending now has written or given up, whichever way it went, with how
-   * the one asked for last ended.
-   */
+  /** All pastes held during the same run of copies wait for its newest request. */
   public async settled(): Promise<PendingCopyOutcome | undefined> {
-    const outcomes = await Promise.all(this.#pending);
-    return outcomes.at(-1);
+    if (this.#pending === undefined) return undefined;
+    this.#waiting ??= new Promise((resolve) => {
+      this.#release = resolve;
+    });
+    return await this.#waiting;
   }
 
-  /** Holds a copy as pending until `outcome`, which never rejects, resolves. */
-  public hold(outcome: Promise<PendingCopyOutcome>): void {
-    this.#pending.add(outcome);
-    void outcome.then(() => {
-      this.#pending.delete(outcome);
+  /** Only the newest outcome may release held pastes. The supplied promise never rejects. */
+  public hold(outcome: Promise<PendingCopyOutcome>, replace?: () => void): () => void {
+    this.#replace?.();
+    this.#pending = outcome;
+    this.#replace = replace;
+    void outcome.then((result) => {
+      if (this.#pending !== outcome) return;
+      this.#pending = undefined;
+      this.#release?.(result);
+      this.#waiting = undefined;
+      this.#release = undefined;
     });
+    // Adding formatting can outlive the plain write that released pending pastes.
+    return () => {
+      if (this.#replace === replace) this.#replace = undefined;
+    };
+  }
+
+  /** A trusted native Copy or Cut already claimed the system clipboard in one of our windows. */
+  public copiedInBrowser(): void {
+    if (this.isPending || this.#replace) this.hold(Promise.resolve("failed"));
   }
 }

@@ -22,5 +22,6 @@ export interface PrimarySelection {
   takeSettledSelection(
     readText: () => Promise<PiecedText | undefined>,
     view: Window,
+    signal?: AbortSignal,
   ): Promise<void>;
 }

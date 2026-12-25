@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import { hasSelectedInputText } from "#renderer/lib/editable-target.js";
 import type { ReadRound } from "#renderer/lib/reads/scope.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
@@ -114,6 +115,7 @@ interface HistoryCopy {
 
 /** The rows a copy runs across, in log order, and where each is read from. */
 interface RowSpanCopy {
+  readonly signal: AbortSignal;
   readonly patches: SelectedPatches | undefined;
   readonly selection: RowSelection;
   /** The rows' keys, each edge line of a run's window in place of the rows it cut. */
@@ -181,6 +183,16 @@ export function useConversationCopy(
   const primarySelection = useMemo(() => primarySelectionFor(bridge), [bridge]);
   const rowSourceWindows = useLatestRef(source.rowSourceWindows);
   const [eventSpan] = useState(() => new SelectionEventSpanRecord());
+  // The child owns one bounded page. Its next page can replace both symbolic
+  // Select All boundaries while the tracker still holds the original selection.
+  const selectedPage = useRef<
+    | {
+        readonly selection: RowSelection;
+        readonly drawnKeys: readonly string[];
+        readonly windows: RowSourceWindows;
+      }
+    | undefined
+  >(undefined);
   // Independent recipients can read one selected patch at the same time. Each one's
   // newest request supersedes its own work, and unmount abandons all three.
   const copies = useReadScope(selectionTracker, "clipboard");
@@ -190,15 +202,20 @@ export function useConversationCopy(
     () =>
       selectionTracker.subscribeToRecord(() => {
         const windows = rowSourceWindows.current;
+        const selection = selectionTracker.selection;
+        if (history === undefined) {
+          selectedPage.current = selection && { selection, drawnKeys: selectedRowKeys(), windows };
+          return;
+        }
         const spanOf = rowSourceSpanReader(windows);
-        eventSpan.note(selectionTracker.selection, (rowKey) =>
+        eventSpan.note(selection, (rowKey) =>
           spanOf(
             readRunWindowEdgeKey(rowKey, windows.transcriptWindow.runGroupByHeaderKey)?.runGroup
               .key ?? rowKey,
           ),
         );
       }),
-    [selectionTracker, rowSourceWindows, eventSpan],
+    [selectionTracker, rowSourceWindows, eventSpan, history, selectedRowKeys],
   );
   useEffect(() => {
     const sourceOf = (key: string): DrawnWindowSource | undefined =>
@@ -208,8 +225,10 @@ export function useConversationCopy(
     // unless the copy is composed with no history, where the log holds every row.
     const takeHeldCopy = (signal: AbortSignal): RowSpanCopy | undefined => {
       const selection = selectionTracker.selection;
-      const drawnKeys = selectedRowKeys();
-      const windows = rowSourceWindows.current;
+      const held = selectedPage.current;
+      const page = history === undefined && held?.selection === selection ? held : undefined;
+      const drawnKeys = page?.drawnKeys ?? selectedRowKeys();
+      const windows = page?.windows ?? rowSourceWindows.current;
       if (selection === undefined || drawnKeys.length === 0 || !holdsEndsOf(selection)) {
         return undefined;
       }
@@ -217,6 +236,7 @@ export function useConversationCopy(
         return undefined;
       }
       return {
+        signal,
         selection,
         patches: capturePatches?.(signal),
         rowKeys: rowKeysWithRunWindowCuts(drawnKeys, windows.transcriptWindow),
@@ -225,16 +245,27 @@ export function useConversationCopy(
         drawnSourceOf: sourceOf,
       };
     };
-    // Whether the store's log holds each end of the conversation the selection reaches; a copy
-    // composed with no history holds the whole conversation.
+    // A catch-up can leave a released stretch between two retained ends.
     const holdsEndsOf = (selection: RowSelection): boolean => {
       if (history === undefined) {
         return true;
       }
       const state = history.sessionStore.snapshot();
+      if (
+        (selection.start.at === "conversation-start" && state.transcriptHead.hasMore) ||
+        (selection.end.at === "conversation-end" && state.transcriptTail.following !== "live")
+      ) {
+        return false;
+      }
+      if (state.releasedStretches.length === 0) return true;
+      const span = selectedSpan(state);
       return (
-        (selection.start.at !== "conversation-start" || !state.transcriptHead.hasMore) &&
-        (selection.end.at !== "conversation-end" || state.transcriptTail.following === "live")
+        span !== undefined &&
+        !state.releasedStretches.some(
+          ({ lastHeldSequenceBefore }) =>
+            lastHeldSequenceBefore >= span.start.sequence &&
+            lastHeldSequenceBefore < span.end.sequence,
+        )
       );
     };
     // Each end row as `endRowElement` draws it now, copied, and the sources its spacers name,
@@ -255,6 +286,7 @@ export function useConversationCopy(
       return rows;
     };
     const rowsOf = (copy: RowSpanCopy): ConversationCopyRows => ({
+      signal: copy.signal,
       selection: copy.selection,
       rowKeys: copy.rowKeys,
       endRowElement: copy.endRowElement,
@@ -286,6 +318,12 @@ export function useConversationCopy(
       drawnSourceOf = (sourceKey) => endRows.sourceOf(sourceKey);
       return { isBuilt: false, build };
     };
+    const selectedSpan = (state: ReturnType<SessionStore["snapshot"]>) =>
+      eventSpan.readSpan(
+        state.streamAfterCursor === undefined
+          ? undefined
+          : { sequence: state.cursor, cursor: state.streamAfterCursor },
+      );
     // Everything the read back needs is taken here, before anything waits.
     const takeHistoryCopy = (signal: AbortSignal): HistoryCopy | undefined => {
       const selection = selectionTracker.selection;
@@ -293,11 +331,7 @@ export function useConversationCopy(
         return undefined;
       }
       const state = history.sessionStore.snapshot();
-      const span = eventSpan.readSpan(
-        state.streamAfterCursor === undefined
-          ? undefined
-          : { sequence: state.cursor, cursor: state.streamAfterCursor },
-      );
+      const span = selectedSpan(state);
       if (span === undefined) {
         return undefined;
       }
@@ -321,6 +355,7 @@ export function useConversationCopy(
       round: ReadRound,
     ): Promise<ConversationCopyBuild | undefined> => {
       const events = await readSelectedEvents(copy.span, copy.held, {
+        signal: round.signal,
         readPage: readHistory.readPage,
         sessionId: readHistory.sessionStore.sessionId,
         isCurrent: () => round.isCurrent,
@@ -338,6 +373,7 @@ export function useConversationCopy(
       }
       return new ConversationCopyBuild(
         rowsOf({
+          signal: round.signal,
           selection: copy.selection,
           patches: copy.patches,
           rowKeys: rowKeysWithRunWindowCuts(
@@ -355,87 +391,100 @@ export function useConversationCopy(
       recordRejectedRequest(CONVERSATION_COPY_SOURCE, "copy-failed", failure);
       announce(COPY_FAILED_ANNOUNCEMENT, "assertive");
     };
+    // Another control's newer copy also supersedes any history and full-body reads.
+    const replace = (round: ReadRound): void => {
+      if (round.isCurrent) copies.openRound();
+    };
     // One write of both flavors once the worker has made the formatting; a copy holding a large
     // body or a long part writes its plain text first, once every row is read, then adds the
     // formatting beside it while the clipboard still holds that text. Each write lands only while
     // no newer copy, from any app, took the clipboard.
-    const writeOnceBuilt = (finish: CopyFinish, isCurrent: () => boolean): void => {
-      copyOnceBuilt(bridge, ownerWindow, async (lateWrite, addFormatting) => {
-        // How the plain text written first went.
-        let textWrite: Promise<TextWriteOutcome> | undefined;
-        const content = await finish((text) => {
-          if (isCurrent()) {
-            textWrite = lateWrite({ text }).then(
-              (isWritten): TextWriteOutcome => ({ outcome: isWritten ? "written" : "replaced" }),
-              (failure: unknown): TextWriteOutcome => ({ outcome: "failed", failure }),
-            );
+    const writeOnceBuilt = (finish: CopyFinish, round: ReadRound): void => {
+      copyOnceBuilt(
+        bridge,
+        ownerWindow,
+        async (lateWrite, addFormatting) => {
+          // How the plain text written first went.
+          let textWrite: Promise<TextWriteOutcome> | undefined;
+          const content = await finish((text) => {
+            if (round.isCurrent) {
+              textWrite = lateWrite({ text }).then(
+                (isWritten): TextWriteOutcome => ({ outcome: isWritten ? "written" : "replaced" }),
+                (failure: unknown): TextWriteOutcome => ({ outcome: "failed", failure }),
+              );
+            }
+          });
+          if (content === undefined || !round.isCurrent) {
+            return;
           }
-        });
-        if (content === undefined || !isCurrent()) {
-          return;
-        }
-        if (textWrite === undefined) {
-          await lateWrite(content);
-          return;
-        }
-        // Main compares against the clipboard's text, so the formatting waits for it to land.
-        const written = await textWrite;
-        if (written.outcome === "failed") {
-          sayCopyFailed(written.failure);
-          return;
-        }
-        if (written.outcome === "written" && content.html !== undefined) {
-          await addFormatting(content.html);
-        }
-      }).catch((failure: unknown) => {
+          if (textWrite === undefined) {
+            await lateWrite(content);
+            return;
+          }
+          // Main compares against the clipboard's text, so the formatting waits for it to land.
+          const written = await textWrite;
+          if (!round.isCurrent) return;
+          if (written.outcome === "failed") {
+            sayCopyFailed(written.failure);
+            return;
+          }
+          if (written.outcome === "written" && content.html !== undefined) {
+            await addFormatting(content.html);
+          }
+        },
+        undefined,
+        round.signal,
+        () => replace(round),
+      ).catch((failure: unknown) => {
         // A newer copy stands in for this one, and says how it went.
-        if (isCurrent()) {
+        if (round.isCurrent) {
           sayCopyFailed(failure);
         }
       });
     };
     const copySelection = (event: ClipboardEvent): void => {
       // Another conversation the selection crosses has written it.
-      if (event.defaultPrevented || selectionTracker.selection === undefined) {
+      if (
+        event.defaultPrevented ||
+        hasSelectedInputText(ownerWindow.document.activeElement) ||
+        selectionTracker.selection === undefined
+      ) {
         return;
       }
+      // A retained child selection may outlive both its held rows and the original page.
+      // In that case report the failure instead of copying just what remains in the DOM.
+      event.preventDefault();
       const round = copies.openRound();
       const isCurrent = (): boolean => round.isCurrent;
-      // The log holds both ends, so it holds every row between.
-      const heldCopy = takeHeldCopy(round.signal);
-      if (heldCopy !== undefined) {
-        // An excluded control or a missing source must never fall back to a partial DOM copy.
-        event.preventDefault();
-        let building: CopyBuilding;
-        try {
-          building = buildHeldCopy(heldCopy);
-        } catch (failure: unknown) {
-          sayCopyFailed(failure);
+      try {
+        const heldCopy = takeHeldCopy(round.signal);
+        if (heldCopy !== undefined) {
+          const building = buildHeldCopy(heldCopy);
+          if (!building.isBuilt) {
+            writeOnceBuilt(
+              (onText) => building.build.finish(ownerWindow, isCurrent, onText),
+              round,
+            );
+          } else if (building.content !== undefined) {
+            copyReadyContent(bridge, ownerWindow, building.content, round.signal, () =>
+              replace(round),
+            ).catch((failure: unknown) => {
+              if (round.isCurrent) sayCopyFailed(failure);
+            });
+          }
           return;
         }
-        if (!building.isBuilt) {
-          writeOnceBuilt(
-            (onText) => building.build.finish(ownerWindow, isCurrent, onText),
-            isCurrent,
-          );
-          return;
+        const copy = takeHistoryCopy(round.signal);
+        if (copy === undefined || history === undefined) {
+          throw new Error("The selected rows are no longer available.");
         }
-        if (building.content !== undefined) {
-          copyReadyContent(bridge, ownerWindow, building.content).catch((failure: unknown) => {
-            sayCopyFailed(failure);
-          });
-        }
-        return;
+        writeOnceBuilt(async (onText) => {
+          const build = await readBack(copy, history, round);
+          return await build?.finish(ownerWindow, isCurrent, onText);
+        }, round);
+      } catch (failure: unknown) {
+        if (round.isCurrent) sayCopyFailed(failure);
       }
-      const copy = takeHistoryCopy(round.signal);
-      if (copy === undefined || history === undefined) {
-        return;
-      }
-      event.preventDefault();
-      writeOnceBuilt(async (onText) => {
-        const build = await readBack(copy, history, round);
-        return await build?.finish(ownerWindow, isCurrent, onText);
-      }, isCurrent);
     };
     // A settled selection's text, its large bodies read in full, read back where the log does not
     // hold its rows; only the newest settle's is put.
@@ -468,7 +517,7 @@ export function useConversationCopy(
     const stopHearingSettles = selectionTracker.subscribeToSettledSelection(() => {
       const round = settles.openRound();
       primarySelection
-        .takeSettledSelection(() => readSettledText(round), ownerWindow)
+        .takeSettledSelection(() => readSettledText(round), ownerWindow, round.signal)
         .catch((failure: unknown) => {
           if (round.isCurrent) sayCopyFailed(failure);
         });

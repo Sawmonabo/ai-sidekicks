@@ -85,6 +85,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
   // The late copy whose text the system clipboard holds, the one fact of a clipboard a fixture
   // keeps.
   let heldLateCopyId: string | undefined;
+  let sendingLateCopy = false;
   // The scenario keeps its own region and clock even when Electron hosts its windows.
   const app: PlatformBridge["app"] = {
     ...FIXTURE_APP_META,
@@ -120,6 +121,10 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       copyToClipboard: async (_content, clipboard) => {
         // Nothing reads the result back, and a refusal would make every "copy id" affordance
         // untestable; a write takes the system clipboard from any late copy that held it.
+        const held = clipboardPieces.heldFor(clipboard);
+        if (held !== undefined && !sendingLateCopy) {
+          clipboardPieces.drop(held.copyId);
+        }
         if (clipboard === undefined) {
           heldLateCopyId = undefined;
         }
@@ -127,24 +132,38 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       // The fixture keeps no clipboard's content: a snapshot reads it empty, so a later write
       // lands while its pieces are held, as the same write a copy at once makes, read at the call
       // so a spy on it sees the write.
-      takeClipboardSnapshot: async (clipboard) =>
-        clipboard === undefined ? { digest: "" } : { clipboard, digest: "" },
+      takeClipboardSnapshot: async (copyId, clipboard) => {
+        clipboardPieces.begin(copyId, clipboard, undefined);
+        return clipboard === undefined ? { digest: "" } : { clipboard, digest: "" };
+      },
       sendClipboardPiece: async (piece) => {
+        if (clipboardPieces.heldFor(piece.clipboard)?.copyId !== piece.copyId) return false;
         clipboardPieces.take(piece);
+        return true;
       },
       dropClipboardPieces: async (copyId) => {
         clipboardPieces.drop(copyId);
       },
       // A picture lands nowhere, the fixture keeping no clipboard; its pieces stay for a test.
       copyToClipboardUnlessChanged: async (copyId, since) => {
-        if (!clipboardPieces.isHeld(copyId)) {
+        const held = clipboardPieces.heldFor(since.clipboard);
+        if (held?.copyId !== copyId) {
           return false;
         }
         const content = clipboardPieces.contentOf(copyId);
         if (!("png" in content)) {
-          await (since.clipboard === undefined
-            ? bridge.native.copyToClipboard(content)
-            : bridge.native.copyToClipboard(content, since.clipboard));
+          let writing: Promise<void>;
+          sendingLateCopy = true;
+          try {
+            writing =
+              since.clipboard === undefined
+                ? bridge.native.copyToClipboard(content)
+                : bridge.native.copyToClipboard(content, since.clipboard);
+          } finally {
+            sendingLateCopy = false;
+          }
+          await writing;
+          if (clipboardPieces.heldFor(since.clipboard) !== held) return false;
         }
         if (since.clipboard === undefined) {
           heldLateCopyId = copyId;
@@ -153,7 +172,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
       },
       // Beside the copy's text while no other write took the system clipboard; the copy is let go.
       addClipboardFormatting: async (copyId) => {
-        if (!clipboardPieces.isHeld(copyId)) {
+        if (clipboardPieces.heldFor(undefined)?.copyId !== copyId) {
           return false;
         }
         const content = clipboardPieces.contentOf(copyId);

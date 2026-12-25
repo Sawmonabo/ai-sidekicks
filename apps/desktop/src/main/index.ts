@@ -39,7 +39,7 @@ import { installMicrophonePermission } from "./windows/microphone.js";
 import { readAppFacts } from "./bridge/app-facts.js";
 import { answerFilePathAsk } from "./bridge/daemon.js";
 import { FilePathRefs } from "./bridge/file-path/refs.js";
-import { installBridgeHandlers } from "./bridge/install-handlers.js";
+import { createClipboardCopies, installBridgeHandlers } from "./bridge/install-handlers.js";
 import { PASTED_IMAGES_FOLDER_NAME, PastedImages } from "./bridge/native/file-intake.js";
 import { checkFixtureLaunchAgainstCatalog, parseFixtureLaunch } from "./fixture-launch.js";
 import { installApplicationMenu } from "./menu.js";
@@ -366,7 +366,9 @@ function startApplication(): void {
           log.write({ level: "warning", source: "main/presence-heartbeat", message });
         },
       });
+      const clipboardCopies = createClipboardCopies(operatingSystem);
       const previewPages = new PreviewPages({
+        copyLink: (text, sender) => clipboardCopies.copyToClipboard({ content: { text } }, sender),
         keyboard: KEYBOARD_INPUT_RULES[operatingSystem.platform],
         link: daemonLink,
         windows: openWindows,
@@ -451,6 +453,7 @@ function startApplication(): void {
         },
       });
       installBridgeHandlers({
+        clipboardCopies,
         notificationPermission: () => notifications.readPermission(),
         browser: previewPages,
         userData: app.getPath("userData"),

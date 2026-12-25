@@ -10,7 +10,7 @@ import type { PrimarySelection } from "./contract.js";
 export function keptPrimarySelection(bridge: PlatformBridge): PrimarySelection {
   return {
     isPastedByMiddleClick: true,
-    takeSettledSelection: (readText, view) =>
+    takeSettledSelection: (readText, view, signal) =>
       copyOnceBuilt(
         bridge,
         view,
@@ -21,6 +21,7 @@ export function keptPrimarySelection(bridge: PlatformBridge): PrimarySelection {
           }
         },
         "selection",
+        signal,
       ),
   };
 }

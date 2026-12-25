@@ -166,7 +166,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   // Focus triggers a refresh; nothing polls.
   useWindowFocusRefresh(frameStore, appStores.sessionStoreRegistry, ownerWindow);
 
-  useHeldPaste(bridge, ownerWindow, props.openWindow.windowId);
+  useHeldPaste(bridge, ownerWindow);
 
   const cycle = useAccountCycle(
     { bridge, frameStore, route, sessionStoreRegistry: appStores.sessionStoreRegistry },

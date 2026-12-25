@@ -63,6 +63,28 @@ export function isTextEntryTarget(target: EventTarget | null): boolean {
   return !NON_TEXT_INPUT_TYPES.includes(inputType);
 }
 
+/** Native fields and editable documents own their selected text even before selectionchange. */
+export function hasSelectedInputText(target: Element | null): boolean {
+  if (!isHTMLElement(target)) return false;
+  const document = target.ownerDocument;
+  const view = document.defaultView;
+  if (
+    view &&
+    (target instanceof view.HTMLInputElement || target instanceof view.HTMLTextAreaElement)
+  ) {
+    // Number and email inputs support native Copy without exposing a selection range.
+    return target.selectionStart === null
+      ? isTextEntryTarget(target)
+      : target.selectionStart !== target.selectionEnd;
+  }
+  const selection = document.getSelection();
+  return (
+    target.isContentEditable &&
+    selection?.isCollapsed === false &&
+    target.contains(selection.anchorNode)
+  );
+}
+
 /**
  * Is this event coming out of a terminal? The terminal emulator's root carries the `xterm` class,
  * and its keys come from a hidden text field inside it, which is no text entry of the app's.

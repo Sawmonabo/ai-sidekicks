@@ -34,6 +34,8 @@ export type FullBodyOf = (rowId: string) => ProjectedFullBody | undefined;
 
 /** The rows a copy runs across, and where each one's text is read. */
 export interface ConversationCopyRows {
+  /** Ends history and large-body reads when the selection's recipient moves on. */
+  readonly signal?: AbortSignal;
   readonly selection: RowSelection;
   /** The keys of the rows the selection runs across, in log order. */
   readonly rowKeys: readonly string[];
@@ -232,12 +234,12 @@ export class ConversationCopyBuild {
     while (this.#partHtml.length < parts.length) {
       const part = parts[this.#partHtml.length] ?? throwLostPlace("a part follows the last made");
       if (part.flavor === "markdown") {
-        const html = part.html ?? this.#rows.markdownWorker.html(part.text, part.pieces);
-        if (html instanceof Promise) {
-          this.#awaited = { kind: "worker-html", html };
+        if (part.html === undefined) {
+          // Only finish() requests formatting. A selection or draft stops at the plain text.
+          this.#awaited = { kind: "worker-html", part };
           return NOT_BUILT;
         }
-        this.#partHtml.push(html);
+        this.#partHtml.push(part.html);
       } else if (!this.#makePlainHtml(part, hasTime)) {
         return NOT_BUILT;
       }
@@ -354,7 +356,8 @@ export class ConversationCopyBuild {
       return true;
     }
     if (awaited.kind === "worker-html") {
-      const html = await awaited.html;
+      if (!isCurrent()) return false;
+      const html = await this.#rows.markdownWorker.html(awaited.part.text, awaited.part.pieces);
       if (!isCurrent()) {
         return false;
       }
@@ -374,12 +377,15 @@ export class ConversationCopyBuild {
       this.#isLong = true;
     } else {
       const fullBodyReads = this.#rows.fullBodyReads ?? throwLostPlace("a large body has a reader");
-      const reply = await fullBodyReads.readFullBody(awaited.rowId);
+      const reply = await fullBodyReads.readFullBody(awaited.rowId, this.#rows.signal);
       if (!isCurrent()) {
         return false;
       }
       if (reply.status === "refused") {
         throw new RefusalError(reply.refusal);
+      }
+      if (reply.value.status === "unavailable") {
+        throw new Error("The selected text is no longer available.");
       }
       this.#fullBody = { rowId: awaited.rowId, content: projectedContentOf(reply.value) };
       this.#isLong = true;
@@ -392,13 +398,13 @@ export class ConversationCopyBuild {
 /**
  * What a build waits on: the large body the next row reads, to be read in full, an end row's body
  * text, stripped in slices, the last row's part, read in slices or by the markdown worker, or the
- * formatted flavor of the next reply part, which the worker is making.
+ * formatted flavor of the next reply part, which only a formatted copy asks for.
  */
 type AwaitedWork =
   | { readonly kind: "full-body"; readonly rowId: string }
   | { readonly kind: "body-text"; readonly rowKey: string; readonly text: Promise<string> }
   | { readonly kind: "row-part"; readonly part: Promise<SelectedPart> }
-  | { readonly kind: "worker-html"; readonly html: Promise<PiecedText> };
+  | { readonly kind: "worker-html"; readonly part: SelectedPart };
 
 const NOT_BUILT: ConversationCopyStep = { isBuilt: false };
 

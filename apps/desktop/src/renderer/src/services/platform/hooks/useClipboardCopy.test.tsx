@@ -30,9 +30,13 @@ function bridgeCopyingWith(
     native: {
       ...bridge.native,
       copyToClipboard,
-      takeClipboardSnapshot: async () => ({ digest: "held" }),
+      takeClipboardSnapshot: async (copyId, clipboard) => {
+        pieces.begin(copyId, clipboard, undefined);
+        return { digest: "held" };
+      },
       sendClipboardPiece: async (piece) => {
         pieces.take(piece);
+        return true;
       },
       dropClipboardPieces: async (copyId) => {
         pieces.drop(copyId);

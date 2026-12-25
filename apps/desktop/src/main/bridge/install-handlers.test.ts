@@ -34,7 +34,7 @@ beforeEach(async () => {
   electronMock.reset();
   userData = await mkdtemp(path.join(tmpdir(), "sidekicks-bridge-handlers-test-"));
   vi.resetModules();
-  const { installBridgeHandlers } = await import("./install-handlers.js");
+  const { createClipboardCopies, installBridgeHandlers } = await import("./install-handlers.js");
   const { DaemonLink } = await import("../services/daemon/link/status.js");
   const { FilePathRefs } = await import("./file-path/refs.js");
   const { PASTED_IMAGES_FOLDER_NAME, PastedImages } = await import("./native/file-intake.js");
@@ -49,7 +49,9 @@ beforeEach(async () => {
     log,
   });
   adoptWindowPort = vi.fn();
+  const operatingSystem = selectMainOperatingSystem(process.platform);
   installBridgeHandlers({
+    clipboardCopies: createClipboardCopies(operatingSystem),
     browser: { publishPaneRect: vi.fn(), act: vi.fn() },
     userData,
     filePathRefs,
@@ -81,7 +83,7 @@ beforeEach(async () => {
       },
     },
     // The host's own module, as the handlers write to this machine's disk.
-    operatingSystem: selectMainOperatingSystem(process.platform),
+    operatingSystem,
   });
 });
 

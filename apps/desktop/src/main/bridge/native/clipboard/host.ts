@@ -76,9 +76,19 @@ export interface ClipboardSystem {
   readonly pictureFormat: string;
 }
 
+const RAW_FORMAT_PREFIX = "electron application/osclipboard;format=";
+
 /** The type Electron reads and writes the system's own clipboard type `name` under, as is. */
 export function rawClipboardFormat(name: string): string {
-  return `electron application/osclipboard;format="${name}"`;
+  return `${RAW_FORMAT_PREFIX}"${name}"`;
+}
+
+/** Electron lists native format names alongside the comparable text representations. */
+export function isClipboardText(entry: HeldClipboardEntry): boolean {
+  return (
+    entry.types.some((type) => type.startsWith("text/")) &&
+    entry.types.every((type) => type.startsWith("text/") || type.startsWith(RAW_FORMAT_PREFIX))
+  );
 }
 
 /** Electron's own reading of `electronClipboard`: the plain text as text, the rest by MIME type. */

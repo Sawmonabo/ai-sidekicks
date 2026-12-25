@@ -46,7 +46,8 @@ export function macClipboardHost(electronClipboard: Electron.Clipboard): Clipboa
 
 /** `bytes` decoded as UTF-8, a chunk in each task, a character cut by a chunk's end kept whole. */
 async function decodedInChunks(bytes: Blob): Promise<string> {
-  const decoder = new TextDecoder();
+  // Pasteboard text is a string. A leading U+FEFF is part of that string.
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const parts: string[] = [];
   for (let start = 0; start < bytes.size; start += MAIN_TASK_CHUNK) {
     if (start > 0) {

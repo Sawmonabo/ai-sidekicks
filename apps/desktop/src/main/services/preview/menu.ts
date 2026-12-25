@@ -1,9 +1,13 @@
-import { Menu, clipboard, type MenuItemConstructorOptions, type WebContents } from "electron";
+import { Menu, type MenuItemConstructorOptions, type WebContents } from "electron";
 import { openExternalUrl } from "#main/windows/navigation.js";
+
+/** Link copies stay with their originating preview while the platform write is queued. */
+export type CopyLink = (text: string, sender: WebContents) => Promise<void>;
 
 /** Only a local press may show the menu or invoke OS actions. */
 export function installPageMenu(
   contents: WebContents,
+  copyLink: CopyLink,
   isRelayed: () => boolean,
   onFailure: (message: string) => void,
   navigate: ((kind: "back" | "forward" | "reload") => void) | undefined,
@@ -70,7 +74,9 @@ export function installPageMenu(
       items.push({
         label: "Copy link",
         click: () => {
-          clipboard.writeText(linkURL);
+          void copyLink(linkURL, contents).catch(() => {
+            onFailure("Couldn’t copy the link.");
+          });
         },
       });
     const address = linkURL || contents.getURL();

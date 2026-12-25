@@ -19,6 +19,7 @@ import * as z from "zod/mini";
 import { ClipboardPieces, type HeldClipboardCopy } from "#shared/clipboard-pieces.js";
 import type { ClipboardPiece, ClipboardSnapshot } from "#shared/preload-api.js";
 import {
+  isClipboardText,
   MAIN_TASK_CHUNK,
   type ClipboardFlavors,
   type ClipboardHost,
@@ -28,170 +29,259 @@ import {
 /** A page that sends a late copy's pieces: main lets its copies go once it is gone. */
 export interface ClipboardPieceSender {
   readonly id: number;
+  on(
+    event: "did-fail-load",
+    listener: (event: unknown, code: number, reason: string, url: string, main: boolean) => void,
+  ): unknown;
+  on(event: "did-navigate", listener: () => void): unknown;
+  on(event: "render-process-gone", listener: () => void): unknown;
   once(event: "destroyed", listener: () => void): unknown;
 }
 
-/**
- * Main's answers to the page's clipboard calls over `clipboards`: the copies it writes, and the
- * pieces of the late copy it holds for each clipboard. Each method throws a `ZodError` for a
- * request of the wrong shape, and an `Error` for the selection clipboard where the system keeps
- * none, before any clipboard is touched.
- */
+/** The request was superseded or released while the page was sending pieces. */
+export class ClipboardCopyReleased extends Error {
+  public constructor() {
+    super("A clipboard piece names a copy that is not held.");
+  }
+}
+
+/** Main's two independent clipboards, each with at most one active late copy across all pages. */
 export class ClipboardCopies {
-  readonly #clipboards: ClipboardHosts;
-  readonly #pieces = new ClipboardPieces();
-  readonly #systemTally = new ClipboardTally();
-  readonly #selectionTally = new ClipboardTally();
-  /** The pages whose going main hears, so it lets their copies go. */
+  readonly #system: ClipboardWriter;
+  readonly #selection: ClipboardWriter | undefined;
+  readonly #pieces = new ClipboardPieces<CopyRequest>();
   readonly #watchedSenderIds = new Set<number>();
 
   public constructor(clipboards: ClipboardHosts) {
-    this.#clipboards = clipboards;
+    this.#system = new ClipboardWriter(clipboards.system);
+    this.#selection = clipboards.selection && new ClipboardWriter(clipboards.selection);
   }
 
-  /** Put the page's text on the clipboard it names in one write. */
-  public async copyToClipboard(request: unknown): Promise<void> {
+  /** An immediate copy retires late work before waiting for any native write already in flight. */
+  public async copyToClipboard(request: unknown, sender: ClipboardPieceSender): Promise<void> {
     const { content, clipboard } = copyRequestSchema.parse(request);
-    const host = hostNamed(this.#clipboards, clipboard);
+    const writer = this.#writerFor(clipboard);
+    this.#watch(sender);
+    const held = this.#pieces.heldFor(clipboard);
+    if (held !== undefined) {
+      this.#pieces.drop(held.copyId);
+    }
     const { text, html } = content;
-    this.#tallyOf(clipboard).noteWrite();
-    await host.write(
+    await writer.write(
       html === undefined ? { "text/plain": text } : { "text/plain": text, "text/html": html },
+      sender.id,
     );
   }
 
-  /**
-   * What the clipboard the page names holds now, as the digest a later write compares against: the
-   * count of this app's writes to it, taken as the request arrives, then each entry's flavor types
-   * and its text flavors, read after.
-   */
-  public async takeClipboardSnapshot(request: unknown): Promise<ClipboardSnapshot> {
-    const { clipboard } = snapshotRequestSchema.parse(request);
-    const host = hostNamed(this.#clipboards, clipboard);
-    // Taken before the read, so a write of this app's landing while it reads counts as newer.
-    const writeCount = this.#tallyOf(clipboard).noteSnapshot();
-    // An app copying between the key press and this read is taken as what was held, and replaced.
-    const digest = digestWith(writeCount, await heldDigestOf(host));
-    return clipboard === undefined ? { digest } : { clipboard, digest };
+  /** Reserve this clipboard for the sender before reading it or accepting the first piece. */
+  public async takeClipboardSnapshot(
+    request: unknown,
+    sender: ClipboardPieceSender,
+  ): Promise<ClipboardSnapshot> {
+    const { copyId, clipboard } = snapshotRequestSchema.parse(request);
+    const writer = this.#writerFor(clipboard);
+    this.#watch(sender);
+    const copy = this.#pieces.begin(copyId, clipboard, new CopyRequest(sender.id));
+    const isHeld = () => this.#pieces.heldFor(clipboard) === copy;
+    try {
+      copy.owner.digest = await writer.snapshot(isHeld);
+      const digest = copy.owner.digest ?? "";
+      return clipboard === undefined ? { digest } : { clipboard, digest };
+    } catch (failure: unknown) {
+      if (isHeld()) {
+        this.#pieces.drop(copyId);
+      }
+      throw failure;
+    }
   }
 
-  /**
-   * Holds one piece of a late copy, for the clipboard it names, from `sender`. Throws for a piece
-   * naming a copy not held or one out of order, and for a copy past its bounds on size or count of
-   * pieces, which lets the copy go.
-   */
+  /** Accept only pieces from the page that reserved this target and only in the current phase. */
   public takeClipboardPiece(request: unknown, sender: ClipboardPieceSender): void {
-    const piece = clipboardPieceSchema.parse(request);
-    this.#watch(sender);
-    this.#pieces.take(piece);
-    const tally = this.#tallyOf(piece.clipboard);
-    if (piece.flavor !== "html" && piece.index === 0) {
-      tally.startCopy(piece.copyId, sender.id);
+    const result = clipboardPieceSchema.safeParse(request);
+    if (!result.success) {
+      const name = pieceNameSchema.safeParse(request);
+      if (name.success) this.#release(sender.id, name.data.copyId);
+      throw result.error;
     }
-    if (!tally.countPiece(piece)) {
+    const piece = result.data;
+    const copy = this.#pieces.heldFor(piece.clipboard);
+    if (copy?.copyId !== piece.copyId || copy.owner.senderId !== sender.id) {
+      throw new ClipboardCopyReleased();
+    }
+    if (
+      copy.owner.phase !== "receiving" &&
+      !(copy.owner.phase === "plain" && piece.flavor === "html")
+    ) {
+      this.#pieces.drop(piece.copyId);
+      throw new Error("A clipboard piece came out of order.");
+    }
+    this.#pieces.take(piece);
+    if (!copy.owner.countPiece(piece)) {
       this.#pieces.drop(piece.copyId);
       throw new Error("A clipboard copy is past main's bounds on its size or its count of pieces.");
     }
   }
 
-  /** Lets the copy a `{copyId}` request names go, when it is held. */
-  public dropClipboardPieces(request: unknown): void {
-    this.#pieces.drop(copyNamingSchema.parse(request).copyId);
+  /** A page can let go of only its own requests. */
+  public dropClipboardPieces(request: unknown, sender: ClipboardPieceSender): void {
+    const { copyId, beforeWrite } = dropRequestSchema.parse(request);
+    if (beforeWrite) {
+      const copy = this.#pieces.heldFor(undefined);
+      if (
+        copy?.copyId !== copyId ||
+        copy.owner.phase === "landing" ||
+        copy.owner.phase === "plain"
+      ) {
+        return;
+      }
+    }
+    this.#release(sender.id, copyId);
   }
 
-  /**
-   * Put a late copy on the clipboard its snapshot names, in one write, only while that clipboard
-   * still holds what it held when the snapshot was taken and this app wrote nothing to it since:
-   * `false`, writing nothing, once a newer copy holds it, or once main no longer holds the copy's
-   * pieces. Its text and formatted flavor, or its picture, come from its pieces, text joined a
-   * chunk at a time. Throws for a picture that is not a PNG.
-   */
-  public async copyToClipboardUnlessChanged(request: unknown): Promise<boolean> {
+  /** Commit the pieces once if the reservation, sender and original clipboard still match. */
+  public async copyToClipboardUnlessChanged(
+    request: unknown,
+    sender: ClipboardPieceSender,
+  ): Promise<boolean> {
     const { copyId, since } = unlessChangedRequestSchema.parse(request);
-    const host = hostNamed(this.#clipboards, since.clipboard);
-    const isHeld = () => this.#pieces.isHeld(copyId);
-    if (!isHeld()) {
-      return false;
-    }
-    const flavors = await joinedFlavorsOf(this.#pieces.copyOf(copyId), isHeld);
-    const tally = this.#tallyOf(since.clipboard);
-    // Electron reads only asynchronously: an app copying between this read and the write is lost.
-    const heldDigest = flavors === undefined ? undefined : await heldDigestOf(host);
+    const writer = this.#writerFor(since.clipboard);
+    const copy = this.#pieces.heldFor(since.clipboard);
     if (
-      flavors === undefined ||
-      heldDigest === undefined ||
-      digestWith(tally.writeCount, heldDigest) !== since.digest ||
-      !isHeld()
+      copy?.copyId !== copyId ||
+      copy.owner.senderId !== sender.id ||
+      copy.owner.phase !== "receiving" ||
+      (copy.text.length === 0 && copy.png.length === 0)
     ) {
       return false;
     }
-    tally.noteWrite();
-    tally.noteLanded(copyId);
-    await host.write(flavors);
-    return true;
-  }
-
-  /**
-   * Add the formatted flavor of the copy a `{copyId}` request names beside the plain text the
-   * system clipboard holds, writing both in one write, only while that text is still the copy's and
-   * no late copy was asked for since the text landed: `false`, writing nothing, otherwise, or once
-   * main no longer holds the copy's pieces. The copy's pieces are let go once it is decided. Throws
-   * for a copy whose pieces hold no formatted flavor.
-   */
-  public async addClipboardFormatting(request: unknown): Promise<boolean> {
-    const { copyId } = copyNamingSchema.parse(request);
-    const isHeld = () => this.#pieces.isHeld(copyId);
-    if (!isHeld()) {
-      return false;
-    }
-    const copy = this.#pieces.copyOf(copyId);
-    if (copy.html.length === 0) {
-      this.#pieces.drop(copyId);
-      throw new Error("A clipboard copy's formatting was asked for before its pieces were sent.");
-    }
-    const system = this.#clipboards.system;
+    copy.owner.phase = "writing";
+    const isHeld = () => this.#pieces.heldFor(since.clipboard) === copy;
+    let canFormat = false;
     try {
-      if (this.#systemTally.isSnapshotTakenSinceLanding(copyId)) {
-        return false;
-      }
-      // Electron reads a clipboard only asynchronously, so an app writing between this read and the
-      // write below loses its copy; no clipboard lets a reader make the two one step.
-      const heldText = await system.readText();
-      const html = (await holdsPieces(heldText, copy.text, isHeld))
-        ? await joinedInChunks(copy.html, isHeld)
-        : undefined;
+      const flavors = await joinedFlavorsOf(copy, isHeld);
       if (
-        html === undefined ||
+        flavors === undefined ||
         !isHeld() ||
-        this.#systemTally.isSnapshotTakenSinceLanding(copyId)
+        copy.owner.digest !== since.digest ||
+        (await writer.snapshot(isHeld)) !== since.digest
       ) {
         return false;
       }
-      await system.write({ "text/plain": heldText, "text/html": html });
+      if (!isHeld()) {
+        return false;
+      }
+      // Electron has no compare-and-write. Recheck before entering its atomic native write.
+      copy.owner.phase = "landing";
+      await writer.write(flavors, sender.id);
+      canFormat =
+        isHeld() &&
+        since.clipboard === undefined &&
+        copy.png.length === 0 &&
+        copy.html.length === 0;
+      if (canFormat) {
+        // Remember even the native format names so replacing plain text with a richer
+        // representation of the same words prevents a late formatting write.
+        const entries = await writer.host.readHeld().catch(() => []);
+        if (!isHeld() || entries.length !== 1 || !entries[0] || !isClipboardText(entries[0])) {
+          canFormat = false;
+          return true;
+        }
+        copy.owner.plainTypes = entries[0].types;
+        copy.owner.phase = "plain";
+      }
       return true;
     } finally {
-      this.#pieces.drop(copyId);
+      if (!canFormat && isHeld()) {
+        this.#pieces.drop(copyId);
+      }
     }
   }
 
-  #tallyOf(clipboard: "selection" | undefined): ClipboardTally {
-    return clipboard === undefined ? this.#systemTally : this.#selectionTally;
+  /** Attach formatting only to the current sender's surviving plain-text write. */
+  public async addClipboardFormatting(
+    request: unknown,
+    sender: ClipboardPieceSender,
+  ): Promise<boolean> {
+    const { copyId } = copyNamingSchema.parse(request);
+    const copy = this.#pieces.heldFor(undefined);
+    if (
+      copy?.copyId !== copyId ||
+      copy.owner.senderId !== sender.id ||
+      copy.owner.phase !== "plain"
+    ) {
+      return false;
+    }
+    copy.owner.phase = "writing";
+    const isHeld = () => this.#pieces.heldFor(undefined) === copy;
+    try {
+      if (copy.html.length === 0) {
+        throw new Error("A clipboard copy's formatting was asked for before its pieces were sent.");
+      }
+      const html = await joinedInChunks(copy.html, isHeld);
+      if (html === undefined || !isHeld()) {
+        return false;
+      }
+      // A newer formatted copy can carry exactly the same plain text.
+      const entries = await this.#system.host.readHeld();
+      if (
+        !isHeld() ||
+        entries.length !== 1 ||
+        entries[0] === undefined ||
+        !isClipboardText(entries[0]) ||
+        copy.owner.plainTypes.length !== entries[0].types.length ||
+        entries[0].types.some((type, index) => type !== copy.owner.plainTypes[index]) ||
+        !entries[0].types.includes("text/plain") ||
+        entries[0].types.some((type) => type.startsWith("text/") && type !== "text/plain")
+      ) {
+        return false;
+      }
+      const text = await this.#system.host.readText();
+      if (!isHeld() || !(await holdsPieces(text, copy.text, isHeld)) || !isHeld()) {
+        return false;
+      }
+      await this.#system.write({ "text/plain": text, "text/html": html }, sender.id);
+      return true;
+    } finally {
+      if (isHeld()) {
+        this.#pieces.drop(copyId);
+      }
+    }
   }
 
-  // One listener for each page's life, never one per copy.
+  #writerFor(clipboard: "selection" | undefined): ClipboardWriter {
+    const writer = clipboard === undefined ? this.#system : this.#selection;
+    if (writer === undefined) {
+      throw new Error("This system keeps no selection clipboard.");
+    }
+    return writer;
+  }
+
+  #release(senderId: number, copyId?: string): void {
+    if (copyId === undefined) {
+      this.#system.forget(senderId);
+      this.#selection?.forget(senderId);
+    }
+    for (const clipboard of [undefined, "selection"] as const) {
+      const copy = this.#pieces.heldFor(clipboard);
+      if (copy?.owner.senderId === senderId && (copyId === undefined || copy.copyId === copyId)) {
+        this.#pieces.drop(copy.copyId);
+      }
+    }
+  }
+
   #watch(sender: ClipboardPieceSender): void {
     if (this.#watchedSenderIds.has(sender.id)) {
       return;
     }
     this.#watchedSenderIds.add(sender.id);
+    sender.on("did-navigate", () => this.#release(sender.id));
+    sender.on("did-fail-load", (_event, _code, _reason, _url, main) => {
+      if (main) this.#release(sender.id);
+    });
+    sender.on("render-process-gone", () => this.#release(sender.id));
     sender.once("destroyed", () => {
       this.#watchedSenderIds.delete(sender.id);
-      for (const tally of [this.#systemTally, this.#selectionTally]) {
-        const copyId = tally.copyIdSentBy(sender.id);
-        if (copyId !== undefined) {
-          this.#pieces.drop(copyId);
-        }
-      }
+      this.#release(sender.id);
     });
   }
 }
@@ -217,12 +307,23 @@ const COPY_PICTURE_MAX_BYTES = 1_073_741_824;
  */
 const COPY_MAX_PIECES = 1_048_576;
 
-const copyNamingSchema = z.strictObject({ copyId: z.string() });
+const copyIdSchema = z.string().check(z.minLength(1), z.maxLength(128));
 
-const clipboardContentSchema = z.strictObject({
-  text: z.string(),
-  html: z.optional(z.string()),
+const pieceNameSchema = z.object({ copyId: copyIdSchema });
+
+const copyNamingSchema = z.strictObject({ copyId: copyIdSchema });
+
+const dropRequestSchema = z.strictObject({
+  copyId: copyIdSchema,
+  beforeWrite: z.optional(z.literal(true)),
 });
+
+const clipboardContentSchema = z
+  .strictObject({
+    text: z.string(),
+    html: z.optional(z.string()),
+  })
+  .check(z.refine(({ text, html }) => text.length + (html?.length ?? 0) <= MAIN_TASK_CHUNK));
 
 const pieceIndexSchema = z.int().check(z.minimum(0));
 
@@ -231,21 +332,28 @@ const clipboardNameSchema = z.optional(z.literal("selection"));
 // A piece is at most one of main's task chunks, so taking and joining it stays within one task.
 const clipboardPieceSchema = z.union([
   z.strictObject({
-    copyId: z.string(),
+    copyId: copyIdSchema,
     clipboard: clipboardNameSchema,
     flavor: z.enum(["text", "html"]),
     index: pieceIndexSchema,
     piece: z.string().check(z.maxLength(MAIN_TASK_CHUNK)),
   }),
   z.strictObject({
-    copyId: z.string(),
+    copyId: copyIdSchema,
     clipboard: clipboardNameSchema,
     flavor: z.literal("png"),
     index: pieceIndexSchema,
     // A `Uint8Array` arrives over IPC on its own `ArrayBuffer`, never a shared one.
     piece: z
       .instanceof(Uint8Array<ArrayBuffer>)
-      .check(z.refine((bytes) => bytes.byteLength <= MAIN_TASK_CHUNK)),
+      .check(
+        z.refine(
+          (bytes) =>
+            bytes.buffer instanceof ArrayBuffer &&
+            bytes.byteLength === bytes.buffer.byteLength &&
+            bytes.byteLength <= MAIN_TASK_CHUNK,
+        ),
+      ),
   }),
 ]);
 
@@ -254,103 +362,117 @@ const copyRequestSchema = z.strictObject({
   clipboard: clipboardNameSchema,
 });
 
-const snapshotRequestSchema = z.strictObject({ clipboard: clipboardNameSchema });
+const snapshotRequestSchema = z.strictObject({
+  copyId: copyIdSchema,
+  clipboard: clipboardNameSchema,
+});
 
 const unlessChangedRequestSchema = z.strictObject({
-  copyId: z.string(),
+  copyId: copyIdSchema,
   since: z.strictObject({ clipboard: clipboardNameSchema, digest: z.string() }),
 });
 
-/**
- * What main counts of one clipboard: the held copy's size, its count of pieces and the page that
- * sent it; this app's writes to it; and the snapshots taken of it, against the late copy that
- * landed last.
- */
-class ClipboardTally {
-  #copy: TalliedCopy | undefined;
-  #writeCount = 0;
-  #snapshotCount = 0;
-  /** The late copy that landed last, and how many snapshots had been taken when it did. */
-  #landed: { readonly copyId: string; readonly snapshotCount: number } | undefined;
+/** State of the single copy a page currently holds on this clipboard. */
+class CopyRequest {
+  public readonly senderId: number;
+  public digest: string | undefined;
+  public plainTypes: readonly string[] = [];
+  public phase: "receiving" | "writing" | "landing" | "plain" = "receiving";
+  #textLength = 0;
+  #htmlLength = 0;
+  #pictureBytes = 0;
+  #pieceCount = 0;
 
-  /** How many times this app wrote to the clipboard. */
-  public get writeCount(): number {
-    return this.#writeCount;
+  public constructor(senderId: number) {
+    this.senderId = senderId;
   }
 
-  public noteWrite(): void {
-    this.#writeCount += 1;
-  }
-
-  /** Counts a snapshot taken; the count of this app's writes it is taken after. */
-  public noteSnapshot(): number {
-    this.#snapshotCount += 1;
-    return this.#writeCount;
-  }
-
-  public noteLanded(copyId: string): void {
-    this.#landed = { copyId, snapshotCount: this.#snapshotCount };
-  }
-
-  /** Whether a snapshot was taken since the late copy `copyId` names landed, or it never did. */
-  public isSnapshotTakenSinceLanding(copyId: string): boolean {
-    return this.#landed?.copyId !== copyId || this.#landed.snapshotCount !== this.#snapshotCount;
-  }
-
-  public startCopy(copyId: string, senderId: number): void {
-    this.#copy = { copyId, senderId, textLength: 0, htmlLength: 0, pictureBytes: 0, pieceCount: 0 };
-  }
-
-  /** Counts a piece of the held copy: whether the copy stays within its bounds. */
+  /** Counts the piece and reports whether it stays within all of main's limits. */
   public countPiece(piece: ClipboardPiece): boolean {
-    const copy = this.#copy;
-    if (copy?.copyId !== piece.copyId) {
-      return true;
-    }
-    copy.pieceCount += 1;
+    this.#pieceCount += 1;
     if (piece.flavor === "png") {
-      copy.pictureBytes += piece.piece.byteLength;
+      this.#pictureBytes += piece.piece.byteLength;
     } else if (piece.flavor === "text") {
-      copy.textLength += piece.piece.length;
+      this.#textLength += piece.piece.length;
     } else {
-      copy.htmlLength += piece.piece.length;
+      this.#htmlLength += piece.piece.length;
     }
     return (
-      copy.pieceCount <= COPY_MAX_PIECES &&
-      copy.pictureBytes <= COPY_PICTURE_MAX_BYTES &&
-      copy.textLength <= COPY_TEXT_MAX_LENGTH &&
-      copy.htmlLength <= COPY_TEXT_MAX_LENGTH
+      this.#pieceCount <= COPY_MAX_PIECES &&
+      this.#pictureBytes <= COPY_PICTURE_MAX_BYTES &&
+      this.#textLength <= COPY_TEXT_MAX_LENGTH &&
+      this.#htmlLength <= COPY_TEXT_MAX_LENGTH
     );
   }
+}
 
-  /** The held copy's id when the page `senderId` names sent it. */
-  public copyIdSentBy(senderId: number): string | undefined {
-    return this.#copy?.senderId === senderId ? this.#copy.copyId : undefined;
+/** Writes to one native clipboard in order. New requests wait only for writes, never old reads. */
+class ClipboardWriter {
+  public readonly host: ClipboardHost;
+  #idle: PromiseWithResolvers<void> | undefined;
+  #waiting: ClipboardWrite | undefined;
+  #writeCount = 0;
+
+  public constructor(host: ClipboardHost) {
+    this.host = host;
+  }
+
+  /** The clipboard after earlier writes. An uncomparable or abandoned reading cannot authorize. */
+  public async snapshot(isHeld: () => boolean): Promise<string | undefined> {
+    const count = this.#writeCount;
+    if (this.#idle !== undefined) {
+      await this.#idle.promise;
+      if (!isHeld()) {
+        return undefined;
+      }
+    }
+    const digest = await heldDigestOf(this.host, isHeld);
+    return digest === undefined ? undefined : `${String(count)}:${digest}`;
+  }
+
+  /** One outstanding write and at most the latest waiting press. */
+  public write(flavors: ClipboardFlavors, senderId: number): Promise<void> {
+    this.#writeCount += 1;
+    const result = Promise.withResolvers<void>();
+    if (this.#idle === undefined) {
+      this.#idle = Promise.withResolvers<void>();
+      void this.#send({ flavors, senderId, result });
+    } else {
+      this.#waiting?.result.reject(new Error("A newer clipboard request replaced this one."));
+      this.#waiting = { flavors, senderId, result };
+    }
+    return result.promise;
+  }
+
+  /** Retire queued work when the page goes away. Native writes already in progress cannot stop. */
+  public forget(senderId: number): void {
+    if (this.#waiting?.senderId !== senderId) return;
+    this.#waiting.result.reject(new ClipboardCopyReleased());
+    this.#waiting = undefined;
+  }
+
+  async #send(write: ClipboardWrite): Promise<void> {
+    try {
+      await this.host.write(write.flavors);
+      write.result.resolve();
+    } catch (failure: unknown) {
+      write.result.reject(failure);
+    }
+    const next = this.#waiting;
+    this.#waiting = undefined;
+    if (next === undefined) {
+      this.#idle?.resolve();
+      this.#idle = undefined;
+    } else {
+      void this.#send(next);
+    }
   }
 }
 
-/** A held copy as its clipboard's tally counts it. */
-interface TalliedCopy {
-  readonly copyId: string;
+interface ClipboardWrite {
   readonly senderId: number;
-  textLength: number;
-  htmlLength: number;
-  pictureBytes: number;
-  pieceCount: number;
-}
-
-/** The clipboard `clipboard` names; throws for the selection one where the system keeps none. */
-function hostNamed(clipboards: ClipboardHosts, clipboard: "selection" | undefined): ClipboardHost {
-  const host = clipboard === undefined ? clipboards.system : clipboards.selection;
-  if (host === undefined) {
-    throw new Error("This system keeps no selection clipboard.");
-  }
-  return host;
-}
-
-/** A snapshot's digest: this app's writes counted, and the digest of what the clipboard holds. */
-function digestWith(writeCount: number, heldDigest: string): string {
-  return `${String(writeCount)}:${heldDigest}`;
+  readonly flavors: ClipboardFlavors;
+  readonly result: PromiseWithResolvers<void>;
 }
 
 /**
@@ -359,7 +481,7 @@ function digestWith(writeCount: number, heldDigest: string): string {
  * let go. Throws for a picture that is not a PNG.
  */
 async function joinedFlavorsOf(
-  copy: HeldClipboardCopy,
+  copy: HeldClipboardCopy<CopyRequest>,
   isHeld: () => boolean,
 ): Promise<ClipboardFlavors | undefined> {
   if (copy.png.length > 0) {
@@ -450,20 +572,32 @@ async function holdsPieces(
 
 /**
  * A digest of each entry `host` holds: its flavor types and its text flavors' bytes, each counted
- * by its size so no two holdings run together. A picture or file is told apart by its types alone.
+ * by its size so no two holdings run together. Never open an unrelated file or picture.
  * A flavor is read a chunk at a time, each chunk in a task of its own, which feeds one hash the
  * same bytes in the same order as one read would.
  */
-async function heldDigestOf(host: ClipboardHost): Promise<string> {
+async function heldDigestOf(
+  host: ClipboardHost,
+  isHeld: () => boolean,
+): Promise<string | undefined> {
   const hash = createHash("sha256");
   for (const entry of await host.readHeld()) {
+    if (!isHeld()) {
+      return undefined;
+    }
     hash.update(`entry:${String(entry.types.length)}\u0000`);
     for (const type of entry.types) {
+      if (!isHeld()) {
+        return undefined;
+      }
       const bytes = type.startsWith("text/") ? await entry.read(type) : undefined;
       hash.update(`${type}\u0000${String(bytes?.size ?? 0)}\u0000`);
       for (let start = 0; bytes !== undefined && start < bytes.size; start += MAIN_TASK_CHUNK) {
         if (start > 0) {
           await nextTask();
+        }
+        if (!isHeld()) {
+          return undefined;
         }
         const chunk = await bytes.slice(start, start + MAIN_TASK_CHUNK).arrayBuffer();
         hash.update(new Uint8Array(chunk));

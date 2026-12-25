@@ -122,7 +122,7 @@ export function ShellScreen(props: {
     if (chordMatchesEvent(CLIPBOARD.copy, event.nativeEvent)) {
       if (adapter.selection) copy.copy();
     } else if (chordMatchesEvent(CLIPBOARD.paste, event.nativeEvent)) {
-      if (adapter.isWriteEnabled) {
+      if (event.nativeEvent.isTrusted && adapter.isWriteEnabled) {
         void pasteInWindow(
           props.bridge,
           ownerWindow.name,

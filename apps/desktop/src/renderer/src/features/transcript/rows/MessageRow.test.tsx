@@ -140,7 +140,7 @@ describe("a message's Copy", () => {
     const sendPiece = fixture.bridge.native.sendClipboardPiece.bind(fixture.bridge.native);
     vi.spyOn(fixture.bridge.native, "sendClipboardPiece").mockImplementation(async (piece) => {
       pieceLengths.push(piece.piece.length);
-      await sendPiece(piece);
+      return await sendPiece(piece);
     });
     renderMessageCard({
       id: "reply-long",

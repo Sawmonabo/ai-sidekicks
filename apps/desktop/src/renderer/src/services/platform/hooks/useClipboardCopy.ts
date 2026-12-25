@@ -38,6 +38,7 @@ export function useClipboardCopy(
   const [status, setStatus] = useState<ClipboardCopyStatus>("rest");
   const resetHandle = useRef<ScheduledHandle | undefined>(undefined);
   const mounted = useRef(true);
+  const latest = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -67,22 +68,36 @@ export function useClipboardCopy(
     }, TRANSIENT_STATUS_DURATION_MS);
   };
 
-  const copy = (): void => {
+  const write = async (onReplaced: () => void): Promise<boolean> => {
     const built = typeof content === "function" ? content() : content;
     // Content ready now is written at once; content still being built is written once it is.
-    const written =
-      built instanceof Promise
-        ? copyOnceBuilt(bridge, ownerWindow, async (write) => write(await built))
-        : copyReadyContent(bridge, ownerWindow, built);
-    written.then(
+    return built instanceof Promise
+      ? await copyOnceBuilt(
+          bridge,
+          ownerWindow,
+          async (send) => send(await built),
+          undefined,
+          undefined,
+          onReplaced,
+        )
+      : await copyReadyContent(bridge, ownerWindow, built, undefined, onReplaced);
+  };
+
+  const copy = (): void => {
+    const press = ++latest.current;
+    write(() => {
+      if (latest.current === press) latest.current += 1;
+    }).then(
       (isWritten) => {
-        if (isWritten) {
+        if (isWritten && latest.current === press) {
           settle("copied");
         }
       },
       (failure: unknown) => {
-        recordRejectedRequest("services/platform/useClipboardCopy", "copy-failed", failure);
-        settle("failed");
+        if (latest.current === press) {
+          recordRejectedRequest("services/platform/useClipboardCopy", "copy-failed", failure);
+          settle("failed");
+        }
       },
     );
   };

@@ -260,7 +260,7 @@ export async function bridgeOverLink(
   windowContext: WindowHandlerContext = idleWindowContext(),
   filePathRefs?: FilePathRefs,
 ): Promise<PreloadApi> {
-  const { installBridgeHandlers } = await import("./install-handlers.js");
+  const { createClipboardCopies, installBridgeHandlers } = await import("./install-handlers.js");
   const { createPreloadApi } = await import("#preload/api.js");
   const { FilePathRefs } = await import("./file-path/refs.js");
   const { PASTED_IMAGES_FOLDER_NAME, PastedImages } = await import("./native/file-intake.js");
@@ -274,7 +274,9 @@ export async function bridgeOverLink(
     filePathRefs: refs,
     log,
   });
+  const operatingSystem = selectMainOperatingSystem(process.platform);
   installBridgeHandlers({
+    clipboardCopies: createClipboardCopies(operatingSystem),
     browser: { publishPaneRect: vi.fn(), act: vi.fn() },
     userData,
     filePathRefs: refs,
@@ -292,7 +294,7 @@ export async function bridgeOverLink(
     appDiagnosticRelay: new AppDiagnosticRelay({ link, log, now: () => new Date() }),
     windowContext,
     // The host's own module, as the handlers write to this machine's disk.
-    operatingSystem: selectMainOperatingSystem(process.platform),
+    operatingSystem,
   });
   return createPreloadApi([
     ...appFactsSwitches({

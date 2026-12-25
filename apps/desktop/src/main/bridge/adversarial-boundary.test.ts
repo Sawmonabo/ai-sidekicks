@@ -253,26 +253,26 @@ async function refusalOf(answer: Promise<unknown>): Promise<string | undefined> 
 }
 
 /** Sends main a late copy's first and only text piece, under `copyId`. */
-async function sendTextPiece(copyId: string): Promise<void> {
+async function sendTextPiece(copyId: string): Promise<ClipboardSnapshot> {
+  await invoke(BRIDGE_CHANNELS.dropClipboardPieces, { copyId });
+  const since = await clipboardSnapshot(copyId);
   await invoke(BRIDGE_CHANNELS.sendClipboardPiece, {
     copyId,
     flavor: "text",
     index: 0,
     piece: "a",
   });
+  return since;
 }
 
-/** The digest main's snapshot reads of what the clipboard holds now. */
-async function heldDigest(): Promise<string> {
-  return ((await invoke(BRIDGE_CHANNELS.takeClipboardSnapshot, {})) as ClipboardSnapshot).digest;
+/** Open the named copy before sending any of its pieces. */
+async function clipboardSnapshot(copyId: string): Promise<ClipboardSnapshot> {
+  return (await invoke(BRIDGE_CHANNELS.takeClipboardSnapshot, { copyId })) as ClipboardSnapshot;
 }
 
 /** Writes the late copy `copyId` names onto the clipboard as it is held. */
-async function writeLateCopy(copyId: string): Promise<unknown> {
-  return invoke(BRIDGE_CHANNELS.copyToClipboardUnlessChanged, {
-    copyId,
-    since: { digest: await heldDigest() },
-  });
+async function writeLateCopy(copyId: string, since: ClipboardSnapshot): Promise<unknown> {
+  return invoke(BRIDGE_CHANNELS.copyToClipboardUnlessChanged, { copyId, since });
 }
 
 /** The pictures main has kept in its paste folder; none while the folder is not made yet. */
@@ -297,9 +297,8 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
   // A token main minted to attach the file, which no verb that opens a path takes.
   const attachToken = await invoke(BRIDGE_CHANNELS.getDroppedFileRef, droppedFile);
   const droppedTokens: unknown[] = [];
-  // The drop's probe copy is sent once, on its first reading, so every later reading sees it held
-  // until the accepted drop lets it go.
-  let isDropProbeSent = false;
+  let pieceProbe: ClipboardSnapshot | undefined;
+  let dropProbe: ClipboardSnapshot | undefined;
   const appearance = {
     choice: { theme: "graphite", scheme: "dark", textSize: 18, transcriptWidth: 44 },
     grounds: THEME_GROUNDS.meridian,
@@ -384,9 +383,15 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
     },
     {
       member: "native.takeClipboardSnapshot",
-      refused: [{ clipboard: "system" }, { clipboard: 7 }, { extra: true }, "a", null],
+      refused: [
+        { copyId: "probe", clipboard: "system" },
+        { copyId: "probe", clipboard: 7 },
+        { copyId: "probe", extra: true },
+        "a",
+        null,
+      ],
       refusal: SCHEMA_REFUSAL,
-      accepted: {},
+      accepted: { copyId: "probe" },
       send: (payload) => invoke(BRIDGE_CHANNELS.takeClipboardSnapshot, payload),
       acted: () => clipboardReads.length,
     },
@@ -406,22 +411,29 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
       ],
       refusal: SCHEMA_REFUSAL,
       accepted: { copyId: "piece-probe", flavor: "text", index: 0, piece: "a" },
-      send: (payload) => invoke(BRIDGE_CHANNELS.sendClipboardPiece, payload),
+      send: async (payload) => {
+        await invoke(BRIDGE_CHANNELS.dropClipboardPieces, { copyId: "piece-probe" });
+        pieceProbe = await clipboardSnapshot("piece-probe");
+        return await invoke(BRIDGE_CHANNELS.sendClipboardPiece, payload);
+      },
       // Whether a late copy of the probe's pieces is written, or not for want of them.
-      acted: () => writeLateCopy("piece-probe"),
+      acted: async () => {
+        pieceProbe ??= await clipboardSnapshot("piece-probe");
+        return await writeLateCopy("piece-probe", pieceProbe);
+      },
     },
     {
       member: "native.dropClipboardPieces",
       refused: [{ copyId: 7 }, { copyId: "drop-probe", extra: true }, "drop-probe", null],
       refusal: SCHEMA_REFUSAL,
       accepted: { copyId: "drop-probe" },
-      send: (payload) => invoke(BRIDGE_CHANNELS.dropClipboardPieces, payload),
+      send: async (payload) => {
+        dropProbe = await sendTextPiece("drop-probe");
+        return await invoke(BRIDGE_CHANNELS.dropClipboardPieces, payload);
+      },
       acted: async () => {
-        if (!isDropProbeSent) {
-          isDropProbeSent = true;
-          await sendTextPiece("drop-probe");
-        }
-        return await writeLateCopy("drop-probe");
+        dropProbe ??= await sendTextPiece("drop-probe");
+        return await writeLateCopy("drop-probe", dropProbe);
       },
     },
     {
@@ -440,12 +452,10 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
       refusal: SCHEMA_REFUSAL,
       accepted: acceptedLateWrite,
       send: async (payload) => {
-        await sendTextPiece("late");
+        const since = await sendTextPiece("late");
         return await invoke(
           BRIDGE_CHANNELS.copyToClipboardUnlessChanged,
-          payload === acceptedLateWrite
-            ? { copyId: "late", since: { digest: await heldDigest() } }
-            : payload,
+          payload === acceptedLateWrite ? { copyId: "late", since } : payload,
         );
       },
       acted: () => clipboardWrites.length,
@@ -462,10 +472,10 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
       refusal: SCHEMA_REFUSAL,
       accepted: acceptedFormatting,
       send: async (payload) => {
-        await sendTextPiece("formatted");
+        const since = await sendTextPiece("formatted");
         // Formatting goes beside its copy's text once that text landed, which writes once itself.
         if (payload === acceptedFormatting) {
-          expect(await writeLateCopy("formatted")).toBe(true);
+          expect(await writeLateCopy("formatted", since)).toBe(true);
           formattingTextWrites += 1;
         }
         await invoke(BRIDGE_CHANNELS.sendClipboardPiece, {

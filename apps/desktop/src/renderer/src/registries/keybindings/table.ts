@@ -17,7 +17,11 @@
 import type { KeybindingPress } from "tinykeys";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
-import { isTerminalTarget, isTextEntryTarget } from "#renderer/lib/editable-target.js";
+import {
+  hasSelectedInputText,
+  isTerminalTarget,
+  isTextEntryTarget,
+} from "#renderer/lib/editable-target.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { CommandRegistry } from "../commands/registry.js";
@@ -262,11 +266,15 @@ function hasCopySelection(event: KeyboardEvent): boolean {
   if (!isHTMLElement(target)) return false;
   const document = target.ownerDocument;
   const view = document.defaultView;
-  if (
-    view &&
-    (target instanceof view.HTMLTextAreaElement || target instanceof view.HTMLInputElement)
-  ) {
-    return target.selectionStart !== target.selectionEnd;
+  if (!view) return false;
+  if (hasSelectedInputText(target) || document.getSelection()?.isCollapsed === false) {
+    return true;
   }
-  return document.getSelection()?.isCollapsed === false;
+  // A virtualized selection may have no native range. Ask the document's copy owner
+  // before interpreting this press as a command. The event itself has no default action.
+  if (document.dispatchEvent(new view.ClipboardEvent("copy", { cancelable: true }))) {
+    return false;
+  }
+  event.preventDefault();
+  return true;
 }

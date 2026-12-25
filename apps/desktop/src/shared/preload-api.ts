@@ -181,8 +181,8 @@ export type ClipboardContent = TextClipboardContent | PictureClipboardContent;
 /**
  * One piece of a late copy, sent to main ahead of the write that names the copy, so no one message
  * carries a long text or a whole picture: a piece of its text or of its formatted flavor, or of a
- * picture's PNG bytes. `index` counts the flavor's pieces from 0, and the first piece of the text
- * or of the picture starts the copy, in place of any copy main holds for the same clipboard.
+ * picture's PNG bytes. `index` counts the flavor's pieces from 0. The page reserves the copy
+ * with its snapshot before sending pieces, even when work on their content finishes later.
  * `clipboard` names the selection clipboard; absent, the system one. Main holds one copy per
  * clipboard.
  */
@@ -626,18 +626,17 @@ export interface PreloadApi {
      */
     copyToClipboard(content: TextClipboardContent, clipboard?: "selection"): Promise<void>;
     /**
-     * What the system clipboard, or the selection one, holds now, for a copy whose content comes
-     * later to write against; refused as `copyToClipboard` refuses the clipboard.
+     * Reserve this clipboard for a copy whose content comes later. Its snapshot can authorize
+     * only that copy from this page. A newer reservation immediately retires the previous one.
      */
-    takeClipboardSnapshot(clipboard?: "selection"): Promise<ClipboardSnapshot>;
+    takeClipboardSnapshot(copyId: string, clipboard?: "selection"): Promise<ClipboardSnapshot>;
     /**
-     * Hand main one piece of a late copy's text, formatted flavor or picture. Refused for a piece
-     * naming a copy main does not hold, for one out of its flavor's order, and for a copy past
-     * main's bounds on its size or its count of pieces; the last two also let the copy go.
+     * Hand main one piece, returning false once its copy was released. Ordering and size errors
+     * reject and release the copy.
      */
-    sendClipboardPiece(piece: ClipboardPiece): Promise<void>;
-    /** Let the pieces of the copy `copyId` names go, when main holds them. */
-    dropClipboardPieces(copyId: string): Promise<void>;
+    sendClipboardPiece(piece: ClipboardPiece): Promise<boolean>;
+    /** A clipboard change retires a pending copy only until it begins its own native write. */
+    dropClipboardPieces(copyId: string, beforeWrite?: true): Promise<void>;
     /**
      * Put the copy whose pieces were sent under `copyId`, its text and formatted flavor or its
      * picture, on the clipboard `since` names in one write, only while that clipboard still holds

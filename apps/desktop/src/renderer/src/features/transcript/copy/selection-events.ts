@@ -53,6 +53,7 @@ export type ReleasedEventStretch = SessionStoreState["releasedStretches"][number
 
 /** What a copy reads the events of its selection with. */
 export interface SelectedEventsRead {
+  readonly signal?: AbortSignal;
   readonly readPage: TranscriptPageRead;
   readonly sessionId: string;
   /** Whether this copy is still the newest; a newer one stops its reads. */
@@ -276,11 +277,14 @@ async function readBackward(
   // Newest page first; joined once, oldest first, at the end.
   const pages: ProjectedSessionEvent[][] = [];
   for (let next = cursor; next !== undefined; ) {
-    const reply = await read.readPage({
-      sessionId: heldIdAsWireId(read.sessionId),
-      beforeCursor: next,
-      limit: TRANSCRIPT_READ_LIMIT_MAX,
-    });
+    const reply = await read.readPage(
+      {
+        sessionId: heldIdAsWireId(read.sessionId),
+        beforeCursor: next,
+        limit: TRANSCRIPT_READ_LIMIT_MAX,
+      },
+      read.signal === undefined ? undefined : { signal: read.signal },
+    );
     if (!read.isCurrent()) {
       return undefined;
     }

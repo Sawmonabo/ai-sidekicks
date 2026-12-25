@@ -115,15 +115,15 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
       copyToClipboard: async (content, clipboard): Promise<void> => {
         await ipcRenderer.invoke(BRIDGE_CHANNELS.copyToClipboard, { content, clipboard });
       },
-      takeClipboardSnapshot: async (clipboard): Promise<ClipboardSnapshot> =>
+      takeClipboardSnapshot: async (copyId, clipboard): Promise<ClipboardSnapshot> =>
         (await ipcRenderer.invoke(BRIDGE_CHANNELS.takeClipboardSnapshot, {
+          copyId,
           clipboard,
         })) as ClipboardSnapshot,
-      sendClipboardPiece: async (piece): Promise<void> => {
-        await ipcRenderer.invoke(BRIDGE_CHANNELS.sendClipboardPiece, piece);
-      },
-      dropClipboardPieces: async (copyId): Promise<void> => {
-        await ipcRenderer.invoke(BRIDGE_CHANNELS.dropClipboardPieces, { copyId });
+      sendClipboardPiece: async (piece): Promise<boolean> =>
+        (await ipcRenderer.invoke(BRIDGE_CHANNELS.sendClipboardPiece, piece)) as boolean,
+      dropClipboardPieces: async (copyId, beforeWrite): Promise<void> => {
+        await ipcRenderer.invoke(BRIDGE_CHANNELS.dropClipboardPieces, { copyId, beforeWrite });
       },
       copyToClipboardUnlessChanged: async (copyId, since): Promise<boolean> =>
         (await ipcRenderer.invoke(BRIDGE_CHANNELS.copyToClipboardUnlessChanged, {

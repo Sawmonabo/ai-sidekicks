@@ -14,9 +14,11 @@ import type { MainDaemonClient } from "../daemon/client/process.js";
 import type { PageHostRequest, PageHostReply } from "../daemon/client/messages.js";
 import { cookiesOf, openPartition, forgetSavedSites, writeCookies } from "./partition.js";
 import { stageDownload } from "./download.js";
+import type { CopyLink } from "./menu.js";
 import { HostedPage } from "./page.js";
 
 interface PageOptions {
+  readonly copyLink: CopyLink;
   readonly keyboard: KeyboardInputRules;
   readonly link: DaemonLink;
   readonly windows: Pick<
@@ -191,6 +193,7 @@ export class PreviewPages implements BrowserPlacementBridge {
     }
     const { onFailure } = this.#options;
     const page = new HostedPage({
+      copyLink: this.#options.copyLink,
       keyboard: this.#options.keyboard,
       client: () => this.#client,
       onConditions: (reading) => {

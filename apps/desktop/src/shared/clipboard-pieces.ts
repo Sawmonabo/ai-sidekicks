@@ -6,21 +6,37 @@
 import type { ClipboardContent, ClipboardPiece } from "./preload-api.js";
 
 /** The pieces held for one late copy, each flavor's in the order they were sent. */
-export interface HeldClipboardCopy {
+export interface HeldClipboardCopy<Owner = undefined> {
+  readonly owner: Owner;
   readonly copyId: string;
   readonly text: readonly string[];
   readonly html: readonly string[];
   readonly png: readonly Uint8Array<ArrayBuffer>[];
 }
 
-/**
- * The pieces of the late copy held for each clipboard, sent ahead of its write: a copy's first
- * text or picture piece takes the place of the copy held for its clipboard, so one copy's pieces
- * are held for each clipboard at a time.
- */
-export class ClipboardPieces {
-  #systemCopy: MutableClipboardCopy | undefined;
-  #selectionCopy: MutableClipboardCopy | undefined;
+/** A snapshot reserves its clipboard before any asynchronous reading or piece delivery. */
+export class ClipboardPieces<Owner = undefined> {
+  #systemCopy: MutableClipboardCopy<Owner> | undefined;
+  #selectionCopy: MutableClipboardCopy<Owner> | undefined;
+
+  /** Retires the previous copy. A name active on either clipboard cannot be claimed again. */
+  public begin(
+    copyId: string,
+    clipboard: "selection" | undefined,
+    owner: Owner,
+  ): HeldClipboardCopy<Owner> {
+    if (this.#copyNamed(copyId) !== undefined) {
+      throw new Error("A clipboard copy is already held under that name.");
+    }
+    const copy: MutableClipboardCopy<Owner> = { copyId, owner, text: [], html: [], png: [] };
+    this.#hold(clipboard, copy);
+    return copy;
+  }
+
+  /** The current request, also its identity across waits, until it is replaced or dropped. */
+  public heldFor(clipboard: "selection" | undefined): HeldClipboardCopy<Owner> | undefined {
+    return clipboard === undefined ? this.#systemCopy : this.#selectionCopy;
+  }
 
   /**
    * Takes one piece. Throws for a piece naming a copy not held for its clipboard, which leaves the
@@ -29,14 +45,15 @@ export class ClipboardPieces {
    */
   public take(piece: ClipboardPiece): void {
     const { copyId, index, clipboard } = piece;
-    if (piece.flavor !== "html" && index === 0) {
-      this.#hold(clipboard, { copyId, text: [], html: [], png: [] });
-    }
-    const copy = this.#heldFor(clipboard);
-    if (copy?.copyId !== copyId) {
+    const copy = this.#copyNamed(copyId);
+    if (copy === undefined || copy !== this.heldFor(clipboard)) {
       throw new Error("A clipboard piece names a copy that is not held.");
     }
-    if (index !== copy[piece.flavor].length) {
+    if (
+      index !== copy[piece.flavor].length ||
+      (piece.flavor === "png" ? copy.text.length > 0 : copy.png.length > 0) ||
+      (piece.flavor === "html" && copy.text.length === 0)
+    ) {
       this.#hold(clipboard, undefined);
       throw new Error("A clipboard piece came out of order.");
     }
@@ -57,22 +74,16 @@ export class ClipboardPieces {
     }
   }
 
-  /** Whether the copy `copyId` names is still held for its clipboard. */
-  public isHeld(copyId: string): boolean {
-    return this.#copyNamed(copyId) !== undefined;
-  }
-
-  /** The pieces held for the copy `copyId` names, unjoined. Throws for a copy not held. */
-  public copyOf(copyId: string): HeldClipboardCopy {
-    return this.#piecesOf(copyId);
-  }
-
   /**
    * What the copy `copyId` names puts on the clipboard, its pieces joined: its picture, or its text
    * and its formatted flavor when pieces of one were sent. Throws for a copy not held.
    */
   public contentOf(copyId: string): ClipboardContent {
-    const { text, html, png } = this.#piecesOf(copyId);
+    const copy = this.#copyNamed(copyId);
+    if (copy === undefined) {
+      throw new Error("A clipboard piece names a copy that is not held.");
+    }
+    const { text, html, png } = copy;
     if (png.length > 0) {
       const joined = new Uint8Array(png.reduce((length, piece) => length + piece.length, 0));
       let offset = 0;
@@ -87,11 +98,7 @@ export class ClipboardPieces {
       : { text: text.join(""), html: html.join("") };
   }
 
-  #heldFor(clipboard: "selection" | undefined): MutableClipboardCopy | undefined {
-    return clipboard === undefined ? this.#systemCopy : this.#selectionCopy;
-  }
-
-  #hold(clipboard: "selection" | undefined, copy: MutableClipboardCopy | undefined): void {
+  #hold(clipboard: "selection" | undefined, copy: MutableClipboardCopy<Owner> | undefined): void {
     if (clipboard === undefined) {
       this.#systemCopy = copy;
     } else {
@@ -99,26 +106,17 @@ export class ClipboardPieces {
     }
   }
 
-  #copyNamed(copyId: string): MutableClipboardCopy | undefined {
+  #copyNamed(copyId: string): MutableClipboardCopy<Owner> | undefined {
     return this.#systemCopy?.copyId === copyId
       ? this.#systemCopy
       : this.#selectionCopy?.copyId === copyId
         ? this.#selectionCopy
         : undefined;
   }
-
-  #piecesOf(copyId: string): MutableClipboardCopy {
-    const copy = this.#copyNamed(copyId);
-    if (copy === undefined) {
-      throw new Error("A clipboard piece names a copy that is not held.");
-    }
-    return copy;
-  }
 }
 
 /** A copy held, its flavors' pieces growing as they arrive. */
-interface MutableClipboardCopy {
-  readonly copyId: string;
+interface MutableClipboardCopy<Owner> extends HeldClipboardCopy<Owner> {
   readonly text: string[];
   readonly html: string[];
   readonly png: Uint8Array<ArrayBuffer>[];

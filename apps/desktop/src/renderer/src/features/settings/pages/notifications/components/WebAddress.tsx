@@ -8,6 +8,7 @@ import { Switch } from "#renderer/components/Switch/Switch.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { copyShortText } from "#renderer/services/platform/clipboard/late-copy.js";
 import { MOMENT_KINDS, NOTIFICATION_CONTROLS } from "../controls.js";
 import { refusalWords } from "../outcome.js";
 import { DeliverySecret } from "./DeliverySecret.js";
@@ -46,7 +47,7 @@ export function WebAddress(props: {
   }
   async function copy(text: string): Promise<void> {
     try {
-      await bridge.native.copyToClipboard({ text });
+      await copyShortText(bridge, { text });
       setNotice("Copied.");
     } catch {
       setNotice("Could not copy the secret.");

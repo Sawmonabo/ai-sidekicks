@@ -24,8 +24,13 @@ function bridgeWith(hasPrimarySelection: boolean): {
   const fixture = createFixtureBridge({ scenario: EMPTY_SESSION_SCENARIO });
   const writes: unknown[][] = [];
   const copyIds: string[] = [];
-  vi.spyOn(fixture.bridge.native, "takeClipboardSnapshot").mockImplementation(async (clipboard) =>
-    clipboard === "selection" ? { clipboard, digest: "held" } : expect.fail("the selection one"),
+  vi.spyOn(fixture.bridge.native, "takeClipboardSnapshot").mockImplementation(
+    async (copyId, clipboard) => {
+      fixture.clipboardPieces.begin(copyId, clipboard, undefined);
+      return clipboard === "selection"
+        ? { clipboard, digest: "held" }
+        : expect.fail("the selection one");
+    },
   );
   vi.spyOn(fixture.bridge.native, "copyToClipboardUnlessChanged").mockImplementation(
     async (copyId, since) => {

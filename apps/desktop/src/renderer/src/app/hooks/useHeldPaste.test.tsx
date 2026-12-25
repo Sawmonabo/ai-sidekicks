@@ -23,7 +23,6 @@ import { piecedTextOf } from "#renderer/lib/text/pieces.js";
 import { TASKS_AT_ONCE } from "#test/helpers/tasks-at-once.js";
 import { useHeldPaste } from "./useHeldPaste.js";
 
-const WINDOW_ID = "window/w-1";
 const OLDER_COPY = "the person's older copy";
 const NEW_COPY = "the copy just made";
 
@@ -33,16 +32,18 @@ afterEach(() => {
 
 /** A paste of `text` on `target`, as the browser fires one, and the event fired. */
 function pasteInto(target: Element, text: string): Event {
-  const event = new Event("paste", { bubbles: true, cancelable: true });
-  Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
+  const clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", text);
+  const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData });
+  // A user press, distinct from the field's own subsequent paste notification.
+  Object.defineProperty(event, "isTrusted", { value: true });
   target.dispatchEvent(event);
   return event;
 }
 
 /**
  * A fixture bridge, keeping a primary selection where `hasPrimarySelection` says so, over a
- * clipboard holding the person's older copy, whose late write lands when `land` is called, and
- * whose window paste pastes what the clipboard holds then into the focused field, as main's does.
+ * clipboard whose late write lands when `land` is called.
  */
 function bridgeOverClipboard(hasPrimarySelection?: boolean): {
   readonly bridge: PlatformBridge;
@@ -53,21 +54,18 @@ function bridgeOverClipboard(hasPrimarySelection?: boolean): {
     hasPrimarySelection === undefined
       ? fixture.bridge
       : { ...fixture.bridge, app: { ...fixture.bridge.app, hasPrimarySelection } };
-  const clipboard = { text: OLDER_COPY };
   const landings: (() => void)[] = [];
   vi.spyOn(bridge.native, "copyToClipboardUnlessChanged").mockImplementation((copyId) => {
     const content = fixture.clipboardPieces.contentOf(copyId);
     const { text } = "text" in content ? content : expect.fail("the copy is text");
     return new Promise((resolve) => {
       landings.push(() => {
-        clipboard.text = text;
+        expect(text).toBe(NEW_COPY);
         resolve(true);
       });
     });
   });
-  vi.spyOn(bridge.window, "paste").mockImplementation(async () => {
-    pasteInto(document.activeElement ?? expect.fail("a field has focus"), clipboard.text);
-  });
+  vi.spyOn(bridge.window, "paste");
   return {
     bridge,
     land: async () => {
@@ -81,7 +79,7 @@ function bridgeOverClipboard(hasPrimarySelection?: boolean): {
 }
 
 function HeldPaste(props: { readonly bridge: PlatformBridge }): null {
-  useHeldPaste(props.bridge, window, WINDOW_ID);
+  useHeldPaste(props.bridge, window);
   return null;
 }
 

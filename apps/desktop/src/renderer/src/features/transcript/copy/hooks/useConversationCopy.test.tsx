@@ -215,9 +215,12 @@ function renderSession(rows = ROWS): {
   const lateContentOf = (copyId: string): ClipboardContent =>
     fixture.clipboardPieces.contentOf(copyId);
   // Main's snapshot is the text held; a later write lands only while the clipboard still holds it.
-  vi.spyOn(fixture.bridge.native, "takeClipboardSnapshot").mockImplementation(async () => ({
-    digest: clipboard.text,
-  }));
+  vi.spyOn(fixture.bridge.native, "takeClipboardSnapshot").mockImplementation(
+    async (copyId, target) => {
+      fixture.clipboardPieces.begin(copyId, target, undefined);
+      return { digest: clipboard.text };
+    },
+  );
   vi.spyOn(fixture.bridge.native, "copyToClipboardUnlessChanged").mockImplementation(
     async (copyId, since) => {
       if (since.digest !== clipboard.text) {
@@ -316,7 +319,7 @@ describe("⌘C in a session", () => {
     const sendPiece = native.sendClipboardPiece.bind(native);
     vi.spyOn(native, "sendClipboardPiece").mockImplementation(async (piece) => {
       pieceLengths.push(piece.piece.length);
-      await sendPiece(piece);
+      return await sendPiece(piece);
     });
     const start = textNodeHolding(sessionDocument, USER_MESSAGE);
     const end = textNodeHolding(sessionDocument, CLOSING_MESSAGE);
@@ -426,8 +429,9 @@ describe("⌘C in a session", () => {
     const { native, clipboard, copied, formatted, sessionDocument } = renderSession(LONG_ROWS);
     vi.spyOn(markdownWorker, "html").mockResolvedValue(piecedTextOf("<p>made by the worker</p>"));
     // Another app copies just after the key is pressed, before the long part's text is read.
-    vi.spyOn(native, "takeClipboardSnapshot").mockImplementationOnce(async () => {
-      const since = { digest: clipboard.text };
+    const snapshot = native.takeClipboardSnapshot.bind(native);
+    vi.spyOn(native, "takeClipboardSnapshot").mockImplementationOnce(async (copyId, target) => {
+      const since = await snapshot(copyId, target);
       clipboard.text = "another app's copy";
       return since;
     });

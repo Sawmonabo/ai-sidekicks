@@ -42,7 +42,7 @@ import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { MainTopics } from "./daemon.js";
 import type { FileOpening, FilePathRefs } from "./file-path/refs.js";
 import { KEYBOARD_MAP_FILE_NAME, KeyboardMapFile, parseKeyboardMap } from "./keyboard-map-file.js";
-import { ClipboardCopies } from "./native/clipboard/copies.js";
+import { ClipboardCopies, ClipboardCopyReleased } from "./native/clipboard/copies.js";
 import { clipboardHostsOn } from "./native/clipboard/host.js";
 import { listEditors } from "./native/editors/installed.js";
 import {
@@ -64,6 +64,7 @@ import { type ChannelAnswer, windowAnswers, type WindowHandlerContext } from "./
 
 /** What main's bridge answers are built over. */
 export interface BridgeHandlerServices {
+  readonly clipboardCopies: ClipboardCopies;
   readonly browser: import("#shared/preview.js").BrowserPlacementBridge;
   /** Main's own folder under the profile, `app.getPath("userData")`. */
   readonly userData: string;
@@ -88,13 +89,13 @@ export interface BridgeHandlerServices {
   readonly windowContext: WindowHandlerContext;
   readonly operatingSystem: Pick<
     MainOperatingSystem,
-    | "microphoneSettings"
-    | "installedEditors"
-    | "flushesFolderAfterRename"
-    | "clipboardHost"
-    | "hasPrimarySelection"
-    | "unobtrusiveWindows"
+    "microphoneSettings" | "installedEditors" | "flushesFolderAfterRename" | "unobtrusiveWindows"
   >;
+}
+
+/** Native clipboard order is shared by the console bridge and local Preview actions. */
+export function createClipboardCopies(operatingSystem: MainOperatingSystem): ClipboardCopies {
+  return new ClipboardCopies(clipboardHostsOn(operatingSystem, clipboard));
 }
 
 /**
@@ -103,6 +104,7 @@ export interface BridgeHandlerServices {
  */
 export function installBridgeHandlers(services: BridgeHandlerServices): void {
   const {
+    clipboardCopies,
     userData,
     filePathRefs,
     pastedImages,
@@ -169,7 +171,6 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
   function backupFolder(event: IpcMainInvokeEvent, ref: unknown): string | undefined {
     return ref === undefined ? undefined : filePathRefs.requirePath(event.sender, ref, "folder");
   }
-  const clipboardCopies = new ClipboardCopies(clipboardHostsOn(operatingSystem, clipboard));
   const keyboardMapFile = new KeyboardMapFile({
     filePath: path.join(userData, KEYBOARD_MAP_FILE_NAME),
     now: () => new Date(),
@@ -377,20 +378,28 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.getNotificationPermission]: async () =>
       (await services.notificationPermission?.()) ??
       readNotificationPermission(getNotificationStatus),
-    [BRIDGE_CHANNELS.copyToClipboard]: (_event, request) =>
-      clipboardCopies.copyToClipboard(request),
-    [BRIDGE_CHANNELS.takeClipboardSnapshot]: (_event, request) =>
-      clipboardCopies.takeClipboardSnapshot(request),
+    [BRIDGE_CHANNELS.copyToClipboard]: (event, request) =>
+      clipboardCopies.copyToClipboard(request, event.sender),
+    [BRIDGE_CHANNELS.takeClipboardSnapshot]: (event, request) =>
+      clipboardCopies.takeClipboardSnapshot(request, event.sender),
     [BRIDGE_CHANNELS.sendClipboardPiece]: (event, request) => {
-      clipboardCopies.takeClipboardPiece(request, event.sender);
+      try {
+        clipboardCopies.takeClipboardPiece(request, event.sender);
+        return true;
+      } catch (failure: unknown) {
+        if (failure instanceof ClipboardCopyReleased) {
+          return false;
+        }
+        throw failure;
+      }
     },
-    [BRIDGE_CHANNELS.dropClipboardPieces]: (_event, request) => {
-      clipboardCopies.dropClipboardPieces(request);
+    [BRIDGE_CHANNELS.dropClipboardPieces]: (event, request) => {
+      clipboardCopies.dropClipboardPieces(request, event.sender);
     },
-    [BRIDGE_CHANNELS.copyToClipboardUnlessChanged]: (_event, request) =>
-      clipboardCopies.copyToClipboardUnlessChanged(request),
-    [BRIDGE_CHANNELS.addClipboardFormatting]: (_event, request) =>
-      clipboardCopies.addClipboardFormatting(request),
+    [BRIDGE_CHANNELS.copyToClipboardUnlessChanged]: (event, request) =>
+      clipboardCopies.copyToClipboardUnlessChanged(request, event.sender),
+    [BRIDGE_CHANNELS.addClipboardFormatting]: (event, request) =>
+      clipboardCopies.addClipboardFormatting(request, event.sender),
     [BRIDGE_CHANNELS.revealInFileExplorer]: async (event, ref) => {
       const opening = filePathRefs.beginOpen(event.sender, ref);
       const target = await nativeFile(opening);

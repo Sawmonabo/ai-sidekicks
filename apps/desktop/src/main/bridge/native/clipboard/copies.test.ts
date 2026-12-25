@@ -75,6 +75,7 @@ function sendingPage(id: number): ClipboardPieceSender & { readonly destroy: () 
   const listeners: (() => void)[] = [];
   return {
     id,
+    on: vi.fn(),
     once: (_event, listener) => listeners.push(listener),
     destroy: () => {
       for (const listener of listeners.splice(0)) {
@@ -91,10 +92,11 @@ describe("the clipboard copy", () => {
     const clipboard = recordingClipboard();
 
     const copies = new ClipboardCopies(systemOnly(clipboard));
-    await copies.copyToClipboard({
-      content: { text: "**done**", html: "<strong>done</strong>" },
-    });
-    await copies.copyToClipboard({ content: { text: "a person's own line" } });
+    await copies.copyToClipboard(
+      { content: { text: "**done**", html: "<strong>done</strong>" } },
+      PAGE,
+    );
+    await copies.copyToClipboard({ content: { text: "a person's own line" } }, PAGE);
 
     expect(clipboard.write.mock.calls).toStrictEqual([
       [{ "text/plain": "**done**", "text/html": "<strong>done</strong>" }],
@@ -115,12 +117,12 @@ describe("the clipboard copy", () => {
 
     await new ClipboardCopies(
       clipboardHostsOn(selectMainOperatingSystem("linux"), electronClipboard),
-    ).copyToClipboard(request);
+    ).copyToClipboard(request, PAGE);
     for (const platform of ["darwin", "win32"] as const) {
       await expect(
         new ClipboardCopies(
           clipboardHostsOn(selectMainOperatingSystem(platform), electronClipboard),
-        ).copyToClipboard(request),
+        ).copyToClipboard(request, PAGE),
       ).rejects.toThrow("This system keeps no selection clipboard.");
     }
 
@@ -164,8 +166,9 @@ describe("a late copy's pieces", () => {
   it("refuses a piece out of order, letting its copy go, and leaves a newer copy standing", async () => {
     const clipboard = holdingClipboard();
     const copies = new ClipboardCopies(systemOnly(clipboard));
-    const since = await copies.takeClipboardSnapshot({});
-    const write = (copyId: string) => copies.copyToClipboardUnlessChanged({ copyId, since });
+    const since = await copies.takeClipboardSnapshot({ copyId: "first" }, PAGE);
+    const write = (copyId: string, snapshot: ClipboardSnapshot) =>
+      copies.copyToClipboardUnlessChanged({ copyId, since: snapshot }, PAGE);
 
     copies.takeClipboardPiece(
       { copyId: "first", flavor: "text", index: 0, piece: "a long " },
@@ -174,16 +177,18 @@ describe("a late copy's pieces", () => {
     expect(() =>
       copies.takeClipboardPiece({ copyId: "first", flavor: "text", index: 2, piece: "end" }, PAGE),
     ).toThrow("A clipboard piece came out of order.");
-    await expect(write("first")).resolves.toBe(false);
+    await expect(write("first", since)).resolves.toBe(false);
 
-    // A newer copy's first piece takes the place of the older one, whose later pieces are refused.
+    // A newer reservation takes the place of the older one, whose later pieces are refused.
+    const older = await copies.takeClipboardSnapshot({ copyId: "older" }, PAGE);
     copies.takeClipboardPiece({ copyId: "older", flavor: "text", index: 0, piece: "older " }, PAGE);
+    const newer = await copies.takeClipboardSnapshot({ copyId: "newer" }, PAGE);
     sendInPieces(copies, "newer", { text: "the newer copy" });
     expect(() =>
       copies.takeClipboardPiece({ copyId: "older", flavor: "text", index: 1, piece: "text" }, PAGE),
     ).toThrow("A clipboard piece names a copy that is not held.");
-    await expect(write("older")).resolves.toBe(false);
-    await expect(write("newer")).resolves.toBe(true);
+    await expect(write("older", older)).resolves.toBe(false);
+    await expect(write("newer", newer)).resolves.toBe(true);
     expect(clipboard.held).toStrictEqual({ "text/plain": "the newer copy" });
   });
 
@@ -191,18 +196,21 @@ describe("a late copy's pieces", () => {
     const system = holdingClipboard();
     const selection = holdingClipboard();
     const copies = new ClipboardCopies({ system, selection });
-    const systemSince = await copies.takeClipboardSnapshot({});
-    const selectionSince = await copies.takeClipboardSnapshot({ clipboard: "selection" });
+    const systemSince = await copies.takeClipboardSnapshot({ copyId: "pressed" }, PAGE);
+    const selectionSince = await copies.takeClipboardSnapshot(
+      { copyId: "settled", clipboard: "selection" },
+      PAGE,
+    );
 
     // A settled selection's copy and a long ⌘C send their pieces at once.
     sendInPieces(copies, "settled", { text: "the settled selection" }, "selection");
     sendInPieces(copies, "pressed", { text: "the pressed copy" });
 
     await expect(
-      copies.copyToClipboardUnlessChanged({ copyId: "settled", since: selectionSince }),
+      copies.copyToClipboardUnlessChanged({ copyId: "settled", since: selectionSince }, PAGE),
     ).resolves.toBe(true);
     await expect(
-      copies.copyToClipboardUnlessChanged({ copyId: "pressed", since: systemSince }),
+      copies.copyToClipboardUnlessChanged({ copyId: "pressed", since: systemSince }, PAGE),
     ).resolves.toBe(true);
     expect(selection.held).toStrictEqual({ "text/plain": "the settled selection" });
     expect(system.held).toStrictEqual({ "text/plain": "the pressed copy" });
@@ -211,8 +219,8 @@ describe("a late copy's pieces", () => {
   it("refuses a piece past one task's chunk, and lets a copy go with the page that sent it", async () => {
     const clipboard = holdingClipboard();
     const copies = new ClipboardCopies(systemOnly(clipboard));
-    const since = await copies.takeClipboardSnapshot({});
     const page = sendingPage(2);
+    await copies.takeClipboardSnapshot({ copyId: "long" }, page);
 
     expect(() =>
       copies.takeClipboardPiece(
@@ -220,12 +228,13 @@ describe("a late copy's pieces", () => {
         page,
       ),
     ).toThrow();
+    const since = await copies.takeClipboardSnapshot({ copyId: "closed" }, page);
     copies.takeClipboardPiece({ copyId: "closed", flavor: "text", index: 0, piece: "kept" }, page);
     page.destroy();
 
-    await expect(copies.copyToClipboardUnlessChanged({ copyId: "closed", since })).resolves.toBe(
-      false,
-    );
+    await expect(
+      copies.copyToClipboardUnlessChanged({ copyId: "closed", since }, page),
+    ).resolves.toBe(false);
     expect(clipboard.held).toBeUndefined();
   });
 });
@@ -250,46 +259,48 @@ describe("a picture copy's pieces", () => {
   it("writes the picture's bytes as sent, and refuses bytes that are not a PNG", async () => {
     const clipboard = holdingClipboard();
     const copies = new ClipboardCopies(systemOnly(clipboard));
-    const write = async (copyId: string) =>
-      copies.copyToClipboardUnlessChanged({
-        copyId,
-        since: await copies.takeClipboardSnapshot({}),
-      });
+    const write = (copyId: string, since: ClipboardSnapshot) =>
+      copies.copyToClipboardUnlessChanged({ copyId, since }, PAGE);
 
     // Cut inside the signature, so it is read across pieces.
+    const pictureStart = await copies.takeClipboardSnapshot({ copyId: "picture" }, PAGE);
     sendPicture(copies, "picture", PICTURE, [3, 9]);
-    await expect(write("picture")).resolves.toBe(true);
+    await expect(write("picture", pictureStart)).resolves.toBe(true);
     const held = clipboard.held ?? expect.fail("the clipboard holds the picture");
     expect(Object.keys(held)).toStrictEqual(["image/png"]);
     const picture = "image/png" in held ? held["image/png"] : expect.fail("a picture");
     expect(picture.type).toBe("image/png");
     expect(new Uint8Array(await picture.arrayBuffer())).toStrictEqual(PICTURE);
 
+    const gifStart = await copies.takeClipboardSnapshot({ copyId: "gif" }, PAGE);
     sendPicture(copies, "gif", Uint8Array.of(0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00), [4]);
-    await expect(write("gif")).rejects.toThrow("The picture is not a PNG.");
+    await expect(write("gif", gifStart)).rejects.toThrow("The picture is not a PNG.");
     expect(clipboard.held).toBe(held);
   });
 
   it("writes nothing for a picture let go before or while it is written", async () => {
     const clipboard = holdingClipboard();
     const copies = new ClipboardCopies(systemOnly(clipboard));
-    const since = await copies.takeClipboardSnapshot({});
-    const write = (copyId: string) => copies.copyToClipboardUnlessChanged({ copyId, since });
+    const since = await copies.takeClipboardSnapshot({ copyId: "dropped" }, PAGE);
+    const write = (copyId: string, snapshot: ClipboardSnapshot) =>
+      copies.copyToClipboardUnlessChanged({ copyId, since: snapshot }, PAGE);
 
     sendPicture(copies, "dropped", PICTURE, [4]);
-    copies.dropClipboardPieces({ copyId: "dropped" });
-    await expect(write("dropped")).resolves.toBe(false);
+    copies.dropClipboardPieces({ copyId: "dropped" }, PAGE);
+    await expect(write("dropped", since)).resolves.toBe(false);
 
     // A newer copy's first piece arrives while main reads what the clipboard holds.
+    const older = await copies.takeClipboardSnapshot({ copyId: "older" }, PAGE);
     sendPicture(copies, "older", PICTURE, [4]);
     vi.spyOn(clipboard, "readHeld").mockImplementationOnce(async () => {
+      await copies.takeClipboardSnapshot({ copyId: "newer" }, PAGE);
       copies.takeClipboardPiece(
         { copyId: "newer", flavor: "text", index: 0, piece: "newer" },
         PAGE,
       );
       return [];
     });
-    await expect(write("older")).resolves.toBe(false);
+    await expect(write("older", older)).resolves.toBe(false);
     expect(clipboard.held).toBeUndefined();
   });
 });
@@ -300,31 +311,31 @@ describe("a formatted flavor added after a copy's text", () => {
     const copies = new ClipboardCopies(systemOnly(clipboard));
     const formatting = { text: "**first**", html: "<strong>first</strong>" };
     const writeText = async (copyId: string) => {
+      const since = await copies.takeClipboardSnapshot({ copyId }, PAGE);
       sendInPieces(copies, copyId, { text: formatting.text });
-      const since = await copies.takeClipboardSnapshot({});
-      await copies.copyToClipboardUnlessChanged({ copyId, since });
+      await copies.copyToClipboardUnlessChanged({ copyId, since }, PAGE);
       sendInPieces(copies, copyId, { html: formatting.html });
     };
 
     await writeText("first");
-    await expect(copies.addClipboardFormatting({ copyId: "first" })).resolves.toBe(true);
+    await expect(copies.addClipboardFormatting({ copyId: "first" }, PAGE)).resolves.toBe(true);
     expect(clipboard.held).toStrictEqual({
       "text/plain": "**first**",
       "text/html": "<strong>first</strong>",
     });
     // The formatting lets the copy's pieces go, so it is not added again.
-    await expect(copies.addClipboardFormatting({ copyId: "first" })).resolves.toBe(false);
+    await expect(copies.addClipboardFormatting({ copyId: "first" }, PAGE)).resolves.toBe(false);
 
     await writeText("second");
     // A newer copy, from this app or another, lands while the first's formatting is made.
     await clipboard.write({ "text/plain": "a newer copy" });
-    await expect(copies.addClipboardFormatting({ copyId: "second" })).resolves.toBe(false);
+    await expect(copies.addClipboardFormatting({ copyId: "second" }, PAGE)).resolves.toBe(false);
     expect(clipboard.held).toStrictEqual({ "text/plain": "a newer copy" });
 
     // A newer late copy asked for before the formatting is added stands in its place.
     await writeText("third");
-    await copies.takeClipboardSnapshot({});
-    await expect(copies.addClipboardFormatting({ copyId: "third" })).resolves.toBe(false);
+    await copies.takeClipboardSnapshot({ copyId: "fourth" }, PAGE);
+    await expect(copies.addClipboardFormatting({ copyId: "third" }, PAGE)).resolves.toBe(false);
     expect(clipboard.held).toStrictEqual({ "text/plain": "**first**" });
   });
 });
@@ -335,22 +346,23 @@ describe("a copy written after it was asked for", () => {
     const copies = new ClipboardCopies(systemOnly(clipboard));
     await clipboard.write({ "text/plain": "the person's older copy" });
     const flavors = { text: "a long selection, read", html: "<p>a long selection, read</p>" };
+    const since = await copies.takeClipboardSnapshot({ copyId: "copy" }, PAGE);
     sendInPieces(copies, "copy", flavors);
 
-    const since = await copies.takeClipboardSnapshot({});
-    await expect(copies.copyToClipboardUnlessChanged({ copyId: "copy", since })).resolves.toBe(
-      true,
-    );
+    await expect(
+      copies.copyToClipboardUnlessChanged({ copyId: "copy", since }, PAGE),
+    ).resolves.toBe(true);
     expect(clipboard.held).toStrictEqual({
       "text/plain": "a long selection, read",
       "text/html": "<p>a long selection, read</p>",
     });
 
-    const later = await copies.takeClipboardSnapshot({});
+    const later = await copies.takeClipboardSnapshot({ copyId: "later" }, PAGE);
+    sendInPieces(copies, "later", flavors);
     // Another app copies while the selection's text is read; its copy carries formatting too.
     await clipboard.write({ "text/plain": "a long selection, read", "text/html": "<b>theirs</b>" });
     await expect(
-      copies.copyToClipboardUnlessChanged({ copyId: "copy", since: later }),
+      copies.copyToClipboardUnlessChanged({ copyId: "later", since: later }, PAGE),
     ).resolves.toBe(false);
     expect(clipboard.held).toStrictEqual({
       "text/plain": "a long selection, read",
@@ -361,7 +373,6 @@ describe("a copy written after it was asked for", () => {
   it("gives way to a copy of this app's written while its snapshot was read", async () => {
     const clipboard = holdingClipboard();
     const copies = new ClipboardCopies(systemOnly(clipboard));
-    sendInPieces(copies, "older", { text: "the older, late copy" });
     // The read the snapshot makes waits until a newer copy, asked for after it, is written.
     let releaseRead = (): void => undefined;
     const readHeld = clipboard.readHeld;
@@ -372,14 +383,15 @@ describe("a copy written after it was asked for", () => {
       return readHeld();
     });
 
-    const snapshot: Promise<ClipboardSnapshot> = copies.takeClipboardSnapshot({});
-    await copies.copyToClipboard({ content: { text: "the newer copy" } });
+    const snapshot = copies.takeClipboardSnapshot({ copyId: "older" }, PAGE);
+    sendInPieces(copies, "older", { text: "the older, late copy" });
+    await copies.copyToClipboard({ content: { text: "the newer copy" } }, PAGE);
     releaseRead();
     const since = await snapshot;
 
-    await expect(copies.copyToClipboardUnlessChanged({ copyId: "older", since })).resolves.toBe(
-      false,
-    );
+    await expect(
+      copies.copyToClipboardUnlessChanged({ copyId: "older", since }, PAGE),
+    ).resolves.toBe(false);
     expect(clipboard.held).toStrictEqual({ "text/plain": "the newer copy" });
   });
 });
@@ -399,7 +411,7 @@ describe("a long copy on main's thread", () => {
 
     // No write of this app's came before it.
     await expect(
-      new ClipboardCopies(systemOnly(clipboard)).takeClipboardSnapshot({}),
+      new ClipboardCopies(systemOnly(clipboard)).takeClipboardSnapshot({ copyId: "digest" }, PAGE),
     ).resolves.toStrictEqual({ digest: `0:${oneRead}` });
   });
 
@@ -407,15 +419,16 @@ describe("a long copy on main's thread", () => {
     const clipboard = holdingClipboard();
     const readHeld = vi.spyOn(clipboard, "readHeld");
     const copies = new ClipboardCopies(systemOnly(clipboard));
-    const since = await copies.takeClipboardSnapshot({});
-    readHeld.mockClear();
+    const since = await copies.takeClipboardSnapshot({ copyId: "older" }, PAGE);
     const piece = "a".repeat(700_000);
     for (const index of [0, 1, 2]) {
       copies.takeClipboardPiece({ copyId: "older", flavor: "text", index, piece }, PAGE);
     }
 
-    const writing = copies.copyToClipboardUnlessChanged({ copyId: "older", since });
+    const writing = copies.copyToClipboardUnlessChanged({ copyId: "older", since }, PAGE);
     // A newer copy's first piece arrives while the older one's pieces are joined.
+    await copies.takeClipboardSnapshot({ copyId: "newer" }, PAGE);
+    readHeld.mockClear();
     copies.takeClipboardPiece({ copyId: "newer", flavor: "text", index: 0, piece: "newer" }, PAGE);
 
     await expect(writing).resolves.toBe(false);
