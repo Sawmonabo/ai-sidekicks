@@ -344,6 +344,25 @@ impl Supervision {
                 },
                 vec![Action::Publish(CodexServiceAvailability::Up)],
             ),
+            // A terminal can answer the handshake and refuse the verification read.
+            // End the old silence watch without publishing an unverified connection.
+            (
+                State::Reconnecting {
+                    launch,
+                    dial,
+                    attempt,
+                    ..
+                },
+                Event::Answered { dial: answered },
+            ) if answered == dial && self.kind == CodexServiceKind::Terminal => (
+                State::Reconnecting {
+                    launch,
+                    dial,
+                    attempt,
+                    silence: None,
+                },
+                Vec::new(),
+            ),
             // The service answered nothing for the whole limit: the daemon ends it, and its end
             // is a crash once the stop is done.
             (

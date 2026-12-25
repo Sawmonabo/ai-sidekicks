@@ -264,17 +264,31 @@ impl CodexServiceRegistry {
         Arc::new(CodexServiceDependencies {
             personal_home: guest.host_path(&personal),
             session_shell_kind: Arc::new(|| CodexShellKind::Sh),
-            program: Arc::new(CodexGuestProgram {
-                guest: Arc::clone(&guest),
-                codex_home,
-                sqlite_home,
-                spawner: self.dependencies.spawner.clone(),
-                reserved_names: Arc::clone(&self.dependencies.reserved_names),
-                command_search: Arc::clone(&self.dependencies.command_search),
-            }),
+            program: self
+                .dependencies
+                .guest_program(&guest, codex_home, sqlite_home),
             guest: Some(guest),
             switching: Arc::new(self.dependencies.switching.in_distribution()),
             ..(*self.dependencies).clone()
+        })
+    }
+}
+
+impl CodexServiceDependencies {
+    /// Resolves a build in the distribution with the home and database of this operation.
+    pub(super) fn guest_program(
+        &self,
+        guest: &Arc<GuestHome>,
+        codex_home: PathBuf,
+        sqlite_home: Option<PathBuf>,
+    ) -> Arc<CodexGuestProgram> {
+        Arc::new(CodexGuestProgram {
+            guest: Arc::clone(guest),
+            codex_home,
+            sqlite_home,
+            spawner: self.spawner.clone(),
+            reserved_names: Arc::clone(&self.reserved_names),
+            command_search: Arc::clone(&self.command_search),
         })
     }
 }

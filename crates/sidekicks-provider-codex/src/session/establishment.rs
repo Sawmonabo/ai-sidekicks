@@ -46,7 +46,7 @@ use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::threads::ThreadClaim;
-use crate::service::trust::confirm_codex_hook_rows;
+use crate::service::trust::ThreadHooks;
 use crate::session::context_reading::CodexContextStart;
 use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::adoption::CodexRestoredHelper;
@@ -65,7 +65,6 @@ use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fa
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
-use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_resume_params,
@@ -98,7 +97,7 @@ enum ResumeKind {
 struct ResumeReply {
     reply: Box<RawValue>,
     fallback: Option<CodexProfileFallback>,
-    has_daemon_hook_rows: bool,
+    hooks: ThreadHooks,
 }
 
 /// What the establishment reads and composes through, shared by every session of the driver.
@@ -253,7 +252,7 @@ impl CodexSessionRecord {
             ResumeKind::Held,
         )
         .await?;
-        self.has_daemon_hook_rows = resumed.has_daemon_hook_rows;
+        self.has_daemon_hook_rows = resumed.hooks.has_daemon;
         self.note_resumed_profile(resumed.fallback, false);
         switch.finish_reopen();
         tracing::debug!(
@@ -444,23 +443,23 @@ impl CodexSessionEstablishment {
             environment.environment_id.as_str(),
             &claim,
         );
-        let (reply, has_daemon_hook_rows) = send_with_stale_name_resend(
+        let (reply, hooks) = send_with_stale_name_resend(
             start_connection,
             &settings.working_directory,
             CodexServerRead::Session,
             move |mut loaded| {
                 let service_tier = service_tier.clone();
                 async move {
-                    let table = compose_codex_call_table(
+                    let (table, hooks) = compose_codex_call_table(
                         services,
                         start_service,
                         start_settings,
                         account,
                         servers,
                         &mut loaded,
+                        false,
                     )
                     .await?;
-                    let has_hooks = sends_codex_daemon_hook_rows(&table);
                     let mut start = compose_codex_thread_start_params(
                         start_settings,
                         table,
@@ -475,6 +474,7 @@ impl CodexSessionEstablishment {
                         start_settings.level,
                     )
                     .await;
+                    hooks.apply(&mut start.config);
                     start.service_tier = service_tier;
                     if can_use_daybreak {
                         start.daybreak_enabled = loaded.daybreak_enabled;
@@ -483,12 +483,18 @@ impl CodexSessionEstablishment {
                     start_claim
                         .send_start(start_connection.request(THREAD_START_METHOD, &start))
                         .await
-                        .map(|reply| (reply, has_hooks))
+                        .map(|reply| (reply, hooks))
                 }
             },
         )
         .await?;
         let thread = read_thread(&reply, THREAD_START_METHOD)?;
+        if thread.id.trim() != thread.id || service.session_of_thread(&thread.id).is_some() {
+            return Err(CodexError::Transport {
+                detail: "Codex did not open a new conversation.".to_owned(),
+                cause: None,
+            });
+        }
         // A conversation whose running profile cannot be read is let go before the fault surfaces.
         let profile_fallback =
             match read_codex_profile_fallback(&connection, &reply, &settings).await {
@@ -499,13 +505,7 @@ impl CodexSessionEstablishment {
                 }
             };
         // A conversation whose hook rows would not run is let go before its first turn.
-        if let Err(error) = confirm_codex_hook_rows(
-            &connection,
-            &thread.id,
-            &settings.hook_rows(has_daemon_hook_rows),
-        )
-        .await
-        {
+        if let Err(error) = hooks.confirm(&connection, &thread.id, &reply).await {
             let_go_codex_thread(&service, &thread.id).await;
             return Err(error);
         }
@@ -544,7 +544,7 @@ impl CodexSessionEstablishment {
             daemon_tool_servers: tool_servers,
         });
         record.daybreak_enabled = thread.daybreak_enabled;
-        record.has_daemon_hook_rows = has_daemon_hook_rows;
+        record.has_daemon_hook_rows = hooks.has_daemon;
         record.note_running_profile(profile_fallback);
         // `id` is the resume key; `sessionId` groups a thread tree, so the two differ.
         let handle = ProviderSessionHandle {
@@ -732,23 +732,24 @@ impl CodexSessionEstablishment {
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
         let account = &record.provider_account_id;
         let thread_id = record.thread_id.as_str();
-        let (reply, has_daemon_hook_rows) = send_with_stale_name_resend(
+        let retained = tool_servers.is_some_and(CodexDaemonToolServers::has_installed_servers);
+        let (reply, hooks) = send_with_stale_name_resend(
             connection,
             &settings.working_directory,
             CodexServerRead::Session,
             move |mut loaded| {
                 let service_tier = service_tier.clone();
                 async move {
-                    let table = compose_codex_call_table(
+                    let (table, hooks) = compose_codex_call_table(
                         services,
                         service,
                         settings,
                         account,
                         tool_servers,
                         &mut loaded,
+                        retained,
                     )
                     .await?;
-                    let has_hooks = sends_codex_daemon_hook_rows(&table);
                     let mut resume = compose_codex_thread_resume_params(
                         settings,
                         table,
@@ -769,10 +770,11 @@ impl CodexSessionEstablishment {
                         settings.level,
                     )
                     .await;
+                    hooks.apply(&mut resume.config);
                     resume.service_tier = service_tier;
                     request_thread_resume(connection, thread_id, &resume)
                         .await
-                        .map(|reply| (reply, has_hooks))
+                        .map(|reply| (reply, hooks))
                 }
             },
         )
@@ -780,17 +782,12 @@ impl CodexSessionEstablishment {
         let checked = async {
             let fallback = read_codex_profile_fallback(connection, &reply, settings).await?;
             if kind != ResumeKind::LoadedAdoption {
-                confirm_codex_hook_rows(
-                    connection,
-                    thread_id,
-                    &settings.hook_rows(has_daemon_hook_rows),
-                )
-                .await?;
+                hooks.confirm(connection, thread_id, &reply).await?;
             }
             Ok(ResumeReply {
                 reply,
                 fallback,
-                has_daemon_hook_rows,
+                hooks,
             })
         }
         .await;

@@ -37,7 +37,6 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::service::supervisor::start::read_codex_loaded_threads;
 use crate::service::supervisor::{CODEX_UNLOAD_TIMEOUT, CodexService};
-use crate::service::trust::confirm_codex_hook_rows;
 use crate::session::context_reading::{CodexContextStart, read_codex_kept_context};
 use crate::session::errors::CodexError;
 use crate::session::establishment::kept_writers::{let_go_on_kept_services, still_written};
@@ -237,7 +236,7 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
-        record.has_daemon_hook_rows = accepted.has_daemon_hook_rows;
+        record.has_daemon_hook_rows = accepted.hooks.has_daemon;
         let newest = read_codex_resumed_newest_turn(&accepted.reply);
         if let Some(proxy) = record.mcp_proxy() {
             proxy.report_bindings();
@@ -248,6 +247,7 @@ impl CodexSessionEstablishment {
             record.is_config_fork_owed = true;
         }
         if record.is_config_fork_owed && is_moved {
+            record.needs_hook_fork = true;
             tracing::warn!(
                 session_id = %session_id,
                 thread_id = %thread_id,
@@ -438,16 +438,22 @@ impl CodexSessionEstablishment {
             )
             .await;
             let (error, is_let_go) = match reply {
-                Ok(mut reply) if is_loaded && is_moved => {
-                    reply.has_daemon_hook_rows = false;
-                    record.is_config_fork_owed = true;
-                    return Ok(reply);
-                }
-                Ok(reply) if is_loaded => {
-                    let rows = record.thread_settings.hook_rows(reply.has_daemon_hook_rows);
-                    let Err(error) =
-                        confirm_codex_hook_rows(connection, &record.thread_id, &rows).await
-                    else {
+                Ok(mut reply) if is_loaded => {
+                    let verified = reply
+                        .hooks
+                        .confirm(connection, &record.thread_id, &reply.reply)
+                        .await;
+                    if is_moved {
+                        // The old address cannot be used, even if its declarations still match.
+                        // Keep observing active work and require a checked fork before reuse.
+                        if verified.is_err() {
+                            tracing::warn!("Codex did not confirm the moved conversation's hooks");
+                        }
+                        reply.hooks.has_daemon = false;
+                        record.is_config_fork_owed = true;
+                        return Ok(reply);
+                    }
+                    let Err(error) = verified else {
                         record.is_config_fork_owed = reply.fallback.is_some();
                         return Ok(reply);
                     };

@@ -16,8 +16,10 @@ use tokio::task::JoinHandle;
 use super::distribution::personal_folder;
 use super::{CodexServiceRegistry, home_socket_path, is_terminal_reach_home};
 use crate::DESCRIPTOR;
-use crate::service::home::{CodexHomeKind, CodexServiceHome};
+use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::supervisor::CodexService;
+use crate::service::trust::terminal_restart_owed;
+use crate::session::errors::CodexError;
 
 pub(crate) mod read;
 pub(crate) mod stored_turns;
@@ -36,7 +38,9 @@ impl CodexServiceRegistry {
         self.lock()
             .by_home
             .values()
-            .filter(|service| is_terminal_reach_home(service.home()))
+            .filter(|service| {
+                is_terminal_reach_home(service.home()) && !service.is_retiring_terminal()
+            })
             .cloned()
             .collect()
     }
@@ -63,7 +67,7 @@ impl CodexServiceRegistry {
         place: Option<&WslPlace>,
     ) -> Option<Arc<CodexService>> {
         self.terminal_home_service(place)
-            .filter(|service| service.is_serving())
+            .filter(|service| service.is_serving() && !service.is_retiring_terminal())
     }
 
     /// Applies a switch to the person's folder in one place. A stopped guest needs no launch.
@@ -79,7 +83,12 @@ impl CodexServiceRegistry {
         };
         let _hold = self.terminal_changes.acquire(distribution.clone()).await;
         if !enabled {
-            let joined = if distribution.is_none() && self.terminal_home_service(None).is_none() {
+            let joined = if distribution.is_none()
+                && self.terminal_home_service(None).is_none()
+                && self
+                    .retiring_terminal(&self.homes.terminal_reach_home())
+                    .is_none()
+            {
                 self.join_kept_terminal_service().await
             } else {
                 Ok(())
@@ -122,10 +131,14 @@ impl CodexServiceRegistry {
             (home, socket, Arc::new(dependencies), make_default)
         };
         if let Some(previous) = self.terminal_home_service(distribution.as_ref()) {
-            if previous.home() == &home && previous.is_serving() {
+            if previous.home() == &home && previous.is_serving() && !previous.is_retiring_terminal()
+            {
                 return Ok(());
             }
             drop(self.stop_terminal_service(distribution.as_ref()));
+        }
+        if let Some(held) = self.retiring_terminal(&home) {
+            return self.reclaim_terminal(held).await;
         }
         // Only Codex's default folder may be created. An override must already exist.
         if make_default {
@@ -159,15 +172,98 @@ impl CodexServiceRegistry {
                 .get(key)
                 .is_some_and(|current| Arc::ptr_eq(current, &service))
             {
-                services.by_home.remove(key)
+                // A join can finish just after this caller's deadline, while another
+                // client is working on the retained terminal. Wait for its last user.
+                let removed = services.by_home.remove(key);
+                services.replaced.push(Arc::clone(&service));
+                removed
             } else {
                 None
             }
         };
         if let Some(removed) = removed {
-            removed.stop().await;
+            drop(self.retire_once_free(removed));
         }
         Err(error.into())
+    }
+
+    fn retiring_terminal(&self, home: &CodexServiceHome) -> Option<Arc<CodexService>> {
+        let services = self.lock();
+        services
+            .replaced
+            .iter()
+            .find(|service| {
+                service.home() == home && service.is_retiring_terminal() && service.is_serving()
+            })
+            .cloned()
+    }
+
+    // A rapid retry or off/on must not pin the same terminal in two supervisors. Keep the
+    // existing retirement armed until this very connection verifies or promises a safe move.
+    async fn reclaim_terminal(&self, service: Arc<CodexService>) -> Result<(), DriverError> {
+        service
+            .ensure_started(self.dependencies.startup_timeout)
+            .await?;
+        let restart = service.kind() == CodexServiceKind::Terminal
+            && terminal_restart_owed(&service, &*service.connection()?).await?;
+        {
+            let mut services = self.lock();
+            if services.is_shutting_down {
+                return Err(internal(io::Error::other("The service is shutting down.")));
+            }
+            service.resume_terminal();
+            services.replaced.retain(|old| !Arc::ptr_eq(old, &service));
+            services
+                .by_home
+                .insert(service.home().codex_home.clone(), Arc::clone(&service));
+        }
+        if restart {
+            service.request_planned_restart();
+        }
+        Ok(())
+    }
+
+    /// Waits for a non-movable terminal socket outside the switch lock. Fails if this
+    /// service lost its place or the last user's departure cannot be verified.
+    pub(super) async fn begin_terminal_replacement(
+        &self,
+        service: &Arc<CodexService>,
+        beside: bool,
+    ) -> Result<sidekicks_std::keyed_lock::KeyHold<'_, Option<WslPlace>>, CodexError> {
+        let place = service
+            .dependencies()
+            .guest
+            .as_ref()
+            .map(|guest| guest.place.clone());
+        loop {
+            if !beside {
+                service.when_free_to_stop().await?;
+            }
+            let hold = self.terminal_changes.acquire(place.clone()).await;
+            if service.is_retiring_terminal()
+                || !self
+                    .home_service(&service.home().codex_home)
+                    .is_some_and(|current| Arc::ptr_eq(&current, service))
+            {
+                return Err(CodexError::Transport {
+                    detail: "The terminal service changed before Codex could restart.".to_owned(),
+                    cause: None,
+                });
+            }
+            if beside || service.terminal_sessions().await?.is_empty() {
+                return Ok(hold);
+            }
+        }
+    }
+
+    /// A late replacement on the home socket may already be serving a terminal client.
+    pub(super) async fn discard_replacement(&self, service: Arc<CodexService>, beside: bool) {
+        if beside {
+            service.stop().await;
+        } else {
+            self.lock().replaced.push(Arc::clone(&service));
+            drop(self.retire_once_free(service));
+        }
     }
 
     /// Retires only this place's service when its last terminal and command leave it.

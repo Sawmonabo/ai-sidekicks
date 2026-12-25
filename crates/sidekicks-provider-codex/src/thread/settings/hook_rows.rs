@@ -1,11 +1,8 @@
-//! The `hooks` table a Codex conversation's `config` carries: each hook row, and the trust record
-//! that lets it run. A start's `config` is the conversation's session-flags layer, so each row is
-//! keyed by that layer, its event and its position, and trusted under the hash Codex takes of it,
-//! with nothing written to the home's own config. The daemon's own rows call the tools on its
-//! hooks entry, one per event it answers.
+//! The exact declarations sent to Codex for one conversation. The service obtains their
+//! identities from Codex before attaching any trust records.
 
 use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
@@ -14,12 +11,6 @@ use crate::service::command_line::CODEX_HOOK_TIMEOUT;
 
 /// The config key of a conversation's hook rows and their trust records.
 pub(crate) const HOOKS_KEY: &str = "hooks";
-
-/// Where in the `hooks` table each row's trust record sits, by the row's key.
-const HOOK_STATE_MEMBER: &str = "state";
-
-/// How Codex names the session-flags layer in a hook's key on macOS and Linux.
-const SESSION_FLAGS_KEY_SOURCE: &str = "/<session-flags>/config.toml";
 
 /// The members of a tool event every row's template fills, each from the event member of its own
 /// name. Codex fails a row whose template names a member the event lacks, so these are only the
@@ -60,8 +51,7 @@ pub(crate) struct CodexHookRow {
 }
 
 /// The daemon's own rows: per event it answers, one `mcp_tool` row calling that event's tool on
-/// the hooks entry, its template naming only text placeholders, so the row's hash holds no number
-/// but its timeout, which Codex writes as the daemon does.
+/// the hooks entry. Only the selected event fields cross the tool boundary.
 pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
     CodexHook::ALL
         .into_iter()
@@ -108,42 +98,48 @@ pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
 }
 
 impl super::CodexThreadSettings {
-    /// The rows to send on this thread and require Codex to list as trusted.
-    pub(crate) fn hook_rows(&self, has_daemon: bool) -> Vec<CodexHookRow> {
-        let mut rows = if has_daemon {
-            codex_daemon_hook_rows()
-        } else {
-            Vec::new()
-        };
-        if let Some(hooks) = &self.agent_hooks {
-            // Agent command hooks remain native. A saved handler that calls our server
-            // needs the same admission as the daemon's own rows.
-            rows.extend(
-                hooks
-                    .rows
-                    .iter()
-                    .filter(|row| {
-                        has_daemon
-                            || row.handler.get("server").and_then(Value::as_str)
-                                != Some(DAEMON_HOOKS_TOOL_SERVER_NAME)
-                    })
-                    .cloned(),
-            );
-        }
-        rows
+    /// Whether the agent names this external server in a saved native hook.
+    pub(crate) fn has_tool_hook(&self, name: &McpServerName) -> bool {
+        self.agent_hooks.as_ref().is_some_and(|hooks| {
+            hooks
+                .rows
+                .iter()
+                .any(|row| row.handler.get("server").and_then(Value::as_str) == Some(name.as_str()))
+        })
     }
-}
 
-// A PascalCase event name appears in snake_case in both parts of the trust record.
-fn event_label(event: &str) -> String {
-    let mut label = String::with_capacity(event.len());
-    for letter in event.chars() {
-        if !label.is_empty() && letter.is_ascii_uppercase() {
-            label.push('_');
-        }
-        label.push(letter.to_ascii_lowercase());
+    /// Translate saved tool hooks through this attempt’s actual binding and wire name.
+    /// Only generated gates may call the daemon's private server.
+    pub(crate) fn agent_hook_rows(
+        &self,
+        servers: &Map<String, Value>,
+        resolve: impl Fn(&McpServerName, &McpToolName) -> Option<String>,
+    ) -> Vec<CodexHookRow> {
+        let Some(hooks) = &self.agent_hooks else {
+            return Vec::new();
+        };
+        hooks
+            .rows
+            .iter()
+            .filter_map(|row| {
+                if row.handler.get("type")?.as_str()? != "mcp_tool" {
+                    return Some(row.clone());
+                }
+                let server = row.handler.get("server")?.as_str()?;
+                if server == DAEMON_HOOKS_TOOL_SERVER_NAME {
+                    return sends_codex_daemon_hook_rows(servers).then(|| row.clone());
+                }
+                let name = McpServerName::new(server.to_owned()).ok()?;
+                let tool = McpToolName::new(row.handler.get("tool")?.as_str()?.to_owned()).ok()?;
+                let wire = resolve(&name, &tool)?;
+                let mut saved = row.clone();
+                saved
+                    .handler
+                    .insert("server".to_owned(), Value::String(wire));
+                Some(saved)
+            })
+            .collect()
     }
-    label
 }
 
 /// An opened route can be absent from the table after Codex applies the account's policy.
@@ -155,40 +151,18 @@ pub(crate) fn sends_codex_daemon_hook_rows(servers: &Map<String, Value>) -> bool
         == Some(true)
 }
 
-/// The `hooks` table for `rows`: each row in a group of its own under its event, in order, and
-/// under `state` each row's trust record by its key.
-pub(crate) fn compose_codex_hooks_config(rows: &[CodexHookRow]) -> Value {
+/// One group per declaration, preserving the order within each event.
+pub(crate) fn compose_codex_hooks_config(rows: &[CodexHookRow]) -> Map<String, Value> {
     let mut table = Map::new();
-    let mut state = Map::new();
-    for (row, key) in rows.iter().zip(codex_hook_row_keys(rows)) {
+    for row in rows {
         table
             .entry(row.event.as_str())
             .or_insert_with(|| Value::Array(Vec::new()))
             .as_array_mut()
             .expect("an event's groups are only ever a list")
             .push(compose_group(row));
-        state.insert(key, json!({ "trusted_hash": codex_hook_row_hash(row) }));
     }
-    table.insert(HOOK_STATE_MEMBER.to_owned(), Value::Object(state));
-    Value::Object(table)
-}
-
-/// Each of `rows`' keys as Codex keys a row of the session-flags layer, in order: the layer, the
-/// event's label, the row's group among its event's and its handler, the group's only one.
-pub(crate) fn codex_hook_row_keys(rows: &[CodexHookRow]) -> Vec<String> {
-    rows.iter()
-        .enumerate()
-        .map(|(position, row)| {
-            let group = rows[..position]
-                .iter()
-                .filter(|earlier| earlier.event == row.event)
-                .count();
-            format!(
-                "{SESSION_FLAGS_KEY_SOURCE}:{}:{group}:0",
-                event_label(&row.event)
-            )
-        })
-        .collect()
+    table
 }
 
 // The row's group as the config writes it: its matcher, where set, and its one handler.
@@ -198,60 +172,4 @@ fn compose_group(row: &CodexHookRow) -> Value {
         group["matcher"] = Value::from(matcher.as_str());
     }
     group
-}
-
-// The hash Codex trusts `row` under: `sha256:` and the hex SHA-256 of the compact JSON of its
-// event's label beside its group, every object's members sorted.
-fn codex_hook_row_hash(row: &CodexHookRow) -> String {
-    let mut identity = compose_group(row);
-    // Trust covers the normalized declaration, including defaults the session file can omit.
-    if matches!(
-        row.event.as_str(),
-        "PreModelRequest" | "PostModelRequest" | "UserPromptSubmit" | "Stop" | "Interrupt"
-    ) {
-        identity
-            .as_object_mut()
-            .expect("a group is an object")
-            .remove("matcher");
-    }
-    let handler = identity["hooks"][0]
-        .as_object_mut()
-        .expect("a handler is an object");
-    let timeout = handler.get("timeout").and_then(Value::as_u64);
-    let seconds = match row.event.as_str() {
-        "SessionEnd" | "Interrupt" => timeout.unwrap_or(1).clamp(1, 3),
-        _ => timeout.unwrap_or(600).max(1),
-    };
-    handler.insert("timeout".to_owned(), seconds.into());
-    match handler.get("type").and_then(Value::as_str) {
-        Some("command") => {
-            handler.entry("async").or_insert(Value::Bool(false));
-            if handler
-                .get("additionalContextLimit")
-                .and_then(Value::as_u64)
-                == Some(2500)
-                || !matches!(
-                    row.event.as_str(),
-                    "PreToolUse"
-                        | "PostToolUse"
-                        | "SessionStart"
-                        | "UserPromptSubmit"
-                        | "SubagentStart"
-                )
-            {
-                handler.remove("additionalContextLimit");
-            }
-        }
-        Some("mcp_tool") => {
-            handler.entry("input").or_insert_with(|| json!({}));
-        }
-        _ => {}
-    }
-    identity["event_name"] = Value::from(event_label(&row.event));
-    identity.sort_all_objects();
-    let canonical = serde_json::to_vec(&identity).expect("a JSON value always serializes");
-    format!(
-        "sha256:{}",
-        base16ct::lower::encode_string(&Sha256::digest(canonical))
-    )
 }

@@ -84,11 +84,13 @@ impl CodexLoadedServers {
     /// The servers `config`, Codex's effective config for a folder, loads: each member of its
     /// `mcp_servers` table, an entry that is no table read with no members.
     pub(crate) fn of_config(config: Value) -> Self {
+        let plugin_switches = Self::plugin_tool_filters(&config);
         let servers = read_server_tables(config)
             .map(|(name, members)| (name, McpServerEntry::from_members(members)))
             .collect();
         Self {
             servers,
+            plugin_switches,
             ..Self::default()
         }
     }
@@ -200,11 +202,27 @@ impl CodexLoadedServers {
         {
             return true;
         }
-        matches!(binding, McpServerBindingRef::Plugin {scope_ref, ..}
-        if self.plugins.iter().any(|plugin| plugin.name == scope_ref.as_str()
-            && self.plugin_switches.get(&plugin.id).is_some_and(|config| {
-                config[MCP_SERVERS_KEY][name][ENTRY_SWITCH_MEMBER] == Value::Bool(true)
-            })))
+        self.plugin_entry(binding).is_some()
+    }
+
+    /// The selected native plugin server, including its tool switches for this call.
+    pub(super) fn plugin_entry(&self, binding: &McpServerBindingRef) -> Option<&Value> {
+        let McpServerBindingRef::Plugin {
+            scope_ref,
+            server_name,
+            ..
+        } = binding
+        else {
+            return None;
+        };
+        self.plugins.iter().find_map(|plugin| {
+            if plugin.name != scope_ref.as_str() {
+                return None;
+            }
+            let config = self.plugin_switches.get(&plugin.id)?;
+            let server = config.get(MCP_SERVERS_KEY)?.get(server_name.as_str())?;
+            (server[ENTRY_SWITCH_MEMBER] == Value::Bool(true)).then_some(server)
+        })
     }
 
     /// Whether an alias would capture a server Codex already knows by that name.

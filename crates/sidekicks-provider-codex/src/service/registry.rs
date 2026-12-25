@@ -112,7 +112,7 @@ pub(crate) struct CodexServiceRegistry {
     // The waits on stored turns in the person's own Codex folder, which its reads read.
     stored_turn_waits: Mutex<StoredTurnWaits>,
     terminal_changes:
-        sidekicks_std::keyed_lock::KeyedLock<Option<sidekicks_contracts::place::WslPlace>>,
+        Arc<sidekicks_std::keyed_lock::KeyedLock<Option<sidekicks_contracts::place::WslPlace>>>,
 }
 
 #[derive(Default)]
@@ -161,7 +161,7 @@ impl CodexServiceRegistry {
             mcp_observations: CodexMcpObservations::default(),
             services: Arc::default(),
             stored_turn_waits: Mutex::default(),
-            terminal_changes: sidekicks_std::keyed_lock::KeyedLock::new(),
+            terminal_changes: Arc::new(sidekicks_std::keyed_lock::KeyedLock::new()),
         }
     }
 
@@ -314,35 +314,45 @@ impl CodexServiceRegistry {
         Some(service)
     }
 
-    // Retires `service`, which left its home, on the driver's tracked tasks once it is free to
-    // stop; a failed wait is reported and puts it back as the home's service where none took its
-    // place, and a shutdown meanwhile ends the wait, the shutdown stopping it.
+    // Keep a failed retirement among the replaced services. A retry can reclaim that exact
+    // process, but new terminal messages cannot use it while the switch is off.
     fn retire_once_free(&self, service: Arc<CodexService>) -> JoinHandle<()> {
         let services = Arc::clone(&self.services);
+        let changes = Arc::clone(&self.terminal_changes);
+        let retirement = service.retire_terminal();
         self.dependencies.tasks.spawn(async move {
-            let freed = tokio::select! {
-                freed = service.when_free_to_stop() => freed,
-                () = service.when_shut_down() => return,
-            };
-            if let Err(error) = freed {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "whether the codex terminal service is free could not be read; it keeps \
-                     running"
-                );
-                let mut held = lock(&services);
-                let registered = &mut *held;
-                if let Entry::Vacant(slot) =
-                    registered.by_home.entry(service.home().codex_home.clone())
-                {
-                    registered
-                        .replaced
-                        .retain(|replaced| !Arc::ptr_eq(replaced, &service));
-                    slot.insert(service);
+            let place = service
+                .dependencies()
+                .guest
+                .as_ref()
+                .map(|guest| guest.place.clone());
+            loop {
+                let freed = tokio::select! {
+                    freed = service.when_free_to_stop() => freed,
+                    () = service.when_shut_down() => return,
+                    () = retirement.cancelled() => return,
+                };
+                // Wait outside the switch lock. Recheck after taking it, since new work
+                // could have arrived or a retry could have reclaimed this very service.
+                let _hold = changes.acquire(place.clone()).await;
+                if retirement.is_cancelled() {
+                    return;
+                }
+                let check = match freed {
+                    Ok(()) if service.is_serving() => service.terminal_sessions().await,
+                    Ok(()) => Ok(Vec::new()),
+                    Err(error) => Err(error),
+                };
+                match check {
+                    Ok(inside) if !inside.is_empty() => continue,
+                    Ok(_) => retire_service(&services, &service).await,
+                    Err(error) => tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "Codex could not verify that all terminal sessions left"
+                    ),
                 }
                 return;
             }
-            retire_service(&services, &service).await;
         })
     }
 
@@ -438,6 +448,13 @@ impl CodexServiceRegistry {
         let can_move_link = is_terminal && guest.is_none() && CAN_LINK_A_SOCKET;
         // The person's terminals reach a terminal service only through the home's own path.
         let is_beside = !is_terminal || can_move_link;
+        // A terminal's replacement and a switch must agree on which process owns the socket.
+        // Wait outside the switch lock while clients are working on a non-movable socket.
+        let _change = if is_terminal {
+            Some(self.begin_terminal_replacement(service, is_beside).await?)
+        } else {
+            None
+        };
         let path = if is_beside {
             let path =
                 own_socket_path(&home.codex_home).map_err(|error| CodexError::Transport {
@@ -452,7 +469,6 @@ impl CodexServiceRegistry {
                 path
             }
         } else {
-            service.when_free_to_stop().await?;
             service.stop().await;
             home_socket.clone()
         };
@@ -487,9 +503,7 @@ impl CodexServiceRegistry {
             .ensure_started(self.dependencies.startup_timeout)
             .await
         {
-            // A start still under way at the bound is stood down, so nothing it launches outlives
-            // the replacement.
-            replacement.stop().await;
+            self.discard_replacement(replacement, is_beside).await;
             return Err(error);
         }
         if !is_terminal
@@ -518,8 +532,7 @@ impl CodexServiceRegistry {
             is_registered
         };
         if !is_swapped {
-            // The switch-off stopped the first meanwhile, so nothing takes the second.
-            replacement.stop().await;
+            self.discard_replacement(replacement, is_beside).await;
             return Err(CodexError::Transport {
                 detail: "The Codex folder's service changed while its second service started."
                     .to_owned(),

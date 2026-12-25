@@ -3,7 +3,7 @@
 //! up-front tools' entry, the deferred tools' entry, and the hooks entry whose tools only the
 //! conversation's hook rows call.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::agent_list::CodexCallbackTools;
 use serde_json::{Map, Value, json};
@@ -18,11 +18,13 @@ use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::native_helpers::BridgeListing;
 use sidekicks_provider::port::hook_tool_server::HookToolServer;
 use sidekicks_provider::port::tool_server_route::{
-    OpenedToolServerRoute, ToolServerConversation, ToolServerRoute, ToolServerSpawn,
+    FrontedServer, OpenedToolServerRoute, ToolServerConversation, ToolServerRoute,
+    ToolServerRouteEntry, ToolServerSpawn,
 };
 use sidekicks_provider::tool_server_name::{
     DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
 };
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
@@ -55,8 +57,15 @@ pub(crate) struct CodexDaemonToolServers {
     pub(crate) callback_tools: CodexCallbackTools,
     /// The spawn's entries.
     route: OpenedToolServerRoute,
+    /// Exact external grants already installed on this spawn's authenticated route.
+    external: Mutex<Option<ExternalServers>>,
     /// The spawn's installation, whose dispatcher the entries answer calls through.
     binding: CallbackToolSpawnBinding,
+}
+
+struct ExternalServers {
+    servers: Vec<FrontedServer>,
+    entries: Arc<[ToolServerRouteEntry]>,
 }
 
 impl CodexDaemonToolServers {
@@ -135,6 +144,53 @@ impl CodexDaemonToolServers {
         &self.route
     }
 
+    /// Even a route that admitted no external servers must preserve that decision on reuse.
+    pub(crate) fn has_installed_servers(&self) -> bool {
+        lock(&self.external).is_some()
+    }
+
+    /// Install a new spawn's servers. A helper or lookup shares the live route, so it may
+    /// only reuse the original addresses with the exact same transports and tool grants.
+    /// Fails before any mutation on a changed route or an incomplete registration.
+    pub(crate) fn front(
+        &self,
+        servers: Vec<FrontedServer>,
+        retained: bool,
+    ) -> Result<Arc<[ToolServerRouteEntry]>, CodexError> {
+        let mut external = lock(&self.external);
+        if retained {
+            let Some(held) = external.as_ref() else {
+                return Err(changed_route());
+            };
+            if held.servers.len() != servers.len()
+                || !held.servers.iter().zip(&servers).all(|(old, current)| {
+                    old.provider_name == current.provider_name
+                        && old.binding == current.binding
+                        && old.reach == current.reach
+                        && old.enabled_tools == current.enabled_tools
+                        && old.disabled_tools == current.disabled_tools
+                })
+            {
+                return Err(changed_route());
+            }
+            return Ok(Arc::clone(&held.entries));
+        }
+        let entries: Arc<[_]> = self.route.front(servers.clone()).into();
+        if entries.len() != servers.len()
+            || entries
+                .iter()
+                .zip(&servers)
+                .any(|(entry, server)| entry.server_name != server.provider_name.as_str())
+        {
+            return Err(changed_route());
+        }
+        *external = Some(ExternalServers {
+            servers,
+            entries: Arc::clone(&entries),
+        });
+        Ok(entries)
+    }
+
     /// Lets go of a spawn that never established: its entries leave and the installation it
     /// replaced answers again.
     pub(crate) fn rollback(self) {
@@ -185,8 +241,17 @@ impl CodexDaemonToolServers {
         Ok(Some(Self {
             callback_tools,
             route,
+            external: Mutex::default(),
             binding,
         }))
+    }
+}
+
+/// The live route can be replaced only by a separately checked spawn.
+pub(crate) fn changed_route() -> CodexError {
+    CodexError::Transport {
+        detail: "The tool servers changed. Codex needs to reopen this conversation.".to_owned(),
+        cause: None,
     }
 }
 

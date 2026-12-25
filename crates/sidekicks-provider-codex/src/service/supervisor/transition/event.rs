@@ -107,7 +107,7 @@ pub(crate) enum SupervisorEvent {
         /// How long the service had answered nothing then.
         silent_for: Duration,
     },
-    /// Codex's own managed daemon this supervisor joined is free, and the runner stopped it.
+    /// The joined service vacated the socket and the runner holds the start lock.
     JoinedServiceFreed {
         /// The ticket of the connection it was joined on.
         dial: u64,

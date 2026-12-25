@@ -82,6 +82,9 @@ pub(crate) const CONFIG_READ_REPLY_NAME: &str = "SIDEKICKS_TEST_CONFIG_READ_REPL
 /// program sets it, and a stand-in it is not set for answers a resume with nothing.
 pub const RESUMED_TURN_NAME: &str = "SIDEKICKS_TEST_RESUMED_TURN";
 
+// The discovery child lists the supplied tool rows without first opening a thread.
+const LISTS_TOOL_HOOKS_NAME: &str = "SIDEKICKS_TEST_CODEX_TOOL_HOOKS";
+
 // The address a stand-in listens on, as its `--listen` names it; only its script sets it.
 const LISTEN_ADDRESS_NAME: &str = "SIDEKICKS_TEST_LISTEN_ADDRESS";
 
@@ -232,7 +235,8 @@ pub fn write_codex_service_script(
     let body = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
          while [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --listen ]; then \
-         {LISTEN_ADDRESS_NAME}=\"$2\"; export {LISTEN_ADDRESS_NAME}; fi\n  shift\ndone\n\
+         {LISTEN_ADDRESS_NAME}=\"$2\"; export {LISTEN_ADDRESS_NAME}; fi\n\
+         case \"$1\" in hooks=*) export {LISTS_TOOL_HOOKS_NAME}=1 ;; esac\n  shift\ndone\n\
          {LAUNCH_RECORD_NAME}='{}'; export {LAUNCH_RECORD_NAME}\n\
          {OWNER_NAME}='{owner}'; export {OWNER_NAME}\n\
          {CONNECTION_RECORD_NAME}='{}'; export {CONNECTION_RECORD_NAME}\n{daemon_socket}\
@@ -299,6 +303,7 @@ pub async fn serve_as_codex_service_stand_in() {
     let daemon_socket = std::env::var_os(DAEMON_SOCKET_NAME).map(PathBuf::from);
     let request_record = std::env::var_os(REQUEST_RECORD_NAME).map(PathBuf::from);
     let replies = StandInReplies {
+        lists_tool_hooks: std::env::var_os(LISTS_TOOL_HOOKS_NAME).is_some(),
         config_read: std::env::var(CONFIG_READ_REPLY_NAME)
             .ok()
             .map(|reply| serde_json::from_str(&reply).expect("the config read's reply is JSON")),

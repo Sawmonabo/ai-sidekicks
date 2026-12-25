@@ -367,7 +367,7 @@ pub(super) async fn adopt_continuing(
                 }
                 (Some("hooks/list"), _) => {
                     let hooks: Vec<Value> = listed_daemon_hook_rows().collect();
-                    script.answer(&sent, &json!({"data": [{"hooks": hooks}]}));
+                    script.answer(&sent, &json!({"data": [{"cwd": "/work/app", "hooks": hooks}]}));
                 }
                 (Some("configRequirements/read"), _) => script.answer(&sent, &json!({"requirements": null})),
                 (Some("config/read"), _) => {
@@ -379,6 +379,7 @@ pub(super) async fn adopt_continuing(
                 }
                 (Some("thread/resume"), None) => {
                     let mut reply = json!({
+                        "cwd": "/work/app",
                         "thread": {
                             "id": sent["params"]["threadId"],
                             "sessionId": "codex-session",
@@ -407,7 +408,9 @@ pub(super) async fn adopt_continuing(
                     let profile = params["permissions"].as_str().expect("the fork names its profile");
                     assert_ne!(profile, "previous-profile");
                     assert!(params["config"]["permissions"][profile].is_object());
-                    script.answer(&sent, &fork_reply(REFRESHED_THREAD, &sent));
+                    let mut reply = fork_reply(REFRESHED_THREAD, &sent);
+                    reply["cwd"] = json!("/work/app");
+                    script.answer(&sent, &reply);
                 }
                 (Some("thread/backgroundTerminals/list"), _) => {
                     script.answer(&sent, &json!({"data": []}));
@@ -467,6 +470,7 @@ fn answer_helper_resume(script: &ScriptedService, sent: &Value, helper: &HelperS
     script.answer(
         sent,
         &json!({
+            "cwd": "/work/app",
             "thread": {
                 "id": helper.thread_id,
                 "sessionId": "codex-session",

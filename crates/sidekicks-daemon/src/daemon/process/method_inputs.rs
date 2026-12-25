@@ -50,6 +50,7 @@ use crate::daemon::process::provider_accounts::{
     ProviderAccountPlaneStart, build_provider_account_plane,
 };
 use crate::daemon::process::provider_port::{ProviderPortStart, build_provider_port};
+use crate::daemon::process::providers::stored_rows::apply_stored_rows;
 use crate::daemon::process::providers::{
     DriverPortOwners, compose_session_inbox_addresses, native_session_places, register_driver_ports,
 };
@@ -100,12 +101,12 @@ mod worktree;
 pub(crate) use runs::RunMethods;
 pub(crate) use services::{MethodInputs, MethodInputsStart};
 
-/// Builds and registers the socket methods, reporting any service that could not start.
+/// Registers socket methods. Returns `None` on shutdown and fails if a service cannot start.
 pub(crate) async fn register_method_inputs(
     builder: &mut MethodRegistryBuilder,
     page_host: Arc<crate::ipc::local_gateway::page_host::PageHostRole>,
     start: MethodInputsStart<'_>,
-) -> Result<MethodInputs, MethodInputsError> {
+) -> Result<Option<MethodInputs>, MethodInputsError> {
     let browser = preview::register(builder, page_host, &start)?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
 
@@ -470,7 +471,10 @@ pub(crate) async fn register_method_inputs(
             chat_versions: Arc::clone(&session.chat_versions),
         },
     )?;
-    // The plugin inventory reads account homes through the driver ports on its first refresh.
+    apply_stored_rows(&providers.registry, &settings, &reads, &work_stop).await;
+    if work_stop.is_cancelled() {
+        return Ok(None);
+    }
     let skills = skills::start(
         resource_copy_spawner.clone(),
         Arc::clone(&settings_reader),
@@ -860,7 +864,7 @@ pub(crate) async fn register_method_inputs(
             provider_accounts: accounts.methods,
         },
     )?;
-    Ok(MethodInputs {
+    Ok(Some(MethodInputs {
         hosted_account,
         folders: roots.session_working_folders,
         session_messages,
@@ -892,5 +896,5 @@ pub(crate) async fn register_method_inputs(
         mcp_client,
         mcp_dispatch,
         offered_session_tools: port.offered_session_tools,
-    })
+    }))
 }

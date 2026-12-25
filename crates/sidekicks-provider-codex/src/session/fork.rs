@@ -41,7 +41,7 @@ use crate::output_speed::{
 use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
-use crate::service::trust::confirm_codex_hook_rows;
+use crate::service::trust::ThreadHooks;
 use crate::session::calls::CodexSessionTask;
 use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::controls::update_codex_session_mode;
@@ -54,7 +54,6 @@ use crate::session::history::read_codex_turns;
 use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, choose_codex_mode_effort,
@@ -118,7 +117,7 @@ struct CodexForkReply {
     reply: Box<RawValue>,
     thread_id: String,
     settings: CodexThreadSettings,
-    has_daemon_hook_rows: bool,
+    hooks: ThreadHooks,
 }
 
 impl CodexForkReply {
@@ -131,7 +130,8 @@ impl CodexForkReply {
             hooks.bind_lead(&self.thread_id);
         }
         record.thread_id = self.thread_id;
-        record.has_daemon_hook_rows = self.has_daemon_hook_rows;
+        record.has_daemon_hook_rows = self.hooks.has_daemon;
+        record.needs_hook_fork = false;
         let previous = std::mem::replace(&mut record.thread_settings, self.settings);
         record.note_running_profile(fallback);
         record.declared_output_speed = read_codex_declared_tier(record.session_id, &self.reply);
@@ -172,9 +172,7 @@ impl CodexRecoveryFork {
         )
         .await?;
         if forked.thread_id == record.thread_id
-            || service
-                .threads_of(&record.session_id)
-                .contains(&forked.thread_id)
+            || service.session_of_thread(&forked.thread_id).is_some()
         {
             return Err(CodexError::Transport {
                 detail: "The Codex fork did not start a new conversation.".to_owned(),
@@ -282,7 +280,9 @@ pub(crate) async fn move_codex_session_to_fork(
         if forked.thread_id == task.record.thread_id {
             return Ok(Err(degraded(REWIND_NOT_FORKED)));
         }
-        if task.routing.is_metered_thread(&forked.thread_id) {
+        if task.routing.is_metered_thread(&forked.thread_id)
+            || service.session_of_thread(&forked.thread_id).is_some()
+        {
             return Ok(Err(degraded(REWIND_TARGET_ALREADY_REGISTERED)));
         }
         let (turn_ids, profile_fallback) = read_codex_fork_or_let_go(
@@ -384,11 +384,10 @@ async fn request_codex_fork(
     connection: &CodexAppServerConnection,
     boundary: CodexForkBoundary<'_>,
 ) -> Result<CodexForkReply, CodexError> {
-    // A recovery fork keeps the already staged resume's tool servers and saved handlers.
-    if tool_servers
-        .and_then(|servers| servers.callback_tools.agent_hooks.get())
-        .is_none()
-    {
+    // A recovery fork keeps the staged resume's route even if it installed no saved hooks.
+    // Decide once before any retry of a new spawn.
+    let retained = tool_servers.is_some_and(CodexDaemonToolServers::has_installed_servers);
+    if !retained {
         crate::agent_list::refresh_native_agents(record, &mut next).await?;
         crate::hooks::agents::prepare(
             &mut next,
@@ -411,23 +410,23 @@ async fn request_codex_fork(
         compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
     let account = &record.provider_account_id;
     let thread_id = record.thread_id.as_str();
-    let (reply, has_daemon_hook_rows) = send_with_stale_name_resend(
+    let (reply, hooks) = send_with_stale_name_resend(
         connection,
         &settings.working_directory,
         CodexServerRead::Session,
         move |mut loaded| {
             let service_tier = service_tier.clone();
             async move {
-                let table = compose_codex_call_table(
+                let (table, hooks) = compose_codex_call_table(
                     services,
                     service,
                     settings,
                     account,
                     tool_servers,
                     &mut loaded,
+                    retained,
                 )
                 .await?;
-                let has_hooks = sends_codex_daemon_hook_rows(&table);
                 let mut fork = compose_codex_thread_fork_params(
                     settings,
                     table,
@@ -443,6 +442,7 @@ async fn request_codex_fork(
                     settings.level,
                 )
                 .await;
+                hooks.apply(&mut fork.config);
                 fork.service_tier = service_tier;
                 match boundary {
                     CodexForkBoundary::Whole => {}
@@ -456,17 +456,23 @@ async fn request_codex_fork(
                 connection
                     .request(THREAD_FORK_METHOD, &fork)
                     .await
-                    .map(|reply| (reply, has_hooks))
+                    .map(|reply| (reply, hooks))
             }
         },
     )
     .await?;
     let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
+    if thread_id.trim() != thread_id {
+        return Err(CodexError::Transport {
+            detail: "Codex returned an invalid conversation ID for the fork.".to_owned(),
+            cause: None,
+        });
+    }
     Ok(CodexForkReply {
         reply,
         thread_id,
         settings: next,
-        has_daemon_hook_rows,
+        hooks,
     })
 }
 
@@ -480,12 +486,10 @@ async fn read_codex_fork_or_let_go(
     let settings = &forked.settings;
     let read = async {
         // A malformed reply could name the source. Only release a verified new conversation.
-        confirm_codex_hook_rows(
-            connection,
-            &forked.thread_id,
-            &settings.hook_rows(forked.has_daemon_hook_rows),
-        )
-        .await?;
+        forked
+            .hooks
+            .confirm(connection, &forked.thread_id, &forked.reply)
+            .await?;
         if require_profile {
             let asked = crate::permission_level::compose_codex_profile_name(
                 settings.level,
@@ -552,6 +556,7 @@ pub(super) async fn fork_onto_settings(
         .await?;
         if forked.thread_id == task.record.thread_id
             || task.routing.is_metered_thread(&forked.thread_id)
+            || service.session_of_thread(&forked.thread_id).is_some()
         {
             return Err(CodexError::Transport {
                 detail: "The Codex fork did not start a new conversation.".to_owned(),

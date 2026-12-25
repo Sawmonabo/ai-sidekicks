@@ -21,7 +21,6 @@ pub(super) mod command_line;
 mod config_warnings;
 pub(super) mod home;
 pub(super) mod hook_listing;
-mod managed_daemon;
 pub(super) mod process;
 pub(super) mod program;
 pub(super) mod record;

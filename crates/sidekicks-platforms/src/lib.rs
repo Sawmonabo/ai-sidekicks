@@ -774,11 +774,10 @@ pub use windows::socket::link::{read_socket_link, remove_socket_link, replace_so
 pub use windows::socket::listener::CAN_BIND_A_SOCKET_LISTENER;
 #[cfg(target_os = "windows")]
 pub use windows::socket::listener::bind_socket_listener;
-#[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
-pub use windows::socket::path::short_socket_folder;
 #[cfg(target_os = "windows")]
 pub use windows::socket::path::{
     check_socket_path, check_unix_domain_socket_path, local_socket_address, read_socket_path_entry,
+    short_socket_folder,
 };
 #[cfg(target_os = "windows")]
 pub use windows::socket::unix_domain::{

@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolAnnotations,
     McpToolOverrides, McpToolSettings, SessionSwitchOffs,
@@ -23,9 +24,9 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 
 use super::config::server_entry::{
-    AUTH_MEMBER, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, DISABLED_TOOLS_MEMBER,
-    ENABLED_TOOLS_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER,
-    REQUIRED_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER,
+    AUTH_MEMBER, CODEX_TOOL_APPROVAL_MODE, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
+    DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER,
+    OMIT_TOOLS_FROM_MEMBER, REQUIRED_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER,
     TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
 };
 use super::inspection::Listing;
@@ -35,9 +36,18 @@ use crate::permission_level::codex_repository_root;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
-use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::settings::hook_rows::CodexHookRow;
+use crate::thread::settings::tool_servers::{CodexDaemonToolServers, changed_route};
 
 type ToolHintsByServer = HashMap<McpServerName, Vec<(McpToolName, McpToolAnnotations)>>;
+
+// Resource and hook calls must use the same alias when the original name is occupied.
+fn wire_name(names: &HashMap<String, McpServerName>, declared: &McpServerName) -> String {
+    names
+        .iter()
+        .find_map(|(name, original)| (original == declared).then(|| name.clone()))
+        .unwrap_or_else(|| declared.as_str().to_owned())
+}
 
 /// Names are local to one spawn, even when a fork and its source are live together.
 #[derive(Default)]
@@ -111,40 +121,6 @@ impl CodexProxy {
             .retain(|name, _| bindings.contains_key(name));
     }
 
-    /// Read only settings for the exact binding in the session. Two projects can select
-    /// different servers with the same name and unrelated permissions.
-    pub(crate) async fn read_settings(
-        &self,
-        settings: &CodexThreadSettings,
-    ) -> Result<McpToolOverrides, CodexError> {
-        let bindings: HashMap<_, _> = switched_on_here(
-            &settings.tool_servers,
-            codex_repository_root(&settings.profile_folders),
-        )
-        .map(|binding| (binding.server_name().clone(), binding.clone()))
-        .collect();
-        let sink = lock(&self.status).clone();
-        let tools = if let Some(sink) = sink
-            && !bindings.is_empty()
-        {
-            sink.read_tool_overrides(bindings.clone())
-                .await
-                .map_err(|detail| CodexError::Transport {
-                    detail,
-                    cause: None,
-                })?
-        } else {
-            McpToolSettings::default()
-        };
-        let mut current = lock(&self.bindings);
-        *lock(&self.identities) = Default::default();
-        lock(&self.listed).clear();
-        *current = bindings;
-        let overrides = tools.overrides.clone();
-        *lock(&self.tool_settings) = tools;
-        Ok(overrides)
-    }
-
     /// Publish the bindings only once Codex has accepted this conversation.
     pub(crate) fn report_bindings(&self) {
         let sink = lock(&self.status).clone();
@@ -155,10 +131,7 @@ impl CodexProxy {
 
     /// The key a resource request uses on this conversation.
     pub(crate) fn wire_name(&self, declared: &McpServerName) -> String {
-        lock(&self.names)
-            .iter()
-            .find_map(|(name, original)| (original == declared).then(|| name.clone()))
-            .unwrap_or_else(|| declared.as_str().to_owned())
+        wire_name(&lock(&self.names), declared)
     }
 
     /// Restores the configured name on one typed provider field without changing any tool data.
@@ -255,6 +228,8 @@ pub(crate) struct RoutingPolicy {
     pub(super) front_plugins: bool,
     front_config: bool,
     refused: HashSet<String>,
+    selected: HashMap<McpServerName, McpServerBindingRef>,
+    tools: McpToolSettings,
 }
 
 impl RoutingPolicy {
@@ -288,7 +263,44 @@ impl RoutingPolicy {
             front_plugins: front_config,
             front_config,
             refused,
+            ..Self::default()
         })
+    }
+
+    /// Read only settings for the exact binding in the session. Two projects can select
+    /// different servers with the same name and unrelated permissions.
+    pub(crate) async fn read_settings(
+        &mut self,
+        opened: Option<&CodexDaemonToolServers>,
+        settings: &CodexThreadSettings,
+    ) -> Result<(), CodexError> {
+        let bindings: HashMap<_, _> = switched_on_here(
+            &settings.tool_servers,
+            codex_repository_root(&settings.profile_folders),
+        )
+        .map(|binding| (binding.server_name().clone(), binding.clone()))
+        .collect();
+        let sink = opened.and_then(|opened| lock(&opened.callback_tools.proxy.status).clone());
+        let tools = if let Some(sink) = sink
+            && !bindings.is_empty()
+        {
+            sink.read_tool_overrides(bindings.clone())
+                .await
+                .map_err(|detail| CodexError::Transport {
+                    detail,
+                    cause: None,
+                })?
+        } else {
+            McpToolSettings::default()
+        };
+        self.selected = bindings;
+        self.tools = tools;
+        Ok(())
+    }
+
+    /// The changes for precisely this attempt's bindings.
+    pub(crate) fn overrides(&self) -> &McpToolOverrides {
+        &self.tools.overrides
     }
 
     /// A sandbox wrap must never turn a refused plugin server into an allowed command.
@@ -299,28 +311,39 @@ impl RoutingPolicy {
     }
 
     /// Applies the sandboxed and approval-adjusted table to the daemon's client and sends
-    /// Codex only the new address, admission headers and non-transport settings.
+    /// Codex only the new address, admission headers and non-transport settings. Returns the
+    /// saved handlers this attempt admits. Fails on unreadable tool settings or a saved
+    /// hook that cannot be addressed to exactly one connected app. Reopening a retained
+    /// route must also preserve every binding and its permissions.
     pub(crate) fn front(
-        &self,
+        self,
         opened: Option<&CodexDaemonToolServers>,
         service: &CodexService,
         settings: &CodexThreadSettings,
         loaded: &CodexLoadedServers,
         servers: &mut Map<String, Value>,
-    ) -> Result<(), CodexError> {
+        retained: bool,
+    ) -> Result<Vec<CodexHookRow>, CodexError> {
         let proxy = opened.map(|opened| &opened.callback_tools.proxy);
         let mut candidates = Vec::new();
         let mut routes = Vec::new();
-        // Route only the same bindings whose overrides were just read.
-        let selected = proxy
-            .map(|proxy| {
-                let mut bindings = lock(&proxy.bindings);
-                bindings.retain(|_, binding| loaded.is_active(binding, servers));
-                proxy.retain_tool_settings(&bindings);
-                bindings.clone()
-            })
-            .unwrap_or_default();
-        for binding in selected.values() {
+        // Keep the same snapshot used for the overrides through any concurrent helper reopen.
+        let mut selected = self.selected;
+        selected.retain(|_, binding| loaded.is_active(binding, servers));
+        // A saved hook on the shared apps server cannot pin a connector. Only bundled
+        // plugin hooks carry a connector id through Codex's dispatch-time admission.
+        if selected.iter().any(|(name, binding)| {
+            matches!(binding, McpServerBindingRef::Connector { .. }) && settings.has_tool_hook(name)
+        }) {
+            return Err(CodexError::Transport {
+                detail: "Codex cannot verify which connected app would receive this hook."
+                    .to_owned(),
+                cause: None,
+            });
+        }
+        let mut ordered = selected.values().collect::<Vec<_>>();
+        ordered.sort_by_key(|binding| binding.server_name().as_str());
+        for binding in ordered {
             let name = binding.server_name().as_str();
             let plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
             if matches!(binding, McpServerBindingRef::Connector { .. })
@@ -389,10 +412,11 @@ impl RoutingPolicy {
             routes.push((binding.server_name().clone(), entry));
         }
         let entries = opened
-            .map(|opened| opened.route().front(candidates))
+            .map(|opened| opened.front(candidates, retained))
+            .transpose()?
             .unwrap_or_default();
         let mut names = HashMap::new();
-        for ((original, mut entry), route) in routes.into_iter().zip(entries) {
+        for ((original, mut entry), route) in routes.into_iter().zip(entries.iter()) {
             let name = original.as_str();
             let wire = if loaded.is_loaded(name) {
                 let alias = alias_for(name, loaded, servers);
@@ -423,10 +447,10 @@ impl RoutingPolicy {
             });
             let headers: Map<String, Value> = route
                 .http_headers
-                .into_iter()
-                .map(|(key, value)| (key, Value::String(value)))
+                .iter()
+                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
                 .collect();
-            entry.insert(URL_MEMBER.to_owned(), Value::String(route.url));
+            entry.insert(URL_MEMBER.to_owned(), Value::String(route.url.clone()));
             entry.insert(HTTP_HEADERS_MEMBER.to_owned(), Value::Object(headers));
             servers.insert(wire, Value::Object(entry));
         }
@@ -452,11 +476,71 @@ impl RoutingPolicy {
                 names.insert(alias, binding.server_name().clone());
             }
         }
+        let rows = settings.agent_hook_rows(servers, |name, tool| {
+            let binding = selected.get(name)?;
+            let wire = wire_name(&names, name);
+            if self.refused.contains(name.as_str()) || self.refused.contains(&wire) {
+                return None;
+            }
+            let plugin = loaded.plugin_entry(binding);
+            let entry = plugin.or_else(|| servers.get(&wire))?;
+            let base = loaded
+                .entry(name.as_str())
+                .filter(|_| loaded.can_reuse(binding));
+            if entry.get(ENTRY_SWITCH_MEMBER) != Some(&Value::Bool(true))
+                || !hook_tool_enabled(entry, base.map(|entry| entry.members()), tool)
+            {
+                return None;
+            }
+            Some(wire)
+        });
         if let Some(proxy) = proxy {
+            let mut bindings = lock(&proxy.bindings);
+            if retained {
+                let tools = lock(&proxy.tool_settings);
+                if *bindings != selected
+                    || *lock(&proxy.names) != names
+                    || selected.keys().any(|name| {
+                        tools.overrides.get(name) != self.tools.overrides.get(name)
+                            || tools.lifetimes.get(name) != self.tools.lifetimes.get(name)
+                    })
+                {
+                    return Err(changed_route());
+                }
+                return Ok(rows);
+            }
+            *lock(&proxy.identities) = Default::default();
+            lock(&proxy.listed).clear();
+            *lock(&proxy.tool_settings) = self.tools;
+            proxy.retain_tool_settings(&selected);
+            *bindings = selected;
             *lock(&proxy.names) = names;
         }
-        Ok(())
+        Ok(rows)
     }
+}
+
+// Partial entries inherit the exact declaration's lists. An unreadable list grants nothing.
+fn hook_tool_enabled(entry: &Value, base: Option<&Map<String, Value>>, tool: &McpToolName) -> bool {
+    let mut defaults = McpServerToolDefaults::with_approval_mode(CODEX_TOOL_APPROVAL_MODE);
+    for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
+        let Some(value) = entry
+            .get(key)
+            .or_else(|| base?.get(key))
+            .filter(|v| !v.is_null())
+        else {
+            continue;
+        };
+        let Ok(names) = Vec::<McpToolName>::deserialize(value) else {
+            return false;
+        };
+        if key == ENABLED_TOOLS_MEMBER {
+            defaults.enabled_tools = Some(names);
+        } else {
+            defaults.disabled_tools = names;
+        }
+    }
+    defaults.is_tool_enabled(tool)
 }
 
 #[derive(Deserialize)]

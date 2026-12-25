@@ -581,6 +581,11 @@ pub(crate) fn script_codex_service(
     dependencies: Arc<CodexServiceDependencies>,
 ) -> (Arc<CodexService>, ScriptedService) {
     let service = CodexService::new(home, socket, kind, dependencies, Vec::new());
+    let hooks = listed_daemon_hook_rows().collect::<Vec<_>>();
+    service.hook_identities.seed(
+        &serde_json::from_value(serde_json::json!({"data": [{"hooks": hooks}]}))
+            .expect("the scripted hook listing reads"),
+    );
     let (connection, script) = connect_scripted_service(
         SCRIPTED_MESSAGE_LIMIT,
         service.connection_handlers(SCRIPTED_DIAL),
@@ -652,8 +657,16 @@ impl ExitsHeard {
 impl CodexProgramResolver for TestCodexProgram {
     fn resolve<'call>(
         &'call self,
-        _home: &'call CodexServiceHome,
+        home: &'call CodexServiceHome,
     ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
+        let mut environment = self.environment.clone();
+        if home.kind == crate::service::home::CodexHomeKind::CapabilityRead {
+            environment.retain(|(name, _)| name != stand_in::CODEX_HOME_NAME);
+            environment.push((
+                stand_in::CODEX_HOME_NAME.to_owned(),
+                home.codex_home.display().to_string(),
+            ));
+        }
         let resolved = ResolvedProviderExecutable {
             guest: None,
             requested_command: "codex".to_owned(),
@@ -662,7 +675,7 @@ impl CodexProgramResolver for TestCodexProgram {
                 program: self.program.clone(),
                 leading_arguments: Vec::new(),
             },
-            environment: self.environment.clone(),
+            environment,
         };
         Box::pin(async move { Ok(resolved) })
     }

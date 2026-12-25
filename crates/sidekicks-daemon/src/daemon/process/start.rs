@@ -58,7 +58,6 @@ use crate::daemon::process::method_tables::gate_chain;
 use crate::daemon::process::providers::pricing::{
     PricingStart, build_pricing, register_telemetry_target,
 };
-use crate::daemon::process::providers::stored_rows::apply_stored_rows;
 use crate::daemon::process::providers::{
     ProviderStart, build_providers, hydrate_capabilities, register_providers,
     sweep_left_settings_files, sweep_left_sign_in_folders, sweep_left_staged_worktrees,
@@ -412,16 +411,6 @@ impl DaemonProcess {
                 "the tool call arguments a previous run left on disk were not removed"
             );
         }
-        // Before the socket, any session's recovery and the capability reads, so a lasting provider
-        // service is joined, or started on the same socket, before anything reaches for it.
-        apply_stored_rows(&providers.registry, &settings, &reads, &self.work_stop).await;
-        self.check_stop("applying the providers' stored settings")?;
-        if !is_isolated {
-            providers
-                .installations
-                .start(self.work_stop.clone())
-                .map_err(crate::daemon::process::jobs::JobScheduleError::from)?;
-        }
         let drivers = Arc::clone(&providers.registry);
         // The one directory the driver methods, the session tools and the drivers' hooks read.
         let session_directory = Arc::new(SessionDirectory {
@@ -484,7 +473,10 @@ impl DaemonProcess {
                 work_stop: self.work_stop.clone(),
             },
         )
-        .await?;
+        .await?
+        .ok_or(DaemonStartStoppedError {
+            step: "applying the providers' stored settings",
+        })?;
         self.hosted_account = Some(inputs.hosted_account);
         self.workflows = Some(inputs.workflows);
         // Before the recovery pass and any session start, so every held request reaches it.
@@ -527,6 +519,13 @@ impl DaemonProcess {
         self.mcp_client = Some(Arc::clone(&inputs.mcp_client));
         let mut provider_accounts = inputs.provider_accounts;
         self.restart_settle = Some(inputs.restart_settle);
+        self.check_stop("registering the provider methods")?;
+        if !is_isolated {
+            providers
+                .installations
+                .start(self.work_stop.clone())
+                .map_err(crate::daemon::process::jobs::JobScheduleError::from)?;
+        }
         // The recovery pass's resumes are the first spawns and need the route, so the start waits
         // here for the key; a stop asked meanwhile ends the wait and the start, and the release
         // aborts the read.

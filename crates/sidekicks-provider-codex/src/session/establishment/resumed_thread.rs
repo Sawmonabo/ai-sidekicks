@@ -131,13 +131,14 @@ impl CodexSessionRecord {
             |mut loaded| {
                 let page = page.clone();
                 async move {
-                    let table = compose_codex_call_table(
+                    let (table, hooks) = compose_codex_call_table(
                         services,
                         service,
                         settings,
                         &self.provider_account_id,
                         servers,
                         &mut loaded,
+                        true,
                     )
                     .await?;
                     let mut params = compose_reopen_params(
@@ -150,7 +151,16 @@ impl CodexSessionRecord {
                     )
                     .await;
                     params.initial_turns_page = Some(page);
-                    request_thread_resume(connection, thread_id, &params).await
+                    hooks.apply(&mut params.config);
+                    let reply = request_thread_resume(connection, thread_id, &params).await?;
+                    if let Err(error) = hooks.confirm(connection, thread_id, &reply).await {
+                        if registers {
+                            crate::session::slots::unsubscribe_codex_thread(connection, thread_id)
+                                .await;
+                        }
+                        return Err(error);
+                    }
+                    Ok(reply)
                 }
             },
         )
@@ -209,7 +219,7 @@ pub(super) async fn read_resumed_thread(
         listed_turns,
         newest_turn_id,
         was_held,
-        has_daemon_hook_rows: accepted.has_daemon_hook_rows,
+        has_daemon_hook_rows: accepted.hooks.has_daemon,
         status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
         reasoning_effort: read_thread_reasoning_effort(reply),
@@ -248,7 +258,7 @@ pub(super) async fn prepare_adoption(
     let connection = service.connection()?;
     let fork = if let Some(continuation) = continuation
         && resumed.status == Some(CodexThreadStatus::Idle)
-        && resumed.profile_fallback.is_some()
+        && (record.is_config_fork_owed || resumed.profile_fallback.is_some())
     {
         Some(
             CodexRecoveryFork::prepare(

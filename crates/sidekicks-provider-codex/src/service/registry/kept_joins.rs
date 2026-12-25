@@ -54,6 +54,7 @@ impl CodexServiceRegistry {
             return Ok(());
         }
         let service = self.service_on_home(home);
+        let _retirement = service.retire_terminal();
         Ok(service
             .ensure_started(self.dependencies.startup_timeout)
             .await?)

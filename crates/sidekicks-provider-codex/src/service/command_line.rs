@@ -9,14 +9,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
+use serde_json::{Map, Value};
 use sidekicks_platforms::{
     PathRules, RunningProgramPath, ShellWordRefused, quote_powershell_literal,
     read_running_program_path,
 };
+use sidekicks_provider::wsl::GuestHome;
 
 use crate::DESCRIPTOR;
 use crate::service::home::CodexServiceKind;
+use crate::service::supervisor::CodexService;
 use crate::shells::CodexShellKind;
+use crate::thread::settings::hook_rows::CodexHookRow;
 
 /// The hold of a daemon hook, 10^12 seconds, which no call outlasts and Codex runs without fault:
 /// a hook command's `timeout` on the terminal service, a hook row's on the account services, and
@@ -60,27 +64,6 @@ pub(crate) enum TerminalServiceHooks {
     ProgramReplaced,
 }
 
-/// One hook a running service's command line set, as its `hooks/list` reply lists it: the members
-/// the daemon compares.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CodexListedHook {
-    /// The hook's event (`PreToolUse`).
-    pub(crate) event_name: String,
-    /// The command line the service runs.
-    pub(crate) command: String,
-    /// The hook's timeout, in seconds.
-    pub(crate) timeout_seconds: u64,
-}
-
-/// What a daemon does with a lasting service it finds running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LastingServiceVerdict {
-    /// Its command line set the hooks this daemon would start it with, so the daemon joins it.
-    Adopt,
-    /// Its hooks differ from those, or run a program no longer on disk, so it is replaced.
-    Restart,
-}
-
 /// Why the daemon's hook commands could not be written.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HookCommandError {
@@ -111,22 +94,6 @@ pub(crate) struct CodexServiceCommandLineInput {
     pub(crate) additional_config_overrides: Vec<String>,
 }
 
-/// One matcher group of a hook event, as Codex's `hooks` table reads it.
-#[derive(Serialize)]
-struct CodexHookMatcher<'command> {
-    matcher: &'static str,
-    hooks: [CodexCommandHook<'command>; 1],
-}
-
-/// One command hook, whose line Codex runs on every system.
-#[derive(Serialize)]
-struct CodexCommandHook<'command> {
-    #[serde(rename = "type")]
-    hook_type: &'static str,
-    command: &'command str,
-    timeout: i64,
-}
-
 /// The terminal service's hook commands that run `daemon_program`, the daemon's own program as it
 /// started, in its hidden `hook provider` mode for each tool event: the program and its arguments
 /// alone, quoted for `shell_kind`, the session's shell. Codex runs a session's hooks in the shell
@@ -134,7 +101,7 @@ struct CodexCommandHook<'command> {
 /// and cmd with `/c`, and through `$SHELL -lc`, `/bin/sh` or `%COMSPEC% /C` only while a session
 /// has no single local environment. Fails when the path is not UTF-8 text or a word cannot be
 /// written for that shell.
-pub(crate) fn compose_daemon_hook_commands(
+fn compose_daemon_hook_commands(
     daemon_program: &Path,
     shell_kind: CodexShellKind,
 ) -> Result<CodexHookCommands, HookCommandError> {
@@ -147,18 +114,25 @@ pub(crate) fn compose_daemon_hook_commands(
     })
 }
 
-/// The hooks the daemon starts the terminal service with: none while its program dispatches no
-/// hook mode, as `dispatches_hook_mode` says, else the hooks that run that program as it started,
-/// read from where it runs now, quoted for `shell_kind`, the session's shell. Fails when the system
-/// cannot name the program or its hook commands cannot be written.
+// Guest paths and commands belong to the same distribution as the provider.
+fn hook_program(guest: Option<&GuestHome>) -> Result<RunningProgramPath, HookCommandError> {
+    match guest {
+        Some(guest) => Ok(RunningProgramPath::OnDisk(guest.daemon_program.clone())),
+        None => read_running_program_path().map_err(HookCommandError::ProgramUnread),
+    }
+}
+
+/// The commands this daemon can dispatch, quoted for the service's shell.
+/// Fails when the program cannot be named or a word cannot be quoted.
 pub(crate) fn read_terminal_service_hooks(
     dispatches_hook_mode: bool,
     shell_kind: CodexShellKind,
+    guest: Option<&GuestHome>,
 ) -> Result<TerminalServiceHooks, HookCommandError> {
     if !dispatches_hook_mode {
         return Ok(TerminalServiceHooks::NoHooks);
     }
-    match read_running_program_path().map_err(HookCommandError::ProgramUnread)? {
+    match hook_program(guest)? {
         RunningProgramPath::OnDisk(path) => Ok(TerminalServiceHooks::Daemon(
             compose_daemon_hook_commands(&path, shell_kind)?,
         )),
@@ -166,84 +140,38 @@ pub(crate) fn read_terminal_service_hooks(
     }
 }
 
-/// Whether the lasting service a daemon finds running can be joined, from `listed`, the hooks its
-/// command line set: with `hooks` none, only when it lists none; with the daemon's, only when each
-/// of the daemon's events has a hook listed whose command and timeout are the ones composed; never
-/// once the daemon's program was replaced. Any difference answers
-/// [`LastingServiceVerdict::Restart`], which the daemon's start hands to the planned restart.
-/// Never reproduces Codex's own hook hash.
-pub(crate) fn compare_daemon_hook_commands(
-    listed: &[CodexListedHook],
-    hooks: &TerminalServiceHooks,
-) -> LastingServiceVerdict {
-    let composed = match hooks {
-        TerminalServiceHooks::NoHooks if listed.is_empty() => return LastingServiceVerdict::Adopt,
-        TerminalServiceHooks::NoHooks | TerminalServiceHooks::ProgramReplaced => {
-            return LastingServiceVerdict::Restart;
-        }
-        TerminalServiceHooks::Daemon(composed) => composed,
-    };
-    let timeout_seconds = CODEX_HOOK_TIMEOUT.as_secs();
-    let is_every_event_listed = composed.events().iter().all(|(event_name, command)| {
-        listed.iter().any(|hook| {
-            hook.event_name == *event_name
-                && hook.command == *command
-                && hook.timeout_seconds == timeout_seconds
-        })
-    });
-    if is_every_event_listed {
-        LastingServiceVerdict::Adopt
-    } else {
-        LastingServiceVerdict::Restart
-    }
-}
-
-/// The daemon's command hooks a running service's command line set, read from `listed`: the
-/// command listed on each of the daemon's events; `None` where either event lists none.
-pub(crate) fn read_listed_hook_commands(listed: &[CodexListedHook]) -> Option<CodexHookCommands> {
-    let command_on = |event_name: &str| {
-        listed
-            .iter()
-            .find(|hook| hook.event_name == event_name)
-            .map(|hook| hook.command.clone())
-    };
-    Some(CodexHookCommands {
-        pre_tool_use: command_on(PRE_TOOL_USE_EVENT)?,
-        post_tool_use: command_on(POST_TOOL_USE_EVENT)?,
-    })
-}
-
 /// The arguments after the Codex command for one service the daemon starts: the switches every
 /// service shares, Codex's own browser tool off on a service of a kind that turns it off, then
 /// the input's. A conversation on a managed account home gets its hooks from its own start, so no
 /// hook switch is composed here.
 pub(crate) fn compose_codex_service_arguments(input: &CodexServiceCommandLineInput) -> Vec<String> {
-    let shared_overrides = [
-        format!(
-            "features.code_mode.default_exec_yield_time_ms={}",
-            CODEX_HOOK_TIMEOUT.as_millis()
-        ),
-        compose_thread_unload_override(CODEX_THREAD_UNLOAD_DELAY),
-        // The session's compaction bound is a share of the whole window, so the limit counts the
-        // whole context, Codex's own default, even where a config file chose only what follows
-        // the prefix.
-        "model_auto_compact_token_limit_scope=\"total\"".to_owned(),
-    ];
-    let browser_override = input
-        .kind
-        .is_codex_browser_off()
-        .then(|| CODEX_BROWSER_OFF_OVERRIDE.to_owned());
-    let overrides = shared_overrides
-        .into_iter()
-        .chain(browser_override)
-        .chain(input.additional_config_overrides.iter().cloned());
+    let mut overrides = vec![format!(
+        "features.code_mode.default_exec_yield_time_ms={}",
+        CODEX_HOOK_TIMEOUT.as_millis()
+    )];
+    if matches!(
+        input.kind,
+        CodexServiceKind::Account | CodexServiceKind::Transient
+    ) {
+        overrides.push(compose_thread_unload_override(CODEX_THREAD_UNLOAD_DELAY));
+        // A managed session's compaction bound is a share of the whole window.
+        overrides.push("model_auto_compact_token_limit_scope=\"total\"".to_owned());
+    }
+    if input.kind.is_codex_browser_off() {
+        overrides.push(CODEX_BROWSER_OFF_OVERRIDE.to_owned());
+    }
+    overrides.extend_from_slice(&input.additional_config_overrides);
     [
         "app-server".to_owned(),
         "--listen".to_owned(),
         input.listen_address.clone(),
     ]
     .into_iter()
-    .chain(overrides.flat_map(|config_override| ["-c".to_owned(), config_override]))
+    .chain(
+        overrides
+            .into_iter()
+            .flat_map(|config_override| ["-c".to_owned(), config_override]),
+    )
     .collect()
 }
 
@@ -274,19 +202,32 @@ pub(crate) fn write_config_override(key: &str, value: &impl Serialize) -> String
 }
 
 impl CodexHookCommands {
-    // Each event's name and its command line.
-    fn events(&self) -> [(&'static str, &str); 2] {
-        [
-            (PRE_TOOL_USE_EVENT, &self.pre_tool_use),
-            (POST_TOOL_USE_EVENT, &self.post_tool_use),
+    /// Both declarations used for discovery, launch and verification.
+    pub(crate) fn rows(&self) -> Vec<CodexHookRow> {
+        vec![
+            self.pre_tool_gate("*".to_owned()),
+            command_row(POST_TOOL_USE_EVENT, &self.post_tool_use, "*".to_owned()),
         ]
     }
 
-    /// The `-c` switches, one per event, that the terminal service starts with beside the ones
-    /// [`compose_codex_service_arguments`] composes.
-    pub(crate) fn config_overrides(&self) -> [String; 2] {
-        self.events()
-            .map(|(event_name, command)| compose_hook_override(event_name, command))
+    /// A read-only copy needs only the gate matching its restricted tool set.
+    pub(crate) fn pre_tool_gate(&self, matcher: String) -> CodexHookRow {
+        command_row(PRE_TOOL_USE_EVENT, &self.pre_tool_use, matcher)
+    }
+}
+
+fn command_row(event: &str, command: &str, matcher: String) -> CodexHookRow {
+    CodexHookRow {
+        event: event.to_owned(),
+        matcher: Some(matcher),
+        handler: Map::from_iter([
+            ("type".to_owned(), Value::from("command")),
+            ("command".to_owned(), Value::from(command)),
+            (
+                "timeout".to_owned(),
+                Value::from(CODEX_HOOK_TIMEOUT.as_secs()),
+            ),
+        ]),
     }
 }
 
@@ -317,11 +258,10 @@ fn compose_daemon_hook_command(
 pub(crate) fn compose_agent_hook_command(
     file: &Path,
     event_name: &str,
-    shell_kind: CodexShellKind,
+    service: &CodexService,
 ) -> Result<String, HookCommandError> {
-    let RunningProgramPath::OnDisk(program) =
-        read_running_program_path().map_err(HookCommandError::ProgramUnread)?
-    else {
+    let dependencies = service.dependencies();
+    let RunningProgramPath::OnDisk(program) = hook_program(dependencies.guest.as_deref())? else {
         return Err(HookCommandError::ProgramReplaced);
     };
     let program = program
@@ -342,7 +282,7 @@ pub(crate) fn compose_agent_hook_command(
             "--hooks",
             file,
         ],
-        shell_kind,
+        (dependencies.session_shell_kind)(),
     )?)
 }
 
@@ -364,18 +304,4 @@ fn quote_hook_words<const N: usize>(
             .collect::<Result<Vec<_>, _>>()?,
     };
     Ok(quoted.join(" "))
-}
-
-/// One hook event's switch, its value written by [`write_config_override`].
-fn compose_hook_override(event_name: &str, command: &str) -> String {
-    let hook = [CodexHookMatcher {
-        matcher: "*",
-        hooks: [CodexCommandHook {
-            hook_type: "command",
-            command,
-            timeout: i64::try_from(CODEX_HOOK_TIMEOUT.as_secs())
-                .expect("10^12 seconds is a 64-bit integer"),
-        }],
-    }];
-    write_config_override(&format!("hooks.{event_name}"), &hook)
 }

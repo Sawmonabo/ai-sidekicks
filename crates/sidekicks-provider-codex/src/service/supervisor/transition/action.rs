@@ -74,8 +74,7 @@ pub(crate) enum SupervisorAction {
         /// What becomes of a terminal service.
         end: LastingServiceEnd,
     },
-    /// Checks whether Codex's managed daemon this supervisor joined is free, and stops it when it
-    /// is, reporting `JoinedServiceFreed`.
+    /// Checks for a vacant terminal socket and reports `JoinedServiceFreed` under the start lock.
     CheckJoinedServiceFree {
         /// The ticket of the connection it is joined on.
         dial: u64,

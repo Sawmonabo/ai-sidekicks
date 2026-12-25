@@ -537,13 +537,7 @@ fn compose_thread_config(
             config.insert("agents".to_owned(), roles);
         }
     }
-    let hooks = settings.hook_rows(hook_rows::sends_codex_daemon_hook_rows(&mcp_servers));
-    if !hooks.is_empty() {
-        config.insert(
-            hook_rows::HOOKS_KEY.to_owned(),
-            hook_rows::compose_codex_hooks_config(&hooks),
-        );
-    }
+    // The service attaches hook rows only after it can read the final server policy.
     config.insert(MCP_SERVERS_KEY.to_owned(), Value::Object(mcp_servers));
     config.insert(
         "shell_environment_policy".to_owned(),

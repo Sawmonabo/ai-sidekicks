@@ -76,6 +76,7 @@ pub(crate) mod reconnect;
 pub(crate) mod refusals;
 pub(crate) mod routing;
 mod runner;
+pub(super) use runner::SERVICE_STOP_GRACE;
 pub(crate) mod running_turns;
 mod skill_packs;
 pub(crate) mod start;
@@ -223,6 +224,10 @@ pub(crate) struct CodexService {
     native_command: Mutex<Option<CodexNativeCommand>>,
     // The daemon's command hooks the last start ran the service with; `None` where it runs none.
     hook_commands: Mutex<Option<CodexHookCommands>>,
+    /// Provider-reported hook identities, shared only within this service's launch.
+    pub(super) hook_identities: crate::service::trust::HookCache,
+    // An off switch may join a retained process solely to wait for its work to end.
+    retiring_terminal: Mutex<Option<CancellationToken>>,
     // Whether the home's link was moved onto this service's own socket and it still holds it.
     holds_home_link: AtomicBool,
     // The ticket of the connection whose frames are routed; an older one's are not.
@@ -274,6 +279,8 @@ impl CodexService {
             lasting_log_file: Mutex::default(),
             native_command: Mutex::default(),
             hook_commands: Mutex::default(),
+            hook_identities: Default::default(),
+            retiring_terminal: Mutex::default(),
             holds_home_link: AtomicBool::new(false),
             routed_dial: AtomicU64::new(0),
             threads: Arc::new(Mutex::new(CodexServiceThreads::new(
@@ -331,6 +338,25 @@ impl CodexService {
     /// Records whether the home's link belongs to this service, as the registry moves it on.
     pub(crate) fn set_holds_home_link(&self, is_held: bool) {
         self.holds_home_link.store(is_held, Ordering::Release);
+    }
+
+    /// A terminal awaiting retirement needs no replacement, even if its hooks changed.
+    pub(crate) fn retire_terminal(&self) -> CancellationToken {
+        lock(&self.retiring_terminal)
+            .get_or_insert_default()
+            .clone()
+    }
+
+    /// Withdraw the wait for its last user before reusing the same process and connection.
+    pub(crate) fn resume_terminal(&self) {
+        if let Some(retiring) = lock(&self.retiring_terminal).take() {
+            retiring.cancel();
+        }
+    }
+
+    /// Whether this terminal connection is now only waiting for its existing users to leave.
+    pub(crate) fn is_retiring_terminal(&self) -> bool {
+        lock(&self.retiring_terminal).is_some()
     }
 
     /// Tells the service a second service started beside it took its place on its home, so it is

@@ -12,9 +12,11 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{TEST_DISPATCHES_HOOK_MODE, TEST_SESSION_SHELL_KIND};
-use crate::service::command_line::{TerminalServiceHooks, read_terminal_service_hooks};
+use crate::service::command_line::{
+    CODEX_HOOK_TIMEOUT, TerminalServiceHooks, read_terminal_service_hooks,
+};
 use crate::session::errors::{CODEX_ACTIVE_WRITER_MESSAGE, CODEX_INVALID_REQUEST_CODE};
-use crate::thread::settings::hook_rows::{codex_daemon_hook_rows, codex_hook_row_keys};
+use crate::thread::settings::hook_rows::codex_daemon_hook_rows;
 
 /// A Codex stand-in: as the executor it answers the relay's `initialize` and waits on its input;
 /// as the service it waits, the test's listener answering in its place.
@@ -49,6 +51,8 @@ const STAND_IN_LOGIN_ID: &str = "stand-in-login";
 /// The answers a test gives a stand-in service in place of its own, each `None` to keep its own.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StandInReplies {
+    /// Whether the service was started with the daemon's tool rows on the command line.
+    pub(crate) lists_tool_hooks: bool,
     /// The reply to a config read.
     pub(crate) config_read: Option<Value>,
     /// The one turn listed on every conversation the service resumes, which the resume answers as
@@ -83,7 +87,7 @@ pub(crate) async fn answer_as_codex_service(
     mut on_request: impl FnMut(&Value),
 ) {
     let hooks =
-        match read_terminal_service_hooks(TEST_DISPATCHES_HOOK_MODE, TEST_SESSION_SHELL_KIND)
+        match read_terminal_service_hooks(TEST_DISPATCHES_HOOK_MODE, TEST_SESSION_SHELL_KIND, None)
             .expect("the daemon's hooks read")
         {
             TerminalServiceHooks::Daemon(hooks) => vec![
@@ -179,10 +183,10 @@ pub(crate) async fn answer_as_codex_service(
                 "result": {"userAgent": "ai-sidekicks-daemon/0.130.0 (test)"}}),
             Some("hooks/list") => {
                 let mut listed = hooks.clone();
-                if request["params"]["threadId"].is_string() {
+                if replies.lists_tool_hooks || request["params"]["threadId"].is_string() {
                     listed.extend(listed_daemon_hook_rows());
                 }
-                json!({"id": id, "result": {"data": [{"hooks": listed}]}})
+                json!({"id": id, "result": {"data": [{"cwd": "/work/app", "hooks": listed}]}})
             }
             Some("thread/loaded/list") if replies.is_writer_let_go => {
                 json!({"id": id, "result": {"data": own_written(&replies)}})
@@ -308,6 +312,7 @@ fn resumed_thread(params: &Value, replies: &StandInReplies) -> Value {
         _ => "idle",
     };
     json!({
+        "cwd": "/work/app",
         "thread": {
             "id": params["threadId"],
             "sessionId": "codex-session",
@@ -336,15 +341,17 @@ fn started_probe_servers(params: &Value) -> Vec<Value> {
 /// The daemon's hook rows as Codex lists them, trusted, for a conversation whose config carries
 /// them.
 pub(crate) fn listed_daemon_hook_rows() -> impl Iterator<Item = Value> {
-    let rows = codex_daemon_hook_rows();
-    codex_hook_row_keys(&rows)
+    codex_daemon_hook_rows()
         .into_iter()
-        .zip(rows)
-        .map(|(key, mut row)| {
+        .enumerate()
+        .map(|(index, mut row)| {
             row.event[..1].make_ascii_lowercase();
             json!({
                 "source": "sessionFlags",
-                "key": key,
+                "key": format!("provider-key-{index}"),
+                "currentHash": format!("provider-hash-{index}"),
+                "displayOrder": index,
+                "timeoutSec": row.handler["timeout"],
                 "eventName": row.event,
                 "handlerType": "mcpTool",
                 "server": row.handler["server"],
@@ -357,5 +364,7 @@ pub(crate) fn listed_daemon_hook_rows() -> impl Iterator<Item = Value> {
 
 fn listed_hook(event_name: &str, command: &str) -> Value {
     json!({"source": "sessionFlags", "handlerType": "command", "eventName": event_name,
-        "command": command, "key": event_name, "currentHash": "hash", "trustStatus": "trusted"})
+        "command": command, "key": event_name, "currentHash": "hash", "trustStatus": "trusted",
+        "enabled": true, "async": false, "matcher": "*", "timeoutSec": CODEX_HOOK_TIMEOUT.as_secs(),
+        "displayOrder": i64::from(event_name == "postToolUse")})
 }

@@ -49,7 +49,6 @@ pub(crate) struct HooksListEntry {
     #[serde(default)]
     pub(crate) cwd: Option<String>,
     /// Its hooks, each as sent.
-    #[serde(default)]
     pub(crate) hooks: Vec<Value>,
     /// Codex's warnings for it.
     #[serde(default)]
@@ -70,13 +69,12 @@ pub(crate) struct HookLoadError {
 }
 
 /// One hook row of a `hooks/list` reply as sent, every member optional so the row reads even where
-/// a member is missing; what a member's absence means is each reader's. [`CodexListedHook`] is
-/// the service's command-line hook the start's comparison reads out of these rows.
-///
-/// [`CodexListedHook`]: crate::service::command_line::CodexListedHook
+/// a member is missing. Each reader decides which members it requires.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HooksListRow {
+    /// Codex's order across the config layers and within each event.
+    pub(crate) display_order: Option<i64>,
     /// The provider's key, assigned by position.
     pub(crate) key: Option<String>,
     /// The event, as `hooks/list` writes it (`preToolUse`).
@@ -104,6 +102,8 @@ pub(crate) struct HooksListRow {
     pub(crate) source: Option<String>,
     /// The plugin that brought it.
     pub(crate) plugin_id: Option<String>,
+    /// The environment whose requirements supplied the hook, if any.
+    pub(crate) environment_id: Option<String>,
     /// Whether it is enabled.
     pub(crate) enabled: Option<bool>,
     /// Whether managed settings hold it.
@@ -220,8 +220,8 @@ pub(crate) async fn list_session_hooks_on(
     compose_hook_source(entry, hook_commands)
 }
 
-// The reply's one entry when it lists exactly `cwd`, else `None`.
-fn sole_entry_for(reply: HooksListReply, cwd: &str) -> Option<HooksListEntry> {
+/// The reply's one entry when it lists exactly `cwd`, else `None`.
+pub(super) fn sole_entry_for(reply: HooksListReply, cwd: &str) -> Option<HooksListEntry> {
     let [entry]: [HooksListEntry; 1] = reply.data.try_into().ok()?;
     (entry.cwd.as_deref() == Some(cwd)).then_some(entry)
 }

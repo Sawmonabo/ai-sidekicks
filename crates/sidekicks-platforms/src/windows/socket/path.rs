@@ -77,7 +77,6 @@ pub(crate) fn is_local_pipe_path(path: &Path) -> bool {
 /// A new folder, removed with everything in it when dropped, short enough that a socket a few
 /// folders deep inside it stays under the system's limit: in the person's temporary folder, whose
 /// path leaves room. Fails with the folder's making error.
-#[cfg(any(test, feature = "test-support"))]
 pub fn short_socket_folder() -> io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }

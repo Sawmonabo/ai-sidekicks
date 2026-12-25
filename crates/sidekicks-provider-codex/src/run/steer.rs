@@ -132,7 +132,7 @@ pub(crate) fn register_codex_steer(
 /// Registers the steer `message_id` carrying `content` on the live turn `turn`, on the session's
 /// task, before anything is written: as sent and not yet echoed on that turn, and as the
 /// conversation's newest steer, which the next one waits for. Fails with `SteerTurnEnded` when an
-/// interrupt is stopping the turn, and as the service's connection fails.
+/// interrupt is stopping the turn or the hook route moved, and as the connection fails.
 pub(crate) fn register_codex_steer_on_turn(
     record: &mut CodexSessionRecord,
     turn: CodexSteeredTurn,
@@ -145,7 +145,7 @@ pub(crate) fn register_codex_steer_on_turn(
         turn_id,
         targeted_turn_id,
     } = turn;
-    if record.interrupting_turn_ids.contains(&turn_id) {
+    if record.needs_hook_fork || record.interrupting_turn_ids.contains(&turn_id) {
         return Err(SteerTurnEndedError { run_id }.into());
     }
     let connection = record.service.connection()?;

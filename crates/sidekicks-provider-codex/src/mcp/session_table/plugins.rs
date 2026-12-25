@@ -8,21 +8,50 @@ use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 
 use super::{CodexLoadedServers, is_kept_by_codex};
 use crate::mcp::config::attribution::PLUGINS_KEY;
-use crate::mcp::config::server_entry::COMMAND_MEMBER;
+use crate::mcp::config::server_entry::{
+    COMMAND_MEMBER, DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER,
+};
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::plugins::InstalledServers;
 use crate::thread::settings::{CodexThreadSettings, MCP_SERVERS_KEY};
 
 impl CodexLoadedServers {
+    /// Codex overlays each list independently on the package. An explicit empty list must
+    /// survive the move of a wrapped server to the top-level table.
+    pub(super) fn plugin_tool_filters(config: &Value) -> Map<String, Value> {
+        let mut filters = Value::Object(Map::new());
+        for (id, plugin) in config[PLUGINS_KEY].as_object().into_iter().flatten() {
+            for (name, server) in plugin[MCP_SERVERS_KEY].as_object().into_iter().flatten() {
+                for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
+                    if let Some(list) = server.get(key).filter(|value| !value.is_null()) {
+                        filters[id][MCP_SERVERS_KEY][name][key] = list.clone();
+                    }
+                }
+            }
+        }
+        filters
+            .as_object_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Starts with every plugin server off, so copies and restricted conversations can
     /// only run the entries explicitly granted to them.
     pub(crate) fn note_plugins(&mut self, plugins: Vec<InstalledServers>) {
         self.plugins = plugins;
+        let filters = std::mem::take(&mut self.plugin_switches);
         for plugin in &self.plugins {
             let switches: Map<_, _> = plugin
                 .servers
                 .iter()
-                .map(|name| (name.clone(), json!({ENTRY_SWITCH_MEMBER:false})))
+                .map(|name| {
+                    let mut entry = filters
+                        .get(&plugin.id)
+                        .map(|plugin| plugin[MCP_SERVERS_KEY][name].clone())
+                        .unwrap_or_default();
+                    entry[ENTRY_SWITCH_MEMBER] = Value::Bool(false);
+                    (name.clone(), entry)
+                })
                 .collect();
             self.plugin_switches
                 .insert(plugin.id.clone(), json!({MCP_SERVERS_KEY:switches}));
@@ -45,7 +74,13 @@ impl CodexLoadedServers {
         }) {
             return Ok(());
         }
-        let inspect = wrap.is_some() || policy.front_plugins || !overrides.is_empty();
+        let always_inspect = wrap.is_some() || policy.front_plugins || !overrides.is_empty();
+        let inspect = always_inspect
+            || settings.tool_servers.iter().any(|selected| {
+                selected.is_enabled
+                    && matches!(selected.binding, McpServerBindingRef::Plugin { .. })
+                    && settings.has_tool_hook(selected.binding.server_name())
+            });
         let declarations = if inspect && !self.plugins.is_empty() {
             crate::mcp::config::plugins::server_entries(home, &self.plugins).await
         } else {
@@ -78,13 +113,21 @@ impl CodexLoadedServers {
                 continue;
             };
             let mut native = None;
-            if inspect {
+            let has_hook = settings.has_tool_hook(server_name);
+            if always_inspect || has_hook {
                 let Some(server) = declarations.iter().find(|server| {
                     server.plugin_key == plugin.id && server.declaration.binding == selected.binding
                 }) else {
                     continue;
                 };
-                let entry = server.compose_codex_entry();
+                let mut entry = server.compose_codex_entry();
+                if let Some(policy) = self.plugin_switches.get(&plugin.id) {
+                    for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
+                        if let Some(list) = policy[MCP_SERVERS_KEY][name].get(key) {
+                            entry.insert(key.to_owned(), list.clone());
+                        }
+                    }
+                }
                 if entry.contains_key(COMMAND_MEMBER) && (wrap.is_some() || policy.front_plugins) {
                     if !policy.allows_plugin(server)
                         || (sidekicks_platforms::distribution_of(home).is_some()
@@ -107,6 +150,14 @@ impl CodexLoadedServers {
             if let Some(entry) = self.plugin_switches.get_mut(&plugin.id) {
                 let server = &mut entry[MCP_SERVERS_KEY][name];
                 server[ENTRY_SWITCH_MEMBER] = Value::Bool(true);
+                if has_hook && let Some(native) = &native {
+                    // A native hook must see the same tool restrictions as the plugin itself.
+                    for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
+                        if let Some(list) = native.get(key) {
+                            server[key] = list.clone();
+                        }
+                    }
+                }
                 if let Some(changes) = overrides.get(server_name)
                     && let Some(entry) = server.as_object_mut()
                 {

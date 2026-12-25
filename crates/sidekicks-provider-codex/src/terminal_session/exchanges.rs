@@ -11,7 +11,6 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_provider::driver::session_messages::SessionMessageDelivery;
 use tokio::sync::oneshot;
-use tokio_util::task::TaskTracker;
 
 use super::seat::{TerminalSeat, hold_while_commands_run, let_go};
 use super::{CodexTerminalExchangeError, require_terminal_session};
@@ -23,6 +22,7 @@ use crate::attachments::compose_codex_text_input;
 use crate::delivery::rows::{is_codex_tool_item, item_type};
 use crate::messages::{CODEX_TURN_FAILED_UNNAMED_NOTICE, CodexArrivalMoment};
 use crate::service::supervisor::CodexService;
+use crate::service::trust::ThreadHooks;
 use crate::session::errors::CodexError;
 use crate::session::establishment::adoption::request_bare_thread_resume;
 use crate::session::history::{
@@ -80,8 +80,7 @@ pub(super) async fn deliver_to_terminal_session(
     // Held from the resume to the write, so two sends never both read the conversation idle and
     // both open a turn: the second reads the first's turn running and steers into it.
     let _writing = conversations.write_turn(thread_id).await;
-    let tasks = &service.dependencies().tasks;
-    Ok(deliver_on_seat(seat, message, tasks).await?)
+    Ok(deliver_on_seat(seat, message, service).await?)
 }
 
 /// How the turn `turn_id` of `thread_id` on `service`, which is up, ended, read again once a
@@ -183,22 +182,33 @@ impl CodexTerminalTurnEnd {
 
 // Resumes the seat's conversation, which subscribes the seat to it, and writes `message` once the
 // reload is done: a turn of its own when no turn runs, else a steer into the running one. Then
-// holds the seat on `tasks` until that turn ended and no command of the conversation runs, and
+// holds the seat on the service until that turn ended and no command of the conversation runs, and
 // lets it go. Fails as the resume or the message's request fails, the seat then dropped.
 async fn deliver_on_seat(
     mut seat: TerminalSeat,
     message: &SessionMessageDelivery,
-    tasks: &TaskTracker,
+    service: &CodexService,
 ) -> Result<CodexTerminalDelivery, CodexError> {
     let resumed =
         request_bare_thread_resume(&seat.connection, &seat.thread_id, TurnItemsView::NotLoaded)
             .await?;
+    if let Some(hooks) = ThreadHooks::inherited(service).await? {
+        hooks
+            .confirm(&seat.connection, &seat.thread_id, &resumed)
+            .await?;
+    }
     let mut running_turn = read_codex_resumed_newest_turn(&resumed)
         .filter(|newest| is_codex_turn_in_progress(&newest.turn));
     if let Some(running) = &running_turn
         && !await_tool_boundary(&mut seat, &running.id).await?
     {
         running_turn = None;
+    }
+    if service.is_retiring_terminal() {
+        return Err(CodexError::Transport {
+            detail: "This terminal session no longer accepts messages.".to_owned(),
+            cause: None,
+        });
     }
     let (turn_id, ended) = match running_turn {
         None => {
@@ -245,7 +255,7 @@ async fn deliver_on_seat(
         ended: answer,
     };
     let message_id = message.message_id.to_string();
-    tasks.spawn(async move {
+    service.dependencies().tasks.spawn(async move {
         let Some(turn_end) = read_turn_end(&mut seat, &turn_id, Some((message_id, echo))).await
         else {
             // The connection ended, which let the conversation go with it.

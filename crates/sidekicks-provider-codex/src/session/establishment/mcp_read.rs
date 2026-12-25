@@ -29,6 +29,7 @@ use crate::mcp::{codex_binding_folder, observe_in_codex_layers, read_codex_confi
 use crate::permission_level::codex_repository_root;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
+use crate::service::trust::ThreadHooks;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::CodexAppServerConnection;
@@ -93,7 +94,8 @@ pub(crate) async fn read_codex_loaded_servers(
 /// through `services` from the person's own Codex folder on one service, at most one started for
 /// it, with one `config/read` per folder those servers are read at, and none when the read loads
 /// them all.
-/// Fails as the sandbox's wrap fails, as the folder's service cannot be started or a read fails.
+/// Returns the hooks admitted on this attempt beside its table. Fails if the sandbox,
+/// service, configuration or hook identities cannot be prepared.
 pub(crate) async fn compose_codex_call_table(
     services: &CodexServiceRegistry,
     service: &CodexService,
@@ -101,7 +103,8 @@ pub(crate) async fn compose_codex_call_table(
     account: &ProviderAccountId,
     opened: Option<&CodexDaemonToolServers>,
     loaded: &mut CodexLoadedServers,
-) -> Result<Map<String, Value>, CodexError> {
+    retained: bool,
+) -> Result<(Map<String, Value>, ThreadHooks), CodexError> {
     let mut effective = settings.clone();
     if let Some(opened) = opened {
         effective.tool_servers = opened
@@ -214,34 +217,27 @@ pub(crate) async fn compose_codex_call_table(
         sandbox_wrap: sandbox_wrap.as_ref(),
     });
     let can_front = route.is_some_and(|route| route.registration.is_some());
-    let policy = if can_front || (sandbox_wrap.is_some() && !settings.tool_servers.is_empty()) {
+    let mut policy = if can_front || (sandbox_wrap.is_some() && !settings.tool_servers.is_empty()) {
         RoutingPolicy::read(service, worktree, can_front, &mut servers).await?
     } else {
         RoutingPolicy::default()
     };
-    let overrides = match opened {
-        Some(opened) => opened.callback_tools.proxy.read_settings(settings).await?,
-        None => Default::default(),
-    };
+    policy.read_settings(opened, settings).await?;
+    let overrides = policy.overrides();
     loaded
         .switch_plugins(
             &service.home().codex_home,
             settings,
             sandbox_wrap.as_ref(),
             &policy,
-            &overrides,
+            overrides,
             &mut servers,
         )
         .await?;
     loaded
-        .switch_apps(
-            service.connection()?.as_ref(),
-            account,
-            settings,
-            &overrides,
-        )
+        .switch_apps(service.connection()?.as_ref(), account, settings, overrides)
         .await?;
-    for (name, changes) in &overrides {
+    for (name, changes) in overrides {
         let Some(selected) = settings
             .tool_servers
             .iter()
@@ -303,8 +299,10 @@ pub(crate) async fn compose_codex_call_table(
             }
         }
     }
-    policy.front(opened, service, settings, loaded, &mut servers)?;
-    Ok(servers)
+    let rows = policy.front(opened, service, settings, loaded, &mut servers, retained)?;
+    let verify_empty = opened.is_some() || settings.agent_hooks.is_some();
+    let hooks = ThreadHooks::prepare(service, &servers, rows, verify_empty).await?;
+    Ok((servers, hooks))
 }
 
 /// Reads what Codex loads for `worktree` on `connection`, as [`read_codex_loaded_servers`] reads

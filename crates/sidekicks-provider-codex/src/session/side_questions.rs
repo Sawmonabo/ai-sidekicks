@@ -53,21 +53,17 @@ use crate::exec_relay::session_environments::{
     SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
 };
 use crate::hooks::pause::targets::AIMED_TOOLS;
-use crate::hooks::server::{CodexHook, CodexHookEvent};
 use crate::mcp::session_table::{
     CodexLoadedServers, CodexSessionTableInput, compose_codex_session_table,
 };
 use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::{codex_repository_root, compose_codex_profile_name};
-use crate::service::command_line::{
-    CODEX_HOOK_TIMEOUT, TerminalServiceHooks, compose_own_thread_unload,
-    read_terminal_service_hooks,
-};
+use crate::service::command_line::compose_own_thread_unload;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::read_codex_frame_thread_id;
 use crate::service::supervisor::running_turns::CodexTurnLease;
-use crate::service::trust::confirm_codex_hook_rows;
+use crate::service::trust::ThreadHooks;
 use crate::session::detached_conversation::stop_detached_turn;
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::{CodexServerRead, send_with_stale_name_resend};
@@ -76,7 +72,6 @@ use crate::session::side_questions::copy_turn::{
 };
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::hook_rows::{CodexHookRow, HOOKS_KEY, compose_codex_hooks_config};
 use crate::thread::settings::{
     CodexThreadSettings, CodexTurnStartParams, compose_codex_relay_environments,
     compose_codex_thread_fork_params, set_codex_project_config,
@@ -225,7 +220,7 @@ impl CodexSideQuestions {
             let read_only_profile =
                 compose_codex_profile_name(settings.level, &settings.profile_folders);
             let connection = service.connection()?;
-            let hook = copy_message_hook(&service)?;
+            let hook = copy_message_hook(&service).await?;
             let reply = request_copy_fork(
                 &connection,
                 hook.as_ref(),
@@ -234,7 +229,7 @@ impl CodexSideQuestions {
                 is_project_untrusted_for(params.purpose),
             )
             .await?;
-            let copy_thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
+            let copy_thread_id = read_copy_thread_id(&service, &record.thread_id, &reply)?;
             Ok::<_, CodexError>((connection, reply, copy_thread_id, read_only_profile, hook))
         }
         .await;
@@ -252,7 +247,7 @@ impl CodexSideQuestions {
             record.provider_account_id.clone(),
             params,
             (&copy_thread_id, model, tier),
-            stop,
+            stop.clone(),
             answered,
         );
         if !self.hand_over_live_copy(params.side_question_id, &copy_thread_id, question) {
@@ -270,7 +265,7 @@ impl CodexSideQuestions {
         let started = async {
             assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
             if let Some(hook) = hook {
-                confirm_codex_hook_rows(&connection, &copy_thread_id, &[hook]).await?;
+                hook.confirm(&connection, &copy_thread_id, &reply).await?;
             }
             let environment_id = add_codex_session_environment(
                 &service,
@@ -281,6 +276,9 @@ impl CodexSideQuestions {
                 },
             )
             .await?;
+            if stop.is_cancelled() {
+                return Ok(None);
+            }
             start_turn(
                 &connection,
                 &copy_thread_id,
@@ -290,16 +288,17 @@ impl CodexSideQuestions {
                 &params.question,
             )
             .await
+            .map(Some)
         }
         .await;
         let turn_id = match started {
-            Ok(turn_id) => turn_id,
-            Err(error) => {
+            Ok(Some(turn_id)) => turn_id,
+            outcome => {
                 let question = self.lock().remove(&copy_thread_id);
                 if let Some(question) = question {
                     let_go_codex_thread(&question.service, &copy_thread_id).await;
                 }
-                return Err(error);
+                return outcome.map(|_| answer);
             }
         };
         self.keep_live_turn(&copy_thread_id, turn_id, lease).await;
@@ -589,7 +588,7 @@ fn is_project_untrusted_for(purpose: SideQuestionPurpose) -> bool {
 // `is_project_untrusted`, and the reply. Fails as the reads or the request do.
 async fn request_copy_fork(
     connection: &CodexAppServerConnection,
-    hook: Option<&CodexHookRow>,
+    hook: Option<&ThreadHooks>,
     settings: &CodexThreadSettings,
     thread_id: &str,
     is_project_untrusted: bool,
@@ -605,12 +604,8 @@ async fn request_copy_fork(
         purpose,
         move |loaded| async move {
             let mut fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded);
-            fork.config.get_or_insert_default().remove(HOOKS_KEY);
             if let Some(hook) = hook {
-                fork.config.get_or_insert_default().insert(
-                    HOOKS_KEY.to_owned(),
-                    compose_codex_hooks_config(std::slice::from_ref(hook)),
-                );
+                hook.apply(&mut fork.config);
             }
             set_codex_project_config(
                 &mut fork.config,
@@ -626,46 +621,26 @@ async fn request_copy_fork(
     .await
 }
 
+// A failed check releases the copy. Never let a malformed reply release a live conversation.
+fn read_copy_thread_id(
+    service: &CodexService,
+    source: &str,
+    reply: &RawValue,
+) -> Result<String, CodexError> {
+    let id = read_thread(reply, THREAD_FORK_METHOD)?.id;
+    if id.trim() != id || id == source || service.session_of_thread(&id).is_some() {
+        return Err(CodexError::Transport {
+            detail: "Codex did not open a separate conversation for the question.".to_owned(),
+            cause: None,
+        });
+    }
+    Ok(id)
+}
+
 // A copy has no tool servers. Give it only the check for calls aimed at another agent where
 // the service itself runs no command hooks, including when joining an existing service.
-fn copy_message_hook(service: &CodexService) -> Result<Option<CodexHookRow>, CodexError> {
-    if service.hook_commands().is_some() {
-        return Ok(None);
-    }
-    let dependencies = service.dependencies();
-    let commands = read_terminal_service_hooks(
-        dependencies.dispatches_hook_mode,
-        (dependencies.session_shell_kind)(),
-    )
-    .map_err(|error| CodexError::Transport {
-        detail: "The daemon's hook commands could not be composed.".to_owned(),
-        cause: Some(Box::new(error)),
-    })?;
-    let command = match commands {
-        TerminalServiceHooks::NoHooks => return Ok(None),
-        TerminalServiceHooks::Daemon(commands) => commands.pre_tool_use,
-        TerminalServiceHooks::ProgramReplaced => {
-            return Err(CodexError::Transport {
-                detail: "The daemon's own program was replaced, so its hooks cannot run it."
-                    .to_owned(),
-                cause: None,
-            });
-        }
-    };
-    Ok(Some(CodexHookRow {
-        event: CodexHook::Tool(CodexHookEvent::PreToolUse)
-            .config_name()
-            .to_owned(),
-        matcher: Some(format!("^({})$", AIMED_TOOLS.join("|"))),
-        handler: serde_json::Map::from_iter([
-            ("type".to_owned(), serde_json::Value::from("command")),
-            ("command".to_owned(), serde_json::Value::from(command)),
-            (
-                "timeout".to_owned(),
-                serde_json::Value::from(CODEX_HOOK_TIMEOUT.as_secs()),
-            ),
-        ]),
-    }))
+async fn copy_message_hook(service: &CodexService) -> Result<Option<ThreadHooks>, CodexError> {
+    ThreadHooks::for_copy(service, format!("^({})$", AIMED_TOOLS.join("|"))).await
 }
 
 // The fork of `thread_id` a side question's copy runs on: ephemeral, its turns left out, asking

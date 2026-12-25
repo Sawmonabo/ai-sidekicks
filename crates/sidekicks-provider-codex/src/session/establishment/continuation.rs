@@ -169,6 +169,11 @@ impl CodexSessionEstablishment {
         held_run_continue: Option<&HeldRunContinue>,
         continued: &mut Vec<ResumedRunAnswer>,
     ) -> Option<CodexAnswerSteer> {
+        // An active turn can still be using the previous hook address. Leave its answers
+        // with the caller until the checked fork, without steering that turn.
+        if record.needs_hook_fork {
+            return None;
+        }
         let held = held_run_continue?;
         let run = live_runs
             .iter()

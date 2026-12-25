@@ -33,11 +33,7 @@ use crate::app_server_protocol::{
 use crate::exec_relay::{CodexExecRelay, RelayedThread, compose_codex_executor_arguments};
 use crate::native_program::{CodexNativeCommand, CodexNativeProgram, resolve_codex_native_program};
 use crate::privacy::read_codex_privacy;
-use crate::service::command_line::{
-    CodexServiceCommandLineInput, LastingServiceVerdict, TerminalServiceHooks,
-    compare_daemon_hook_commands, compose_codex_service_arguments, read_listed_hook_commands,
-    read_terminal_service_hooks,
-};
+use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
     CodexProcessLaunch, CodexServiceExit, LastingCodexService, ManagedCodexService,
@@ -46,15 +42,15 @@ use crate::service::process::{
 use crate::service::record::{KeptLaunchTelemetry, LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::registry::own_socket_path;
 use crate::service::start_lock::{CodexStartLock, take_codex_start_lock};
-use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{EarlierRecordFile, PublishedRecordFile};
 use crate::service::supervisor::start::account::start_account_home_service;
 use crate::service::supervisor::start::lasting_launch::{connect, read_physical_socket};
 use crate::service::supervisor::start::terminal::start_terminal_service;
+use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::service::telemetry_switches::{
     CodexLaunchTelemetry, compose_telemetry_switches, restore_daemon_export,
 };
-use crate::service::trust::list_codex_hooks;
+use crate::service::trust::{TerminalHooks, terminal_restart_owed};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
@@ -129,7 +125,7 @@ pub(super) struct StartFailure {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LoadedThreadsPage {
-    data: Vec<Box<RawValue>>,
+    data: Vec<String>,
     next_cursor: Option<String>,
 }
 
@@ -172,15 +168,21 @@ impl CodexServiceProcess {
 }
 
 /// Starts or joins `service` under the start ticket `launch`; `cancel` stands the start down.
-/// `start_lock` is Codex's start lock, taken once Codex's own stop ended the managed daemon this
-/// start takes the place of, so no terminal starts another in between. The service keeps the native program
-/// its launch ran, or for a service only joined the one resolved once here.
+/// A supplied `start_lock` guards a vacancy on the terminal socket. The service keeps the
+/// native program its launch ran, or the one resolved here for a service it only joined.
 pub(super) async fn start_codex_service(
     service: Arc<CodexService>,
     launch: u64,
     cancel: CancellationToken,
     start_lock: Option<CodexStartLock>,
 ) -> Result<StartedService, StartFailure> {
+    tokio::time::timeout(
+        service.dependencies().startup_timeout,
+        service.hook_identities.clear(),
+    )
+    .await
+    .map_err(|error| start_failed("The last Codex hook read has not finished.", error))?;
+    service.set_hook_commands(None);
     let executable = service
         .dependencies()
         .program
@@ -364,6 +366,34 @@ pub(crate) fn compose_exec_relay(service: &Arc<CodexService>) -> Arc<CodexExecRe
     )
 }
 
+/// A supervised child or a single private read on the same host or distribution.
+/// Fails when the program cannot be spawned or recorded.
+pub(in crate::service) async fn launch_child(
+    dependencies: &CodexServiceDependencies,
+    launch: CodexProcessLaunch,
+    telemetry: Option<CodexLaunchTelemetry>,
+) -> Result<ManagedCodexService, CodexError> {
+    let failed = |error| CodexError::Transport {
+        detail: "The Codex service could not be started.".to_owned(),
+        cause: Some(Box::new(error)),
+    };
+    if let Some(place) = launch.distribution.clone() {
+        let child = sidekicks_provider::wsl::launch(
+            &dependencies.spawner,
+            &place,
+            launch.into_guest(),
+            None,
+        )
+        .await
+        .map_err(failed)?;
+        Ok(ManagedCodexService::from_guest(child, telemetry))
+    } else {
+        start_managed_codex_service(&dependencies.spawner, &dependencies.child_records, launch)
+            .await
+            .map_err(failed)
+    }
+}
+
 // A service that is the daemon's own child, the capability read's or a transient one:
 // launched with the shared switches and the service's own, dialed once it listens, and on an
 // API-key account's home handed the account's key before it answers.
@@ -374,32 +404,17 @@ async fn start_own_child_service(
     executable: &ResolvedProviderExecutable,
 ) -> Result<StartedService, StartFailure> {
     let mut overrides = service.launch_config_overrides();
-    let hooks = service.hook_commands();
-    if let Some(commands) = &hooks {
-        overrides.extend(commands.config_overrides());
-    }
+    let terminal = service.home().kind == CodexHomeKind::PersonalFolder
+        && service.kind() != CodexServiceKind::Transient;
+    let hooks = if terminal {
+        Some(TerminalHooks::prepare(service, &mut overrides).await?)
+    } else {
+        None
+    };
     let (process_launch, telemetry) =
         compose_launch(service, executable, overrides, service.socket_path()).await?;
     let dependencies = service.dependencies();
-    let managed = if let Some(guest) = &executable.guest {
-        let child = sidekicks_provider::wsl::launch(
-            &dependencies.spawner,
-            &guest.place,
-            process_launch.into_guest(),
-            None,
-        )
-        .await
-        .map_err(|error| start_failed("The Codex service could not be started.", error))?;
-        crate::service::process::ManagedCodexService::from_guest(child, telemetry)
-    } else {
-        start_managed_codex_service(
-            &dependencies.spawner,
-            &dependencies.child_records,
-            process_launch,
-        )
-        .await
-        .map_err(|error| start_failed("The Codex service could not be started.", error))?
-    };
+    let managed = launch_child(dependencies, process_launch, telemetry).await?;
     let opened = connect(
         service,
         service.socket_path(),
@@ -413,8 +428,8 @@ async fn start_own_child_service(
     let started = async {
         let (connection, reply) = opened?;
         let version = read_service_version(&reply, executable)?;
-        if let Some(commands) = &hooks {
-            crate::service::trust::trust_codex_daemon_hooks(&connection, commands).await?;
+        if let Some(hooks) = hooks {
+            hooks.confirm(service, &connection).await?;
         }
         let physical_socket = if executable.guest.is_some() {
             service.socket_path().to_owned()
@@ -441,7 +456,11 @@ async fn start_own_child_service(
     .await;
     match started {
         Ok((connection, version, physical_socket)) => Ok(StartedService {
-            kind: service.kind(),
+            kind: if terminal {
+                CodexServiceKind::Terminal
+            } else {
+                service.kind()
+            },
             process,
             connection,
             version,
@@ -481,10 +500,8 @@ pub(super) fn name_beside(
 /// names, with its export admitted again from `telemetry`, its record's token and tag, so its
 /// exports are still taken; its record is published on `service` from the join's start, and a
 /// terminal service's hooks are compared with the ones this daemon would start it with. A join the
-/// service fails, in its dial and answer, its hook list or its version, hands it back with the
-/// failure, so the start's teardown stops it and removes its record, and keeps the published name
-/// until that teardown puts back the one before; a failure on the daemon's own side leaves it
-/// running in its record and puts that name back at once.
+/// service fails hands an account process to teardown. A refused terminal join leaves both
+/// the running service and its record alone, since it may be serving an active turn.
 #[expect(
     clippy::too_many_arguments,
     reason = "a join takes the start's ticket, cancel and build beside the record it joins and its \
@@ -513,19 +530,6 @@ pub(super) async fn join_former_service(
     lasting.keep_telemetry(restored);
     // Published first, so a daemon stop under way leaves the joined record to this service.
     let published = PublishedRecordFile::publish(service, record_file.clone());
-    let dependencies = service.dependencies();
-    let hooks = match kind {
-        CodexServiceKind::Terminal => Some(
-            read_terminal_service_hooks(
-                dependencies.dispatches_hook_mode,
-                (dependencies.session_shell_kind)(),
-            )
-            .map_err(|error| {
-                start_failed("The daemon's hook commands could not be composed.", error)
-            })?,
-        ),
-        CodexServiceKind::Account | CodexServiceKind::Transient | CodexServiceKind::Joined => None,
-    };
     let joined = async {
         let (connection, reply) = connect(
             service,
@@ -536,26 +540,9 @@ pub(super) async fn join_former_service(
             cancel,
         )
         .await?;
-        let is_restart_owed = match &hooks {
-            Some(hooks) => {
-                let listed = list_codex_hooks(&connection).await?;
-                let verdict = compare_daemon_hook_commands(&listed, hooks);
-                // The commands the running process runs until any restart: the composed ones where
-                // they match, else the ones it lists.
-                service.set_hook_commands(match (verdict, hooks) {
-                    (LastingServiceVerdict::Adopt, TerminalServiceHooks::Daemon(hook_commands)) => {
-                        Some(hook_commands.clone())
-                    }
-                    (
-                        LastingServiceVerdict::Adopt,
-                        TerminalServiceHooks::NoHooks | TerminalServiceHooks::ProgramReplaced,
-                    ) => None,
-                    (LastingServiceVerdict::Restart, _) => read_listed_hook_commands(&listed),
-                });
-                verdict == LastingServiceVerdict::Restart
-            }
-            None => false,
-        };
+        let is_restart_owed = kind == CodexServiceKind::Terminal
+            && !service.is_retiring_terminal()
+            && terminal_restart_owed(service, &connection).await?;
         let version = read_service_version(&reply, executable)?;
         Ok::<_, CodexError>((connection, version, is_restart_owed || moved))
     }
@@ -574,6 +561,7 @@ pub(super) async fn join_former_service(
             is_restart_owed,
             earlier_record_file: Some(Box::new(published.hand_back())),
         }),
+        Err(error) if kind == CodexServiceKind::Terminal => Err(StartFailure::from(error)),
         Err(error) => Err(StartFailure {
             error,
             process: process.map(Box::new),
@@ -609,11 +597,13 @@ pub(crate) async fn read_codex_loaded_threads(
                 cause: None,
             }
         })?;
-        thread_ids.extend(
-            page.data
-                .iter()
-                .filter_map(|id| serde_json::from_str::<String>(id.get()).ok()),
-        );
+        if page.data.iter().any(|id| id.trim().is_empty()) {
+            return Err(CodexError::Transport {
+                detail: "Codex listed a conversation without an identifier.".to_owned(),
+                cause: None,
+            });
+        }
+        thread_ids.extend(page.data);
         cursor = cursors.next(THREAD_LOADED_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
             return Ok(thread_ids);
@@ -651,7 +641,7 @@ pub(crate) async fn is_thread_unloaded(
 /// The version the service reported in its `initialize` reply, with the build resolved at its
 /// start, checked against what a binding row stores. Fails with `CodexError::Transport` when the
 /// report passes those bounds.
-pub(super) fn read_service_version(
+pub(in crate::service) fn read_service_version(
     reply: &RawValue,
     executable: &ResolvedProviderExecutable,
 ) -> Result<SpawnedProviderVersionReading, CodexError> {

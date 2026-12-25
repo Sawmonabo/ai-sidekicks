@@ -163,6 +163,8 @@ pub(crate) struct CodexSessionRecord {
     pub(crate) thread_settings: CodexThreadSettings,
     /// Whether this conversation's accepted configuration includes the daemon's hook server.
     pub(crate) has_daemon_hook_rows: bool,
+    /// A moved route can observe a live turn but accepts no new input until a verified fork.
+    pub(crate) needs_hook_fork: bool,
     /// Whether the conversation still owes a fork onto a config `thread_settings` changed; a turn
     /// never starts while it is set.
     pub(crate) is_config_fork_owed: bool,
@@ -346,6 +348,7 @@ impl CodexSessionRecord {
                 .len(),
             thread_settings: established.thread_settings,
             has_daemon_hook_rows: false,
+            needs_hook_fork: false,
             is_config_fork_owed: false,
             model_for_config_fork: None,
             left_thread_ids_awaiting_binding: Vec::new(),

@@ -76,6 +76,22 @@ const TERMINAL_REACH_ROW_LINE: &str = "Runs one Codex service while it is on, so
                                        message a Codex session you typed in a terminal.";
 
 impl CodexDriver {
+    // A retained terminal may request a planned restart during its very first handshake,
+    // before any hosted session asks for the driver pieces.
+    async fn set_terminal_reach(
+        &self,
+        place: Option<Place>,
+        command: TerminalCommand,
+        enabled: bool,
+    ) -> Result<(), DriverError> {
+        if enabled {
+            self.parts()?;
+        }
+        self.registry
+            .set_terminal_reach(place, command, enabled)
+            .await
+    }
+
     /// Handles an exact command on this session’s own task, serializing changes with its turns.
     pub(crate) async fn answer_session_command(
         &self,
@@ -544,8 +560,7 @@ impl ProviderSettings for CodexDriver {
                     .is_none_or(|switch| switch.enabled),
                 _ => true,
             };
-            self.registry
-                .set_terminal_reach(place, TerminalCommand::Checked(command), enabled)
+            self.set_terminal_reach(place, TerminalCommand::Checked(command), enabled)
                 .await
         }
         .boxed()
@@ -560,8 +575,7 @@ impl ProviderSettings for CodexDriver {
                 return Ok(());
             }
             let enabled = matches!(params.value, Some(ProviderValue::Switch(true)));
-            self.registry
-                .set_terminal_reach(params.place, TerminalCommand::Stored, enabled)
+            self.set_terminal_reach(params.place, TerminalCommand::Stored, enabled)
                 .await
         }
         .boxed()

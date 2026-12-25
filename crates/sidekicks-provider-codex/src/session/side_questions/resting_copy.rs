@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{
     CodexCopyStops, CodexSideQuestion, CodexSideQuestionAnswer, CodexSideQuestions,
-    confirm_codex_hook_rows, copy_message_hook, deliver_answer, is_project_untrusted_for,
+    copy_message_hook, deliver_answer, is_project_untrusted_for, read_copy_thread_id,
     request_copy_fork, start_turn,
 };
 use crate::app_server_protocol::THREAD_FORK_METHOD;
@@ -39,7 +39,7 @@ use crate::session::detached_conversation::{
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
-use crate::thread::view::{assert_active_permission_profile, read_thread};
+use crate::thread::view::assert_active_permission_profile;
 use crate::transport::connection::CodexAppServerConnection;
 
 /// A resting session's copy: the connection of its own it runs on, where that connection's
@@ -151,6 +151,9 @@ impl CodexSideQuestions {
         );
         let switching = &question.service.dependencies().switching;
         let lease = switching.lease_copy_turn(&question.service).await;
+        if stop.is_cancelled() {
+            return Ok(answer);
+        }
         let started = {
             let start = start_turn(
                 &copy.connection,
@@ -216,7 +219,7 @@ pub(crate) async fn fork_resting_copy(
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();
     // An error from here drops the connection, which ends the copy.
-    let hook = copy_message_hook(&service)?;
+    let hook = copy_message_hook(&service).await?;
     let reply = request_copy_fork(
         &connection,
         hook.as_ref(),
@@ -225,10 +228,10 @@ pub(crate) async fn fork_resting_copy(
         is_project_untrusted,
     )
     .await?;
-    let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
+    let thread_id = read_copy_thread_id(&service, &resume.resume_handle, &reply)?;
     claim.mark_own(thread_id.clone());
     if let Some(hook) = hook {
-        confirm_codex_hook_rows(&connection, &thread_id, &[hook]).await?;
+        hook.confirm(&connection, &thread_id, &reply).await?;
     }
     let read_only_profile =
         compose_codex_profile_name(PermissionLevel::Readonly, &settings.profile_folders);

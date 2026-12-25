@@ -6,6 +6,8 @@ use std::sync::Arc;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::spawn_environment::remove_environment_names;
+use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
 
 use super::{
@@ -13,7 +15,9 @@ use super::{
     home_socket_path, own_socket_path, remove_capability_read_home,
 };
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-use crate::service::supervisor::{CodexService, CodexServiceSocket};
+use crate::service::supervisor::{
+    CodexProgramResolver, CodexService, CodexServiceDependencies, CodexServiceSocket,
+};
 
 impl CodexServiceRegistry {
     /// Makes an empty scratch home on the preferred installation's disk. The caller stops
@@ -106,5 +110,48 @@ impl CodexServiceRegistry {
             dependencies,
             config_overrides,
         ))
+    }
+}
+
+impl CodexServiceDependencies {
+    /// Resolve the same installation on a private home. On WSL keep the database
+    /// on Linux and reach the private Windows home through its mount. Fails on resolution or
+    /// if the distribution cannot see the private home.
+    pub(crate) async fn hook_read_program(
+        &self,
+        codex_home: PathBuf,
+        sqlite: Option<&ReadFolder>,
+    ) -> Result<ResolvedProviderExecutable, DriverError> {
+        let home = CodexServiceHome {
+            codex_home,
+            kind: CodexHomeKind::CapabilityRead,
+        };
+        if let Some(guest) = &self.guest {
+            let local = guest
+                .mounted_path(&self.data_folder, &home.codex_home)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            let database = sqlite
+                .expect("a guest hook read has a local database")
+                .path();
+            let program = self.guest_program(guest, local, Some(database.to_owned()));
+            program.resolve(&home).await
+        } else {
+            let mut executable = self.program.resolve(&home).await?;
+            if PathRules::NATIVE
+                .environment_value(&executable.environment, "CODEX_HOME")
+                .map(Path::new)
+                != Some(home.codex_home.as_path())
+            {
+                return Err(DriverError::Internal(
+                    "Codex did not select the private folder for its hook check.".into(),
+                ));
+            }
+            remove_environment_names(
+                &mut executable.environment,
+                &["CODEX_SQLITE_HOME"],
+                PathRules::NATIVE,
+            );
+            Ok(executable)
+        }
     }
 }

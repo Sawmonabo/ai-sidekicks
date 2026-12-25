@@ -512,9 +512,10 @@ impl CodexDriver {
         let composed = Arc::new(self.compose(&self.sessions, &self.ports, &self.link, None)?);
         // Two first calls may both compose; the one set first is kept and linked, and the other,
         // which started nothing, is dropped.
-        let parts = self.parts.get_or_init(|| composed);
-        self.link.set(parts);
-        Ok(parts)
+        Ok(self.parts.get_or_init(|| {
+            self.link.set(&composed);
+            composed
+        }))
     }
 
     /// Delivers `delivery` into a session the daemon hosts through the peer delivery, or into a

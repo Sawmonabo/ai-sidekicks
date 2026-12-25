@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
-use crate::service::managed_daemon::stop_codex_managed_daemon;
+use crate::service::home::CodexServiceKind;
 use crate::service::socket_link::{clear_socket_link_of, is_listening};
 use crate::service::start_lock::{CodexStartLock, take_codex_start_lock};
 use crate::service::supervisor::CodexService;
@@ -45,13 +45,14 @@ use crate::service::supervisor::transition::SERVICE_SILENCE_LIMIT;
 use crate::service::supervisor::transition::action::{LastingServiceEnd, SupervisorAction};
 use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::threads::CodexServiceThreads;
+use crate::service::trust::terminal_restart_owed;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 use crate::transport::socket::CodexSocketWait;
 
 /// How long the daemon's own service has to stop before it is killed, as long as the daemon
 /// gives every child at its own stop.
-pub(super) const SERVICE_STOP_GRACE: Duration =
+pub(in crate::service) const SERVICE_STOP_GRACE: Duration =
     Duration::from_millis(DAEMON_STOP_TERMINAL_DRAIN_MS);
 
 /// What a stop held to the daemon's stop deadline keeps back from its grace, so a service killed
@@ -81,6 +82,7 @@ enum Parked {
     Dialed {
         connection: Arc<CodexAppServerConnection>,
         version: Option<SpawnedProviderVersionReading>,
+        is_restart_owed: bool,
     },
 }
 
@@ -449,7 +451,7 @@ impl ServiceRunner {
             version: Some(started.version),
         };
         self.process = started.process;
-        if started.is_restart_owed {
+        if started.is_restart_owed && !service.is_retiring_terminal() {
             service.send(SupervisorEvent::PlannedRestart);
         }
     }
@@ -458,6 +460,7 @@ impl ServiceRunner {
         let Some(Parked::Dialed {
             connection,
             version,
+            is_restart_owed,
         }) = self.parked.remove(&dial)
         else {
             return;
@@ -470,6 +473,10 @@ impl ServiceRunner {
             live.version = version;
         }
         live.connection = Some(connection);
+        drop(live);
+        if is_restart_owed && !service.is_retiring_terminal() {
+            service.send(SupervisorEvent::PlannedRestart);
+        }
     }
 
     fn tear_down(&mut self, service: &Arc<CodexService>, ticket: u64, end: LastingServiceEnd) {
@@ -480,7 +487,10 @@ impl ServiceRunner {
             match parked {
                 Some(Parked::Started(started)) => {
                     close_connection(&started.connection, deadline).await;
+                    // A canceled join owns no right to stop the previous daemon's terminal.
                     if let Some(process) = started.process
+                        && (started.kind != CodexServiceKind::Terminal
+                            || process.exited().is_some())
                         && stop_process(&stopping, process, end, deadline).await
                     {
                         clear_home_socket_link(&stopping, Some(started.physical_socket)).await;
@@ -542,16 +552,28 @@ impl ServiceRunner {
             let socket = dialing
                 .physical_socket()
                 .unwrap_or_else(|| dialing.socket_path().to_owned());
-            let connected = connect(
-                &dialing,
-                &socket,
-                dial,
-                CodexSocketWait::Never,
-                None,
-                &cancel,
-            );
+            let connected = async {
+                let (connection, reply) = connect(
+                    &dialing,
+                    &socket,
+                    dial,
+                    CodexSocketWait::Never,
+                    None,
+                    &cancel,
+                )
+                .await?;
+                let is_restart_owed = if dialing.kind() == CodexServiceKind::Terminal {
+                    // A responsive process can refuse the hook read. It is not silent.
+                    dialing.send(SupervisorEvent::Answered { dial });
+                    !dialing.is_retiring_terminal()
+                        && terminal_restart_owed(&dialing, &connection).await?
+                } else {
+                    false
+                };
+                Ok::<_, crate::session::errors::CodexError>((connection, reply, is_restart_owed))
+            };
             let input = match connected.await {
-                Ok((connection, reply)) => {
+                Ok((connection, reply, is_restart_owed)) => {
                     let version = match dialing.dependencies.program.resolve(&dialing.home).await {
                         Ok(executable) => read_service_version(&reply, &executable)
                             .inspect_err(|error| report_version_unread(error))
@@ -571,6 +593,7 @@ impl ServiceRunner {
                             Parked::Dialed {
                                 connection,
                                 version,
+                                is_restart_owed,
                             },
                         )),
                         exit: None,
@@ -635,11 +658,8 @@ impl ServiceRunner {
     }
 }
 
-// Codex's own managed daemon, joined while it had conversations of its own, is stopped with
-// Codex's own stop once it has none. Codex's start lock is taken after that stop, which takes the
-// lock itself, and kept for the daemon's own terminal service's start, so it takes the managed
-// daemon's place with no terminal starting another in between; a service answering on the socket
-// by then keeps the folder, and the start lock is let go. A stop Codex refuses is reported.
+// A personal service can vacate its socket while this connection is still open. A listing
+// alone never authorizes stopping the listener. Take a genuine vacancy under Codex's lock.
 fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
     // A joined distribution service belongs to its user. It must never run a host stop command.
     if service.dependencies.guest.is_some() {
@@ -662,26 +682,17 @@ fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
             }
         }
         let dependencies = &checking.dependencies;
-        let stopped = async {
-            let executable = dependencies
-                .program
-                .resolve(&checking.home)
-                .await
-                .map_err(io::Error::other)?;
-            stop_codex_managed_daemon(
-                &dependencies.spawner,
-                &dependencies.data_folder,
-                &executable,
-            )
-            .await
-            .map_err(io::Error::other)?;
+        let vacant = async {
+            if is_listening(checking.socket_path()).await? {
+                return Ok(None);
+            }
             let lock =
                 take_codex_start_lock(&checking.home.codex_home, dependencies.startup_timeout)
                     .await?;
             let is_free = !is_listening(checking.socket_path()).await?;
             Ok::<_, io::Error>(is_free.then_some(lock))
         };
-        match stopped.await {
+        match vacant.await {
             Ok(Some(lock)) => checking.send_input(RunnerInput {
                 event: SupervisorEvent::JoinedServiceFreed { dial },
                 parked: None,
@@ -690,7 +701,7 @@ fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
                 deadline: None,
             }),
             Ok(None) => {}
-            Err(error) => report_stop_failed(error),
+            Err(error) => tracing::debug!(%error, "The terminal socket could not be checked"),
         }
     });
 }

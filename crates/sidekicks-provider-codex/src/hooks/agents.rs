@@ -13,8 +13,9 @@ use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::agent_hook::{AgentHookRequest, matching_handlers};
 use sidekicks_provider::port::hook_tool_server::HookToolAnswer;
-use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
-use sidekicks_std::file::atomic_write::write_file_atomically;
+use sidekicks_provider::tool_server_name::{
+    DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
@@ -22,7 +23,6 @@ use crate::service::command_line::{CODEX_HOOK_TIMEOUT, compose_agent_hook_comman
 use crate::service::hook_listing::{CodexHookListTarget, list_hooks};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
-use crate::session::helper_roles::ROLE_FILE_MODE;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::hook_rows::CodexHookRow;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
@@ -149,6 +149,15 @@ impl CodexAgentHooks {
             for group in groups {
                 for handler in group.hooks.as_slice() {
                     if self.is_native(event, kind(handler)) {
+                        if kind(handler) == "mcp_tool"
+                            && handler
+                                .as_map()
+                                .get("server")
+                                .and_then(|value| value.0.as_str())
+                                .is_some_and(|name| DAEMON_TOOL_SERVER_NAMES.contains(&name))
+                        {
+                            continue;
+                        }
                         self.rows.push(CodexHookRow {
                             event: event.to_owned(),
                             matcher: group.matcher.clone(),
@@ -235,23 +244,18 @@ impl CodexAgentHooks {
         if commands.is_empty() {
             return Ok(());
         }
-        let folder = settings
+        let role = settings
             .helper_roles
             .first()
-            .and_then(|role| role.config_file.parent())
             .expect("a saved helper has a private role file");
-        let path = folder.join("commands.json");
         let bytes = serde_json::to_vec(&commands).expect("saved hook handlers serialize");
-        write_file_atomically(&path, bytes, ROLE_FILE_MODE)
+        let command_path = role
+            .save_commands(bytes)
             .await
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+            .map_err(CodexError::Driver)?;
         for event in command_events {
-            let command = compose_agent_hook_command(
-                &path,
-                event,
-                (service.dependencies().session_shell_kind)(),
-            )
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+            let command = compose_agent_hook_command(&command_path, event, service)
+                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
             self.rows.push(CodexHookRow {
                 event: event.to_owned(),
                 matcher: None,
@@ -358,6 +362,13 @@ impl CodexAgentHooks {
         });
         if handlers.is_empty() {
             return Ok(Value::Null);
+        }
+        // A session can have two conversations on different servers during a fork. The
+        // session-only dispatcher cannot select this conversation's credential or grants.
+        if handlers.iter().any(|handler| kind(handler) == "mcp_tool") {
+            return Err(DriverError::Internal(
+                "Codex cannot verify which conversation would receive this tool hook.".into(),
+            ));
         }
         input.insert("hook_event_name".to_owned(), Value::from(event));
         let runner = service
