@@ -23,7 +23,15 @@ impl CodexServiceRegistry {
     /// Makes an empty scratch home on the preferred installation's disk. The caller stops
     /// this service and removes the home even on failure. Fails if the home cannot be prepared.
     pub(crate) async fn capability_read_service(&self) -> Result<Arc<CodexService>, DriverError> {
-        let guest = self.preferred_guest(None).await?;
+        let guest = sidekicks_provider::account::command::passive_guest(
+            &self.dependencies.spawner,
+            &self.dependencies.pool,
+            &self.dependencies.command_search,
+            &crate::DESCRIPTOR,
+            None,
+            None,
+        )
+        .await?;
         let data = guest.as_ref().map_or_else(
             || self.dependencies.data_folder.clone(),
             |guest| guest.host_path(&guest.data),

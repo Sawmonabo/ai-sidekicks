@@ -21,6 +21,7 @@ use sidekicks_provider::wsl::GuestHome;
 use zeroize::Zeroizing;
 
 use crate::lifecycle::{ClaudeDriver, internal};
+use crate::session::distribution::Request;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
@@ -67,7 +68,11 @@ pub(super) fn argument(id: &PluginToken) -> Result<&str, DriverError> {
 /// The terminal user's plugin folder in Linux spelling, independent of any account.
 pub(crate) fn guest_plugin_folder(guest: &GuestHome) -> PathBuf {
     claude_configured_places(&guest.environment, PathRules::Posix).map_or_else(
-        || format!("{}/.claude", guest.user_home.display()).into(),
+        || {
+            PathRules::Posix
+                .join(&guest.user_home.to_string_lossy(), ".claude")
+                .into()
+        },
         |places| places.config_folder,
     )
 }
@@ -88,12 +93,12 @@ impl<'sources> Commands<'sources> {
                 "CLAUDE_CONFIG_DIR points to an app account.",
             ));
         }
-        let scratch = PathBuf::from(
-            PathRules::NATIVE.posix_form(&compose_claude_scratch_folder(&guest.scratch, &folder)),
-        );
-        tokio::fs::create_dir_all(guest.host_path(&scratch))
-            .await
-            .map_err(internal)?;
+        let scratch = Request::PluginScratch {
+            config: folder.clone(),
+            root: guest.scratch.clone(),
+        }
+        .send(&sources.spawner, &guest)
+        .await?;
         let environment = compose_claude_process_environment(
             ClaudeProcessEnvironmentRequest {
                 session: SessionEnvironment {

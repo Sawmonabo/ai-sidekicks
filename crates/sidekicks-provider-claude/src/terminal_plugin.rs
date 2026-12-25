@@ -19,7 +19,7 @@ use sidekicks_provider::driver::contract::settings::ProviderAction;
 use sidekicks_provider::driver::plugin::plugin_failure;
 use sidekicks_provider::installation::same_place;
 use sidekicks_provider::service_log::provider_home_key;
-use sidekicks_provider::wsl::prepare_home;
+use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -115,7 +115,11 @@ impl TerminalPlugin {
             status.revision
         };
         let refresh = async {
-            let target = Target::resolve(sources, place.as_ref(), command).await?;
+            let guest = match &place {
+                Some(Place::Wsl(place)) => Some(GuestTarget::Running(place)),
+                _ => None,
+            };
+            let target = Target::resolve(sources, guest, command).await?;
             let installed = target.read().await?.enabled == Some(true);
             if installed {
                 target.publish().await?;
@@ -196,7 +200,11 @@ impl ProviderAction for ClaudeDriver {
                     .command_search
                     .override_for(&DESCRIPTOR.provider_id(), place.as_ref())
                     .await?;
-                let target = Target::resolve(&sources, place.as_ref(), command).await?;
+                let guest = match &place {
+                    Some(Place::Wsl(place)) => Some(GuestTarget::Current(place)),
+                    _ => None,
+                };
+                let target = Target::resolve(&sources, guest, command).await?;
                 let hold = if place.is_none() {
                     Some(accounts.own_setup.hold_changes().await)
                 } else {
@@ -278,13 +286,13 @@ fn marketplace_root(sources: &ClaudeSpawnSources) -> PathBuf {
 impl<'a> Target<'a> {
     async fn resolve(
         sources: &'a ClaudeSpawnSources,
-        place: Option<&Place>,
+        guest: Option<GuestTarget<'_>>,
         command: Option<String>,
     ) -> Result<Self, DriverError> {
         let mut folder = marketplace_root(sources);
         let mut guest_terminal = None;
-        let (commands, command_path) = if let Some(Place::Wsl(place)) = place {
-            let mut guest = prepare_home(&sources.spawner, place, &DESCRIPTOR, None)
+        let (commands, command_path) = if let Some(target) = guest {
+            let mut guest = prepare_home(&sources.spawner, target, &DESCRIPTOR, None)
                 .await
                 .map_err(internal)?;
             guest.command = command;

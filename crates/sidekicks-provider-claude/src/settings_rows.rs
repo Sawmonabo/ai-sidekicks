@@ -83,7 +83,7 @@ impl ProviderSettings for ClaudeDriver {
     ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>> {
         async move {
             let timeout = ClaudeCommandTimeout::read(&app_values);
-            let mut rows = self.read_rows(app_values).await?;
+            let mut rows = self.read_command_rows(app_values, places).await?;
             rows.push(timeout.row());
             rows.push(ProviderRow::Action {
                 id: self.row_id(),

@@ -69,9 +69,8 @@ pub(crate) struct Installations {
     distributions: Mutex<Vec<Distribution>>,
     fetching: AsyncMutex<()>,
     checks: Mutex<HashMap<Key, Arc<AsyncMutex<()>>>>,
-    /// Only the checks requested by opening Settings, separate from scheduled version checks.
-    checking: Mutex<HashSet<Key>>,
-    watchers: Mutex<HashMap<Key, watch::Sender<watch_commands::Resolution>>>,
+    checking: Mutex<HashMap<Key, refresh::PlaceCheck>>,
+    watchers: Mutex<HashMap<Key, watch_commands::CommandWatcher>>,
     jobs: Mutex<HashMap<Key, progress::Job>>,
     stop: CancellationToken,
     /// Sent after every committed change, including a distribution starting or stopping.
@@ -118,7 +117,7 @@ impl Installations {
     pub(super) fn stopped(&self) -> Option<UniqueList<WslPlace, 1, { usize::MAX }>> {
         let stopped = lock(&self.distributions)
             .iter()
-            .filter(|distribution| distribution.version == 2 && !distribution.is_running)
+            .filter(|distribution| distribution.version == 2 && !self.is_running(distribution))
             .map(|distribution| distribution.place.clone())
             .collect::<Vec<_>>();
         (!stopped.is_empty())
@@ -133,7 +132,11 @@ impl Installations {
     ) -> Result<InstallationReadings, HandlerError> {
         // Sample before reading the store so a finishing check cannot clear its indicator on
         // an older reading. Its completion wakes the feed for the committed result.
-        let checking = lock(&self.checking).clone();
+        let checking: HashSet<_> = lock(&self.checking)
+            .iter()
+            .filter(|(_, state)| state.requested_by_page())
+            .map(|(key, _)| key.clone())
+            .collect();
         let provider = id.clone();
         let (native, rows) = self
             .pool
@@ -203,6 +206,10 @@ impl Installations {
         })
     }
 
+    fn is_running(&self, distribution: &Distribution) -> bool {
+        distribution.is_running || wsl::is_live(&self.spawner, &distribution.place)
+    }
+
     async fn discover(&self) -> Result<(), HandlerError> {
         let _fetch = self.fetching.lock().await;
         let distributions = wsl::distributions(&self.spawner)
@@ -211,7 +218,7 @@ impl Installations {
         lock(&self.watchers).retain(|(_, place), _| match place {
             Some(Place::Wsl(place)) => distributions
                 .iter()
-                .any(|row| row.is_running && row.place == *place),
+                .any(|row| row.place == *place && self.is_running(row)),
             _ => true,
         });
         *lock(&self.distributions) = distributions;

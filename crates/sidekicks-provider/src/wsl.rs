@@ -24,7 +24,7 @@ mod watch;
 pub use watch::wait_for_change;
 
 pub use crate::command::channel::guest::guest_child_process;
-pub use command::{executable, inspect, read_build, run_installer};
+pub use command::{CommandCheck, CommandReading, executable, inspect, read_build, run_installer};
 pub use home::{
     DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, GuestRoots, GuestScope,
     GuestTarget, account_guest, prepare_home, session_distribution, session_guest,
@@ -64,6 +64,8 @@ pub enum Request {
         provider: ProviderId,
         /// The override on this distribution's own row.
         command: Option<String>,
+        /// A watch only needs a version if this file changed.
+        previous: Option<Box<crate::installation::CommandTarget>>,
     },
     /// Observe the command only while its guest is already up.
     Watch {
@@ -195,8 +197,19 @@ pub async fn serve(
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown provider"))
     };
     match serde_json::from_value(arguments)? {
-        Request::Inspect { provider, command } => {
-            let reading = command::read_build(spawner, descriptor(&provider)?, command).await?;
+        Request::Inspect {
+            provider,
+            command,
+            previous,
+        } => {
+            let reading = command::read_command(
+                spawner,
+                descriptor(&provider)?,
+                command,
+                previous.as_deref(),
+            )
+            .await
+            .unwrap_or_else(|error| CommandReading::Failed(error.to_string()));
             stream.reply(&reading).await
         }
         Request::Watch {

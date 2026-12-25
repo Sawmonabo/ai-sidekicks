@@ -6,17 +6,22 @@ use std::time::Duration;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::wsl;
-use sidekicks_provider::installation::{CheckedBuild, CommandTarget, CommandWatch, read_build};
-use sidekicks_provider::wsl::{Request, wait_for_change};
+use sidekicks_provider::installation::{CommandTarget, CommandWatch, read_build};
+use sidekicks_provider::wsl::{CommandCheck, CommandReading, inspect, wait_for_change};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::{Installations, Key};
 
+/// Reuse a watcher only while its original server still owns that place.
+pub(super) struct CommandWatcher {
+    sender: watch::Sender<Resolution>,
+    disconnected: Option<CancellationToken>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
-/// The saved path and its last observed identity.
-pub(super) struct Resolution {
+struct Resolution {
     path: Option<String>,
     target: Option<CommandTarget>,
 }
@@ -31,23 +36,42 @@ impl Installations {
     ) {
         let next = Resolution { path, target };
         let mut watchers = lock(&self.watchers);
-        if let Some(sender) = watchers.get(key)
-            && !sender.is_closed()
+        if let Some(watcher) = watchers.get(key)
+            && !watcher.sender.is_closed()
+            && !watcher
+                .disconnected
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
         {
+            let sender = &watcher.sender;
             if *sender.borrow() != next {
                 sender.send_replace(next);
             }
             return;
         }
         let (sender, receiver) = watch::channel(next);
-        watchers.insert(key.clone(), sender);
+        let disconnected = self.server_disconnect(key);
+        if key.1.is_some() && disconnected.is_none() {
+            return;
+        }
+        watchers.insert(
+            key.clone(),
+            CommandWatcher {
+                sender,
+                disconnected: disconnected.clone(),
+            },
+        );
         let service = Arc::clone(self);
         let key = key.clone();
         tokio::spawn(async move {
-            service
+            let follow = service
                 .stop
-                .run_until_cancelled(service.follow(key, receiver))
-                .await;
+                .run_until_cancelled(service.follow(key, receiver));
+            if let Some(ended) = disconnected {
+                ended.run_until_cancelled(follow).await;
+            } else {
+                follow.await;
+            }
         });
     }
 
@@ -55,26 +79,47 @@ impl Installations {
         let mut retried = false;
         loop {
             let current = input.borrow_and_update().clone();
-            tokio::select! {
-                changed=input.changed()=>{if changed.is_err(){return;}}
-                changed=self.wait_for_command(&key,&current)=>match changed{
-                    Err(error) if error.kind()==io::ErrorKind::NotConnected=>return,
-                    Err(error)=>{
-                        tracing::warn!(%error,provider=%key.0,"the provider command watch failed");
-                        // Rearm once. A persistent failure waits for the next command check.
-                        if retried{return;}
-                        retried=true;
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+            let result = tokio::select! {
+                changed = input.changed() => {
+                    if changed.is_err() {
+                        return;
                     }
-                    Ok(())=>{
-                        retried=false;
-                        let _guard=self.check_lock(&key).lock_owned().await;
-                        if input.has_changed().unwrap_or(true){continue;}
-                        if let Err(error)=self.recheck_target(&key,&current).await{
-                            tracing::warn!(%error,provider=%key.0,"a provider command change could not be checked");
-                        }
-                    }
-                },
+                    retried = false;
+                    continue;
+                }
+                changed = self.wait_for_command(&key, &current) => changed,
+            };
+            if let Err(error) = result {
+                if error.kind() == io::ErrorKind::NotConnected {
+                    return;
+                }
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    provider = %key.0, "the provider command watch failed"
+                );
+                if retried {
+                    return;
+                }
+                retried = true;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            retried = false;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let _guard = self.check_lock(&key).lock_owned().await;
+                if input.has_changed().unwrap_or(true) {
+                    break;
+                }
+                match self.recheck_target(&key, &current, attempt > 0).await {
+                    Ok(()) => break,
+                    Err(error) => tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        provider = %key.0, "a provider command change could not be checked"
+                    ),
+                }
             }
         }
     }
@@ -114,25 +159,29 @@ impl Installations {
         self: &Arc<Self>,
         key: &Key,
         current: &Resolution,
+        retry: bool,
     ) -> Result<(), HandlerError> {
         let internal = |error: io::Error| HandlerError::Internal(Box::new(error));
         let descriptor = self.providers.descriptor(&key.0)?;
         let checked = if let Some(Place::Wsl(place)) = &key.1 {
-            let request = Request::Inspect {
-                provider: key.0.clone(),
-                command: current.path.clone(),
-            };
-            let Some(checked): Option<Option<CheckedBuild>> =
-                wsl::request_if_running(&self.spawner, place, &request)
-                    .await
-                    .map_err(internal)?
-            else {
-                return Ok(());
-            };
-            if checked.as_ref().map(|build| &build.target) == current.target.as_ref() {
-                return Ok(());
+            match inspect(
+                &self.spawner,
+                place,
+                descriptor,
+                current.path.as_deref(),
+                current
+                    .target
+                    .as_ref()
+                    .map_or(CommandCheck::RunningServer, CommandCheck::Watch),
+            )
+            .await
+            {
+                Ok(CommandReading::Unchanged) => return Ok(()),
+                Ok(CommandReading::Checked(None)) if current.target.is_none() => return Ok(()),
+                Ok(reading) => reading.into_build(),
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => return Ok(()),
+                Err(error) => return Err(internal(error)),
             }
-            Ok(checked)
         } else if let Some(build) = self
             .resolve_native(key, descriptor, current.path.clone())
             .await
@@ -151,6 +200,10 @@ impl Installations {
             Ok(None)
         } else {
             return Ok(());
+        };
+        let checked = match checked {
+            Err(error) if !retry => return Err(internal(error)),
+            reading => reading,
         };
         self.commit_check(key, checked, false).await?;
         Ok(())

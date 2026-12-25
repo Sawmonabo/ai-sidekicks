@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::wsl::{guest_environment, guest_folders};
-use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_platforms::{
+    PathRules, Spawner, check_private_run_folder, create_missing_private_folders,
+};
 use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::{GuestFileServices, RuleFileRequest};
@@ -32,7 +34,9 @@ use crate::agent_sdk::fork::{ClaudeForkError, ClaudeForkRequest, fork_claude_con
 use crate::delivery::requests::answers::read_claude_repository;
 use crate::hooks::peer_send::check_registry;
 use crate::live_sessions::names_socket;
-use crate::spawn::environment::{ClaudeEnvironmentSources, claude_config_folder};
+use crate::spawn::environment::{
+    ClaudeEnvironmentSources, claude_config_folder, compose_claude_scratch_folder,
+};
 use crate::spawn::own_setup::distribution;
 
 /// A read or edit against the distribution's own paths. No host environment travels with it.
@@ -47,6 +51,13 @@ pub(crate) enum Request {
     },
     /// Stop refreshing this account's files on sign-out or removal.
     ForgetSetup(ProviderAccountId),
+    /// Prepare the plugin command's working folder beside its installation.
+    PluginScratch {
+        /// The terminal configuration from this distribution's login.
+        config: PathBuf,
+        /// The scratch root used by the command's environment.
+        root: PathBuf,
+    },
     /// Resolve the project and worktree that supply settings.
     Repository(PathBuf),
     /// Compare a send target with the daemon's inbox, following local folder links.
@@ -146,6 +157,27 @@ impl Request {
             .map_err(io::Error::other)
         };
         match self {
+            Self::PluginScratch { config, root } => {
+                let login = guest_environment(spawner)?.snapshot();
+                let current = claude_config_folder(&login, PathRules::Posix);
+                if root.as_os_str() != scratch.as_os_str()
+                    || current.as_deref().map(std::path::Path::as_os_str)
+                        != Some(config.as_os_str())
+                {
+                    return Err(io::Error::other(
+                        "The distribution's Claude folders changed.",
+                    ));
+                }
+                let folder = compose_claude_scratch_folder(&scratch, &config);
+                tokio::task::spawn_blocking(move || {
+                    create_missing_private_folders(&scratch)?;
+                    check_private_run_folder(&scratch).map_err(io::Error::other)?;
+                    create_missing_private_folders(&folder)?;
+                    check_private_run_folder(&folder).map_err(io::Error::other)?;
+                    serde_json::to_value(folder).map_err(io::Error::other)
+                })
+                .await?
+            }
             Self::HandOver { account, user } => {
                 distribution::apply(spawner, &account, user).await?;
                 Ok(Value::Null)

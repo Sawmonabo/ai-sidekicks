@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslStream};
@@ -15,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Request, wait_for_end};
+use super::{GuestTarget, Request, wait_for_end};
 
 // Each live endpoint has one accept waiting, and only active copies use more streams.
 const MAX_CONNECTIONS: usize = 64;
@@ -31,13 +32,35 @@ impl ProviderLoopback {
     /// Forwards one of the daemon's own authenticated provider listeners. The daemon chooses
     /// the destination port. Both endpoints are restricted to IPv4 loopback.
     pub async fn open(spawner: &Spawner, place: &WslPlace, host_port: u16) -> io::Result<Self> {
-        let mut lease = wsl::open(spawner, place, &Request::Listen).await?;
-        let port = lease.read_reply().await?;
+        // The provider has already selected this server. Its endpoints
+        // cannot reopen it or send a retired port to a new server.
+        let ended = wsl::server_disconnect(spawner, place).ok_or(io::ErrorKind::NotConnected)?;
+        let listen = async {
+            let mut lease = GuestTarget::Running(place)
+                .open(spawner, &Request::Listen)
+                .await?;
+            let port = lease.read_reply().await?;
+            Ok::<_, io::Error>((lease, port))
+        };
+        let (lease, port) = tokio::select! {
+            biased;
+            () = ended.cancelled() => return Err(io::ErrorKind::NotConnected.into()),
+            result = tokio::time::timeout(Duration::from_secs(30), listen) => result??,
+        };
         let spawner = spawner.clone();
         let place = place.clone();
         let connections = tokio::spawn(async move {
-            if let Err(error) = carry(&spawner, &place, port, host_port, lease).await {
-                tracing::warn!(%error, "a provider's distribution listener ended");
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => {}
+                result = carry(&spawner, &place, port, host_port, lease) => {
+                    if let Err(error) = result {
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "a provider's distribution listener ended"
+                        );
+                    }
+                }
             }
         });
         Ok(Self {
@@ -62,18 +85,24 @@ async fn carry(
     let mut copies = JoinSet::new();
     loop {
         let opening = async {
-            let mut stream = wsl::open(spawner, place, &Request::Accept { port }).await?;
+            let mut stream = GuestTarget::Running(place)
+                .open(spawner, &Request::Accept { port })
+                .await?;
             stream.read_reply::<()>().await?;
             Ok::<_, io::Error>(stream)
         };
         tokio::pin!(opening);
         let mut guest = loop {
             tokio::select! {
+                biased;
                 ended = lease.read_u8() => return ended.map(|_| ()),
                 stream = &mut opening, if copies.len() < MAX_CONNECTIONS => break stream?,
                 Some(result) = copies.join_next(), if !copies.is_empty() => match result {
                     Ok(Ok(_)) => {}
-                    Ok(Err(error)) => tracing::debug!(%error, "a provider loopback connection closed"),
+                    Ok(Err(error)) => tracing::debug!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "a provider loopback connection closed"
+                    ),
                     Err(error) => return Err(io::Error::other(error)),
                 }
             }

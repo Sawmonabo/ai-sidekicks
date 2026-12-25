@@ -11,7 +11,7 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVersion};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::wsl::{is_live, running_distributions};
+use sidekicks_platforms::wsl::{self, is_live, running_distributions};
 use sidekicks_provider::build_record::{
     RecordedProviderBuild, record_statements, recorded_arrival,
 };
@@ -19,10 +19,12 @@ use sidekicks_provider::driver::install_table::{LatestVersionAddress, ProviderUp
 use sidekicks_provider::installation::{
     MarkerAnswer, MarkerEtag, is_newer, record_check, record_marker,
 };
+use sidekicks_provider::wsl::CommandCheck;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::outbound_http::{outbound_client_builder, read_capped_body};
 use sidekicks_std::scheduler::{JobCondition, ScheduleError};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::check::Installed;
@@ -32,11 +34,65 @@ use super::{DriverMethodReadError, Installations, Key};
 const INTERVAL: Duration = Duration::from_mins(10);
 const MARKER_BOUND: usize = 1024 * 1024;
 
+/// The opening page and the release scheduler can request the same reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckRequest {
+    Page,
+    Timer,
+    Connected,
+}
+
+#[derive(Default)]
+struct Pending {
+    page: bool,
+    release: bool,
+    restarted: bool,
+}
+
+/// One check per command, plus the channel already seen by the release scheduler.
+/// A stop and a new connection may be delivered as one change for the same name.
+#[derive(Default)]
+pub(super) struct PlaceCheck {
+    pending: Option<Pending>,
+    server: Option<CancellationToken>,
+}
+
+impl PlaceCheck {
+    pub(super) fn requested_by_page(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.page)
+    }
+
+    fn observe(&mut self, serving: Option<CancellationToken>) -> bool {
+        if serving.is_none()
+            || self
+                .server
+                .as_ref()
+                .is_some_and(|token| !token.is_cancelled())
+        {
+            return false;
+        }
+        if let Some(pending) = &mut self.pending {
+            pending.restarted |= self.server.is_some();
+            pending.release = true;
+        }
+        self.server = serving;
+        true
+    }
+}
+
 /// A comparison applies only to the same installed command that requested it.
 pub(super) enum MarkerReading {
     Available(ProviderVersion),
     Current,
     Replaced,
+}
+
+fn guest_places(running: &[WslPlace]) -> Vec<Option<Place>> {
+    running
+        .iter()
+        .cloned()
+        .map(|guest| Some(Place::Wsl(guest)))
+        .collect()
 }
 
 impl Installations {
@@ -52,67 +108,188 @@ impl Installations {
             "provider versions",
             JobCondition::Always,
             INTERVAL,
-            Duration::ZERO,
+            INTERVAL,
             move |stop| {
                 let owner = owner.clone();
                 async move {
-                    if let Some(service) = owner.upgrade() {
-                        stop.run_until_cancelled(service.refresh()).await;
+                    if let Some(service) = owner.upgrade()
+                        && !stop.is_cancelled()
+                    {
+                        let running = running_distributions(&service.spawner);
+                        service.check_releases(&running.borrow());
                     }
                     Ok(())
                 }
                 .boxed()
             },
         )?;
+        if !shutdown.is_cancelled() {
+            self.check_releases(&previous);
+        }
         let service = Arc::clone(self);
         tokio::spawn(async move {
+            let (lost, mut refresh) = mpsc::channel(1);
             let follow = async {
                 while running.changed().await.is_ok() {
-                    let current = running.borrow_and_update().clone();
-                    let added = current
-                        .iter()
-                        .filter(|place| !previous.contains(place))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    previous = current;
+                    let running_now = running.borrow_and_update().clone();
+                    let ended = previous.iter().any(|place| !running_now.contains(place));
+                    previous = running_now;
+                    service.queue_checks(&guest_places(&previous), CheckRequest::Connected);
                     service.changes.send_replace(());
-                    service.refresh_places(added, false).await;
+                    if ended {
+                        // A pending inventory read already covers this disconnect.
+                        let _pending = lost.try_send(());
+                    }
                 }
             };
-            shutdown.run_until_cancelled(follow).await;
+            let discover = async {
+                while refresh.recv().await.is_some() {
+                    if let Err(error) = service.discover().await {
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "could not refresh the distribution list"
+                        );
+                    }
+                }
+            };
+            shutdown
+                .run_until_cancelled(async {
+                    tokio::join!(follow, discover);
+                })
+                .await;
             timer.cancel();
             service.stop.cancel();
         });
         Ok(())
     }
 
-    async fn refresh(self: &Arc<Self>) {
-        let running = running_distributions(&self.spawner).borrow().clone();
-        self.refresh_places(running, true).await;
+    fn check_releases(self: &Arc<Self>, running: &[WslPlace]) {
+        let mut places = guest_places(running);
+        places.push(None);
+        self.queue_checks(&places, CheckRequest::Timer);
     }
 
-    async fn refresh_places(self: &Arc<Self>, guests: Vec<WslPlace>, include_native: bool) {
-        let mut places = guests
-            .into_iter()
-            .map(|guest| Some(Place::Wsl(guest)))
-            .collect::<Vec<_>>();
-        if include_native {
-            places.push(None);
-        }
-        for (provider, _) in self.providers.drivers() {
-            for place in &places {
-                let key = (provider.clone(), place.clone());
-                if let Err(error) = self.refresh_one(&key).await {
-                    tracing::warn!(%error,%provider,"the provider version could not be refreshed");
+    pub(super) fn server_disconnect(&self, key: &Key) -> Option<CancellationToken> {
+        let Some(Place::Wsl(place)) = &key.1 else {
+            return None;
+        };
+        wsl::server_disconnect(&self.spawner, place)
+    }
+
+    /// Register all intents before dispatching any work. In particular, a page
+    /// check might open the server that triggers the first release check.
+    pub(super) fn queue_checks(self: &Arc<Self>, places: &[Option<Place>], source: CheckRequest) {
+        let mut work = Vec::new();
+        {
+            let mut checks = lock(&self.checking);
+            checks.retain(|_, check| {
+                check.pending.is_some()
+                    || check
+                        .server
+                        .as_ref()
+                        .is_some_and(|token| !token.is_cancelled())
+            });
+            for (provider, _) in self.providers.drivers() {
+                for place in places {
+                    let key = (provider.clone(), place.clone());
+                    let state = checks.entry(key.clone()).or_default();
+                    let connected = state.observe(self.server_disconnect(&key));
+                    if source == CheckRequest::Connected && !connected {
+                        continue;
+                    }
+                    if state.pending.is_none() {
+                        work.push(key);
+                    }
+                    let pending = state.pending.get_or_insert_default();
+                    pending.page |= source == CheckRequest::Page;
+                    pending.release |= connected || source != CheckRequest::Page;
                 }
             }
         }
+        for key in work {
+            let service = Arc::clone(self);
+            tokio::spawn(async move {
+                let check = service.check_for_refresh(&key);
+                if let Some(Err(error)) = service.stop.run_until_cancelled(check).await {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        provider = %key.0, "the provider version could not be refreshed"
+                    );
+                }
+            });
+        }
     }
 
-    async fn refresh_one(self: &Arc<Self>, key: &Key) -> Result<(), HandlerError> {
-        let Some(current) = self.check_if_running(key).await? else {
+    async fn check_for_refresh(self: &Arc<Self>, key: &Key) -> Result<(), HandlerError> {
+        let guard = self.check_lock(key).lock_owned().await;
+        let (pending, reading, from_page, disconnected) = loop {
+            let page = {
+                let mut checks = lock(&self.checking);
+                let state = checks.get_mut(key).expect("queued check");
+                state.observe(self.server_disconnect(key));
+                if state
+                    .server
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    state.server = None;
+                }
+                if key.1.is_some() && state.server.is_none() && !state.requested_by_page() {
+                    // No automatic read can begin here. Release this slot under
+                    // the same lock that queues the next channel's own check.
+                    checks.remove(key);
+                    return Ok(());
+                }
+                let pending = state.pending.as_mut().expect("pending reading");
+                pending.restarted = false;
+                pending.page
+            };
+            let check = if page {
+                CommandCheck::RunningDistribution
+            } else {
+                CommandCheck::RunningServer
+            };
+            let reading = self.check_running_locked(key, check).await;
+            let mut checks = lock(&self.checking);
+            let state = checks.get_mut(key).expect("active check");
+            let serving = self.server_disconnect(key);
+            let page_lost_server = !page && key.1.is_some() && serving.is_none();
+            state.observe(serving);
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|request| request.restarted || (request.page && page_lost_server))
+            {
+                continue;
+            }
+            let request = state.pending.take().expect("pending reading");
+            break (request, reading, page, state.server.clone());
+        };
+        self.changes.send_replace(());
+        let Some(current) = reading? else {
             return Ok(());
         };
+        if pending.page && !from_page && key.1.is_some() {
+            self.refresh_settings(key, &self.settings.read().await?.settings)
+                .await?;
+            self.changes.send_replace(());
+        }
+        drop(guard);
+        if !pending.release {
+            return Ok(());
+        }
+        let release = self.refresh_one(key, current);
+        match disconnected {
+            Some(ended) => ended.run_until_cancelled(release).await.unwrap_or(Ok(())),
+            None => release.await,
+        }
+    }
+
+    async fn refresh_one(
+        self: &Arc<Self>,
+        key: &Key,
+        current: Installed,
+    ) -> Result<(), HandlerError> {
         let latest = match self
             .marker(key, &current)
             .await

@@ -3,7 +3,6 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
@@ -13,11 +12,13 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 use super::{GuestHome, GuestInstall, GuestTarget, Request, user_home};
-use crate::command_search::{CommandScope, ProviderCommandSearch, list_command_folders};
+use crate::command_search::{
+    CommandScope, ProviderCommandSearch, list_command_folders, typed_command,
+};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::ExecutableUnresolvable;
-use crate::installation::{self, CheckedBuild, InstallOutcome};
+use crate::installation::{self, CheckedBuild, CommandTarget, InstallOutcome};
 use crate::spawned_version::{ResolvedProviderExecutable, resolve_provider_executable};
 
 /// One selected file on the guest, sent over the private launch channel only.
@@ -59,22 +60,66 @@ pub(super) struct GuestBuildFailure {
     detail: String,
 }
 
-/// Checks only this distribution. An absent command answers None.
+/// Which startup the caller of a command check permits.
+#[derive(Clone, Copy)]
+pub enum CommandCheck<'a> {
+    /// A person asked to check this particular command.
+    Requested,
+    /// The Providers page can start a server in a distribution that is already running.
+    RunningDistribution,
+    /// A scheduled or watched check needs an existing server.
+    RunningServer,
+    /// Only read a new version for a changed target, without starting its server.
+    Watch(&'a CommandTarget),
+}
+
+/// A completed guest inspection. Transport failures never count as observations.
+#[derive(Serialize, Deserialize)]
+pub enum CommandReading {
+    /// A watched command still names the same file.
+    Unchanged,
+    /// The installed version or a confirmed absence.
+    Checked(Option<Box<CheckedBuild>>),
+    /// The guest reached the command but could not determine its version.
+    Failed(String),
+}
+
+impl CommandReading {
+    /// Takes a full reading. A watch must handle an unchanged file separately.
+    pub fn into_build(self) -> io::Result<Option<CheckedBuild>> {
+        match self {
+            Self::Checked(build) => Ok(build.map(|build| *build)),
+            Self::Failed(detail) => Err(io::Error::other(detail)),
+            Self::Unchanged => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+/// Checks only this distribution and separates a command failure from a lost channel.
+/// A stopped distribution or server refuses a passive check with NotConnected.
 pub async fn inspect(
     spawner: &Spawner,
     place: &WslPlace,
     provider: &ProviderDescriptor,
     command: Option<&str>,
-) -> io::Result<Option<CheckedBuild>> {
+    check: CommandCheck<'_>,
+) -> io::Result<CommandReading> {
     let request = Request::Inspect {
         provider: provider.provider_id(),
         command: command.map(str::to_owned),
+        previous: match check {
+            CommandCheck::Watch(target) => Some(Box::new(target.clone())),
+            _ => None,
+        },
     };
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        wsl::request(spawner, place, &request),
-    )
-    .await?
+    let policy = match check {
+        CommandCheck::Requested => wsl::LaunchPolicy::AllowBoot,
+        CommandCheck::RunningDistribution => wsl::LaunchPolicy::RunningOnly,
+        CommandCheck::RunningServer | CommandCheck::Watch(_) => {
+            return GuestTarget::Running(place).request(spawner, &request).await;
+        }
+    };
+    wsl::request_for_check(spawner, place, &request, policy).await
 }
 
 impl GuestHome {
@@ -233,19 +278,40 @@ pub async fn read_build(
     provider: &ProviderDescriptor,
     command: Option<String>,
 ) -> io::Result<Option<CheckedBuild>> {
+    read_command(spawner, provider, command, None)
+        .await?
+        .into_build()
+}
+
+/// Resolves the configured path in the guest before starting a version read.
+/// Fails when the path is invalid or the guest cannot inspect the installation.
+pub(super) async fn read_command(
+    spawner: &Spawner,
+    provider: &ProviderDescriptor,
+    command: Option<String>,
+    previous: Option<&CommandTarget>,
+) -> io::Result<CommandReading> {
+    let command = command
+        .map(|name| typed_command(&provider.provider_id(), name))
+        .transpose()
+        .map_err(io::Error::other)?;
     let login = wsl::guest_environment(spawner)?.snapshot();
     let data = &wsl::guest_folders(spawner)?.data;
     let environment = installation::installation_environment(&login, provider, data).await?;
     let build = match executable(spawner, provider, command, environment, &[]).await {
         Ok(build) => build,
         Err(DriverError::ExecutableUnresolvable(error)) if !error.is_build_found => {
-            return Ok(None);
+            return Ok(CommandReading::Checked(None));
         }
         Err(error) => return Err(io::Error::other(error)),
     };
-    installation::read_build(spawner, build, provider, user_home(&login)?)
-        .await
-        .map(Some)
+    if let Some(previous) = previous
+        && CommandTarget::read(build.resolved_executable_path.clone()).await? == *previous
+    {
+        return Ok(CommandReading::Unchanged);
+    }
+    let checked = installation::read_build(spawner, build, provider, user_home(&login)?).await?;
+    Ok(CommandReading::Checked(Some(Box::new(checked))))
 }
 
 /// Runs the distribution's installer, waiting for its process tree to exit even on cancellation.

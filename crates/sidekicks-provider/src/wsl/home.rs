@@ -77,13 +77,15 @@ pub async fn session_guest(
 }
 
 /// Applies a distribution's own command override to an account or a credential-only read.
-pub async fn account_guest(
+pub async fn account_guest<'a>(
     spawner: &Spawner,
     search: &ProviderCommandSearch,
     descriptor: &ProviderDescriptor,
-    place: &WslPlace,
+    target: impl Into<GuestTarget<'a>>,
     account: Option<GuestAccountRequest<'_>>,
 ) -> Result<Arc<GuestHome>, DriverError> {
+    let target = target.into();
+    let place = target.place();
     let command = search
         .override_for(&descriptor.provider_id(), Some(&Place::Wsl(place.clone())))
         .await?;
@@ -95,7 +97,7 @@ pub async fn account_guest(
         })
         .transpose()
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let mut guest = prepare_home(spawner, place, descriptor, account)
+    let mut guest = prepare_home(spawner, target, descriptor, account)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
     guest.command = command;

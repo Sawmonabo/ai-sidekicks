@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::{PathRules, Spawner};
@@ -179,6 +180,23 @@ impl ClaudeSpawnSources {
     ) -> Result<Vec<(String, String)>, DriverError> {
         let folders = self.account_folders(provider_account_id).await?;
         self.account_process_environment(&folders, &[], &[])
+    }
+
+    /// A capability read needs no account. Settings uses the same ordered
+    /// installations it displays, including when the selected guest is offline.
+    pub(crate) async fn passive_guest(
+        &self,
+        settings: Option<(&[ProviderPlaceReading], &ProviderAccountId)>,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        sidekicks_provider::account::command::passive_guest(
+            &self.spawner,
+            &self.pool,
+            &self.command_search,
+            &DESCRIPTOR,
+            settings.map(|(places, _)| places),
+            settings.map(|(_, id)| (id, self.ports.provider_account_registry.as_ref())),
+        )
+        .await
     }
 
     /// Chooses the session's own distribution, or the preferred installation for an unplaced read.

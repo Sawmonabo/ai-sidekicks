@@ -3,11 +3,12 @@
 use std::io;
 use std::sync::Arc;
 
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVersion};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::{PathRules, wsl};
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::command_search::{list_command_folders, typed_command};
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -18,6 +19,7 @@ use sidekicks_provider::installation::{
     record_check,
 };
 use sidekicks_provider::spawned_version::{parse_cli_version_report, resolve_provider_executable};
+use sidekicks_provider::wsl::{CommandCheck, inspect};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -83,16 +85,15 @@ impl Installations {
             .descriptor(&key.0)
             .map_err(io::Error::other)?;
         if let Some(Place::Wsl(place)) = &key.1 {
-            if path.as_ref().is_some_and(|name| !name.contains('/')) {
-                return Ok(None);
-            }
-            return sidekicks_provider::wsl::inspect(
+            return inspect(
                 &self.spawner,
                 place,
                 descriptor,
                 path.as_deref(),
+                CommandCheck::Requested,
             )
-            .await;
+            .await?
+            .into_build();
         }
         let Some(build) = self.resolve_native(key, descriptor, path).await? else {
             return Ok(None);
@@ -149,21 +150,53 @@ impl Installations {
         self: &Arc<Self>,
         key: &Key,
     ) -> Result<Option<Installed>, HandlerError> {
-        let Some(Place::Wsl(place)) = &key.1 else {
-            return self.check(key, false).await;
-        };
         let _guard = self.check_lock(key).lock_owned().await;
-        let request = sidekicks_provider::wsl::Request::Inspect {
-            provider: key.0.clone(),
-            command: self.search.override_for(&key.0, key.1.as_ref()).await?,
-        };
-        let Some(result) = wsl::request_if_running(&self.spawner, place, &request)
+        self.check_running_locked(key, CommandCheck::RunningServer)
             .await
-            .map_err(|error| HandlerError::Internal(Box::new(error)))?
-        else {
-            return Ok(None);
+    }
+
+    // The command lock is held. A stopped place keeps its last reading. A check
+    // from the page can restore terminal settings through that live channel.
+    pub(super) async fn check_running_locked(
+        self: &Arc<Self>,
+        key: &Key,
+        check: CommandCheck<'_>,
+    ) -> Result<Option<Installed>, HandlerError> {
+        let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
+        let build = if let Some(Place::Wsl(place)) = &key.1 {
+            let descriptor = self.providers.descriptor(&key.0)?;
+            match inspect(&self.spawner, place, descriptor, path.as_deref(), check).await {
+                Ok(reading) => reading.into_build(),
+                Err(error) => {
+                    if !sidekicks_platforms::wsl::is_live(&self.spawner, place) {
+                        // A scheduler follows its original server only. A page
+                        // joining it may still check a running distribution.
+                        let inventory = self.discover().await;
+                        let running = lock(&self.distributions)
+                            .iter()
+                            .any(|row| &row.place == place && self.is_running(row));
+                        if let Err(failure) = inventory {
+                            // A stopped row keeps its dated reading. A running
+                            // row cannot present an old result as a fresh check.
+                            tracing::warn!(
+                                error = &failure as &(dyn std::error::Error + 'static),
+                                "could not confirm the distribution's state"
+                            );
+                        } else if matches!(check, CommandCheck::RunningServer) {
+                            return Ok(None);
+                        }
+                        if !running {
+                            return Ok(None);
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        } else {
+            self.inspect(key, path).await
         };
-        self.commit_check(key, Ok(result), false).await
+        let page = key.1.is_some() && matches!(check, CommandCheck::RunningDistribution);
+        self.commit_check(key, build, page).await
     }
 
     /// Stores an observation under the command lock and moves sessions if the build changed.
@@ -217,7 +250,10 @@ impl Installations {
             }
             Ok(None) => (ProviderInstallation::NotInstalled {}, None),
             Err(error) => {
-                tracing::warn!(%error,provider=%key.0,"the command check could not settle");
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    provider = %key.0, "the command check could not settle"
+                );
                 (ProviderInstallation::Indeterminate {}, None)
             }
         };
@@ -234,35 +270,20 @@ impl Installations {
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         let inputs = self.settings.read().await?.settings;
-        let path = sidekicks_provider::installation::command_override(
-            &inputs.provider_command_paths,
-            &key.0,
-            key.1.as_ref(),
-        )
-        .map(|path| path.as_str().to_owned());
-        self.arm_watch(key, path.clone(), target.cloned());
-        // A driver's settings refresh can launch a terminal service and wake a stopped guest.
+        self.arm_watch(key, command_path(key, &inputs), target.cloned());
         if installed.is_some() && (key.1.is_none() || refresh) {
-            let values = inputs
-                .provider_settings
-                .as_map()
-                .get(&key.0)
-                .cloned()
-                .unwrap_or_default();
-            if let Err(error) = self
-                .providers
-                .lookup(&key.0)?
-                .refresh_place_settings(key.1.clone(), path, values)
-                .await
-            {
-                tracing::warn!(%error,provider=%key.0,"the provider's place settings could not be read");
-            }
+            self.refresh_settings(key, &inputs).await?;
         }
         self.changes.send_replace(());
+        let first_read = installed.is_some()
+            && (previous_version.is_none() || self.providers.contract_version(&key.0)?.is_none());
         let change = previous_version
             .zip(installed.as_ref())
             .filter(|(old, new)| *old != new.version);
-        if key.1.is_none() && (refresh || change.is_some()) {
+        // A cold daemon can have only a stored installation and no live guest.
+        // Retry the capability read on its first usable check. The bounded
+        // refresher coalesces simultaneous requests and never opens a guest.
+        if first_read || change.is_some() || (refresh && (key.1.is_none() || installed.is_some())) {
             self.refresher.refresh_now().await;
         }
         if let Some((from_version, current)) = change {
@@ -281,6 +302,33 @@ impl Installations {
         Ok(installed)
     }
 
+    // A page joining an automatic check can request this after the reading has started.
+    pub(super) async fn refresh_settings(
+        &self,
+        key: &Key,
+        inputs: &MachineSettings,
+    ) -> Result<(), HandlerError> {
+        let values = inputs
+            .provider_settings
+            .as_map()
+            .get(&key.0)
+            .cloned()
+            .unwrap_or_default();
+        let path = command_path(key, inputs);
+        if let Err(error) = self
+            .providers
+            .lookup(&key.0)?
+            .refresh_place_settings(key.1.clone(), path, values)
+            .await
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                provider = %key.0, "the provider's place settings could not be read"
+            );
+        }
+        Ok(())
+    }
+
     /// Lists distributions only on demand. Streaming cached state never launches a guest.
     pub(in crate::ipc::handlers::driver) async fn refresh_running(
         self: &Arc<Self>,
@@ -288,36 +336,23 @@ impl Installations {
         self.discover().await?;
         let running = lock(&self.distributions)
             .iter()
-            .filter(|row| row.version == 2 && row.is_running)
+            .filter(|row| row.version == 2 && self.is_running(row))
             .map(|row| Some(Place::Wsl(row.place.clone())))
             .chain([None])
             .collect::<Vec<_>>();
-        for (id, _) in self.providers.drivers() {
-            for place in &running {
-                let key = (id.clone(), place.clone());
-                let Ok(guard) = self.check_lock(&key).try_lock_owned() else {
-                    continue;
-                };
-                lock(&self.checking).insert(key.clone());
-                let checks = Arc::clone(self);
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let run = async {
-                        let path = checks.search.override_for(&key.0, key.1.as_ref()).await?;
-                        let build = checks.inspect(&key, path).await;
-                        checks.commit_check(&key, build, key.1.is_some()).await
-                    };
-                    if let Some(Err(error)) = checks.stop.run_until_cancelled(run).await {
-                        tracing::warn!(?error, "a provider check failed");
-                    }
-                    lock(&checks.checking).remove(&key);
-                    checks.changes.send_replace(());
-                });
-            }
-        }
+        self.queue_checks(&running, super::refresh::CheckRequest::Page);
         self.changes.send_replace(());
         Ok(())
     }
+}
+
+fn command_path(key: &Key, inputs: &MachineSettings) -> Option<String> {
+    sidekicks_provider::installation::command_override(
+        &inputs.provider_command_paths,
+        &key.0,
+        key.1.as_ref(),
+    )
+    .map(|path| path.as_str().to_owned())
 }
 
 /// The installed build’s version, preserving unparsed versions.

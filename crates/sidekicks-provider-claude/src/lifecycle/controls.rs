@@ -3,15 +3,15 @@
 //! options, the mode, the commands the daemon answers, a review, and the command list a screen
 //! follows.
 
-use sidekicks_contracts::place::Place;
 use std::sync::Arc;
 
-use crate::compaction::bound::change_claude_compaction_bound;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::declaration::ProviderRow;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
+use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
@@ -34,6 +34,7 @@ use sidekicks_std::mutex_lock::lock;
 use super::{ClaudeDriver, internal};
 use crate::DESCRIPTOR;
 use crate::capabilities::{CLAUDE_DEFAULT_MODEL_POINTER, resolve_claude_model_catalog};
+use crate::compaction::bound::change_claude_compaction_bound;
 use crate::pricing::CLAUDE_CLASSIFIER_MODEL;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{
@@ -409,7 +410,7 @@ impl ClaudeDriver {
     /// cannot be made, the environment cannot be composed, or the read fails.
     pub(crate) async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, DriverError> {
         let _only_read = self.capability_read.lock().await;
-        let guest = self.sources.read_guest(None, None).await?;
+        let guest = self.sources.passive_guest(None).await?;
         let folder = sidekicks_provider::account::read_folder::ReadFolder::create(
             &self.sources.data_folder,
             guest.as_deref(),
@@ -436,9 +437,10 @@ impl ClaudeDriver {
     /// The app's picks or Claude Code's own merged values for `Output style` and `Advisor`.
     /// Choices and values are read together on the current account and held by folder and build.
     /// A missing account leaves the rows visible with the reason. Other account errors fail.
-    pub(crate) async fn read_rows(
+    pub(crate) async fn read_command_rows(
         &self,
         app_values: ProviderRowValues,
+        places: &[ProviderPlaceReading],
     ) -> Result<Vec<ProviderRow>, DriverError> {
         let place = async {
             let provider_account_id = read_current_account(
@@ -448,7 +450,7 @@ impl ClaudeDriver {
             .await?;
             let guest = self
                 .sources
-                .read_guest(None, Some(&provider_account_id))
+                .passive_guest(Some((places, &provider_account_id)))
                 .await?;
             Ok(ClaudeSessionFolderReadRequest {
                 spawn_environment: self
@@ -480,6 +482,9 @@ impl ClaudeDriver {
                 ) =>
             {
                 return Ok(compose_claude_rows(Err(refusal.message), &app_values));
+            }
+            Err(DriverError::Internal(error)) if error.is::<std::io::Error>() => {
+                return Ok(compose_claude_rows(Err(error.to_string()), &app_values));
             }
             Err(error) => return Err(error),
         };
