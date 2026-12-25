@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use jiff::Timestamp;
+use sidekicks_contracts::provider::account::label::plan_names_account;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId,
 };
@@ -142,9 +143,13 @@ pub(super) async fn observe_codex_limits(
     }
 }
 
-// The identity a read answers: the plan the limits reply named, else the one the account read
-// named, and the account read's email.
-fn name_account(plan: Option<String>, account: CodexAccountReading) -> ObservedAccountIdentity {
+/// Keeps the account's email and plan when they fit the identity fields.
+/// Prefer the first named plan, limits first. An explicit unknown still
+/// replaces a stale plan when neither read can name a better one.
+pub(super) fn name_account(
+    plan: Option<String>,
+    account: CodexAccountReading,
+) -> ObservedAccountIdentity {
     let (email, account_plan) = match account {
         CodexAccountReading::SignedIn { email, plan, .. } => (email, plan),
         CodexAccountReading::SignedOut | CodexAccountReading::Unreadable => (None, None),
@@ -152,8 +157,10 @@ fn name_account(plan: Option<String>, account: CodexAccountReading) -> ObservedA
     ObservedAccountIdentity {
         email: email.and_then(|email| FreeFormText::new(email).ok()),
         plan: plan
-            .or(account_plan)
-            .and_then(|plan| FreeFormText::new(plan).ok()),
+            .into_iter()
+            .chain(account_plan)
+            .filter_map(|plan| FreeFormText::new(plan).ok())
+            .min_by_key(|plan| !plan_names_account(plan.as_str())),
         ..ObservedAccountIdentity::default()
     }
 }

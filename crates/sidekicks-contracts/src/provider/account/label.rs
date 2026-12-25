@@ -43,11 +43,16 @@ pub fn account_label(
     (!identity.is_empty()).then(|| identity.join(" · "))
 }
 
+/// Whether a reported plan can name an account when no email is available.
+pub fn plan_names_account(plan: &str) -> bool {
+    plan != UNKNOWN_PLAN
+}
+
 /// The plan in its provider's own word from `plan_words`; a plan the list names no word for reads
 /// as its own words in sentence case (`edu_max` as `Edu max`), so a plan a provider adds is still
 /// drawn.
 fn plan_word(plan_words: &[ProviderPlanWord], plan: &str) -> Option<String> {
-    if plan == UNKNOWN_PLAN {
+    if !plan_names_account(plan) {
         return None;
     }
     if let Some(named) = plan_words.iter().find(|named| named.plan.as_str() == plan) {

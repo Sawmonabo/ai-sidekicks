@@ -42,7 +42,7 @@ pub(super) async fn read_codex_token_status(
             }
             .await;
             held.release().await;
-            Ok(read?.map(|(mode, _is_named)| mode))
+            Ok(read?.map(|(mode, _identity)| mode))
         },
     )
     .await

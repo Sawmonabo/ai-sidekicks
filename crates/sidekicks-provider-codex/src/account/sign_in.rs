@@ -14,6 +14,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::account::label::plan_names_account;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
 };
@@ -27,8 +28,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::{
-    ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
-    read_sign_in_address,
+    ObservedAccountIdentity, ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput,
+    ProviderSignInObservation, read_sign_in_address,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
@@ -37,6 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
+use crate::account::limits::name_account;
 use crate::account::login::CodexLoginAccountParams;
 use crate::account::{CodexAccountLegs, account_service_home};
 use crate::app_server_protocol::{
@@ -235,16 +237,17 @@ pub(super) fn observe_codex_sign_in(
         .unwrap_or_else(|| Err(CodexAccountSignInError::NoFinishedSignIn.into()))
 }
 
-/// How the service on `connection` signs in, through `account/read`: its mode, with whether Codex
-/// names who signed in, by its email or, with none, its plan, or `None` signed out. Fails as the
-/// request does, and where the reply cannot be read, which says nothing of the sign-in.
+/// Reads the sign-in mode and any usable email or plan on this connection.
+/// A signed-out account yields `None`. An unreadable reply or failed
+/// request leaves the sign-in unknown and returns an error.
 pub(super) async fn read_signed_in_mode(
     connection: &CodexAppServerConnection,
-) -> Result<Option<(ProviderAuthMode, bool)>, DriverError> {
-    match read_codex_account(connection, CODEX_ACCOUNT_READ_TIMEOUT).await? {
-        CodexAccountReading::SignedIn { kind, email, plan } => Ok(Some((
-            read_codex_auth_mode(&kind),
-            email.is_some() || plan.is_some(),
+) -> Result<Option<(ProviderAuthMode, ObservedAccountIdentity)>, DriverError> {
+    let account = read_codex_account(connection, CODEX_ACCOUNT_READ_TIMEOUT).await?;
+    match &account {
+        CodexAccountReading::SignedIn { kind, .. } => Ok(Some((
+            read_codex_auth_mode(kind),
+            name_account(None, account),
         ))),
         CodexAccountReading::SignedOut => Ok(None),
         CodexAccountReading::Unreadable => Err(CodexAccountSignInError::StatusUnreadable.into()),
@@ -449,11 +452,17 @@ impl From<CodexAccountSignInError> for DriverError {
 async fn read_signed_in_account(
     connection: &CodexAppServerConnection,
 ) -> Result<ProviderSignInObservation, DriverError> {
-    let (mode, is_named) = match read_signed_in_mode(connection).await? {
-        Some((mode, is_named)) => (Some(mode), is_named),
-        None => (None, false),
+    let Some((mode, identity)) = read_signed_in_mode(connection).await? else {
+        return Ok(ProviderSignInObservation::read_now(None, false));
     };
-    Ok(ProviderSignInObservation::read_now(mode, is_named))
+    let is_named = identity.email.is_some()
+        || identity
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan_names_account(plan.as_str()));
+    let mut observation = ProviderSignInObservation::read_now(Some(mode), is_named);
+    observation.identity = identity;
+    Ok(observation)
 }
 
 // Sends the start on `arm` and reads its reply into the login's id and what it shows; a reply
