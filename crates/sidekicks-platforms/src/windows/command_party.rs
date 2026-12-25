@@ -469,9 +469,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::pin_process_for_inspection;
     use crate::windows::pinned_process::open_process;
-    use crate::windows::process_start::read_process_arguments;
+    use crate::{pin_process_for_inspection, read_process_arguments};
 
     const PIPE_VARIABLE: &str = "SIDEKICKS_TEST_COMMAND_PARTY_PIPE";
     const EXIT_PIPE_VARIABLE: &str = "SIDEKICKS_TEST_COMMAND_PARTY_EXIT_PIPE";

@@ -19,8 +19,7 @@ use windows_sys::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 use crate::path::rules::windows::command_line::COMMAND_LINE_UNITS;
-use crate::process_start::ProcessStart;
-use crate::windows::pinned_process::PinnedProcess;
+use crate::{PinnedProcess, ProcessStart};
 
 pub(crate) mod attributes;
 pub(crate) mod environment;

@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use interprocess::local_socket::tokio::Stream;
 
-use crate::caller_process::{PARENT_READ_ATTEMPTS, ParentProcess};
-use crate::linux::pinned_process::{PinnedProcess, descriptor_process_id, open_process_descriptor};
+use crate::PinnedProcess;
+use crate::linux::pinned_process::descriptor_process_id;
 use crate::linux::read_process_stat_fields;
 
 // The stat file's field holding the parent's id.
@@ -56,40 +56,6 @@ pub fn read_peer_process(stream: &Stream) -> io::Result<Option<PinnedProcess>> {
     }))
 }
 
-/// `process`'s parent, pinned: its id is read, the parent's descriptor opened, then the
-/// process's parent read again, and only an unchanged id is taken, since a parent's exit moves its
-/// children to another parent before its id can be reused. Fails with the system's error, and with
-/// `Other` when the parent kept changing.
-pub fn read_parent_process(process: &PinnedProcess) -> io::Result<ParentProcess> {
-    for _ in 0..PARENT_READ_ATTEMPTS {
-        let Some(parent_id) = read_parent_id(process)? else {
-            return Ok(ParentProcess::Ended);
-        };
-        if parent_id == 0 {
-            return Ok(ParentProcess::Root);
-        }
-        let parent = match open_process_descriptor(parent_id) {
-            Ok(parent) => parent,
-            // The parent ended between the reads; the process has a new one.
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
-            Err(error) => return Err(error),
-        };
-        match read_parent_id(process)? {
-            None => return Ok(ParentProcess::Ended),
-            Some(again) if again == parent_id => {
-                return Ok(ParentProcess::Pinned(PinnedProcess {
-                    id: parent_id,
-                    descriptor: Arc::new(parent),
-                }));
-            }
-            Some(_) => {}
-        }
-    }
-    Err(io::Error::other(
-        "the process's parent kept changing while it was read",
-    ))
-}
-
 /// The path of the program `process` runs, read from its `exe` link, every link resolved and a
 /// program whose file was since removed or replaced marked ` (deleted)`, taken only once its
 /// descriptor still names a live process after it; `None` once `process` has ended. Fails with the
@@ -101,7 +67,7 @@ pub fn read_program_path(process: &PinnedProcess) -> io::Result<Option<PathBuf>>
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if descriptor_process_id(process.descriptor.as_raw_fd())?.is_none() {
+    if !process.holds_id()? {
         return Ok(None);
     }
     Ok(Some(path))
@@ -109,11 +75,11 @@ pub fn read_program_path(process: &PinnedProcess) -> io::Result<Option<PathBuf>>
 
 /// `process`'s parent's id from its stat file, `None` once it has been reaped. The read names
 /// `process` only if its descriptor still names a live process after it, so that is checked.
-fn read_parent_id(process: &PinnedProcess) -> io::Result<Option<u32>> {
+pub(crate) fn read_parent_id(process: &PinnedProcess) -> io::Result<Option<u32>> {
     let Some([parent]) = read_process_stat_fields(process.id, [PARENT_FIELD])? else {
         return Ok(None);
     };
-    if descriptor_process_id(process.descriptor.as_raw_fd())?.is_none() {
+    if !process.holds_id()? {
         return Ok(None);
     }
     parent
@@ -124,20 +90,20 @@ fn read_parent_id(process: &PinnedProcess) -> io::Result<Option<u32>> {
 
 #[cfg(test)]
 mod tests {
-    use interprocess::local_socket::tokio::Stream;
-    use interprocess::os::unix::uds_local_socket::tokio::Stream as UnixSocketStream;
     use std::fs::{self, File};
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::process::{Command, Stdio};
-
-    use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{read_parent_process, read_peer_process};
-    use crate::caller_process::ParentProcess;
-    use crate::linux::pinned_process::{PinnedProcess, open_process_descriptor};
+    use interprocess::local_socket::tokio::Stream;
+    use interprocess::os::unix::uds_local_socket::tokio::Stream as UnixSocketStream;
+
+    use super::read_peer_process;
     use crate::test_program::{harness_test_name, this_test_arguments};
-    use crate::{open_file_identity, read_verified_helper_arguments};
+    use crate::{
+        ParentProcess, PinnedProcess, open_file_identity, pin_child_process, read_parent_process,
+        read_verified_helper_arguments,
+    };
 
     #[test]
     #[ignore = "run only as the child whose executable is checked"]
@@ -200,12 +166,7 @@ mod tests {
             line.expect("the child's output reads")
                 .ends_with("ready for the executable check")
         }));
-        let pinned = PinnedProcess {
-            id: child.id(),
-            descriptor: Arc::new(
-                open_process_descriptor(child.id()).expect("the child's descriptor opens"),
-            ),
-        };
+        let pinned = pin_child_process(child.id()).expect("the child's descriptor opens");
         fs::remove_file(&helper_program).expect("the running image's alias is unlinked");
         fs::write(&helper_program, b"replacement").expect("the alias now names another file");
         let inspected = read_verified_helper_arguments(&pinned, &[image]);

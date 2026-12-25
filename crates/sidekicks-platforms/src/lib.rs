@@ -129,11 +129,7 @@ mod pipe_reader;
 #[cfg(unix)]
 mod posix;
 mod powershell_literal;
-mod process_claim;
-mod process_containment;
-mod process_identity;
-mod process_start;
-mod process_tree;
+mod process;
 mod program_install_folders;
 mod program_link;
 mod program_start;
@@ -244,8 +240,7 @@ pub use linux::address_opening::open_address;
 // The daemon's own socket on macOS and Linux is AF_UNIX too, so one peer read serves both.
 #[cfg(target_os = "linux")]
 pub use linux::caller_process::{
-    read_parent_process, read_peer_process, read_peer_process as unix_domain_peer_process,
-    read_program_path,
+    read_peer_process, read_peer_process as unix_domain_peer_process, read_program_path,
 };
 #[cfg(target_os = "linux")]
 pub use linux::descriptor_path::read_descriptor_path;
@@ -261,8 +256,6 @@ pub use linux::memory::{
 };
 #[cfg(target_os = "linux")]
 pub use linux::mount_info::find_process_mount;
-#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-pub use linux::pinned_process::this_process;
 #[cfg(target_os = "linux")]
 pub use linux::pinned_process::{PinnedProcess, pin_child_process, pin_running_process};
 #[cfg(target_os = "linux")]
@@ -272,7 +265,7 @@ pub use linux::power_source::PowerSourceWatch;
 #[cfg(target_os = "linux")]
 pub use linux::process_start::read_process_start;
 #[cfg(target_os = "linux")]
-pub use linux::processes::list_user_process_ids;
+pub use linux::processes::{list_user_process_ids, read_process_working_folder};
 #[cfg(target_os = "linux")]
 pub use linux::read_command_argument_limit;
 #[cfg(target_os = "linux")]
@@ -301,8 +294,8 @@ pub use macos::SHELL_FOLDER_PROBES;
 pub use macos::address_opening::open_address;
 #[cfg(target_os = "macos")]
 pub use macos::caller_process::{
-    read_parent_process, read_peer_process, read_peer_process as unix_domain_peer_process,
-    read_program_path, read_responsible_process,
+    read_peer_process, read_peer_process as unix_domain_peer_process, read_program_path,
+    read_responsible_process,
 };
 #[cfg(target_os = "macos")]
 pub use macos::code_signature::DesktopClientRequirement;
@@ -320,8 +313,6 @@ pub use macos::memory::process_footprint;
 pub use macos::memory::{
     available_memory, read_process_peak_bytes, turn_off_transparent_huge_pages,
 };
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
-pub use macos::pinned_process::this_process;
 #[cfg(target_os = "macos")]
 pub use macos::pinned_process::{PinnedProcess, pin_child_process, pin_running_process};
 #[cfg(target_os = "macos")]
@@ -450,6 +441,12 @@ pub use posix::private_folder::{
 };
 #[cfg(unix)]
 pub use posix::process::exit::wait_for_exit;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use posix::process::inspection::this_process;
+#[cfg(unix)]
+pub use posix::process::inspection::{
+    pin_process_for_inspection, read_parent_process, read_process_arguments,
+};
 #[cfg(unix)]
 pub use posix::real_path::real_path;
 #[cfg(unix)]
@@ -488,10 +485,6 @@ pub use relayed_terminal::{
     RelayedTerminalStop, TerminalWrapperRestart,
 };
 // The daemon's own socket on macOS and Linux is AF_UNIX too, so one dial serves both.
-#[cfg(target_os = "linux")]
-pub use linux::processes::read_process_working_folder;
-#[cfg(unix)]
-pub use posix::process::inspection::{pin_process_for_inspection, read_process_arguments};
 #[cfg(unix)]
 pub use posix::socket::connection::{
     UnixDomainStream, connect_unix_domain_socket, connect_unix_domain_socket as connect_socket,
@@ -538,16 +531,16 @@ pub use posix::volume_folder::is_owned_by_user;
 #[cfg(unix)]
 pub use posix::xdg_data_folders::XDG_DEFAULT_DATA_FOLDERS;
 pub use powershell_literal::quote_powershell_literal;
-pub use process_claim::ProcessClaim;
+pub use process::claim::ProcessClaim;
 #[cfg(any(test, feature = "test-support"))]
-pub use process_containment::CAN_TAKE_IN_ORPHANS;
-pub use process_containment::{
+pub use process::containment::CAN_TAKE_IN_ORPHANS;
+pub use process::containment::{
     ShellContainment, TakenInOrphans, contain_daemon_descendants, end_leftover_shell_containments,
     reap_taken_in_orphans_except, stable_working_folder, take_in_orphans,
 };
-pub use process_identity::{pin_identified_process, process_identity};
-pub use process_start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
-pub use process_tree::{end_processes, process_table, tree_under};
+pub use process::identity::{pin_identified_process, process_identity};
+pub use process::start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};
+pub use process::tree::{end_processes, process_table, tree_under};
 pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};
@@ -603,8 +596,6 @@ pub use system_folder::{
 };
 #[cfg(windows)]
 pub use windows::listening_sockets::read_listening_sockets;
-#[cfg(windows)]
-pub use windows::processes::read_process_working_folder;
 // The hour cycle an `HourField` names.
 #[cfg(not(target_os = "linux"))]
 pub use desktop_banners::DesktopBanners;
@@ -754,7 +745,7 @@ pub use windows::private_folder::{
 #[cfg(target_os = "windows")]
 pub use windows::process_start::{read_process_arguments, read_process_start};
 #[cfg(target_os = "windows")]
-pub use windows::processes::list_user_process_ids;
+pub use windows::processes::{list_user_process_ids, read_process_working_folder};
 #[cfg(target_os = "windows")]
 pub use windows::real_path::real_path;
 #[cfg(target_os = "windows")]

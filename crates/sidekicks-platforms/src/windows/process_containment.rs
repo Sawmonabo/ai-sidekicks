@@ -31,7 +31,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 
-use crate::process_tree::tree_order;
+use crate::process::tree::tree_order;
 use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{is_process_in_job, open_process};
 use crate::windows::process_user::UserOnlyDescriptor;

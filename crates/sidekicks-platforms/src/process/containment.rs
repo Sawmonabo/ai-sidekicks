@@ -26,10 +26,10 @@ pub const CAN_TAKE_IN_ORPHANS: bool = cfg!(target_os = "linux");
 pub struct ShellContainment {
     /// The shell's cgroup; `None` where none could be made.
     #[cfg(target_os = "linux")]
-    _cgroup: Option<crate::linux::process_containment::ShellCgroup>,
+    _cgroup: Option<system::ShellCgroup>,
     /// The shell's job; `None` where none could be made.
     #[cfg(target_os = "windows")]
-    _job: Option<crate::windows::process_containment::ShellJob>,
+    _job: Option<system::ShellJob>,
 }
 
 /// The orphans the daemon takes in, which [`contain_daemon_descendants`] answers so the start

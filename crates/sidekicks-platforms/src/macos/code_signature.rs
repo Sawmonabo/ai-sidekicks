@@ -265,8 +265,7 @@ mod tests {
 
     use super::DesktopClientRequirement;
     use crate::code_signature::{CodeSignatureError, SignatureCheck};
-    use crate::macos::caller_process::read_peer_process;
-    use crate::macos::pinned_process::pin_running_process;
+    use crate::{pin_running_process, read_peer_process};
 
     /// The requirement `nc` meets as the helper and `sleep` as the app: two programs the system
     /// signs.

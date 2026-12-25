@@ -13,15 +13,13 @@ use std::ffi::{CString, OsStr, OsString, c_char, c_int};
 use std::io;
 use std::sync::OnceLock;
 
-use crate::ResponsibleProcess;
 use crate::c_string_array::null_terminated_pointers;
-use crate::macos::caller_process::{read_program_path, read_responsible_process};
 use crate::macos::loaded_images::look_up_symbol;
-use crate::macos::pinned_process::pin_running_process;
 use crate::own_root::OwnRootError;
 use crate::posix::c_string::c_string;
 use crate::posix::process::id::system_process_id;
 use crate::posix::spawn::{SpawnAttributes, check_spawn_status, environment_entry};
+use crate::{ResponsibleProcess, pin_running_process, read_program_path, read_responsible_process};
 
 /// The environment variable a program re-run as its own responsible process starts with, holding
 /// the id of the process that set it, which the re-run keeps, so the re-run never repeats; removed
@@ -461,11 +459,9 @@ mod tests {
         OwnRootStep, StartResponsibility, own_root_step, read_own_root_step, read_responsible_id,
         rerun_test_as_own_root, spawn_own_root_child,
     };
-    use crate::ResponsibleProcess;
-    use crate::macos::caller_process::read_responsible_process;
-    use crate::macos::pinned_process::pin_running_process;
     use crate::posix::spawn::end_spawned_child;
     use crate::test_program::this_test_program;
+    use crate::{ResponsibleProcess, pin_running_process, read_responsible_process};
 
     /// What the stand-in started under an own-root instance of this program prints once it found
     /// it stays under that instance.

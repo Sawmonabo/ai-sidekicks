@@ -8,14 +8,7 @@ use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::BoundedText;
 
-use crate::PinnedProcess;
-
-#[cfg(target_os = "linux")]
-use crate::linux::pinned_process::pin_running_process;
-#[cfg(target_os = "macos")]
-use crate::macos::pinned_process::pin_running_process;
-#[cfg(target_os = "windows")]
-use crate::windows::pinned_process::pin_running_process;
+use crate::{PinnedProcess, pin_running_process};
 
 /// The identity of process `pid`: pinned first, then its boot and its start read, which on macOS
 /// is its start instant in microseconds, on Linux its start in clock ticks since boot and on

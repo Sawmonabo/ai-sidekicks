@@ -80,10 +80,7 @@ fn pin_descendant(
     id: u32,
     known: &mut HashMap<u32, PinnedProcess>,
 ) -> io::Result<Option<(PinnedProcess, u32)>> {
-    let Some(process) = pin_running_process(id)? else {
-        return Ok(None);
-    };
-    let ParentProcess::Pinned(parent) = read_parent_process(&process)? else {
+    let Some((process, parent)) = pin_with_parent(id)? else {
         return Ok(None);
     };
     let Some(expected) = known.get(&parent.id()) else {
@@ -95,6 +92,18 @@ fn pin_descendant(
     }
     known.insert(id, process.clone());
     Ok(Some((process, parent.id())))
+}
+
+/// Pins a candidate and reads its parent through the pin. Returns `None` if either is gone or
+/// there is no parent, and propagates failures from either read.
+pub(crate) fn pin_with_parent(id: u32) -> io::Result<Option<(PinnedProcess, PinnedProcess)>> {
+    let Some(process) = pin_running_process(id)? else {
+        return Ok(None);
+    };
+    let ParentProcess::Pinned(parent) = read_parent_process(&process)? else {
+        return Ok(None);
+    };
+    Ok(Some((process, parent)))
 }
 
 /// Ends candidates in order under one wait bound, reporting the first error after trying all.

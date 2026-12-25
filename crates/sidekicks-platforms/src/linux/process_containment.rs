@@ -12,29 +12,34 @@
 //! what a crash leaves. A shell's cgroup
 //! is ended through `cgroup.kill`, which kills every process in it, one that forks meanwhile
 //! included, or on a kernel before 5.14, which has no such file, by killing each process it lists
-//! until none is left; it is removed whatever the kill did. The start's sweep uses the instance's
-//! name prefix to remove its leftover shell cgroups, killing what still runs in one.
+//! until none is left. The start's sweep accepts only shell names this instance generates.
 
-use std::ffi::{CStr, CString};
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat};
 use nix::sys::prctl::{set_child_subreaper, set_dumpable};
-use nix::sys::signal::Signal;
+use nix::sys::stat::Mode;
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use sha2::{Digest as _, Sha256};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::linux::mount_info::{MOUNT_INFO_PATH, MountEntry, mount_entries};
-use crate::linux::pinned_process::{PinnedProcess, pin_running_process};
 use crate::linux::{is_children_listed, read_thread_children};
-use crate::{DaemonInstance, Spawner};
+use crate::posix::process::id::system_process_id;
+use crate::regular_file_open::check_stays_beneath;
+use crate::{
+    DaemonInstance, PinnedProcess, Spawner, entry_identity, open_file_identity, pin_running_process,
+};
 
 // The cgroups this process runs in, one line per hierarchy.
 const OWN_CGROUP_PATH: &str = "/proc/self/cgroup";
@@ -76,6 +81,8 @@ struct ShellCgroups {
 /// blocking pool, when dropped inside the runtime, and in place otherwise.
 pub(crate) struct ShellCgroup {
     folder: PathBuf,
+    // The name can belong to another shell by the time the blocking pool runs the cleanup.
+    directory: Arc<File>,
 }
 
 /// Makes this process a child subreaper, so an orphan below it becomes its child rather than
@@ -151,9 +158,9 @@ pub(crate) fn list_taken_in_orphans() -> io::Result<Vec<u32>> {
     Ok(read_thread_children(own_id, own_id)?.unwrap_or_default())
 }
 
-/// Makes a cgroup named for this instance and `pid` in the delegated cgroup and moves the shell
-/// into it; `None` where the daemon took no cgroup. A cgroup of that name a crash left is ended
-/// first. Fails with the system's error; a cgroup made but not joined is removed.
+/// Moves the shell into a fresh cgroup for this instance and `pid`, ending any leftover first,
+/// or returns `None` without delegation. On failure, tries to remove a group opened but not
+/// joined and returns the system's error.
 pub(crate) fn contain_shell(pid: u32) -> io::Result<Option<ShellCgroup>> {
     let Some(cgroups) = SHELL_CGROUPS.get() else {
         return Ok(None);
@@ -192,14 +199,25 @@ impl ShellCgroups {
     fn shell_path(&self, pid: u32) -> PathBuf {
         self.parent.join(format!("{}{pid}", self.name_prefix))
     }
+
+    // Round-trip the name to reject signs, padding and any suffix the daemon never writes.
+    fn owns_shell_folder(&self, path: &Path) -> bool {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix(self.name_prefix.as_str()))
+            .and_then(|suffix| suffix.parse::<u32>().ok())
+            .is_some_and(|pid| system_process_id(pid).is_ok() && self.shell_path(pid) == path)
+    }
 }
 
 impl Drop for ShellCgroup {
     fn drop(&mut self) {
         let folder = std::mem::take(&mut self.folder);
+        let directory = Arc::clone(&self.directory);
+        let end = move || end_open_cgroup(&folder, &directory);
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || end_cgroup(&folder))),
-            Err(_outside_runtime) => end_cgroup(&folder),
+            Ok(runtime) => drop(runtime.spawn_blocking(end)),
+            Err(_outside_runtime) => end(),
         }
     }
 }
@@ -292,7 +310,7 @@ fn take_delegated_cgroup(
     {
         return Err(error);
     }
-    fs::write(leaf.join(PROCESSES_FILE), daemon_pid.to_string())?;
+    join_cgroup(&open_cgroup(&leaf)?, daemon_pid)?;
     Ok(Some(own))
 }
 
@@ -301,7 +319,7 @@ pub(super) fn unified_mount(mount_info: &str) -> Option<MountEntry<'_>> {
     mount_entries(mount_info).find(|entry| entry.file_system_type == UNIFIED_FILE_SYSTEM)
 }
 
-/// Resolves the unified cgroup in a process's cgroup file, excluding the mount root.
+/// Resolves the unified cgroup in a process's cgroup file, strictly beneath the mount root.
 pub(super) fn own_cgroup_folder(mount: &MountEntry<'_>, own_cgroup: &str) -> Option<PathBuf> {
     let own = Path::new(
         own_cgroup
@@ -309,6 +327,7 @@ pub(super) fn own_cgroup_folder(mount: &MountEntry<'_>, own_cgroup: &str) -> Opt
             .find_map(|line| line.strip_prefix(UNIFIED_CGROUP_PREFIX))?,
     );
     let relative = own.strip_prefix(&mount.root).ok()?;
+    check_stays_beneath(relative).ok()?;
     (!relative.as_os_str().is_empty()).then(|| mount.mount_point.join(relative))
 }
 
@@ -333,8 +352,29 @@ fn is_delegated(folder: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+// Keep the same directory open across the control file reads and writes. Neither the group nor
+// any of its controls may redirect the operation to another group.
+fn open_cgroup(folder: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(folder)
+}
+
+fn open_control(directory: &File, name: &str, access: OFlag) -> io::Result<File> {
+    let flags = access | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+    let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    Ok(File::from(openat(directory, name, flags, mode)?))
+}
+
+fn join_cgroup(directory: &File, pid: u32) -> io::Result<()> {
+    let access = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC;
+    open_control(directory, PROCESSES_FILE, access)?.write_all(pid.to_string().as_bytes())
+}
+
 // Makes the shell's cgroup, ending one a crash left first, and moves process `pid` into it.
 fn move_into_shell_cgroup(folder: PathBuf, pid: u32) -> io::Result<ShellCgroup> {
+    system_process_id(pid)?;
     if let Err(error) = fs::create_dir(&folder) {
         if error.kind() != io::ErrorKind::AlreadyExists {
             return Err(error);
@@ -342,20 +382,18 @@ fn move_into_shell_cgroup(folder: PathBuf, pid: u32) -> io::Result<ShellCgroup> 
         end_cgroup(&folder);
         fs::create_dir(&folder)?;
     }
-    if let Err(error) = fs::write(folder.join(PROCESSES_FILE), pid.to_string()) {
-        if let Err(removal) = fs::remove_dir(&folder) {
-            tracing::warn!(
-                folder = %folder.display(),
-                error = &removal as &(dyn std::error::Error + 'static),
-                "a shell's cgroup it could not join was not removed"
-            );
-        }
+    let directory = open_cgroup(&folder)?;
+    if let Err(error) = join_cgroup(&directory, pid) {
+        remove_cgroup(&folder, &directory);
         return Err(error);
     }
-    Ok(ShellCgroup { folder })
+    Ok(ShellCgroup {
+        folder,
+        directory: Arc::new(directory),
+    })
 }
 
-// Ends every cgroup matching the instance's shell prefix; a failure is logged.
+// Ends this instance's leftover shell cgroups. A failure is logged.
 fn end_leftover_shell_cgroups_in(cgroups: &ShellCgroups) {
     let parent = &cgroups.parent;
     let entries = match fs::read_dir(parent) {
@@ -371,16 +409,12 @@ fn end_leftover_shell_cgroups_in(cgroups: &ShellCgroups) {
     };
     for entry in entries {
         match entry {
-            Ok(entry)
-                if entry
-                    .file_name()
-                    .as_bytes()
-                    .starts_with(cgroups.name_prefix.as_bytes())
-                    && entry.file_type().is_ok_and(|file_type| file_type.is_dir()) =>
-            {
-                end_cgroup(&entry.path());
+            Ok(entry) => {
+                let folder = entry.path();
+                if cgroups.owns_shell_folder(&folder) {
+                    end_cgroup(&folder);
+                }
             }
-            Ok(_other) => {}
             Err(error) => tracing::warn!(
                 cgroup = %parent.display(),
                 error = &error as &(dyn std::error::Error + 'static),
@@ -390,18 +424,39 @@ fn end_leftover_shell_cgroups_in(cgroups: &ShellCgroups) {
     }
 }
 
-// Kills every process left in the shell's cgroup at `folder`, waits up to five seconds for them to
-// be gone, and removes it whatever the kill did. Blocking; a failure is logged, since the shell's
-// own end has already run.
+// A previous run left no open descriptor, so pin its group before touching any controls.
 fn end_cgroup(folder: &Path) {
-    if let Err(error) = kill_cgroup(folder) {
+    match open_cgroup(folder) {
+        Ok(directory) => end_open_cgroup(folder, &directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            folder = %folder.display(),
+            error = &error as &(dyn std::error::Error + 'static),
+            "a shell's cgroup could not be opened"
+        ),
+    }
+}
+
+// Kills every process left in the shell's cgroup and tries to remove it even if the kill failed.
+fn end_open_cgroup(folder: &Path, directory: &File) {
+    if let Err(error) = kill_cgroup(directory) {
         tracing::warn!(
             folder = %folder.display(),
             error = &error as &(dyn std::error::Error + 'static),
             "a shell's cgroup was not emptied"
         );
     }
-    if let Err(error) = fs::remove_dir(folder)
+    remove_cgroup(folder, directory);
+}
+
+fn remove_cgroup(folder: &Path, directory: &File) {
+    let remove = || -> io::Result<()> {
+        if entry_identity(folder)?.identity == open_file_identity(directory)? {
+            fs::remove_dir(folder)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = remove()
         && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(
@@ -412,84 +467,104 @@ fn end_cgroup(folder: &Path) {
     }
 }
 
-// Kills every process in the cgroup at `folder` and waits until none is left: through its kill
+// Kills every process in the open cgroup and waits until none is left: through its kill
 // switch where the kernel has one, else each listed process in turn. Fails with `TimedOut` past
 // the bound, else with the system's error.
-fn kill_cgroup(folder: &Path) -> io::Result<()> {
+fn kill_cgroup(directory: &File) -> io::Result<()> {
     let give_up_at = Instant::now() + CGROUP_END_BOUND;
-    match fs::OpenOptions::new()
-        .write(true)
-        .open(folder.join(KILL_FILE))
-    {
+    match open_control(directory, KILL_FILE, OFlag::O_WRONLY) {
         Ok(mut kill) => {
             kill.write_all(b"1")?;
-            wait_until_empty(folder, give_up_at)
+            wait_until_empty(directory, give_up_at)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            kill_each_member(folder, give_up_at)
+            kill_each_member(directory, give_up_at)
         }
         Err(error) => Err(error),
     }
 }
 
-// Kills each process the cgroup at `folder` lists until it lists none still running: each pinned,
-// then killed through its pin only while the cgroup still lists it after the pin, so a process
-// given a listed id once its holder ended is never signaled; a process forked meanwhile is listed
-// in the next round. Fails with `TimedOut` past `give_up_at`, else with the system's error.
-fn kill_each_member(folder: &Path, give_up_at: Instant) -> io::Result<()> {
-    loop {
-        let mut pinned: Vec<PinnedProcess> = Vec::new();
-        for id in read_member_ids(folder)? {
-            if let Some(member) = pin_running_process(id)?
-                && !member.wait_for_exit(Duration::ZERO)?
-            {
-                pinned.push(member);
+// Kill through a pin only after confirming membership again. Each new listing also starts the
+// next pass, even when every member of the previous listing disappeared before the kill.
+fn kill_each_member(directory: &File, give_up_at: Instant) -> io::Result<()> {
+    let mut listed = read_member_ids(directory, give_up_at)?;
+    while !listed.is_empty() {
+        let mut pinned = Vec::with_capacity(listed.len());
+        for id in listed {
+            time_left(give_up_at)?;
+            if let Some(member) = pin_running_process(id)? {
+                let exited = member.wait_for_exit(Duration::ZERO)?;
+                pinned.push((member, exited));
             }
         }
-        let listed = read_member_ids(folder)?;
+        listed = read_member_ids(directory, give_up_at)?;
         let mut killed = Vec::with_capacity(pinned.len());
-        for member in pinned {
-            if listed.contains(&member.id())
-                && member.send_through_descriptor(Signal::SIGKILL, 0)?
-            {
+        for (member, exited) in pinned {
+            time_left(give_up_at)?;
+            if !listed.contains(&member.id()) {
+                continue;
+            }
+            if exited {
+                // Ignore an exited process only if it still held its id through the new listing.
+                if member.holds_id()? {
+                    listed.remove(&member.id());
+                }
+            } else if member.kill()? {
                 killed.push(member);
             }
         }
-        if killed.is_empty() {
-            return Ok(());
-        }
-        for member in &killed {
-            if !member.wait_for_exit(give_up_at.saturating_duration_since(Instant::now()))? {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "a process in a shell's cgroup outlived its kill",
-                ));
+        for member in killed {
+            if !member.wait_for_exit(time_left(give_up_at)?)? {
+                return Err(cgroup_timeout());
             }
         }
     }
+    Ok(())
 }
 
-// The ids the cgroup at `folder` lists; none once the cgroup is gone.
-fn read_member_ids(folder: &Path) -> io::Result<Vec<u32>> {
-    match fs::read_to_string(folder.join(PROCESSES_FILE)) {
-        Ok(listed) => listed
-            .lines()
-            .map(|line| {
-                line.trim()
-                    .parse()
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-            })
-            .collect(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
+// A membership change can repeat an id or extend a listing during the read.
+fn read_member_ids(directory: &File, give_up_at: Instant) -> io::Result<HashSet<u32>> {
+    time_left(give_up_at)?;
+    let file = match open_control(directory, PROCESSES_FILE, OFlag::O_RDONLY) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ids = HashSet::new();
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        time_left(give_up_at)?;
+        let id = line
+            .trim()
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        ids.insert(id);
+        line.clear();
     }
+    Ok(ids)
+}
+
+fn time_left(give_up_at: Instant) -> io::Result<Duration> {
+    let remaining = give_up_at.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(cgroup_timeout());
+    }
+    Ok(remaining)
+}
+
+fn cgroup_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the shell's cgroup did not empty in time",
+    )
 }
 
 // Waits until the cgroup's events file reads `populated 0`; the kernel marks the open file with a
 // priority event at each change after its last read, so the wait spins on nothing. Fails with
 // `TimedOut` past `give_up_at`.
-fn wait_until_empty(folder: &Path, give_up_at: Instant) -> io::Result<()> {
-    let mut events = File::open(folder.join(EVENTS_FILE))?;
+fn wait_until_empty(directory: &File, give_up_at: Instant) -> io::Result<()> {
+    let mut events = open_control(directory, EVENTS_FILE, OFlag::O_RDONLY)?;
     loop {
         let mut text = String::new();
         events.seek(SeekFrom::Start(0))?;
@@ -502,18 +577,18 @@ fn wait_until_empty(folder: &Path, give_up_at: Instant) -> io::Result<()> {
             events: libc::POLLPRI,
             revents: 0,
         };
-        let remaining = give_up_at.saturating_duration_since(Instant::now());
+        let remaining = time_left(give_up_at)?;
         let timeout = libc::c_int::try_from(remaining.as_millis()).unwrap_or(libc::c_int::MAX);
         // SAFETY: `watched` is one live, writable `pollfd` on an open descriptor.
         let ready = unsafe { libc::poll(&raw mut watched, 1, timeout) };
         match ready {
-            0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the shell's cgroup did not empty in time",
-                ));
+            0 => return Err(cgroup_timeout()),
+            ready if ready < 0 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
-            ready if ready < 0 => return Err(io::Error::last_os_error()),
             _ => {}
         }
     }

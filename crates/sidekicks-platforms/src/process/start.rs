@@ -12,13 +12,11 @@ use std::time::Duration;
 use crate::linux::process_start::open_process_image;
 #[cfg(target_os = "macos")]
 use crate::macos::pinned_process::is_running as process_is_live;
-#[cfg(unix)]
-use crate::posix::process::inspection::read_process_arguments;
 #[cfg(not(target_os = "linux"))]
 use crate::read_program_path;
 #[cfg(windows)]
-use crate::windows::process_start::{matches_helper_image_alias, read_process_arguments};
-use crate::{EntryIdentity, PinnedProcess, open_file_identity};
+use crate::windows::process_start::matches_helper_image_alias;
+use crate::{EntryIdentity, PinnedProcess, open_file_identity, read_process_arguments};
 
 /// The arguments and environment a process started with, as the system shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]

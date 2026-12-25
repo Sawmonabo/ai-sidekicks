@@ -9,14 +9,13 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, TOKEN_MANDATORY_LABEL, TokenIntegrityLevel,
 };
 
-use crate::ParentProcess;
-use crate::windows::caller_process::{
-    pin_process_for_inspection, read_parent_process, read_program_path,
-};
-use crate::windows::file_facts::file_facts;
-use crate::windows::pinned_process::{PinnedProcess, current_process};
+use crate::windows::pinned_process::current_process;
 use crate::windows::process_start::read_parent_id;
 use crate::windows::process_user::{ProcessUser, read_token_information};
+use crate::{
+    ParentProcess, PinnedProcess, file_facts, pin_process_for_inspection, read_parent_process,
+    read_program_path,
+};
 
 pub(super) struct OwnedCommand {
     anchor: PinnedProcess,

@@ -242,7 +242,7 @@ impl ChildTree {
     pub async fn end_terminal_tree(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         let descendants = match self.process().id() {
-            Some(id) => crate::process_tree::end_descendants(id).await,
+            Some(id) => crate::process::tree::end_descendants(id).await,
             None => Ok(()),
         };
         self.end_tree().await?;

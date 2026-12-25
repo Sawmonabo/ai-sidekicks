@@ -4,6 +4,7 @@
 //! still names that process, and every signal it is sent names the process by its id version, so a
 //! reused process id is never read or signaled.
 
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io::{self, ErrorKind};
 use std::sync::OnceLock;
@@ -18,12 +19,13 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 use crate::child_command::ChildEnd;
-use crate::macos::process_start::read_process_start;
 use crate::macos::processes::{list_child_process_ids, list_group_process_ids};
 use crate::pinned_process::{ProcessRecord, SurvivorsEnd, UnendedProcess};
 use crate::posix::process::group::signal_group;
 use crate::posix::process::id::system_process_id;
 use crate::posix::process::stop::{stop_pinned_process, wait_for_event};
+use crate::process::tree::pin_with_parent;
+use crate::read_process_start;
 
 // The key a stop registers the process's exit filter under, the only source its poller watches.
 const EXIT_KEY: usize = 0;
@@ -173,7 +175,7 @@ impl PinnedProcess {
 
     /// Ends the daemon's process and what it started, sparing each lasting session: `SIGTERM` to
     /// the process alone, then once `grace` passes without its exit `SIGKILL` to it alone, and
-    /// `SIGKILL` to every descendant listed before the first signal and again at the kill, except
+    /// one `SIGKILL` to each descendant listed before the first signal or at the kill, except
     /// a session leader with no controlling terminal and everything under it. A shell holds its
     /// terminal, so it is ended, while a lasting child, or a program a person starts with `setsid`
     /// inside a shell, is spared. Each signal names its process by its id version. Blocking, so
@@ -376,7 +378,7 @@ fn end_survivor(
     {
         return Ok(false);
     }
-    member.send_checked_signal(Signal::SIGKILL)
+    member.kill()
 }
 
 // The start time of process `id` in microseconds since the epoch, read only while `unique_id`
@@ -454,14 +456,6 @@ pub fn pin_child_process(id: u32) -> io::Result<PinnedProcess> {
 /// Whether `process` still runs under its id. Fails with the system's error.
 pub(crate) fn is_running(process: &PinnedProcess) -> io::Result<bool> {
     Ok(read_unique_identifiers(process.id, COMPARE_UNIQUE_ID, process.unique_id)?.is_some())
-}
-
-/// This process, pinned.
-#[cfg(any(test, feature = "test-support"))]
-pub fn this_process() -> PinnedProcess {
-    pin_running_process(std::process::id())
-        .expect("this process reads its own record")
-        .expect("this process runs")
 }
 
 /// Process `id`, pinned as it runs now; `None` for an id of 0 or past `i32::MAX`, or when no
@@ -558,13 +552,15 @@ fn checked_process_read() -> Option<CheckedProcessRead> {
     })
 }
 
-// Kills each of `processes` with `SIGKILL`, naming it by its id version; every one is signaled, and
-// the first refusal is kept.
+// Both observations can include the same process. Signal each unique id once, keeping the first
+// refusal and still trying every other process.
 fn kill_each<'a>(processes: impl IntoIterator<Item = &'a PinnedProcess>) -> io::Result<()> {
+    let mut seen = HashSet::new();
     let mut end = Ok(());
     for process in processes {
-        let signaled = process.send_checked_signal(Signal::SIGKILL).map(drop);
-        end = end.and(signaled);
+        if seen.insert(process.unique_id) {
+            end = end.and(process.kill().map(drop));
+        }
     }
     end
 }
@@ -586,10 +582,15 @@ fn list_descendants(
             Vec::new()
         });
         for child_id in child_ids {
-            // A child read once its parent's id passed to another process is no descendant.
-            let read = pin_running_process(child_id).and_then(|child| match child {
-                Some(child) if is_running(&parent)? => Ok(is_listed(&child)?.then_some(child)),
-                _ => Ok(None),
+            // Either id can be reused between listing the children and pinning one.
+            let read = pin_with_parent(child_id).and_then(|pair| {
+                let Some((child, actual_parent)) = pair else {
+                    return Ok(None);
+                };
+                if actual_parent.unique_id != parent.unique_id || !is_running(&parent)? {
+                    return Ok(None);
+                }
+                Ok(is_listed(&child)?.then_some(child))
             });
             match read {
                 Ok(Some(child)) => descendants.push(child),

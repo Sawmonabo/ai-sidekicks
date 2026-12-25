@@ -5,9 +5,9 @@ use std::io;
 use std::ptr;
 use std::sync::OnceLock;
 
+use crate::ProcessStart;
 use crate::posix::argument_space::read_argument_space;
 use crate::posix::process::id::system_process_id;
-use crate::process_start::ProcessStart;
 
 // The bytes of the argument count that opens a `KERN_PROCARGS2` answer.
 const ARGUMENT_COUNT_BYTES: usize = size_of::<libc::c_int>();

@@ -275,27 +275,22 @@ async fn read_control(incoming: oneshot::Receiver<WslStream>) -> io::Result<WslS
 pub fn stop_recorded_server(record: &str) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
+        use std::ffi::OsStr;
+
         use sidekicks_contracts::daemon::lifecycle::DAEMON_KILL_GRACE_MS;
+
+        use crate::linux::process_start::matches_process_arguments;
+
         let record: crate::ProcessRecord = serde_json::from_str(record).map_err(invalid_data)?;
         let Some(server) = record.pin()? else {
             return Ok(());
         };
-        let Some(command) = crate::linux::read_process_file(record.id(), "cmdline")? else {
+        let executable = std::env::current_exe()?;
+        let expected = [executable.as_os_str(), OsStr::new(super::SERVER_MODE)];
+        let Some(matches) = matches_process_arguments(&server, &expected)? else {
             return Ok(());
         };
-        if command.is_empty() {
-            return Ok(());
-        }
-        let executable = std::env::current_exe()?;
-        let mut words = command
-            .strip_suffix(&[0])
-            .unwrap_or(&command)
-            .split(|byte| *byte == 0);
-        if record.id() == std::process::id()
-            || words.next() != Some(executable.as_os_str().as_encoded_bytes())
-            || words.next() != Some(super::SERVER_MODE.as_bytes())
-            || words.next().is_some()
-        {
+        if server.id() == std::process::id() || !matches {
             return Err(invalid_data(
                 "the recorded process is not this runtime's WSL server",
             ));

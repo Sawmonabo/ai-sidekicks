@@ -14,12 +14,12 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 use crate::child_command::ChildEnd;
-use crate::linux::process_start::read_process_start;
 use crate::linux::{read_process_file, read_process_stat_fields};
 use crate::pinned_process::{ProcessRecord, SurvivorsEnd, UnendedProcess};
 use crate::posix::process::group::signal_group;
 use crate::posix::process::id::system_process_id;
 use crate::posix::process::stop::{stop_pinned_process, wait_for_event};
+use crate::read_process_start;
 
 /// The stat file's field holding the process's group.
 pub(crate) const GROUP_FIELD: usize = 5;
@@ -56,6 +56,12 @@ impl PinnedProcess {
         self.id
     }
 
+    /// Whether this descriptor still holds the id, including after exit until reaping.
+    /// Fails when the kernel's descriptor record cannot be read.
+    pub(super) fn holds_id(&self) -> io::Result<bool> {
+        Ok(descriptor_process_id(self.descriptor.as_raw_fd())? == Some(self.id))
+    }
+
     /// The record a later process re-pins this one from; `None` once it has been reaped. Fails
     /// with the system's error, and with `InvalidData` for a stat file whose start does not read.
     pub fn record(&self) -> io::Result<Option<ProcessRecord>> {
@@ -63,7 +69,7 @@ impl PinnedProcess {
             return Ok(None);
         };
         // The stat file names this process only if its descriptor still names a live one after it.
-        if descriptor_process_id(self.descriptor.as_raw_fd())?.is_none() {
+        if !self.holds_id()? {
             return Ok(None);
         }
         Ok(Some(ProcessRecord {
@@ -159,8 +165,7 @@ impl PinnedProcess {
     // Sends `signal` to the rest of the group the process leads by its id, unless the process has
     // been reaped and another process holds its id; `false` when nothing was signaled.
     fn signal_rest_of_own_group(&self, signal: Signal) -> io::Result<bool> {
-        let is_reaped = descriptor_process_id(self.descriptor.as_raw_fd())?.is_none();
-        if is_reaped && is_id_held(self.id)? {
+        if !self.holds_id()? && is_id_held(self.id)? {
             return Ok(false);
         }
         signal_group(self.id, signal)
@@ -168,11 +173,7 @@ impl PinnedProcess {
 
     /// Sends `signal` through the descriptor with `flags`; `false` when the process has ended.
     /// Fails with the system's error.
-    pub(crate) fn send_through_descriptor(
-        &self,
-        signal: Signal,
-        flags: libc::c_uint,
-    ) -> io::Result<bool> {
+    fn send_through_descriptor(&self, signal: Signal, flags: libc::c_uint) -> io::Result<bool> {
         // SAFETY: the descriptor stays open while `self` lives, and the call takes it, a signal
         // number, no signal information and the flags.
         let status = unsafe {
@@ -210,18 +211,8 @@ impl PinnedProcess {
 /// machine has started again, the process has ended or its id now names another process or a
 /// thread. Fails with the system's error.
 pub(crate) fn pin_recorded(record: &ProcessRecord) -> io::Result<Option<PinnedProcess>> {
-    let id = record.id;
-    if system_process_id(id).is_err() {
+    let Some(process) = pin_running_process(record.id)? else {
         return Ok(None);
-    }
-    let descriptor = match open_process_descriptor(id) {
-        Ok(descriptor) => descriptor,
-        Err(error) if names_no_process(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let process = PinnedProcess {
-        id,
-        descriptor: Arc::new(descriptor),
     };
     // A start read after the open that matches the record names the recorded process, which then
     // also held the id at the open, since no later process of this boot carries its start.
@@ -267,14 +258,8 @@ pub(crate) fn end_recorded_survivors(
 /// Process `id` as it runs now, pinned by a descriptor; `None` for an id of 0 or past `i32::MAX`,
 /// or when no process has the id, a thread's id included. Fails with the system's error.
 pub fn pin_running_process(id: u32) -> io::Result<Option<PinnedProcess>> {
-    if system_process_id(id).is_err() {
-        return Ok(None);
-    }
-    match open_process_descriptor(id) {
-        Ok(descriptor) => Ok(Some(PinnedProcess {
-            id,
-            descriptor: Arc::new(descriptor),
-        })),
+    match pin_child_process(id) {
+        Ok(process) => Ok(Some(process)),
         Err(error) if names_no_process(&error) => Ok(None),
         Err(error) => Err(error),
     }
@@ -288,18 +273,6 @@ pub fn pin_child_process(id: u32) -> io::Result<PinnedProcess> {
         id,
         descriptor: Arc::new(open_process_descriptor(id)?),
     })
-}
-
-/// This process, pinned.
-#[cfg(any(test, feature = "test-support"))]
-pub fn this_process() -> PinnedProcess {
-    let id = std::process::id();
-    PinnedProcess {
-        id,
-        descriptor: Arc::new(
-            open_process_descriptor(id).expect("this process opens its own descriptor"),
-        ),
-    }
 }
 
 /// The id of the process `descriptor` holds, from its fdinfo file; `None` once it is reaped. Fails
@@ -382,7 +355,7 @@ fn end_survivor(record: &ProcessRecord, id: u32, environment_entry: &str) -> io:
     if !carries_entry || !is_pinned_member(&member)? {
         return Ok(false);
     }
-    member.send_through_descriptor(Signal::SIGKILL, 0)
+    member.kill()
 }
 
 // Whether a process holds `id`, one whose stat file `/proc` hides included.
@@ -408,14 +381,11 @@ fn current_boot() -> io::Result<String> {
     Ok(std::fs::read_to_string(BOOT_ID_FILE)?.trim().to_owned())
 }
 
-// Whether a descriptor's open failed because the id names no running process: `ESRCH` for an id
-// no task holds, and for an id that names a thread other than its process's first, `EINVAL` before
-// Linux 6.9 and `ENOENT` from it.
+// InvalidInput covers an out-of-range id and EINVAL for a thread id before Linux 6.9.
+// Later kernels return ENOENT for a thread. ESRCH means no task holds the id.
 fn names_no_process(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::ESRCH | libc::EINVAL | libc::ENOENT)
-    )
+    error.kind() == ErrorKind::InvalidInput
+        || matches!(error.raw_os_error(), Some(libc::ESRCH | libc::ENOENT))
 }
 
 #[cfg(test)]

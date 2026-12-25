@@ -10,9 +10,9 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
 #[cfg(target_os = "macos")]
-use crate::macos::pinned_process::pin_running_process;
-#[cfg(target_os = "macos")]
 use crate::macos::processes::list_group_process_ids;
+#[cfg(target_os = "macos")]
+use crate::pin_running_process;
 use crate::posix::process::id::system_process_id;
 
 /// How long a group listing that found no live member waits before it lists again. It narrows the

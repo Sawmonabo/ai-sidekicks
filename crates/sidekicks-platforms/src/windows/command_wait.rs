@@ -22,14 +22,13 @@ use crate::relayed_terminal::{
     RelayedInputWait, RelayedTerminalCommand, RelayedTerminalObserver, RelayedTerminalReading,
 };
 use crate::terminal::HELPER_PROGRAM_TIME_LIMIT;
-use crate::windows::caller_process::pin_process_for_inspection;
 use crate::windows::command_wrapper::run_command_console;
 use crate::windows::input_wait::{
     interrupt_shell, kill_shell_programs, read_console_input_mode, read_console_input_wait,
     read_shell_input_wait,
 };
-use crate::windows::pinned_process::PinnedProcess;
 use crate::windows::wall_clock_timer::file_time;
+use crate::{PinnedProcess, pin_process_for_inspection};
 
 const COMMAND_CONSOLE_WAIT_ARGUMENT: &str = "--console-wait";
 const READ_MODE: u8 = 0;

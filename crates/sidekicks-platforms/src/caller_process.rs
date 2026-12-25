@@ -9,11 +9,6 @@ use crate::{
     PinnedProcess, connect_unix_domain_socket, found_no_listener, unix_domain_peer_process,
 };
 
-/// How many times a parent read starts over when the parent it pinned was no longer the process's
-/// parent by the time it checked; a process re-parented that often during one read is refused.
-#[cfg(unix)]
-pub(crate) const PARENT_READ_ATTEMPTS: usize = 16;
-
 /// A pinned process's parent, or why a walk up from it ends there.
 #[derive(Clone, Debug)]
 pub enum ParentProcess {

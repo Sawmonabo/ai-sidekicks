@@ -12,13 +12,13 @@ use std::sync::OnceLock;
 
 use interprocess::local_socket::tokio::Stream;
 
-use crate::caller_process::{PARENT_READ_ATTEMPTS, ParentProcess, ResponsibleProcess};
 use crate::macos::pinned_process::{
-    AuditToken, COMPARE_ID_VERSION, COMPARE_NOTHING, COMPARE_UNIQUE_ID, PinnedProcess,
-    TOKEN_ID_VERSION, TOKEN_PROCESS_ID, is_running, read_checked, read_unique_identifiers,
+    AuditToken, COMPARE_ID_VERSION, COMPARE_NOTHING, COMPARE_UNIQUE_ID, TOKEN_ID_VERSION,
+    TOKEN_PROCESS_ID, is_running, read_checked, read_unique_identifiers,
 };
 use crate::macos::responsibility::{read_responsible_id, read_responsible_unique_id};
 use crate::posix::process::id::system_process_id;
+use crate::{PinnedProcess, ResponsibleProcess};
 
 /// How many times a responsible read starts over when the responsible process ended between its
 /// reads; the next read finds the process responsible for itself.
@@ -59,39 +59,6 @@ pub fn read_peer_process(stream: &Stream) -> io::Result<Option<PinnedProcess>> {
         )));
     }
     pin_token(&token)
-}
-
-/// `process`'s parent, pinned: its id is read, the parent's unique id read, then the process's
-/// parent read again, and only an unchanged id is taken, since a parent's exit moves its children
-/// to another parent before its id can be reused. Fails with the system's error, and with `Other`
-/// when the parent kept changing.
-pub fn read_parent_process(process: &PinnedProcess) -> io::Result<ParentProcess> {
-    for _ in 0..PARENT_READ_ATTEMPTS {
-        let Some(parent_id) = read_parent_id(process)? else {
-            return Ok(ParentProcess::Ended);
-        };
-        if parent_id == 0 {
-            return Ok(ParentProcess::Root);
-        }
-        // The parent ended between the reads when it has no record; the process has a new one.
-        let Some(parent) = read_unique_identifiers(parent_id, COMPARE_NOTHING, 0)? else {
-            continue;
-        };
-        match read_parent_id(process)? {
-            None => return Ok(ParentProcess::Ended),
-            Some(again) if again == parent_id => {
-                return Ok(ParentProcess::Pinned(PinnedProcess {
-                    id: parent_id,
-                    unique_id: parent.unique_id,
-                    audit_token: None,
-                }));
-            }
-            Some(_) => {}
-        }
-    }
-    Err(io::Error::other(
-        "the process's parent kept changing while it was read",
-    ))
 }
 
 /// The process the system holds responsible for `process`, its answer taken only once `process`
@@ -202,7 +169,7 @@ fn failed_path_read() -> io::Result<Option<PathBuf>> {
 }
 
 /// `process`'s parent's id, `None` once it has ended.
-fn read_parent_id(process: &PinnedProcess) -> io::Result<Option<u32>> {
+pub(crate) fn read_parent_id(process: &PinnedProcess) -> io::Result<Option<u32>> {
     // SAFETY: `proc_bsdshortinfo` is a C struct of integers, for which all zero bytes are valid.
     let mut record: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
     let is_read = read_checked(
@@ -220,12 +187,11 @@ mod tests {
     use interprocess::local_socket::tokio::Stream;
     use interprocess::os::unix::uds_local_socket::tokio::Stream as UnixSocketStream;
 
-    use super::{pin_token, read_parent_process, read_peer_process};
-    use crate::caller_process::ParentProcess;
+    use super::{pin_token, read_peer_process};
     use crate::macos::pinned_process::{
-        AuditToken, COMPARE_NOTHING, PinnedProcess, TOKEN_ID_VERSION, TOKEN_PROCESS_ID,
-        pin_running_process, read_unique_identifiers,
+        AuditToken, COMPARE_NOTHING, TOKEN_ID_VERSION, TOKEN_PROCESS_ID, read_unique_identifiers,
     };
+    use crate::{ParentProcess, PinnedProcess, pin_running_process, read_parent_process};
 
     #[test]
     fn pins_this_process_as_its_own_peer_and_its_parent_until_each_ends() {
