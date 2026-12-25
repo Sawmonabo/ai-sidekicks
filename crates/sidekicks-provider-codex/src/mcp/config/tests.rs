@@ -54,10 +54,8 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
         "layers": [user_layer(&servers)],
     });
     let plugin_home = tempfile::tempdir().expect("a scratch folder is made");
-    // Codex reports this package's manifest version but stores it under a revision.
-    let plugin = plugin_home
-        .path()
-        .join("plugins/cache/market/tools/1ae4cb83");
+    // A local installation takes precedence over versioned cache folders.
+    let plugin = plugin_home.path().join("plugins/cache/market/tools/local");
     std::fs::create_dir_all(plugin.join(".codex-plugin")).expect("the plugin folder is made");
     std::fs::write(
         plugin.join(".codex-plugin/plugin.json"),
@@ -133,7 +131,7 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
         &reading,
         &McpServerBindingRef::Plugin {
             provider: DESCRIPTOR.provider_id(),
-            scope_ref: PluginToken::new("tools".to_owned()).expect("a plugin name"),
+            scope_ref: PluginToken::new("tools@market".to_owned()).expect("a plugin id"),
             server_name: server_name("search"),
         },
     );
@@ -180,7 +178,7 @@ async fn a_plugin_manifest_path_that_leaves_its_folder_is_not_read() {
     ] {
         std::fs::write(
             folder.join(".codex-plugin/plugin.json"),
-            json!({"name": "tools", "mcpServers": manifest_path}).to_string(),
+            json!({"name": "tools", "version": "1.0.0", "mcpServers": manifest_path}).to_string(),
         )
         .expect("the manifest is written");
         let reply = json!({"config": {}, "origins": {}, "layers": [user_layer(&json!({}))]});
@@ -191,7 +189,7 @@ async fn a_plugin_manifest_path_that_leaves_its_folder_is_not_read() {
             !reading
                 .declarations
                 .iter()
-                .any(|declared| declared.binding == plugin_binding("tools", "outside")),
+                .any(|declared| declared.binding == plugin_binding("tools@market", "outside")),
             "{manifest_path}: the file outside the plugin's folder was read"
         );
     }
@@ -234,18 +232,24 @@ async fn read_scripted(
             "id":"tools@market","name":"tools","localVersion":"1.0.0","installed":true,"enabled":true,
             "source":{"type":"local","path":plugin_home},
         });
-        let request = script.next_sent().await;
-        script.answer(
-            &request,
-            &json!({"marketplaces":[{"name":"market","path":plugin_home,"plugins":[summary]}]}),
-        );
-        let request = script.next_sent().await;
-        script.answer(
-            &request,
-            &json!({"data":[{"name":"search","pluginId":"tools@market"}]}),
-        );
-        let request = script.next_sent().await;
-        script.answer(&request,&json!({"plugin":{"summary":summary,"skills":[],"hooks":[],"apps":[],"mcpServers":["search","outside"]}}));
+        for index in 0..=roots.len() {
+            let request = script.next_sent().await;
+            script.answer(
+                &request,
+                &json!({"marketplaces":[{"name":"market","path":plugin_home,"plugins":[summary]}]}),
+            );
+            if index != 0 {
+                continue;
+            }
+            let request = script.next_sent().await;
+            script.answer(
+                &request,
+                &json!({"plugin":{
+                    "summary":summary, "skills":[], "hooks":[], "apps":[],
+                    "mcpServers":["search","outside"],
+                }}),
+            );
+        }
     };
     let (reading, ()) = tokio::join!(
         read_codex_mcp_config(&connection, Path::new(HOME), plugin_home, roots),

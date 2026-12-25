@@ -5,17 +5,24 @@
 //! working folder kept inside the plugin's folder, and an address refused where Codex refuses it.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+use sidekicks_platforms::PathRules;
+use sidekicks_platforms::wsl::process_path;
+use sidekicks_provider::driver::plugin::inventory::child;
 use url::Url;
 
-use super::{PluginFileReadError, read_json_file};
+use super::{PackageServers, PluginFileReadError, legacy_servers, read_json_file};
+use crate::mcp::config::server_entry::{
+    COMMAND_MEMBER, ENV_MEMBER, ENV_VARS_MEMBER, is_stdio_overlay,
+};
 use crate::plugins::installation::AGENT_MANIFEST;
 
 // The servers' file at the plugin's root and its schema.
+const CODEX_OVERLAY: &str = ".codex-plugin/plugin.json";
 const MCP_FILE: &str = "mcp.json";
 const MCP_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
 // The variables a server's arguments, environment and working folder name the plugin's folder and
@@ -64,6 +71,7 @@ enum AgentFormatServer {
 struct PluginFolders {
     root: PathBuf,
     data: PathBuf,
+    rules: PathRules,
 }
 
 /// Read the servers for a recognized Agent Plugins manifest. Fails if the server file
@@ -72,10 +80,10 @@ pub(super) async fn read_agent_format_servers(
     home: &Path,
     plugin_root: &Path,
     plugin_key: &str,
-) -> Result<Map<String, Value>, PluginFileReadError> {
+) -> Result<PackageServers, PluginFileReadError> {
     let mcp_file = Path::new(MCP_FILE);
     let Some(file) = read_json_file(plugin_root, mcp_file).await? else {
-        return Ok(Map::new());
+        return Ok(PackageServers::default());
     };
     let file = AgentFormatMcpFile::deserialize(&file)
         .ok()
@@ -95,40 +103,99 @@ pub(super) async fn read_agent_format_servers(
     digest.update(marketplace.as_bytes());
     digest.update([0]);
     digest.update(plugin.as_bytes());
+    let data_key = base16ct::lower::encode_string(&digest.finalize());
+    let data = child(home, PLUGIN_DATA_FOLDER)
+        .and_then(|base| child(&base, &data_key))
+        .ok_or_else(|| PluginFileReadError::Malformed {
+            file: mcp_file.to_owned(),
+            failure: None,
+        })?;
     let folders = PluginFolders {
         root: plugin_root.to_path_buf(),
-        data: home
-            .join(PLUGIN_DATA_FOLDER)
-            .join(base16ct::lower::encode_string(&digest.finalize())),
+        data,
+        rules: if sidekicks_platforms::distribution_of(plugin_root).is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        },
     };
     let mut servers = Map::new();
     for (name, server) in file.mcp_servers {
         match AgentFormatServer::deserialize(&server)
-            .map_err(|failure| failure.to_string())
+            .map_err(|_| "the server declaration is invalid".to_owned())
             .and_then(|server| folders.compose_entry(server))
         {
             Ok(entry) => {
                 servers.insert(name, Value::Object(entry));
             }
-            Err(reason) => tracing::warn!(
-                server = %name,
-                plugin = %plugin_key,
-                reason = %reason,
-                "codex skips an agent plugin's server; it is not declared"
-            ),
+            Err(reason) => {
+                tracing::warn!(%reason, "Skipping an invalid plugin server declaration");
+                // Keep the name for the off switch, even if the declaration was unreadable.
+                servers.insert(name, Value::Null);
+            }
         }
     }
-    // Codex makes the data folder its programs are given, and drops them where it cannot.
-    let has_programs = servers.values().any(|entry| entry.get("command").is_some());
-    if has_programs && let Err(failure) = tokio::fs::create_dir_all(&folders.data).await {
-        tracing::warn!(
-            plugin = %plugin_key,
-            error = &failure as &(dyn std::error::Error + 'static),
-            "an agent plugin's data folder cannot be made; codex skips its programs"
-        );
-        servers.retain(|_name, entry| entry.get("command").is_none());
+    if let Some(overlay) = read_json_file(plugin_root, Path::new(CODEX_OVERLAY)).await? {
+        for (name, server) in legacy_servers(plugin_root, CODEX_OVERLAY, &overlay).await? {
+            if let Some(Value::Object(entry)) = servers.get_mut(&name)
+                && entry.contains_key(COMMAND_MEMBER)
+                && let Value::Object(overlay) = server
+                && is_stdio_overlay(&overlay)
+            {
+                apply_environment(entry, &overlay, folders.rules);
+            }
+        }
     }
-    Ok(servers)
+    Ok(PackageServers {
+        entries: servers,
+        data_folder: Some(folders.data),
+    })
+}
+
+// Codex's compatibility manifest may supply local variable names, never values or a command.
+// Let the inherited variable provide its own value in place of a literal self-reference.
+fn apply_environment(
+    entry: &mut Map<String, Value>,
+    overlay: &Map<String, Value>,
+    rules: PathRules,
+) {
+    let Some(variables) = overlay.get(ENV_VARS_MEMBER).and_then(Value::as_array) else {
+        return;
+    };
+    let mut inherited = Vec::new();
+    for variable in variables {
+        let Some(name) = variable.as_str().or_else(|| variable.get("name")?.as_str()) else {
+            return;
+        };
+        match variable.get("source").filter(|source| !source.is_null()) {
+            Some(value) if value == "remote" => continue,
+            Some(value) if value != "local" => return,
+            _ => inherited.push((name, variable)),
+        }
+    }
+    if let Some(env) = entry.get_mut(ENV_MEMBER).and_then(Value::as_object_mut) {
+        env.retain(|key, value| {
+            let Some(reference) = value
+                .as_str()
+                .and_then(|value| value.strip_prefix("${"))
+                .and_then(|value| value.strip_suffix('}'))
+            else {
+                return true;
+            };
+            !inherited.iter().any(|(name, _)| {
+                let source = rules.environment_name_key(name);
+                rules.environment_name_key(key) == source
+                    && rules.environment_name_key(reference) == source
+            })
+        });
+    }
+    if !inherited.is_empty() {
+        let variables = inherited
+            .into_iter()
+            .map(|(_, variable)| variable.clone())
+            .collect();
+        entry.insert(ENV_VARS_MEMBER.to_owned(), Value::Array(variables));
+    }
 }
 
 impl PluginFolders {
@@ -147,25 +214,28 @@ impl PluginFolders {
                     None if is_bare_name(&command) => command,
                     None => return Err("the program is neither a name nor in the plugin".into()),
                 };
-                if env.contains_key(PLUGIN_ROOT_VARIABLE) || env.contains_key(PLUGIN_DATA_VARIABLE)
-                {
-                    return Err("the environment sets the plugin's own folders".into());
-                }
                 let cwd = match cwd {
-                    None => self.root.display().to_string(),
+                    None => process_path(&self.root),
                     Some(cwd) => self.resolve_working_folder(&cwd)?,
                 };
-                let mut env: Map<String, Value> = env
-                    .into_iter()
-                    .map(|(name, value)| (name, Value::String(self.expand(&value))))
-                    .collect();
+                let mut environment = Map::new();
+                for (name, value) in env {
+                    let key = self.rules.environment_name_key(&name);
+                    if matches!(key.as_ref(), PLUGIN_ROOT_VARIABLE | PLUGIN_DATA_VARIABLE)
+                        || environment.contains_key(key.as_ref())
+                    {
+                        return Err("a plugin environment name is reserved or repeated".into());
+                    }
+                    environment.insert(key.into_owned(), Value::String(self.expand(&value)));
+                }
+                let mut env = environment;
                 env.insert(
                     PLUGIN_ROOT_VARIABLE.to_owned(),
-                    Value::String(self.root.display().to_string()),
+                    Value::String(process_path(&self.root)),
                 );
                 env.insert(
                     PLUGIN_DATA_VARIABLE.to_owned(),
-                    Value::String(self.data.display().to_string()),
+                    Value::String(process_path(&self.data)),
                 );
                 entry.insert("command".to_owned(), Value::String(command));
                 entry.insert(
@@ -206,11 +276,11 @@ impl PluginFolders {
         value
             .replace(
                 &format!("${{{PLUGIN_ROOT_VARIABLE}}}"),
-                &self.root.display().to_string(),
+                &process_path(&self.root),
             )
             .replace(
                 &format!("${{{PLUGIN_DATA_VARIABLE}}}"),
-                &self.data.display().to_string(),
+                &process_path(&self.data),
             )
     }
 
@@ -228,7 +298,7 @@ impl PluginFolders {
                 continue;
             };
             if rest.is_empty() {
-                return Ok(folder.display().to_string());
+                return Ok(process_path(folder));
             }
             if let Some(relative) = rest.strip_prefix('/') {
                 return Self::contain(folder, relative);
@@ -239,20 +309,22 @@ impl PluginFolders {
 
     // `relative` in `folder`, refused where it climbs out of it or is absolute.
     fn contain(folder: &Path, relative: &str) -> Result<String, String> {
-        let path = Path::new(relative);
-        if path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
-        {
-            return Err("a path leaves the plugin's folder".into());
+        if relative.is_empty() || relative.contains('\\') {
+            return Err("the plugin path is not portable".into());
         }
-        Ok(folder.join(path).display().to_string())
+        child(folder, relative)
+            .map(|path| process_path(&path))
+            .ok_or_else(|| "a path leaves the plugin's folder".into())
     }
 }
 
 // Whether `command` is a program's name alone, found on the search path.
 fn is_bare_name(command: &str) -> bool {
-    !command.is_empty() && !command.contains(['/', '\\'])
+    !command.is_empty()
+        && !command.contains(['/', '\\'])
+        && Path::new(command)
+            .file_name()
+            .is_some_and(|name| name == command)
 }
 
 // Refuses an address Codex refuses: one not absolute `http` or `https`, one carrying a user name,

@@ -24,7 +24,7 @@ async fn a_refused_plugin_server_is_not_sent_and_reads_switched_off_at_once() {
     let (connection, mut script, frames) = scripted_connection();
     let refused = McpServerBindingRef::Plugin {
         provider: DESCRIPTOR.provider_id(),
-        scope_ref: PluginToken::new("tools".to_owned()).expect("a plugin name"),
+        scope_ref: PluginToken::new("tools@market".to_owned()).expect("a plugin id"),
         server_name: McpServerName::new("search".to_owned()).expect("a name"),
     };
     let site = CodexMcpProbeSite {
@@ -37,6 +37,7 @@ async fn a_refused_plugin_server_is_not_sent_and_reads_switched_off_at_once() {
                 json!("search-server"),
             )])),
             is_kept_out: true,
+            data_folder: None,
         }],
         switched_off_names: Vec::new(),
     };

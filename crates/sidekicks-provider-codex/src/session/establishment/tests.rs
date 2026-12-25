@@ -131,6 +131,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
         let sent = script.next_sent().await;
         let method = sent["method"].as_str().unwrap_or_default().to_owned();
         match method.as_str() {
+            "plugin/installed" => script.answer(&sent, &json!({"marketplaces": []})),
             "config/read" => {
                 script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}));
             }
@@ -164,6 +165,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
             "config/read",
             "configRequirements/read",
             "config/read",
+            "plugin/installed",
             "config/read",
             "thread/start",
             "hooks/list",
@@ -281,6 +283,7 @@ async fn resume_on_second_service(
         loop {
             let sent = script.next_sent().await;
             match sent["method"].as_str() {
+                Some("plugin/installed") => script.answer(&sent, &json!({"marketplaces": []})),
                 Some("config/read") => {
                     has_read = true;
                     script.answer(

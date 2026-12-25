@@ -292,12 +292,12 @@ async fn read_at_home(
                 return Ok((reading, Vec::new()));
             }
             if guest.is_some() {
-                let reports = probe_codex_mcp_servers(&service, &sites).await?;
+                let reports = probe_codex_mcp_servers(&service, sites).await?;
                 return Ok((reading, reports));
             }
             let probe_readings = registry
                 .probe_on_personal_folder(service, |probe_service| async move {
-                    probe_codex_mcp_servers(&probe_service, &sites).await
+                    probe_codex_mcp_servers(&probe_service, sites).await
                 })
                 .await?;
             Ok((reading, probe_readings))

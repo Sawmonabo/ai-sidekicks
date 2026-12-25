@@ -370,6 +370,9 @@ pub(super) async fn adopt_continuing(
                     script.answer(&sent, &json!({"data": [{"cwd": "/work/app", "hooks": hooks}]}));
                 }
                 (Some("configRequirements/read"), _) => script.answer(&sent, &json!({"requirements": null})),
+                (Some("plugin/installed"), _) => {
+                    script.answer(&sent, &json!({"marketplaces": []}));
+                }
                 (Some("config/read"), _) => {
                     script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}));
                 }

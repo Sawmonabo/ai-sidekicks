@@ -292,6 +292,7 @@ async fn serve_resumes(mut script: ScriptedService, steps: Arc<Steps>) {
     loop {
         let sent = script.next_sent().await;
         let answer = match sent["method"].as_str() {
+            Some("plugin/installed") => json!({"marketplaces": []}),
             Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
             Some("configRequirements/read") => json!({"requirements": null}),
             Some("thread/resume") => {

@@ -22,7 +22,7 @@ use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNa
 use crate::mcp::config::attribution::LayerRole;
 use crate::mcp::config::server_entry::{
     APP_LINKS_MEMBER, APPROVALS_REVIEWER_MEMBER, ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER,
-    read_approval_members,
+    TOOLS_MEMBER, read_approval_members,
 };
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
@@ -54,6 +54,7 @@ pub(crate) struct CodexLoadedServers {
     /// Per-app native switches and approvals submitted with this call.
     pub(super) connector_approvals: Map<String, Value>,
     plugins: Vec<InstalledServers>,
+    plugin_policy: Map<String, Value>,
     plugin_switches: Map<String, Value>,
     // Whether one of the read's layers sets the memories feature's legacy name.
     is_legacy_memories_key_set: bool,
@@ -84,13 +85,13 @@ impl CodexLoadedServers {
     /// The servers `config`, Codex's effective config for a folder, loads: each member of its
     /// `mcp_servers` table, an entry that is no table read with no members.
     pub(crate) fn of_config(config: Value) -> Self {
-        let plugin_switches = Self::plugin_tool_filters(&config);
+        let plugin_policy = Self::plugin_policy(&config);
         let servers = read_server_tables(config)
             .map(|(name, members)| (name, McpServerEntry::from_members(members)))
             .collect();
         Self {
             servers,
-            plugin_switches,
+            plugin_policy,
             ..Self::default()
         }
     }
@@ -103,7 +104,16 @@ impl CodexLoadedServers {
 
     fn note_approvals(&mut self, config: &Value, is_home: bool) {
         read_approval_members(&mut self.home_approvals, &config[MCP_SERVERS_KEY], is_home);
+        // Without a project Codex reports effective app settings, including enabled plugin
+        // overlays. Raw project layers keep nested app declarations in their own table.
+        if !is_home {
+            let plugins = &config[crate::mcp::config::attribution::PLUGINS_KEY];
+            for plugin in plugins.as_object().into_iter().flat_map(Map::values) {
+                read_approval_members(&mut self.connector_approvals, &plugin[APPS_KEY], false);
+            }
+        }
         read_approval_members(&mut self.connector_approvals, &config[APPS_KEY], is_home);
+        self.note_plugin_approvals(config, is_home);
         // The thread's own level defines the connector defaults.
         self.connector_approvals.remove("_default");
     }
@@ -150,9 +160,11 @@ impl CodexLoadedServers {
         };
         for app in apps.values_mut() {
             set_reviewer(app);
-            if let Some(links) = app.get_mut(APP_LINKS_MEMBER).and_then(Value::as_object_mut) {
-                for link in links.values_mut() {
-                    set_reviewer(link);
+            for key in [APP_LINKS_MEMBER, TOOLS_MEMBER] {
+                if let Some(entries) = app.get_mut(key).and_then(Value::as_object_mut) {
+                    for settings in entries.values_mut() {
+                        set_reviewer(settings);
+                    }
                 }
             }
         }
@@ -163,7 +175,8 @@ impl CodexLoadedServers {
     pub(crate) fn has_same_names(&self, other: &Self) -> bool {
         self.servers.keys().eq(other.servers.keys())
             && self.transports == other.transports
-            && self.plugin_switches == other.plugin_switches
+            && self.plugin_policy == other.plugin_policy
+            && self.plugins == other.plugins
     }
 
     /// The entry the read loads under `name`, its members as Codex merged them.
@@ -207,22 +220,12 @@ impl CodexLoadedServers {
 
     /// The selected native plugin server, including its tool switches for this call.
     pub(super) fn plugin_entry(&self, binding: &McpServerBindingRef) -> Option<&Value> {
-        let McpServerBindingRef::Plugin {
-            scope_ref,
-            server_name,
-            ..
-        } = binding
-        else {
-            return None;
-        };
-        self.plugins.iter().find_map(|plugin| {
-            if plugin.name != scope_ref.as_str() {
-                return None;
-            }
-            let config = self.plugin_switches.get(&plugin.id)?;
-            let server = config.get(MCP_SERVERS_KEY)?.get(server_name.as_str())?;
-            (server[ENTRY_SWITCH_MEMBER] == Value::Bool(true)).then_some(server)
-        })
+        let plugin = InstalledServers::for_binding(&self.plugins, binding)?;
+        let config = self.plugin_switches.get(&plugin.id)?;
+        let server = config
+            .get(MCP_SERVERS_KEY)?
+            .get(binding.server_name().as_str())?;
+        (server[ENTRY_SWITCH_MEMBER] == Value::Bool(true)).then_some(server)
     }
 
     /// Whether an alias would capture a server Codex already knows by that name.

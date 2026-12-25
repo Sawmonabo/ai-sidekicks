@@ -14,7 +14,9 @@ use sidekicks_provider::driver::mcp_server::write::provider_words_without_values
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use super::config::server_entry::{
-    ARGS_MEMBER, COMMAND_MEMBER, CodexServerTransport, URL_MEMBER, read_codex_server_transport,
+    ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, COMMAND_MEMBER, CWD_MEMBER, CodexServerTransport,
+    ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, ENV_VARS_MEMBER, HTTP_HEADERS_HELPER_MEMBER,
+    HTTP_HEADERS_MEMBER, URL_MEMBER, read_codex_server_transport,
 };
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
@@ -33,8 +35,8 @@ pub(crate) use observations::CodexMcpObservations;
 
 const LIST: &[&str] = &["list", "--json"];
 
-/// The provider's policy and sign-in answers for one server. No headers or environment
-/// values are retained.
+/// One transient policy read. Transports may include private values for an exact comparison.
+/// Never log or cache this record.
 #[derive(Deserialize)]
 pub(super) struct ListedServer {
     /// The exact name Codex used for its decision.
@@ -50,8 +52,20 @@ pub(super) struct ListedServer {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Transport {
-    Stdio { command: String, args: Vec<String> },
-    StreamableHttp { url: String },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: Value,
+        env_vars: Vec<Value>,
+        cwd: Value,
+    },
+    StreamableHttp {
+        url: String,
+        bearer_token_env_var: Value,
+        http_headers: Value,
+        env_http_headers: Value,
+        http_headers_helper: Value,
+    },
 }
 
 impl ListedServer {
@@ -65,17 +79,71 @@ impl ListedServer {
     /// Match the complete identity printed by Codex before using any decision or sign-in.
     pub(super) fn at(&self, transport: &CodexServerTransport) -> bool {
         match (self.transport.as_ref(), transport) {
-            (Some(Transport::StreamableHttp { url }), CodexServerTransport::Url(address)) => {
+            (Some(Transport::StreamableHttp { url, .. }), CodexServerTransport::Url(address)) => {
                 url == address
             }
             (
-                Some(Transport::Stdio { command, args }),
+                Some(Transport::Stdio { command, args, .. }),
                 CodexServerTransport::Command {
                     command: executable,
                     args: arguments,
                 },
             ) => command == executable && args == arguments,
             _ => false,
+        }
+    }
+
+    /// Read one selected name. `mcp get` returns its configured transport without running
+    /// an auth discovery pass on every HTTP server. Fails if the provider cannot report it.
+    pub(super) async fn get(
+        service: &CodexService,
+        folder: &Path,
+        name: &McpServerName,
+    ) -> Result<Self, CodexError> {
+        let args = ["get", "--json", "--", name.as_str()];
+        let output = run(service, Some(folder), Vec::new(), &args).await?;
+        parse(&output)
+    }
+
+    /// A wrapped program or probe needs the exact transport selected by Codex on this
+    /// account and in this project. Codex redacts header helper commands, so those
+    /// declarations must remain native.
+    pub(super) fn permits(&self, name: &str, entry: &Map<String, Value>) -> bool {
+        if !self.enabled || self.name != name {
+            return false;
+        }
+        let Some(transport) = read_codex_server_transport(&Value::Object(entry.clone())) else {
+            return false;
+        };
+        if !self.at(&transport) {
+            return false;
+        }
+        let field = |key: &str| entry.get(key).unwrap_or(&Value::Null);
+        match &self.transport {
+            Some(Transport::Stdio {
+                env, env_vars, cwd, ..
+            }) => {
+                field(ENV_MEMBER) == env
+                    && field(CWD_MEMBER) == cwd
+                    && field(ENV_VARS_MEMBER)
+                        .as_array()
+                        .map_or(&[][..], Vec::as_slice)
+                        == env_vars.as_slice()
+            }
+            Some(Transport::StreamableHttp {
+                bearer_token_env_var,
+                http_headers,
+                env_http_headers,
+                http_headers_helper,
+                ..
+            }) => {
+                field(BEARER_TOKEN_ENV_VAR_MEMBER) == bearer_token_env_var
+                    && field(HTTP_HEADERS_MEMBER) == http_headers
+                    && field(ENV_HTTP_HEADERS_MEMBER) == env_http_headers
+                    && field(HTTP_HEADERS_HELPER_MEMBER).is_null()
+                    && http_headers_helper.is_null()
+            }
+            None => false,
         }
     }
 }
@@ -96,7 +164,7 @@ pub(crate) async fn list_mcp_server_names(
     }
     .run(None, Vec::new(), LIST)
     .await?;
-    Ok(parse(&output)?
+    Ok(parse::<Vec<ListedServer>>(&output)?
         .into_iter()
         .map(|server| server.name)
         .collect())
@@ -136,7 +204,7 @@ impl Command<'_> {
     }
 }
 
-fn parse(output: &str) -> Result<Vec<ListedServer>, CodexError> {
+fn parse<T: serde::de::DeserializeOwned>(output: &str) -> Result<T, CodexError> {
     // Deserializer errors may quote values from the provider's unredacted output.
     serde_json::from_str(output).map_err(|error| CodexError::Transport {
         detail: format!(
@@ -206,7 +274,7 @@ impl Listing {
             LIST,
         )
         .await?;
-        let servers = parse(&output)?;
+        let servers: Vec<ListedServer> = parse(&output)?;
         let mut list = Self {
             servers,
             refusal: None,
@@ -341,7 +409,7 @@ pub(super) async fn supplemental(
         ),
     ];
     let output = run(service, Some(&folder), settings.clone(), LIST).await?;
-    let servers = parse(&output)?;
+    let servers: Vec<ListedServer> = parse(&output)?;
     if let Some((name, transport)) = logout {
         if !servers
             .iter()

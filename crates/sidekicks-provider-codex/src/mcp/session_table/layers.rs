@@ -31,6 +31,9 @@ impl CodexLoadedServers {
             };
             if role == LayerRole::Project {
                 loaded.note_approvals(&layer.config, false);
+                if layer.disabled_reason.is_some() {
+                    loaded.hold_project_plugins(&layer.config);
+                }
             } else if layer.disabled_reason.is_some() {
                 continue;
             }

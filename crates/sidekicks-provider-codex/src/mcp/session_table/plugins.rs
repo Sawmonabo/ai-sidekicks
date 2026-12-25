@@ -1,98 +1,229 @@
-//! Per-plugin switches are selected by the installed plugin id and its server name.
+//! Codex merges package settings by full plugin id. A disabled or missing registration can
+//! still shadow a plugin with the same server name. Keep the choice explicit on each request.
 
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_provider::driver::mcp_server::status::McpToolOverrides;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::driver::session_pack::SkillPack;
 
 use super::{CodexLoadedServers, is_kept_by_codex};
 use crate::mcp::config::attribution::PLUGINS_KEY;
-use crate::mcp::config::server_entry::{
-    COMMAND_MEMBER, DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER,
+use crate::mcp::config::plugins::{
+    CodexPluginServer, PLUGIN_DEFAULT, PluginServers, RETIRED_AUTH, allows_plugin,
+    prepare_plugin_data, server_entries,
 };
+use crate::mcp::config::server_entry::{
+    AUTH_MEMBER, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, DISABLED_TOOLS_MEMBER,
+    ENABLED_TOOLS_MEMBER, TOOL_APPROVAL_MODE_MEMBER, TOOLS_MEMBER, is_switched_off,
+    read_approval_members,
+};
+use crate::mcp::proxy::RoutingPolicy;
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::plugins::InstalledServers;
+use crate::session::errors::CodexError;
 use crate::thread::settings::{CodexThreadSettings, MCP_SERVERS_KEY};
 
 impl CodexLoadedServers {
-    /// Codex overlays each list independently on the package. An explicit empty list must
-    /// survive the move of a wrapped server to the top-level table.
-    pub(super) fn plugin_tool_filters(config: &Value) -> Map<String, Value> {
-        let mut filters = Value::Object(Map::new());
+    /// Capture explicit switches, including ids absent from the catalog. A plugin may
+    /// have a policy entry without any server settings.
+    pub(super) fn plugin_policy(config: &Value) -> Map<String, Value> {
+        let mut policies = Map::new();
         for (id, plugin) in config[PLUGINS_KEY].as_object().into_iter().flatten() {
+            let mut policy = json!({});
+            if let Some(enabled) = plugin[ENTRY_SWITCH_MEMBER].as_bool() {
+                policy[ENTRY_SWITCH_MEMBER] = Value::Bool(enabled);
+            }
             for (name, server) in plugin[MCP_SERVERS_KEY].as_object().into_iter().flatten() {
-                for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
-                    if let Some(list) = server.get(key).filter(|value| !value.is_null()) {
-                        filters[id][MCP_SERVERS_KEY][name][key] = list.clone();
+                for key in [
+                    ENTRY_SWITCH_MEMBER,
+                    ENABLED_TOOLS_MEMBER,
+                    DISABLED_TOOLS_MEMBER,
+                ] {
+                    if let Some(value) = server.get(key).filter(|value| !value.is_null()) {
+                        policy[MCP_SERVERS_KEY][name][key] = value.clone();
                     }
+                }
+                if server.get(RETIRED_AUTH).is_some() {
+                    // Even a false value represents an unsupported authentication policy.
+                    policy[MCP_SERVERS_KEY][name][RETIRED_AUTH] = Value::Bool(true);
+                }
+            }
+            policies.insert(id.clone(), policy);
+        }
+        policies
+    }
+
+    /// Protect a call that newly trusts a project. A disabled layer's transport switches
+    /// and filters are absent from the effective read, so the affected package must wait
+    /// until the next read can establish its effective restrictions.
+    pub(super) fn hold_project_plugins(&mut self, config: &Value) {
+        for (id, plugin) in config[PLUGINS_KEY].as_object().into_iter().flatten() {
+            if plugin.get(ENTRY_SWITCH_MEMBER).is_some() || plugin.get(MCP_SERVERS_KEY).is_some() {
+                let policy = self
+                    .plugin_policy
+                    .entry(id.clone())
+                    .or_insert_with(|| json!({}));
+                policy[ENTRY_SWITCH_MEMBER] = Value::Bool(false);
+            }
+        }
+    }
+
+    /// A project may become trusted on this call. Account and machine approval settings
+    /// still govern its plugins just as they do the top-level table.
+    pub(super) fn note_plugin_approvals(&mut self, config: &Value, is_home: bool) {
+        for (id, plugin) in config[PLUGINS_KEY].as_object().into_iter().flatten() {
+            if id == PLUGIN_DEFAULT {
+                continue;
+            }
+            let policy = self.plugin_policy.entry(id.clone()).or_insert_with(|| {
+                // An id absent from the effective read cannot become active on this request.
+                json!({ENTRY_SWITCH_MEMBER:false})
+            });
+            let mut servers = policy[MCP_SERVERS_KEY]
+                .as_object_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            read_approval_members(&mut servers, &plugin[MCP_SERVERS_KEY], is_home);
+            if !servers.is_empty() {
+                policy[MCP_SERVERS_KEY] = Value::Object(servers);
+            }
+        }
+    }
+
+    /// Record the provider's eligible installations for this attempt.
+    pub(crate) fn note_plugins(&mut self, plugins: Vec<InstalledServers>) {
+        self.plugins = plugins;
+    }
+
+    /// The provider gives explicit switches priority over the default. Cover both undisclosed
+    /// remote installs and explicit ids absent from an incomplete marketplace listing.
+    fn begin_plugin_selection(&mut self) {
+        self.plugin_switches = self
+            .plugin_policy
+            .keys()
+            .map(|id| (id.clone(), json!({ENTRY_SWITCH_MEMBER:false})))
+            .collect();
+        self.plugin_switches.insert(
+            PLUGIN_DEFAULT.to_owned(),
+            json!({ENTRY_SWITCH_MEMBER:false}),
+        );
+    }
+
+    fn admit_package(&mut self, id: &str, installed: &PluginServers) {
+        if allows_plugin(&self.plugin_policy, id)
+            && let Some(names) = installed.installed.get(id)
+        {
+            let switches: Map<_, _> = names
+                .iter()
+                .map(|name| (name.clone(), json!({ENTRY_SWITCH_MEMBER:false})))
+                .collect();
+            self.plugin_switches.insert(
+                id.to_owned(),
+                json!({ENTRY_SWITCH_MEMBER:true, MCP_SERVERS_KEY:switches}),
+            );
+        }
+    }
+
+    fn admit_pack(&mut self, pack: &SkillPack) {
+        for name in pack.plugins.keys() {
+            let id = format!("{name}@{}", pack.name);
+            if allows_plugin(&self.plugin_policy, &id) {
+                self.plugin_switches
+                    .insert(id, json!({ENTRY_SWITCH_MEMBER:true}));
+            }
+        }
+    }
+
+    /// A native plugin has no selectable alias. Earlier registrations retain the name
+    /// even when disabled, so no second installation can safely use it.
+    fn owns_native_name(&self, server: &CodexPluginServer) -> bool {
+        let name = server.declaration.binding.server_name().as_str();
+        !self.is_loaded(name)
+            && !self.plugin_switches.iter().any(|(id, plugin)| {
+                id < &server.plugin_key && plugin[MCP_SERVERS_KEY].get(name).is_some()
+            })
+    }
+
+    fn selected_plugin_entry(&self, server: &CodexPluginServer) -> Option<Map<String, Value>> {
+        let id = &server.plugin_key;
+        let name = server.declaration.binding.server_name().as_str();
+        self.plugin_switches
+            .get(id)?
+            .get(MCP_SERVERS_KEY)?
+            .get(name)?;
+        if !self.owns_native_name(server) || !server.is_enabled(&self.plugin_policy) {
+            return None;
+        }
+        let mut entry = server.compose_codex_entry();
+        if let Some(plugin) = self.plugin_policy.get(id) {
+            let policy = &plugin[MCP_SERVERS_KEY][name];
+            for key in [
+                ENABLED_TOOLS_MEMBER,
+                DISABLED_TOOLS_MEMBER,
+                DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
+            ] {
+                if let Some(value) = policy.get(key) {
+                    entry.insert(key.to_owned(), value.clone());
+                }
+            }
+            for (tool, settings) in policy[TOOLS_MEMBER].as_object().into_iter().flatten() {
+                if let Some(mode) = settings.get(TOOL_APPROVAL_MODE_MEMBER) {
+                    let tools = entry.entry(TOOLS_MEMBER).or_insert_with(|| json!({}));
+                    tools
+                        .as_object_mut()?
+                        .entry(tool.clone())
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()?
+                        .insert(TOOL_APPROVAL_MODE_MEMBER.to_owned(), mode.clone());
                 }
             }
         }
-        filters
-            .as_object_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
+        entry.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
+        Some(entry)
     }
 
-    /// Starts with every plugin server off, so copies and restricted conversations can
-    /// only run the entries explicitly granted to them.
-    pub(crate) fn note_plugins(&mut self, plugins: Vec<InstalledServers>) {
-        self.plugins = plugins;
-        let filters = std::mem::take(&mut self.plugin_switches);
-        for plugin in &self.plugins {
-            let switches: Map<_, _> = plugin
-                .servers
-                .iter()
-                .map(|name| {
-                    let mut entry = filters
-                        .get(&plugin.id)
-                        .map(|plugin| plugin[MCP_SERVERS_KEY][name].clone())
-                        .unwrap_or_default();
-                    entry[ENTRY_SWITCH_MEMBER] = Value::Bool(false);
-                    (name.clone(), entry)
-                })
-                .collect();
-            self.plugin_switches
-                .insert(plugin.id.clone(), json!({MCP_SERVERS_KEY:switches}));
+    /// A native sign-in starts only the selected installation and its exact address.
+    pub(crate) fn admit_sign_in(
+        &mut self,
+        server: &CodexPluginServer,
+        installed: &PluginServers,
+    ) -> bool {
+        self.begin_plugin_selection();
+        self.admit_package(&server.plugin_key, installed);
+        if self.selected_plugin_entry(server).is_none() {
+            return false;
         }
+        let name = server.declaration.binding.server_name().as_str();
+        let Some(plugin) = self.plugin_switches.get_mut(&server.plugin_key) else {
+            return false;
+        };
+        plugin[MCP_SERVERS_KEY][name][ENTRY_SWITCH_MEMBER] = Value::Bool(true);
+        true
     }
 
-    /// Local plugin commands can be sandboxed and routed at the top level. Codex keeps
-    /// address entries so a plugin's own OAuth sign-in stays with the account that made it.
+    /// Applies the session and tool switches to confirmed installations. Only a selected
+    /// local program can be promoted to the sandboxed or authenticated top-level route.
+    /// Fails if Codex cannot represent the selected tool permissions.
     pub(crate) async fn switch_plugins(
         &mut self,
         home: &Path,
         settings: &CodexThreadSettings,
         wrap: Option<&CodexSandboxWrap>,
-        policy: &crate::mcp::proxy::RoutingPolicy,
-        overrides: &sidekicks_provider::driver::mcp_server::status::McpToolOverrides,
+        policy: &RoutingPolicy,
+        overrides: &McpToolOverrides,
         servers: &mut Map<String, Value>,
-    ) -> Result<(), crate::session::errors::CodexError> {
-        if !settings.tool_servers.iter().any(|selected| {
-            selected.is_enabled && matches!(selected.binding, McpServerBindingRef::Plugin { .. })
-        }) {
-            return Ok(());
+    ) -> Result<(), CodexError> {
+        let installed = server_entries(home, &self.plugins).await;
+        self.begin_plugin_selection();
+        self.admit_pack(&settings.skill_pack);
+        for id in installed.installed.keys() {
+            self.admit_package(id, &installed);
         }
-        let always_inspect = wrap.is_some() || policy.front_plugins || !overrides.is_empty();
-        let inspect = always_inspect
-            || settings.tool_servers.iter().any(|selected| {
-                selected.is_enabled
-                    && matches!(selected.binding, McpServerBindingRef::Plugin { .. })
-                    && settings.has_tool_hook(selected.binding.server_name())
-            });
-        let declarations = if inspect && !self.plugins.is_empty() {
-            crate::mcp::config::plugins::server_entries(home, &self.plugins).await
-        } else {
-            Vec::new()
-        };
         for selected in &settings.tool_servers {
-            let McpServerBindingRef::Plugin {
-                scope_ref,
-                server_name,
-                ..
-            } = &selected.binding
-            else {
+            let McpServerBindingRef::Plugin { server_name, .. } = &selected.binding else {
                 continue;
             };
             let name = server_name.as_str();
@@ -105,83 +236,65 @@ impl CodexLoadedServers {
             {
                 continue;
             }
-            let Some(plugin) = self
-                .plugins
+            let Some(server) = installed
+                .declarations
                 .iter()
-                .find(|plugin| plugin.name == scope_ref.as_str() && plugin.servers.contains(name))
+                .find(|server| server.declaration.binding == selected.binding)
             else {
                 continue;
             };
-            let mut native = None;
-            let has_hook = settings.has_tool_hook(server_name);
-            if always_inspect || has_hook {
-                let Some(server) = declarations.iter().find(|server| {
-                    server.plugin_key == plugin.id && server.declaration.binding == selected.binding
-                }) else {
-                    continue;
-                };
-                let mut entry = server.compose_codex_entry();
-                if let Some(policy) = self.plugin_switches.get(&plugin.id) {
-                    for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
-                        if let Some(list) = policy[MCP_SERVERS_KEY][name].get(key) {
-                            entry.insert(key.to_owned(), list.clone());
-                        }
-                    }
-                }
-                if entry.contains_key(COMMAND_MEMBER) && (wrap.is_some() || policy.front_plugins) {
-                    if !policy.allows_plugin(server)
-                        || (sidekicks_platforms::distribution_of(home).is_some()
-                            && server.declaration.names_windows_program())
-                    {
-                        continue;
-                    }
-                    // An existing table under that name would merge its own transport.
-                    // Route composition handles the collision before Codex sees the table.
-                    let entry = if let Some(wrap) = wrap {
-                        wrap_codex_stdio_server(wrap, &entry)
-                    } else {
-                        entry
-                    };
-                    servers.insert(name.to_owned(), Value::Object(entry));
-                    continue;
-                }
-                native = Some(entry);
-            }
-            if let Some(entry) = self.plugin_switches.get_mut(&plugin.id) {
-                let server = &mut entry[MCP_SERVERS_KEY][name];
-                server[ENTRY_SWITCH_MEMBER] = Value::Bool(true);
-                if has_hook && let Some(native) = &native {
-                    // A native hook must see the same tool restrictions as the plugin itself.
-                    for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
-                        if let Some(list) = native.get(key) {
-                            server[key] = list.clone();
-                        }
-                    }
-                }
-                if let Some(changes) = overrides.get(server_name)
-                    && let Some(entry) = server.as_object_mut()
+            let Some(mut entry) = self.selected_plugin_entry(server) else {
+                continue;
+            };
+            if entry.contains_key(COMMAND_MEMBER) && (wrap.is_some() || policy.front_plugins) {
+                if !policy.allows_plugin(server, &entry)
+                    || entry.contains_key(AUTH_MEMBER)
+                    || (sidekicks_platforms::distribution_of(home).is_some()
+                        && server.declaration.names_windows_program())
                 {
-                    crate::mcp::config::tools::apply_session_overrides(
-                        entry,
-                        native.as_ref(),
-                        changes,
-                    )?;
+                    continue;
+                }
+                prepare_plugin_data(server.data_folder.as_deref()).await?;
+                if let Some(wrap) = wrap {
+                    entry = wrap_codex_stdio_server(wrap, &entry);
+                }
+                servers.insert(name.to_owned(), Value::Object(entry));
+                continue;
+            }
+            if let Some(changes) = overrides.get(server_name) {
+                crate::mcp::config::tools::apply_session_overrides(&mut entry, None, changes)?;
+            }
+            let Some(plugin) = self.plugin_switches.get_mut(&server.plugin_key) else {
+                continue;
+            };
+            let native = &mut plugin[MCP_SERVERS_KEY][name];
+            native[ENTRY_SWITCH_MEMBER] = Value::Bool(true);
+            for key in [
+                ENABLED_TOOLS_MEMBER,
+                DISABLED_TOOLS_MEMBER,
+                DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
+                TOOLS_MEMBER,
+            ] {
+                if let Some(value) = entry.remove(key) {
+                    native[key] = value;
                 }
             }
         }
         Ok(())
     }
 
-    /// Merges only the plugin server switches, preserving the session pack's exclusions.
+    /// Preserve the pack's exclusions when merging the per-installation switches.
     pub(crate) fn apply_plugin_switches(&self, config: &mut Map<String, Value>) {
         if self.plugin_switches.is_empty() {
+            // Copies and subscriptions need neither plugin tools nor a catalog read.
+            config.insert("features.plugins".to_owned(), Value::Bool(false));
             return;
         }
-        let plugins = config
-            .entry(PLUGINS_KEY.to_owned())
-            .or_insert_with(|| json!({}));
+        let plugins = config.entry(PLUGINS_KEY).or_insert_with(|| json!({}));
         for (id, settings) in &self.plugin_switches {
-            plugins[id.as_str()][MCP_SERVERS_KEY] = settings[MCP_SERVERS_KEY].clone();
+            if !is_switched_off(&plugins[id]) {
+                plugins[id] = settings.clone();
+            }
         }
     }
 }

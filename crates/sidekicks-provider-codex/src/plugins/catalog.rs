@@ -108,10 +108,7 @@ impl Listing {
             for plugin in &market.plugins {
                 addresses
                     .entry(plugin.id.clone())
-                    .or_insert_with(|| PluginAddress {
-                        marketplace: Arc::clone(&marketplace),
-                        name: plugin.name.clone(),
-                    });
+                    .or_insert_with(|| PluginAddress::new(Arc::clone(&marketplace), plugin));
             }
         }
         addresses
@@ -163,6 +160,7 @@ mod tests {
             .map(|number| {
                 json!({
                     "id":format!("id-{number}"),"name":format!("plugin-{number}"),
+                    "remotePluginId":format!("remote-{number}"),
                     "source":{"type":"remote"},"installed":false,"enabled":false
                 })
             })
@@ -187,7 +185,7 @@ mod tests {
         assert!(rows.iter().all(|row| row.carries.is_none()));
         let detail = async {
             let sent = scripted.next_request(PLUGIN_READ_METHOD).await;
-            assert_eq!(sent["params"]["pluginName"], "plugin-142");
+            assert_eq!(sent["params"]["pluginName"], "remote-142");
             assert_eq!(
                 sent["params"]["remoteMarketplaceName"],
                 "workspace-directory"

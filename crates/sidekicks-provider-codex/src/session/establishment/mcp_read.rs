@@ -66,19 +66,18 @@ pub(crate) async fn read_codex_loaded_servers(
 ) -> Result<CodexLoadedServers, CodexError> {
     let trusts_project = purpose != CodexServerRead::UntrustedCopy;
     let read = read_codex_config::<Value>(connection, Some(worktree), trusts_project).await?;
-    let with_plugins = read.config["plugins"].as_object().is_some_and(|plugins| {
-        plugins.keys().any(|key| {
-            key.rsplit_once('@').is_some_and(|(_, market)| {
-                !market.starts_with(sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX)
-            })
-        })
-    });
+    let with_plugins = read.config["features"]["plugins"] != Value::Bool(false);
     let mut loaded = CodexLoadedServers::of_read(read);
     if purpose != CodexServerRead::Session {
         loaded.disable_apps();
-    }
-    if with_plugins {
-        loaded.note_plugins(crate::plugins::installed_servers(connection, &[worktree]).await?);
+    } else if with_plugins {
+        // A remote install can exist without a local plugin key. Leave unconfirmed plugins
+        // off for this call while allowing ordinary work on the verified configuration.
+        let mut catalog = crate::plugins::InstalledCatalog::new(connection);
+        match catalog.servers(&[worktree]).await {
+            Ok(catalog) => loaded.note_plugins(catalog),
+            Err(_) => tracing::warn!("Codex could not list installed plugins"),
+        }
     }
     if purpose != CodexServerRead::Session && !loaded.has_connector_approvals() {
         return Ok(loaded);

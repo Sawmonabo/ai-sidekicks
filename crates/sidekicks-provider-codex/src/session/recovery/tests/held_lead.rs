@@ -85,6 +85,7 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
         loop {
             let sent = script.next_sent().await;
             let answer = match sent["method"].as_str() {
+                Some("plugin/installed") => json!({"marketplaces": []}),
                 Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
                 Some("configRequirements/read") => json!({"requirements": null}),
                 Some("thread/resume") => {

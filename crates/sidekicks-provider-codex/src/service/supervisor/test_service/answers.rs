@@ -151,6 +151,7 @@ pub(crate) async fn answer_as_codex_service(
                 "nextCursor": null,
             }}),
             Some("configRequirements/read") => json!({"id": id, "result": {"requirements": null}}),
+            Some("plugin/installed") => json!({"id": id, "result": {"marketplaces": []}}),
             Some("config/read") if replies.config_read.is_some() => {
                 json!({"id": id, "result": replies.config_read})
             }

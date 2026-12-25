@@ -10,6 +10,7 @@ use sidekicks_provider::inbound_json::decode_inbound_json;
 /// A root manifest only takes precedence when it identifies the Agent Plugins format.
 pub(crate) const AGENT_MANIFEST: &str = "plugin.json";
 const AGENT_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
+const REMOTE_RECEIPT: &str = ".codex-remote-plugin-install.json";
 const MANIFESTS: [&str; 3] = [
     ".codex-plugin/plugin.json",
     ".claude-plugin/plugin.json",
@@ -27,11 +28,12 @@ pub(crate) struct Package {
 }
 
 /// The provider's selected package, relative to the terminal or account running it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Installation {
     marketplace: String,
     name: String,
-    version: String,
+    version: Option<String>,
+    remote_id: Option<String>,
 }
 
 impl Package {
@@ -73,8 +75,16 @@ impl Package {
 
 impl Installation {
     /// Each field identifies one directory within the provider's cache.
-    pub(super) fn new(marketplace: &str, name: &str, version: &str) -> Option<Self> {
-        for segment in [marketplace, name, version] {
+    pub(super) fn new(
+        marketplace: &str,
+        name: &str,
+        version: Option<&str>,
+        remote_id: Option<&str>,
+    ) -> Option<Self> {
+        if remote_id.is_some_and(|id| id.trim().is_empty() || version.is_none()) {
+            return None;
+        }
+        for segment in [marketplace, name].into_iter().chain(version) {
             if Path::new(segment).file_name()? != segment {
                 return None;
             }
@@ -82,7 +92,8 @@ impl Installation {
         Some(Self {
             marketplace: marketplace.to_owned(),
             name: name.to_owned(),
-            version: version.to_owned(),
+            version: version.map(str::to_owned),
+            remote_id: remote_id.map(str::to_owned),
         })
     }
 
@@ -95,34 +106,72 @@ impl Installation {
         else {
             return Ok(None);
         };
-        let Some(exact) = child(&base, &self.version) else {
+        let Some(receipt) = child(&base, REMOTE_RECEIPT) else {
             return Ok(None);
         };
-        if exact.try_exists()? {
-            return Package::read(exact);
+        if let Some(remote_id) = &self.remote_id {
+            // For remote packages the version identifies the exact installed directory.
+            let Some(exact) = self
+                .version
+                .as_ref()
+                .and_then(|version| child(&base, version))
+            else {
+                return Ok(None);
+            };
+            let bytes = read_bytes(&receipt)?;
+            let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+                return Ok(None);
+            };
+            if record["schema_version"] != 1
+                || record["remote_plugin_id"].as_str().map(str::trim) != Some(remote_id.as_str())
+            {
+                return Ok(None);
+            }
+            return Ok(
+                Package::read(exact)?.filter(|package| package.manifest["name"] == self.name)
+            );
+        }
+        // A local catalog name cannot authorize a remote installation.
+        if receipt.try_exists()? {
+            return Ok(None);
         }
         let entries = match std::fs::read_dir(&base) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut found = None;
+        // Codex always prefers `local`. Otherwise the catalog can describe a different
+        // revision from the one Codex loads. Never guess among eligible cache directories,
+        // including a malformed newer installation with no readable manifest.
+        let mut selected = None;
+        let mut ambiguous = false;
         for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let Some(package) = Package::read(entry.path())? else {
+            let Ok(version) = entry.file_name().into_string() else {
                 continue;
             };
-            if package.manifest["name"] == self.name && package.manifest["version"] == self.version
-            {
-                if found.is_some() {
-                    return Ok(None);
-                }
-                found = Some(package);
+            if !version.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+')
+            }) {
+                continue;
             }
+            if version == "local" {
+                selected = Some(entry.path());
+                ambiguous = false;
+                break;
+            }
+            ambiguous |= selected.replace(entry.path()).is_some();
         }
-        Ok(found)
+        let Some(folder) = selected.filter(|_| !ambiguous) else {
+            return Ok(None);
+        };
+        Ok(Package::read(folder)?.filter(|package| {
+            package.manifest["name"] == self.name
+                && package.manifest["version"].as_str() == self.version.as_deref()
+                && (self.version.is_some() || package.manifest["version"].is_null())
+        }))
     }
 }

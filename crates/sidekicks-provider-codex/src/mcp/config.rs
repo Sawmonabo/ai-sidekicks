@@ -4,6 +4,7 @@
 //! plus the servers of the plugins in the terminal's Codex folder. Private inputs stay inside
 //! the read. Each declaration in the inventory keeps only the names of credentials.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -20,8 +21,10 @@ use sidekicks_provider::driver::mcp_server::write::McpServerEntry;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 
 use crate::config_read::{CodexConfigRead, read_codex_config};
-use crate::mcp::config::attribution::{attribute_codex_mcp_servers, plugin_switch_origin};
-use crate::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
+use crate::mcp::config::attribution::{
+    PLUGINS_KEY, attribute_codex_mcp_servers, plugin_switch_origin,
+};
+use crate::mcp::config::plugins::{CodexPluginServer, server_entries};
 use crate::mcp::config::server_entry::CodexServerTransport;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
@@ -165,7 +168,7 @@ pub(crate) async fn read_codex_mcp_config(
         read: read_codex_config(connection, Some(home), true).await?,
     });
     let mut failed_roots = Vec::new();
-    let mut folders = Vec::with_capacity(roots.len());
+    let mut folders = vec![home];
     for root in roots {
         match read_codex_config(connection, Some(&root.folder), true).await {
             Ok(read) => {
@@ -200,13 +203,59 @@ pub(crate) async fn read_codex_mcp_config(
             version: config_version(&read.read),
         })
         .collect();
-    let servers = read_plugin_server_entries(connection, plugin_home, &folders).await?;
+    // A catalog request across several folders unions enablement. Preserve each folder's
+    // answer and read a shared package just once, omitting conflicting identities.
+    let mut installed = BTreeMap::<String, Option<crate::plugins::InstalledServers>>::new();
+    let mut by_place = Vec::with_capacity(reads.len());
+    let mut catalog = crate::plugins::InstalledCatalog::new(connection);
+    for (read, folder) in reads.iter().zip(folders) {
+        let mut ids = BTreeSet::new();
+        let features = read.read.config.get("features");
+        if !features.is_some_and(|value| value["plugins"] == false) {
+            let plugins = match catalog.servers(&[folder]).await {
+                Ok(plugins) => plugins,
+                Err(error) if read.root.is_none() => return Err(error),
+                Err(_) => {
+                    tracing::warn!("Codex could not list this project’s plugins");
+                    Vec::new()
+                }
+            };
+            for plugin in plugins {
+                ids.insert(plugin.id.clone());
+                installed
+                    .entry(plugin.id.clone())
+                    .and_modify(|previous| {
+                        if previous.as_ref() != Some(&plugin) {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(Some(plugin));
+            }
+        }
+        by_place.push(ids);
+    }
+    let installed: Vec<_> = installed.into_values().flatten().collect();
+    let servers = server_entries(plugin_home, &installed).await.declarations;
+    let empty = Map::new();
     for server in &servers {
         let binding = &server.declaration.binding;
-        for (read, config) in reads.iter().zip(&mut reading.session_configs) {
+        for ((read, config), ids) in reads
+            .iter()
+            .zip(&mut reading.session_configs)
+            .zip(&by_place)
+        {
+            if !ids.contains(&server.plugin_key) {
+                continue;
+            }
+            let policy = read
+                .read
+                .config
+                .get(PLUGINS_KEY)
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
             config.servers.push(SessionToolServer {
                 binding: binding.clone(),
-                is_enabled: true,
+                is_enabled: server.is_enabled(policy),
             });
             if let Some(origin) =
                 plugin_switch_origin(read, &server.plugin_key, binding.server_name().as_str())

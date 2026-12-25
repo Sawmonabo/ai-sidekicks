@@ -29,7 +29,7 @@ use super::config::server_entry::{
     OMIT_TOOLS_FROM_MEMBER, REQUIRED_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER,
     TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
 };
-use super::inspection::Listing;
+use super::inspection::{ListedServer, Listing};
 use super::resources::effective_reach;
 use super::session_table::{CodexLoadedServers, is_kept_by_codex, switched_on_here};
 use crate::permission_level::codex_repository_root;
@@ -227,6 +227,8 @@ pub(crate) struct RoutingPolicy {
     /// Whether a stdio plugin declaration can be installed on the route.
     pub(super) front_plugins: bool,
     front_config: bool,
+    // Private, single-attempt evidence for a program leaving Codex's native plugin route.
+    listed: Vec<ListedServer>,
     refused: HashSet<String>,
     selected: HashMap<McpServerName, McpServerBindingRef>,
     tools: McpToolSettings,
@@ -251,9 +253,9 @@ impl RoutingPolicy {
         let list = Listing::read(service, Some(folder), routes).await?;
         let refused: HashSet<_> = list
             .servers
-            .into_iter()
+            .iter()
             .filter(|row| row.requirement().is_some())
-            .map(|row| row.name)
+            .map(|row| row.name.clone())
             .collect();
         servers.retain(|name, _| {
             !DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()) || !refused.contains(name)
@@ -262,6 +264,7 @@ impl RoutingPolicy {
         Ok(Self {
             front_plugins: front_config,
             front_config,
+            listed: list.servers,
             refused,
             ..Self::default()
         })
@@ -304,10 +307,14 @@ impl RoutingPolicy {
     }
 
     /// A sandbox wrap must never turn a refused plugin server into an allowed command.
-    pub(super) fn allows_plugin(&self, server: &super::config::plugins::CodexPluginServer) -> bool {
-        !self
-            .refused
-            .contains(server.declaration.binding.server_name().as_str())
+    pub(super) fn allows_plugin(
+        &self,
+        server: &super::config::plugins::CodexPluginServer,
+        entry: &Map<String, Value>,
+    ) -> bool {
+        let name = server.declaration.binding.server_name().as_str();
+        let mut matches = self.listed.iter().filter(|row| row.name == name);
+        matches.next().is_some_and(|row| row.permits(name, entry)) && matches.next().is_none()
     }
 
     /// Applies the sandboxed and approval-adjusted table to the daemon's client and sends

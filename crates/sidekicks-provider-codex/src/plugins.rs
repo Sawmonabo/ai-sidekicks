@@ -9,6 +9,7 @@ use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginCarriedItems, PluginInstallRequest,
@@ -32,9 +33,8 @@ use sidekicks_provider::wsl::GuestHome;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
-    MARKETPLACE_ADD_METHOD, MARKETPLACE_REMOVE_METHOD, McpServerStatusDetail,
-    PLUGIN_INSTALL_METHOD, PLUGIN_INSTALLED_METHOD, PLUGIN_LIST_METHOD, PLUGIN_READ_METHOD,
-    PLUGIN_UNINSTALL_METHOD,
+    MARKETPLACE_ADD_METHOD, MARKETPLACE_REMOVE_METHOD, PLUGIN_INSTALL_METHOD,
+    PLUGIN_INSTALLED_METHOD, PLUGIN_LIST_METHOD, PLUGIN_READ_METHOD, PLUGIN_UNINSTALL_METHOD,
 };
 use crate::lifecycle::CodexDriver;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
@@ -57,6 +57,8 @@ const INSTALL_RECORD: &str = ".codex-marketplace-install.json";
 #[derive(Deserialize)]
 struct Listing {
     marketplaces: Vec<Marketplace>,
+    #[serde(default, rename = "marketplaceLoadErrors")]
+    load_errors: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +72,7 @@ struct Marketplace {
 #[serde(rename_all = "camelCase")]
 struct Summary {
     id: String,
+    remote_plugin_id: Option<String>,
     name: String,
     source: Value,
     interface: Option<Interface>,
@@ -101,6 +104,7 @@ struct Detail {
     apps: Vec<apps::App>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct MarketplaceLocation {
     name: String,
     path: Option<PathBuf>,
@@ -111,10 +115,12 @@ struct Selection {
     plugin: Summary,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PluginAddress {
     marketplace: Arc<MarketplaceLocation>,
+    id: String,
     name: String,
+    remote_plugin_id: Option<String>,
 }
 
 impl Marketplace {
@@ -142,26 +148,49 @@ impl Listing {
 }
 
 impl PluginAddress {
-    fn params(&self) -> Value {
+    fn new(marketplace: Arc<MarketplaceLocation>, plugin: &Summary) -> Self {
+        Self {
+            marketplace,
+            id: plugin.id.clone(),
+            name: plugin.name.clone(),
+            remote_plugin_id: plugin.remote_plugin_id.clone(),
+        }
+    }
+
+    fn params(&self) -> Result<Value, CodexError> {
         if let Some(path) = &self.marketplace.path {
-            json!({"marketplacePath":path, "pluginName":self.name})
+            Ok(json!({"marketplacePath":path, "pluginName":self.name}))
         } else {
-            json!({"remoteMarketplaceName":self.marketplace.name, "pluginName":self.name})
+            // Despite the protocol field name the remote endpoint takes the provider id.
+            let id = self
+                .remote_plugin_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    CodexError::Driver(plugin_failure("Codex didn't identify the remote plugin."))
+                })?;
+            Ok(json!({"remoteMarketplaceName":self.marketplace.name, "pluginName":id}))
         }
     }
 
     async fn detail(&self, connection: &CodexAppServerConnection) -> Result<Detail, CodexError> {
-        let reading: Reading = request(connection, PLUGIN_READ_METHOD, self.params()).await?;
+        let reading: Reading = request(connection, PLUGIN_READ_METHOD, self.params()?).await?;
+        let plugin = &reading.plugin.summary;
+        if plugin.id != self.id
+            || plugin.name != self.name
+            || plugin.remote_plugin_id != self.remote_plugin_id
+        {
+            return Err(CodexError::Driver(plugin_failure(
+                "Codex returned details for another plugin.",
+            )));
+        }
         Ok(reading.plugin)
     }
 }
 
 impl Selection {
     fn address(&self) -> PluginAddress {
-        PluginAddress {
-            marketplace: Arc::clone(&self.marketplace),
-            name: self.plugin.name.clone(),
-        }
+        PluginAddress::new(Arc::clone(&self.marketplace), &self.plugin)
     }
 
     fn section(&self) -> PluginSection {
@@ -218,10 +247,16 @@ impl Selection {
     }
 
     fn installation(&self) -> Option<Installation> {
+        if self.marketplace.path.is_none() != self.plugin.remote_plugin_id.is_some()
+            || self.plugin.id != format!("{}@{}", self.plugin.name, self.marketplace.name)
+        {
+            return None;
+        }
         Installation::new(
             &self.marketplace.name,
             &self.plugin.name,
-            self.plugin.local_version.as_deref()?,
+            self.plugin.local_version.as_deref(),
+            self.plugin.remote_plugin_id.as_deref(),
         )
     }
 
@@ -316,71 +351,136 @@ async fn selection(
         .ok_or_else(|| CodexError::Driver(plugin_failure("Codex no longer lists this plugin.")))
 }
 
-/// The server names Codex associates with a plugin, plus the cache version it selected.
-#[derive(Clone, Debug)]
+/// The provider-selected installation and the server names it reports for this plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InstalledServers {
-    /// Full provider id, as used in a thread's plugin switches.
+    /// The provider's plugin configuration key.
     pub(crate) id: String,
-    /// The plugin namespace used by a server binding.
-    pub(crate) name: String,
+    /// An exact binding includes the remote identity on shared marketplaces.
+    pub(crate) scope: PluginToken,
     /// The package this service selected for the plugin.
-    pub(crate) installation: Option<Installation>,
-    /// Names from the provider's status read and plugin detail.
+    pub(crate) installation: Installation,
+    /// Names in the catalog, including servers switched off.
     pub(crate) servers: BTreeSet<String>,
 }
 
-/// Reads the service's own plugin ids and versions. A status lists connected servers while
-/// plugin details also list disabled servers that can be switched back on.
-pub(crate) async fn installed_servers(
-    connection: &CodexAppServerConnection,
-    folders: &[&Path],
-) -> Result<Vec<InstalledServers>, CodexError> {
-    let listing: Listing =
-        request(connection, PLUGIN_INSTALLED_METHOD, json!({"cwds":folders})).await?;
-    let entries = listing
-        .selections()
-        .filter(|entry| entry.plugin.installed && entry.plugin.enabled)
-        .collect::<Vec<_>>();
-    if entries.is_empty() {
-        return Ok(Vec::new());
+impl InstalledServers {
+    /// A saved grant cannot follow the same short name to another marketplace or workspace.
+    pub(crate) fn for_binding<'a>(
+        plugins: &'a [Self],
+        binding: &McpServerBindingRef,
+    ) -> Option<&'a Self> {
+        let McpServerBindingRef::Plugin {
+            scope_ref,
+            server_name,
+            ..
+        } = binding
+        else {
+            return None;
+        };
+        plugins.iter().find(|plugin| {
+            plugin.scope == *scope_ref && plugin.servers.contains(server_name.as_str())
+        })
     }
-    let mut by_id = BTreeMap::<String, BTreeSet<String>>::new();
-    crate::mcp::status_list::list_codex_mcp_server_status_pages(
-        connection,
-        None,
-        None,
-        McpServerStatusDetail::ToolsAndAuthOnly,
-        |rows| {
-            for row in rows.as_array().into_iter().flatten() {
-                if let (Some(id), Some(name)) = (row["pluginId"].as_str(), row["name"].as_str()) {
-                    by_id
-                        .entry(id.to_owned())
-                        .or_default()
-                        .insert(name.to_owned());
+}
+
+/// One inventory read. Enablement is local to the folder but the detail request names
+/// only a marketplace and plugin. Share that answer only for the exact same installation.
+pub(crate) struct InstalledCatalog<'service> {
+    connection: &'service CodexAppServerConnection,
+    details: BTreeMap<(PluginAddress, Option<String>), Option<BTreeSet<String>>>,
+}
+
+impl<'service> InstalledCatalog<'service> {
+    /// A fresh snapshot on this service.
+    pub(crate) fn new(connection: &'service CodexAppServerConnection) -> Self {
+        Self {
+            connection,
+            details: BTreeMap::new(),
+        }
+    }
+
+    /// Reads the catalog alone. A global status request can start every configured server
+    /// before admission. Missing or ambiguous installations stay off. Fails on a lost listing.
+    pub(crate) async fn servers(
+        &mut self,
+        folders: &[&Path],
+    ) -> Result<Vec<InstalledServers>, CodexError> {
+        let listing: Listing = request(
+            self.connection,
+            PLUGIN_INSTALLED_METHOD,
+            json!({"cwds":folders}),
+        )
+        .await?;
+        if !listing.load_errors.is_empty() {
+            tracing::warn!(
+                count = listing.load_errors.len(),
+                "Codex omitted unreadable marketplaces"
+            );
+        }
+        let mut entries = BTreeMap::new();
+        for selection in listing.selections().filter(|entry| entry.plugin.installed) {
+            // Two marketplace paths claiming one id provide no unique installation.
+            entries
+                .entry(selection.plugin.id.clone())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(selection));
+        }
+        let mut result = Vec::new();
+        for selection in entries
+            .into_values()
+            .flatten()
+            .filter(|entry| entry.plugin.enabled)
+        {
+            let Some(installation) = selection.installation() else {
+                continue;
+            };
+            let plugin = &selection.plugin;
+            let scope = match (&selection.marketplace.path, &plugin.remote_plugin_id) {
+                (Some(_), None) => plugin.id.clone(),
+                (None, Some(id)) if !id.is_empty() && !id.contains('@') => {
+                    format!("{}@{id}", plugin.id)
                 }
-            }
-        },
-    )
-    .await?;
-    let mut result = Vec::new();
-    for selection in entries {
-        let mut servers = by_id.remove(&selection.plugin.id).unwrap_or_default();
-        match selection.address().detail(connection).await {
-            Ok(detail) => servers.extend(detail.mcp_servers),
-            Err(error) => {
-                tracing::warn!(%error,"Codex could not read an installed plugin's server list");
+                _ => continue,
+            };
+            let Ok(scope) = PluginToken::new(scope) else {
+                continue;
+            };
+            let key = (selection.address(), plugin.local_version.clone());
+            let names = match self.details.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let detail = entry.key().0.detail(self.connection).await;
+                    let names = match detail {
+                        Ok(detail)
+                            if detail.summary.local_version == plugin.local_version
+                                && detail.summary.installed
+                                && detail
+                                    .mcp_servers
+                                    .iter()
+                                    .all(|name| !name.trim().is_empty()) =>
+                        {
+                            Some(detail.mcp_servers.into_iter().collect())
+                        }
+                        _ => {
+                            tracing::warn!("Codex could not confirm an installed plugin");
+                            None
+                        }
+                    };
+                    entry.insert(names)
+                }
+            };
+            if let Some(servers) = names {
+                result.push(InstalledServers {
+                    id: selection.plugin.id,
+                    scope,
+                    installation,
+                    servers: servers.clone(),
+                });
             }
         }
-        if !servers.is_empty() {
-            result.push(InstalledServers {
-                installation: selection.installation(),
-                id: selection.plugin.id,
-                name: selection.plugin.name,
-                servers,
-            });
-        }
+        Ok(result)
     }
-    Ok(result)
 }
 
 impl CodexDriver {
@@ -584,7 +684,7 @@ impl ProviderPlugins for CodexDriver {
                         let connection = service.connection()?;
                         let plugin = selection(&connection, &request.id, None).await?;
                         connection
-                            .request(PLUGIN_INSTALL_METHOD, &plugin.params())
+                            .request(PLUGIN_INSTALL_METHOD, &plugin.params()?)
                             .await?;
                         Ok(())
                     },

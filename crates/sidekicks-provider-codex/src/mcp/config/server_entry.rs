@@ -405,6 +405,13 @@ pub(crate) fn read_approval_members(
                 DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
                 TOOL_APPROVAL_MODE_MEMBER,
             );
+            inherit_approval(
+                &mut overrides,
+                entry,
+                TOOLS_MEMBER,
+                APPROVALS_REVIEWER_MEMBER,
+                APPROVALS_REVIEWER_MEMBER,
+            );
             for member in [
                 DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
                 APPROVALS_REVIEWER_MEMBER,
@@ -430,6 +437,12 @@ pub(crate) fn read_approval_members(
                 .filter(|value| !value.is_null())
             {
                 overrides[TOOLS_MEMBER][tool][TOOL_APPROVAL_MODE_MEMBER] = mode(value);
+            }
+            if let Some(value) = settings
+                .get(APPROVALS_REVIEWER_MEMBER)
+                .filter(|value| !value.is_null())
+            {
+                overrides[TOOLS_MEMBER][tool][APPROVALS_REVIEWER_MEMBER] = reviewer(value);
             }
         }
         for (link, settings) in entry[APP_LINKS_MEMBER].as_object().into_iter().flatten() {
@@ -463,6 +476,36 @@ fn inherit_approval(overrides: &mut Value, home: &Value, group: &str, default: &
             }
         }
     }
+}
+
+/// A Codex plugin may augment a stdio declaration with inherited variable names only
+/// from another stdio declaration. Mixed transports cannot grant environment access.
+pub(super) fn is_stdio_overlay(entry: &Map<String, Value>) -> bool {
+    const HTTP_MEMBERS: [&str; 9] = [
+        URL_MEMBER,
+        BEARER_TOKEN_ENV_VAR_MEMBER,
+        BEARER_TOKEN_MEMBER,
+        HTTP_HEADERS_HELPER_MEMBER,
+        HTTP_HEADERS_MEMBER,
+        ENV_HTTP_HEADERS_MEMBER,
+        OAUTH_MEMBER,
+        OAUTH_RESOURCE_MEMBER,
+        AUTH_MEMBER,
+    ];
+    entry.get(COMMAND_MEMBER).is_some_and(Value::is_string)
+        && HTTP_MEMBERS
+            .iter()
+            .all(|key| entry.get(*key).is_none_or(Value::is_null))
+        && entry.get(ENV_MEMBER).is_none_or(|env| {
+            env.is_null()
+                || env
+                    .as_object()
+                    .is_some_and(|env| env.values().all(Value::is_string))
+        })
+        && entry
+            .get(CWD_MEMBER)
+            .is_none_or(|cwd| cwd.is_null() || cwd.is_string())
+        && CodexServerEntry::deserialize(entry).is_ok()
 }
 
 /// The names of the variables a stdio server reads, once each: each name its entry's `env` sets,

@@ -16,29 +16,29 @@ pub(crate) fn fork_reply(thread_id: &str, request: &Value) -> Value {
     })
 }
 
-/// Answers, as the service, the two `config/read`s of the servers on a conversation's
-/// folder and of no folder, each with an empty config.
+/// Answers the conversation's project, plugin catalog and account settings reads.
 pub(crate) async fn answer_loaded_servers_reads(script: &mut ScriptedService) {
-    answer_config_reads(script, 2).await;
+    answer_config_read(script).await;
+    let listing = script.next_sent().await;
+    assert_eq!(listing["method"], "plugin/installed");
+    script.answer(&listing, &json!({"marketplaces": []}));
+    answer_config_read(script).await;
 }
 
 /// Answers the account and personal settings reads with no denies or extra folders.
 pub(crate) async fn answer_personal_permissions_reads(script: &mut ScriptedService) {
     for _ in 0..2 {
-        answer_config_reads(script, 1).await;
+        answer_config_read(script).await;
         let read = script.next_sent().await;
         assert_eq!(read["method"], "configRequirements/read");
         script.answer(&read, &json!({"requirements": null}));
     }
 }
 
-// Answers the next `count` sent messages, each a `config/read`, with an empty config and layers.
-async fn answer_config_reads(script: &mut ScriptedService, count: usize) {
-    for _ in 0..count {
-        let read = script.next_sent().await;
-        assert_eq!(read["method"], "config/read");
-        script.answer(&read, &json!({"config": {}, "origins": {}, "layers": []}));
-    }
+async fn answer_config_read(script: &mut ScriptedService) {
+    let read = script.next_sent().await;
+    assert_eq!(read["method"], "config/read");
+    script.answer(&read, &json!({"config": {}, "origins": {}, "layers": []}));
 }
 
 /// Answers, as the service, a fork of [`TEST_THREAD`] onto `fork_thread_id`

@@ -19,7 +19,6 @@ use super::{CodexServerEntryReader, run_login};
 use crate::config_read::read_codex_config;
 use crate::lifecycle::CodexDriver;
 use crate::lifecycle::naming::compose_quiet_thread_config;
-use crate::mcp::config::attribution::PLUGINS_KEY;
 use crate::mcp::config::plugins::server_entries;
 use crate::mcp::config::server_entry::{CodexServerTransport, URL_MEMBER};
 use crate::mcp::inspection::unreported_identity;
@@ -141,9 +140,12 @@ impl CodexDriver {
             })
         };
         if matches!(binding, McpServerBindingRef::Plugin { .. }) {
-            let installed = crate::plugins::installed_servers(&connection, &[&folder]).await?;
+            let installed = crate::plugins::InstalledCatalog::new(&connection)
+                .servers(&[&folder])
+                .await?;
             let servers = server_entries(&service.home().codex_home, &installed).await;
             let selected = servers
+                .declarations
                 .iter()
                 .find(|server| {
                     server.declaration.binding == *binding
@@ -158,11 +160,13 @@ impl CodexDriver {
                 .ok_or_else(missing)?;
             // Keep the plugin identity. A top-level copy would change the redirect mode.
             config.remove("features.plugins");
-            let mut loaded = CodexLoadedServers::default();
-            loaded.note_plugins(installed);
+            let mut loaded = CodexLoadedServers::of_read(
+                read_codex_config::<Value>(&connection, Some(&folder), true).await?,
+            );
+            if !loaded.admit_sign_in(selected, &servers) {
+                return Err(missing());
+            }
             loaded.apply_plugin_switches(&mut config);
-            config.get_mut(PLUGINS_KEY).ok_or_else(missing)?[&selected.plugin_key]
-                [MCP_SERVERS_KEY][name][ENTRY_SWITCH_MEMBER] = Value::Bool(true);
         } else {
             let mut reader =
                 CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)

@@ -24,9 +24,10 @@ use crate::app_server_protocol::{
     AskForApproval, MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD, McpServerStatusDetail, SandboxMode,
     THREAD_START_METHOD, ThreadStartParams,
 };
-use crate::mcp::config::plugins::CodexPluginServer;
+use crate::mcp::config::plugins::{CodexPluginServer, prepare_plugin_data};
 use crate::mcp::config::server_name_at;
 use crate::mcp::config::{CodexMcpConfigReading, CodexMcpRoot};
+use crate::mcp::inspection::ListedServer;
 use crate::mcp::status_list::{list_codex_mcp_server_status_pages, list_codex_mcp_server_statuses};
 use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
@@ -61,6 +62,8 @@ pub(crate) struct CodexProbedServer {
     /// Whether Codex's requirements keep it from starting, so no startup notice is waited for and
     /// an entry the probe would send is not sent.
     pub(crate) is_kept_out: bool,
+    /// Agent Plugin data needed by an admitted stdio declaration.
+    data_folder: Option<PathBuf>,
 }
 
 /// How the probe's conversation is told to start one server.
@@ -88,7 +91,7 @@ pub(crate) fn codex_probe_targets(
 /// The conversations the probe of `targets` starts, each at a place one is loaded: a project's or
 /// a root's own binding at its root; any other at the first attached root that loads it, else at
 /// the person's home folder, where no attached root re-declares its name; a plugin's server, sent
-/// whole, at the first place. Each starts as that place's own merge has it: switched on by name
+/// whole, at a place where the plugin is enabled. Each starts as that place's own merge has it: switched on by name
 /// where the merge there switches it off. A target no place loads, at a root that is not attached,
 /// or a plugin's server no installed plugin declares, is logged and not probed.
 pub(crate) fn plan_codex_mcp_probe(
@@ -158,7 +161,9 @@ pub(crate) fn plan_codex_mcp_probe(
                     );
                     continue;
                 };
-                CodexProbedServerStart::Sent(plugin_server.compose_codex_entry())
+                let mut entry = plugin_server.compose_codex_entry();
+                entry.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
+                CodexProbedServerStart::Sent(entry)
             }
         };
         let is_kept_out = match start {
@@ -198,6 +203,7 @@ pub(crate) fn plan_codex_mcp_probe(
             }
         }
         servers_by_place[place_index].push(CodexProbedServer {
+            data_folder: plugin_server.and_then(|server| server.data_folder.clone()),
             wire_name,
             binding: target.binding.clone(),
             start,
@@ -240,13 +246,33 @@ pub(crate) fn plan_codex_mcp_probe(
 /// are read. Fails as the service cannot be reached, or as Codex refuses a conversation or a read.
 pub(crate) async fn probe_codex_mcp_servers(
     service: &CodexService,
-    sites: &[CodexMcpProbeSite],
+    sites: Vec<CodexMcpProbeSite>,
 ) -> Result<Vec<McpProbeReading>, CodexError> {
     let mut readings = Vec::new();
-    for site in sites {
+    for mut site in sites {
+        let mut admitted = Vec::new();
+        for server in site.servers {
+            if !server.is_kept_out
+                && matches!(server.binding, McpServerBindingRef::Plugin { .. })
+                && let CodexProbedServerStart::Sent(entry) = &server.start
+            {
+                let name = server.binding.server_name();
+                let reported = ListedServer::get(service, &site.folder, name).await;
+                if !reported.is_ok_and(|row| row.permits(name.as_str(), entry)) {
+                    // Unknown is distinct from an explicit provider refusal.
+                    readings.push(read_server(&server, None));
+                    continue;
+                }
+            }
+            admitted.push(server);
+        }
+        if admitted.is_empty() {
+            continue;
+        }
+        site.servers = admitted;
         let (events, frames) = CodexDetachedFrames::new();
         let connection = service.open_detached_connection(events).await?;
-        readings.extend(probe_site(service, connection, frames, site).await?);
+        readings.extend(probe_site(service, connection, frames, &site).await?);
     }
     Ok(readings)
 }
@@ -303,7 +329,27 @@ fn find_probe_place(
         } => places.iter().position(|(_, root)| {
             root.is_some_and(|root| root.root.path == *scope_ref && root.root.place == *place)
         }),
-        McpServerBindingRef::Plugin { .. } | McpServerBindingRef::Connector { .. } => Some(0),
+        McpServerBindingRef::Connector { .. } => None,
+        McpServerBindingRef::Plugin { .. } => {
+            let enabled = |root| {
+                reading.session_configs.iter().any(|config| {
+                    config.root.as_ref() == root
+                        && config
+                            .servers
+                            .iter()
+                            .any(|server| server.binding == *binding && server.is_enabled)
+                })
+            };
+            places
+                .iter()
+                .position(|(_, root)| enabled(root.map(|root| &root.root)))
+                .or_else(|| {
+                    enabled(None).then(|| {
+                        places.push((home.to_path_buf(), None));
+                        places.len() - 1
+                    })
+                })
+        }
         McpServerBindingRef::User { .. } | McpServerBindingRef::Managed { .. } => places
             .iter()
             .position(|(_, root)| {
@@ -345,6 +391,11 @@ async fn probe_site(
     mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
     site: &CodexMcpProbeSite,
 ) -> Result<Vec<McpProbeReading>, CodexError> {
+    for server in &site.servers {
+        if !server.is_kept_out && matches!(server.start, CodexProbedServerStart::Sent(_)) {
+            prepare_plugin_data(server.data_folder.as_deref()).await?;
+        }
+    }
     let thread_id = start_probe_thread(
         service,
         &connection,

@@ -267,7 +267,8 @@ macro_rules! binding_addressed {
                 Plugin {
                     /// The provider.
                     provider: $crate::provider::id::ProviderId,
-                    /// The plugin's name.
+                    /// The provider's plugin identity. Codex includes the marketplace and,
+                    /// for a remote plugin, its remote id. Claude Code uses its plugin name.
                     scope_ref: $crate::plugin::PluginToken,
                     /// The server's name.
                     server_name: $crate::mcp::server::McpServerName,

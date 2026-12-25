@@ -21,9 +21,10 @@ type McpApprovalMode = "auto" | "prompt" | "writes" | "approve"; // Codex-native
 // canonical non-empty scopeRef (the project root), so unrelated projects can never collapse onto
 // one empty-string PK component. Payload/read-model types compose this union via intersection
 // (never `interface extends` — unions don't extend).
-// A fourth arm names a server an installed plugin carries in its `.mcp.json`, its scopeRef the
-// plugin's name: listed on the MCP servers page as `From plugin <name>` and sent to a session only
-// when switched on for it. Its declaration changes only with the plugin, so mcp.server.upsert and
+// A plugin binding carries the provider's plugin identity in scopeRef. Claude Code uses the
+// plugin name. Codex uses name@marketplace or name@marketplace@remotePluginId. Keep the whole
+// token when saving or applying permissions. The server joins a session only if switched on.
+// Its declaration changes only with the plugin, so mcp.server.upsert and
 // mcp.server.delete refuse it; mcp.server.enabled.update and the tool overrides target it.
 // A binding in a scope the person writes, its declaration in a provider's own config. A `project`
 // or `local` scopeRef is the project's root folder, with `place`, the WSL 2 distribution it is in,
