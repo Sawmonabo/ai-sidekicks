@@ -623,7 +623,7 @@ pub use user_namespace::can_create_user_namespace;
 pub use volume::find_process_mount;
 pub use volume::{
     NotAVolumeId, Volume, VolumeId, VolumeIdentity, check_mount_path, check_no_nested_mounts,
-    create_volume_folder, read_volume_identity, volume_user_folder_name,
+    contains_location, create_volume_folder, read_volume_identity, volume_user_folder_name,
 };
 pub use wake_helper::message::{UnknownWakeMessage, WakeRefusal, WakeReply, WakeRequest};
 #[cfg(not(target_os = "macos"))]

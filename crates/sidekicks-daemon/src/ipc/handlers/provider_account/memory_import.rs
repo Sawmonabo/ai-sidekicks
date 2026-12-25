@@ -47,17 +47,17 @@ pub(super) fn register_provider_account_memory_import(
                             provider: account.provider.clone(),
                         }))
                     })?;
-                let outcome = import_memory(
+                import_memory(
                     &sources.accounts,
                     &sources.spawner,
                     &sources.home_lock,
                     Arc::clone(legs),
-                    account.account_id.clone(),
+                    account.account_id,
+                    &context.cancellation,
+                    |updated| sources.publish_change(method, &device, updated),
                 )
-                .await?;
-                let imported = sources.accounts.read(account.account_id).await?;
-                sources.publish_change(method, &device, &imported);
-                Ok(outcome)
+                .await
+                .map_err(HandlerError::from)
             }
             .boxed()
         },

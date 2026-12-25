@@ -377,9 +377,16 @@ impl GuestRoots {
         Ok(folders)
     }
 
+    /// The account authorized for a write, absent for a personal installation.
+    pub(super) fn selected_account(&self) -> io::Result<(ProviderAccountId, StagedFolder)> {
+        self.account
+            .clone()
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    }
+
     /// Acknowledge only the account this successful guest preparation selected.
     pub(super) async fn confirm(self, spawner: &Spawner, provider: &ProviderId) -> io::Result<()> {
-        let (id, selected) = self.account.clone().ok_or(io::ErrorKind::InvalidInput)?;
+        let (id, selected) = self.selected_account()?;
         let data = self.checked(spawner).await?.data.clone();
         let provider = provider.clone();
         tokio::task::spawn_blocking(move || confirm_guest_home(&data, &id, &provider, selected))
@@ -404,14 +411,20 @@ impl GuestRoots {
 // A running server can lose its Windows mount after it first resolved the paths.
 async fn active_folders(spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
     let folders = guest_folders(spawner)?;
-    let current = tokio::task::spawn_blocking(wsl::runtime_folders).await??;
+    let selected = folders.clone();
+    tokio::task::spawn_blocking(move || require_runtime(&selected)).await??;
+    Ok(folders)
+}
+
+/// Recheck the guest's data and active Windows mount on a disk worker.
+pub(super) fn require_runtime(folders: &wsl::GuestFolders) -> io::Result<()> {
+    let current = wsl::runtime_folders()?;
     GuestRoots {
         data: current.data,
         mounted_data: current.mounted_data,
         account: None,
     }
-    .require(folders)?;
-    Ok(folders)
+    .require(folders)
 }
 
 /// A provider's local configuration and central sign-in, both in the guest's spelling.

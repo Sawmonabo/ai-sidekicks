@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 use super::{MemoryImportError, import_memory};
 use crate::account::home_lock::AccountHomeLock;
@@ -92,6 +93,8 @@ impl Fixture {
             &self.home_lock,
             Arc::clone(legs),
             account.account_id.clone(),
+            &CancellationToken::new(),
+            |updated| assert_eq!(updated.account_id, account.account_id),
         )
         .await
     }

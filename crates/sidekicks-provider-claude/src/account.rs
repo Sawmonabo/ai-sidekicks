@@ -226,10 +226,12 @@ impl ProviderHomeSetupLegs for ClaudeAccountLegs {
 impl ProviderMemoryImportLegs for ClaudeAccountLegs {
     fn memory_import_stores(
         &self,
-        home: &Path,
         guest: Option<&Arc<GuestHome>>,
     ) -> io::Result<Vec<MemoryImportStore>> {
-        memory::claude_memory_import_stores(self, home, guest.map(Arc::as_ref))
+        Ok(memory::claude_memory_import_stores(
+            self,
+            guest.map(Arc::as_ref),
+        ))
     }
 }
 

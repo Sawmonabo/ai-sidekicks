@@ -21,8 +21,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    HeldFolder, PathRules, check_mount_path, create_missing_private_folders, entry_identity,
-    make_folder_link, real_path, remove_tree, wsl,
+    HeldFolder, check_mount_path, contains_location, create_missing_private_folders,
+    entry_identity, make_folder_link, real_path, remove_tree, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -209,14 +209,15 @@ pub fn is_account_home(data_folder: &Path, folder: &Path) -> bool {
     folder.file_name().is_some() && folder.parent() == Some(&*account_homes_folder(data_folder))
 }
 
-/// Whether a personal profile points into private service storage, including through a link.
+/// Whether a personal profile reaches private storage through a link or a bind mount.
 /// In WSL the Linux and Windows services have separate roots under the same login.
 pub async fn is_managed_profile(data: &Path, folder: &Path) -> io::Result<bool> {
     let folder = resolve_real_location(folder).await?;
     let other = wsl::other_data_folder(data);
     for root in [Some(data), other.as_deref()].into_iter().flatten() {
         let root = resolve_real_location(root).await?;
-        if folder == root || PathRules::NATIVE.is_within(&root, &folder) {
+        let selected = folder.clone();
+        if tokio::task::spawn_blocking(move || contains_location(&root, &selected)).await?? {
             return Ok(true);
         }
     }

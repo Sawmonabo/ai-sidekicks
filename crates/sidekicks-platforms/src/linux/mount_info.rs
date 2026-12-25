@@ -22,6 +22,8 @@ pub(crate) struct MountEntry<'a> {
     pub(crate) id: &'a str,
     /// The id of the mount it sits on, which is not in the table for the namespace's root.
     pub(crate) parent_id: &'a str,
+    /// The file system's device numbers, unchanged by a bind mount.
+    pub(crate) device: &'a str,
     /// The folder the mount sits at, decoded.
     pub(crate) mount_point: PathBuf,
     /// The folder of its file system the mount shows at its mount point, decoded.
@@ -32,6 +34,8 @@ pub(crate) struct MountEntry<'a> {
     pub(crate) file_system_type: &'a str,
     /// What is mounted, a device or a name the file system takes, as written.
     pub(crate) source: &'a str,
+    // A Plan 9 mount identifies a Windows drive through its superblock options.
+    options: &'a str,
 }
 
 /// Pins a process with a mount on or inside one of these paths. This includes
@@ -80,6 +84,89 @@ pub fn find_process_mount<'a>(
     Ok(None)
 }
 
+/// Reads all mount rows for a decision that must not miss an alias. Fails
+/// on a malformed row, unlike a best-effort volume lookup.
+pub(crate) fn checked_mount_table() -> io::Result<String> {
+    let table = std::fs::read_to_string(MOUNT_INFO_PATH)?;
+    if table.is_empty() || table.lines().any(|line| read_entry(line).is_none()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(table)
+}
+
+/// Whether an alternate mount puts `path` inside `root`, including a
+/// separately mounted subtree such as the Windows service's WSL data.
+/// Fails when either selection cannot be identified.
+pub(crate) fn contains_alias(root: &Path, path: &Path) -> io::Result<bool> {
+    let table = checked_mount_table()?;
+    let selected = mount_holding(&table, path).ok_or(io::ErrorKind::InvalidData)?;
+    let owner = mount_holding(&table, root).ok_or(io::ErrorKind::InvalidData)?;
+    if owner.contains(root, &selected, path)? {
+        return Ok(true);
+    }
+    for nested in mount_entries(&table).filter(|mount| mount.mount_point.starts_with(root)) {
+        if nested.contains(&nested.mount_point, &selected, path)?
+            && mount_holding(&table, &nested.mount_point).is_some_and(|live| live.id == nested.id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl MountEntry<'_> {
+    fn contains(&self, root: &Path, selected: &Self, path: &Path) -> io::Result<bool> {
+        let root = self.root.join(
+            root.strip_prefix(&self.mount_point)
+                .map_err(io::Error::other)?,
+        );
+        let under = path
+            .strip_prefix(&selected.mount_point)
+            .map_err(io::Error::other)?;
+        let path = selected.root.join(under);
+        if self.device == selected.device && path.starts_with(&root) {
+            return Ok(true);
+        }
+        // Two DrvFs mounts of the same drive need not share a Linux device
+        // number. Compare the Windows locations including the mount roots.
+        let Some(root) = self.windows_location(&root)? else {
+            return Ok(false);
+        };
+        let Some(path) = selected.windows_location(&path)? else {
+            return Ok(false);
+        };
+        let rules = crate::PathRules::Windows;
+        Ok(rules
+            .comparable_components(&path)
+            .starts_with(&rules.comparable_components(&root)))
+    }
+
+    fn windows_location(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        if !super::is_drive_mount(self.file_system_type.as_bytes(), self.options.as_bytes()) {
+            return Ok(None);
+        }
+        let source = if self.file_system_type == "virtiofs" {
+            // WSL names a whole drive `drvfsC` here, while the private
+            // DrvFs mount uses a Windows path. Native shares use arbitrary tags.
+            let Some(drive) = self.source.strip_prefix("drvfs") else {
+                return Ok(None);
+            };
+            if !matches!(drive.as_bytes(), [letter] if letter.is_ascii_alphabetic())
+                || !super::is_wsl_kernel(&std::fs::read(super::KERNEL_RELEASE_PATH)?)
+            {
+                return Ok(None);
+            }
+            PathBuf::from(format!("{drive}:/"))
+        } else {
+            let source = decode(self.source);
+            let source = source.to_str().ok_or(io::ErrorKind::InvalidData)?;
+            PathBuf::from(source.replace('\\', "/"))
+        };
+        let relative = path.strip_prefix("/").map_err(io::Error::other)?;
+        Ok(Some(source.join(relative)))
+    }
+}
+
 /// Each mount the table text `mount_info` lists, in its order; a line without the ` - ` separator
 /// or with too few fields is skipped.
 pub(crate) fn mount_entries(mount_info: &str) -> impl Iterator<Item = MountEntry<'_>> {
@@ -125,20 +212,23 @@ fn read_entry(line: &str) -> Option<MountEntry<'_>> {
     let mut mount_fields = mount_fields.split(' ');
     let id = mount_fields.next()?;
     let parent_id = mount_fields.next()?;
-    let mut mount_fields = mount_fields.skip(1);
+    let device = mount_fields.next()?;
     let written_root = mount_fields.next()?;
     let written_mount_point = mount_fields.next()?;
     let mut file_system_fields = file_system_fields.split(' ');
     let file_system_type = file_system_fields.next()?;
     let source = file_system_fields.next()?;
+    let options = file_system_fields.next()?;
     Some(MountEntry {
         id,
         parent_id,
+        device,
         mount_point: decode(written_mount_point),
         root: decode(written_root),
         written_root,
         file_system_type,
         source,
+        options,
     })
 }
 

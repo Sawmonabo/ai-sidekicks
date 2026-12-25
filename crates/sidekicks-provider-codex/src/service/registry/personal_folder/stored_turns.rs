@@ -201,9 +201,10 @@ impl CodexServiceRegistry {
                     .is_some_and(|live| Arc::ptr_eq(&live, reached))
             };
             let started = async {
-                if !ReadFolderAction::Present(selected.clone())
+                if ReadFolderAction::Present(selected.clone())
                     .apply(&self.dependencies, guest.map(AsRef::as_ref))
                     .await?
+                    .is_none()
                     || !current()
                 {
                     return Ok::<_, CodexError>(None);

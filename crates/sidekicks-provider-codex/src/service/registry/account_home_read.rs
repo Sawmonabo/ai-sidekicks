@@ -284,7 +284,7 @@ impl CodexServiceRegistry {
                 .dependencies
                 .tasks
                 .spawn(async move {
-                    ReadFolderAction::Prepare
+                    let _selection = ReadFolderAction::Prepare
                         .apply(&services, guest.as_deref())
                         .await?;
                     Ok::<_, CodexError>(home_hold)

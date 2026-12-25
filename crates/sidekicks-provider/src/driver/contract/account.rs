@@ -3,7 +3,7 @@
 //! and never branches on which provider it is.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -30,7 +30,7 @@ use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
-use sidekicks_platforms::KeychainSignIn;
+use sidekicks_platforms::{DirectoryIdentity, KeychainSignIn};
 use tokio::sync::oneshot;
 
 use crate::account::credential_home::CredentialHome;
@@ -360,24 +360,43 @@ pub trait ProviderObserveLegs: Send + Sync {
     fn reads_at_turn_end(&self) -> bool;
 }
 
-/// One of the person's own provider memory stores, a folder their own home holds, and the folders
-/// the memory import copies it into, each absolute in the provider's place.
+/// One personal memory store. Only the service that owns the disk can
+/// resolve the managed destinations and enumerate the project's names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryImportStore {
-    /// The folder of the person's own memory, only ever read; it may not stand.
-    pub source: PathBuf,
-    /// Where it is copied, never over a file already there.
-    pub destinations: Vec<PathBuf>,
+    /// The personal profile in the provider's own path syntax.
+    pub profile: PathBuf,
+    /// The provider's folder name inside that profile.
+    pub folder: String,
+    /// Which managed homes receive these files.
+    pub target: MemoryImportTarget,
 }
 
-/// Where a provider keeps the person's own memory and where the memory import copies it for one
-/// account, so the import itself never names a provider.
+/// The provider chooses the scope. The account registry owns the paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryImportTarget {
+    /// Same store name under the selected account and the provider's switching home.
+    AccountAndSwitching {
+        /// The personal folder selected before reading the effective settings.
+        profile_identity: DirectoryIdentity,
+        /// Use this store instead only if the preferred store is absent.
+        if_missing: Option<String>,
+    },
+    /// Only the named subfolder of each project under the store.
+    Projects {
+        /// The provider's one memory folder name, relative to each project.
+        memory: String,
+    },
+    /// The service's shared agent notes on the host.
+    AgentNotes,
+}
+
+/// Where the provider keeps the person's memory and which scope receives it.
 pub trait ProviderMemoryImportLegs: Send + Sync {
-    /// Names the person's memory stores and their destinations in the place where the provider
-    /// runs. Blocks on the provider's settings and the file system and fails if either read fails.
+    /// Reads the personal settings for the selected installation. Blocks on
+    /// the provider and fails if its selected stores cannot be determined.
     fn memory_import_stores(
         &self,
-        home: &Path,
         guest: Option<&Arc<GuestHome>>,
     ) -> io::Result<Vec<MemoryImportStore>>;
 }

@@ -89,7 +89,41 @@ pub fn replace_regular_file_while(
     write: impl FnOnce(&mut File) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<RegularFileChange>,
 ) -> io::Result<bool> {
-    write_regular_file(root, relative, mode, None, write, check).map_err(|error| {
+    regular_result(write_regular_file(root, relative, mode, None, write, check))
+}
+
+impl HeldFolder {
+    /// Stage a new file in this already selected parent. Run `check` after
+    /// flushing and publish only while `name` remains vacant. Returns false
+    /// for a competing creation. Errors include a displaced parent, a failed
+    /// check and a failure to write, flush or clean up the temporary file.
+    pub fn create_regular_file_while(
+        &self,
+        parent: &Path,
+        name: &Path,
+        mode: ReplacementMode,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if name.file_name() != Some(name.as_os_str()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        regular_result(write_regular_file(
+            parent,
+            name,
+            mode,
+            Some(self),
+            write,
+            || {
+                check()?;
+                Ok(RegularFileChange::Create)
+            },
+        ))
+    }
+}
+
+fn regular_result(result: Result<bool, AtomicWriteError>) -> io::Result<bool> {
+    result.map_err(|error| {
         if error.removal_failure.is_some() {
             io::Error::other(error)
         } else {

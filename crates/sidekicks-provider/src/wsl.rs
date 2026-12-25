@@ -79,9 +79,13 @@ pub enum Request {
     },
     /// Run an installer or update command as the signed-in user.
     Install(GuestInstall),
-    /// Copy memory within this distribution, following the local file system's link rules.
+    /// Copy personal memory into the selected account on its own file system.
     ImportMemory {
-        /// The driver's source and destination folders inside the distribution.
+        /// The registered account and selected storage roots.
+        roots: GuestRoots,
+        /// The owner of the account's local stores.
+        provider: ProviderId,
+        /// Personal stores and the scopes the driver selected.
         stores: Vec<crate::driver::contract::account::MemoryImportStore>,
     },
     /// Retire a pending guest mint after the native registry committed its identity.
@@ -237,12 +241,27 @@ pub async fn serve(
             )
             .await
         }
-        Request::ImportMemory { stores } => {
-            let count = tokio::task::spawn_blocking(move || {
-                crate::account::memory_import::copy_stores(&stores)
-            })
-            .await??;
-            stream.reply(&count).await
+        Request::ImportMemory {
+            roots,
+            provider,
+            stores,
+        } => {
+            let (id, selected) = roots.selected_account()?;
+            let folders = roots.checked(spawner).await?.clone();
+            let data = folders.data.clone();
+            crate::account::memory_import::copy_guest(
+                stream,
+                data.clone(),
+                folders.mounted_data.clone(),
+                crate::account::credential_home::home_path(&data, &id),
+                descriptor(&provider)?,
+                stores,
+                move || {
+                    home::require_runtime(&folders)?;
+                    crate::account::credential_home::verify_guest_home(&data, &id, selected)
+                },
+            )
+            .await
         }
         Request::ConfirmHome { roots, provider } => {
             roots.confirm(spawner, &provider).await?;

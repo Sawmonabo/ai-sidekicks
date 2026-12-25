@@ -287,7 +287,8 @@ pub(crate) struct Registry {
 
 const ISOLATED_HOME_PREFIX: &str = "/tmp/sidekicks-";
 const ISOLATED_ID_LENGTH: usize = 32;
-const CALL_DEADLINE: Duration = Duration::from_secs(30);
+/// Time allowed for a guest request, including any publication handshake.
+pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
 const DRAIN: Duration = Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS);
 const STOP_SERVER_BOUND: Duration = Duration::from_millis(DAEMON_KILL_GRACE_MS)
     .saturating_add(crate::pinned_process::KILL_WAIT_BOUND)

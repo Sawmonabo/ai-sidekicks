@@ -50,6 +50,7 @@ use crate::account::credential_home::{
     ACCOUNT_SIGN_OUT_BOUND, CredentialHome, create_credential_home, remove_unadmitted_home,
 };
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::memory_import::MemoryImportError;
 use crate::account::observed_auth_modes::ObservedAuthModes;
 use crate::account::sign_in::ProviderAccountNotificationPublisher;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountLegs};
@@ -430,7 +431,8 @@ impl ProviderAccountRegistry {
         &self,
         spawner: &Spawner,
         account: &RegisteredAccount,
-    ) -> std::io::Result<Vec<Option<Arc<GuestHome>>>> {
+        descriptor: &'static ProviderDescriptor,
+    ) -> Result<Vec<Option<Arc<GuestHome>>>, MemoryImportError> {
         let places = crate::installation::import_places(spawner, &self.reads, &account.provider)
             .await
             .map_err(std::io::Error::other)?;
@@ -439,11 +441,9 @@ impl ProviderAccountRegistry {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "No installation was available to read the provider's memory.",
-            ));
+            )
+            .into());
         }
-        let descriptor = self
-            .provider_descriptor(&account.provider)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         let mut destinations = Vec::with_capacity(places.len());
         for place in places {
             let guest = match place {
@@ -455,7 +455,8 @@ impl ProviderAccountRegistry {
                         descriptor,
                         Some((self, &account.account_id)),
                     )
-                    .await?,
+                    .await
+                    .map_err(ProviderAccountRegistryError::CredentialHome)?,
                 )),
             };
             destinations.push(guest);

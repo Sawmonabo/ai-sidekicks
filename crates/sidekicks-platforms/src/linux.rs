@@ -313,19 +313,23 @@ fn drive_mounts_in(kernel_release: &[u8], mount_table: &[u8]) -> Vec<PathBuf> {
         else {
             continue;
         };
-        let is_drive = file_system == b"drvfs"
-            || file_system == b"virtiofs"
-            || (file_system == b"9p"
-                && options
-                    .split(|byte| *byte == b',' || *byte == b';')
-                    .any(|option| option == b"aname=drvfs"));
-        if is_drive {
+        if is_drive_mount(file_system, options) {
             mounts.push(PathBuf::from(OsString::from_vec(unescape_mount_point(
                 mount_point,
             ))));
         }
     }
     mounts
+}
+
+// Both mount tables report DrvFs in the same filesystem and options fields.
+fn is_drive_mount(file_system: &[u8], options: &[u8]) -> bool {
+    file_system == b"drvfs"
+        || file_system == b"virtiofs"
+        || (file_system == b"9p"
+            && options
+                .split(|byte| *byte == b',' || *byte == b';')
+                .any(|option| option == b"aname=drvfs"))
 }
 
 /// A mount table's path decoded: the table writes a space, tab, newline or backslash in a path as

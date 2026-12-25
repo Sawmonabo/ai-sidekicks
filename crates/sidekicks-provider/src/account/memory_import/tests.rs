@@ -2,7 +2,6 @@ use std::path::Path;
 
 use crate::account::memory_import::copy_store;
 use crate::account::memory_import::test_fixture::write;
-use crate::driver::contract::account::MemoryImportStore;
 use crate::driver::diagnostics::RecordedEvents;
 
 // A memory file the account's home already has is kept and logged by its path from the folder
@@ -15,14 +14,13 @@ fn a_kept_memory_file_is_logged_without_the_homes_path() {
     let home = scratch.path().join("accounts/home");
     write(&source.join("one.md"), b"the person's");
     write(&home.join("memories/one.md"), b"the home's");
-    let store = MemoryImportStore {
-        source,
-        destinations: vec![home.join("memories")],
-    };
+    let destinations = [(home.as_path(), home.join("memories"))];
     let recorded = RecordedEvents::default();
 
     recorded.record_during(|| {
-        assert_eq!(copy_store(&store).expect("the store is copied"), 0);
+        let copied = copy_store(&source, &destinations, &|| Ok(()), &mut || Ok(()))
+            .expect("the store is copied");
+        assert_eq!(copied, 0);
     });
 
     let texts = recorded.texts();

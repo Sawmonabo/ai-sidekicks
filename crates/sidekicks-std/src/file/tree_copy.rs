@@ -8,9 +8,10 @@ use std::fs::{self, FileTimes, Metadata, Permissions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::file::clone_or_copy::clone_or_copy;
 use ignore::WalkBuilder;
 use sidekicks_platforms::recreate_link;
+
+use crate::file::clone_or_copy::clone_or_copy;
 
 /// What a copy does with what its destination already has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,11 +51,11 @@ pub enum TreeCopyError {
     },
 }
 
-// What became of one entry.
-enum EntryCopy {
-    // Copied, or for a folder both have, copied into.
+/// What became of one entry in a tree copy.
+pub enum EntryCopy {
+    /// Copied, or for a folder both have, copied into.
     Copied,
-    // The destination's own entry kept; a folder kept so is not copied into.
+    /// The destination's own entry kept; a folder kept so is not copied into.
     Kept,
 }
 
@@ -67,27 +68,45 @@ pub fn copy_tree(
     policy: TreeCopyPolicy,
     follower: Option<&dyn TreeCopyFollower>,
 ) -> Result<(), TreeCopyError> {
-    let entry_failure = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| TreeCopyError::Entry { path, source }
+    let mut made_folders = Vec::new();
+    copy_entries(source, destination, |path, to, metadata| {
+        copy_entry(path, to, metadata, policy, follower, &mut made_folders)
+    })?;
+    // Apply folder modes deepest first so a read-only parent never blocks a child.
+    for (folder, permissions) in made_folders.into_iter().rev() {
+        fs::set_permissions(&folder, permissions).map_err(|source| TreeCopyError::Entry {
+            path: folder,
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+/// Visit the root and every descendant once, without following links. The copier
+/// decides how to handle each entry. Keeping a directory omits all its children.
+/// Blocks on disk and stops on the first walk or copy error.
+pub fn copy_entries(
+    source: &Path,
+    destination: &Path,
+    mut copy: impl FnMut(&Path, &Path, &Metadata) -> io::Result<EntryCopy>,
+) -> Result<(), TreeCopyError> {
+    let landing = destination.parent().unwrap_or(destination);
+    let mut visit = |path: &Path, to: &Path| {
+        let failure = |source| TreeCopyError::Entry {
+            path: path.to_owned(),
+            source,
+        };
+        let metadata = fs::symlink_metadata(path).map_err(failure)?;
+        let action = copy(path, to, &metadata).map_err(failure)?;
+        if matches!(action, EntryCopy::Kept) {
+            tracing::info!(
+                path = %to.strip_prefix(landing).unwrap_or(to).display(),
+                "A copy kept an entry the destination already has rather than copying over it"
+            );
+        }
+        Ok::<_, TreeCopyError>((metadata.is_dir(), action))
     };
-    let root = fs::symlink_metadata(source).map_err(entry_failure(source))?;
-    // A kept entry is logged by its path from here, so the log never names where that folder is.
-    let landing_folder = destination.parent().unwrap_or(destination);
-    // The folders made, with their source's modes, set once their entries are in, so a folder
-    // whose mode refuses writes still takes them.
-    let mut made_folders: Vec<(PathBuf, Permissions)> = Vec::new();
-    let root_copy = copy_entry(
-        source,
-        destination,
-        &root,
-        policy,
-        follower,
-        landing_folder,
-        &mut made_folders,
-    )
-    .map_err(entry_failure(source))?;
-    if root.is_dir() && matches!(root_copy, EntryCopy::Copied) {
+    if let (true, EntryCopy::Copied) = visit(source, destination)? {
         // Folders the destination kept as some other entry, whose entries are left out.
         let mut kept_folders: Vec<PathBuf> = Vec::new();
         let walk = WalkBuilder::new(source)
@@ -104,38 +123,20 @@ pub fn copy_tree(
                 path.strip_prefix(source)
                     .expect("the walk yields only entries under its root"),
             );
-            let metadata = fs::symlink_metadata(path).map_err(entry_failure(path))?;
-            let copy = copy_entry(
-                path,
-                &entry_destination,
-                &metadata,
-                policy,
-                follower,
-                landing_folder,
-                &mut made_folders,
-            )
-            .map_err(entry_failure(path))?;
-            if metadata.is_dir() && matches!(copy, EntryCopy::Kept) {
+            if let (true, EntryCopy::Kept) = visit(path, &entry_destination)? {
                 kept_folders.push(path.to_path_buf());
             }
         }
     }
-    // Deepest first, so no folder's mode is set before its entries are in.
-    for (folder, permissions) in made_folders.into_iter().rev() {
-        fs::set_permissions(&folder, permissions).map_err(entry_failure(&folder))?;
-    }
     Ok(())
 }
 
-// Copies the one entry at `source`, whose own metadata is `metadata`, to `destination`, under the
-// copy's `landing_folder`.
 fn copy_entry(
     source: &Path,
     destination: &Path,
     metadata: &Metadata,
     policy: TreeCopyPolicy,
     follower: Option<&dyn TreeCopyFollower>,
-    landing_folder: &Path,
     made_folders: &mut Vec<(PathBuf, Permissions)>,
 ) -> io::Result<EntryCopy> {
     let file_type = metadata.file_type();
@@ -152,7 +153,7 @@ fn copy_entry(
                 if fs::symlink_metadata(destination)?.is_dir() {
                     Ok(EntryCopy::Copied)
                 } else {
-                    Ok(keep(destination, landing_folder))
+                    Ok(EntryCopy::Kept)
                 }
             }
             Err(error) => Err(error),
@@ -166,7 +167,7 @@ fn copy_entry(
                 }
                 Ok(EntryCopy::Copied)
             }
-            Err(error) => keep_or_fail(error, policy, destination, landing_folder),
+            Err(error) => keep_or_fail(error, policy),
         };
     }
     if !file_type.is_file() {
@@ -179,7 +180,7 @@ fn copy_entry(
         follower.file_began(destination);
     }
     if let Err(error) = clone_or_copy(source, destination) {
-        return keep_or_fail(error, policy, destination, landing_folder);
+        return keep_or_fail(error, policy);
     }
     // Set through the path, so a copy that kept a read-only mode takes its times too.
     if policy == TreeCopyPolicy::IntoEmpty {
@@ -192,30 +193,12 @@ fn copy_entry(
 }
 
 // An entry the destination already has is kept under `KeepExisting`; every other failure stands.
-fn keep_or_fail(
-    error: io::Error,
-    policy: TreeCopyPolicy,
-    destination: &Path,
-    landing_folder: &Path,
-) -> io::Result<EntryCopy> {
+fn keep_or_fail(error: io::Error, policy: TreeCopyPolicy) -> io::Result<EntryCopy> {
     if policy == TreeCopyPolicy::KeepExisting && error.kind() == io::ErrorKind::AlreadyExists {
-        Ok(keep(destination, landing_folder))
+        Ok(EntryCopy::Kept)
     } else {
         Err(error)
     }
-}
-
-// Logs that the destination's own entry was kept, so the person can tell why it was not copied,
-// naming it by its path from `landing_folder`.
-fn keep(destination: &Path, landing_folder: &Path) -> EntryCopy {
-    tracing::info!(
-        path = %destination
-            .strip_prefix(landing_folder)
-            .unwrap_or(destination)
-            .display(),
-        "A copy kept an entry the destination already has rather than copying over it"
-    );
-    EntryCopy::Kept
 }
 
 fn times_of(metadata: &Metadata) -> io::Result<FileTimes> {

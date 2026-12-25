@@ -75,6 +75,30 @@ impl HeldFolder {
         Ok(())
     }
 
+    /// Create a single private child of this folder while it still names
+    /// `parent`. Fails if the child already exists, the parent moved or a
+    /// system operation failed. No replacement parent receives the child.
+    pub fn create_private_child(&self, parent: &Path, name: &std::ffi::OsStr) -> io::Result<()> {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.require_named_entry(parent)?;
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, mkdirat};
+
+            mkdirat(&self.folder, name, Mode::S_IRWXU)?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let guards = crate::windows::file_system::hold_parents(parent, Path::new(name), false)?;
+            let opened = guards.last().expect("the parent is held");
+            crate::regular_write::verify_parent(Some(self), parent, opened)?;
+            crate::create_new_private_folder(&parent.join(name))?;
+        }
+        self.require_named_entry(parent)
+    }
+
     /// Where the held folder is now: a read of its handle's path and, where it stands, of whether
     /// that path lies in the system's trash. Blocks on the file system, so it runs off the async
     /// workers.

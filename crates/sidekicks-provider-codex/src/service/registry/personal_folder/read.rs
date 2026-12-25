@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    check_no_nested_mounts, create_new_private_folder, entry_identity, real_path, remove_tree,
+    DirectoryIdentity, check_no_nested_mounts, create_new_private_folder, entry_identity,
+    real_path, remove_tree,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::GuestHome;
@@ -51,13 +52,14 @@ pub(crate) enum ReadFolderAction {
 }
 
 impl ReadFolderAction {
-    /// Runs on the provider's disk and returns whether the folder is now present.
+    /// Inspect the selected folder on the provider's disk. Only a successful
+    /// presence check returns its identity. Maintenance actions return no selection.
     /// A link, junction, non-directory or mount in the scratch location stops the change.
     pub(crate) async fn on_disk(
         self,
         data: &Path,
         guest_personal: Option<(PathBuf, bool)>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<DirectoryIdentity>> {
         let prepare = match &self {
             Self::Present(folder) | Self::Terminal(folder) => {
                 let terminal = matches!(self, Self::Terminal(_));
@@ -68,17 +70,24 @@ impl ReadFolderAction {
                 }
                 check_personal_folder(data, folder).await?;
                 if !terminal {
-                    return tokio::fs::try_exists(folder).await;
+                    let path = folder.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        let Some(folder) = real_path(&path).none_if_missing()? else {
+                            return Ok(None);
+                        };
+                        DirectoryIdentity::read(&folder).map(Some)
+                    })
+                    .await?;
                 }
                 if matches!(guest_personal, Some((_, true))) {
                     match tokio::fs::create_dir(folder).await {
-                        Ok(()) => return Ok(true),
+                        Ok(()) => return Ok(None),
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                         Err(error) => return Err(error),
                     }
                 }
                 return if tokio::fs::metadata(folder).await?.is_dir() {
-                    Ok(true)
+                    Ok(None)
                 } else {
                     Err(io::ErrorKind::NotADirectory.into())
                 };
@@ -117,7 +126,7 @@ impl ReadFolderAction {
             if prepare {
                 create_new_private_folder(&folder)?;
             }
-            Ok(prepare)
+            Ok(None)
         })
         .await?
     }
@@ -135,6 +144,12 @@ pub(crate) enum PersonalFolderRead {
     Probe,
 }
 
+struct PersonalFolder {
+    home: CodexServiceHome,
+    source: PathBuf,
+    identity: Option<DirectoryIdentity>,
+}
+
 impl CodexServiceRegistry {
     /// Opens the selected distribution's terminal folder without accessing its Windows share.
     /// Returns an error if the login changed or the override cannot be used.
@@ -143,10 +158,77 @@ impl CodexServiceRegistry {
         guest: &GuestHome,
         folder: &Path,
     ) -> Result<(), DriverError> {
-        ReadFolderAction::Terminal(folder.to_owned())
+        let _selection = ReadFolderAction::Terminal(folder.to_owned())
             .apply(&self.dependencies, Some(guest))
             .await?;
         Ok(())
+    }
+
+    fn absent_read_folder(&self, guest: Option<&GuestHome>) -> PathBuf {
+        guest
+            .map_or_else(
+                || self.dependencies.data_folder.clone(),
+                |guest| guest.host_path(&guest.data),
+            )
+            .join(CODEX_ABSENT_FOLDER_READ_FOLDER)
+    }
+
+    async fn select_personal_folder(
+        &self,
+        guest: Option<&Arc<GuestHome>>,
+    ) -> Result<PersonalFolder, CodexError> {
+        let (home, source) = if let Some(guest) = guest {
+            let source = personal_folder(guest);
+            let home = CodexServiceHome {
+                codex_home: guest.host_path(&source),
+                kind: CodexHomeKind::PersonalFolder,
+            };
+            (home, source)
+        } else {
+            let home = self.homes.terminal_reach_home();
+            let folder = home.codex_home.clone();
+            (home, folder)
+        };
+        let identity = ReadFolderAction::Present(source.clone())
+            .apply(&self.dependencies, guest.map(AsRef::as_ref))
+            .await?;
+        Ok(PersonalFolder {
+            home,
+            source,
+            identity,
+        })
+    }
+
+    /// Hold the service for an import on the folder identified before startup.
+    /// An absent folder has no memory. Fail if the source cannot be identified
+    /// reliably or the chosen service is no longer on it.
+    pub(crate) async fn hold_personal_import(
+        &self,
+        guest: Option<&Arc<GuestHome>>,
+    ) -> io::Result<Option<(HeldServiceOnHome, PathBuf, DirectoryIdentity)>> {
+        let PersonalFolder {
+            home,
+            source,
+            identity,
+        } = self
+            .select_personal_folder(guest)
+            .await
+            .map_err(io::Error::other)?;
+        let Some(identity) = identity else {
+            return Ok(None);
+        };
+        if identity.is_ambiguous() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let path = home.codex_home.clone();
+        let held = self
+            .hold_service(home, None, guest, HomeHold::ServingFirst)
+            .await
+            .map_err(io::Error::other)?;
+        if held.service().home().codex_home.as_os_str() != path.as_os_str() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some((held, source, identity)))
     }
 
     /// Runs `read` on a started service on the person's own Codex folder: for a config read the
@@ -178,29 +260,10 @@ impl CodexServiceRegistry {
         guest: Option<&Arc<GuestHome>>,
         purpose: PersonalFolderRead,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        let (home, folder) = if let Some(guest) = guest {
-            let folder = personal_folder(guest);
-            let home = CodexServiceHome {
-                codex_home: guest.host_path(&folder),
-                kind: CodexHomeKind::PersonalFolder,
-            };
-            (home, folder)
-        } else {
-            let home = self.homes.terminal_reach_home();
-            let folder = home.codex_home.clone();
-            (home, folder)
-        };
-        let selected = guest.map(AsRef::as_ref);
-        let is_present = ReadFolderAction::Present(folder)
-            .apply(&self.dependencies, selected)
-            .await?;
-        if !is_present && purpose != PersonalFolderRead::Write {
-            let data = guest.map_or_else(
-                || self.dependencies.data_folder.clone(),
-                |guest| guest.host_path(&guest.data),
-            );
+        let PersonalFolder { home, identity, .. } = self.select_personal_folder(guest).await?;
+        if identity.is_none() && purpose != PersonalFolderRead::Write {
             let stand_in = CodexServiceHome {
-                codex_home: data.join(CODEX_ABSENT_FOLDER_READ_FOLDER),
+                codex_home: self.absent_read_folder(guest.map(AsRef::as_ref)),
                 kind: CodexHomeKind::PersonalFolder,
             };
             return self

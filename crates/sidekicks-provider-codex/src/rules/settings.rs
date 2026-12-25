@@ -16,7 +16,7 @@ use sidekicks_contracts::provider::settings::rules::{
     ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
 };
 use sidekicks_platforms::wsl::{guest_environment, guest_folders};
-use sidekicks_platforms::{PathRules, distribution_of};
+use sidekicks_platforms::{DirectoryIdentity, PathRules, distribution_of};
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::rules::{
@@ -75,7 +75,7 @@ impl ReadFolderAction {
         self,
         services: &CodexServiceDependencies,
         guest: Option<&GuestHome>,
-    ) -> Result<bool, CodexError> {
+    ) -> Result<Option<DirectoryIdentity>, CodexError> {
         let Some(guest) = guest else {
             return self
                 .on_disk(&services.data_folder, None)
@@ -108,7 +108,7 @@ impl ReadFolderAction {
             )
             .await
             .map_err(CodexError::Driver)?
-            .unwrap_or(false))
+            .flatten())
         } else {
             RuleFileRequest::send(&services.spawner, guest, provider, &request)
                 .await
@@ -414,9 +414,8 @@ pub fn serve_rule_files(
                 let folders = guest_folders(&services.spawner)?;
                 let login = guest_environment(&services.spawner)?.snapshot();
                 let personal = personal_home(&login, &folders.login);
-                Ok(Ok(Value::Bool(
-                    action.on_disk(&folders.data, Some(personal)).await?,
-                )))
+                let selected = action.on_disk(&folders.data, Some(personal)).await?;
+                Ok(Ok(serde_json::to_value(selected)?))
             }
             Request::Project {
                 home_folder,

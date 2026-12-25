@@ -5,21 +5,21 @@
 //! the person's config, so the folders standing in each then pick that store there.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sidekicks_provider::driver::contract::account::MemoryImportStore;
+use sidekicks_platforms::DirectoryIdentity;
+use sidekicks_provider::driver::contract::account::{MemoryImportStore, MemoryImportTarget};
 use sidekicks_provider::wsl::GuestHome;
 use tokio::runtime::Handle;
 
 use crate::account::CodexAccountLegs;
 use crate::app_server_protocol::{EXPERIMENTAL_FEATURE_LIST_METHOD, ExperimentalFeatureListParams};
 use crate::config_read::read_codex_config;
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
-use crate::service::registry::{CodexServiceRegistry, personal_folder, switching_home};
+use crate::service::registry::CodexServiceRegistry;
 use crate::session::errors::CodexError;
 use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE;
 use crate::transport::connection::{
@@ -90,6 +90,16 @@ impl CodexMemoryStore {
 }
 
 impl CodexMemorySettings {
+    // The fallback applies only to an unspecified version with dual writes enabled.
+    fn stores(self) -> (CodexMemoryStore, Option<CodexMemoryStore>) {
+        if let Some(store) = self.version {
+            return (store, None);
+        }
+        let fallback = (self.is_memory_feature_on && self.dual_write != Some(false))
+            .then_some(CodexMemoryStore::Second);
+        (CodexMemoryStore::First, fallback)
+    }
+
     /// Reads the settings from `config`, a `config/read` reply's effective config, with
     /// `is_memory_feature_on`, the memory feature's switch as Codex's feature list reports it.
     /// Fails with the path of a value of a type Codex does not read there.
@@ -112,47 +122,37 @@ pub(crate) async fn resolve_codex_memory_store(
     codex_home: &Path,
     settings: CodexMemorySettings,
 ) -> CodexMemoryStore {
-    if let Some(store) = settings.version {
-        return store;
-    }
-    if settings.is_memory_feature_on
-        && settings.dual_write != Some(false)
+    let (preferred, fallback) = settings.stores();
+    if let Some(fallback) = fallback
         && matches!(
-            tokio::fs::try_exists(codex_home.join(CodexMemoryStore::First.folder_name())).await,
+            tokio::fs::try_exists(codex_home.join(preferred.folder_name())).await,
             Ok(false)
         )
     {
-        return CodexMemoryStore::Second;
+        return fallback;
     }
-    CodexMemoryStore::First
+    preferred
 }
 
-/// The person's own Codex memory store, the one Codex picks for them by the settings it reports
-/// for them, with the same store of the two homes it lands in for the account whose home is
-/// `home`; a store the person does not have is skipped by the import. Asks Codex for the person's
-/// settings, and fails as that read fails.
+/// Select the store using the personal profile's own reported settings and files.
+/// The account and switching services use the same name on that disk.
 pub(super) fn codex_memory_import_stores(
     legs: &CodexAccountLegs,
-    home: &Path,
     guest: Option<&Arc<GuestHome>>,
 ) -> io::Result<Vec<MemoryImportStore>> {
-    let (personal, data) = match guest {
-        Some(guest) => (personal_folder(guest), &guest.data),
-        None => (
-            legs.registry.personal_home(),
-            &legs.dependencies.data_folder,
-        ),
+    let Some((profile, profile_identity, settings)) =
+        Handle::current().block_on(read_personal_memory_settings(&legs.registry, guest))?
+    else {
+        return Ok(Vec::new());
     };
-    let host_personal = guest.map_or_else(|| personal.clone(), |guest| guest.host_path(&personal));
-    let store = Handle::current().block_on(read_personal_memory_store(
-        &legs.registry,
-        guest,
-        &host_personal,
-    ))?;
-    let folder = store.folder_name();
+    let (store, fallback) = settings.stores();
     Ok(vec![MemoryImportStore {
-        source: personal.join(folder),
-        destinations: vec![home.join(folder), switching_home(data).join(folder)],
+        profile,
+        folder: store.folder_name().to_owned(),
+        target: MemoryImportTarget::AccountAndSwitching {
+            profile_identity,
+            if_missing: fallback.map(|store| store.folder_name().to_owned()),
+        },
     }])
 }
 
@@ -170,25 +170,24 @@ pub(crate) fn read_effective_config<Shape: DeserializeOwned>(value: Value) -> io
     })
 }
 
-// The store Codex picks for the person's own folder `personal_home`, by the config Codex loads
-// there for no project folder and the memory feature's switch it reports for that config. Fails
-// as either read fails, and as a setting of a type Codex does not read.
-async fn read_personal_memory_store(
+// Read the person's effective config and feature switch for no project.
+async fn read_personal_memory_settings(
     registry: &CodexServiceRegistry,
     guest: Option<&Arc<GuestHome>>,
-    personal_home: &Path,
-) -> io::Result<CodexMemoryStore> {
-    let (config, is_memory_feature_on) = registry
-        .read_on_personal_folder(guest, PersonalFolderRead::Config, |service| async move {
-            let connection = service.connection()?;
-            let config = read_codex_config::<Value>(&connection, None, false).await?;
-            let is_memory_feature_on = read_memory_feature_switch(&connection, None).await?;
-            Ok((config.config, is_memory_feature_on))
-        })
+) -> io::Result<Option<(PathBuf, DirectoryIdentity, CodexMemorySettings)>> {
+    let Some((held, profile, identity)) = registry.hold_personal_import(guest).await? else {
+        return Ok(None);
+    };
+    let service = held.service();
+    let connection = service.connection().map_err(io::Error::other)?;
+    let config = read_codex_config::<Value>(&connection, None, false)
         .await
         .map_err(io::Error::other)?;
-    let settings = CodexMemorySettings::read(config, is_memory_feature_on)?;
-    Ok(resolve_codex_memory_store(personal_home, settings).await)
+    let enabled = read_memory_feature_switch(&connection, None)
+        .await
+        .map_err(io::Error::other)?;
+    let settings = CodexMemorySettings::read(config.config, enabled)?;
+    Ok(Some((profile, identity, settings)))
 }
 
 /// Whether Codex has the memory feature on, as the `memories` row of the feature list it gives for
@@ -320,7 +319,7 @@ mod tests {
             Arc::new(NothingServed),
             Arc::new(PortRegistration::new("account home lock")),
         );
-        let switching = switching_home(&scripted.dependencies.data_folder);
+        let switching = switching_home(fixture.data_folder.path());
         (legs, switching, scripted)
     }
 

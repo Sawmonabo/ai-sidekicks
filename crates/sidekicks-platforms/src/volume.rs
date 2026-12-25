@@ -17,6 +17,29 @@ pub fn find_process_mount<'a>(
     Ok(None)
 }
 
+/// Whether `path` is `root` or below it, including another mount of the
+/// same folder. Both paths must have been resolved through links first.
+/// Allows missing descendants. Fails on an unreadable or incomplete mount
+/// table. Blocks on disk.
+pub fn contains_location(root: &Path, path: &Path) -> io::Result<bool> {
+    if !root.is_absolute() || !path.is_absolute() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let rules = crate::PathRules::NATIVE;
+    if rules
+        .comparable_components(path)
+        .starts_with(&rules.comparable_components(root))
+    {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::mount_info::contains_alias(root, path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(false)
+}
+
 /// Refuses a mount at or below a real folder before moving or removing its contents.
 /// Windows volume mount points are junctions, which the tree remover never follows.
 pub fn check_no_nested_mounts(folder: &Path) -> io::Result<()> {
@@ -43,9 +66,9 @@ pub fn check_mount_path(root: &Path, folder: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        use crate::linux::mount_info::{MOUNT_INFO_PATH, mount_entries};
+        use crate::linux::mount_info::{checked_mount_table, mount_entries};
 
-        let table = std::fs::read_to_string(MOUNT_INFO_PATH)?;
+        let table = checked_mount_table()?;
         if mount_entries(&table).any(|entry| {
             entry.mount_point.starts_with(folder)
                 || entry.mount_point.starts_with(root) && folder.starts_with(&entry.mount_point)

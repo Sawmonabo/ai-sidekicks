@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt;
@@ -299,10 +299,9 @@ impl ProviderSwitchLegs for CodexAccountLegs {
 impl ProviderMemoryImportLegs for CodexAccountLegs {
     fn memory_import_stores(
         &self,
-        home: &Path,
         guest: Option<&Arc<GuestHome>>,
     ) -> io::Result<Vec<MemoryImportStore>> {
-        memory::codex_memory_import_stores(self, home, guest)
+        memory::codex_memory_import_stores(self, guest)
     }
 }
 
