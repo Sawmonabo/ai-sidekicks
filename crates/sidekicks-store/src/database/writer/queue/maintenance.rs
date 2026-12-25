@@ -7,7 +7,6 @@
 //! repack and nothing else holds the thread.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -18,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ThreadStopped, WriteQueue, output_of, send_answer};
 use crate::database::checkpoint::CheckpointMode;
-use crate::database::writer::backup::BackupCopy;
+use crate::database::writer::backup::{BackupCopy, BackupDestination};
 use crate::database::writer::messages::{CheckpointReport, ThreadRequest};
 use crate::database::writer::repack::RepackEnd;
 use crate::database::writer::{MaintenanceError, is_interrupt};
@@ -69,7 +68,7 @@ pub(super) struct MaintenanceSlots {
     checkpoints: VecDeque<PendingCheckpoint>,
     optimizes: VecDeque<PendingOptimize>,
     repacks: VecDeque<CancelableWork<RepackEnd>>,
-    backups: VecDeque<(PathBuf, CancelableWork<BackupCopy>)>,
+    backups: VecDeque<(BackupDestination, CancelableWork<BackupCopy>)>,
 }
 
 /// The thread's answer to the maintenance in flight.
@@ -152,7 +151,11 @@ impl MaintenanceSlots {
     }
 
     /// Queues a copy into `destination`.
-    pub(super) fn take_backup(&mut self, destination: PathBuf, copy: CancelableWork<BackupCopy>) {
+    pub(super) fn take_backup(
+        &mut self,
+        destination: BackupDestination,
+        copy: CancelableWork<BackupCopy>,
+    ) {
         self.backups.push_back((destination, copy));
     }
 

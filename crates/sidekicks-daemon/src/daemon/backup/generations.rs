@@ -1,14 +1,14 @@
-//! Which backups stay once a run has written a new one: each of the seven newest days that holds a
-//! backup keeps its newest, and each of the four newest weeks keeps its earliest day's, which is
-//! its Monday's when that day holds one. Days and ISO weeks are the computer's own, in its time
-//! zone. Every other backup is pruned.
+//! Keep one daily copy within each of the last seven local dates and one
+//! weekly copy within each of the last four ISO weeks. Empty periods count.
+//! The just-published generation wins its day even if the clock moved back.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+use jiff::{Span, Timestamp};
+use sidekicks_recovery::database_file::newest_backup::BackupOrder;
 
 /// How many days keep their newest backup.
 const DAILY_BACKUPS_KEPT: usize = 7;
@@ -21,37 +21,67 @@ const WEEKLY_BACKUPS_KEPT: usize = 4;
 pub(crate) struct BackupGeneration {
     /// The backup's folder.
     pub(crate) folder: PathBuf,
-    /// When it was taken.
-    pub(crate) taken_at: Timestamp,
+    /// When it was taken and which copy breaks a tie.
+    pub(crate) order: BackupOrder,
 }
 
-/// The folders of the backups in `backups` that no day or week keeps, read in `time_zone`.
-pub(crate) fn backups_to_prune(backups: &[BackupGeneration], time_zone: &TimeZone) -> Vec<PathBuf> {
+/// Select expired generations and superseded copies. When clocks disagree,
+/// reserve a daily slot for `published` before considering other timestamps.
+pub(crate) fn backups_to_prune(
+    backups: &[BackupGeneration],
+    published: &BackupGeneration,
+    now: Timestamp,
+    time_zone: &TimeZone,
+) -> Vec<PathBuf> {
+    let protected = published.order.taken_at.to_zoned(time_zone.clone()).date();
+    let today = now.to_zoned(time_zone.clone()).date();
+    let first_day = today
+        .checked_sub(Span::new().days(i64::try_from(DAILY_BACKUPS_KEPT - 1).expect("days fit")))
+        .unwrap_or(Date::MIN);
+    let first_week = today
+        .checked_sub(Span::new().weeks(i64::try_from(WEEKLY_BACKUPS_KEPT - 1).expect("weeks fit")))
+        .unwrap_or(Date::MIN)
+        .iso_week_date();
     // Each day's newest backup, by day.
     let mut dailies: BTreeMap<Date, &BackupGeneration> = BTreeMap::new();
     for backup in backups {
-        let day = backup.taken_at.to_zoned(time_zone.clone()).date();
+        let day = backup.order.taken_at.to_zoned(time_zone.clone()).date();
+        if day > today {
+            continue;
+        }
         dailies
             .entry(day)
             .and_modify(|daily| {
-                if backup.taken_at > daily.taken_at {
+                if backup.order > daily.order {
                     *daily = backup;
                 }
             })
             .or_insert(backup);
     }
-    // Each week's earliest day's backup, by week; the days are read oldest first.
-    let mut weeklies: BTreeMap<(i16, i8), &BackupGeneration> = BTreeMap::new();
+    if protected <= today {
+        dailies.insert(protected, published);
+    }
+    // The first day present in each eligible week wins the weekly slot.
+    let mut weeklies = BTreeMap::new();
     for (day, daily) in &dailies {
         let week = day.iso_week_date();
-        weeklies.entry((week.year(), week.week())).or_insert(daily);
+        let key = (week.year(), week.week());
+        if key >= (first_week.year(), first_week.week()) {
+            weeklies.entry(key).or_insert(*daily);
+        }
     }
-    let kept: HashSet<&PathBuf> = dailies
-        .values()
+    // Keep the verified publication even outside the window. A clock change
+    // must not give a future-dated earlier copy unlimited retention.
+    let days = dailies
+        .range(first_day..=today)
         .rev()
-        .take(DAILY_BACKUPS_KEPT)
-        .chain(weeklies.values().rev().take(WEEKLY_BACKUPS_KEPT))
-        .map(|backup| &backup.folder)
+        .filter(|(day, _)| **day != protected)
+        .take(DAILY_BACKUPS_KEPT - 1);
+    let weeks = weeklies.iter().rev().take(WEEKLY_BACKUPS_KEPT);
+    let kept: HashSet<&PathBuf> = days
+        .map(|(_, daily)| &daily.folder)
+        .chain(weeks.map(|(_, weekly)| &weekly.folder))
+        .chain(std::iter::once(&published.folder))
         .collect();
     backups
         .iter()
@@ -66,20 +96,29 @@ mod tests {
 
     use jiff::Timestamp;
     use jiff::tz::TimeZone;
+    use sidekicks_recovery::database_file::newest_backup::BackupOrder;
 
     use super::{BackupGeneration, backups_to_prune};
 
     fn backup(taken_at: &str) -> BackupGeneration {
         BackupGeneration {
             folder: PathBuf::from(taken_at),
-            taken_at: taken_at
-                .parse::<Timestamp>()
-                .expect("the test's instant reads"),
+            order: BackupOrder {
+                taken_at: taken_at
+                    .parse::<Timestamp>()
+                    .expect("the test's instant reads"),
+                id: taken_at.to_owned(),
+            },
         }
     }
 
     fn pruned(backups: &[BackupGeneration]) -> Vec<String> {
-        let mut pruned: Vec<String> = backups_to_prune(backups, &TimeZone::UTC)
+        let published = backups
+            .iter()
+            .max_by_key(|backup| &backup.order)
+            .expect("the run published a backup");
+        let now = published.order.taken_at;
+        let mut pruned: Vec<String> = backups_to_prune(backups, published, now, &TimeZone::UTC)
             .into_iter()
             .map(|folder| folder.display().to_string())
             .collect();

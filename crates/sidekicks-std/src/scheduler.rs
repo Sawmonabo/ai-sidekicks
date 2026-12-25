@@ -209,8 +209,9 @@ struct RunningJob {
     handle: AbortOnDropHandle<ScheduledJobOutcome>,
 }
 
-// What ended one of the task's waits, other than the stop and a change to the pending runs.
+// What ended one of the task's waits, other than the stop.
 enum SchedulerEvent {
+    ScheduleChanged,
     DeadlineReached,
     WallClockTimerFired(io::Result<()>),
     MachineWoke(Result<(), WakeWatchError>),
@@ -585,10 +586,8 @@ impl SchedulerShared {
         Ok(())
     }
 
-    // Arms the wall-clock timer for the first pending instant. Each run whose instant the timer
-    // refuses is taken out with the refusal, and the next first instant is armed in its place, so
-    // no instant is left pending without the timer armed for it; a parked run whose latest moment
-    // the timer refuses keeps waiting for the busy count to reach zero.
+    // A refused run hears of its refusal. A refused idle deadline stays with
+    // the parked run and the scheduler retries its timer.
     fn arm_or_refuse_first_instants(
         &self,
         state: &mut SchedulerState,
@@ -602,12 +601,10 @@ impl SchedulerShared {
             if let Some(latest) = state.parked.first_latest()
                 && first_pending.is_none_or(|pending| latest < pending)
             {
-                let job = state.parked.forget_first_latest();
+                state.parked.defer_arm();
                 tracing::error!(
-                    job,
                     error = &source as &(dyn Error + 'static),
-                    "the wall-clock timer could not be armed for the job's latest moment, so it \
-                     waits for the busy count to reach zero"
+                    "the idle deadline timer could not be armed and will be retried"
                 );
                 continue;
             }
@@ -640,12 +637,15 @@ impl SchedulerShared {
         loop {
             let (first_deadline, is_parked, refused_runs) = {
                 let mut state = self.lock_state();
-                // A run or a cancel may have changed the first instant.
+                state.parked.begin_retry();
                 let refused_runs = self.arm_or_refuse_first_instants(&mut state);
                 let first_deadline = state
                     .pending_by_deadline
                     .first_key_value()
-                    .map(|(&(deadline, _), _)| deadline);
+                    .map(|(&(deadline, _), _)| deadline)
+                    .into_iter()
+                    .chain(state.parked.retry_deadline())
+                    .min();
                 (first_deadline, !state.parked.is_empty(), refused_runs)
             };
             // Told and dropped outside the lock, since a job's work may hold anything.
@@ -663,7 +663,7 @@ impl SchedulerShared {
                     }
                     return;
                 }
-                () = self.head_changed.notified() => continue,
+                () = self.head_changed.notified() => SchedulerEvent::ScheduleChanged,
                 ended = wait_for_job_end(running_job.as_mut()) => SchedulerEvent::JobEnded(ended),
                 () = sleep_until_deadline(first_deadline) => SchedulerEvent::DeadlineReached,
                 fired = self.wall_clock.wait() => SchedulerEvent::WallClockTimerFired(fired),
@@ -673,7 +673,9 @@ impl SchedulerShared {
                 }
             };
             match event {
-                SchedulerEvent::DeadlineReached | SchedulerEvent::BusyChanged(Ok(())) => {}
+                SchedulerEvent::ScheduleChanged
+                | SchedulerEvent::DeadlineReached
+                | SchedulerEvent::BusyChanged(Ok(())) => {}
                 SchedulerEvent::WallClockTimerFired(fired) => {
                     if let Err(failure) = fired {
                         tracing::error!(
@@ -764,12 +766,7 @@ impl SchedulerShared {
         }
         if !is_job_running {
             while let Some(queued) = state.waiting_jobs.pop_front() {
-                if queued.condition.allows(busy)
-                    || queued
-                        .condition
-                        .latest()
-                        .is_some_and(|latest| latest <= self.wall_clock.now())
-                {
+                if queued.condition.allows(busy, || self.wall_clock.now()) {
                     return Some(queued);
                 }
                 state.parked.park(queued);
@@ -799,7 +796,7 @@ impl SchedulerShared {
                 state.waiting_jobs.push_back(due);
                 continue;
             }
-            if due.condition.allows(busy) {
+            if due.condition.allows(busy, || self.wall_clock.now()) {
                 return Some(due);
             }
             state.parked.park(due);

@@ -5,9 +5,14 @@
 //! its latest instant passes, whichever comes first; the count is followed, never polled. A job
 //! queued behind a running one has its condition read once it is taken again.
 
+use std::cell::LazyCell;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use super::PendingRun;
+use tokio::time::Instant;
+
+use super::armed_instant::ARM_RETRY_DELAY;
+use super::{PendingRun, ScheduledJobHandle, SchedulerState};
 
 /// When a due job may run, read against the busy count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,20 +28,31 @@ pub enum JobCondition {
 /// The due runs whose condition failed when they fell due, in the order they were parked.
 #[derive(Default)]
 pub(super) struct ParkedRuns {
-    runs: Vec<(Option<SystemTime>, PendingRun)>,
+    runs: Vec<PendingRun>,
+    retry_at: Option<Instant>,
 }
 
 impl JobCondition {
-    /// Whether a job under this condition may run while the busy count is `busy`.
-    pub(super) fn allows(self, busy: u32) -> bool {
-        match self {
-            Self::Always => true,
-            Self::WhileIdle | Self::WhileIdleUntil(_) => busy == 0,
+    /// Whether a due run may go now. Read the wall clock only while busy
+    /// and only for runs with an idle deadline.
+    pub(super) fn allows(self, busy: u32, now: impl FnOnce() -> SystemTime) -> bool {
+        busy == 0
+            || match self {
+                Self::Always => true,
+                Self::WhileIdle => false,
+                Self::WhileIdleUntil(end) => end <= now(),
+            }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Always, _) | (_, Self::Always) => Self::Always,
+            (Self::WhileIdle, condition) | (condition, Self::WhileIdle) => condition,
+            (Self::WhileIdleUntil(a), Self::WhileIdleUntil(b)) => Self::WhileIdleUntil(a.min(b)),
         }
     }
 
-    /// The instant a due job runs however busy.
-    pub(super) fn latest(self) -> Option<SystemTime> {
+    fn latest(self) -> Option<SystemTime> {
         match self {
             Self::Always | Self::WhileIdle => None,
             Self::WhileIdleUntil(latest) => Some(latest),
@@ -44,51 +60,100 @@ impl JobCondition {
     }
 }
 
+impl ScheduledJobHandle {
+    /// Allow a pending run to start as soon as either its condition or `additional`
+    /// permits it. Its due time and queue position stay unchanged. A change
+    /// made while pending carries into future repeats. Nothing changes if
+    /// already running. Returns false after cancellation or stop.
+    pub fn allow_when(&self, additional: JobCondition) -> bool {
+        let Some(shared) = self.scheduler.upgrade() else {
+            return false;
+        };
+        let mut state = shared.lock_state();
+        if state.is_stopped || self.is_canceled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let SchedulerState {
+            pending_by_deadline,
+            pending_by_instant,
+            waiting_jobs,
+            parked,
+            ..
+        } = &mut *state;
+        let pending = pending_by_deadline
+            .values_mut()
+            .chain(pending_by_instant.values_mut())
+            .chain(waiting_jobs.iter_mut());
+        for run in pending {
+            if run.job_id == self.job_id {
+                run.condition = run.condition.or(additional);
+                return true;
+            }
+        }
+        if let Some(run) = parked.runs.iter_mut().find(|run| run.job_id == self.job_id) {
+            run.condition = run.condition.or(additional);
+            drop(state);
+            shared.head_changed.notify_one();
+        }
+        true
+    }
+}
+
 impl ParkedRuns {
     /// Parks `run`, whose condition failed when it fell due.
     pub(super) fn park(&mut self, run: PendingRun) {
-        self.runs.push((run.condition.latest(), run));
+        self.runs.push(run);
     }
 
-    /// The first parked run that may now go: any, once the busy count `busy` is zero, else the
-    /// first whose latest instant the wall clock, read by `now` only while one has such an
-    /// instant, has reached.
+    /// The first parked run whose owner lifted the idle wait, whose condition
+    /// now allows it, or whose latest instant has passed.
     pub(super) fn take_released(
         &mut self,
         busy: u32,
         now: impl FnOnce() -> SystemTime,
     ) -> Option<PendingRun> {
-        let index = if busy == 0 {
-            self.runs
-                .iter()
-                .position(|(_, run)| run.condition.allows(busy))
-        } else {
-            self.first_latest()?;
-            let now = now();
-            self.runs
-                .iter()
-                .position(|(latest, _)| latest.is_some_and(|latest| latest <= now))
-        }?;
-        Some(self.runs.remove(index).1)
-    }
-
-    /// The earliest instant a parked run goes however busy, which the wall clock's timer is armed
-    /// for.
-    pub(super) fn first_latest(&self) -> Option<SystemTime> {
-        self.runs.iter().filter_map(|(latest, _)| *latest).min()
-    }
-
-    /// Lets the parked run with the earliest latest instant wait only for the busy count to reach
-    /// zero, answering its job's name, as when the timer refuses that instant.
-    pub(super) fn forget_first_latest(&mut self) -> &'static str {
-        let first_latest = self.first_latest();
-        let (latest, run) = self
+        let now = LazyCell::new(now);
+        let index = self
             .runs
-            .iter_mut()
-            .find(|(latest, _)| *latest == first_latest)
-            .expect("the first latest instant is a parked run's");
-        *latest = None;
-        run.name
+            .iter()
+            .position(|run| run.condition.allows(busy, || *now))?;
+        Some(self.runs.remove(index))
+    }
+
+    fn next_limit(&self) -> Option<SystemTime> {
+        self.runs
+            .iter()
+            .filter_map(|run| run.condition.latest())
+            .min()
+    }
+
+    /// The earliest idle deadline, unless its wall-clock timer is awaiting a retry.
+    pub(super) fn first_latest(&self) -> Option<SystemTime> {
+        if self.retry_at.is_some() {
+            None
+        } else {
+            self.next_limit()
+        }
+    }
+
+    /// Retry one refused wall-clock arm on the monotonic clock. Every parked
+    /// run keeps its original deadline and still responds to changes in activity.
+    pub(super) fn defer_arm(&mut self) {
+        self.retry_at = Some(Instant::now() + ARM_RETRY_DELAY);
+    }
+
+    /// Reconsider the deadline when the retry falls due or is no longer needed.
+    pub(super) fn begin_retry(&mut self) {
+        if let Some(retry) = self.retry_at
+            && (retry <= Instant::now() || self.next_limit().is_none())
+        {
+            self.retry_at = None;
+        }
+    }
+
+    /// An idle timer retry waits beside the scheduler's other monotonic deadlines.
+    pub(super) fn retry_deadline(&self) -> Option<Instant> {
+        self.retry_at
     }
 
     /// Whether no run is parked, so the count need not be followed.
@@ -99,18 +164,18 @@ impl ParkedRuns {
     /// Drops every parked run of the job `job_id`, answering whether one was parked.
     pub(super) fn cancel_job(&mut self, job_id: u64) -> bool {
         let parked_count = self.runs.len();
-        self.runs.retain(|(_, run)| run.job_id != job_id);
+        self.runs.retain(|run| run.job_id != job_id);
         self.runs.len() < parked_count
     }
 
     /// The names of the parked runs, in the order they were parked.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.runs.iter().map(|(_, run)| run.name)
+        self.runs.iter().map(|run| run.name)
     }
 
     /// Takes every parked run out, for the stop to drop.
-    pub(super) fn take_all(&mut self) -> Vec<(Option<SystemTime>, PendingRun)> {
+    pub(super) fn take_all(&mut self) -> Vec<PendingRun> {
         std::mem::take(&mut self.runs)
     }
 }

@@ -65,8 +65,7 @@ pub(crate) enum JobScheduleError {
     /// The scheduler refused a job.
     #[error(transparent)]
     Schedule(#[from] ScheduleError),
-    /// The daily backup could not be scheduled: its last run did not read, or the scheduler
-    /// refused it.
+    /// The daily backup's last run did not read.
     #[error("the daily backup could not be scheduled")]
     DailyBackup(#[source] Box<dyn Error + Send + Sync>),
 }
@@ -94,8 +93,8 @@ struct CallsInFlight {
 /// Schedules every background job on `scheduler`, each run once it falls due and the job before it
 /// ends: the passive checkpoint every five minutes, the optimize a day after the start and daily
 /// after, the diagnostic-log expiry, the crash report pass and the checkpoint sweep at once and
-/// then hourly, the daily backup, and bun's install at once. Fails with the first job the
-/// scheduler refuses.
+/// then hourly, the daily backup, and bun's install at once. Fails on a refused job or an
+/// unreadable last backup. A refused daily alarm is retried by the scheduler.
 pub(crate) async fn schedule_jobs(
     scheduler: &Arc<Scheduler>,
     deps: JobDeps,

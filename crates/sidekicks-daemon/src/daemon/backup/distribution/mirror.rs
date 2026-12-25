@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
-use sidekicks_contracts::daemon::backup::{BACKUP_HOME_FILE_NAME, BackupKeptDistributionPart};
+use sidekicks_contracts::daemon::backup::{BACKUP_DATABASE_FILE_NAME, BackupKeptDistributionPart};
 use sidekicks_contracts::place::{DistroName, Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -23,7 +23,6 @@ use sidekicks_recovery::database_file::restore::{
 use sidekicks_session::checkpoints::distribution::read_volume_folder_in;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
 use sidekicks_session::checkpoints::volume_folders::VolumeFolderState;
-use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::backup_mirror::{MirrorRoot, prepare_mirror_folder};
 use sidekicks_store::data_folder::data_folder;
@@ -35,7 +34,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BackupSource, CHUNK_BYTES, Entry, Request, Root, Work, chunk_size, locations};
 use crate::daemon::backup::roots::{MirrorSources, permits_restore};
-use crate::daemon::backup::run::{BACKUP_FILE_MODE, BackupTrigger};
+use crate::daemon::backup::run::BackupTrigger;
+use crate::daemon::backup::run::publication::CheckedCopy;
 use crate::daemon::machine_settings::file::machine_settings_file_path;
 use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
 use crate::daemon::wsl::offline::{OfflineRuntimes, read_installations};
@@ -202,28 +202,20 @@ fn check_archive_files(folder: &Path) -> MirrorResult<()> {
     Ok(())
 }
 
-/// Writes the generation's original home and updates the changed distributions in the mirror.
+/// Update the changed distributions while retaining the generation's lock.
 pub(in crate::daemon::backup) async fn backup(
     spawner: &Spawner,
-    home: &Path,
-    database: &Path,
-    folder: &Path,
+    checked: Arc<CheckedCopy>,
     sources: Arc<MirrorSources>,
     trigger: BackupTrigger,
     stop: &CancellationToken,
 ) -> io::Result<Option<Parts>> {
     let spawner = spawner.clone();
-    let home = home.to_owned();
-    let database = database.to_owned();
-    let folder = folder.join(DIRECTORY);
     let stop = stop.clone();
     run_blocking(move || -> MirrorResult<_> {
-        let generation = database.parent().expect("a backup is in its own folder");
-        write_and_flush(
-            &generation.join(BACKUP_HOME_FILE_NAME),
-            &serde_json::to_vec(&home)?,
-            BACKUP_FILE_MODE,
-        )?;
+        checked.verify()?;
+        let database = checked.active.folder.join(BACKUP_DATABASE_FILE_NAME);
+        let folder = checked.active.destination().join(DIRECTORY);
         if !wsl::is_host(&spawner) {
             return Ok(None);
         }
@@ -253,6 +245,7 @@ pub(in crate::daemon::backup) async fn backup(
             "UPDATE parts SET revision = '' WHERE distro NOT IN kept_parts",
             [],
         )?;
+        checked.verify()?;
         transaction.commit()?;
         Ok(Parts::new(names))
     })

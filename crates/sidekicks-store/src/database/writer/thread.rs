@@ -288,6 +288,7 @@ pub(super) fn serve_request(
                 commits,
             };
             let (answer, is_queue_gone) = copy_database(&order, &mut serving);
+            drop(destination);
             reply.send(answer).is_ok() && !is_queue_gone
         }
     }

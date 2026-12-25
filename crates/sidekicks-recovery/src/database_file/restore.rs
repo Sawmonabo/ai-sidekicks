@@ -44,7 +44,6 @@ use sidekicks_store::database::connection::writer_open::{
 };
 use sidekicks_store::database::schema::DatabaseSchema;
 use sidekicks_store::database::schema::session_directory::read_session_state;
-use sidekicks_store::database::sibling_path;
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::log_service::{
     EventLogAppendOptions, EventLogService, EventLogServiceDependencies,
@@ -57,8 +56,8 @@ use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
 use crate::database_file::check::SOUND_ROW;
+use crate::database_file::newest_backup::standalone_database;
 use crate::database_file::repair::{DatabaseFileRepairError, mark_staged_database_ready};
-use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, WRITE_AHEAD_LOG_SUFFIX};
 use crate::stop_intent::{StopIntentError, StopIntentFile};
 
 mod transaction;
@@ -469,18 +468,8 @@ fn stage_database(
     backup: &Path,
     data_folder: &Path,
 ) -> Result<TempDir, Box<dyn std::error::Error + Send + Sync>> {
-    if !fs::symlink_metadata(backup)?.is_file() {
-        return Err("the backup's database copy must be a regular file".into());
-    }
-    // Published backups are standalone. A journal can hold pages missing from the main file.
-    for suffix in [WRITE_AHEAD_LOG_SUFFIX, ROLLBACK_JOURNAL_SUFFIX] {
-        let journal = sibling_path(backup, suffix);
-        if fs::symlink_metadata(&journal)
-            .none_if_missing()?
-            .is_some_and(|metadata| !metadata.is_file() || metadata.len() != 0)
-        {
-            return Err(format!("{} has a SQLite journal beside it", backup.display()).into());
-        }
+    if !standalone_database(backup)? {
+        return Err("the backup must be a regular database copy without an active journal".into());
     }
     let staging_path = restore_staging_folder(data_folder);
     let staging_name = staging_path

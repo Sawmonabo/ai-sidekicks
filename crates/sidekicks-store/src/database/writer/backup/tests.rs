@@ -1,5 +1,6 @@
 //! Online copies, the number of committed writes at the final step, lock waits and cancellation.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
@@ -7,13 +8,14 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use rusqlite::types::Value;
+use sidekicks_platforms::HeldFolder;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BackupAnswer, BackupCopy, BackupLock, CopyOrder, LOCK_BOUND, ThreadCommits, ThreadServing,
-    copy_database,
+    BackupAnswer, BackupCopy, BackupDestination, BackupLock, CopyOrder, LOCK_BOUND, ThreadCommits,
+    ThreadServing, copy_database,
 };
 use crate::database::checkpoint::CheckpointMode;
 use crate::database::connection::writer_open::open_database;
@@ -151,7 +153,7 @@ async fn a_copy_holds_exactly_the_committed_writes_its_count_covers() {
     let destination = database.path().with_file_name("copy.db");
 
     let copied = writer
-        .backup(destination.clone(), CancellationToken::new())
+        .backup(selected_copy(&destination), CancellationToken::new())
         .await
         .expect("the copy answers");
     writing.await.expect("the writes end");
@@ -278,6 +280,23 @@ fn filled_database() -> TestDatabase {
     database
 }
 
+// Lock-wait cases supply their own already-open empty destination.
+fn selected_copy(path: &Path) -> BackupDestination {
+    let root = path.parent().expect("the copy has a parent").to_owned();
+    let folder = HeldFolder::open(&root).expect("the parent opens");
+    let file = if path.exists() {
+        File::open(path).expect("the locked target opens")
+    } else {
+        File::create_new(path).expect("the new target opens")
+    };
+    BackupDestination {
+        path: path.to_owned(),
+        held: Arc::new(file),
+        verify_owner: Box::new(move || folder.require_named_entry(&root)),
+        starting: Box::new(|| {}),
+    }
+}
+
 // Runs one copy of the store at `source` into `destination` on a blocking thread, as the writer's
 // thread does, answering on the returned channel.
 fn start_copy(
@@ -293,7 +312,7 @@ fn start_copy(
         let connection = open_database(&source, &schema_parts().into_schema())
             .expect("the writer's connection opens");
         let order = CopyOrder {
-            destination: &destination,
+            destination: &selected_copy(&destination),
             cancel: &cancel,
             lock_bound,
             meter: None,

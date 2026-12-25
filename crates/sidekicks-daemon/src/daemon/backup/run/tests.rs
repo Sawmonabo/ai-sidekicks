@@ -3,15 +3,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use serde_json::json;
 use sidekicks_contracts::daemon::backup::{BackupLastRun, read_backup_manifest};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_ipc::stream::feed::{CreditGate, Feed as _};
+use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_platforms::{WallClockTimer, check_private_run_folder};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::Scheduler;
+use sidekicks_std::scheduler::{JobCondition, Scheduler};
 use sidekicks_store::backup_mirror::MirrorRoot;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -95,14 +98,9 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
     let log = open_log(&database, None).await;
     let home = TempDir::new().expect("a scratch folder");
     let backups_folder = data_folder(home.path()).join("backups");
-    // Monday the 5th of October 2020 to Tuesday the 13th.
-    let mut expired = Vec::new();
+    // All of this sparse history is outside the daily and weekly windows.
     for day in 5..=13 {
-        let backup =
-            write_older_backup(&backups_folder, &format!("2020-10-{day:02}T12:00:00.000Z"));
-        if matches!(day, 6 | 7) {
-            expired.push(backup);
-        }
+        write_older_backup(&backups_folder, &format!("2020-10-{day:02}T12:00:00.000Z"));
     }
     let kept_file = home.path().join("agent-memory.md");
     fs::write(&kept_file, b"learned").expect("written");
@@ -128,7 +126,7 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
     // A run a crash cut short left a folder named as a run names one, with no manifest; a folder
     // of the person's own beside the backups is no backup.
     let unfinished = backups_folder.join("0192a4b0-7c3e-7d4f-8a5b-6c7d8e9f0a1b");
-    super::create_backup_folder(&unfinished).expect("the unfinished folder is made");
+    super::publication::create_backup_folder(&unfinished).expect("the unfinished folder is made");
     let own_folder = backups_folder.join("0192a4b0-7c3e-7d4f-8a5b-6c7d8e9f0a1c");
     fs::create_dir_all(&own_folder).expect("the person's folder is made");
     let photo = own_folder.join("photo.jpg");
@@ -159,20 +157,14 @@ async fn a_failed_run_prunes_nothing_and_the_next_one_prunes_after_it_succeeds()
         .await
         .expect("the run is recorded");
 
-    // The new backup, the seven newest days, the week of the 5th's Monday and the person's own
-    // folder stay; the unfinished folder goes.
+    // No old snapshot survives just because an intervening week was empty.
     let remaining = backup_folders(&backups_folder);
-    let mut expected: Vec<PathBuf> = older
-        .iter()
-        .filter(|folder| !expired.contains(folder) && **folder != unfinished)
-        .cloned()
-        .collect();
     let written = remaining
         .iter()
         .find(|folder| !older.contains(folder))
         .expect("the run wrote a backup")
         .clone();
-    expected.push(written.clone());
+    let mut expected = vec![own_folder, written.clone()];
     expected.sort();
     assert_eq!(remaining, expected);
     assert_eq!(fs::read(photo).expect("the photo remains"), b"original");
@@ -256,10 +248,8 @@ async fn a_stopped_run_waits_for_its_copy_and_leaves_no_folder() {
     );
 }
 
-// With `Back up automatically` off, a `Back up now` pressed once the daily run took its turn joins
-// that run, which takes the stronger request at its check and copies, then lets the requests go so
-// the next press queues a run of its own. Killed by the run keeping the trigger it started with,
-// which skips with the switch off and loses the press.
+// With automatic backups off and the scheduler busy, a manual request still
+// makes the queued daily run copy once and release its pending slot.
 #[tokio::test]
 async fn a_back_up_now_that_joins_a_daily_run_makes_it_copy() {
     let database = TestDatabase::new(schema_parts());
@@ -273,33 +263,83 @@ async fn a_back_up_now_that_joins_a_daily_run_makes_it_copy() {
         home.path().to_path_buf(),
         read_mirror_roots,
     );
-    let scheduler = Scheduler::start(
+    let (_busy_owner, busy) = tokio::sync::watch::channel(1);
+    let scheduler = Arc::new(Scheduler::start(
         Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
         None,
-        tokio::sync::watch::channel(0).1,
-    );
-    // The daily run's turn, as its job takes it: no run was queued, so requests join this one.
-    *lock(&backups.pending) = Some(BackupTrigger::Daily);
+        busy,
+    ));
+    let mut runs = LatestValueFeed::open(|outlet| std::future::ready(Ok(backups.follow(outlet))))
+        .await
+        .expect("the backup feed opens");
+    let gate = CreditGate::with_credit(1);
+    runs.next(&gate)
+        .await
+        .expect("the feed attaches")
+        .expect("initial value");
+    let now = SystemTime::now();
+    backups.arm_daily(&scheduler, now, now + Duration::from_hours(1));
+    backups
+        .request(&scheduler, BackupTrigger::Daily)
+        .expect("daily run queued");
+    // A second zero-delay timer runs after the due backup has been parked.
+    let (taken, parked) = oneshot::channel();
+    let mut taken = Some(taken);
+    scheduler
+        .schedule(
+            "wait for parking",
+            JobCondition::Always,
+            Duration::ZERO,
+            move |_| {
+                taken
+                    .take()
+                    .expect("one timer")
+                    .send(())
+                    .expect("the test waits");
+                async { Ok(()) }.boxed()
+            },
+        )
+        .expect("the timer is scheduled");
+    parked.await.expect("the first job was taken");
+    assert!(lock(&backups.requests).pending.is_some());
     backups
         .request(&scheduler, BackupTrigger::Now)
         .expect("the press joins the daily run");
-
-    backups
-        .run(BackupTrigger::Daily, &CancellationToken::new())
+    tokio::time::timeout(Duration::from_secs(10), runs.next(&gate))
         .await
+        .expect("the manual backup bypasses the idle wait")
+        .expect("the backup feed remains open")
         .expect("the run is recorded");
+    scheduler
+        .stop(tokio::time::Instant::now() + Duration::from_secs(10))
+        .await
+        .expect("the backup job finishes");
 
     assert_eq!(backup_folders(&backups_folder).len(), 1);
-    assert!(lock(&backups.pending).is_none());
+    assert!(lock(&backups.requests).pending.is_none());
+    let completed: u64 = database
+        .reader()
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE type = ?1",
+            [SessionEventType::DaemonBackupCompleted.as_str()],
+            |row| row.get(0),
+        )
+        .expect("completed runs read");
+    assert_eq!(completed, 1);
 }
 
 // Writes an older backup taken at `taken_at` into `folder`.
-fn write_older_backup(folder: &Path, taken_at: &str) -> PathBuf {
+fn write_older_backup(folder: &Path, taken_at: &str) {
     let id = mint_uuid_v7().to_string();
     let backup = folder.join(&id);
     fs::create_dir_all(folder).expect("the backups folder is made");
-    super::create_backup_folder(&backup).expect("the backup's folder is made");
+    super::publication::create_backup_folder(&backup).expect("the backup's folder is made");
     fs::write(backup.join("daemon.db"), b"an older copy").expect("written");
+    fs::write(
+        backup.join("home.json"),
+        serde_json::to_vec(folder).expect("the home path serializes"),
+    )
+    .expect("the original home is recorded");
     let manifest = json!({
         "backupId": id,
         "takenAt": taken_at,
@@ -313,7 +353,6 @@ fn write_older_backup(folder: &Path, taken_at: &str) -> PathBuf {
         serde_json::to_vec(&manifest).expect("a manifest writes"),
     )
     .expect("written");
-    backup
 }
 
 fn backup_folders(folder: &Path) -> Vec<PathBuf> {

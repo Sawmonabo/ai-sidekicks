@@ -10,7 +10,6 @@
 //! without running.
 
 use std::error::Error;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -26,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::database::checkpoint::{CheckpointMode, CheckpointResult};
 use crate::database::statement::{StatementResult, WriteStatement};
-use crate::database::writer::backup::BackupCopy;
+use crate::database::writer::backup::{BackupCopy, BackupDestination};
 use crate::database::writer::messages::{
     BatchFailure, CheckpointReport, CommitPosition, MeteredWrite, ThreadExit, ThreadRequest,
     WriteJob, WriteJobFailure,
@@ -271,7 +270,7 @@ enum QueueMessage {
     },
     /// Copy the database into a new file, beside the writes, until `cancel` is canceled.
     Backup {
-        destination: PathBuf,
+        destination: BackupDestination,
         cancel: CancellationToken,
         meter: Option<ProcessorMeter>,
         reply: oneshot::Sender<Result<BackupCopy, MaintenanceError>>,
@@ -626,15 +625,15 @@ impl DatabaseWriter {
             .unwrap_or_else(|_closed| Err(MaintenanceError::Closed))
     }
 
-    /// Copies the database into the new file at `destination` through SQLite's online backup on
-    /// the writer's connection, as [`backup`] describes, while
-    /// writes go on; it waits out a hold before it starts, and once `cancel` is canceled it stops
+    /// Copies through SQLite's online backup while writes continue. The writer
+    /// waits out a hold before signaling `destination` at the first step of the
+    /// copy. Once `cancel` is canceled it stops
     /// before its next step, answering [`BackupCopy::Stopped`]. The copy's steps are measured on
     /// the meter of the metered run whose task calls, if any. Fails with SQLite's error, or once
     /// the writer is ended or closed.
     pub async fn backup(
         &self,
-        destination: PathBuf,
+        destination: BackupDestination,
         cancel: CancellationToken,
     ) -> Result<BackupCopy, MaintenanceError> {
         let (reply, answer) = oneshot::channel();

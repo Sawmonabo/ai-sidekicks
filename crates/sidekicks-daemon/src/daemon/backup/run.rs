@@ -1,28 +1,19 @@
-//! One backup run, on the service's scheduler: the database copied whole on the writer's own
-//! connection into a new backup's folder, checked, flushed and renamed into place, the mirror
-//! brought level, the manifest written last, then the write-ahead log truncated and the backups no
-//! day or week keeps pruned. A run that fails keeps every backup there is, records why on the
-//! service's own session, and leaves the next run to try again. One runner writes a folder at a
-//! time, held by an advisory lock on its lock file, which goes with its holder.
+//! A backup copies and checks the database, brings the mirror up to date, then
+//! publishes the manifest under the destination lock. Pruning and truncating the
+//! write-ahead log follow publication. A failure is recorded on the service session.
 //!
-//! Runs come from three places: the daily run, while `Back up automatically` is on and something
-//! committed since the last copy; the run after a `Delete old data` that removed something, while
-//! the switch is on; and `Back up now`, whether it is on or off. A request while a run is queued,
-//! or running and not yet copying, joins it, and the run takes the strongest request at each of
-//! its checks; one after the copy began queues a run of its own. The run's processor time on its
-//! own threads is measured against its budget, under one second per 256 MiB of store, and written
-//! to the service log.
+//! A manual request bypasses the automatic switch and idle wait. It joins a
+//! queued or starting run until copying begins, then queues its own.
 
 use std::error::Error;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use sidekicks_contracts::daemon::backup::{
     BACKUP_DATABASE_FILE_NAME, BACKUP_DEFAULT_FOLDER_NAME, BACKUP_LABEL_MAX_LEN,
     BACKUP_MANIFEST_FILE_NAME, BackupId, BackupLastRun, BackupManifest, BackupManifestError,
@@ -41,8 +32,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets};
 use sidekicks_platforms::{
-    check_no_nested_mounts, create_missing_private_folders, create_new_private_folder,
-    entry_identity, flush_file, flush_folder, real_path, remove_tree, rename_replacing,
+    entry_identity, file_facts_of, flush_file, flush_folder, rename_without_replacing,
 };
 use sidekicks_recovery::database_file::check::SOUND_ROW;
 use sidekicks_std::error_description::describe_error;
@@ -50,9 +40,8 @@ use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::{
-    BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job, run_blocking,
+    BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, run_blocking,
 };
-use sidekicks_std::scheduler::{JobCadence, JobCondition, ScheduleError, Scheduler};
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::backup_mirror::{
     LiveGitFolders, MIRROR_FOLDER_NAME, MIRROR_ROOTS_FILE_NAME, MirrorError, MirrorRoot,
@@ -72,19 +61,21 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_store::machine::local::{LocalMachineError, read_local_machine};
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::backup::generations::{BackupGeneration, backups_to_prune};
 use crate::daemon::backup::roots::MirrorSources;
+use crate::daemon::backup::run::publication::{
+    CheckedCopy, Destination, Publication, WritingBackup, prune, published_file,
+};
+use crate::daemon::backup::run::request::{JoinedRequests, Requests};
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
 
 mod daily;
+pub(super) mod publication;
+mod request;
 
 /// The lock file in the backups folder a run holds while it writes there.
 pub(crate) const BACKUP_LOCK_FILE_NAME: &str = "backup.lock";
 
-// An empty file made before the copy, so even a crash leaves evidence for the next cleanup.
-const BACKUP_OWNER: &str = ".sidekicks-backup";
-
-/// Only the last run is read through the live pool. Mirror sources use the copy.
+/// Only the last-run statement is cached in the live pool. Mirror sources use the copy.
 pub(crate) const BACKUP_STATEMENT_CAPACITY: usize = 1;
 
 /// A run's processor budget, and a repack's, since a `VACUUM` copies the store too: one second
@@ -94,10 +85,6 @@ pub(crate) const BACKUP_BUDGET: JobBudget<StoreWorkUnit> = JobBudget::new(&[Budg
     per: 256 * 1024 * 1024,
     unit: StoreWorkUnit::Bytes,
 }]);
-
-// How long a requested run other than `Back up now` waits for no run to be live before it runs
-// whatever runs.
-const REQUESTED_LATEST_WAIT: Duration = Duration::from_hours(1);
 
 // A file holding a new backup's own files, owner-only.
 pub(super) const BACKUP_FILE_MODE: u32 = 0o600;
@@ -235,24 +222,23 @@ pub(crate) enum BackupLastRunError {
 // One written backup, and the writer thread's count of writes at the last step of the copy.
 struct WrittenBackup {
     backup_id: BackupId,
+    published: Arc<Publication>,
     total_bytes: u64,
     copied_through: u64,
 }
 
-// The requests a run takes: until it lets them go, a request joins it by raising `pending`, and it
-// lets them go once, as its copy begins, at a check that skips it, or as it ends.
-struct JoinedRequests<'backups> {
-    pending: &'backups Mutex<Option<BackupTrigger>>,
-    is_released: bool,
+// The committed position and the destination it covers are one decision.
+#[derive(Clone)]
+struct LastCopy {
+    through: u64,
+    published: Arc<Publication>,
 }
 
 /// The service's backups: the runs, the request that joins a queued one, and the daily schedule.
 pub(crate) struct Backups {
     deps: BackupDeps,
-    // The strongest trigger of the run queued, or running and not yet copying, if any.
-    pending: Mutex<Option<BackupTrigger>>,
-    // Committed writes covered by the last completed copy and its recording.
-    committed_at_last_copy: Mutex<Option<u64>>,
+    requests: Arc<Mutex<Requests>>,
+    last_copy: Mutex<Option<LastCopy>>,
     listeners: Mutex<LatestValueOutlets<EmptyPayload>>,
 }
 
@@ -261,8 +247,8 @@ impl Backups {
     pub(crate) fn new(deps: BackupDeps) -> Arc<Self> {
         Arc::new(Self {
             deps,
-            pending: Mutex::new(None),
-            committed_at_last_copy: Mutex::new(None),
+            requests: Arc::default(),
+            last_copy: Mutex::new(None),
             listeners: Mutex::default(),
         })
     }
@@ -278,46 +264,7 @@ impl Backups {
         data_folder(&self.deps.home_folder)
     }
 
-    /// Queues a run for `trigger` on `scheduler`, metered against [`BACKUP_BUDGET`], at once for
-    /// `Back up now` and otherwise once no run is live, at the latest an hour on; a run already
-    /// queued, or running and not yet copying, takes the request instead. Fails when the scheduler
-    /// has stopped.
-    pub(crate) fn request(
-        self: &Arc<Self>,
-        scheduler: &Scheduler,
-        trigger: BackupTrigger,
-    ) -> Result<(), ScheduleError> {
-        {
-            let mut pending = lock(&self.pending);
-            if let Some(queued) = pending.as_mut() {
-                *queued = (*queued).max(trigger);
-                return Ok(());
-            }
-            *pending = Some(trigger);
-        }
-        let condition = match trigger {
-            BackupTrigger::Now => JobCondition::Always,
-            BackupTrigger::Daily | BackupTrigger::AfterPurge => {
-                JobCondition::WhileIdleUntil(SystemTime::now() + REQUESTED_LATEST_WAIT)
-            }
-        };
-        let backups = Arc::clone(self);
-        let job = metered_job(
-            BACKUP_BUDGET,
-            Box::new(move |stop| {
-                let backups = Arc::clone(&backups);
-                async move { backups.run(trigger, &stop).await }.boxed()
-            }),
-        );
-        let scheduled =
-            scheduler.schedule_job("backup", condition, JobCadence::Delay(Duration::ZERO), job);
-        if scheduled.is_err() {
-            *lock(&self.pending) = None;
-        }
-        scheduled.map(drop)
-    }
-
-    /// Signals once on attachment and after a run records its result, until the caller detaches.
+    /// Signals on attachment, recorded outcomes and quiet-day expiry until detachment.
     pub(crate) fn follow(
         self: &Arc<Self>,
         outlet: LatestValueOutlet<EmptyPayload>,
@@ -346,34 +293,30 @@ impl Backups {
         trigger: BackupTrigger,
         stop: &CancellationToken,
     ) -> MeteredJobOutcome<StoreWorkUnit> {
-        let mut joined = JoinedRequests {
-            pending: &self.pending,
-            is_released: false,
-        };
-        let settings = self.deps.settings.read().await?.settings.backup;
+        let joined = JoinedRequests::new(self, trigger);
         let commits = self.deps.writer.follow_commits();
-        let is_skipped = joined.release_if(trigger, |trigger| {
-            if trigger != BackupTrigger::Now && !settings.automatic {
-                return true;
+        let written = async {
+            let settings = self.deps.settings.read().await?.settings.backup;
+            let skipped =
+                joined.release_if(|trigger| trigger != BackupTrigger::Now && !settings.automatic);
+            if skipped {
+                return Ok(None);
             }
-            let is_unchanged = trigger == BackupTrigger::Daily
-                && *lock(&self.committed_at_last_copy) == Some(commits.borrow().writes);
-            if is_unchanged {
-                tracing::info!("the daily backup was skipped: nothing was written since the last");
-            }
-            is_unchanged
-        });
-        if is_skipped {
-            return Ok(None);
+            let folder = backup_folder_of(&settings, &self.deps.home_folder);
+            self.write_backup(&folder, stop, &joined, trigger).await
         }
-        let folder = backup_folder_of(&settings, &self.deps.home_folder);
-        let written = self.write_backup(&folder, stop, &mut joined, trigger).await;
+        .await;
+        let _joined = joined.release();
         let mut copied = None;
         let event = match written {
             Ok(None) => return Ok(None),
             Ok(Some(written)) => {
                 self.deps.truncation.request();
-                copied = Some((written.copied_through, written.total_bytes));
+                copied = Some((
+                    written.copied_through,
+                    written.total_bytes,
+                    written.published,
+                ));
                 SessionEvent::DaemonBackupCompleted(DaemonBackupCompletedPayload {
                     backup_id: written.backup_id,
                     total_bytes: SafeInt::new(written.total_bytes)
@@ -396,7 +339,7 @@ impl Backups {
         };
         self.record(&event).await?;
         lock(&self.listeners).send(&EmptyPayload {});
-        let Some((copied_through, total_bytes)) = copied else {
+        let Some((copied_through, total_bytes, published)) = copied else {
             return Ok(None);
         };
         // Ignore only our own completion. Other requests committed in the same
@@ -407,106 +350,159 @@ impl Backups {
         } else {
             copied_through
         };
-        *lock(&self.committed_at_last_copy) = Some(holds);
+        *lock(&self.last_copy) = Some(LastCopy {
+            through: holds,
+            published,
+        });
         Ok(Some(JobWorkload::of(StoreWorkUnit::Bytes, total_bytes)))
     }
 
-    // Writes one backup into `folder` under its lock, then prunes the backups no day or week
-    // keeps, still under it: `None` when the stop came first, its partial folder removed once the
-    // writer's thread has answered, so no step writes into it after. The backup's own folder is
-    // owner-only from the moment it exists. The requests `joined` holds are let go as the copy
-    // begins, so one after it queues a run of its own.
+    // Keep checking expiry on quiet days. If the destination or the last
+    // generation changed, take a new copy before considering any removals.
+    // Recheck both the writer and a possible manual request after the disk read.
+    async fn unchanged(
+        &self,
+        folder: &Path,
+        joined: &JoinedRequests,
+        destination: &Arc<Destination>,
+    ) -> Result<bool, BackupRunError> {
+        let Some(last) = lock(&self.last_copy).clone() else {
+            return Ok(false);
+        };
+        let commits = self.deps.writer.follow_commits();
+        if last.through != commits.borrow().writes || last.published.folder.parent() != Some(folder)
+        {
+            return Ok(false);
+        }
+        let published = Arc::clone(&last.published);
+        let checked = Arc::clone(destination);
+        if let Err(error) = run_blocking(move || published.verify(&checked))
+            .await
+            .map_err(BackupRunError::Interrupted)?
+        {
+            tracing::info!(
+                error = &error as &(dyn Error + 'static),
+                "the last backup needs a fresh copy"
+            );
+            return Ok(false);
+        }
+        if !joined.release_if(|strongest| {
+            strongest == BackupTrigger::Daily && last.through == commits.borrow().writes
+        }) {
+            return Ok(false);
+        }
+        tracing::info!("the daily backup skipped an unchanged store");
+        if prune(Arc::clone(destination), last.published, false)
+            .await
+            .map_err(at(folder))?
+        {
+            lock(&self.listeners).send(&EmptyPayload {});
+        }
+        Ok(true)
+    }
+
+    // A skipped or stopped run returns `None`. An unchanged daily run still
+    // expires old copies. Keep the folder locked through pruning or cleanup.
     async fn write_backup(
         &self,
         folder: &Path,
         stop: &CancellationToken,
-        joined: &mut JoinedRequests<'_>,
+        joined: &Arc<JoinedRequests>,
         trigger: BackupTrigger,
     ) -> Result<Option<WrittenBackup>, BackupRunError> {
         let locked_folder = folder.to_path_buf();
         let data = self.data_folder();
-        let _lock = run_blocking(move || take_folder_lock(&data, &locked_folder))
+        let destination = run_blocking(move || Destination::open(&data, locked_folder))
             .await
             .map_err(BackupRunError::Interrupted)??;
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        if trigger == BackupTrigger::Daily && self.unchanged(folder, joined, &destination).await? {
+            return Ok(None);
+        }
+        let computer_name = self.read_computer_name().await?;
         let id = mint_uuid_v7().to_string();
-        let backup_folder = folder.join(&id);
-        let staged = backup_folder.join(format!("{BACKUP_DATABASE_FILE_NAME}.tmp"));
-        let made_folder = backup_folder.clone();
-        run_blocking(move || create_backup_folder(&made_folder).map_err(at(&made_folder)))
+        let parent = Arc::clone(&destination);
+        let name = id.clone();
+        let (active, held) = run_blocking(move || parent.begin(&name))
             .await
-            .map_err(BackupRunError::Interrupted)??;
-        let trigger = joined
-            .release()
-            .map_or(trigger, |pending| pending.max(trigger));
+            .map_err(BackupRunError::Interrupted)?
+            .map_err(at(folder))?;
         let written = self
-            .fill_backup(folder, &backup_folder, &staged, id, stop, trigger)
+            .fill_backup(&active, held, id, computer_name, stop, joined)
             .await;
-        if matches!(written, Ok(Some(_))) {
-            if let Err(failure) = prune(folder).await {
+        if let Ok(Some(copy)) = &written {
+            if let Err(failure) = prune(destination, Arc::clone(&copy.published), true).await {
                 tracing::warn!(
                     error = &failure as &(dyn Error + 'static),
                     "the backups no day or week keeps could not all be pruned"
                 );
             }
-        } else {
-            let removal = run_blocking(move || remove_backup_folder(&backup_folder))
-                .await
-                .map_err(BackupRunError::Interrupted)?;
-            if let Err(failure) = removal {
-                tracing::warn!(
-                    error = &failure as &(dyn Error + 'static),
-                    "the unfinished backup's folder could not be removed"
-                );
-            }
+        } else if let Err(failure) = run_blocking(move || active.abandon())
+            .await
+            .map_err(BackupRunError::Interrupted)?
+        {
+            tracing::warn!(
+                error = &failure as &(dyn Error + 'static),
+                "the unfinished backup's folder could not be removed"
+            );
         }
         written
     }
 
-    // Reads the computer's name, copies, checks and places the database, brings the mirror level
-    // and writes the manifest. The copy is never dropped while the writer's thread steps it: the
-    // stop cancels it, and the thread answers before its next step.
+    // Copy and check the database, bring the mirror level and publish the manifest.
+    // On cancellation the writer answers before the job may remove the staged file.
     async fn fill_backup(
         &self,
-        folder: &Path,
-        backup_folder: &Path,
-        staged: &Path,
+        active: &Arc<WritingBackup>,
+        held: Arc<File>,
         id: String,
+        computer_name: FreeFormText<BACKUP_LABEL_MAX_LEN>,
         stop: &CancellationToken,
-        trigger: BackupTrigger,
+        joined: &Arc<JoinedRequests>,
     ) -> Result<Option<WrittenBackup>, BackupRunError> {
-        // Read before the copy, so a name that cannot label the backup costs no copy.
-        let computer_name = self.read_computer_name().await?;
+        let staged = active.staged_path();
         let copy = self
             .deps
             .writer
-            .backup(staged.to_path_buf(), stop.clone())
+            .backup(
+                joined.destination(staged.clone(), Arc::clone(active), Arc::clone(&held)),
+                stop.clone(),
+            )
             .await
             .map_err(BackupRunError::Copy)?;
+        let trigger = joined.release();
         let copied_through = match copy {
             BackupCopy::Copied { copied_through, .. } => copied_through,
             BackupCopy::HeldByLock(lock) => {
                 return Err(BackupRunError::HeldByLock(lock.describe()));
             }
+            BackupCopy::Destination(error) => return Err(at(&staged)(error)),
             BackupCopy::Stopped => return Ok(None),
         };
-        let checked = staged.to_path_buf();
-        let database = backup_folder.join(BACKUP_DATABASE_FILE_NAME);
-        let placed = database.clone();
-        let data = self.data_folder();
-        let (total_bytes, sources) =
-            run_blocking(move || check_and_place(&data, &checked, &placed))
+        let home = self.deps.home_folder.clone();
+        let checking = Arc::clone(active);
+        let (checked, sources) =
+            run_blocking(move || check_and_place(checking, &home, &staged, held))
                 .await
                 .map_err(BackupRunError::Interrupted)??;
+        let total_bytes = checked.size();
         let roots = (self.deps.read_mirror_roots)(Arc::clone(&sources))
             .await
             .map_err(BackupRunError::MirrorRoots)?;
-        let mirror_folder = folder.join(MIRROR_FOLDER_NAME);
+        let mirror_folder = active.destination().join(MIRROR_FOLDER_NAME);
         let mirrored_folder = mirror_folder.clone();
         let mirrored_roots = roots.clone();
         let home = self.deps.home_folder.clone();
         let git_folders = Arc::clone(&self.deps.git_folders);
         let mirror_stop = stop.clone();
+        let selected = Arc::clone(&checked);
         let mirrored = run_blocking(move || {
+            selected.verify().map_err(|source| MirrorError::Io {
+                path: selected.active.folder.clone(),
+                source,
+            })?;
             mirror_roots(
                 &mirrored_folder,
                 &home,
@@ -537,14 +533,17 @@ impl Backups {
         );
         let roots_list = serde_json::to_vec(&roots).map_err(BackupRunError::MirrorList)?;
         let roots_file = mirror_folder.join(MIRROR_ROOTS_FILE_NAME);
-        run_blocking(move || write_and_flush(&roots_file, &roots_list, BACKUP_FILE_MODE))
-            .await
-            .map_err(BackupRunError::Interrupted)??;
+        let listing = Arc::clone(&checked);
+        run_blocking(move || {
+            listing.verify().map_err(at(&listing.active.folder))?;
+            write_and_flush(&roots_file, &roots_list, BACKUP_FILE_MODE)
+                .map_err(BackupRunError::Write)
+        })
+        .await
+        .map_err(BackupRunError::Interrupted)??;
         let distribution_parts = super::distribution::backup(
             &self.deps.spawner,
-            &self.deps.home_folder,
-            &database,
-            folder,
+            Arc::clone(&checked),
             sources,
             trigger,
             stop,
@@ -565,17 +564,13 @@ impl Backups {
             computer_name,
             distribution_parts,
         };
-        let manifest_bytes = serde_json::to_vec(&manifest).expect("a manifest serializes as JSON");
-        let manifest_file = backup_folder.join(BACKUP_MANIFEST_FILE_NAME);
-        run_blocking(move || write_and_flush(&manifest_file, &manifest_bytes, BACKUP_FILE_MODE))
+        let published = run_blocking(move || checked.publish(&manifest))
             .await
-            .map_err(BackupRunError::Interrupted)??;
-        let flushed = folder.to_path_buf();
-        run_blocking(move || flush_folder(&flushed).map_err(at(&flushed)))
-            .await
-            .map_err(BackupRunError::Interrupted)??;
+            .map_err(BackupRunError::Interrupted)?
+            .map_err(at(&active.folder))?;
         Ok(Some(WrittenBackup {
             backup_id,
+            published,
             total_bytes,
             copied_through,
         }))
@@ -693,162 +688,63 @@ fn visit_backups(
     Ok(())
 }
 
-impl JoinedRequests<'_> {
-    // Takes the strongest of `trigger` and the requests that joined, and lets them go when
-    // `is_skipped` skips the run for it, under one lock, so a request is either seen or queues its
-    // own run. Answers whether the run is skipped.
-    fn release_if(
-        &mut self,
-        trigger: BackupTrigger,
-        is_skipped: impl FnOnce(BackupTrigger) -> bool,
-    ) -> bool {
-        let mut pending = lock(self.pending);
-        let strongest = pending.map_or(trigger, |joined| joined.max(trigger));
-        let is_run_skipped = is_skipped(strongest);
-        if is_run_skipped {
-            *pending = None;
-            self.is_released = true;
-        }
-        is_run_skipped
-    }
-
-    // Lets the requests go, so the next one queues a run of its own.
-    fn release(&mut self) -> Option<BackupTrigger> {
-        if self.is_released {
-            return None;
-        }
-        self.is_released = true;
-        lock(self.pending).take()
-    }
-}
-
-impl Drop for JoinedRequests<'_> {
-    fn drop(&mut self) {
-        let _joined = self.release();
-    }
-}
-
-fn create_backup_folder(folder: &Path) -> io::Result<()> {
-    create_new_private_folder(folder)?;
-    File::create_new(folder.join(BACKUP_OWNER))?.sync_all()?;
-    flush_folder(folder)
-}
-
-fn is_backup_folder(folder: &Path) -> io::Result<bool> {
-    Ok(folder
+// Preserve the checked file through the rename, including its original identity.
+fn check_and_place(
+    active: Arc<WritingBackup>,
+    home: &Path,
+    staged: &Path,
+    held: Arc<File>,
+) -> Result<(Arc<CheckedCopy>, Arc<MirrorSources>), BackupRunError> {
+    let folder = &active.folder;
+    active.verify_stage().map_err(at(folder))?;
+    let staging_name = staged
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| uuid::Uuid::try_parse(name).is_ok())
-        && entry_identity(folder)?.is_folder
-        && fs::symlink_metadata(folder.join(BACKUP_OWNER))
-            .none_if_missing()?
-            .is_some_and(|marker| marker.is_file() && marker.len() == 0))
-}
-
-fn remove_backup_folder(folder: &Path) -> io::Result<()> {
-    if !is_backup_folder(folder)? {
-        return Err(io::Error::other("the backup folder changed before cleanup"));
+        .expect("the staging name is fixed");
+    let selected = file_facts_of(&held).map_err(at(staged))?;
+    if published_file(folder, staging_name).map_err(at(staged))? != selected {
+        return Err(at(staged)(io::Error::other("the staged copy was replaced")));
     }
-    check_no_nested_mounts(&real_path(folder)?)?;
-    remove_tree(folder)
-}
-
-// Imported backups remain readable. Only folders marked by the writer count toward retention
-// or can be removed, including when a crash left one without its manifest.
-async fn prune(folder: &Path) -> io::Result<()> {
-    let listed = folder.to_path_buf();
-    run_blocking(move || {
-        let mut generations = Vec::new();
-        let mut pruned = Vec::new();
-        visit_backups(&listed, |folder, manifest| {
-            if !is_backup_folder(&folder)? {
-                return Ok(());
-            }
-            if let Some(manifest) = manifest {
-                if let Ok(taken_at) = manifest.taken_at.as_str().parse::<jiff::Timestamp>() {
-                    generations.push(BackupGeneration { folder, taken_at });
-                }
-            } else {
-                pruned.push(folder);
-            }
-            Ok(())
-        })?;
-        pruned.extend(backups_to_prune(
-            &generations,
-            &jiff::tz::TimeZone::system(),
-        ));
-        for folder in &pruned {
-            remove_backup_folder(folder)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(io::Error::other)?
-}
-
-// Takes the backups folder's lock, making each missing folder on its way owner-only first and
-// leaving one that exists as it is; the lock goes when the file drops.
-fn take_folder_lock(data: &Path, folder: &Path) -> Result<File, BackupRunError> {
-    let check =
-        || crate::data_acts::erase::storage::check_backup_folder(data, folder).map_err(at(folder));
-    check()?;
-    create_missing_private_folders(folder).map_err(at(folder))?;
-    check()?;
-    let lock_path = folder.join(BACKUP_LOCK_FILE_NAME);
-    if fs::symlink_metadata(&lock_path)
-        .none_if_missing()
-        .map_err(at(&lock_path))?
-        .is_some_and(|entry| !entry.is_file())
-    {
-        return Err(at(&lock_path)(io::Error::other(
-            "the backup lock must be a regular file",
+    // Open for writing because the copy keeps the source's journal mode.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(staged, flags).map_err(BackupRunError::Check)?;
+    active.verify().map_err(at(folder))?;
+    if entry_identity(staged).map_err(at(staged))?.identity != selected.identity {
+        return Err(at(staged)(io::Error::other(
+            "the staged copy changed while opening",
         )));
     }
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(at(&lock_path))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(BackupRunError::FolderHeld {
-            folder: folder.to_path_buf(),
-        }),
-        Err(TryLockError::Error(failure)) => Err(at(&lock_path)(failure)),
-    }
-}
-
-// Checks the staged copy whole, flushes it, renames it to `database` and flushes its folder;
-// answers its size and its account and volume inventory.
-fn check_and_place(
-    data: &Path,
-    staged: &Path,
-    database: &Path,
-) -> Result<(u64, Arc<MirrorSources>), BackupRunError> {
-    // Opened for writing: the copy keeps the source's write-ahead-log mark, and a read-only open of
-    // such a file finds no log to read; the close removes the log it made.
-    let connection = Connection::open(staged).map_err(BackupRunError::Check)?;
     let rows = read_integrity_check(&connection).map_err(BackupRunError::Check)?;
     if rows != [SOUND_ROW] {
         return Err(BackupRunError::Damaged(rows.join("; ")));
     }
-    let sources =
-        MirrorSources::read(data, database, &connection).map_err(BackupRunError::MirrorRoots)?;
+    let database = folder.join(BACKUP_DATABASE_FILE_NAME);
+    let sources = MirrorSources::read(&data_folder(home), &database, &connection)
+        .map_err(BackupRunError::MirrorRoots)?;
     connection
         .close()
         .map_err(|(_connection, failure)| BackupRunError::Check(failure))?;
     flush_file(staged).map_err(at(staged))?;
-    rename_replacing(staged, database).map_err(at(database))?;
-    let folder = database
-        .parent()
-        .expect("a backup's copy sits in its folder");
+    active.verify().map_err(at(folder))?;
+    let checked = published_file(folder, staging_name).map_err(at(staged))?;
+    if checked != selected {
+        return Err(at(staged)(io::Error::other(
+            "the staged copy changed during its check",
+        )));
+    }
+    drop(held);
+    rename_without_replacing(staged, &database).map_err(at(&database))?;
     flush_folder(folder).map_err(at(folder))?;
-    Ok((
-        fs::metadata(database).map_err(at(database))?.len(),
-        Arc::new(sources),
-    ))
+    let placed = published_file(folder, BACKUP_DATABASE_FILE_NAME).map_err(at(&database))?;
+    if placed.identity != checked.identity || placed.size != checked.size {
+        return Err(at(&database)(io::Error::other(
+            "the checked database changed",
+        )));
+    }
+    let copy = CheckedCopy::finish(active, placed, home).map_err(at(&database))?;
+    Ok((copy, Arc::new(sources)))
 }
 
 fn read_integrity_check(connection: &Connection) -> rusqlite::Result<Vec<String>> {
@@ -882,8 +778,7 @@ fn read_last_run(connection: &Connection) -> Result<Option<BackupLastRun>, Backu
 fn last_finished_at(last_run: &BackupLastRun) -> Option<SystemTime> {
     let (BackupLastRun::Completed { finished_at } | BackupLastRun::Failed { finished_at, .. }) =
         last_run;
-    let finished: jiff::Timestamp = finished_at.as_str().parse().ok()?;
-    Some(SystemTime::from(finished))
+    finished_at.timestamp().map(SystemTime::from)
 }
 
 // The failure at `path`.

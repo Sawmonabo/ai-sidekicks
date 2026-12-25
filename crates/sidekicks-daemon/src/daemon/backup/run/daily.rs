@@ -1,35 +1,37 @@
-//! The daily run: due at the first moment of each local day, from its midnight, with no run live,
-//! and at the latest 25 hours after the last run ended. Both moments are wall-clock instants, so
-//! sleep does not hold the run back; each daily run schedules the next.
+//! The daily alarm falls at the first instant of the local day. It only
+//! requests a metered backup. The joined job sets the next alarm when it ends.
 
 use std::error::Error;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::scheduler::budget::metered_job;
-use sidekicks_std::scheduler::{JobCadence, JobCondition, ScheduleError, Scheduler};
+use sidekicks_std::scheduler::Scheduler;
+use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
 
-use super::{BACKUP_BUDGET, BackupTrigger, Backups, last_finished_at};
+use super::{BackupTrigger, Backups, last_finished_at};
 
 // How long after the last run ended the daily run goes whatever runs.
 const DAILY_LATEST_AFTER: Duration = Duration::from_hours(25);
 
-// When a daily run falls due, and the moment it goes whatever runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DailyCadence {
-    due: SystemTime,
-    latest: SystemTime,
+/// One daily alarm, owned by the queue until due and then by the run it joined.
+pub(super) struct Daily {
+    timer: ArmedInstant,
+    scheduler: Arc<Scheduler>,
+    backups: Weak<Backups>,
+    /// Earliest start on the local clock.
+    pub(super) due: SystemTime,
+    /// When the job must stop waiting for idle.
+    pub(super) latest: SystemTime,
 }
 
 impl Backups {
-    /// Schedules the daily run at the first local midnight after the last run ended, or at once
-    /// before the first, with no run live and at the latest 25 hours after that run; each daily
-    /// run schedules the next. Fails when the last run does not read or the scheduler refuses the
-    /// run.
+    /// Schedule the first daily run. A failed last-run read fails startup.
+    /// A refused timer is retried by the scheduler.
     pub(crate) async fn schedule_daily(
         self: &Arc<Self>,
         scheduler: &Arc<Scheduler>,
@@ -38,100 +40,87 @@ impl Backups {
             .read_last_run()
             .await?
             .and_then(|last_run| last_finished_at(&last_run));
-        let cadence = daily_cadence(last_finished, SystemTime::now(), &TimeZone::system());
-        schedule_daily_at(
-            Arc::clone(self),
-            Arc::downgrade(scheduler),
-            scheduler,
-            cadence,
-        )?;
+        let now = SystemTime::now();
+        match last_finished {
+            Some(finished) => self.next_daily(scheduler, finished.min(now)),
+            None => self.arm_daily(scheduler, now, now),
+        }
         Ok(())
+    }
+
+    fn next_daily(self: &Arc<Self>, scheduler: &Arc<Scheduler>, finished: SystemTime) {
+        let latest = finished + DAILY_LATEST_AFTER;
+        let due = next_midnight(finished, &TimeZone::system()).unwrap_or(latest);
+        self.arm_daily(scheduler, due.min(latest), latest);
+    }
+
+    /// Keep the alarm and its latest start together so a press can claim
+    /// a due run even before the timer hands it to the scheduler.
+    pub(super) fn arm_daily(
+        self: &Arc<Self>,
+        scheduler: &Arc<Scheduler>,
+        due: SystemTime,
+        latest: SystemTime,
+    ) {
+        let daily = Arc::new(Daily {
+            timer: ArmedInstant::new(Arc::clone(scheduler), "daily backup", "daily backup retry"),
+            scheduler: Arc::clone(scheduler),
+            backups: Arc::downgrade(self),
+            due,
+            latest,
+        });
+        let mut requests = lock(&self.requests);
+        requests.daily = Some(Arc::clone(&daily));
+        ArmedInstant::arm(&daily, Some(due));
     }
 }
 
-// The daily run after one that ended at `last_finished`, on the local day of `time_zone`: due at
-// the next midnight, and going at the latest 25 hours after; with no run yet, due and going now.
-fn daily_cadence(
-    last_finished: Option<SystemTime>,
-    now: SystemTime,
-    time_zone: &TimeZone,
-) -> DailyCadence {
-    let Some(finished) = last_finished else {
-        return DailyCadence {
-            due: now,
-            latest: now,
-        };
-    };
-    let latest = finished + DAILY_LATEST_AFTER;
-    let due = next_midnight(finished, time_zone).map_or(latest, |midnight| midnight.min(latest));
-    DailyCadence { due, latest }
+impl Daily {
+    /// The daily run ended, including when another trigger made the copy.
+    pub(super) fn finished(&self) {
+        if let Some(backups) = self.backups.upgrade() {
+            backups.next_daily(&self.scheduler, SystemTime::now());
+        }
+    }
+}
+
+impl InstantJob for Daily {
+    fn armed_instant(&self) -> &ArmedInstant {
+        &self.timer
+    }
+
+    fn fire(
+        self: Arc<Self>,
+        instant: SystemTime,
+    ) -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> {
+        async move {
+            if let Some(backups) = self.backups.upgrade() {
+                backups.enqueue(&self.scheduler, BackupTrigger::Daily, instant, Some(&self))?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn rearm(self: Arc<Self>) -> BoxFuture<'static, ()> {
+        async move {
+            if let Some(backups) = self.backups.upgrade() {
+                let requests = lock(&backups.requests);
+                if requests
+                    .daily
+                    .as_ref()
+                    .is_some_and(|daily| Arc::ptr_eq(daily, &self))
+                {
+                    ArmedInstant::arm(&self, Some(self.due));
+                }
+            }
+        }
+        .boxed()
+    }
 }
 
 // The first moment of the local day after the one holding `after`; `None` past jiff's range.
 fn next_midnight(after: SystemTime, time_zone: &TimeZone) -> Option<SystemTime> {
     let day = Timestamp::try_from(after).ok()?.to_zoned(time_zone.clone());
     Some(SystemTime::from(day.tomorrow().ok()?.start_of_day().ok()?))
-}
-
-// Schedules the daily run at `cadence`, metered against the backup's budget; the run skips while
-// another run is queued, which copies for it, and schedules the next from its end. A refused
-// schedule is the run's failure when the run itself succeeded, and written to the service log
-// beside the run's own failure otherwise.
-fn schedule_daily_at(
-    backups: Arc<Backups>,
-    scheduler_handle: Weak<Scheduler>,
-    scheduler: &Scheduler,
-    cadence: DailyCadence,
-) -> Result<(), ScheduleError> {
-    let job = metered_job(
-        BACKUP_BUDGET,
-        Box::new(move |stop| {
-            let backups = Arc::clone(&backups);
-            let scheduler_handle = scheduler_handle.clone();
-            async move {
-                // Taken under one lock with the check, so a request joins this run from here on.
-                let is_queued = {
-                    let mut pending = lock(&backups.pending);
-                    let is_queued = pending.is_some();
-                    if !is_queued {
-                        *pending = Some(BackupTrigger::Daily);
-                    }
-                    is_queued
-                };
-                let ran = if is_queued {
-                    Ok(None)
-                } else {
-                    backups.run(BackupTrigger::Daily, &stop).await
-                };
-                let Some(scheduler) = scheduler_handle.upgrade() else {
-                    return ran;
-                };
-                let now = SystemTime::now();
-                let next = daily_cadence(Some(now), now, &TimeZone::system());
-                let rescheduled =
-                    schedule_daily_at(Arc::clone(&backups), scheduler_handle, &scheduler, next);
-                match (ran, rescheduled) {
-                    (Ok(workload), Ok(())) => Ok(workload),
-                    (Ok(_workload), Err(refused)) => Err(refused.into()),
-                    (Err(failure), Ok(())) => Err(failure),
-                    (Err(failure), Err(refused)) => {
-                        tracing::error!(
-                            error = &refused as &(dyn Error + 'static),
-                            "the next daily backup could not be scheduled"
-                        );
-                        Err(failure)
-                    }
-                }
-            }
-            .boxed()
-        }),
-    );
-    scheduler
-        .schedule_job(
-            "daily backup",
-            JobCondition::WhileIdleUntil(cadence.latest),
-            JobCadence::WallClockInstant(cadence.due),
-            job,
-        )
-        .map(drop)
 }

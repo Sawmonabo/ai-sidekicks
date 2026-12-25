@@ -21,6 +21,7 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_platforms::{VolumeIdentity, read_volume_identity, real_path};
+use sidekicks_recovery::database_file::newest_backup::BackupOrder;
 use sidekicks_std::scheduler::Scheduler;
 use walkdir::WalkDir;
 
@@ -107,12 +108,7 @@ async fn read_backup_standing(backups: &Backups) -> Result<DaemonBackupReadRespo
 /// Lists backups newest first. Fails if the folder or a manifest cannot be read.
 pub(super) fn list_backups(folder: &Path) -> io::Result<Vec<BackupListEntry>> {
     let mut listed = read_backups(folder)?;
-    listed.sort_by(|(_, left), (_, right)| {
-        right
-            .taken_at
-            .unix_millisecond()
-            .cmp(&left.taken_at.unix_millisecond())
-    });
+    listed.sort_by_cached_key(|(_, manifest)| std::cmp::Reverse(BackupOrder::of(manifest)));
     Ok(listed
         .into_iter()
         .map(|(_, manifest)| BackupListEntry {

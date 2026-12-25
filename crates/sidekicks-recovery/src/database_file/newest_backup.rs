@@ -7,11 +7,56 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
 use sidekicks_contracts::daemon::backup::{
-    BACKUP_DATABASE_FILE_NAME, BackupManifestError, read_backup_manifest,
+    BACKUP_DATABASE_FILE_NAME, BackupManifest, BackupManifestError, read_backup_manifest,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_store::database::sibling_path;
 use tracing::warn;
+
+use super::{ROLLBACK_JOURNAL_SUFFIX, WRITE_AHEAD_LOG_SUFFIX};
+
+/// Backups are newest by the actual instant in the manifest. A tied instant
+/// has one deterministic order across repair, listings and retention.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BackupOrder {
+    /// The manifest's instant with all precision the clock supports.
+    pub taken_at: Timestamp,
+    /// The tie breaker for copies from the same instant.
+    pub id: String,
+}
+
+impl BackupOrder {
+    /// Returns no order for an instant outside the supported range.
+    pub fn of(manifest: &BackupManifest) -> Option<Self> {
+        Some(Self {
+            taken_at: manifest.taken_at.timestamp()?,
+            id: manifest.backup_id.as_str().to_owned(),
+        })
+    }
+}
+
+/// A published copy stands alone. A journal could hold missing pages. Returns
+/// false for an absent copy, a link, a non-file or a nonempty journal. Fails
+/// with the original file system error when the names cannot be checked.
+pub fn standalone_database(backup: &Path) -> io::Result<bool> {
+    if !fs::symlink_metadata(backup)
+        .none_if_missing()?
+        .is_some_and(|m| m.is_file())
+    {
+        return Ok(false);
+    }
+    for suffix in [WRITE_AHEAD_LOG_SUFFIX, ROLLBACK_JOURNAL_SUFFIX] {
+        if fs::symlink_metadata(sibling_path(backup, suffix))
+            .none_if_missing()?
+            .is_some_and(|metadata| !metadata.is_file() || metadata.len() != 0)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// The newest backup's database copy in `backup_folder`, `None` when the folder holds none. A
 /// backup whose manifest is missing is passed over, and one whose manifest or time does not read,
@@ -21,38 +66,37 @@ pub(crate) fn find_newest_backup_database(backup_folder: &Path) -> io::Result<Op
     let Some(entries) = fs::read_dir(backup_folder).none_if_missing()? else {
         return Ok(None);
     };
-    let mut newest: Option<(i64, PathBuf)> = None;
+    let mut newest: Option<(BackupOrder, PathBuf)> = None;
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let backup_path = entry.path();
-        let Some(taken_at) = read_taken_at(&backup_path)? else {
+        let Some(order) = read_order(&backup_path)? else {
             continue;
         };
         if newest
             .as_ref()
-            .is_some_and(|(newest_taken_at, _)| taken_at <= *newest_taken_at)
+            .is_some_and(|(newest_order, _)| &order <= newest_order)
         {
             continue;
         }
         let database_path = backup_path.join(BACKUP_DATABASE_FILE_NAME);
-        if !fs::exists(&database_path)? {
+        if !standalone_database(&database_path)? {
             warn!(
                 backup = %backup_path.display(),
-                "the backup holds no database copy and is passed over"
+                "the backup holds no standalone database copy and is passed over"
             );
             continue;
         }
-        newest = Some((taken_at, database_path));
+        newest = Some((order, database_path));
     }
     Ok(newest.map(|(_, database_path)| database_path))
 }
 
-// When the backup in `backup_path` was taken, in Unix milliseconds by its manifest; `None` when it
-// has none that reads.
-fn read_taken_at(backup_path: &Path) -> io::Result<Option<i64>> {
+// Omit unreadable dates from the candidates for repair.
+fn read_order(backup_path: &Path) -> io::Result<Option<BackupOrder>> {
     let manifest = match read_backup_manifest(backup_path) {
         Ok(manifest) => manifest,
         Err(BackupManifestError::Read(failure)) => return Err(failure),
@@ -68,15 +112,15 @@ fn read_taken_at(backup_path: &Path) -> io::Result<Option<i64>> {
     let Some(manifest) = manifest else {
         return Ok(None);
     };
-    let taken_at = manifest.taken_at.unix_millisecond();
-    if taken_at.is_none() {
+    let order = BackupOrder::of(&manifest);
+    if order.is_none() {
         warn!(
             backup = %backup_path.display(),
             taken_at = manifest.taken_at.as_str(),
             "the backup's manifest names a time that does not read and the backup is passed over"
         );
     }
-    Ok(taken_at)
+    Ok(order)
 }
 
 #[cfg(test)]

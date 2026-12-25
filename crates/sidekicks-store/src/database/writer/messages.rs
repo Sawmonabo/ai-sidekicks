@@ -2,8 +2,6 @@
 //! what the pump asks of the thread, and the thread's answers. Each request carries its own reply,
 //! answered once; the thread's exit is answered last.
 
-use std::path::PathBuf;
-
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::scheduler::budget::ProcessorMeter;
@@ -12,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::database::checkpoint::{CheckpointMode, CheckpointResult};
 use crate::database::statement::{StatementResult, WriteStatement};
-use crate::database::writer::backup::BackupAnswer;
+use crate::database::writer::backup::{BackupAnswer, BackupDestination};
 use crate::database::writer::repack::RepackAnswer;
 use crate::events::session::insert::{SessionEventInsertError, SessionEventRow};
 
@@ -227,8 +225,8 @@ pub(crate) enum ThreadRequest {
     /// Copy the database into the file at `destination`, serving the requests that come meanwhile
     /// and stopping before its next step once `cancel` is canceled.
     Backup {
-        /// The copy's file, which must not exist yet.
-        destination: PathBuf,
+        /// The exclusively created empty file and its owner.
+        destination: BackupDestination,
         /// Canceled once the run that asked for the copy stops.
         cancel: CancellationToken,
         /// The asking run's meter.
