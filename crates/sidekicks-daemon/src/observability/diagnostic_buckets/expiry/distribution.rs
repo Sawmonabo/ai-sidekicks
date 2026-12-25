@@ -1,4 +1,4 @@
-//! A distribution prunes its diagnostics on first use and on the daemon's hourly pass.
+//! A distribution prunes switching service diagnostics on first use and hourly.
 //! Only the server on the same disk as the provider opens its SQLite databases.
 
 use std::io;
@@ -9,11 +9,8 @@ use std::time::SystemTime;
 use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{Spawner, wsl};
-use sidekicks_provider::account::credential_home::{home_path, is_account_home};
-use sidekicks_provider::account::homes::{account_home_diagnostic_folders, read_account_homes};
+use sidekicks_provider::account::homes::account_home_diagnostic_folders;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::{metered_job, run_blocking};
@@ -22,14 +19,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{DIAGNOSTIC_EXPIRY_BUDGET, DiagnosticExpiryDeps, ExpiryCount, cutoff, expire_folder};
-use crate::provider_table::{PROVIDERS, descriptor_of};
+use crate::provider_table::PROVIDERS;
 
-/// One pass over just the registered homes in this distribution and its switching homes.
+/// One pass over switching homes in this distribution.
 /// Folder names are resolved locally from the provider table.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ExpireDiagnostics {
     cutoff: SystemTime,
-    accounts: Vec<(ProviderId, ProviderAccountId)>,
 }
 
 impl wsl::Operation for ExpireDiagnostics {
@@ -93,34 +89,8 @@ async fn expire_running(deps: &DiagnosticExpiryDeps, places: &[WslPlace]) {
     let Some(cutoff) = cutoff(&deps.configuration) else {
         return;
     };
-    let homes = match read_account_homes(&deps.reads).await {
-        Ok(homes) => homes,
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "the distribution account homes could not be read for diagnostic expiry"
-            );
-            Vec::new()
-        }
-    };
+    let request = ExpireDiagnostics { cutoff };
     for place in places {
-        let mut accounts = Vec::new();
-        for home in &homes {
-            if home.has_removal_begun || !home.distribution_homes.contains(place) {
-                continue;
-            }
-            if let (Some(provider), Some(account)) = (
-                ProviderId::new(home.provider.clone()),
-                ProviderAccountId::new(home.account_id.clone()),
-            ) {
-                accounts.push((provider, account));
-            } else {
-                tracing::warn!(
-                    "the stored provider or account id for diagnostic expiry is invalid"
-                );
-            }
-        }
-        let request = ExpireDiagnostics { cutoff, accounts };
         if let Err(error) = wsl::request_if_running::<()>(&deps.spawner, place, &request).await {
             tracing::warn!(
                 distribution = place.distro.as_str(),
@@ -154,15 +124,6 @@ impl ExpireDiagnostics {
 
     fn expire(self, data: &Path) -> ExpiryCount {
         let mut count = ExpiryCount::default();
-        for (provider, account) in self.accounts {
-            let Some(descriptor) = descriptor_of(provider.as_str()) else {
-                continue;
-            };
-            let home = home_path(data, &account);
-            if is_account_home(data, &home) {
-                expire_home(descriptor, data, &home, self.cutoff, &mut count);
-            }
-        }
         for descriptor in PROVIDERS {
             if let Some(folder) = descriptor.switching_home_folder {
                 expire_home(

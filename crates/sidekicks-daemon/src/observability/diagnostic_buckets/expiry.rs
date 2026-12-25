@@ -2,7 +2,7 @@
 //! than the bound, so a file is kept as long as its newest line is young enough. It covers the
 //! daemon's service log files and each provider service's log and kept tail in `logs/`, every
 //! diagnostic bucket, the crash dumps and crash reports, and the provider diagnostic folders in
-//! each account home and each provider's switching home, and asks each such home's driver to
+//! each provider's switching home. It also asks each switching service's driver to
 //! expire what its provider keeps there beyond those folders. A file still being written, the one
 //! the service log holds open, a running provider service's log, a partial crash dump or a
 //! crash-safe write's temporary file in either crash folder, which the crash pass removes itself
@@ -21,10 +21,7 @@ use std::time::{Duration, SystemTime};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_platforms::{Spawner, atomic_write_target_of};
-use sidekicks_provider::account::homes::{
-    account_home_diagnostic_folders, read_account_homes, switching_homes,
-};
-use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::account::homes::{account_home_diagnostic_folders, switching_homes};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::service_log::{
     SERVICE_LOG_CAP_BYTES, cap_provider_service_log, is_provider_service_log_file_name,
@@ -35,7 +32,6 @@ use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job, run_blocking,
 };
 use sidekicks_store::data_folder::service_log_folder;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
@@ -99,9 +95,7 @@ pub(crate) struct DiagnosticExpiryDeps {
     pub(crate) live_files: LiveDiagnosticFiles,
     /// The configuration holding `Keep diagnostic logs for`, read at each pass.
     pub(crate) configuration: Arc<ConfigurationStore>,
-    /// The reads of the account homes.
-    pub(crate) reads: Arc<DatabaseReadPool>,
-    /// The drivers, each asked to expire what its provider keeps in its account homes.
+    /// The drivers that own switching services.
     pub(crate) drivers: Arc<ProviderRegistry>,
 }
 
@@ -115,9 +109,8 @@ struct ExpiryCount {
 
 /// The hourly expiry job, run every [`DIAGNOSTIC_LOG_EXPIRY_INTERVAL`] with
 /// `Keep diagnostic logs for` as it stands at each pass and metered against its processor budget.
-/// Never fails: account homes that cannot be read are told in the service log and the rest is
-/// expired, and a pass that cannot name the running services' logs is told there and deletes
-/// nothing.
+/// A native pass that cannot name the running services' logs records the
+/// failure and deletes nothing. Distribution passes run independently.
 pub(crate) fn diagnostic_expiry_job(
     deps: Arc<DiagnosticExpiryDeps>,
 ) -> impl FnMut(CancellationToken) -> BoxFuture<'static, ScheduledJobOutcome> + Send + 'static {
@@ -161,44 +154,19 @@ async fn run_expiry(
         deps.data_folder.join(CRASH_REPORTS_FOLDER_NAME),
     ];
     let mut folders = diagnostic_bucket_folders(&deps.data_folder).to_vec();
-    // Each home with its provider and its account, none for a switching home.
-    let mut homes: Vec<(String, Option<String>, PathBuf)> =
-        switching_homes(&deps.drivers, &deps.data_folder)
-            .into_iter()
-            .map(|switching_home| (switching_home.provider, None, switching_home.home))
-            .collect();
-    match read_account_homes(&deps.reads).await {
-        Ok(account_homes) => homes.extend(
-            account_homes
-                .into_iter()
-                .filter(|home| !home.has_removal_begun)
-                .map(|account_home| {
-                    (
-                        account_home.provider,
-                        Some(account_home.account_id),
-                        account_home.home,
-                    )
-                }),
-        ),
-        Err(failure) => tracing::warn!(
-            error = &failure as &(dyn Error + 'static),
-            "the account homes' diagnostics could not be expired"
-        ),
-    }
-    let mut driven_homes: Vec<(Arc<dyn ProviderDriver>, Option<String>, PathBuf)> = Vec::new();
-    for (home_provider, account_id, home) in homes {
-        // A home whose provider no driver answers has nothing more to expire.
+    let mut driven_homes = Vec::new();
+    for switching in switching_homes(&deps.drivers, &deps.data_folder) {
         if let Some((provider, driver)) = deps
             .drivers
             .drivers()
-            .find(|(provider, _)| provider.as_str() == home_provider)
+            .find(|(provider, _)| provider.as_str() == switching.provider)
         {
             let descriptor = deps
                 .drivers
                 .descriptor(provider)
                 .expect("a registered provider has a descriptor");
-            folders.extend(account_home_diagnostic_folders(descriptor, &home));
-            driven_homes.push((Arc::clone(driver), account_id, home));
+            folders.extend(account_home_diagnostic_folders(descriptor, &switching.home));
+            driven_homes.push((Arc::clone(driver), switching.home));
         }
     }
     let expired = run_blocking(move || {
@@ -220,13 +188,12 @@ async fn run_expiry(
                 is_partial_dump_name(name) || atomic_write_target_of(name).is_some()
             });
         }
-        for (driver, account_id, home) in &driven_homes {
+        for (driver, home) in &driven_homes {
             match driver.expire_account_home_diagnostics(home, cutoff) {
                 Ok(rows_deleted) => count.rows_deleted += rows_deleted,
                 Err(failure) => tracing::warn!(
-                    provider_account_id = account_id.as_deref(),
                     error = &*failure as &(dyn Error + 'static),
-                    "a provider's diagnostics in an account home could not be expired"
+                    "a switching service's diagnostics could not be expired"
                 ),
             }
         }
@@ -442,19 +409,11 @@ mod tests {
             .expect("the file's time is set");
     }
 
-    // A pass deletes whole every diagnostic file past the bound and keeps a newer one of each kind:
-    // the service log, each bucket, the crash dumps and reports, and every folder each stand-in's
-    // descriptor names in its account home, where a session's file of the same age stays; a file in
-    // `logs/` that is no log stays too, and so do a partial dump and a write's temporary file, the
-    // crash pass's; each account home's driver is asked once to expire what its provider keeps
-    // there, with the bound's cutoff; and an account whose provider no driver answers keeps its
-    // folders whole. Killed by a per-session folder in a descriptor's list, by a bucket or crash
-    // folder left out of the pass, by a partial dump or a crash folder's temporary file expired, by
-    // the account homes left unread, by a descriptor's folders not read, by folders read for a
-    // provider no driver answers, by the driver never asked or asked about another home, and by a
-    // cutoff off the bound.
+    // A pass expires old service logs, buckets and finished crash files. It preserves
+    // unrelated files, active writes and every file in a registered account, even when
+    // a driver's descriptor names the folder or no driver is available.
     #[tokio::test]
-    async fn a_pass_deletes_every_diagnostic_past_the_bound_and_no_session_file() {
+    async fn a_pass_expires_owned_diagnostics_and_preserves_account_files() {
         let database = TestDatabase::new(schema_parts());
         let log = open_log(&database, None).await;
         let reads = Arc::new(DatabaseReadPool::new(
@@ -491,7 +450,6 @@ mod tests {
             .collect();
         // The last stand-in provider has no driver in the registry.
         let driven_count = STAND_IN_PROVIDERS.len() - 1;
-        let started = SystemTime::now();
         let mut drivers: Vec<Arc<dyn ProviderDriver>> = Vec::new();
         for (index, (descriptor, home)) in STAND_IN_PROVIDERS.iter().zip(&homes).enumerate() {
             let home = home.path();
@@ -514,34 +472,15 @@ mod tests {
                 .expect("the account is written");
             kept_old.push(home.join("session.jsonl"));
             kept_old.push(home.join("projects").join("project").join("session.jsonl"));
-            let folders = descriptor
-                .account_home_diagnostic_folders
-                .iter()
-                .map(|components| {
-                    components
-                        .iter()
-                        .fold(home.to_path_buf(), |path, part| path.join(part))
-                });
-            if index == driven_count {
-                kept_old.extend(folders.map(|folder| folder.join("old").join("diagnostic")));
-                continue;
-            }
-            for folder in folders {
-                expired.push(folder.join("old").join("diagnostic"));
+            for folder in account_home_diagnostic_folders(descriptor, home) {
+                kept_old.push(folder.join("old").join("diagnostic"));
                 kept_new.push(folder.join("fresh"));
             }
-            let expected_home = home.to_path_buf();
-            let mut driver = MockProviderDriver::new();
-            driver
-                .expect_expire_account_home_diagnostics()
-                .withf(move |asked_home: &Path, cutoff: &SystemTime| {
-                    asked_home == expected_home
-                        && *cutoff >= started - KEEP
-                        && *cutoff <= SystemTime::now() - KEEP
-                })
-                .times(1)
-                .returning(|_, _| Ok(0));
-            drivers.push(Arc::new(driver));
+            if index < driven_count {
+                let mut driver = MockProviderDriver::new();
+                driver.expect_expire_account_home_diagnostics().never();
+                drivers.push(Arc::new(driver));
+            }
         }
         let drivers = Arc::new(registry_of_first_providers(drivers));
         for path in expired.iter().chain(&kept_old) {
@@ -557,7 +496,6 @@ mod tests {
             data_folder: data.to_path_buf(),
             live_files: Arc::new(|| Ok(Vec::new())),
             configuration,
-            reads,
             drivers,
         }));
         job(CancellationToken::new())
@@ -572,13 +510,11 @@ mod tests {
             assert!(path.exists(), "{} is kept", path.display());
         }
     }
-    // A pass expires each stand-in's switching home as it does an account home, with no account
-    // registered: the folders its descriptor names in it lose what is past the bound and keep
-    // what is newer, a session's file of the same age stays, and its driver is asked once about
-    // that home. Killed by the switching homes left out of the pass, and by the driver never asked
-    // or asked about another home.
+
+    // A switching home gets one expiry with the configured cutoff. Its older session files
+    // and recent diagnostics stay in place even with no account registered.
     #[tokio::test]
-    async fn a_pass_expires_each_switching_home_as_an_account_home() {
+    async fn a_pass_expires_each_switching_home_without_touching_session_files() {
         let database = TestDatabase::new(schema_parts());
         let log = open_log(&database, None).await;
         let reads = Arc::new(DatabaseReadPool::new(
@@ -644,7 +580,6 @@ mod tests {
             data_folder: data.to_path_buf(),
             live_files: Arc::new(|| Ok(Vec::new())),
             configuration,
-            reads,
             drivers: Arc::new(registry_of_first_providers(drivers)),
         }));
         job(CancellationToken::new())
@@ -692,7 +627,6 @@ mod tests {
             data_folder: data.to_path_buf(),
             live_files: Arc::new(|| Err(io::Error::other("the records cannot be listed"))),
             configuration,
-            reads,
             drivers: Arc::new(registry_of_first_providers(Vec::new())),
         }));
         job(CancellationToken::new())
