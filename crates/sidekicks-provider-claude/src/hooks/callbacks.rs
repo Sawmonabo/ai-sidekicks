@@ -27,10 +27,9 @@ use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_std::error_description::describe_error;
 
 use crate::DESCRIPTOR;
-use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::hooks::command_capture::{
-    CLAUDE_MONITOR_TOOL_NAME, ClaudeCommandEnd, ClaudeCommandTarget, ClaudeCommandWindows,
-    read_claude_command_target,
+    CLAUDE_BASH_TOOLS, CLAUDE_MONITOR_TOOL_NAME, ClaudeCommandEnd, ClaudeCommandTarget,
+    ClaudeCommandWindows, read_claude_command_target,
 };
 use crate::hooks::edit_checkpoint::{keep_copy_then_answer, read_claude_edit};
 use crate::hooks::helper_steers::ClaudeHelperSteers;
@@ -45,10 +44,12 @@ use crate::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
 use crate::session::transport::user_message::ClaudeWriteAttempt;
-use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 use crate::tools::ClaudeAgentTools;
 
+mod copy;
 pub(crate) mod helper_calls;
+
+pub(crate) use copy::answer_copy_hook;
 
 // The subagent type Claude Code starts on the caller's own model and effort, whatever its call
 // names.
@@ -381,7 +382,10 @@ pub(crate) fn route_claude_request(
     };
     let is_helper_start = is_helper_tool_call(input.as_ref());
     let message_to = message_recipient(input.as_ref());
-    let call_id = hooked_call_id(callback, input.as_ref());
+    let call_id = hooked_call_id(
+        callback,
+        input.as_ref().and_then(|i| i.tool_use_id.as_deref()),
+    );
     let request_id = request.request_id.clone();
     let pass_off_level = |at: PermissionLevel, request| {
         if level == Some(at) {
@@ -534,38 +538,14 @@ fn read_shell_call(input: Option<HookInput>) -> ClaudeShellCall {
         return ClaudeShellCall::Unreadable;
     };
     match (name.as_str(), tool.command, tool.ws) {
-        (CLAUDE_SHELL_TOOL_NAME | CLAUDE_MONITOR_TOOL_NAME, Some(command), None)
-            if !command.trim().is_empty() =>
+        (tool, Some(command), None)
+            if CLAUDE_BASH_TOOLS.contains(&tool) && !command.trim().is_empty() =>
         {
             ClaudeShellCall::Command(command)
         }
         (CLAUDE_MONITOR_TOOL_NAME, None, Some(ws)) if ws.has_url => ClaudeShellCall::WebSocket,
         _ => ClaudeShellCall::Unreadable,
     }
-}
-
-/// Checks a copy's message and shell hooks without taking the live session's command windows.
-/// Other requests go through the copy's own permission checks.
-pub(crate) async fn answer_copy_hook(
-    body: &ClaudeInboundRequestBody,
-    session_id: &SessionId,
-    message_checks: Option<&ClaudeMessageChecks>,
-    shell_lines: &ShellLineReadingBound,
-    background_work: &Arc<BackgroundWorkForms>,
-) -> Option<ClaudeHookAnswer> {
-    let ClaudeInboundRequestBody::HookCallback(callback) = body else {
-        return None;
-    };
-    if let Some(checks) = message_checks
-        && let Some(denial) = checks.copy_denial(session_id, body).await
-    {
-        return Some(denial);
-    }
-    if callback.callback_id.as_deref() != Some(RegisteredHook::BackgroundWork.id()) {
-        return None;
-    }
-    let call = read_shell_call(read_hook_input(callback));
-    Some(answer_background_work_check(shell_lines, background_work, call).await)
 }
 
 /// Denies commands that start a separate provider session outside the app's control, even at
@@ -859,12 +839,17 @@ fn message_recipient(input: Option<&HookInput>) -> Option<String> {
 }
 
 /// The hooked call's id: the callback's, else its input's, never empty.
-fn hooked_call_id(callback: &ClaudeHookCallback, input: Option<&HookInput>) -> Option<String> {
+pub(crate) fn hooked_call_id(
+    callback: &ClaudeHookCallback,
+    input_id: Option<&str>,
+) -> Option<String> {
     callback
         .tool_use_id
-        .clone()
-        .or_else(|| input?.tool_use_id.clone())
+        .as_deref()
         .filter(|id| !id.is_empty())
+        .or(input_id)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

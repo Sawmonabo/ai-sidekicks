@@ -60,7 +60,7 @@ use crate::delivery::reviewer::{ClaudeReviewerCapture, read_claude_hook_denial};
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
-use crate::hooks::callbacks::answer_claude_request;
+use crate::hooks::callbacks::{answer_claude_request, hooked_call_id};
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
@@ -137,6 +137,8 @@ pub(crate) enum ClaudeRequestAnswerError {
     NotHeld {
         /// The request.
         request_id: String,
+        /// Whether the answer left the channel before the withdrawal was observed.
+        sent: bool,
     },
     /// The answer is of another kind than the request.
     #[error("the answer is of another kind than Claude Code's request")]
@@ -147,7 +149,7 @@ pub(crate) enum ClaudeRequestAnswerError {
     /// The answer could not be written; the request stays held.
     #[error(transparent)]
     Session(#[from] ClaudeSessionError),
-    /// The answer's write was cut short, so Claude Code can never read it; its process is ended.
+    /// A partial write left delivery uncertain. The process was terminated.
     #[error("the answer's write to the Claude Code process was cut short")]
     WriteCut(#[source] io::Error),
     /// The answer went, but the rule it made could not be kept.
@@ -257,18 +259,18 @@ impl ClaudeInboundRequests {
             .map(|pending| (pending.held.clone(), pending.admission))
             .ok_or_else(|| ClaudeRequestAnswerError::NotHeld {
                 request_id: request_id.to_owned(),
+                sent: false,
             })?;
-        let (answer, made_rule, refused_call) = match (&held, response) {
+        let windows = &self.dependencies.command_windows;
+        let mut edit = None;
+        let mut refusal = None;
+        let (answer, made_rule) = match (&held, response) {
             (
                 HeldRequest::Question(question),
                 ProviderRequestAnswer::Question(QuestionReply::Answers(answers)),
-            ) => (
-                compose_claude_question_answer(question, &answers),
-                None,
-                None,
-            ),
+            ) => (compose_claude_question_answer(question, &answers), None),
             (HeldRequest::Form(form), ProviderRequestAnswer::Question(reply)) => {
-                (compose_elicitation_result(&form.params, &reply), None, None)
+                (compose_elicitation_result(&form.params, &reply), None)
             }
             (HeldRequest::Ask(ask), ProviderRequestAnswer::Permission(answer)) => {
                 let composed = compose_claude_ask_answer(
@@ -276,10 +278,17 @@ impl ClaudeInboundRequests {
                     &answer,
                     self.dependencies.answer_rules.path_rules,
                 )?;
-                let refused_call = matches!(answer, ProviderPermissionAnswer::Refuse { .. })
-                    .then(|| ask.tool_use_id.clone())
-                    .flatten();
-                (composed, made_rule_of(answer), refused_call)
+                let id = ask.tool_use_id.as_deref();
+                let process = live.process_identity;
+                if matches!(answer, ProviderPermissionAnswer::Refuse { .. }) {
+                    refusal = windows.begin_refusal(live.session_id, process, id);
+                } else {
+                    let command = composed
+                        .pointer("/updatedInput/command")
+                        .and_then(Value::as_str);
+                    edit = windows.prepare_approval(live.session_id, process, id, command);
+                }
+                (composed, made_rule_of(answer))
             }
             (
                 HeldRequest::Question(_),
@@ -295,7 +304,7 @@ impl ClaudeInboundRequests {
                 return Err(ClaudeRequestAnswerError::KindMismatch);
             }
         };
-        write_answer(
+        let written = write_answer(
             &self.tables,
             &*live.channel,
             live.session_id,
@@ -303,9 +312,18 @@ impl ClaudeInboundRequests {
             admission,
             &answer,
         )
-        .await?;
-        if let Some(tool_use_id) = refused_call {
-            self.close_unrun(live.session_id, &tool_use_id);
+        .await;
+        if let Some(edit) = edit
+            && let Err(
+                ClaudeRequestAnswerError::Session(_)
+                | ClaudeRequestAnswerError::NotHeld { sent: false, .. },
+            ) = &written
+        {
+            edit.unsent();
+        }
+        written?;
+        if let Some(refusal) = refusal {
+            refusal.written();
         }
         let Some(made_rule) = made_rule else {
             return Ok(());
@@ -318,15 +336,6 @@ impl ClaudeInboundRequests {
                 source: Box::new(error),
             })?;
         Ok(())
-    }
-
-    // Closes the window of the call `tool_use_id`, refused before it ran, with no after-capture;
-    // its note is dropped unrecorded.
-    fn close_unrun(&self, session_id: SessionId, tool_use_id: &str) {
-        let windows = &self.dependencies.command_windows;
-        if let Some(closing) = windows.take_unrun(session_id, tool_use_id) {
-            windows.close(closing);
-        }
     }
 
     /// Whether the session holds an ask, a question or a plan open, and a receiver told once the
@@ -530,8 +539,12 @@ impl ClaudeInboundRequests {
             Some(RegisteredHook::PermissionDenied) => {
                 let (input, run) = read_attributed();
                 // Auto mode refused the call before it ran.
-                if let Some(tool_use_id) = read_non_empty_string(&input, "tool_use_id") {
-                    self.close_unrun(session_id, tool_use_id);
+                let input_id = read_non_empty_string(&input, "tool_use_id");
+                let windows = &self.dependencies.command_windows;
+                if let Some(id) = hooked_call_id(callback, input_id)
+                    && let Some(closing) = windows.take_unrun(session_id, &id)
+                {
+                    windows.close(closing);
                 }
                 if let (Some(report), Some(run)) = (read_claude_hook_denial(&input), run) {
                     self.dependencies
@@ -719,7 +732,12 @@ impl ClaudeInboundRequests {
     }
 
     // Answers a hook's request on the session's process.
-    async fn answer(&self, session: &ClaudeRequestSession<'_>, request_id: String, answer: &Value) {
+    async fn answer(
+        &self,
+        session: &ClaudeRequestSession<'_>,
+        request_id: String,
+        answer: &Value,
+    ) -> bool {
         answer_claude_request(
             &*session.channel,
             &session.stream.session_id(),
@@ -727,7 +745,7 @@ impl ClaudeInboundRequests {
             request_id,
             answer,
         )
-        .await;
+        .await
     }
 
     fn lock(&self) -> MutexGuard<'_, RequestTables> {
@@ -752,7 +770,8 @@ impl From<ClaudeRequestAnswerError> for DriverError {
 
 // Writes `answer` to the request Claude Code holds under `request_id`, recorded as `admission`,
 // and closes that recording once it went, never a later one under the same id; a write cut short
-// closes it too and ends the process, which can never read it.
+// closes it too and ends the process. A withdrawal or replacement before or during the write
+// cannot confirm a denial or authorize keeping a rule.
 async fn write_answer(
     tables: &Mutex<RequestTables>,
     channel: &dyn ClaudeProcessChannel,
@@ -763,6 +782,13 @@ async fn write_answer(
 ) -> Result<(), ClaudeRequestAnswerError> {
     let answer = serde_json::value::to_raw_value(answer)
         .expect("an answer the daemon composes always serializes");
+    let not_held = |sent| ClaudeRequestAnswerError::NotHeld {
+        request_id: request_id.to_owned(),
+        sent,
+    };
+    if !lock(tables).is_pending(session_id, request_id, admission) {
+        return Err(not_held(false));
+    }
     match channel
         .answer_inbound_request(request_id.to_owned(), answer)
         .await
@@ -781,8 +807,9 @@ async fn write_answer(
             return Err(ClaudeRequestAnswerError::WriteCut(cause));
         }
     }
-    close_recording(tables, session_id, request_id, admission);
-    Ok(())
+    close_recording(tables, session_id, request_id, admission)
+        .then_some(())
+        .ok_or_else(|| not_held(true))
 }
 
 // Closes the recording `admission` of `request_id`, if it is the one still pending.
@@ -791,11 +818,13 @@ fn close_recording(
     session_id: SessionId,
     request_id: &str,
     admission: u64,
-) {
+) -> bool {
     let mut tables = lock(tables);
-    if tables.is_pending(session_id, request_id, admission) {
+    let pending = tables.is_pending(session_id, request_id, admission);
+    if pending {
         tables.close(session_id, request_id);
     }
+    pending
 }
 
 /// The run a request or a block belongs to: the helper's child run by its `agent_id`, else the

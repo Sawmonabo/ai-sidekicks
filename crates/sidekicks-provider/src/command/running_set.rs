@@ -17,6 +17,7 @@ use sidekicks_contracts::command::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -86,6 +87,8 @@ pub trait CommandEndingAppender: Send + Sync {
 /// The wrapper a channel record comes from, and what it says of its command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WrapperCommand {
+    /// A command on a channel with pre-tool notes. Without a unique caller it stays unpaired.
+    ToolCall(Option<ToolCallId>),
     /// A command whose shell line runs this text.
     Line(String),
     /// A command the provider's executor names by this process.
@@ -795,6 +798,7 @@ impl SessionCommands {
 // Whether `row` is the command a wrapper reports running.
 fn row_runs(row: &CommandRow, command: &WrapperCommand) -> bool {
     match command {
+        WrapperCommand::ToolCall(id) => id.is_some() && *id == row.start.tool_call_id,
         WrapperCommand::Line(line) => row.start.line.as_deref() == Some(line),
         WrapperCommand::Process(process) => row.start.process_id.as_deref() == Some(process),
     }

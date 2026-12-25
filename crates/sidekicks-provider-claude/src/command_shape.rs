@@ -1,5 +1,5 @@
-//! The string shape Claude Code hands its shell prefix for a Bash tool call, which tells an agent's
-//! command from the hooks, status line and tool-server starts it runs through the same prefix.
+//! Claude Code's shell prefix receives Bash and Monitor commands in the same form, distinct
+//! from the hooks, status line and tool-server starts that also use the prefix.
 
 use std::sync::LazyLock;
 
@@ -39,8 +39,7 @@ pub(super) const CLAUDE_SHELL_PREFIX_COMMAND: ShellPrefixCommand = ShellPrefixCo
     read_agent_command: read_bash_command,
 };
 
-/// The text Claude Code's line runs for the Bash tool call `command`, which a wrapper names when it
-/// starts and its row is paired by.
+/// The text a wrapper reports when it starts a Bash or Monitor `command`.
 pub(super) fn bash_line_text(command: &str) -> String {
     if command.contains(['<', '$', '`']) {
         return command.to_owned();
@@ -49,7 +48,8 @@ pub(super) fn bash_line_text(command: &str) -> String {
         .replace_all(command, "${1}/dev/null${2}")
         .into_owned()
 }
-/// The command a Bash tool call's `line` runs, its quotes unescaped; `None` for any other line.
+
+/// The command a Bash or Monitor `line` runs, its quotes unescaped. Other lines return `None`.
 fn read_bash_command(line: &str) -> Option<String> {
     let captures = BASH_COMMAND_LINE.captures(line)?;
     if let Some(quoted) = captures.get(1) {

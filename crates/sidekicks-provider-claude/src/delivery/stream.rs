@@ -647,8 +647,8 @@ impl ClaudeDeliveryStream {
         let closing: Vec<_> = match (kind, body) {
             (ClaudeWireFrameKind::User, ClaudeFrameBody::Message(message)) => message
                 .tool_results()
-                .filter_map(|(tool_use_id, _)| {
-                    windows.take_tool_result(session.session_id, tool_use_id)
+                .filter_map(|(tool_use_id, is_error)| {
+                    windows.take_tool_result(session.session_id, tool_use_id, is_error)
                 })
                 .collect(),
             (ClaudeWireFrameKind::SystemPermissionDenied, ClaudeFrameBody::Members(members)) => {

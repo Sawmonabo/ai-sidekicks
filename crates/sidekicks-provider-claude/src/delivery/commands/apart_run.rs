@@ -16,6 +16,7 @@ use sidekicks_std::mutex_lock::lock;
 use super::{ClaudeCommandFact, ClaudeCommandTasks, ClaudeHeldCommand, ClaudeTaskFrame};
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::event_normalizer::ClaudeWireFrameKind;
+use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::channel::ClaudeProcessChannel;
 
@@ -43,6 +44,8 @@ pub(crate) struct ClaudeApartRunCommands {
     session_id: SessionId,
     run: ClaudeBoundRun,
     sets: Arc<RunningCommandSets>,
+    /// The calls the wrapper can pair with on this channel alone.
+    pub(crate) windows: Arc<ClaudeCommandWindows>,
     tasks: Mutex<ClaudeCommandTasks>,
     process: Mutex<Option<Arc<dyn ClaudeProcessChannel>>>,
 }
@@ -54,12 +57,14 @@ impl ClaudeApartRunCommands {
         session_id: SessionId,
         run: ClaudeBoundRun,
         sets: Arc<RunningCommandSets>,
+        windows: Arc<ClaudeCommandWindows>,
     ) -> Self {
         sets.apart_run_started(session_id, run.run_id);
         Self {
             session_id,
             run,
             sets,
+            windows,
             tasks: Mutex::default(),
             process: Mutex::new(None),
         }
@@ -96,12 +101,38 @@ impl ClaudeApartRunCommands {
             }
             return;
         }
+        if kind == ClaudeWireFrameKind::User {
+            if let Ok(message) = serde_json::from_str::<ClaudeMessageFrame>(text) {
+                for (id, is_error) in message.tool_results() {
+                    if let Some(closing) =
+                        self.windows.take_tool_result(self.session_id, id, is_error)
+                    {
+                        self.windows.close(closing);
+                    }
+                }
+            }
+            return;
+        }
+        if kind == ClaudeWireFrameKind::SystemPermissionDenied {
+            if let Some(id) = ClaudeTaskFrame::read(text).and_then(|frame| frame.tool_use_id)
+                && let Some(closing) = self.windows.take_unrun(self.session_id, &id)
+            {
+                self.windows.close(closing);
+            }
+            return;
+        }
         if !kind.is_task() {
             return;
         }
         let Some(frame) = ClaudeTaskFrame::read(text) else {
             return;
         };
+        if kind == ClaudeWireFrameKind::SystemTaskNotification
+            && let Some(id) = frame.tool_use_id()
+            && let Some(closing) = self.windows.take_task_end(self.session_id, id)
+        {
+            self.windows.close(closing);
+        }
         let held_in_background: Vec<_> = tasks
             .tasks
             .iter()

@@ -93,7 +93,9 @@ async fn a_result_closes_its_window_once_the_window_opens() {
     assert_eq!(next_call(&mut called).await, CaptureCall::Open(1));
 
     assert!(
-        windows.take_tool_result(session_id, "toolu_1").is_none(),
+        windows
+            .take_tool_result(session_id, "toolu_1", false)
+            .is_none(),
         "an opening window cannot yet close"
     );
     opens.send(Some(true)).expect("the open waits on the test");
@@ -132,10 +134,10 @@ async fn take_pre_tool_hook(
     assert_eq!(channel.answer_to("r-hook").await, json!({}));
 }
 
-// Killed by the newest note paired, by another session's note paired, by the raw command compared
-// in place of the line, and by a paired note left to be recorded.
+// An equal line cannot identify two concurrent callers. A unique line still pairs after the
+// shell's redirection rewrite, and the other session's note remains untouched.
 #[tokio::test]
-async fn a_wrapper_start_pairs_with_the_oldest_noted_call_of_its_line() {
+async fn a_wrapper_start_names_only_a_unique_call_of_its_line() {
     let (windows, mut called) = open_windows();
     let (session_id, other_session_id) = (fixed_session_id(), new_session_id());
     for (noted_session_id, tool_use_id, command) in [
@@ -154,21 +156,21 @@ async fn a_wrapper_start_pairs_with_the_oldest_noted_call_of_its_line() {
     no_call(&mut called, "a window opened for a noted call").await;
     let call = |tool_use_id: &str| Some(ToolCallId::new(tool_use_id.to_owned()).expect("an id"));
 
-    assert_eq!(
-        windows.pair_started_wrapper(session_id, "ls"),
-        call("toolu_1")
-    );
-    assert_eq!(
-        windows.pair_started_wrapper(session_id, "ls"),
-        call("toolu_2")
-    );
+    assert_eq!(windows.pair_started_wrapper(session_id, "ls"), None);
     assert_eq!(windows.pair_started_wrapper(session_id, "ls"), None);
     assert_eq!(
         windows.pair_started_wrapper(session_id, "dir > /dev/null"),
         call("toolu_3")
     );
 
-    close_all(&windows, windows.take_tool_result(session_id, "toolu_1"));
+    close_all(
+        &windows,
+        windows.take_tool_result(session_id, "toolu_1", false),
+    );
+    close_all(
+        &windows,
+        windows.take_tool_result(session_id, "toolu_2", false),
+    );
     no_call(&mut called, "a paired call recorded uncovered").await;
     assert!(lock(&windows.windows).contains_key(&(other_session_id, "toolu_4".to_owned())));
 }
@@ -191,7 +193,10 @@ async fn a_refused_call_closes_its_open_window_without_recording_a_result() {
         next_call(&mut called).await,
         CaptureCall::Close(1, CommandWindowEnd::Unrun)
     );
-    close_all(&windows, windows.take_tool_result(session_id, "toolu_1"));
+    close_all(
+        &windows,
+        windows.take_tool_result(session_id, "toolu_1", false),
+    );
 
     no_call(&mut called, "a refused call took an after-capture").await;
     assert!(lock(&windows.windows).is_empty());

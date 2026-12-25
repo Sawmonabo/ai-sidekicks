@@ -13,8 +13,8 @@ use crate::session::state::LiveClaudeSession;
 
 impl ClaudeInboundRequests {
     /// Answers the plan request `request_id`, recorded as `admission`, with `verdict` and closes
-    /// that recording. Fails as the answer's write fails, the recording then staying open unless
-    /// the write was cut short.
+    /// that recording. Fails on withdrawal or replacement. An unsent answer leaves the
+    /// recording open unless Claude Code withdrew it.
     pub(crate) async fn answer_held_plan(
         &self,
         live: &LiveClaudeSession,

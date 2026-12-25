@@ -2,18 +2,20 @@
 //! hook and closed at the call's end: its post-tool hook, else its tool result, its background
 //! task's end or its refusal, else the backstop at its caller's or its process's end. A shell call
 //! the wrapper runs is noted at its pre-tool hook instead; a wrapper's start pairs with the
-//! session's oldest note of its line, and a note still unpaired at its call's end is recorded as
-//! run uncovered. A call the daemon's own hook refused takes no note or window: a refusal ahead
+//! session's unique note of its line. Concurrent equal lines still have one capture per wrapper
+//! without guessing the caller. An unpaired note at its call's end is recorded as run uncovered.
+//! A call the daemon's own hook refused takes no note or window: a refusal ahead
 //! of its pre-tool hook leaves a mark the hook takes.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::error::Error;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::command::channel::records::NotedWrapperCalls;
 use sidekicks_provider::port::command_capture::{
@@ -30,17 +32,23 @@ use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 
+mod permission;
+
+use self::permission::PendingRefusal;
+
 /// The tool that runs a PowerShell command.
 pub(crate) const CLAUDE_POWERSHELL_TOOL_NAME: &str = "PowerShell";
 
 /// The tool that runs its `command` as a background watch, or opens a WebSocket with none.
 pub(crate) const CLAUDE_MONITOR_TOOL_NAME: &str = "Monitor";
 
-// The tools whose commands run with no wrapper here: the shell tool only where the wrapper does not
-// run.
+/// The tools that use Bash's command grammar and shell prefix.
+pub(crate) const CLAUDE_BASH_TOOLS: [&str; 2] = [CLAUDE_SHELL_TOOL_NAME, CLAUDE_MONITOR_TOOL_NAME];
+
+// A shell prefix covers Bash and Monitor commands. PowerShell keeps its hook window.
 fn unwrapped_tools(wrapped: bool) -> &'static [&'static str] {
     if wrapped {
-        &[CLAUDE_POWERSHELL_TOOL_NAME, CLAUDE_MONITOR_TOOL_NAME]
+        &[CLAUDE_POWERSHELL_TOOL_NAME]
     } else {
         &[
             CLAUDE_SHELL_TOOL_NAME,
@@ -92,24 +100,26 @@ struct ClaudeCommandWindow {
     process: ProviderProcessIdentity,
     agent_id: Option<String>,
     state: ClaudeCommandWindowState,
+    // An unknown ending while the answer is in flight waits for the write's actual outcome.
+    refusal: Option<PendingRefusal>,
 }
 
 #[derive(Debug)]
 enum ClaudeCommandWindowState {
-    // The open is under way; the call's post hook only follows its answer.
-    Opening,
+    // An early refusal sets this opening's flag before removing the entry.
+    Opening(Arc<AtomicBool>),
     Open {
         window: CommandWindowId,
         has_post_hook: bool,
         is_background: bool,
     },
-    // A shell call the wrapper runs, until a wrapper's start of `line`, the text the wrapper names
-    // for `command`, pairs with it; `order` tells the session's notes of one line apart by age.
+    // Equal concurrent lines share a count of confirmed starts until their calls settle.
     Noted {
         line: String,
         command: String,
         is_background: bool,
-        order: u64,
+        shared_starts: Option<Arc<AtomicUsize>>,
+        edit: Option<Arc<()>>,
     },
     // A call the daemon's own hook refused before its pre-tool hook came.
     Refused,
@@ -141,17 +151,16 @@ pub(crate) enum ClaudeCommandOwner {
 #[must_use]
 pub(crate) struct ClaudeCommandOpening {
     session_id: SessionId,
-    // The target whose window opens; `None` for a noted or a refused call, which opens none.
-    target: Option<ClaudeCommandTarget>,
+    // The target and this opening's refusal flag. A note or a refused call opens nothing.
+    target: Option<(ClaudeCommandTarget, Arc<AtomicBool>)>,
 }
 
 /// The windows of every session's commands that run with no wrapper, each by its session and
 /// tool-use id from its open to its close, with the notes of the shell calls the wrapper runs.
 pub(crate) struct ClaudeCommandWindows {
     capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>,
+    apart_run: Option<RunId>,
     windows: Mutex<HashMap<(SessionId, String), ClaudeCommandWindow>>,
-    // The next note's order, taken under the windows' lock.
-    next_note: AtomicU64,
 }
 
 /// The post-tool hooks' matcher: every tool whose command runs with no wrapper here.
@@ -176,9 +185,9 @@ pub(crate) fn read_claude_command_target(
 ) -> Option<ClaudeCommandTarget> {
     let leg = if unwrapped_tools(wrapped).contains(&tool_name) {
         ClaudeCommandLeg::Hook
-    } else if wrapped && tool_name == CLAUDE_SHELL_TOOL_NAME {
+    } else if wrapped && CLAUDE_BASH_TOOLS.contains(&tool_name) {
         ClaudeCommandLeg::Wrapper {
-            is_background: run_in_background == Some(true),
+            is_background: tool_name == CLAUDE_MONITOR_TOOL_NAME || run_in_background == Some(true),
         }
     } else {
         return None;
@@ -205,8 +214,19 @@ impl ClaudeCommandWindows {
     pub(crate) fn new(capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>) -> Self {
         Self {
             capture,
+            apart_run: None,
             windows: Mutex::default(),
-            next_note: AtomicU64::new(0),
+        }
+    }
+
+    /// The notes of a staged review, scoped to the review's channel and checkpoint.
+    pub(crate) fn for_review(
+        capture: Arc<PortRegistration<Arc<dyn CommandCapture>>>,
+        run_id: RunId,
+    ) -> Self {
+        Self {
+            apart_run: Some(run_id),
+            ..Self::new(capture)
         }
     }
 
@@ -221,25 +241,28 @@ impl ClaudeCommandWindows {
     ) -> ClaudeCommandOpening {
         let mut windows = lock(&self.windows);
         let key = (session_id, target.tool_use_id.clone());
-        if let Entry::Occupied(entry) = windows.entry(key.clone())
-            && matches!(entry.get().state, ClaudeCommandWindowState::Refused)
-        {
-            entry.remove();
+        if let Entry::Occupied(entry) = windows.entry(key.clone()) {
+            if entry.get().process == process
+                && matches!(entry.get().state, ClaudeCommandWindowState::Refused)
+            {
+                entry.remove();
+            }
             return ClaudeCommandOpening {
                 session_id,
                 target: None,
             };
         }
-        let (state, opens) = match target.leg {
-            ClaudeCommandLeg::Hook => (ClaudeCommandWindowState::Opening, true),
+        let (state, unrun) = match target.leg {
+            ClaudeCommandLeg::Hook => {
+                let unrun = Arc::new(AtomicBool::new(false));
+                (
+                    ClaudeCommandWindowState::Opening(Arc::clone(&unrun)),
+                    Some(unrun),
+                )
+            }
             ClaudeCommandLeg::Wrapper { is_background } => (
-                ClaudeCommandWindowState::Noted {
-                    line: bash_line_text(&target.command),
-                    command: target.command.clone(),
-                    is_background,
-                    order: self.next_note.fetch_add(1, Ordering::Relaxed),
-                },
-                false,
+                ClaudeCommandWindowState::note(&target.command, is_background, None),
+                None,
             ),
         };
         windows.insert(
@@ -248,11 +271,12 @@ impl ClaudeCommandWindows {
                 process,
                 agent_id: target.agent_id.clone(),
                 state,
+                refusal: None,
             },
         );
         ClaudeCommandOpening {
             session_id,
-            target: opens.then_some(target),
+            target: unrun.map(|unrun| (target, unrun)),
         }
     }
 
@@ -269,8 +293,8 @@ impl ClaudeCommandWindows {
         request_id: String,
     ) {
         let ClaudeCommandOpening { session_id, target } = opening;
-        if let Some(target) = target {
-            self.open(session_id, target).await;
+        if let Some((target, unrun)) = target {
+            self.open(session_id, target, unrun).await;
         }
         answer_claude_request(
             channel,
@@ -284,23 +308,43 @@ impl ClaudeCommandWindows {
 
     // The open: told covered before the entry turns open, since once the hook is answered a close
     // can come, and a close ahead of `command_began` records the window uncovered. An entry
-    // removed meanwhile closes its window untold.
-    async fn open(&self, session_id: SessionId, target: ClaudeCommandTarget) {
+    // removed meanwhile closes its own window, honoring a refusal even while the open ran.
+    async fn open(
+        &self,
+        session_id: SessionId,
+        target: ClaudeCommandTarget,
+        unrun: Arc<AtomicBool>,
+    ) {
         let key = (session_id, target.tool_use_id);
+        let is_opening = |entry: &ClaudeCommandWindow| {
+            matches!(
+                &entry.state,
+                ClaudeCommandWindowState::Opening(flag) if Arc::ptr_eq(flag, &unrun)
+            )
+        };
+        let forget = || {
+            let mut windows = lock(&self.windows);
+            if windows.get(&key).is_some_and(is_opening) {
+                windows.remove(&key);
+            }
+        };
         let Some(capture) = self.capture.port().cloned() else {
-            lock(&self.windows).remove(&key);
+            forget();
             return;
         };
+        if unrun.load(Ordering::Acquire) {
+            return;
+        }
         let start = CommandWindowStart {
             session_id,
-            apart_run: None,
+            apart_run: self.apart_run,
             command: target.command,
             tool_call_id: ToolCallId::new(key.1.clone()).ok(),
         };
         let window = match capture.open_window(start).await {
             Ok(window) => window,
             Err(error) => {
-                lock(&self.windows).remove(&key);
+                forget();
                 let tool_use_id = key.1.as_str();
                 match &error {
                     CommandWindowOpenError::Refused(_) => tracing::debug!(
@@ -319,8 +363,13 @@ impl ClaudeCommandWindows {
                 return;
             }
         };
-        capture.command_began(&window, true).await;
-        let removed = match lock(&self.windows).get_mut(&key) {
+        if !unrun.load(Ordering::Acquire) {
+            capture.command_began(&window, true).await;
+        }
+        let removed = match lock(&self.windows)
+            .get_mut(&key)
+            .filter(|entry| is_opening(entry))
+        {
             Some(entry) => {
                 entry.state = ClaudeCommandWindowState::Open {
                     window,
@@ -332,10 +381,12 @@ impl ClaudeCommandWindows {
             None => Some(window),
         };
         if let Some(window) = removed {
-            self.close(ClaudeCommandClosing::Window(
-                window,
-                CommandWindowEnd::Untold,
-            ));
+            let end = if unrun.load(Ordering::Acquire) {
+                CommandWindowEnd::Unrun
+            } else {
+                CommandWindowEnd::Untold
+            };
+            self.close(ClaudeCommandClosing::Window(window, end));
         }
     }
 
@@ -353,6 +404,11 @@ impl ClaudeCommandWindows {
         let Entry::Occupied(mut entry) = windows.entry((session_id, tool_use_id.to_owned())) else {
             return None;
         };
+        if let ClaudeCommandEnd::Ended(end) = end
+            && entry.get_mut().defer_unknown_end(end)
+        {
+            return None;
+        }
         let ClaudeCommandWindowState::Open {
             window,
             has_post_hook,
@@ -378,13 +434,15 @@ impl ClaudeCommandWindows {
     /// Takes the tool result of the call `tool_use_id`: a window no post hook reached closes
     /// `Untold`, whether the result is an error or not, since an interrupted call's result comes so
     /// too; a background call's, past its post hook, stays open for its task's end. A foreground
-    /// note no wrapper paired is recorded as run uncovered, and a background one stays for its
-    /// task's end; a refusal mark is removed. Answers what closes for [`Self::close`]; an entry
+    /// note no wrapper paired is recorded as run uncovered. A successful background dispatch
+    /// stays for its task's end. An error may have no task, and alone proves no refusal.
+    /// A refusal mark is removed. Answers what closes for [`Self::close`]; an entry
     /// still opening is removed, and its open closes it.
     pub(crate) fn take_tool_result(
         &self,
         session_id: SessionId,
         tool_use_id: &str,
+        is_error: bool,
     ) -> Option<ClaudeCommandClosing> {
         self.take_one(
             session_id,
@@ -392,8 +450,8 @@ impl ClaudeCommandWindows {
             CommandWindowEnd::Untold,
             |state| match state {
                 ClaudeCommandWindowState::Open { has_post_hook, .. } => !has_post_hook,
-                ClaudeCommandWindowState::Noted { is_background, .. } => !is_background,
-                ClaudeCommandWindowState::Opening | ClaudeCommandWindowState::Refused => true,
+                ClaudeCommandWindowState::Noted { is_background, .. } => is_error || !is_background,
+                ClaudeCommandWindowState::Opening(_) | ClaudeCommandWindowState::Refused => true,
             },
         )
     }
@@ -414,7 +472,7 @@ impl ClaudeCommandWindows {
             |state| match state {
                 ClaudeCommandWindowState::Open { is_background, .. }
                 | ClaudeCommandWindowState::Noted { is_background, .. } => *is_background,
-                ClaudeCommandWindowState::Opening => true,
+                ClaudeCommandWindowState::Opening(_) => true,
                 ClaudeCommandWindowState::Refused => false,
             },
         )
@@ -444,6 +502,7 @@ impl ClaudeCommandWindows {
     ) -> Option<ClaudeCommandClosing> {
         let mut windows = lock(&self.windows);
         match windows.entry((session_id, tool_use_id.to_owned())) {
+            Entry::Occupied(entry) if entry.get().process != process => None,
             Entry::Occupied(entry) => {
                 let (key, entry) = entry.remove_entry();
                 entry
@@ -455,6 +514,7 @@ impl ClaudeCommandWindows {
                     process,
                     agent_id,
                     state: ClaudeCommandWindowState::Refused,
+                    refusal: None,
                 });
                 None
             }
@@ -473,7 +533,10 @@ impl ClaudeCommandWindows {
     ) -> Vec<ClaudeCommandClosing> {
         lock(&self.windows)
             .extract_if(|(entry_session_id, _), entry| {
-                *entry_session_id == session_id && entry.process == process && owner.owns(entry)
+                *entry_session_id == session_id
+                    && entry.process == process
+                    && owner.owns(entry)
+                    && !entry.defer_unknown_end(CommandWindowEnd::Untold)
             })
             .filter_map(|((_, tool_use_id), entry)| {
                 entry
@@ -493,10 +556,10 @@ impl ClaudeCommandWindows {
         takes: impl FnOnce(&ClaudeCommandWindowState) -> bool,
     ) -> Option<ClaudeCommandClosing> {
         let mut windows = lock(&self.windows);
-        let Entry::Occupied(entry) = windows.entry((session_id, tool_use_id.to_owned())) else {
+        let Entry::Occupied(mut entry) = windows.entry((session_id, tool_use_id.to_owned())) else {
             return None;
         };
-        if !takes(&entry.get().state) {
+        if !takes(&entry.get().state) || entry.get_mut().defer_unknown_end(end) {
             return None;
         }
         let (key, entry) = entry.remove_entry();
@@ -510,12 +573,14 @@ impl ClaudeCommandWindows {
         let Some(capture) = self.capture.port().cloned() else {
             return;
         };
+        let apart_run = self.apart_run;
         tokio::spawn(async move {
             match closing {
                 ClaudeCommandClosing::Window(window, end) => {
                     capture.close_window(window, end).await;
                 }
-                ClaudeCommandClosing::Uncovered(start) => {
+                ClaudeCommandClosing::Uncovered(mut start) => {
+                    start.apart_run = apart_run;
                     capture.record_uncovered_command(start).await;
                 }
             }
@@ -556,11 +621,21 @@ impl ClaudeCommandEnd {
 }
 
 impl ClaudeCommandWindowState {
+    fn note(command: &str, is_background: bool, edit: Option<Arc<()>>) -> Self {
+        Self::Noted {
+            line: bash_line_text(command),
+            command: command.to_owned(),
+            is_background,
+            shared_starts: None,
+            edit,
+        }
+    }
+
     // Whether the call still runs in the foreground: still opening, refused, noted in the
     // foreground, or open short of a post hook that left it in the background.
     fn is_foreground(&self) -> bool {
         match self {
-            Self::Opening | Self::Refused => true,
+            Self::Opening(_) | Self::Refused => true,
             Self::Open { is_background, .. } | Self::Noted { is_background, .. } => !is_background,
         }
     }
@@ -574,16 +649,39 @@ impl ClaudeCommandWindowState {
         end: CommandWindowEnd,
     ) -> Option<ClaudeCommandClosing> {
         match self {
-            Self::Opening | Self::Refused => None,
+            Self::Opening(unrun) => {
+                if end == CommandWindowEnd::Unrun {
+                    unrun.store(true, Ordering::Release);
+                }
+                None
+            }
+            Self::Refused => None,
             Self::Open { window, .. } => Some(ClaudeCommandClosing::Window(window, end)),
             // A call that never ran has nothing to name.
             Self::Noted { .. } if end == CommandWindowEnd::Unrun => None,
-            Self::Noted { command, .. } => {
+            Self::Noted {
+                command,
+                shared_starts,
+                ..
+            } => {
+                // Only a call that could have run can consume one of the unassigned starts.
+                if shared_starts.as_ref().is_some_and(|starts| {
+                    starts
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                            count.checked_sub(1)
+                        })
+                        .is_ok()
+                }) {
+                    return None;
+                }
                 Some(ClaudeCommandClosing::Uncovered(CommandWindowStart {
                     session_id,
                     apart_run: None,
                     command,
-                    tool_call_id: ToolCallId::new(tool_use_id).ok(),
+                    tool_call_id: shared_starts
+                        .is_none()
+                        .then(|| ToolCallId::new(tool_use_id).ok())
+                        .flatten(),
                 }))
             }
         }
@@ -606,21 +704,42 @@ impl ClaudeCommandOwner {
 impl NotedWrapperCalls for ClaudeCommandWindows {
     fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<ToolCallId> {
         let mut windows = lock(&self.windows);
-        let (_, tool_use_id) = windows
-            .iter()
-            .filter_map(|((entry_session_id, tool_use_id), entry)| {
-                let ClaudeCommandWindowState::Noted {
-                    line: noted, order, ..
-                } = &entry.state
-                else {
-                    return None;
-                };
-                (*entry_session_id == session_id && noted == line).then_some((*order, tool_use_id))
+        let matches = windows
+            .iter_mut()
+            .filter_map(|((session, id), entry)| match &mut entry.state {
+                ClaudeCommandWindowState::Noted {
+                    line: noted,
+                    shared_starts,
+                    ..
+                } if *session == session_id && noted == line => Some((id, shared_starts)),
+                _ => None,
             })
-            .min_by_key(|(order, _)| *order)?;
-        let key = (session_id, tool_use_id.clone());
-        windows.remove(&key);
-        ToolCallId::new(key.1).ok()
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
+            return None;
+        }
+        let [(id, starts)] = matches.as_slice() else {
+            // The wrapper only reports its line. Keep the actual number of captures without
+            // attaching another caller's output, input or Stop to a guessed tool id.
+            let count = matches
+                .iter()
+                .find_map(|(_, starts)| starts.as_ref().cloned())
+                .unwrap_or_default();
+            count.fetch_add(1, Ordering::Relaxed);
+            for (_, slot) in matches {
+                *slot = Some(Arc::clone(&count));
+            }
+            return None;
+        };
+        if starts
+            .as_ref()
+            .is_some_and(|count| count.load(Ordering::Relaxed) > 0)
+        {
+            return None;
+        }
+        let key = (session_id, (*id).clone());
+        let ((_, id), _) = windows.remove_entry(&key)?;
+        ToolCallId::new(id).ok()
     }
 }
 

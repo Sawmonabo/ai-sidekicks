@@ -1,17 +1,16 @@
 //! The shell and Monitor tasks Claude Code reports, as rows of the session's running commands: a
 //! task's start, its move to the background, its end and the whole set of background tasks it
 //! re-sends. A helper's, a workflow's and a tool server's task are no command. Each command's
-//! line is read off the Bash or Monitor call that started it, which pairs its row with the wrapper
-//! that runs it, and the commands' channel opens before each process starts so the wrapper reaches
+//! line is read off the Bash or Monitor call that started it. The command's wrapper pairs with
+//! its row by the call id. The channel opens before each process starts so the wrapper reaches
 //! the daemon. A process apart from the session's own, such as a staged review's, has a channel of
 //! its own whose commands are rows under that process's one run.
 
 use crate::command_shape::bash_line_text;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::event_normalizer::ClaudeWireFrameKind;
-use crate::hooks::command_capture::CLAUDE_MONITOR_TOOL_NAME;
+use crate::hooks::command_capture::CLAUDE_BASH_TOOLS;
 use crate::run::routes::ClaudeBoundRun;
-use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::command::CommandId;
@@ -45,9 +44,6 @@ pub(crate) const CLAUDE_TOOL_SERVER_TASK_TYPE: &str = "mcp_task";
 
 /// The `task_type` of a workflow's task.
 const CLAUDE_WORKFLOW_TASK_TYPE: &str = "local_workflow";
-
-/// The tools whose calls start a shell or Monitor task, each naming its line in `command`.
-const CLAUDE_COMMAND_TOOLS: [&str; 2] = [CLAUDE_SHELL_TOOL_NAME, CLAUDE_MONITOR_TOOL_NAME];
 
 /// How many started calls' lines are kept for the task each starts; a call's task follows it at
 /// once, so only the newest few are ever looked up.
@@ -259,7 +255,7 @@ impl ClaudeCommandTasks {
     /// Keeps the line of each Bash or Monitor call `frame` starts, the lead's or a helper's.
     pub(crate) fn observe_calls(&mut self, frame: &ClaudeMessageFrame) {
         for (call_id, tool_name, input) in frame.tool_uses() {
-            if !CLAUDE_COMMAND_TOOLS.contains(&tool_name) {
+            if !CLAUDE_BASH_TOOLS.contains(&tool_name) {
                 continue;
             }
             let command = input

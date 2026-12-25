@@ -25,9 +25,9 @@ use crate::command::waiting_checks::WaitingState;
 impl RunningCommandSets {
     /// Pairs the wrapper `party`, which came through the channel of the process that runs
     /// `apart_run` alone or, for `None`, of the session's own process, with its command's row among
-    /// that process's rows: a line with the oldest unpaired row whose line runs the same text, a
-    /// process with the row the provider names by it; a wrapper whose row is not known yet waits
-    /// for it. Answers the signal raised once it pairs, which its output waits on.
+    /// that process's rows. Channels with tool-call notes use the confirmed call id. Other
+    /// channels identify the process or supply a line. A wrapper whose row is not known yet
+    /// waits for it. Answers the signal raised once it pairs, which its output waits on.
     pub(crate) fn wrapper_started(
         &self,
         session_id: SessionId,
@@ -216,19 +216,18 @@ impl RunningCommandSets {
         let channel = {
             let sessions = self.lock();
             sessions.get(&session_id).and_then(|commands| {
-                let run = match commands
+                match commands
                     .unpaired
                     .iter()
                     .find(|unpaired| unpaired.party == party)
                 {
-                    Some(unpaired) => unpaired.apart_run,
+                    Some(unpaired) => commands.channels.get(&unpaired.apart_run)?.upgrade(),
                     None => commands
                         .rows
                         .iter()
                         .find(|row| row.wrapper == RowWrapper::Paired(party))
-                        .map(|row| Some(row.start.run_id))?,
-                };
-                commands.run_channel(run)
+                        .and_then(|row| commands.run_channel(Some(row.start.run_id))),
+                }
             })
         };
         let Some(channel) = channel else {
@@ -242,14 +241,32 @@ impl RunningCommandSets {
 
     /// Forgets the wrapper `party`, whose command ended or whose process did, so a later process
     /// that reuses its id reaches no row of its.
-    pub(crate) fn wrapper_ended(&self, session_id: SessionId, party: PartyId) {
+    pub(crate) fn wrapper_ended(
+        &self,
+        session_id: SessionId,
+        apart_run: Option<RunId>,
+        party: PartyId,
+    ) {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session_id) {
-            commands.unpaired.retain(|unpaired| unpaired.party != party);
+            commands
+                .unpaired
+                .retain(|unpaired| unpaired.party != party || unpaired.apart_run != apart_run);
+            let mut changed = false;
             for row in &mut commands.rows {
-                if row.wrapper == RowWrapper::Paired(party) {
+                if row.wrapper == RowWrapper::Paired(party)
+                    && is_channel_row(row, apart_run, &commands.apart_runs)
+                {
                     row.wrapper = RowWrapper::Ended;
+                    changed |= row.facts.prompt.take().is_some();
+                    if let Some(waiting) = &mut row.facts.waiting {
+                        changed |= waiting.is_waiting;
+                        waiting.is_waiting = false;
+                    }
                 }
+            }
+            if changed {
+                commands.publish_commands();
             }
         }
     }
@@ -275,7 +292,10 @@ impl RunningCommandSets {
                 commands.publish_commands();
             }
         } else if let Some(unpaired) = commands.unpaired_mut(party) {
-            change(&mut unpaired.facts);
+            // An unidentifiable wrapper can never pair. Drop the prompt to answer empty.
+            if !matches!(unpaired.command, WrapperCommand::ToolCall(None)) {
+                change(&mut unpaired.facts);
+            }
         }
     }
 }

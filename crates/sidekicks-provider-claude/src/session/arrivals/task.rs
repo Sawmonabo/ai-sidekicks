@@ -673,9 +673,19 @@ impl ClaudeSessionTask {
                     call,
                 )
                 .await;
-                // A pre-tool hook's deny reaches no refusal a closer reads, so the call's note or
-                // window is taken here, before Claude Code reads the deny.
-                if let (ClaudeHookAnswer::Deny { .. }, Some(tool_use_id)) = (&answer, tool_use_id)
+                // This task serializes arrivals. Record the refusal only after a successful
+                // write and before processing a racing tool result or pre-tool callback.
+                let written = answer_claude_request(
+                    &*live.channel,
+                    &session_id,
+                    account,
+                    request_id,
+                    &answer,
+                )
+                .await;
+                if written
+                    && matches!(answer, ClaudeHookAnswer::Deny { .. })
+                    && let Some(tool_use_id) = tool_use_id
                     && let Some(closing) = services.command_windows.take_refused(
                         session_id,
                         live.process_identity,
@@ -685,8 +695,6 @@ impl ClaudeSessionTask {
                 {
                     services.command_windows.close(closing);
                 }
-                answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
-                    .await;
             }
             ClaudeRequestRoute::Withdrawn { request_id } => {
                 self.stream.forget_helper_call_of_request(&request_id);

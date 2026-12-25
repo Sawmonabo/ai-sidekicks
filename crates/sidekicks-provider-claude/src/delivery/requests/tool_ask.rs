@@ -94,14 +94,20 @@ impl ClaudeInboundRequests {
             Ok((admitted, _admission, _let_go)) => admitted,
             // Its run did not take it, yet Claude Code still waits on it, so the call is denied.
             Err(AdmitRefusal::Refused) => {
-                self.answer(
-                    session,
-                    request_id,
-                    &compose_claude_ask_deny(UNADMITTED_ASK_REASON),
-                )
-                .await;
-                if let Some(tool_use_id) = &tool_call_id {
-                    self.close_unrun(session_id, tool_use_id);
+                let refusal = self.dependencies.command_windows.begin_refusal(
+                    session_id,
+                    session.live.process_identity,
+                    tool_call_id.as_deref(),
+                );
+                let written = self
+                    .answer(
+                        session,
+                        request_id,
+                        &compose_claude_ask_deny(UNADMITTED_ASK_REASON),
+                    )
+                    .await;
+                if written && let Some(refusal) = refusal {
+                    refusal.written();
                 }
                 return;
             }

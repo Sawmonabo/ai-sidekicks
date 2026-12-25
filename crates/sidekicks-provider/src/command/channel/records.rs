@@ -82,8 +82,8 @@ type EndedParty = (PartyId, u64);
 /// The provider's tool calls noted before the wrapper that runs each one starts, which a line's
 /// start pairs with.
 pub trait NotedWrapperCalls: Send + Sync {
-    /// Removes the session `session_id`'s oldest noted call whose line is `line` and answers its
-    /// tool call; `None` where no note of the line is left.
+    /// Records a wrapper start for `line` in `session_id`, returning the tool call only when
+    /// the provider's notes establish a unique match.
     fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<ToolCallId>;
 }
 
@@ -202,14 +202,10 @@ impl RecordFollower {
                 // Only an agent's own line pairs and is captured: a relayed command is captured by
                 // its relay, and a wrapper under another runs part of that one's command.
                 let is_line = !received.is_nested && process.is_none();
-                // Paired whether or not a capture is registered, so no paired note outlives its
-                // start; the line names no tool call, so the window names the call it paired with.
-                let tool_call_id = match &self.line_capture.noted_calls {
-                    Some(noted_calls) if is_line => {
-                        noted_calls.pair_started_wrapper(session_id, &command)
-                    }
-                    _ => None,
-                };
+                // Match only against this channel's notes, even if no capture is registered.
+                let notes = self.line_capture.noted_calls.as_ref().filter(|_| is_line);
+                let tool_call_id =
+                    notes.and_then(|calls| calls.pair_started_wrapper(session_id, &command));
                 // A nested wrapper inherits its command's budget, including the parent.
                 let limit = self
                     .set
@@ -225,7 +221,7 @@ impl RecordFollower {
                             session_id,
                             apart_run: self.apart_run,
                             command: command.clone(),
-                            tool_call_id,
+                            tool_call_id: tool_call_id.clone(),
                         },
                         party,
                         Arc::clone(&self.channel),
@@ -252,8 +248,12 @@ impl RecordFollower {
                 // A wrapper under another pairs with no row and shows no output, and is followed
                 // only until its process ends.
                 let paired = (!received.is_nested).then(|| {
-                    let command =
-                        process.map_or(WrapperCommand::Line(command), WrapperCommand::Process);
+                    // A missing or ambiguous match cannot route output or input by line alone.
+                    let command = match process {
+                        Some(process) => WrapperCommand::Process(process),
+                        None if notes.is_some() => WrapperCommand::ToolCall(tool_call_id),
+                        None => WrapperCommand::Line(command),
+                    };
                     self.set
                         .wrapper_started(session_id, party, self.apart_run, command)
                 });
@@ -495,12 +495,13 @@ impl RecordFollower {
         {
             self.close_window(party, CommandWindowEnd::Unrun);
         }
-        if let Some(wrapper) = self.wrappers.remove(&party) {
-            if let Some(process_end) = wrapper.process_end {
+        if let Some(wrapper) = self.wrappers.get_mut(&party) {
+            if let Some(process_end) = wrapper.process_end.take() {
                 process_end.abort();
             }
             wrapper.exited.send_replace(true);
-            if let Some(tail) = wrapper.tail
+            // Retain the handles until the tail finishes so cancellation still cleans them up.
+            if let Some(tail) = &mut wrapper.tail
                 && let Err(error) = tail.await
             {
                 tracing::warn!(
@@ -509,8 +510,32 @@ impl RecordFollower {
                 );
             }
         }
-        self.set.wrapper_ended(self.session_id, party);
+        self.wrappers.remove(&party);
+        self.set
+            .wrapper_ended(self.session_id, self.apart_run, party);
         self.channel.forget_party(party).await;
+    }
+}
+
+impl Drop for RecordFollower {
+    // Aborting a staged review or losing a channel ends its watches and releases every
+    // pairing. Dropping an unfinished window reports an unknown end to its capture task.
+    fn drop(&mut self) {
+        for (_, askpass) in self.askpasses.drain() {
+            if let Some(watch) = askpass.process_end {
+                watch.abort();
+            }
+        }
+        for (party, wrapper) in self.wrappers.drain() {
+            if let Some(watch) = wrapper.process_end {
+                watch.abort();
+            }
+            if let Some(tail) = wrapper.tail {
+                tail.abort();
+            }
+            self.set
+                .wrapper_ended(self.session_id, self.apart_run, party);
+        }
     }
 }
 

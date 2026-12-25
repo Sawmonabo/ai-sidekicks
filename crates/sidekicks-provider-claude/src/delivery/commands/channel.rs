@@ -27,6 +27,7 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use super::apart_run::ClaudeApartRunCommands;
 use crate::DESCRIPTOR;
+use crate::hooks::command_capture::ClaudeCommandWindows;
 type Distribution<'a> = Option<(&'a sidekicks_platforms::Spawner, &'a GuestHome)>;
 
 /// The command wrapper's and the command askpass's links, absolute, which every session process's
@@ -248,15 +249,23 @@ impl ClaudeCommandChannels {
             (COMMAND_PROVIDER_VARIABLE, DESCRIPTOR.id.to_owned()),
         ]);
         environment.extend(command_prompt_environment(askpass));
+        let mut line_capture = self.line_capture.clone();
+        let apart_run = apart_run.map(|run| {
+            let windows = Arc::new(ClaudeCommandWindows::for_review(
+                Arc::clone(&line_capture.capture),
+                run.run_id,
+            ));
+            line_capture.noted_calls = Some(Arc::clone(&windows) as _);
+            ClaudeApartRunCommands::new(session_id, run, Arc::clone(&sets), windows)
+        });
         Ok(Arc::new(ClaudeCommandChannel {
             session_id,
             channel: channel.clone(),
             environment,
-            apart_run: apart_run
-                .map(|run| ClaudeApartRunCommands::new(session_id, run, Arc::clone(&sets))),
+            apart_run,
             sets,
             input_waits: Arc::clone(&self.input_waits),
-            line_capture: self.line_capture.clone(),
+            line_capture,
             watch: Mutex::new(Some(watch)),
             follower: OnceLock::new(),
             bound_guest: tokio::sync::Mutex::default(),
@@ -377,10 +386,16 @@ impl ClaudeCommandChannel {
     /// when the folder cannot be removed.
     pub(crate) async fn close(&self) -> io::Result<()> {
         drop(lock(&self.watch).take());
-        self.follower
+        let closed = self
+            .follower
             .get_or_init(|| CommandChannelFollower::new(self.channel.clone(), None))
             .close_channel()
-            .await
+            .await;
+        // A review can fail during setup, before its one-turn process can end the run.
+        if let Some(review) = &self.apart_run {
+            review.end();
+        }
+        closed
     }
 }
 

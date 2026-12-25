@@ -32,6 +32,7 @@ use crate::delivery::system::read_claude_refusal_without_fallback;
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::hooks::callbacks::{answer_claude_request, answer_copy_hook};
+use crate::hooks::command_capture::ClaudeCommandOwner;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeCodeProcess, ClaudeStreamFrame};
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
@@ -237,6 +238,7 @@ pub(crate) async fn run_claude_one_turn(
                         request.message_checks.as_ref(),
                         shell_lines,
                         background_work,
+                        apart_run.map(|run| (&*run.windows, process.identity())),
                     )
                     .await
                     {
@@ -256,7 +258,21 @@ pub(crate) async fn run_claude_one_turn(
                         channel: Arc::clone(&process) as Arc<dyn ClaudeProcessChannel>,
                         servers: servers.clone(),
                     };
-                    answer_unwatched(&calls, context, asked).await;
+                    let refusal = apart_run.and_then(|run| {
+                        let ClaudeInboundRequestBody::CanUseTool(ask) = &asked.body else {
+                            return None;
+                        };
+                        run.windows.begin_refusal(
+                            session_id,
+                            process.identity(),
+                            ask.tool_use_id.as_deref(),
+                        )
+                    });
+                    if answer_unwatched(&calls, context, asked).await
+                        && let Some(refusal) = refusal
+                    {
+                        refusal.written();
+                    }
                 }
                 ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Cancel {
                     request_id,
@@ -277,6 +293,13 @@ pub(crate) async fn run_claude_one_turn(
     calls.cancel_all();
     end_process(&process, request.stop.is_cancelled()).await;
     if let Some(apart_run) = apart_run {
+        for closing in apart_run.windows.take_remaining(
+            session_id,
+            process.identity(),
+            &ClaudeCommandOwner::Process,
+        ) {
+            apart_run.windows.close(closing);
+        }
         apart_run.end();
     }
     ClaudeOneTurnOutcome {
@@ -286,15 +309,15 @@ pub(crate) async fn run_claude_one_turn(
 }
 
 /// Routes a request on a process no one watches. Messages for an in-process tool server go to
-/// that server and tool asks are denied.
+/// that server and tool asks are denied. Returns whether an answer was written here.
 pub(crate) async fn answer_unwatched(
     calls: &ClaudeToolServerCalls,
     context: ClaudeToolServerCallContext,
     asked: ClaudeInboundRequest,
-) {
+) -> bool {
     if let ClaudeInboundRequestBody::McpMessage(message) = asked.body {
         calls.start(context, asked.request_id, message);
-        return;
+        return false;
     }
     let answer = compose_unwatched_answer(&asked.body);
     answer_claude_request(
@@ -304,7 +327,7 @@ pub(crate) async fn answer_unwatched(
         asked.request_id,
         &answer,
     )
-    .await;
+    .await
 }
 
 /// Declines an unattended process's asks and forms. Other requests pass.
