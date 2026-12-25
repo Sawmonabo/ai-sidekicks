@@ -119,7 +119,7 @@ pub(super) async fn start_terminal_service(
             .posix_form(&crate::service::start_lock::start_lock_path(linux_home));
         let inspecting = sidekicks_provider::wsl::inspect_socket(
             &dependencies.spawner,
-            &guest.place,
+            guest,
             &socket,
             Some((lock.into(), dependencies.startup_timeout)),
         );

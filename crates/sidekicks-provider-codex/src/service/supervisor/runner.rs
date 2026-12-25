@@ -619,14 +619,21 @@ impl ServiceRunner {
                     );
                     // A socket whose state cannot be read is redialed, never started over.
                     let listening = if let Some(guest) = &dialing.dependencies.guest {
-                        sidekicks_provider::wsl::inspect_socket(
+                        let inspect = sidekicks_provider::wsl::inspect_socket(
                             &dialing.dependencies.spawner,
-                            &guest.place,
+                            guest,
                             &socket,
                             None,
-                        )
-                        .await
-                        .map(|(listening, _)| listening)
+                        );
+                        let timeout = dialing.dependencies.startup_timeout;
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            read = tokio::time::timeout(timeout, inspect) => read
+                                .map_err(io::Error::from)
+                                .and_then(|result| result)
+                                .map(|(listening, _)| listening),
+                        }
                     } else {
                         is_listening(&socket).await
                     };

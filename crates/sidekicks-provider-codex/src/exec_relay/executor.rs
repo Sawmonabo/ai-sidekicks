@@ -25,6 +25,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_platforms::{PinnedProcess, Spawner, pin_child_process, wrap_child_command};
+use sidekicks_provider::wsl::{self, GuestLaunch};
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::Command;
@@ -221,10 +222,10 @@ impl CodexExecutor {
     /// Runs the executor beside the guest service. Dropping the connection ends its process.
     pub(super) async fn start_guest(
         spawner: &Spawner,
-        guest: &sidekicks_provider::wsl::GuestHome,
-        command: sidekicks_provider::wsl::GuestCommand,
+        guest: &wsl::GuestHome,
+        command: wsl::GuestCommand,
     ) -> Result<Arc<Self>, CodexError> {
-        let child = sidekicks_provider::wsl::launch(spawner, &guest.place, command, None)
+        let child = wsl::launch(spawner, GuestLaunch::Provider(guest), command, None)
             .await
             .map_err(|error| CodexError::Transport {
                 detail: "The Codex executor could not be started.".to_owned(),

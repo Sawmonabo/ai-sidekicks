@@ -235,8 +235,9 @@ impl CodexExecRelay {
     pub(crate) async fn start(
         &self,
         command: crate::service::process::CodexProcessLaunch,
-        guest: Option<&sidekicks_provider::wsl::GuestHome>,
     ) -> Result<EnvironmentAddParams, CodexError> {
+        let distribution = command.distribution.clone();
+        let guest = distribution.as_deref();
         let _starting = self.starting.lock().await;
         self.service_start.fetch_add(1, Ordering::AcqRel);
         let ended: Vec<_> = {

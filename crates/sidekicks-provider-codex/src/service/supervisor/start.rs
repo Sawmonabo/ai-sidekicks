@@ -23,7 +23,7 @@ use sidekicks_provider::output_validation::check_cli_version_report;
 use sidekicks_provider::spawned_version::{
     ResolvedProviderExecutable, SpawnedProviderVersionReading, parse_cli_version_report,
 };
-use sidekicks_provider::wsl::GuestVacancy;
+use sidekicks_provider::wsl::{GuestLaunch, GuestVacancy};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
@@ -279,9 +279,18 @@ async fn start_relayed_service(
     )
     .await?
     .launch;
-    let environment_add = relay
-        .start(executor_launch, executable.guest.as_deref())
-        .await?;
+    let environment_add = if executor_launch.distribution.is_some() {
+        let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
+        while_starting(cancel, deadline, async {
+            relay
+                .start(executor_launch)
+                .await
+                .map_err(StartFailure::from)
+        })
+        .await?
+    } else {
+        relay.start(executor_launch).await?
+    };
     let started = if executable.guest.is_some() {
         start_own_child_service(service, launch, cancel, executable, None).await?
     } else {
@@ -385,10 +394,10 @@ pub(in crate::service) async fn launch_child(
         detail: "The Codex service could not be started.".to_owned(),
         cause: Some(Box::new(error)),
     };
-    if let Some(place) = launch.distribution.clone() {
+    if let Some(guest) = launch.distribution.clone() {
         let child = sidekicks_provider::wsl::launch(
             &dependencies.spawner,
-            &place,
+            GuestLaunch::Provider(&guest),
             launch.into_guest(),
             None,
         )
@@ -820,7 +829,7 @@ pub(crate) async fn compose_codex_native_launch(
     launch_arguments.extend(arguments);
     Ok(CodexNativeLaunch {
         launch: CodexProcessLaunch {
-            distribution: executable.guest.as_ref().map(|guest| guest.place.clone()),
+            distribution: executable.guest.clone(),
             program,
             arguments: launch_arguments,
             environment,

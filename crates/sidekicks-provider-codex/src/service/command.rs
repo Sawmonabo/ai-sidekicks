@@ -17,6 +17,7 @@ use sidekicks_platforms::{
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::wsl::{self, GuestHome, GuestLaunch};
 use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
@@ -146,10 +147,10 @@ pub(crate) async fn run_codex_command(
 ) -> Result<String, CodexCommandError> {
     let events = launch.arguments.iter().any(|word| word == "exec")
         && launch.arguments.iter().any(|word| word == "--json");
-    if let Some(place) = launch.distribution.clone() {
+    if let Some(guest) = launch.distribution.clone() {
         return tokio::time::timeout(
             deadline,
-            read_distribution_command(spawner, &place, launch, input, events),
+            read_distribution_command(spawner, &guest, launch, input, events),
         )
         .await
         .map_err(|elapsed| CodexCommandError::DeadlinePassed { deadline, elapsed })?;
@@ -193,14 +194,19 @@ pub(crate) async fn run_codex_command(
 // the tree in the distribution, including descendants still holding an output pipe.
 async fn read_distribution_command(
     spawner: &Spawner,
-    place: &WslPlace,
+    guest: &GuestHome,
     launch: CodexProcessLaunch,
     input: Option<Vec<u8>>,
     events: bool,
 ) -> Result<String, CodexCommandError> {
-    let mut child = sidekicks_provider::wsl::launch(spawner, place, launch.into_guest(), None)
-        .await
-        .map_err(CodexCommandError::Start)?;
+    let mut child = wsl::launch(
+        spawner,
+        GuestLaunch::Provider(guest),
+        launch.into_guest(),
+        None,
+    )
+    .await
+    .map_err(CodexCommandError::Start)?;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let write = async {
@@ -268,10 +274,15 @@ pub(crate) async fn run_codex_command_to_exit(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
 ) -> Result<(), CodexCommandError> {
-    if let Some(place) = launch.distribution.clone() {
-        let mut child = sidekicks_provider::wsl::launch(spawner, &place, launch.into_guest(), None)
-            .await
-            .map_err(CodexCommandError::Start)?;
+    if let Some(guest) = launch.distribution.clone() {
+        let mut child = wsl::launch(
+            spawner,
+            GuestLaunch::Provider(&guest),
+            launch.into_guest(),
+            None,
+        )
+        .await
+        .map_err(CodexCommandError::Start)?;
         drop(child.input);
         drop(child.output);
         let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();

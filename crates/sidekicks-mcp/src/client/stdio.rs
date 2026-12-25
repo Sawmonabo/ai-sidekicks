@@ -342,7 +342,12 @@ impl McpServerConnection {
                 files: Vec::new(),
             };
             let child = start
-                .launch(wsl::launch(spawner, place, command, None))
+                .launch(wsl::launch(
+                    spawner,
+                    wsl::GuestLaunch::Tool(place),
+                    command,
+                    None,
+                ))
                 .await?;
             let process = StdioProcess::observed(
                 child.ends,

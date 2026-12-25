@@ -16,6 +16,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::session_place::read_session_place;
 
+use super::command::GuestExecutable;
 use super::{Request, user_home};
 use crate::account::credential_home::{home_path, prepare_guest_home};
 use crate::account::errors::ProviderAccountRegistryError;
@@ -175,6 +176,9 @@ async fn prepare_registered(
 /// sign-in folder is shared between copies of the account home.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestHome {
+    /// Set only on the copy returned for a specific resolved executable.
+    #[serde(skip)]
+    pub(super) selected: Option<GuestExecutable>,
     /// The distribution this launch belongs to.
     pub place: WslPlace,
     /// The distribution user's home.
@@ -246,6 +250,13 @@ impl fmt::Debug for GuestHome {
 }
 
 impl GuestHome {
+    /// The program and file this particular launch resolved, independent of later lookups.
+    pub(super) fn selected_program(&self) -> io::Result<GuestExecutable> {
+        self.selected.clone().ok_or_else(|| {
+            io::Error::other("the distribution's provider program has not been selected")
+        })
+    }
+
     /// The original guest roots to verify after a reconnect.
     pub(crate) fn roots(&self) -> GuestRoots {
         GuestRoots {
@@ -368,6 +379,7 @@ pub(super) async fn resolve(
         .map_err(io::Error::other)?
         .deny_paths;
     Ok(GuestHome {
+        selected: None,
         command: None,
         scratch: crate::scratch_folder::provider_scratch_folder(&folders.data),
         managed_settings: provider.managed_settings_folder(),

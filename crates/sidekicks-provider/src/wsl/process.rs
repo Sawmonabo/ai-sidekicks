@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslReceiver, WslSender, WslStream};
 use sidekicks_platforms::{
-    ChildEnd, ChildExit, ChildTree, Spawner, create_missing_private_folders, read_child_exit,
-    secret_pipe, wrap_leading_child_command,
+    ChildEnd, ChildExit, ChildTree, Spawner, check_private_run_folder,
+    create_missing_private_folders, read_child_exit, secret_pipe, wrap_leading_child_command,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
 use tokio::process::{ChildStdin, Command};
@@ -21,13 +21,15 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::Request;
+use super::command::GuestExecutable;
+use super::{GuestHome, Request};
 use crate::child_ending::ChildEnds;
 use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
 use crate::start_lock::{ServiceStartLock, check_and_clear_socket};
 
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -38,6 +40,14 @@ pub struct GuestFile {
     pub flag: String,
     /// The contents, never passed on the command line.
     pub document: String,
+}
+
+/// How the host selected a command's distribution.
+pub enum GuestLaunch<'a> {
+    /// A provider selected on this home, with its own private environment.
+    Provider(&'a GuestHome),
+    /// An independently configured tool, resolved on the distribution's search path.
+    Tool(&'a WslPlace),
 }
 
 /// A child with a complete environment built by its driver. No host variables are inherited.
@@ -75,7 +85,7 @@ pub struct GuestChild {
 }
 
 /// A vacant service socket on a private stream that holds the distribution's start lock.
-pub struct GuestVacancy(pub(super) WslStream);
+pub struct GuestVacancy(pub(super) WslStream, pub(super) GuestExecutable);
 
 /// Explicit acknowledgement that a service is ready to take connections. A failed start
 /// never releases the reservation ahead of its child's cleanup.
@@ -112,7 +122,7 @@ enum Output {
 impl GuestVacancy {
     /// Launches only through the stream that observed the vacancy.
     pub async fn launch(self, command: GuestCommand) -> io::Result<(GuestChild, GuestStart)> {
-        let child = launch_on_stream(self.0, command, None).await?;
+        let child = launch_on_stream(self.0, Some(self.1), command, None).await?;
         let started = GuestStart(child.release_start_lock.clone());
         Ok((child, started))
     }
@@ -129,24 +139,46 @@ impl GuestStart {
 /// the distribution, never in arguments, in a stored request or as an environment value.
 pub async fn launch(
     spawner: &Spawner,
-    place: &WslPlace,
+    target: GuestLaunch<'_>,
     command: GuestCommand,
     secret: Option<(&str, &SecretString)>,
 ) -> io::Result<GuestChild> {
-    let stream = wsl::open(spawner, place, &Request::Launch).await?;
-    launch_on_stream(stream, command, secret).await
+    let (place, roots, selected) = match target {
+        GuestLaunch::Provider(home) => (
+            &home.place,
+            Some(home.roots()),
+            Some(home.selected_program()?),
+        ),
+        GuestLaunch::Tool(place) if secret.is_none() => (place, None, None),
+        GuestLaunch::Tool(_) => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let stream = wsl::open(spawner, place, &Request::Launch { roots }).await?;
+    launch_on_stream(stream, selected, command, secret).await
 }
 
 async fn launch_on_stream(
     mut stream: WslStream,
+    selected: Option<GuestExecutable>,
     command: GuestCommand,
     secret: Option<(&str, &SecretString)>,
 ) -> io::Result<GuestChild> {
-    stream.reply(&command).await?;
-    stream
-        .reply(&secret.map(|(variable, value)| (variable, value.expose_secret())))
-        .await?;
-    receive_child(stream).await
+    tokio::time::timeout(LAUNCH_TIMEOUT, async {
+        // Send no environment, settings or sign-in data until this guest confirms
+        // the original roots and selected program on this same stream.
+        if let Some(selected) = selected {
+            if selected.program.as_os_str() != command.program.as_os_str() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            stream.reply(&selected).await?;
+            stream.read_reply::<()>().await?;
+        }
+        stream.reply(&command).await?;
+        stream
+            .reply(&secret.map(|(variable, value)| (variable, value.expose_secret())))
+            .await?;
+        receive_child(stream).await
+    })
+    .await?
 }
 
 /// Attaches the host to the guest's child. Fails if the guest refused the launch or
@@ -275,9 +307,27 @@ async fn read_output(
 pub(super) async fn serve(
     spawner: &Spawner,
     mut stream: WslStream,
+    is_provider: bool,
     reservation: Option<(PathBuf, ServiceStartLock)>,
 ) -> io::Result<()> {
+    let expected = if is_provider {
+        let selected = stream.read_reply::<GuestExecutable>().await?;
+        let selected = tokio::task::spawn_blocking(move || {
+            selected.check()?;
+            Ok::<_, io::Error>(selected)
+        })
+        .await??;
+        stream.reply(&()).await?;
+        Some(selected)
+    } else {
+        None
+    };
     let launch = stream.read_reply::<GuestCommand>().await?;
+    if let Some(selected) = &expected
+        && launch.program.as_os_str() != selected.program.as_os_str()
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let secret = stream
         .read_reply::<Option<(String, String)>>()
         .await?
@@ -322,6 +372,7 @@ pub(super) async fn serve(
                 let mut files = Vec::new();
                 for file in launch.files {
                     create_missing_private_folders(&private)?;
+                    check_private_run_folder(&private).map_err(io::Error::other)?;
                     let mut stored = tempfile::Builder::new()
                         .suffix(".json")
                         .tempfile_in(&private)?;
@@ -330,6 +381,9 @@ pub(super) async fn serve(
                     files.push(stored);
                 }
                 let spawn = |command| {
+                    if let Some(selected) = &expected {
+                        selected.check()?;
+                    }
                     if cancel.is_cancelled() {
                         return Err(io::ErrorKind::Interrupted.into());
                     }

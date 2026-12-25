@@ -34,7 +34,7 @@ pub(super) async fn inspect(
     stream.reply(&listening).await?;
     if !listening && let Some(held) = held {
         // The command can arrive only on the same stream, while this guard is still held.
-        return super::process::serve(spawner, stream, Some((socket.to_owned(), held))).await;
+        return super::process::serve(spawner, stream, true, Some((socket.to_owned(), held))).await;
     }
     Ok(())
 }

@@ -124,16 +124,13 @@ async fn each_environment_is_admitted_by_its_own_token() {
     );
 
     let started = relay
-        .start(
-            CodexProcessLaunch {
-                distribution: None,
-                program: folder.path().join("unexpected-executor"),
-                arguments: Vec::new(),
-                environment: Vec::new(),
-                working_folder: folder.path().to_owned(),
-            },
-            None,
-        )
+        .start(CodexProcessLaunch {
+            distribution: None,
+            program: folder.path().join("unexpected-executor"),
+            arguments: Vec::new(),
+            environment: Vec::new(),
+            working_folder: folder.path().to_owned(),
+        })
         .await
         .expect("the relay readies its running executor's next start");
     let retired = std::iter::once(&presented).chain(added.iter().map(|(_id, token)| token));

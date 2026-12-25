@@ -8,24 +8,42 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslStream};
-use sidekicks_platforms::{PathRules, ProgramStart, Spawner, windows_drive_mounts};
+use sidekicks_platforms::{FileFacts, PathRules, ProgramStart, Spawner, windows_drive_mounts};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 use super::{GuestHome, GuestInstall, Request, user_home};
-use crate::command_search::{ProviderCommandSearch, list_command_folders};
+use crate::command_search::{CommandScope, ProviderCommandSearch, list_command_folders};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::installation::{self, CheckedBuild, InstallOutcome};
 use crate::spawned_version::{ResolvedProviderExecutable, resolve_provider_executable};
 
+/// One selected file on the guest, sent over the private launch channel only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct GuestExecutable {
+    /// The absolute program chosen by command discovery.
+    pub(super) program: PathBuf,
+    file: FileFacts,
+}
+
+impl GuestExecutable {
+    /// Rechecks the path and its identity on the guest's blocking pool or spawner.
+    pub(super) fn check(&self) -> io::Result<()> {
+        if CommandScope::guest_launch_file(&self.program)? != self.file {
+            return Err(io::Error::other("the provider program changed at launch"));
+        }
+        Ok(())
+    }
+}
+
 // The configured build identifies the installation. Its launch may use a different executable.
 #[derive(Serialize, Deserialize)]
 pub(super) struct GuestBuild {
     requested_command: String,
     resolved_executable_path: PathBuf,
-    program: PathBuf,
+    selected: GuestExecutable,
     leading_arguments: Vec<PathBuf>,
     environment: Vec<(String, String)>,
 }
@@ -97,11 +115,14 @@ impl GuestHome {
                 },
             })?;
         Ok(ResolvedProviderExecutable {
-            guest: Some(Arc::clone(self)),
+            guest: Some(Arc::new(Self {
+                selected: Some(build.selected.clone()),
+                ..self.as_ref().clone()
+            })),
             requested_command: build.requested_command,
             resolved_executable_path: build.resolved_executable_path,
             start: ProgramStart {
-                program: build.program,
+                program: build.selected.program,
                 leading_arguments: build.leading_arguments,
             },
             environment: build.environment,
@@ -132,13 +153,20 @@ pub(super) async fn launch_build(
         }
         Err(error) => return Err(io::Error::other(error)),
     };
-    if let Some(program) = provider.guest_program {
-        tokio::task::spawn_blocking(move || (program.prepare_folder)(&data)).await??;
-    }
+    let prepare = provider.guest_program;
+    let program = build.start.program;
+    let selected = tokio::task::spawn_blocking(move || {
+        let file = CommandScope::guest_launch_file(&program)?;
+        if let Some(launch) = prepare {
+            (launch.prepare_folder)(&data)?;
+        }
+        Ok::<_, io::Error>(GuestExecutable { program, file })
+    })
+    .await??;
     Ok(Ok(GuestBuild {
         requested_command: build.requested_command,
         resolved_executable_path: build.resolved_executable_path,
-        program: build.start.program,
+        selected,
         leading_arguments: build.start.leading_arguments,
         environment: build.environment,
     }))

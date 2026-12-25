@@ -71,7 +71,13 @@ impl SignInProcess {
                 working_folder: working_folder.to_owned(),
                 files: Vec::new(),
             };
-            let child = wsl::launch(&sources.spawner, &guest.place, command, None).await?;
+            let child = wsl::launch(
+                &sources.spawner,
+                wsl::GuestLaunch::Provider(guest),
+                command,
+                None,
+            )
+            .await?;
             return Ok(Self {
                 child: SignInChild::Guest {
                     ends: child.ends,

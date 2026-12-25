@@ -20,8 +20,8 @@ use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues}
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
-    PathRules, ProgramFolder, Spawner, file_facts, find_executables, program_install_folders,
-    real_path, user_programs_folder,
+    FileFacts, PathRules, ProgramFolder, Spawner, file_facts, find_executables,
+    program_install_folders, real_path, user_programs_folder, windows_drive_mounts,
 };
 use sidekicks_std::child_run::ChildRunError;
 use sidekicks_std::missing_entry::is_gone;
@@ -113,6 +113,52 @@ impl CommandScope {
         find_executables(command, environment, Path::new(""), &self.skipped)
     }
 
+    // Both paths of a link must lie outside excluded mounts.
+    fn target(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        let excluded = |path: &Path| self.skipped.iter().any(|root| path.starts_with(root));
+        if excluded(path) {
+            return Ok(None);
+        }
+        let target = real_path(path)?;
+        Ok((!excluded(&target)).then_some(target))
+    }
+
+    // The distribution rechecks the program after selecting it and at launch.
+    fn executable(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        let Some(target) = self.target(path)? else {
+            return Ok(None);
+        };
+        let name = target.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        if !self.candidates(name, &[]).any(|path| path == target) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the provider's native command is not executable",
+            ));
+        }
+        Ok(Some(target))
+    }
+
+    /// Verifies the resolved program against the distribution's current mounts and
+    /// returns its identity for a second check immediately before spawn.
+    pub(crate) fn guest_launch_file(program: &Path) -> io::Result<FileFacts> {
+        let scope = Self {
+            skipped: windows_drive_mounts()?.into(),
+            guest: None,
+        };
+        if !program.is_absolute()
+            || scope
+                .executable(program)?
+                .as_ref()
+                .map(|path| path.as_os_str())
+                != Some(program.as_os_str())
+        {
+            return Err(io::Error::other(
+                "the distribution's provider program changed",
+            ));
+        }
+        file_facts(program)
+    }
+
     /// Resolves the path and any provider launcher on the blocking pool. Returns
     /// no command for an excluded path. No version check can run before this.
     pub(crate) fn select(
@@ -120,27 +166,14 @@ impl CommandScope {
         candidate: &Path,
         mut environment: Vec<(String, String)>,
     ) -> io::Result<Option<SelectedCommand>> {
-        let excluded = |path: &Path| self.skipped.iter().any(|root| path.starts_with(root));
-        let build = real_path(candidate)?;
-        if excluded(candidate) || excluded(&build) {
+        let Some(build) = self.target(candidate)? else {
             return Ok(None);
-        }
+        };
         let program = if let Some(guest) = self.guest {
             let native = (guest.resolve)(&build, &mut environment)?;
-            let program = real_path(&native)?;
-            if excluded(&native) || excluded(&program) {
+            let Some(program) = self.executable(&native)? else {
                 return Ok(None);
-            }
-            let name = program.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-            if !self
-                .candidates(name, &environment)
-                .any(|path| path == program)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "the provider's native command is not executable",
-                ));
-            }
+            };
             program
         } else {
             build.clone()

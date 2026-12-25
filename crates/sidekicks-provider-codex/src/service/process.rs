@@ -58,7 +58,7 @@ const CODEX_CONTROL_SOCKET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CodexProcessLaunch {
     /// The distribution that resolved the executable. None runs on the daemon's machine.
-    pub(crate) distribution: Option<sidekicks_contracts::place::WslPlace>,
+    pub(crate) distribution: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The native Codex program, absolute, never the npm launcher, which would leave its native
     /// child unpinned: `resolve_codex_native_program` gives it.
     pub(crate) program: PathBuf,
@@ -563,7 +563,10 @@ impl fmt::Debug for CodexProcessLaunch {
             .collect();
         formatter
             .debug_struct("CodexProcessLaunch")
-            .field("distribution", &self.distribution)
+            .field(
+                "distribution",
+                &self.distribution.as_ref().map(|guest| &guest.place),
+            )
             .field("program", &self.program)
             .field("arguments", &self.arguments)
             .field("environment", &variables)

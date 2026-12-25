@@ -31,8 +31,8 @@ pub use home::{
 };
 pub use loopback::ProviderLoopback;
 pub use process::{
-    GuestChild, GuestCommand, GuestFile, GuestStart, GuestVacancy, launch, receive_child,
-    serve_sandboxed_stdio,
+    GuestChild, GuestCommand, GuestFile, GuestLaunch, GuestStart, GuestVacancy, launch,
+    receive_child, serve_sandboxed_stdio,
 };
 
 /// How a distribution resolves the service behind a provider launcher.
@@ -118,7 +118,10 @@ pub enum Request {
         version_arguments: Vec<String>,
     },
     /// Spawn a provider child whose input, output and lifetime travel on this stream.
-    Launch,
+    Launch {
+        /// The provider's chosen distribution roots. Absent for a standalone tool.
+        roots: Option<GuestRoots>,
+    },
     /// Measure a provider against its own test endpoint in the guest.
     Calibration {
         /// The driver supplying the endpoint.
@@ -135,6 +138,8 @@ pub enum Request {
     },
     /// Read the service socket while holding its provider's optional start lock.
     ServiceSocket {
+        /// The distribution that owns this service's home.
+        roots: GuestRoots,
         /// The guest socket to inspect.
         socket: PathBuf,
         /// The whole-file lock and maximum acquisition time for a start, absent on a redial.
@@ -266,7 +271,13 @@ pub async fn serve(
             .await?;
             stream.reply(&resolved).await
         }
-        Request::Launch => process::serve(spawner, stream, None).await,
+        Request::Launch { roots } => {
+            let is_provider = roots.is_some();
+            if let Some(roots) = roots {
+                roots.checked(spawner)?;
+            }
+            process::serve(spawner, stream, is_provider, None).await
+        }
         Request::Calibration { provider } => {
             let serve = descriptor(&provider)?
                 .guest_calibration
@@ -281,7 +292,12 @@ pub async fn serve(
                 .ok_or(io::ErrorKind::Unsupported)?;
             serve(spawner, stream).await
         }
-        Request::ServiceSocket { socket, lock } => {
+        Request::ServiceSocket {
+            roots,
+            socket,
+            lock,
+        } => {
+            roots.checked(spawner)?;
             socket::inspect(spawner, &socket, lock, stream).await
         }
         Request::Listen => loopback::listen(stream).await,
@@ -318,25 +334,28 @@ pub async fn serve(
 /// a lock returns the only stream that can continue that launch.
 pub async fn inspect_socket(
     spawner: &Spawner,
-    place: &WslPlace,
+    guest: &GuestHome,
     socket: &Path,
     lock: Option<(PathBuf, std::time::Duration)>,
 ) -> io::Result<(bool, Option<GuestVacancy>)> {
     let reserve = lock.is_some();
     let mut stream = wsl::open(
         spawner,
-        place,
+        &guest.place,
         &Request::ServiceSocket {
+            roots: guest.roots(),
             socket: socket.to_owned(),
             lock,
         },
     )
     .await?;
     let listening: bool = stream.read_reply().await?;
-    Ok((
-        listening,
-        (reserve && !listening).then_some(GuestVacancy(stream)),
-    ))
+    let vacancy = if reserve && !listening {
+        Some(GuestVacancy(stream, guest.selected_program()?))
+    } else {
+        None
+    };
+    Ok((listening, vacancy))
 }
 
 /// Dials a Linux provider service through its local Unix socket. No TCP port is exposed.

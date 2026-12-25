@@ -331,7 +331,7 @@ impl ClaudeCodeProcess {
             };
             let child = wsl::launch(
                 spawner,
-                &guest.place,
+                wsl::GuestLaunch::Provider(guest),
                 command,
                 launch
                     .token

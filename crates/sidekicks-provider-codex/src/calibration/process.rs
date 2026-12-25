@@ -29,10 +29,10 @@ impl CalibrationChild {
         launch: CodexProcessLaunch,
     ) -> io::Result<(Self, Box<dyn AsyncRead + Send + Unpin>)> {
         let dependencies = service.dependencies();
-        if let Some(guest) = &dependencies.guest {
+        if let Some(guest) = launch.distribution.clone() {
             let child = wsl::launch(
                 &dependencies.spawner,
-                &guest.place,
+                wsl::GuestLaunch::Provider(&guest),
                 launch.into_guest(),
                 None,
             )

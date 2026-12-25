@@ -11,6 +11,7 @@ use std::time::Duration;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_platforms::{ChildExit, Spawner, read_child_exit, wrap_child_command};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::wsl::{self, GuestLaunch};
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio::io::AsyncWriteExt as _;
 
@@ -145,14 +146,14 @@ pub(crate) async fn run_claude_one_shot(
     };
     let arguments = compose_claude_subcommand_arguments(&settings, arguments);
     if let Some(guest) = &executable.guest {
-        let command = sidekicks_provider::wsl::GuestCommand {
+        let command = wsl::GuestCommand {
             program: executable.start.program.clone(),
             arguments,
             environment: executable.environment.clone(),
             working_folder: working_folder.to_owned(),
             files: Vec::new(),
         };
-        let child = sidekicks_provider::wsl::launch(spawner, &guest.place, command, None)
+        let child = wsl::launch(spawner, GuestLaunch::Provider(guest), command, None)
             .await
             .map_err(ClaudeOneShotError::Start)?;
         let _ends = child.ends;
