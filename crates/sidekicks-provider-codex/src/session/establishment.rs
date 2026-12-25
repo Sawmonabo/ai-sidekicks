@@ -65,7 +65,7 @@ use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fa
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
-use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::settings::tool_servers::{ChangedToolRoute, CodexDaemonToolServers};
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_resume_params,
     compose_codex_thread_start_params, set_codex_project_config,
@@ -218,12 +218,12 @@ impl CodexSessionRecord {
             )
     }
 
-    /// Reloads this idle conversation in place with its complete settings. The driver holds
-    /// the session's slot until the listing succeeds or a subsequent turn must try again.
+    /// Reloads this idle conversation under the session's slot. Returns false when the
+    /// unloaded conversation needs a new tool route and must move to a checked fork.
     pub(crate) async fn reopen_browser_tools(
         &mut self,
         services: &CodexServiceRegistry,
-    ) -> Result<(), CodexError> {
+    ) -> Result<bool, CodexError> {
         let switch = self
             .daemon_tool_servers
             .as_ref()
@@ -251,7 +251,14 @@ impl CodexSessionRecord {
             self.daemon_tool_servers.as_ref(),
             ResumeKind::Held,
         )
-        .await?;
+        .await;
+        if matches!(&resumed, Err(CodexError::Transport { cause: Some(error), .. })
+            if error.is::<ChangedToolRoute>())
+        {
+            self.is_config_fork_owed = true;
+            return Ok(false);
+        }
+        let resumed = resumed?;
         self.has_daemon_hook_rows = resumed.hooks.has_daemon;
         self.note_resumed_profile(resumed.fallback, false);
         switch.finish_reopen();
@@ -259,7 +266,7 @@ impl CodexSessionRecord {
             elapsed_ms = started.elapsed().as_millis(),
             "Codex reopened the conversation for browser tools"
         );
-        Ok(())
+        Ok(true)
     }
 
     // A loaded thread can report its old profile. Keep it visible until the fork, without

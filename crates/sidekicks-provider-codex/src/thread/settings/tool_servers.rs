@@ -248,10 +248,15 @@ impl CodexDaemonToolServers {
 }
 
 /// The live route can be replaced only by a separately checked spawn.
+#[derive(Debug, thiserror::Error)]
+#[error("The tool servers changed. Codex needs to reopen this conversation.")]
+pub(crate) struct ChangedToolRoute;
+
+/// Preserve the refusal so an unloaded lead can move to a checked fork.
 pub(crate) fn changed_route() -> CodexError {
     CodexError::Transport {
-        detail: "The tool servers changed. Codex needs to reopen this conversation.".to_owned(),
-        cause: None,
+        detail: ChangedToolRoute.to_string(),
+        cause: Some(Box::new(ChangedToolRoute)),
     }
 }
 

@@ -217,13 +217,16 @@ pub(crate) async fn run_codex_config_fork(
         if !task.record.needs_browser_reopen() {
             return Ok((false, CodexRoutedFrames::default()));
         }
-        task.record
+        if task
+            .record
             .reopen_browser_tools(&dependencies.services)
             .await
             .inspect_err(|error| {
                 tracing::warn!(%error, "Codex could not reopen the conversation for browser tools");
-            })?;
-        return Ok((true, CodexRoutedFrames::default()));
+            })?
+        {
+            return Ok((true, CodexRoutedFrames::default()));
+        }
     }
     // An ordinary config fork opens fresh routes and picks up the switch in the same move.
     let binding_id = task.record.binding_id.clone();
