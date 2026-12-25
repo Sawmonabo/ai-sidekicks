@@ -5,36 +5,26 @@
 
 use std::io;
 
-use sidekicks_platforms::{
-    ParentProcess, PinnedProcess, RunningProgramPath, read_running_program_path,
-};
+use sidekicks_platforms::{PinnedProcess, RunningProgramPath, read_running_program_path};
 
 use crate::caller_process::contract::CallerProcessReader;
-use crate::caller_process::provider_services::ProviderServiceProcesses;
+use crate::caller_process::provider_services::HookService;
 
-/// The driver whose service started `caller` running the installed daemon program as a
-/// hook: its parent is one process running neither the daemon's program (as the command wrapper
-/// does) nor the service's own program (as a child the service runs its commands through does),
-/// and that parent's parent is a provider service `provider_services` holds. A link that ended, a
-/// program replaced since the daemon started, or any other chain answers no. Fails when the system
-/// refuses a read.
-pub(crate) async fn caller_hook_provider(
+/// Returns the driver if the pinned chain runs the installed daemon program under a shell
+/// of a verified service. An ended link or replaced program fails the match, and read errors
+/// propagate.
+pub(super) async fn caller_hook_provider(
     reader: &dyn CallerProcessReader,
-    provider_services: &ProviderServiceProcesses,
     caller: PinnedProcess,
+    parent: PinnedProcess,
+    service: HookService<'_>,
 ) -> io::Result<Option<&'static str>> {
-    if !provider_services.is_holding_any() {
+    if caller.id() == parent.id()
+        || caller.id() == service.ancestor.id()
+        || parent.id() == service.ancestor.id()
+    {
         return Ok(None);
     }
-    let ParentProcess::Pinned(parent) = reader.read_parent_process(caller.clone()).await? else {
-        return Ok(None);
-    };
-    let ParentProcess::Pinned(service) = reader.read_parent_process(parent.clone()).await? else {
-        return Ok(None);
-    };
-    let Some(provider) = provider_services.provider(service.id()) else {
-        return Ok(None);
-    };
     // The read resolves the program's links on disk, so it runs on the blocking pool.
     let daemon_program = tokio::task::spawn_blocking(read_running_program_path)
         .await
@@ -48,8 +38,12 @@ pub(crate) async fn caller_hook_provider(
     let Some(parent_program) = reader.read_program_path(parent).await? else {
         return Ok(None);
     };
-    let Some(service_program) = reader.read_program_path(service).await? else {
+    let Some(service_program) = reader.read_program_path(service.ancestor.clone()).await? else {
         return Ok(None);
     };
-    Ok((parent_program != daemon_program && parent_program != service_program).then_some(provider))
+    // The command wrapper runs the daemon program. A command child may run the service program.
+    if parent_program == daemon_program || parent_program == service_program {
+        return Ok(None);
+    }
+    service.verified_provider().await
 }

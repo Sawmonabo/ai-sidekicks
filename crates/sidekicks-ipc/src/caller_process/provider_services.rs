@@ -7,15 +7,32 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use sidekicks_platforms::{ProcessRecord, UnixDomainStream, unix_domain_peer_process};
+use sidekicks_platforms::{
+    PinnedProcess, ProcessRecord, UnixDomainStream, unix_domain_peer_process,
+};
 use sidekicks_std::mutex_lock::lock;
 
-/// Each serving process with the number of connections held to it.
-type HoldCounts = Arc<Mutex<HashMap<u32, Serving>>>;
+// An id is enough to refuse a possible agent. Only a peer pinned at the dial can vouch for a hook.
+type HeldServices = Arc<Mutex<HashMap<u32, Serving>>>;
 
 struct Serving {
     provider: &'static str,
-    connections: usize,
+    connections: Vec<Arc<ServicePeer>>,
+}
+
+/// The pin from one socket and the identity it reported at connection time.
+pub(super) struct ServicePeer {
+    process: PinnedProcess,
+    record: Option<ProcessRecord>,
+}
+
+impl ServicePeer {
+    /// Reads the pinned peer on the blocking pool. A missing or unreadable record still
+    /// restricts descendants but cannot authorize a hook or identify a reconnect.
+    pub(super) fn read(process: PinnedProcess) -> Self {
+        let record = process.record().unwrap_or_default();
+        Self { process, record }
+    }
 }
 
 /// Why the process serving a provider service connection could not be held.
@@ -35,19 +52,22 @@ pub enum HoldServingError {
 /// The processes serving the provider service connections the daemon holds now.
 #[derive(Default)]
 pub struct ProviderServiceProcesses {
-    /// Each serving process with its held connections; an entry goes with its last hold.
-    holds: HoldCounts,
+    holds: HeldServices,
 }
 
 /// One held connection's serving process, counted until this drops.
 #[must_use = "the process is held only while the hold lives"]
 pub struct ProviderServiceHold {
-    /// The counts this hold is one of.
-    holds: HoldCounts,
-    /// The process this hold counts.
-    process_id: u32,
-    /// The serving process's record, `None` where the system could not read it.
-    serving_process: Option<ProcessRecord>,
+    holds: HeldServices,
+    peer: Arc<ServicePeer>,
+}
+
+/// The candidate ancestor and peers registered before the hook's program checks.
+pub(super) struct HookService<'a> {
+    services: &'a ProviderServiceProcesses,
+    peers: Vec<Arc<ServicePeer>>,
+    /// The service reached through the caller's pinned parents.
+    pub(super) ancestor: PinnedProcess,
 }
 
 /// The guest process's service connections, shared by guest provider sockets and local listeners.
@@ -68,65 +88,100 @@ impl ProviderServiceProcesses {
         stream: UnixDomainStream,
     ) -> Result<(UnixDomainStream, ProviderServiceHold), HoldServingError> {
         let (stream, read) = tokio::task::spawn_blocking(move || {
-            let read = unix_domain_peer_process(&stream).map(|process| {
-                process.map(|process| {
-                    // A record the system cannot read leaves the process unnamed, which a reader
-                    // takes for a process it has not met.
-                    let record = process.record().unwrap_or_default();
-                    (process.id(), record)
-                })
-            });
+            let read = unix_domain_peer_process(&stream).map(|peer| peer.map(ServicePeer::read));
             (stream, read)
         })
         .await
         .map_err(|join_error| HoldServingError::Read(io::Error::other(join_error)))?;
-        let (process_id, record) = read
+        let peer = read
             .map_err(HoldServingError::Read)?
             .ok_or(HoldServingError::PeerClosed)?;
-        let mut hold = self.hold(provider, process_id)?;
-        hold.serving_process = record;
-        Ok((stream, hold))
+        Ok((stream, self.hold(provider, peer)?))
     }
 
-    /// Counts the process with `process_id` as serving a held connection until the returned hold
-    /// drops.
-    pub(crate) fn hold(
+    /// Registers this socket's peer until its hold drops. Refuses conflicting providers.
+    pub(super) fn hold(
         &self,
         provider: &'static str,
-        process_id: u32,
+        peer: ServicePeer,
     ) -> Result<ProviderServiceHold, HoldServingError> {
+        let peer = Arc::new(peer);
         let mut holds = lock(&self.holds);
-        let serving = holds.entry(process_id).or_insert(Serving {
+        let serving = holds.entry(peer.process.id()).or_insert(Serving {
             provider,
-            connections: 0,
+            connections: Vec::new(),
         });
         if serving.provider != provider {
             return Err(HoldServingError::WrongProvider);
         }
-        serving.connections += 1;
+        serving.connections.push(Arc::clone(&peer));
         Ok(ProviderServiceHold {
             holds: Arc::clone(&self.holds),
-            process_id,
-            serving_process: None,
+            peer,
         })
     }
 
-    /// The registered driver owning this service's held connections.
-    pub(crate) fn provider(&self, process_id: u32) -> Option<&'static str> {
-        lock(&self.holds)
-            .get(&process_id)
-            .map(|serving| serving.provider)
+    /// Collects the connections that might vouch for this ancestor. Only verification of a
+    /// still-registered peer can grant access.
+    pub(super) fn hook_service(&self, ancestor: &PinnedProcess) -> Option<HookService<'_>> {
+        let holds = lock(&self.holds);
+        let serving = holds.get(&ancestor.id())?;
+        Some(HookService {
+            services: self,
+            peers: serving.connections.clone(),
+            ancestor: ancestor.clone(),
+        })
     }
 
-    /// Whether the process with `process_id` serves a provider service connection the daemon
-    /// holds.
-    pub(crate) fn has(&self, process_id: u32) -> bool {
-        self.provider(process_id).is_some()
+    /// Whether this id is restricted, including connections without a readable peer record.
+    pub(super) fn has(&self, process_id: u32) -> bool {
+        lock(&self.holds).contains_key(&process_id)
     }
 
     /// Whether the daemon holds a connection to any provider service now.
-    pub(crate) fn is_holding_any(&self) -> bool {
+    pub(super) fn is_holding_any(&self) -> bool {
         !lock(&self.holds).is_empty()
+    }
+}
+
+impl HookService<'_> {
+    /// Returns the driver only if an open connection's original pin and the pinned ancestor
+    /// both still report its full record. A failed identity read cannot grant access.
+    pub(super) async fn verified_provider(self) -> io::Result<Option<&'static str>> {
+        let Self {
+            services,
+            peers,
+            ancestor,
+        } = self;
+        if peers.iter().all(|peer| peer.record.is_none()) {
+            return Ok(None);
+        }
+        let id = ancestor.id();
+        // Read pins outside the lock. A snapshot keeps pins alive, never their registrations.
+        let verified = tokio::task::spawn_blocking(move || {
+            let mut verified = Vec::new();
+            if let Some(record) = ancestor.record()? {
+                for peer in peers {
+                    if peer.record.as_ref() == Some(&record)
+                        && peer.process.record()?.as_ref() == Some(&record)
+                    {
+                        verified.push(peer);
+                    }
+                }
+            }
+            Ok::<_, io::Error>(verified)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let holds = lock(&services.holds);
+        let Some(serving) = holds.get(&id) else {
+            return Ok(None);
+        };
+        let still_held = serving
+            .connections
+            .iter()
+            .any(|held| verified.iter().any(|peer| Arc::ptr_eq(peer, held)));
+        Ok(still_held.then_some(serving.provider))
     }
 }
 
@@ -134,19 +189,22 @@ impl ProviderServiceHold {
     /// The serving process's record: its id with its start, so a later dial tells the same
     /// process from a new one; `None` where the system could not read it.
     pub fn serving_process(&self) -> Option<&ProcessRecord> {
-        self.serving_process.as_ref()
+        self.peer.record.as_ref()
     }
 }
 
 impl Drop for ProviderServiceHold {
     fn drop(&mut self) {
         let mut holds = lock(&self.holds);
-        let count = holds
-            .get_mut(&self.process_id)
+        let id = self.peer.process.id();
+        let serving = holds
+            .get_mut(&id)
             .expect("a hold's process stays counted until the hold drops");
-        count.connections -= 1;
-        if count.connections == 0 {
-            holds.remove(&self.process_id);
+        serving
+            .connections
+            .retain(|peer| !Arc::ptr_eq(peer, &self.peer));
+        if serving.connections.is_empty() {
+            holds.remove(&id);
         }
     }
 }

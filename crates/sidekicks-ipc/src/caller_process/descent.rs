@@ -97,14 +97,33 @@ impl CallerCheck {
         caller: PinnedProcess,
         is_tokenless: bool,
     ) -> io::Result<CallerAdmission> {
-        if let Some(provider) = caller_hook_provider(
-            self.reader.as_ref(),
-            &self.provider_services,
-            caller.clone(),
-        )
-        .await?
-        {
-            return Ok(CallerAdmission::ProviderHook(provider));
+        // Keep these observations for the ordinary walk. Re-reading the same two links could
+        // lose the service if a parent exits or the connection closes while we check the caller.
+        let mut observed = [None, None];
+        if self.provider_services.is_holding_any() {
+            if self.provider_services.has(caller.id()) {
+                return Ok(CallerAdmission::Refused);
+            }
+            let first = self.reader.read_parent_process(caller.clone()).await?;
+            if let ParentProcess::Pinned(parent) = &first {
+                if self.provider_services.has(parent.id()) {
+                    return Ok(CallerAdmission::Refused);
+                }
+                let second = self.reader.read_parent_process(parent.clone()).await?;
+                if let ParentProcess::Pinned(ancestor) = &second
+                    && let Some(service) = self.provider_services.hook_service(ancestor)
+                {
+                    let provider =
+                        caller_hook_provider(self.reader.as_ref(), caller, parent.clone(), service)
+                            .await?;
+                    return Ok(match provider {
+                        Some(provider) => CallerAdmission::ProviderHook(provider),
+                        None => CallerAdmission::Refused,
+                    });
+                }
+                observed[1] = Some(second);
+            }
+            observed[0] = Some(first);
         }
         let responsible = self.reader.read_responsible_process(caller.clone()).await?;
         let is_untracked = match &responsible {
@@ -115,7 +134,7 @@ impl CallerCheck {
             ResponsibleProcess::Itself | ResponsibleProcess::Another(_) => false,
         };
         if self
-            .is_agent_descendant(caller.clone(), is_untracked)
+            .is_agent_descendant(caller.clone(), is_untracked, observed)
             .await?
         {
             return Ok(CallerAdmission::Refused);
@@ -160,17 +179,23 @@ impl CallerCheck {
         &self,
         caller: PinnedProcess,
         is_untracked: bool,
+        observed: [Option<ParentProcess>; 2],
     ) -> io::Result<bool> {
-        if !is_untracked && !self.provider_services.is_holding_any() {
+        if !is_untracked && observed[0].is_none() && !self.provider_services.is_holding_any() {
             return Ok(false);
         }
         let mut visited = HashSet::from([caller.id()]);
         let mut process = caller;
+        let mut observed = observed.into_iter().flatten();
         loop {
             if self.provider_services.has(process.id()) {
                 return Ok(true);
             }
-            let parent = match self.reader.read_parent_process(process.clone()).await? {
+            let read = match observed.next() {
+                Some(parent) => parent,
+                None => self.reader.read_parent_process(process.clone()).await?,
+            };
+            let parent = match read {
                 ParentProcess::Pinned(parent) => parent,
                 ParentProcess::Root => return Ok(false),
                 ParentProcess::Ended => return Ok(true),
@@ -210,7 +235,7 @@ pub(crate) mod tests {
     use super::CallerCheck;
     use super::test_reader::ScriptedReader;
     use crate::caller_process::contract::CallerProcessReader;
-    use crate::caller_process::provider_services::ProviderServiceProcesses;
+    use crate::caller_process::provider_services::{ProviderServiceProcesses, ServicePeer};
     use crate::protocol_negotiation::CallerAdmission;
 
     // The test's own process stands in for every process; its id is also the daemon's, so a
@@ -407,15 +432,13 @@ pub(crate) mod tests {
             | HookChain::ServiceNotHeld => PathBuf::from("/bin/zsh"),
         };
         let provider_services = Arc::new(ProviderServiceProcesses::default());
+        let serving = if chain == HookChain::ServiceNotHeld {
+            other_service
+        } else {
+            service.clone()
+        };
         let _hold = provider_services
-            .hold(
-                "test",
-                if chain == HookChain::ServiceNotHeld {
-                    other_service.id()
-                } else {
-                    service.id()
-                },
-            )
+            .hold("test", ServicePeer::read(serving))
             .expect("one provider holds this service");
         let reader = ScriptedReader {
             // As for a service the daemon started: every check after the chain's refuses.
