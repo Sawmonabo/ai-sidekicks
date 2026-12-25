@@ -20,6 +20,7 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::path_from_program_output;
 use sidekicks_std::keyed_lock::KeyedLock;
 
+use crate::git::index_objects::{is_zero_object, read_git_mode};
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::git::turn_snapshot::capture::{
     COMMAND_CAPTURE_SUBJECT, CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE,
@@ -35,6 +36,7 @@ use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, hold_checkou
 use crate::git::turn_snapshot::kept_index::{KeptIndex, open_kept_index};
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
+use crate::git::{GITLINK_MODE, is_checkout_path};
 
 pub mod before_images;
 
@@ -80,6 +82,13 @@ pub struct TreeEntry {
     pub mode: u32,
     /// The entry's object.
     pub object: GitObjectId,
+}
+
+impl TreeEntry {
+    /// Whether this entry names a submodule commit in a separate repository.
+    pub fn is_gitlink(&self) -> bool {
+        self.mode == u32::from_str_radix(GITLINK_MODE, 8).expect("git's gitlink mode is octal")
+    }
 }
 
 /// How one path differs between a command's two capture trees.
@@ -529,21 +538,23 @@ fn read_ignored_listing(listing: &[u8]) -> IgnoredListing<'_> {
     read
 }
 
-// `diff-tree -r -z` raw output read as changes: each record `:<mode> <mode> <id> <id> <letter>`,
-// a NUL, the path and a NUL. Fails on anything else, so a record never reads as another change.
+/// One raw diff record. Only an index can contain an unmerged path.
+pub(crate) enum RawChange<'a> {
+    /// A change with the entries named by its two sides.
+    Tree(TreeChange),
+    /// The path whose entries must be read from the index's conflict stages.
+    Unmerged(&'a [u8]),
+}
+
+// A comparison of two trees has no unmerged entries.
 fn read_diff_tree_records(output: &[u8]) -> Result<Vec<TreeChange>, DiffTreeReadError> {
     let mut changes = Vec::new();
     let mut rest = output;
     while !rest.is_empty() {
-        let (header, after_header) =
-            split_at_nul(rest).ok_or(DiffTreeReadError::UnterminatedHeader)?;
-        let (path, after_path) =
-            split_at_nul(after_header).ok_or(DiffTreeReadError::MissingPath)?;
-        if path.is_empty() {
-            return Err(DiffTreeReadError::MissingPath);
-        }
-        changes.push(read_diff_tree_record(header, path)?);
-        rest = after_path;
+        let RawChange::Tree(change) = read_raw_change(&mut rest, None)? else {
+            return Err(DiffTreeReadError::UnreadLetter("U".to_owned()));
+        };
+        changes.push(change);
     }
     Ok(changes)
 }
@@ -554,22 +565,42 @@ fn split_at_nul(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..end], &bytes[end + 1..]))
 }
 
-// One record's change from its header and its path.
-fn read_diff_tree_record(header: &[u8], path: &[u8]) -> Result<TreeChange, DiffTreeReadError> {
+/// Reads one NUL-terminated raw change from `diff-tree` or cached `diff-index`, with renames
+/// disabled. Refuses partial records, inconsistent sides and ids of a different width from the
+/// supplied base commit. Unmerged paths retain their bytes for comparison with `ls-files`.
+pub(crate) fn read_raw_change<'a>(
+    rest: &mut &'a [u8],
+    base: Option<&GitObjectId>,
+) -> Result<RawChange<'a>, DiffTreeReadError> {
+    let (header, after_header) = split_at_nul(rest).ok_or(DiffTreeReadError::UnterminatedHeader)?;
+    let (path, after_path) = split_at_nul(after_header).ok_or(DiffTreeReadError::MissingPath)?;
+    if path.is_empty() {
+        return Err(DiffTreeReadError::MissingPath);
+    }
+    *rest = after_path;
     let fields: Vec<&[u8]> = header
         .strip_prefix(b":")
         .ok_or(DiffTreeReadError::MalformedHeader)?
-        .split(|&byte| byte == b' ')
+        .splitn(6, |&byte| byte == b' ')
         .collect();
     let [before_mode, after_mode, before_object, after_object, letter] = fields.as_slice() else {
         return Err(DiffTreeReadError::MalformedHeader);
     };
-    if before_object.len() != after_object.len() {
+    if before_object.len() != after_object.len()
+        || base.is_some_and(|id| id.as_str().len() != before_object.len())
+    {
         return Err(DiffTreeReadError::MixedObjectIdLengths);
     }
     let before = read_diff_tree_side(before_mode, before_object)?;
     let after = read_diff_tree_side(after_mode, after_object)?;
-    let path = path_from_program_output(path.to_vec()).map_err(DiffTreeReadError::PathText)?;
+    let relative = path_from_program_output(path.to_vec()).map_err(DiffTreeReadError::PathText)?;
+    if !is_checkout_path(&relative) {
+        return Err(DiffTreeReadError::OutsideCheckout);
+    }
+    if *letter == b"U" && after.is_none() {
+        return Ok(RawChange::Unmerged(path));
+    }
+    let path = relative;
     match (*letter, before, after) {
         (b"A", None, Some(after)) => Ok(TreeChange::Added { path, after }),
         (b"D", Some(before), None) => Ok(TreeChange::Deleted { path, before }),
@@ -583,30 +614,25 @@ fn read_diff_tree_record(header: &[u8], path: &[u8]) -> Result<TreeChange, DiffT
             before,
             after,
         }),
-        (b"A" | b"D" | b"M" | b"T", _, _) => Err(DiffTreeReadError::SidesDisagree {
+        (b"A" | b"D" | b"M" | b"T" | b"U", _, _) => Err(DiffTreeReadError::SidesDisagree {
             letter: String::from_utf8_lossy(letter).into_owned(),
         }),
         (unread, _, _) => Err(DiffTreeReadError::UnreadLetter(
             String::from_utf8_lossy(unread).into_owned(),
         )),
     }
+    .map(RawChange::Tree)
 }
 
 // One side of a record: `None` for the absent side (mode `000000` and the zero id), never an entry
 // on the zero id.
 fn read_diff_tree_side(mode: &[u8], object: &[u8]) -> Result<Option<TreeEntry>, DiffTreeReadError> {
-    if mode.len() != 6 || !mode.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
-        return Err(DiffTreeReadError::MalformedMode);
-    }
-    let mode = mode
-        .iter()
-        .fold(0, |value, digit| value * 8 + u32::from(digit - b'0'));
+    let mode = read_git_mode(mode).ok_or(DiffTreeReadError::MalformedMode)?;
     let object = std::str::from_utf8(object)
         .ok()
         .and_then(|text| GitObjectId::new(text.to_owned()))
         .ok_or(DiffTreeReadError::MalformedObjectId)?;
-    let is_zero_object = object.as_str().bytes().all(|digit| digit == b'0');
-    match (mode, is_zero_object) {
+    match (mode, is_zero_object(&object)) {
         (0, true) => Ok(None),
         (0, false) | (_, true) => Err(DiffTreeReadError::HalfSide),
         (_, false) => Ok(Some(TreeEntry { mode, object })),

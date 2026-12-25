@@ -24,7 +24,7 @@ use crate::git::worktree::copy_progress::{WorktreeCopiesUnderWay, WorktreeCopyRe
 use crate::git::worktree::folder_names::read_folder_names;
 use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name, leftover_name};
 use crate::git::worktree::naming::REMOVED_WORKTREES_FOLDER_NAME;
-use crate::git::worktree::path_holds::PathHolds;
+use crate::git::worktree::path_holds::{PathHold, PathHolds};
 
 /// Where a copy across volumes reports, and the names in use it holds while it runs.
 #[derive(Clone, Copy)]
@@ -42,6 +42,31 @@ pub(crate) enum FolderPlacement {
     Renamed,
     /// A copy across volumes; the original is still where it was.
     Copied,
+}
+
+/// A copy or original held under a name the sweep recognizes after an interruption.
+pub(super) struct HeldLeftover {
+    /// The temporary name, beside the final one.
+    pub(super) path: PathBuf,
+    _hold: PathHold,
+}
+
+impl HeldLeftover {
+    /// Reserves a new temporary name. Fails when the system gives no random bytes.
+    pub(super) fn new(names: &Arc<PathHolds>, folder: &Path) -> Result<Self, getrandom::Error> {
+        let path = leftover_name(folder, LeftoverKind::Copying)?;
+        let hold = names.hold(&path);
+        Ok(Self { path, _hold: hold })
+    }
+
+    async fn discard(self, failure: FolderCopyError) -> FolderMoveError {
+        let cleanup_failures = sidekicks_std::file::remove_tree_awaited(&self.path)
+            .await
+            .err()
+            .into_iter()
+            .collect();
+        CleanupFailures::new(failure, cleanup_failures, "copying the folder").into()
+    }
 }
 
 /// Why a copy across volumes failed; whatever it copied is removed.
@@ -203,33 +228,25 @@ pub(crate) async fn rename_or_copy_folder(
     to: &Path,
     copy: WorktreeCopy,
 ) -> Result<FolderPlacement, FolderMoveError> {
-    match rename_folder(from, to).await {
-        Ok(()) => return Ok(FolderPlacement::Renamed),
-        Err(failure) if is_held_file_error(&failure) => {
-            return Err(FolderMoveError::Held(failure));
-        }
-        Err(failure) if failure.kind() == io::ErrorKind::CrossesDevices => {}
-        Err(failure) => return Err(FolderMoveError::Rename(failure)),
+    if did_rename(rename_folder(from, to).await)? {
+        return Ok(FolderPlacement::Renamed);
     }
-    let copy_folder =
-        leftover_name(to, LeftoverKind::Copying).map_err(FolderMoveError::LeftoverName)?;
-    let _copy_name = tools.names_in_use.hold(&copy_folder);
-    let copied = copy_whole(tools.copies, from, &copy_folder, copy).await;
-    let placed = match copied {
-        Ok(()) => rename_folder(&copy_folder, to)
-            .await
-            .map_err(FolderCopyError::Place),
-        Err(failure) => Err(failure),
-    };
-    if let Err(failure) = placed {
-        let cleanup_failures = sidekicks_std::file::remove_tree_awaited(&copy_folder)
-            .await
-            .err()
-            .into_iter()
-            .collect();
-        return Err(CleanupFailures::new(failure, cleanup_failures, "copying the folder").into());
+    let staged = prepare_copy(tools, from, to, copy).await?;
+    if let Err(error) = rename_folder(&staged.path, to).await {
+        return Err(staged.discard(FolderCopyError::Place(error)).await);
     }
     Ok(FolderPlacement::Copied)
+}
+
+/// Reads a folder rename result. Only a volume boundary calls for a copy. A held folder
+/// and every other refusal keep their error.
+pub(super) fn did_rename(result: io::Result<()>) -> Result<bool, FolderMoveError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if is_held_file_error(&error) => Err(FolderMoveError::Held(error)),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Ok(false),
+        Err(error) => Err(FolderMoveError::Rename(error)),
+    }
 }
 
 /// Removes `folder` after renaming it to a copy's leftover name beside it, so a removal cut short
@@ -239,13 +256,11 @@ pub(crate) async fn remove_folder_as_leftover(
     names_in_use: &Arc<PathHolds>,
     folder: &Path,
 ) -> Result<(), LeftoverRemovalError> {
-    let leftover =
-        leftover_name(folder, LeftoverKind::Copying).map_err(LeftoverRemovalError::Name)?;
-    let _leftover_name = names_in_use.hold(&leftover);
-    rename_folder(folder, &leftover)
+    let leftover = HeldLeftover::new(names_in_use, folder).map_err(LeftoverRemovalError::Name)?;
+    rename_folder(folder, &leftover.path)
         .await
         .map_err(LeftoverRemovalError::Rename)?;
-    sidekicks_std::file::remove_tree_awaited(&leftover)
+    sidekicks_std::file::remove_tree_awaited(&leftover.path)
         .await
         .map_err(LeftoverRemovalError::Remove)
 }
@@ -288,20 +303,24 @@ async fn list_leftover_copies_in(
         .collect())
 }
 
-// Copies `from` whole into `copy_folder` on a blocking thread, reporting its progress as `copy`
-// when the source's size could be read.
-async fn copy_whole(
-    copies: &WorktreeCopiesUnderWay,
+/// Copies `from` beside `to` without publishing it, reporting progress as `copy`. Removes a
+/// failed copy and reports both failures. The caller places or discards the complete copy.
+pub(super) async fn prepare_copy(
+    tools: FolderMoveTools<'_>,
     from: &Path,
-    copy_folder: &Path,
+    to: &Path,
     copy: WorktreeCopy,
-) -> Result<(), FolderCopyError> {
+) -> Result<HeldLeftover, FolderMoveError> {
+    let staged =
+        HeldLeftover::new(tools.names_in_use, to).map_err(FolderMoveError::LeftoverName)?;
     let in_flight: Arc<Mutex<Option<PathBuf>>> = Arc::default();
-    let report = begin_report(copies, from, copy, Arc::clone(&in_flight)).await;
+    let report = begin_report(tools.copies, from, copy, Arc::clone(&in_flight)).await;
     let follower = CopyProgress { report, in_flight };
-    let (from, copy_folder) = (from.to_path_buf(), copy_folder.to_path_buf());
-    // The follower, and with it the report, ends with the task, on every path.
-    tokio::task::spawn_blocking(move || {
+    let (from, copy_folder) = (from.to_path_buf(), staged.path.clone());
+    // After cancellation the worker still owns its report and a hold until it stops writing.
+    let writing = tools.names_in_use.hold(&copy_folder);
+    let copied = tokio::task::spawn_blocking(move || {
+        let _writing = writing;
         copy_tree(
             &from,
             &copy_folder,
@@ -310,8 +329,12 @@ async fn copy_whole(
         )
     })
     .await
-    .map_err(FolderCopyError::Interrupted)?
-    .map_err(FolderCopyError::Copy)
+    .map_err(FolderCopyError::Interrupted)
+    .and_then(|result| result.map_err(FolderCopyError::Copy));
+    match copied {
+        Ok(()) => Ok(staged),
+        Err(error) => Err(staged.discard(error).await),
+    }
 }
 
 // Lists the copy with its total from one walk of the source; a walk that fails leaves the copy

@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_workspace::git::GITLINK_MODE;
 use sidekicks_workspace::git::turn_snapshot::command_capture::{TreeChange, TreeEntry};
 
 use crate::checkpoints::schema::NotKeptReason;
@@ -24,12 +23,6 @@ const EXECUTABLE_FILE_MODE: u32 = 0o100_755;
 
 /// The git mode of a symbolic link.
 const SYMBOLIC_LINK_MODE: u32 = 0o120_000;
-
-/// The git mode of a gitlink, read from the text git writes for it.
-const GITLINK: u32 = match u32::from_str_radix(GITLINK_MODE, 8) {
-    Ok(mode) => mode,
-    Err(_) => panic!("git's gitlink mode is octal"),
-};
 
 /// What one window's close knows: the shadows its before-capture stood on, each compared with the
 /// file at the after-capture, the paths the two trees differ at, and what the after-capture left
@@ -249,11 +242,11 @@ fn before_image(before: &TreeEntry) -> PlannedContent {
 // Whether a gitlink stands on either side of the change.
 fn is_gitlink_change(change: &TreeChange) -> bool {
     match change {
-        TreeChange::Added { after, .. } => after.mode == GITLINK,
-        TreeChange::Deleted { before, .. } => before.mode == GITLINK,
+        TreeChange::Added { after, .. } => after.is_gitlink(),
+        TreeChange::Deleted { before, .. } => before.is_gitlink(),
         TreeChange::Modified { before, after, .. }
         | TreeChange::TypeChanged { before, after, .. } => {
-            before.mode == GITLINK || after.mode == GITLINK
+            before.is_gitlink() || after.is_gitlink()
         }
     }
 }

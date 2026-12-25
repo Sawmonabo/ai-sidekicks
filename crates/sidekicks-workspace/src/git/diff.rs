@@ -12,6 +12,7 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
 use sidekicks_contracts::wire::text::TextError;
 
+use super::index_objects::is_zero_object;
 use super::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
 
 pub mod branch;
@@ -194,7 +195,7 @@ async fn checkout_head(
 
 fn blob(text: &str) -> Result<Option<GitObjectId>, DiffError> {
     let id = GitObjectId::new(text.to_owned()).ok_or(DiffError::Incomplete)?;
-    Ok((!text.bytes().all(|byte| byte == b'0')).then_some(id))
+    Ok((!is_zero_object(&id)).then_some(id))
 }
 
 fn field<'a>(remaining: &mut &'a [u8]) -> Result<&'a str, DiffError> {

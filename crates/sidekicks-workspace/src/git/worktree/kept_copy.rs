@@ -8,46 +8,49 @@
 //! nothing here unlocks a record or prunes the repository's records.
 //!
 //! A move aside writes the kept copy's row first, so a crash leaves nothing the row does not list.
-//! Beside that write it reads git's record of the tree, HEAD and `ORIG_HEAD`, the index's objects
-//! HEAD's tree lacks and where the repository keeps its LFS objects and its refs; then it copies
-//! the record (its location files and git's file-watch socket and cookies left out), packs the
-//! objects and keeps the LFS objects and the payload refs; then it pins the commits the copied
-//! record's state names and reads its branch. Every step of a stage settles before a failure cleans
-//! up, and the row goes only once that cleanup succeeded, so one that fails leaves the row for the
-//! repair. The row is then filled in with what the copy records, and the folder moves by one
+//! Beside that write it reads git's record of the tree, HEAD, `ORIG_HEAD` and the store settings.
+//! It copies the record and the payload refs, then compares the copied index with the commit
+//! it pins. The resulting objects go into the pack and the LFS store. Each stage settles before
+//! cleanup, and a failed cleanup leaves the row for repair. Once the row records the copy, the
+//! live index must still match under Git's lock. The folder then moves by one
 //! rename, or across volumes by a copy that keeps both when the original cannot be removed
 //! completely. The caller removes git's record, and the payload refs with it, once the move is
 //! recorded.
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use ignore::WalkBuilder;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
+use sidekicks_platforms::{RegularFileOpen, open_regular_file, rename_replacing};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyPolicy, copy_tree};
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use tokio::task::JoinError;
 
 use crate::git::process::{GitError, GitRunner};
+use crate::git::turn_snapshot::capture_steps::{INDEX_LOCK_SUFFIX, IndexLock, joined};
 use crate::git::worktree::kept_copy::folder_move::{
-    FileSizeWalkError, FolderMoveError, FolderMoveTools, HardLinkCount, move_folder, rename_folder,
-    rename_or_copy_folder, sum_file_sizes,
+    FileSizeWalkError, FolderMoveError, FolderMoveTools, HardLinkCount, HeldLeftover, did_rename,
+    prepare_copy, rename_folder, rename_or_copy_folder, sum_file_sizes,
 };
 use crate::git::worktree::kept_copy::pins::{delete_pins, write_pins};
 use crate::git::worktree::kept_copy::saved_state::{
-    RepositoryStoreSettings, SavedStateError, keep_lfs_objects, keep_ref_store,
-    list_index_objects_missing_from_head, pack_objects, read_head_refs, read_kept_branch,
-    read_kept_head_commit, read_state_pins, read_tree_head_commit,
+    HEAD_REFS, HeadRefs, RepositoryStoreSettings, SavedStateError, keep_lfs_objects,
+    keep_ref_store, list_index_objects_missing_from_head, pack_objects, read_head_refs,
+    read_kept_branch, read_kept_head_commit, read_state_pins, read_tree_head_commit,
 };
 use crate::git::worktree::reads::{
     LinkedTreeRecordError, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
     common_folder_of_record, read_linked_tree_record,
 };
+use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 
 pub mod folder_move;
 pub(crate) mod held_work;
@@ -180,6 +183,15 @@ pub(crate) enum KeepStepError {
     /// git's record of the tree could not be copied.
     #[error("git's record of the worktree could not be copied")]
     RecordCopy(#[source] TreeCopyError),
+    /// A Git writer held a temporary lock while the record was being copied.
+    #[error("git's worktree record is locked for writing")]
+    RecordLocked,
+    /// A record contained a link or a special file.
+    #[error("git's worktree record contains a link or a special file")]
+    InvalidRecord,
+    /// Reading the copied record or its refs failed.
+    #[error("git's copied worktree record could not be checked")]
+    RecordWalk(#[source] ignore::Error),
     /// The blocking task that copied the record ended before it finished.
     #[error("the copy of git's record ended before it finished")]
     Interrupted(#[source] JoinError),
@@ -194,6 +206,15 @@ pub(crate) enum KeepFailure {
     /// The kept copy's state could not be recorded on its row.
     #[error("the kept copy's state could not be recorded")]
     RecordState(#[source] RowWriteError),
+    /// The worktree's index changed or could not be locked and checked before moving.
+    #[error("the worktree's staging area could not be kept")]
+    Index(#[source] io::Error),
+    /// The live refs no longer match the copied state or could not be read.
+    #[error(transparent)]
+    Refs(#[from] SavedStateError),
+    /// Only the repair can tell where the tree stands after a worker stopped mid-move.
+    #[error("the worktree move ended before it reported its outcome")]
+    Interrupted(#[source] JoinError),
     /// The tree did not move; [`FolderMoveError::Held`] is a program holding a file in it open.
     #[error(transparent)]
     Move(#[from] FolderMoveError),
@@ -202,6 +223,9 @@ pub(crate) enum KeepFailure {
 /// Why cleaning up after a failed move aside failed; the row stays for the repair.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum KeptCopyCleanupError {
+    /// The tree stayed in place but the index lock could not be released.
+    #[error("git's index lock could not be released")]
+    IndexLock(#[source] io::Error),
     /// The kept copy could not be deleted.
     #[error(transparent)]
     Delete(#[from] KeptCopyDeleteError),
@@ -281,42 +305,41 @@ pub(crate) async fn move_worktree_aside(
         &mut known_common_folder,
     )
     .await;
+    let mut cleanup_failures = Vec::new();
     let failure = match kept {
         Err(failures) => KeepFailure::Steps(failures),
         Ok(kept) => {
             if let Err(failure) = row_writes.record_state(&kept.state).await {
                 KeepFailure::RecordState(failure)
-            } else {
-                let kept_tree = aside.kept_folder.join(KEPT_TREE_ENTRY);
-                match move_folder(
-                    tools.folder_moves,
-                    aside.tree_folder,
-                    &kept_tree,
-                    aside.copy.clone(),
-                )
-                .await
-                {
-                    Ok(()) => {
-                        return Ok(MovedAsideWorktree {
-                            state: kept.state,
-                            ref_store_folder: kept.ref_store_folder,
-                            tree_folder: aside.tree_folder.to_path_buf(),
-                            kept_folder: aside.kept_folder.to_path_buf(),
-                            common_folder: kept.common_folder,
-                            removed_worktree_id: *aside.removed_worktree_id,
-                            copy: aside.copy.clone(),
-                        });
-                    }
-                    // Both copies stand, so nothing of either is deleted.
-                    Err(FolderMoveError::Incomplete(source)) => {
-                        return Err(MoveAsideError::Incomplete(source));
-                    }
-                    Err(failure) => KeepFailure::Move(failure),
+            } else if let Err(failure) =
+                move_with_kept_index(tools, aside, &kept, &mut cleanup_failures).await
+            {
+                // Both copies stand, so nothing of either is deleted.
+                if let KeepFailure::Move(FolderMoveError::Incomplete(source)) = failure {
+                    return Err(MoveAsideError::Incomplete(source));
                 }
+                failure
+            } else {
+                return Ok(MovedAsideWorktree {
+                    state: kept.state,
+                    ref_store_folder: kept.ref_store_folder,
+                    tree_folder: aside.tree_folder.to_path_buf(),
+                    kept_folder: aside.kept_folder.to_path_buf(),
+                    common_folder: kept.common_folder,
+                    removed_worktree_id: *aside.removed_worktree_id,
+                    copy: aside.copy.clone(),
+                });
             }
         }
     };
-    let mut cleanup_failures = Vec::new();
+    // A worker that ended without an answer may already have moved the only copy.
+    if let KeepFailure::Interrupted(_) = failure {
+        return Err(MoveAsideError::Failed(Box::new(CleanupFailures::new(
+            failure,
+            cleanup_failures,
+            "moving the worktree aside",
+        ))));
+    }
     match delete_kept_copy(
         tools.git,
         tools.place,
@@ -329,7 +352,7 @@ pub(crate) async fn move_worktree_aside(
         Err(failure) => cleanup_failures.push(KeptCopyCleanupError::Delete(failure)),
         // Only once nothing it lists is left: a row kept after a failed cleanup lets the repair
         // delete what is left.
-        Ok(()) if is_pending_written => {
+        Ok(()) if is_pending_written && cleanup_failures.is_empty() => {
             if let Err(failure) = row_writes.forget_pending().await {
                 cleanup_failures.push(KeptCopyCleanupError::ForgetPending(failure));
             }
@@ -341,6 +364,156 @@ pub(crate) async fn move_worktree_aside(
         cleanup_failures,
         "moving the worktree aside",
     ))))
+}
+
+enum MoveStep {
+    Moved,
+    CrossesVolumes,
+    RemoveOriginal(HeldLeftover),
+}
+
+// Never hold Git's lock over a recursive copy or removal. A copy remains under its temporary
+// name until a second comparison under a fresh lock authorizes both renames.
+async fn move_with_kept_index(
+    tools: KeptCopyTools<'_>,
+    aside: WorktreeAside<'_>,
+    saved: &KeptSavedState,
+    cleanup_failures: &mut Vec<KeptCopyCleanupError>,
+) -> Result<(), KeepFailure> {
+    let mut staged = None;
+    loop {
+        match place_under_lock(tools, aside, saved, staged, cleanup_failures).await? {
+            MoveStep::Moved => return Ok(()),
+            MoveStep::CrossesVolumes => {
+                staged = Some(
+                    prepare_copy(
+                        tools.folder_moves,
+                        aside.tree_folder,
+                        &aside.kept_folder.join(KEPT_TREE_ENTRY),
+                        aside.copy.clone(),
+                    )
+                    .await?,
+                );
+            }
+            MoveStep::RemoveOriginal(original) => {
+                // The live name is free. The sweep finishes a removal cut short here.
+                if let Err(error) = sidekicks_std::file::remove_tree_awaited(&original.path).await {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the original worktree awaits removal under its temporary name"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+// The worker owns the lock through the rename, even if the caller disconnects after queuing it.
+// A split index names its shared base by content id, so the primary index bytes identify both.
+async fn place_under_lock(
+    tools: KeptCopyTools<'_>,
+    aside: WorktreeAside<'_>,
+    saved: &KeptSavedState,
+    staged: Option<HeldLeftover>,
+    cleanup_failures: &mut Vec<KeptCopyCleanupError>,
+) -> Result<MoveStep, KeepFailure> {
+    let live = saved.state.record_folder.clone();
+    let kept = aside.kept_folder.join(KEPT_RECORD_ENTRY);
+    let from = aside.tree_folder.to_path_buf();
+    let to = aside.kept_folder.join(KEPT_TREE_ENTRY);
+    let pending = staged
+        .map(|copy| {
+            HeldLeftover::new(tools.folder_moves.names_in_use, &from)
+                .map(|original| (copy, original))
+        })
+        .transpose()
+        .map_err(FolderMoveError::LeftoverName)?;
+    let index = live.join(INDEX_FILE_NAME);
+    let lock = joined(tokio::task::spawn_blocking(move || IndexLock::take(&index)).await)
+        .map_err(KeepFailure::Index)?;
+    // A branch tip can move without an index write. Git also resolves packed refs and
+    // reftables, where the copied HEAD file alone does not name the branch or its commit.
+    let refs = read_head_refs(tools.git, tools.place, &from).await.and_then(|head| {
+        if head == saved.head {
+            Ok(())
+        } else {
+            Err(SavedStateError::Unexpected(
+                "the worktree's HEAD, branch or previous commit changed while it was being kept",
+            ))
+        }
+    });
+    let (moved, released) = tokio::task::spawn_blocking(move || {
+        let moved = (|| -> Result<MoveStep, KeepFailure> {
+            refs?;
+            for name in std::iter::once(INDEX_FILE_NAME).chain(HEAD_REFS) {
+                if !same_record_file(&live, &kept, Path::new(name)).map_err(KeepFailure::Index)? {
+                    return Err(KeepFailure::Index(io::Error::other(
+                        "git's worktree record changed",
+                    )));
+                }
+            }
+            lock.require_owned().map_err(KeepFailure::Index)?;
+            if let Some((copy, original)) = pending {
+                rename_replacing(&copy.path, &to).map_err(FolderMoveError::Rename)?;
+                rename_replacing(&from, &original.path).map_err(FolderMoveError::Incomplete)?;
+                Ok(MoveStep::RemoveOriginal(original))
+            } else if did_rename(rename_replacing(&from, &to))? {
+                Ok(MoveStep::Moved)
+            } else {
+                Ok(MoveStep::CrossesVolumes)
+            }
+        })();
+        (moved, lock.release())
+    })
+    .await
+    .map_err(KeepFailure::Interrupted)?;
+    if let Err(error) = released {
+        match &moved {
+            Ok(MoveStep::CrossesVolumes) => {
+                cleanup_failures.push(KeptCopyCleanupError::IndexLock(error));
+                return Err(KeepFailure::Index(io::Error::other(
+                    "git's index lock could not be released before copying the worktree",
+                )));
+            }
+            Ok(_) | Err(KeepFailure::Move(FolderMoveError::Incomplete(_))) => {
+                // The tree moved or was copied whole. Never discard that copy.
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "git's index lock could not be released after keeping a worktree"
+                );
+            }
+            Err(_) => cleanup_failures.push(KeptCopyCleanupError::IndexLock(error)),
+        }
+    }
+    moved
+}
+
+// Compare bytes with bounded memory. Timestamps and file sizes can match across different edits.
+fn same_record_file(live: &Path, kept: &Path, name: &Path) -> io::Result<bool> {
+    let (mut left, mut right) = match (
+        open_regular_file(live, name)?,
+        open_regular_file(kept, name)?,
+    ) {
+        (RegularFileOpen::Gone, RegularFileOpen::Gone) => return Ok(true),
+        (RegularFileOpen::Opened(left), RegularFileOpen::Opened(right)) => {
+            (BufReader::new(left), BufReader::new(right))
+        }
+        _ => return Ok(false),
+    };
+    loop {
+        let a = left.fill_buf()?;
+        let b = right.fill_buf()?;
+        let count = a.len().min(b.len());
+        if count == 0 {
+            return Ok(a.is_empty() && b.is_empty());
+        }
+        if a[..count] != b[..count] {
+            return Ok(false);
+        }
+        left.consume(count);
+        right.consume(count);
+    }
 }
 
 impl MovedAsideWorktree {
@@ -428,13 +601,14 @@ pub(crate) async fn measure_kept_copy(kept_folder: &Path) -> Result<u64, FileSiz
 // What the saved-state steps kept, for the row and the move.
 struct KeptSavedState {
     state: KeptWorktreeState,
+    // The live HEAD may be detached while the row names the branch being rebased.
+    head: HeadRefs,
     ref_store_folder: Option<PathBuf>,
     common_folder: PathBuf,
 }
 
-// The settled steps of a move aside, in three stages, each waiting only for the reads before it;
-// every step of a stage settles before a failure is answered. Sets `is_pending_written` once the
-// row is written and `known_common_folder` once git's record is read, for the cleanup.
+// Each stage settles before a failure is answered. Sets `is_pending_written` once the row is
+// written and `known_common_folder` once Git's record is read, for the cleanup.
 async fn keep_saved_state(
     tools: KeptCopyTools<'_>,
     aside: WorktreeAside<'_>,
@@ -471,36 +645,23 @@ async fn keep_saved_state(
             .await
             .map_err(KeepStepError::State)
     };
-    let missing_read = async {
-        list_index_objects_missing_from_head(git, place, tree_folder)
-            .await
-            .map_err(KeepStepError::State)
-    };
     let settings_read = async {
         RepositoryStoreSettings::read(git, place, tree_folder)
             .await
             .map_err(KeepStepError::State)
     };
-    let (record_folder, head, missing_from_head, settings) = match tokio::join!(
-        kept_folder_made,
-        record_read,
-        head_read,
-        missing_read,
-        settings_read
-    ) {
-        (Ok(()), Ok(record), Ok(head), Ok(missing), Ok(settings)) => {
-            (record, head, missing, settings)
-        }
-        (made, record, head, missing, settings) => {
-            return Err(failures_of([
-                made.err(),
-                record.err(),
-                head.err(),
-                missing.err(),
-                settings.err(),
-            ]));
-        }
-    };
+    let (record_folder, head, settings) =
+        match tokio::join!(kept_folder_made, record_read, head_read, settings_read) {
+            (Ok(()), Ok(record), Ok(head), Ok(settings)) => (record, head, settings),
+            (made, record, head, settings) => {
+                return Err(failures_of([
+                    made.err(),
+                    record.err(),
+                    head.err(),
+                    settings.err(),
+                ]));
+            }
+        };
     let common_folder = common_folder_of_record(&record_folder)
         .expect("a linked tree's record sits two folders below its common folder")
         .to_path_buf();
@@ -521,6 +682,58 @@ async fn keep_saved_state(
         copy_record(&record_folder, &kept_record).await?;
         Ok::<_, KeepStepError>(before)
     };
+    let ref_store_kept = async {
+        match settings.ref_store_payload(&common_folder) {
+            Some(payload) => keep_ref_store(&payload, &record_folder, kept_folder)
+                .await
+                .map_err(KeepStepError::State),
+            None => Ok::<_, KeepStepError>(None),
+        }
+    };
+    let (head_before_copy, ref_store_folder) = settle_all(
+        tokio::join!(record_copied, ref_store_kept),
+        KEEPING_THE_WORKTREE,
+    )?;
+    let copied = kept_folder.to_path_buf();
+    tokio::task::spawn_blocking(move || check_record_copy(&copied))
+        .await
+        .map_err(|failure| SettleFailures::One(KeepStepError::Interrupted(failure)))?
+        .map_err(SettleFailures::One)?;
+
+    // HEAD and the state files are read from the copy, so the pins and the row match what is kept.
+    let head_commit =
+        read_kept_head_commit(git, place, tree_folder, &kept_record, &head_before_copy)
+            .await
+            .map_err(|failure| SettleFailures::One(KeepStepError::State(failure)))?;
+    let pins_written = async {
+        let pins = read_state_pins(&kept_record, head_commit.clone(), head.orig_head.clone())
+            .await
+            .map_err(KeepStepError::State)?;
+        write_pins(git, place, &common_folder, removed_worktree_id, &pins)
+            .await
+            .map_err(KeepStepError::Pins)
+    };
+    let branch_read = async {
+        read_kept_branch(&kept_record, head.branch.clone())
+            .await
+            .map_err(KeepStepError::State)
+    };
+    let missing_read = async {
+        list_index_objects_missing_from_head(
+            git,
+            place,
+            tree_folder,
+            &common_folder,
+            &kept_record,
+            &head_commit,
+        )
+        .await
+        .map_err(KeepStepError::State)
+    };
+    let ((), branch, missing_from_head) = settle_all(
+        tokio::join!(pins_written, branch_read, missing_read),
+        KEEPING_THE_WORKTREE,
+    )?;
     let objects_packed = async {
         let objects_folder = kept_folder.join(KEPT_OBJECTS_ENTRY);
         pack_objects(git, place, tree_folder, &objects_folder, &missing_from_head)
@@ -540,56 +753,15 @@ async fn keep_saved_state(
         .await
         .map_err(KeepStepError::State)
     };
-    let ref_store_kept = async {
-        match settings.ref_store_payload(&common_folder) {
-            Some(payload) => keep_ref_store(&payload, &record_folder, kept_folder)
-                .await
-                .map_err(KeepStepError::State),
-            None => Ok::<_, KeepStepError>(None),
-        }
-    };
-    let (head_before_copy, ref_store_folder) = match tokio::join!(
-        record_copied,
-        objects_packed,
-        lfs_objects_kept,
-        ref_store_kept
-    ) {
-        (Ok(head_before_copy), Ok(()), Ok(()), Ok(ref_store_folder)) => {
-            (head_before_copy, ref_store_folder)
-        }
-        (copied, packed, lfs, ref_store) => {
-            return Err(failures_of([
-                copied.err(),
-                packed.err(),
-                lfs.err(),
-                ref_store.err(),
-            ]));
-        }
-    };
-
-    // HEAD and the state files are read from the copy, so the pins and the row match what is kept.
-    let head_commit =
-        read_kept_head_commit(git, place, tree_folder, &kept_record, &head_before_copy)
-            .await
-            .map_err(|failure| failures_of([Some(KeepStepError::State(failure))]))?;
-    let pins_written = async {
-        let pins = read_state_pins(&kept_record, head_commit.clone(), head.orig_head.clone())
-            .await
-            .map_err(KeepStepError::State)?;
-        write_pins(git, place, &common_folder, removed_worktree_id, &pins)
-            .await
-            .map_err(KeepStepError::Pins)
-    };
-    let branch_read = async {
-        read_kept_branch(&kept_record, head.branch.clone())
-            .await
-            .map_err(KeepStepError::State)
-    };
-    let branch = match tokio::join!(pins_written, branch_read) {
-        (Ok(()), Ok(branch)) => branch,
-        (pinned, branch) => return Err(failures_of([pinned.err(), branch.err()])),
-    };
+    settle_all(
+        tokio::join!(objects_packed, lfs_objects_kept),
+        KEEPING_THE_WORKTREE,
+    )?;
     Ok(KeptSavedState {
+        head: HeadRefs {
+            commit: head_commit.clone(),
+            ..head
+        },
         state: KeptWorktreeState {
             head_commit,
             branch,
@@ -615,27 +787,61 @@ fn failures_of<const STEPS: usize>(
 async fn copy_record(record_folder: &Path, kept_record: &Path) -> Result<(), KeepStepError> {
     let (record_folder, kept_record) = (record_folder.to_path_buf(), kept_record.to_path_buf());
     tokio::task::spawn_blocking(move || {
+        if !fs::symlink_metadata(&record_folder)
+            .map_err(KeepStepError::RecordListing)?
+            .is_dir()
+        {
+            return Err(KeepStepError::InvalidRecord);
+        }
         fs::create_dir(&kept_record).map_err(KeepStepError::RecordListing)?;
         for entry in fs::read_dir(&record_folder).map_err(KeepStepError::RecordListing)? {
-            let name = entry.map_err(KeepStepError::RecordListing)?.file_name();
+            let entry = entry.map_err(KeepStepError::RecordListing)?;
+            let name = entry.file_name();
+            if is_writer_lock(&name) {
+                return Err(KeepStepError::RecordLocked);
+            }
             if RECORD_ENTRIES_LEFT_OUT
                 .iter()
-                .any(|left_out| name == *left_out)
+                .any(|left_out| name.eq_ignore_ascii_case(OsStr::new(left_out)))
             {
                 continue;
             }
-            copy_tree(
-                &record_folder.join(&name),
-                &kept_record.join(&name),
-                TreeCopyPolicy::IntoEmpty,
-                None,
-            )
-            .map_err(KeepStepError::RecordCopy)?;
+            let copy = kept_record.join(&name);
+            copy_tree(&entry.path(), &copy, TreeCopyPolicy::IntoEmpty, None)
+                .map_err(KeepStepError::RecordCopy)?;
         }
         Ok(())
     })
     .await
     .map_err(KeepStepError::Interrupted)?
+}
+
+// At this point only the copied record and optional refs payload are present. Reject writer
+// locks at any depth, including in a reftable. Git's persistent `locked` flag is kept.
+fn check_record_copy(kept_folder: &Path) -> Result<(), KeepStepError> {
+    let entries = WalkBuilder::new(kept_folder)
+        .standard_filters(false)
+        .follow_links(false)
+        .build();
+    for entry in entries {
+        let entry = entry.map_err(KeepStepError::RecordWalk)?;
+        if !entry
+            .file_type()
+            .is_some_and(|kind| kind.is_dir() || kind.is_file())
+        {
+            return Err(KeepStepError::InvalidRecord);
+        }
+        if is_writer_lock(entry.file_name()) {
+            return Err(KeepStepError::RecordLocked);
+        }
+    }
+    Ok(())
+}
+
+fn is_writer_lock(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    let suffix = INDEX_LOCK_SUFFIX.as_bytes();
+    bytes[bytes.len().saturating_sub(suffix.len())..].eq_ignore_ascii_case(suffix)
 }
 
 #[cfg(test)]

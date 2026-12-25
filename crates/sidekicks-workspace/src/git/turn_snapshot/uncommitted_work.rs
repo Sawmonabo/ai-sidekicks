@@ -24,18 +24,19 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
-use sidekicks_platforms::{NULL_DEVICE_PATH, create_private_folder, os_text_bytes};
+use sidekicks_platforms::{
+    NULL_DEVICE_PATH, create_private_folder, os_text_bytes, remove_regular_file,
+};
 use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::random_hex::random_hex;
 
-use crate::git::GITLINK_MODE;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, index_lock_path, joined, require_object_id,
 };
-use crate::git::turn_snapshot::command_capture::{TreeChange, TreeEntry, read_tree_changes};
+use crate::git::turn_snapshot::command_capture::{TreeChange, read_tree_changes};
 use crate::git::turn_snapshot::refs::{
     SnapshotPosition, USE_REPLACE_REFS_PIN, build_run_snapshot_ref_prefix, parse_snapshot_ref,
 };
@@ -135,20 +136,26 @@ pub(crate) async fn put_back_uncommitted_work(
             | TreeChange::Modified { path, .. }
             | TreeChange::TypeChanged { path, .. }
                 if is_kept(kept, path) => {}
-            TreeChange::Deleted { path, before } if !is_gitlink(before) => {
-                let file = tree.join(path);
-                match tokio::fs::remove_file(&file).await {
+            TreeChange::Deleted { path, before } if !before.is_gitlink() => {
+                let root = tree.to_path_buf();
+                let relative = path.clone();
+                let removal =
+                    tokio::task::spawn_blocking(move || remove_regular_file(&root, &relative));
+                match joined(removal.await) {
                     Ok(()) => {}
                     Err(failure) if failure.kind() == io::ErrorKind::NotFound => {}
                     Err(source) => {
-                        return Err(UncommittedWorkError::Removal { path: file, source });
+                        return Err(UncommittedWorkError::Removal {
+                            path: tree.join(path),
+                            source,
+                        });
                     }
                 }
             }
             TreeChange::Added { path, after }
             | TreeChange::Modified { path, after, .. }
             | TreeChange::TypeChanged { path, after, .. }
-                if !is_gitlink(after) =>
+                if !after.is_gitlink() =>
             {
                 written.push(path.as_path());
             }
@@ -198,7 +205,11 @@ async fn find_newest_capture_on(
             "--format=%(refname) %(objectname) %(parent)",
         ];
         arguments.extend(prefixes.iter().map(String::as_str));
-        let listing = in_git_folder(capture_folder.folder(), &[], &arguments);
+        let listing = in_git_folder(
+            capture_folder.folder(),
+            &[&USE_REPLACE_REFS_PIN],
+            &arguments,
+        );
         let output = git.run(place, GitCall::read(listing)).await?;
         let found = String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -297,8 +308,7 @@ async fn stage_and_check_out(
     scratch_index: &Path,
     listing: Vec<u8>,
 ) -> Result<(), UncommittedWorkError> {
-    let [pin_flag, pin_setting] = USE_REPLACE_REFS_PIN;
-    let read_tree = [pin_flag, pin_setting, "read-tree", capture.as_str()];
+    let read_tree = ["read-tree", capture.as_str()];
     git.run(
         place,
         on_scratch_index(tree, capture_folder, scratch_index, &read_tree),
@@ -323,15 +333,19 @@ async fn stage_and_check_out(
 }
 
 // A git call of `arguments` in the tree at `tree` on the scratch index `scratch_index`, the index
-// guards set and the capture folder's objects attached.
+// guards set and the capture folder's objects attached. Both the tree and the blobs must
+// resolve to the objects the capture recorded.
 fn on_scratch_index(
     tree: &Path,
     capture_folder: &CaptureFolder,
     scratch_index: &Path,
     arguments: &[&str],
 ) -> GitCall {
-    let mut arguments_with_guards: Vec<OsString> =
-        INDEX_COPY_GUARDS.iter().map(OsString::from).collect();
+    let mut arguments_with_guards: Vec<OsString> = INDEX_COPY_GUARDS
+        .iter()
+        .chain(&USE_REPLACE_REFS_PIN)
+        .map(OsString::from)
+        .collect();
     arguments_with_guards.extend(in_folder(tree, arguments));
     let mut call =
         GitCall::read(arguments_with_guards).with_environment("GIT_INDEX_FILE", scratch_index);
@@ -349,8 +363,4 @@ fn is_kept(kept: &BTreeSet<PathBuf>, path: &Path) -> bool {
             .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
             .next()
             .is_some_and(|after| after.starts_with(path))
-}
-
-fn is_gitlink(entry: &TreeEntry) -> bool {
-    format!("{:o}", entry.mode) == GITLINK_MODE
 }

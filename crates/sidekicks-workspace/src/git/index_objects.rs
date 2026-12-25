@@ -3,11 +3,16 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 
 use memchr::memchr;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_platforms::{
+    RegularFileOpen, create_new_file, open_regular_file, remove_regular_file,
+};
+use sidekicks_std::missing_entry::MissingEntry as _;
 
 use crate::git::GITLINK_MODE;
 use crate::git::cat_file::{
@@ -48,25 +53,77 @@ pub(crate) struct StageEntry<'entry> {
     pub(crate) mode: &'entry str,
     /// The object the entry names.
     pub(crate) object: GitObjectId,
+    /// Zero for a merged entry, one through three for the stages of a conflict.
+    pub(crate) stage: u8,
     /// The path, bytes as printed.
     pub(crate) path: &'entry [u8],
 }
 
+/// Copies a regular index under the caller's exclusive scratch name. Never follows a link at
+/// either file. Blocks and fails with `NotFound` for a missing index, `InvalidData` for a link
+/// or a special file, or the copy's error. The caller owns cleanup of an interrupted seed.
+pub(crate) fn copy_index_file(live: &Path, scratch: &Path) -> io::Result<()> {
+    let parent = live.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = live.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut reader = match open_regular_file(parent, Path::new(name))? {
+        RegularFileOpen::Opened(file) => file,
+        RegularFileOpen::Gone => return Err(io::ErrorKind::NotFound.into()),
+        RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "git's index is not a regular file",
+            ));
+        }
+    };
+    let folder = scratch.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = scratch.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    // A kept seed loses its HEAD marker before replacement. Use only the name known to the
+    // next seed or the scratch sweep, even if the process stops partway through the copy.
+    remove_regular_file(folder, Path::new(name)).none_if_missing()?;
+    let mut target = create_new_file(scratch, 0o600)?;
+    io::copy(&mut reader, &mut target).map(drop)
+}
+
+/// Git's six octal digits, including the zero mode of an absent side in a raw diff.
+pub(crate) fn read_git_mode(mode: &[u8]) -> Option<u32> {
+    if mode.len() != 6 || !mode.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+        return None;
+    }
+    Some(
+        mode.iter()
+            .fold(0, |value, digit| value * 8 + u32::from(digit - b'0')),
+    )
+}
+
+/// Whether the object id is Git's placeholder for an absent side.
+pub(crate) fn is_zero_object(object: &GitObjectId) -> bool {
+    object.as_str().bytes().all(|digit| digit == b'0')
+}
+
 /// The entry `entry` of an `ls-files --stage` listing, without its separator; `None` when it is not
-/// in that form or its object is no object id.
+/// in that form or lacks a mode, object, valid stage or path.
 pub(crate) fn read_stage_entry(entry: &[u8]) -> Option<StageEntry<'_>> {
     let tab = memchr(b'\t', entry)?;
     let (header, path) = entry.split_at(tab);
     let mut fields = std::str::from_utf8(header).ok()?.split(' ');
-    let (Some(mode), Some(object), Some(_stage), None) =
+    let (Some(mode), Some(object), Some(stage), None) =
         (fields.next(), fields.next(), fields.next(), fields.next())
     else {
         return None;
     };
+    let [stage @ b'0'..=b'3'] = stage.as_bytes() else {
+        return None;
+    };
+    let object = GitObjectId::new(object.to_owned())?;
+    let path = &path[1..];
+    if path.is_empty() || read_git_mode(mode.as_bytes())? == 0 || is_zero_object(&object) {
+        return None;
+    }
     Some(StageEntry {
         mode,
-        object: GitObjectId::new(object.to_owned())?,
-        path: &path[1..],
+        object,
+        stage: stage - b'0',
+        path,
     })
 }
 

@@ -6,7 +6,7 @@
 //! <format>://<payload>`), the tree's own refs folder in that payload, kept and written back under
 //! a put-back's record name.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -31,6 +31,9 @@ use crate::git::operations::{MERGE_HEAD, REBASE_FOLDER_NAMES};
 use crate::git::process::{
     CONFIG_UNSET_EXIT_CODE, GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read,
 };
+use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
+use crate::git::turn_snapshot::capture_steps::DiffTreeReadError;
+use crate::git::turn_snapshot::command_capture::{RawChange, TreeChange, read_raw_change};
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::worktree::kept_copy::pins::{KeptPin, KeptWorktreePins};
 use crate::git::worktree::kept_copy::{KEPT_LFS_ENTRY, KEPT_REF_STORE_ENTRY};
@@ -45,7 +48,6 @@ const LFS_POINTER_VERSION_LINE: &str = "version https://git-lfs.github.com/spec/
 const LFS_POINTER_OID_PREFIX: &str = "oid sha256:";
 const LFS_OBJECT_ID_LENGTH: usize = 64;
 
-const STAGED_CHANGE_UNEXPECTED: &str = "git diff-index answered a change in an unexpected form";
 const CONFLICT_STAGE_UNEXPECTED: &str =
     "git ls-files answered a conflict stage in an unexpected form";
 
@@ -62,8 +64,9 @@ const REF_STORAGE_PAYLOAD_SEPARATOR: &str = "://";
 // reads as a git folder: a HEAD naming no branch, and `refs/heads` saying where the refs are.
 const REF_STORE_HEAD_STUB: &[u8] = b"ref: refs/heads/.invalid\n";
 
-// A record's file naming HEAD: a commit's id while detached, else the ref it is on.
 const HEAD_FILE_NAME: &str = "HEAD";
+/// The refs that identify a checkout before its record is moved, read through either Git store.
+pub(crate) const HEAD_REFS: [&str; 2] = [HEAD_FILE_NAME, "ORIG_HEAD"];
 
 /// Why a read or a keep of the saved state failed.
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +89,9 @@ pub(crate) enum SavedStateError {
     /// git's `cat-file` batch answer did not read.
     #[error(transparent)]
     CatFileAnswer(#[from] CatFileAnswerError),
+    /// A change in the copied index did not read.
+    #[error("git could not describe a staged change")]
+    DiffIndex(#[from] DiffTreeReadError),
     /// A file or folder could not be read or written.
     #[error("{} could not be read or written", path.display())]
     File {
@@ -146,12 +152,11 @@ pub(crate) async fn read_head_refs(
     place: Option<&Place>,
     tree_folder: &Path,
 ) -> Result<HeadRefs, SavedStateError> {
-    let refs = ["HEAD", "ORIG_HEAD"];
     let objects = GitCall::read(frozen_object_read(
         tree_folder,
         &["cat-file", "--batch-check"],
     ))
-    .with_input(format!("{}\n", refs.join("\n")).into_bytes());
+    .with_input(format!("{}\n", HEAD_REFS.join("\n")).into_bytes());
     let (objects, branch) = settle_all(
         tokio::join!(
             git.run(place, objects),
@@ -159,7 +164,7 @@ pub(crate) async fn read_head_refs(
         ),
         "reading the tree's HEAD",
     )?;
-    let [commit, orig_head] = read_commit_refs(&objects.stdout, refs)?;
+    let [commit, orig_head] = read_commit_refs(&objects.stdout, HEAD_REFS)?;
     let commit = commit.ok_or(SavedStateError::Unexpected(
         "git names no commit for the tree's HEAD",
     ))?;
@@ -170,100 +175,106 @@ pub(crate) async fn read_head_refs(
     })
 }
 
-/// The objects the index of `tree_folder` names that HEAD's tree does not: the new side of every
-/// staged change, from git's own index-to-HEAD comparison, and every stage of a conflicted path,
-/// which may come from no commit the pins keep. A submodule's commit and a side with no object are
-/// left out. Fails with git's failure, or `Unexpected` for an answer in another form.
+/// Reads the copied index against the commit the copy pins. Collects each staged object and
+/// every conflict stage, including resolve-undo entries, except gitlinks. Fails on a Git error,
+/// malformed output or a conflict missing from either listing.
 pub(crate) async fn list_index_objects_missing_from_head(
     git: &GitRunner,
     place: Option<&Place>,
     tree_folder: &Path,
+    common_folder: &Path,
+    kept_record: &Path,
+    head: &GitObjectId,
 ) -> Result<Vec<GitObjectId>, SavedStateError> {
-    let staged = git
-        .run(
-            place,
-            GitCall::read(frozen_object_read(
-                tree_folder,
-                &["diff-index", "--cached", "--no-renames", "-z", "HEAD"],
-            )),
-        )
-        .await?;
+    // Git looks for a split index's shared file in its git directory first. Point the whole
+    // per-worktree record at the copy, so the live shared file cannot hide an incomplete copy.
+    let index_read = |arguments: &[&str]| {
+        let mut call = frozen_object_read(tree_folder, &INDEX_COPY_GUARDS);
+        call.extend(arguments.iter().map(OsString::from));
+        GitCall::read(call)
+            .with_environment("GIT_DIR", kept_record)
+            .with_environment("GIT_COMMON_DIR", common_folder)
+            .with_environment("GIT_WORK_TREE", tree_folder)
+    };
+    let changes = index_read(&[
+        "diff-index",
+        "--cached",
+        "--no-renames",
+        "--no-abbrev",
+        "-z",
+        head.as_str(),
+        "--",
+    ]);
+    let stages = index_read(&["ls-files", "-u", "--resolve-undo", "-t", "-z"]);
+    let (staged, stages) = settle_all(
+        tokio::join!(git.run(place, changes), git.run(place, stages)),
+        "reading the copied index",
+    )?;
     let mut missing = BTreeSet::new();
-    let mut has_conflict = false;
-    // With renames off each change is two fields, `:<old mode> <new mode> <old object> <new
-    // object> <status>` and its path, which may itself start with `:`; the output ends with a NUL.
-    let mut fields = nul_fields(&staged.stdout, STAGED_CHANGE_UNEXPECTED);
-    while let Some(change) = fields.next() {
-        let _path = fields
-            .next()
-            .ok_or(SavedStateError::Unexpected(STAGED_CHANGE_UNEXPECTED))??;
-        let unexpected = SavedStateError::Unexpected(STAGED_CHANGE_UNEXPECTED);
-        let Some(change) = std::str::from_utf8(change?)
-            .ok()
-            .and_then(|change| change.strip_prefix(':'))
-        else {
-            return Err(unexpected);
-        };
-        let parts: Vec<&str> = change.split(' ').collect();
-        let [_, new_mode, _, new_object, status] = parts[..] else {
-            return Err(unexpected);
-        };
-        if status == "U" {
-            has_conflict = true;
-            continue;
+    let mut conflicts = BTreeMap::new();
+    let mut rest = staged.stdout.as_slice();
+    while !rest.is_empty() {
+        match read_raw_change(&mut rest, Some(head))? {
+            RawChange::Tree(TreeChange::Deleted { .. }) => {}
+            RawChange::Tree(
+                TreeChange::Added { after, .. }
+                | TreeChange::Modified { after, .. }
+                | TreeChange::TypeChanged { after, .. },
+            ) => {
+                if !after.is_gitlink() {
+                    missing.insert(after.object);
+                }
+            }
+            RawChange::Unmerged(path) => {
+                if conflicts.insert(path, 0_u8).is_some() {
+                    return Err(SavedStateError::Unexpected(
+                        "git reported the same unmerged path twice",
+                    ));
+                }
+            }
         }
-        if new_mode == GITLINK_MODE || is_no_object(new_object) {
-            continue;
-        }
-        missing.insert(GitObjectId::new(new_object.to_owned()).ok_or(unexpected)?);
     }
-    if has_conflict {
-        missing.extend(list_conflict_stage_objects(git, place, tree_folder).await?);
-    }
+    add_conflict_objects(&stages.stdout, head, conflicts, &mut missing)?;
     Ok(missing.into_iter().collect())
 }
 
-// A partial listing could leave a staged object out of the pack.
-fn nul_fields<'a>(
-    output: &'a [u8],
-    unexpected: &'static str,
-) -> impl Iterator<Item = Result<&'a [u8], SavedStateError>> {
-    output.split_inclusive(|&byte| byte == 0).map(move |field| {
-        field
+// Git tags current conflicts with M and resolve-undo stages with U. Only current conflicts
+// must match the diff. Each path has distinct stages, even if every stage is a gitlink.
+fn add_conflict_objects(
+    output: &[u8],
+    head: &GitObjectId,
+    mut conflicts: BTreeMap<&[u8], u8>,
+    objects: &mut BTreeSet<GitObjectId>,
+) -> Result<(), SavedStateError> {
+    let mut resolved = BTreeMap::new();
+    for field in output.split_inclusive(|&byte| byte == 0) {
+        let (tag, row) = field
             .strip_suffix(b"\0")
-            .filter(|field| !field.is_empty())
-            .ok_or(SavedStateError::Unexpected(unexpected))
-    })
-}
-
-// The object id git prints for a side that has none, such as a deleted or unmerged path.
-fn is_no_object(object: &str) -> bool {
-    !object.is_empty() && object.bytes().all(|byte| byte == b'0')
-}
-
-// The blob of every stage of every conflicted path; each entry is `<mode> <object> <stage>`, a tab,
-// then its path.
-async fn list_conflict_stage_objects(
-    git: &GitRunner,
-    place: Option<&Place>,
-    tree_folder: &Path,
-) -> Result<Vec<GitObjectId>, SavedStateError> {
-    let unmerged = git
-        .run(
-            place,
-            GitCall::read(background_read(tree_folder, &["ls-files", "-u", "-z"])),
-        )
-        .await?;
-    let mut objects = Vec::new();
-    for entry in nul_fields(&unmerged.stdout, CONFLICT_STAGE_UNEXPECTED) {
-        let entry = read_stage_entry(entry?)
-            .filter(|entry| !entry.path.is_empty())
+            .and_then(|field| field.split_at_checked(2))
             .ok_or(SavedStateError::Unexpected(CONFLICT_STAGE_UNEXPECTED))?;
+        let entry = read_stage_entry(row)
+            .filter(|entry| entry.stage != 0 && entry.object.as_str().len() == head.as_str().len())
+            .ok_or(SavedStateError::Unexpected(CONFLICT_STAGE_UNEXPECTED))?;
+        let stages = match tag {
+            b"M " => conflicts
+                .get_mut(entry.path)
+                .ok_or(SavedStateError::Unexpected(CONFLICT_STAGE_UNEXPECTED))?,
+            b"U " => resolved.entry(entry.path).or_insert(0_u8),
+            _ => return Err(SavedStateError::Unexpected(CONFLICT_STAGE_UNEXPECTED)),
+        };
+        let stage = 1 << entry.stage;
+        if *stages & stage != 0 {
+            return Err(SavedStateError::Unexpected(CONFLICT_STAGE_UNEXPECTED));
+        }
+        *stages |= stage;
         if entry.mode != GITLINK_MODE {
-            objects.push(entry.object);
+            objects.insert(entry.object);
         }
     }
-    Ok(objects)
+    if conflicts.values().any(|&stages| stages == 0) {
+        return Err(SavedStateError::Unexpected(CONFLICT_STAGE_UNEXPECTED));
+    }
+    Ok(())
 }
 
 /// Packs `objects` from the repository of `tree_folder` into `objects_folder` as one pack named as
@@ -413,8 +424,16 @@ pub(crate) async fn keep_ref_store(
     let source = payload.tree_refs_folder(record_name_of(record_folder)?);
     let kept = kept_folder.join(KEPT_REF_STORE_ENTRY);
     on_blocking_thread(move || {
-        if !source.try_exists().map_err(at(&source))? {
+        let Some(entry) = fs::symlink_metadata(&source)
+            .none_if_missing()
+            .map_err(at(&source))?
+        else {
             return Ok(None);
+        };
+        if !entry.is_dir() {
+            return Err(SavedStateError::Unexpected(
+                "git's worktree refs are outside their folder",
+            ));
         }
         copy_tree(&source, &kept, TreeCopyPolicy::IntoEmpty, None)?;
         Ok(Some(source))
@@ -446,7 +465,7 @@ pub(crate) async fn write_back_ref_store(
         } else {
             fs::create_dir(&destination).map_err(at(&destination))?;
         }
-        let head = record_folder.join("HEAD");
+        let head = record_folder.join(HEAD_FILE_NAME);
         fs::write(&head, REF_STORE_HEAD_STUB).map_err(at(&head))?;
         let refs = record_folder.join("refs");
         fs::create_dir_all(&refs).map_err(at(&refs))?;

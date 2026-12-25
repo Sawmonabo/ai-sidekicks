@@ -17,19 +17,22 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_platforms::{NULL_DEVICE_PATH, create_new_file, path_from_program_output};
+use sidekicks_platforms::{
+    NULL_DEVICE_PATH, create_new_file, entry_identity, open_file_identity, path_from_program_output,
+};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::missing_entry::MissingEntry;
 use tokio::task::JoinError;
 
 use crate::git::GITLINK_MODE;
+use crate::git::index_objects::copy_index_file;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder, strip_line_end};
 use crate::git::turn_snapshot::capture::{
     CAPTURE_TIME_TRAILER, CORE_FSYNC_PIN, CORE_SPARSE_CHECKOUT_KEY, INDEX_COPY_GUARDS,
@@ -115,42 +118,45 @@ pub(crate) enum CaptureStepError {
     DiffTree(#[from] DiffTreeReadError),
 }
 
-/// Why `diff-tree`'s raw output did not read as changes between two trees; nothing of it is kept.
+/// Why a raw diff from `diff-tree` or cached `diff-index` did not read as changes.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DiffTreeReadError {
     /// A record's header ends without its NUL.
-    #[error("a diff-tree record's header ends without its NUL")]
+    #[error("a raw diff record's header ends without its NUL")]
     UnterminatedHeader,
     /// A record has no path, an empty one, or one that ends without its NUL.
-    #[error("a diff-tree record has no path ended by a NUL")]
+    #[error("a raw diff record has no path ended by a NUL")]
     MissingPath,
     /// A record's header is not a colon and five fields.
-    #[error("a diff-tree record's header is not a colon and five fields")]
+    #[error("a raw diff record's header is not a colon and five fields")]
     MalformedHeader,
     /// A mode is not six octal digits.
-    #[error("a diff-tree record's mode is not six octal digits")]
+    #[error("a raw diff record's mode is not six octal digits")]
     MalformedMode,
     /// An object id is not 40 or 64 lowercase hex digits.
-    #[error("a diff-tree record's object id is not a SHA-1 or SHA-256 id")]
+    #[error("a raw diff record's object id is not a SHA-1 or SHA-256 id")]
     MalformedObjectId,
-    /// A record's two object ids differ in length.
-    #[error("a diff-tree record's two object ids differ in length")]
+    /// The record's object ids differ in length from one another or from the base.
+    #[error("a raw diff record has inconsistent object id lengths")]
     MixedObjectIdLengths,
     /// A side gives a mode with the zero id, or a real id with no mode.
-    #[error("a diff-tree record's side pairs a mode with the zero id, or an object with no mode")]
+    #[error("a raw diff record pairs a mode with the zero id, or an object with no mode")]
     HalfSide,
     /// A known letter's record lacks a side the letter needs, or holds one it must not.
-    #[error("a diff-tree record's {letter} change lacks a side it needs or holds one it must not")]
+    #[error("a raw diff record's {letter} change has inconsistent sides")]
     SidesDisagree {
         /// The record's letter.
         letter: String,
     },
     /// A change letter this reader does not take: a copy, a rename, an unmerged or unknown entry.
-    #[error("a diff-tree record carries the change letter {0}, which a capture does not read")]
+    #[error("a raw diff record carries an unexpected change letter {0}")]
     UnreadLetter(String),
     /// A path this system cannot name.
-    #[error("diff-tree printed a path this system cannot name")]
+    #[error("git printed a path this system cannot name in its raw diff")]
     PathText(#[source] io::Error),
+    /// The path is outside the checkout or names Git's own files.
+    #[error("git returned a path outside the checkout's project files")]
+    OutsideCheckout,
 }
 
 /// Pairs a step's failure with the step, for `map_err`.
@@ -238,18 +244,14 @@ impl SnapshotCheckout<'_> {
         let live_index = self
             .root
             .join(path_from_program_output(reported).map_err(GitError::PathText)?);
-        let lock_path = index_lock_path(&live_index);
         let mut attempt = 1;
         loop {
-            let (lock, live, scratch) = (
-                lock_path.clone(),
-                live_index.clone(),
-                scratch_index.to_path_buf(),
-            );
+            let live = live_index.clone();
+            let scratch = scratch_index.to_path_buf();
             let copied = self
                 .capture_folder
                 .work()
-                .run_under_index_lock(move || copy_under_index_lock(&lock, &live, &scratch))
+                .run_under_index_lock(move || copy_under_index_lock(&live, &scratch))
                 .await
                 .unwrap_or_else(|unfinished| {
                     Err(CaptureStepError::IndexLock(io::Error::other(unfinished)))
@@ -767,29 +769,84 @@ pub(crate) fn index_lock_path(index: &Path) -> PathBuf {
     PathBuf::from(lock_path)
 }
 
-// Copies the live index `live_index` to `scratch_index` while holding git's lock at `lock_path`,
-// made exclusively and removed after whatever the copy did; a lock another git holds fails with
-// `IndexLockTaken` and is left alone. Blocking.
-fn copy_under_index_lock(
-    lock_path: &Path,
-    live_index: &Path,
-    scratch_index: &Path,
-) -> Result<(), CaptureStepError> {
-    let lock = match create_new_file(lock_path, 0o666) {
+/// An exclusive Git index lock. The open handle identifies the file we made even if another
+/// process removes the name and puts a new lock there.
+pub(crate) struct IndexLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl IndexLock {
+    /// Takes Git's lock beside `index` without waiting. Fails with `AlreadyExists` for contention
+    /// or the file creation error. Blocks on the file system.
+    pub(crate) fn take(index: &Path) -> io::Result<Self> {
+        let path = index_lock_path(index);
+        let file = create_new_file(&path, 0o666)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    /// Releases the lock without committing the file. Fails if the lock changed hands or could
+    /// not be removed. Blocks on the file system.
+    pub(crate) fn release(mut self) -> io::Result<()> {
+        self.remove()
+    }
+
+    /// Checks that the name still belongs to this lock. Blocks and fails if either identity
+    /// cannot be read, the name has gone or another writer holds it.
+    pub(crate) fn require_owned(&self) -> io::Result<()> {
+        let file = self
+            .file
+            .as_ref()
+            .expect("only release takes the lock file");
+        let held = open_file_identity(file)?;
+        if entry_identity(&self.path)?.identity != held {
+            return Err(io::Error::other("another process replaced the index lock"));
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if self.file.is_none() {
+            return Ok(());
+        }
+        let owned = self.require_owned();
+        let _file = self.file.take();
+        owned?;
+        std::fs::remove_file(&self.path)
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        // A cancellation or panic can bypass the caller's explicit release.
+        if let Err(error) = self.remove() {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "git's index lock could not be released"
+            );
+        }
+    }
+}
+
+// Copies the live index while holding Git's lock. Another writer's lock is left alone. Blocking.
+fn copy_under_index_lock(live_index: &Path, scratch_index: &Path) -> Result<(), CaptureStepError> {
+    let lock = match IndexLock::take(live_index) {
         Ok(lock) => lock,
         Err(taken) if taken.kind() == io::ErrorKind::AlreadyExists => {
             return Err(CaptureStepError::IndexLockTaken(taken));
         }
         Err(failure) => return Err(CaptureStepError::IndexLock(failure)),
     };
-    let copied = std::fs::copy(live_index, scratch_index);
+    let copied = copy_index_file(live_index, scratch_index);
     // Released, never committed, whatever the copy did, so a failed copy cannot strand the lock and
     // block every git command in the person's repository.
-    drop(lock);
-    let released = std::fs::remove_file(lock_path).none_if_missing();
+    let released = lock.release();
     match (copied, released) {
-        (Ok(_), Ok(_)) => Ok(()),
-        (Ok(_), Err(release)) => Err(CaptureStepError::IndexLockRelease(release)),
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(release)) => Err(CaptureStepError::IndexLockRelease(release)),
         (Err(copy), released) => Err(CaptureStepError::IndexCopy(CleanupFailures::new(
             copy,
             released.err().into_iter().collect(),
