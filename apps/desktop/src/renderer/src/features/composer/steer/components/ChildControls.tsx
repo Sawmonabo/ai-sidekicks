@@ -111,6 +111,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const controls = offeredRunControls(child.state);
   useInterruptKeybinding(
     "child",
+    sessionStore,
     isFocused && controls.includes("interrupt") ? () => press("interrupt") : undefined,
   );
   const cause = runFailureWords(child.head.failureReason?.failureCause, useClockLocale());

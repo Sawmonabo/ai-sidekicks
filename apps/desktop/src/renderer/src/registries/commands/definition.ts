@@ -67,4 +67,6 @@ export interface CommandDefinition {
    * Absent for every other command.
    */
   readonly takesChord?: false;
+  /** A local shortcut this live command can show without claiming a second binding. */
+  readonly localBindingId?: string;
 }

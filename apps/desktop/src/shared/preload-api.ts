@@ -357,12 +357,13 @@ export interface MenuKey {
 }
 
 /**
- * The keyboard map as main read it, and the repair it made when the file was broken: a broken
- * file reads as the shipped chords and main writes that back.
+ * A repaired file can be changed. If the original could not be read or kept safely, a fallback
+ * can serve shortcuts until a fresh read succeeds, but cannot be written over the original.
  */
 export interface KeyboardMapReading {
   readonly map: KeyboardMap;
   readonly repair?: SettingsFileRepair;
+  readonly readOnlyFallback?: SettingsFileRepair["restoredFrom"];
 }
 
 /**

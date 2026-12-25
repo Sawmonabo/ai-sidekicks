@@ -58,7 +58,7 @@ export interface SharedWindowOptions {
   /** The title bar each window is built with, and how a test build keeps it out of the way. */
   readonly operatingSystem: Pick<
     MainOperatingSystem,
-    "titleBar" | "unobtrusiveWindows" | "configureWindowRendering"
+    "titleBar" | "unobtrusiveWindows" | "configureWindowRendering" | "configureDocumentShortcuts"
   >;
 }
 
@@ -312,6 +312,7 @@ export function adoptRendererChild(
     additionalArguments: [],
     adoptedWebContents: handedWebContents,
   });
+  frame.operatingSystem.configureDocumentShortcuts?.(handedWebContents);
   applyRevealPreferences(rendererWindow.baseWindow, handedWebContents, frame.operatingSystem);
   revealWindow(rendererWindow.baseWindow, frame.reveal, frame.operatingSystem);
   return rendererWindow;

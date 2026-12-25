@@ -3,6 +3,7 @@ import { useContext, useEffect, useState } from "react";
 import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import type { TurnTask, TurnTasksUpdate, TurnUsageUpdate } from "@ai-sidekicks/contracts/turn";
 import { BoundChordContext } from "#renderer/components/ChordHint/ChordHint.js";
+import { INTERRUPT_BINDING_ID } from "#renderer/registries/keybindings/local.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
@@ -321,7 +322,7 @@ function RunControls(props: {
   readonly controls: WorkingLineProps["controls"];
   readonly paused: boolean;
 }): React.JSX.Element {
-  const chord = useContext(BoundChordContext)?.("composer.interrupt");
+  const chord = useContext(BoundChordContext)?.(INTERRUPT_BINDING_ID);
   return (
     <span className="meridian-composer-run-controls">
       {props.controls.map(({ control, disabled, press }) =>

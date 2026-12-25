@@ -5,8 +5,8 @@
 
 import { Combobox } from "@base-ui/react/combobox";
 import type { VirtualItem } from "@tanstack/react-virtual";
-import { useId, useRef, type ReactNode } from "react";
-import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
+import { useContext, useId, useRef, type ReactNode } from "react";
+import { BoundChordContext, ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useRowWindow, type RowWindow } from "#renderer/hooks/useRowWindow.js";
@@ -48,6 +48,7 @@ export interface PaletteResultListProps {
 /** The listbox: every match listed, only the rows in view drawn, each category a group. */
 export function PaletteResultList(props: PaletteResultListProps): React.JSX.Element {
   const { rows, context, convention, bindings, onRunResult } = props;
+  const readBoundChord = useContext(BoundChordContext);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef);
   const scrollerId = useId();
@@ -111,7 +112,9 @@ export function PaletteResultList(props: PaletteResultListProps): React.JSX.Elem
               }
               const { result } = row;
               const reason = result.command.disabledReason;
-              const chord = bindings?.chordFor(result.command.id, context);
+              const chord = result.command.localBindingId
+                ? readBoundChord?.(result.command.localBindingId)
+                : bindings?.chordFor(result.command.id, context);
               return (
                 <Combobox.Item
                   key={result.command.id}

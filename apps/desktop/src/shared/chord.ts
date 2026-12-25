@@ -6,6 +6,12 @@ import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
 /** The longest command id or chord the keyboard map admits. */
 export const KEYBOARD_MAP_TEXT_MAX_LEN = 256;
 
+/** The Window menu's Close key, also reserved when the shell has focus. */
+export const PC_WINDOW_CLOSE_CHORD = "Alt+F4";
+
+/** File > Close uses the application modifier and this letter to close the focused view. */
+export const CLOSE_VIEW_KEY = "w";
+
 /** The application keys an input convention can use. */
 const APPLICATION_MODIFIERS = ["Meta", "Control"] as const;
 
@@ -22,13 +28,20 @@ export interface KeyboardInputRules {
   readonly applicationModifier: (typeof APPLICATION_MODIFIERS)[number];
   /** Whether Ctrl+Alt can type an AltGr character without the AltGr flag. */
   readonly controlAltCanType?: boolean;
+  /** A separate system shortcut for closing the window and all its views. */
+  readonly windowCloseChord?: string;
 }
+
+const PC_INPUT_RULES: KeyboardInputRules = {
+  applicationModifier: "Control",
+  windowCloseChord: PC_WINDOW_CLOSE_CHORD,
+};
 
 /** Main and the renderer use the same input rules for the host that owns the keyboard. */
 export const KEYBOARD_INPUT_RULES: Readonly<Record<SupportedPlatform, KeyboardInputRules>> = {
   darwin: { applicationModifier: "Meta" },
-  linux: { applicationModifier: "Control" },
-  win32: { applicationModifier: "Control", controlAltCanType: true },
+  linux: PC_INPUT_RULES,
+  win32: { ...PC_INPUT_RULES, controlAltCanType: true },
 };
 
 /** A held key cannot complete a shortcut, even in a saved map using a side-specific code. */
@@ -123,10 +136,12 @@ export function isAltGraphPress(event: ModifierInput, rules: KeyboardInputRules)
   return !(event.shiftKey && position >= 0 && '!@#$%^&*()_+{}|:"<>?~'[position] === key);
 }
 
-/**
- * Follow typed letters across layouts. Use physical positions for non-Latin letters and Option.
- * A press that belongs to text input has no shortcut to match.
- */
+/** Use the typed letter on Latin layouts and the physical key for other layouts and Option. */
+export function followsKeyPosition(typed: string, option = false): boolean {
+  return option || !/^[a-z]$/i.test(typed);
+}
+
+/** A press that belongs to text input has no shortcut to match. */
 export function pressForEvent(
   press: ChordPress<string | RegExp>,
   event: ModifierInput & { readonly key: string; readonly isComposing: boolean },
@@ -135,7 +150,7 @@ export function pressForEvent(
   if (event.isComposing || isAltGraphPress(event, rules)) return undefined;
   const [required, optional, key] = press;
   const option = rules.applicationModifier === "Meta" && required.includes("Alt");
-  if (typeof key === "string" && key.length === 1 && (option || !/^[a-z]$/i.test(event.key))) {
+  if (typeof key === "string" && key.length === 1 && followsKeyPosition(event.key, option)) {
     press = [required, optional, encodeChordKeyCode(key)];
   }
   // On a Command keyboard AltGraph means Option. tinykeys can infer an extra Control from

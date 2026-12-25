@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 
 import type { SettingsFileRepair } from "@ai-sidekicks/contracts/machine/settings";
-import type { ToastRequest } from "#renderer/store/window/store.js";
+import type { ToastRequest, WindowStore } from "#renderer/store/window/store.js";
 import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
@@ -61,6 +61,7 @@ export function useSettingsFileToasts(
         painted?.repair,
       );
       for (const { store } of windowsRef.current) {
+        syncShortcutNotice(store);
         for (const request of requests) {
           store.showToast(request);
         }
@@ -93,19 +94,8 @@ function standingRequests(
   appearanceRepair: SettingsFileRepair | undefined,
 ): readonly ToastRequest[] {
   const requests: ToastRequest[] = [];
-  const unreadRead = keybindingOverrides.unreadKeyboardMapRead;
-  if (unreadRead !== undefined) {
-    // No file was put back: the window runs on the shipped chords.
-    requests.push({
-      key: `${KEYBOARD_MAP_WORDS.file}:unread:${String(unreadRead)}`,
-      title: KEYBOARD_MAP_WORDS.title,
-      detail: KEYBOARD_MAP_WORDS.reset,
-      ink: "settled",
-      leaving: { kind: "close" },
-    });
-  }
   const keyboardMapRepair = keybindingOverrides.repair;
-  if (keyboardMapRepair !== undefined) {
+  if (keyboardMapRepair !== undefined && !keybindingOverrides.readFailure) {
     requests.push(repairToast(KEYBOARD_MAP_WORDS, keyboardMapRepair));
   }
   if (machineSettingsRepair !== undefined) {
@@ -115,6 +105,34 @@ function standingRequests(
     requests.push(repairToast(APPEARANCE_WORDS, appearanceRepair));
   }
   return requests;
+}
+
+const SHORTCUT_NOTICE_PREFIX = "keyboard-map:unread:";
+
+/** Show a failed read only outside its own page, after the app's automatic tries are spent. */
+function syncShortcutNotice(store: WindowStore): void {
+  const { route, toasts } = store.getState();
+  const { canRetryRead, failedReadNumber, unreadKeyboardMapRead, usingDefaults } =
+    keybindingOverrides;
+  const onKeyboard = route.kind === "settings" && route.page === "keyboard";
+  const key =
+    canRetryRead && !onKeyboard ? SHORTCUT_NOTICE_PREFIX + String(failedReadNumber) : undefined;
+  for (const toast of toasts) {
+    if (toast.key?.startsWith(SHORTCUT_NOTICE_PREFIX) && toast.key !== key) {
+      store.takeToast(toast.id);
+    }
+  }
+  if (!key) return;
+  store.showToast({
+    key,
+    title:
+      unreadKeyboardMapRead === undefined
+        ? "Couldn't read menu shortcuts"
+        : KEYBOARD_MAP_WORDS.title,
+    detail: usingDefaults ? "Using default shortcuts" : KEYBOARD_MAP_WORDS.unchanged,
+    ink: "settled",
+    leaving: { kind: "close" },
+  });
 }
 
 function repairToast(words: SettingsFileWords, repair: SettingsFileRepair): ToastRequest {

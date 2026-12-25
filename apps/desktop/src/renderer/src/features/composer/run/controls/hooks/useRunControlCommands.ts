@@ -5,7 +5,7 @@
 // comparand most of all, is read at invoke time through a ref.
 
 import { reportCommandFailure } from "#renderer/registries/commands/refusal.js";
-import { useInterruptKeybinding } from "./useInterruptKeybinding.js";
+import { INTERRUPT_BINDING_ID } from "#renderer/registries/keybindings/local.js";
 import { useMemo } from "react";
 
 import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegisterCommands.js";
@@ -24,8 +24,8 @@ import {
 /** The palette category the controls sit under. */
 const RUN_CONTROL_COMMAND_GROUP = "Run";
 
-/** Contributes the controls of the run in view while the caller is mounted. */
-export function useRunControlCommands(input: RunControlCommandInput): void {
+/** Contribute the run controls and give the live Interrupt action to the message box. */
+export function useRunControlCommands(input: RunControlCommandInput): (() => void) | undefined {
   const rows = runControlCommandRows(input.run);
   // Refreshed by every committed render, never in the render body: a write during a render
   // React discards would leave a row on screen dispatching through that pass's run and latch.
@@ -44,10 +44,9 @@ export function useRunControlCommands(input: RunControlCommandInput): void {
 
   useRegisterCommands(RUN_CONTROL_COMMAND_OWNER, commands);
   const interrupt = commands[rows.findIndex((row) => row.control === "interrupt")];
-  useInterruptKeybinding(
-    "lead",
-    interrupt ? () => reportCommandFailure(interrupt, Promise.resolve(interrupt.run())) : undefined,
-  );
+  return interrupt
+    ? () => reportCommandFailure(interrupt, Promise.resolve(interrupt.run()))
+    : undefined;
 }
 
 /**
@@ -62,6 +61,7 @@ function buildRunControlCommand(
     id: commandIdFor(row),
     title: row.title,
     takesChord: false,
+    ...(row.control === "interrupt" ? { localBindingId: INTERRUPT_BINDING_ID } : {}),
     group: RUN_CONTROL_COMMAND_GROUP,
     // Nothing narrower: a fact that changes with every event does not belong in a vocabulary
     // recomputed per route.

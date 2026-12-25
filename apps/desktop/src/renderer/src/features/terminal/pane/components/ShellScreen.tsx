@@ -11,7 +11,7 @@ import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected
 import { isTerminalTarget } from "#renderer/lib/editable-target.js";
 import type { FindStepDirection } from "#renderer/lib/find.js";
 import { terminalTargets } from "#renderer/registries/commands/terminal.js";
-import { chordMatchesEvent } from "#renderer/registries/keybindings/chord.js";
+import { chordMatchesEvent, parseChord } from "#renderer/registries/keybindings/chord.js";
 import { terminalClipboardPresses } from "#renderer/registries/keybindings/terminal.js";
 import { useFindKeybindings } from "#renderer/registries/keybindings/hooks/useFindKeybindings.js";
 import { pasteInWindow } from "#renderer/services/platform/clipboard/paste.js";
@@ -23,6 +23,9 @@ import type { XtermTerminalAdapter } from "../../emulator/xterm/adapter.js";
 
 const NO_MATCHES = { resultIndex: -1, resultCount: 0 };
 const CLIPBOARD = terminalClipboardPresses(HOST_KEYBOARD_CONVENTION);
+const WINDOW_CLOSE = HOST_KEYBOARD_CONVENTION.windowCloseChord
+  ? parseChord(HOST_KEYBOARD_CONVENTION.windowCloseChord)
+  : undefined;
 
 /** A shell's local controls. Its selection and search remain available while input is locked. */
 export function ShellScreen(props: {
@@ -111,6 +114,11 @@ export function ShellScreen(props: {
       return;
     }
     const { ctrlKey, shiftKey, metaKey, altKey, key } = event;
+    if (WINDOW_CLOSE?.ok && chordMatchesEvent(WINDOW_CLOSE.press, event.nativeEvent)) {
+      // Let the Window menu close this window before the emulator can encode the key.
+      event.stopPropagation();
+      return;
+    }
     if (chordMatchesEvent(CLIPBOARD.copy, event.nativeEvent)) {
       if (adapter.selection) copy.copy();
     } else if (chordMatchesEvent(CLIPBOARD.paste, event.nativeEvent)) {

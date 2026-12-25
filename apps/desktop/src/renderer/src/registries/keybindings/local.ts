@@ -5,6 +5,9 @@ import { COMMAND_PALETTE_OPEN_CHORD } from "#renderer/lib/chord/command-palette.
 
 type LocalKeybinding = Keybinding & Required<Pick<Keybinding, "local">>;
 
+/** A single configurable local binding serves the active lead or child interrupt. */
+export const INTERRUPT_BINDING_ID = "composer.interrupt";
+
 /** Keys handled by the focused control or window itself, outside the palette's command list. */
 export const LOCAL_KEYBINDINGS: readonly LocalKeybinding[] = [
   {
@@ -52,7 +55,7 @@ export const LOCAL_KEYBINDINGS: readonly LocalKeybinding[] = [
     },
   },
   {
-    commandId: "composer.interrupt",
+    commandId: INTERRUPT_BINDING_ID,
     chord: "Escape",
     when: `!${WHEN_FIND_FOCUSED}`,
     answersInTerminal: false,

@@ -61,17 +61,29 @@ export async function writeOwnerOnlyJsonFile(
   filePath: string,
   value: unknown,
   operatingSystem: OwnerOnlyFileOperatingSystem,
+  beforeRename?: () => void,
+): Promise<void> {
+  await writeOwnerOnlyFile(filePath, jsonText(value), operatingSystem, beforeRename);
+}
+
+/** Keep exact bytes, including a broken file's undecodable text, with the same private rename. */
+export async function writeOwnerOnlyFile(
+  filePath: string,
+  contents: string | Uint8Array,
+  operatingSystem: OwnerOnlyFileOperatingSystem,
+  beforeRename?: () => void,
 ): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: OWNER_ONLY_FOLDER_MODE });
   const temporaryPath = temporaryPathFor(filePath);
+  const handle = await open(temporaryPath, "wx", OWNER_ONLY_FILE_MODE);
   try {
-    const handle = await open(temporaryPath, "wx", OWNER_ONLY_FILE_MODE);
     try {
-      await handle.writeFile(jsonText(value), "utf8");
+      await handle.writeFile(contents);
       await handle.sync();
     } finally {
       await handle.close();
     }
+    beforeRename?.();
     await rename(temporaryPath, filePath);
   } catch (error) {
     try {
@@ -103,8 +115,8 @@ export function writeOwnerOnlyJsonFileSync(
 ): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: OWNER_ONLY_FOLDER_MODE });
   const temporaryPath = temporaryPathFor(filePath);
+  const descriptor = openSync(temporaryPath, "wx", OWNER_ONLY_FILE_MODE);
   try {
-    const descriptor = openSync(temporaryPath, "wx", OWNER_ONLY_FILE_MODE);
     try {
       writeFileSync(descriptor, jsonText(value), "utf8");
       fsyncSync(descriptor);

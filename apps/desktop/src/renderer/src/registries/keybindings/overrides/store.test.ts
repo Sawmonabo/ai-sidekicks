@@ -270,7 +270,7 @@ describe("what one window wrote, the next one reads", () => {
     expect(overrides.overrides).toStrictEqual({ "frame.goToWorkflows": "Alt+Digit4" });
   });
 
-  it("counts the map read once no read is out, though a rebinding superseded it", async () => {
+  it("counts the map read once no read is out, even if an edit was attempted meanwhile", async () => {
     const replaced = heldMapHolding("frame.goToSessions", "Alt+Digit3");
     const current = heldMapHolding("frame.goToWorkflows", "Alt+Digit4");
     const overrides = overrideStore();
@@ -284,7 +284,7 @@ describe("what one window wrote, the next one reads", () => {
     await second;
     expect(overrides.isKeyboardMapRead).toBe(true);
 
-    // A rebinding installs nothing from the read it supersedes, but that read still answered.
+    // An attempted edit cannot finish the opening while the initial map is still unknown.
     const rebound = overrideStore();
     const held = heldMapHolding("frame.goToSessions", "Alt+Digit3");
     const hydration = rebound.hydrateFrom(held);

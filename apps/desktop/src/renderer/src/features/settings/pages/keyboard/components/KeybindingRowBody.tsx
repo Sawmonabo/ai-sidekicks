@@ -15,6 +15,7 @@ import {
 /** Props for {@link KeybindingRowBody}. */
 export interface KeybindingRowBodyProps {
   readonly row: KeybindingRow;
+  readonly canEdit: boolean;
   readonly recording: boolean;
   readonly refusal: Refusal | undefined;
   readonly message: string | undefined;
@@ -60,6 +61,7 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
           <div className="meridian-keymap__controls">
             <button
               ref={recorder}
+              disabled={!props.canEdit}
               type="button"
               className={
                 "meridian-keymap__record meridian-action-button meridian-action-button--small " +
@@ -113,6 +115,7 @@ export function KeybindingRowBody(props: KeybindingRowBodyProps): ReactNode {
               <button
                 type="button"
                 className="meridian-keymap__reset meridian-action-button meridian-action-button--small"
+                disabled={!props.canEdit}
                 aria-label={
                   `Reset ${row.title} to ${describeShippedChords(row.shippedChords)}, ` +
                   "the chord the app ships"

@@ -5,6 +5,8 @@
 
 import { useEffect } from "react";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { CLOSE_VIEW_KEY } from "#shared/chord.js";
 
 import type { WindowStores } from "../window/stores.js";
 import {
@@ -132,7 +134,7 @@ export function useAppCommands(input: AppCommandsInput): void {
       commands: appCommands,
       keyBindings: [
         { chord: "$mod+Shift+n", commandId: "window.new", allowInTextInput: true },
-        { chord: "$mod+w", commandId: "window.close", allowInTextInput: true },
+        { chord: `$mod+${CLOSE_VIEW_KEY}`, commandId: "window.close", allowInTextInput: true },
         {
           chord: mac ? "$mod+Alt+ArrowLeft" : "$mod+Alt+Shift+Home",
           commandId: "window.focusLeft",
@@ -185,9 +187,6 @@ export function useAppCommands(input: AppCommandsInput): void {
     lastSettingsPage,
   ]);
 
-  // Not awaited: `hydrateFrom` turns a failed read into a read refusal, so a rejection is a
-  // defect.
-  useEffect(() => {
-    void keybindingOverrides.hydrateFrom(keyboardMap);
-  }, [keyboardMap]);
+  const clock = useBridgeClock();
+  useEffect(() => keybindingOverrides.attach(keyboardMap, clock), [keyboardMap, clock]);
 }

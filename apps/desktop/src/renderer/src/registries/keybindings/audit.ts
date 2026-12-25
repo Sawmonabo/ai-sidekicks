@@ -13,7 +13,11 @@ import { type Keybinding } from "../commands/keybinding.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { foldChordKeyToken } from "#shared/chord.js";
-import { normalizeChord, splitChordTokens } from "#renderer/lib/chord/format.js";
+import {
+  formatChordForPlatform,
+  normalizeChord,
+  splitChordTokens,
+} from "#renderer/lib/chord/format.js";
 
 /** A binding the keybinding table refused to install, with its own reason. */
 export interface DroppedBinding {
@@ -43,10 +47,15 @@ export function reservedChordReason(
   if (reservedModifier !== undefined && candidate.modifiers.includes(reservedModifier.modifier)) {
     return reservedModifier.reason;
   }
-  return reservedChords.find((reserved) => {
-    const held = foldKeystroke(reserved.chord);
+  const matches = (shortcut: string) => {
+    const held = foldKeystroke(shortcut);
     return held.key === candidate.key && held.modifiers.join(" ") === candidate.modifiers.join(" ");
-  })?.reason;
+  };
+  // A browser can have the same system key without an application menu to name its row.
+  if (convention.windowCloseChord && matches(convention.windowCloseChord)) {
+    return `${formatChordForPlatform(convention.windowCloseChord, convention)} closes the window.`;
+  }
+  return reservedChords.find((reserved) => matches(reserved.chord))?.reason;
 }
 
 /** Report every dropped or conflicting binding without installing any listener. */

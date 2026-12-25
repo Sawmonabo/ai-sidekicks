@@ -3,6 +3,8 @@ import "./KeyboardPage.css";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 
+import type { KeyboardMap } from "#shared/preload-api.js";
+import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
@@ -29,7 +31,9 @@ import {
 export function KeyboardPage(): ReactNode {
   const [query, setQuery] = useState("");
   const [recordingCommandId, setRecordingCommandId] = useState<string | undefined>(undefined);
-  const [report, setReport] = useState<KeyboardActReport | undefined>(undefined);
+  const [latest, setReport] = useState<KeyboardActReport | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
+  const changes = useGenerationLatch();
   const announce = useAnnounce();
   // A plain title match gives way to ranking when the matcher is ready.
   useFuzzyMatcher(query);
@@ -37,6 +41,9 @@ export function KeyboardPage(): ReactNode {
   // The effective table and whether the app keyboard is suspended, read through the same
   // accessor as the frame so the page cannot draw a different keyboard.
   const keybindingSnapshot = useKeybindingSnapshot(keybindingOverrides);
+  const { canEdit, canRetryRead, readFailure, overrides } = keybindingOverrides;
+  // A write from another window replaces the map and retires our previous result and retry.
+  const report = latest?.map === overrides ? latest : undefined;
 
   // The keyboard snapshot changes on every contribution, including the app's own commands
   // registered after the page's first render.
@@ -65,60 +72,87 @@ export function KeyboardPage(): ReactNode {
     setRecordingCommandId(undefined);
   }, []);
 
+  useEffect(() => {
+    if (!canEdit) {
+      stopRecording();
+      setReport(undefined);
+    }
+  }, [canEdit, stopRecording]);
+
   const startRecording = useCallback((commandId: string) => {
     keybindingOverrides.beginRecording();
     setRecordingCommandId(commandId);
     setReport(undefined);
   }, []);
 
-  function reportFailure(
+  async function change(
     commandId: string | undefined,
-    refusal: Refusal,
-    retry: () => Promise<void>,
-  ): void {
-    setReport({
-      commandId,
-      refusal,
-      retry: refusal.code === "keyboard-map-unsaved" ? () => void retry() : undefined,
-    });
+    apply: () => Promise<KeyboardOutcome>,
+  ): Promise<void> {
+    if (!keybindingOverrides.canEdit) return;
+    const attempt = changes.claim(keybindingOverrides, "edit");
+    if (!attempt) return;
+    setSaving(true);
+    setReport(undefined);
+    try {
+      const result = await apply();
+      if (!attempt.isCurrent || !keybindingOverrides.canEdit) return;
+      const map = keybindingOverrides.overrides;
+      if ("refusal" in result) {
+        const { refusal } = result;
+        const retry = () => {
+          if (keybindingOverrides.overrides === map) void change(commandId, apply);
+        };
+        setReport({
+          commandId,
+          map,
+          refusal,
+          retry:
+            refusal.code === "keyboard-map-unsaved" || refusal.code === "menu-keys-unavailable"
+              ? retry
+              : undefined,
+        });
+      } else {
+        if (result.showOnRow) setReport({ commandId, map, message: result.message });
+        announce(result.message);
+      }
+    } finally {
+      attempt.settle(() => setSaving(false));
+    }
   }
 
-  async function settleRecording(
+  function settleRecording(
     row: KeybindingRow,
     recording: AppliedChordRecording,
     event?: KeyboardEvent,
   ): Promise<void> {
-    const result =
-      recording.outcome === "cleared"
-        ? await keybindingOverrides.unbind(row.commandId)
-        : await keybindingOverrides.bind(row.commandId, recording.chord, event);
-    if (result.outcome === "refused") {
-      reportFailure(row.commandId, result.refusal, () => settleRecording(row, recording, event));
-      return;
-    }
-    const answer =
-      result.chord === null
-        ? "no chord at all"
-        : formatChordForPlatform(result.chord, HOST_KEYBOARD_CONVENTION);
-    const message = `${row.title} now answers to ${answer}.`;
-    setReport({ commandId: row.commandId, message });
-    announce(message);
+    return change(row.commandId, async () => {
+      const result =
+        recording.outcome === "cleared"
+          ? await keybindingOverrides.unbind(row.commandId)
+          : await keybindingOverrides.bind(row.commandId, recording.chord, event);
+      if (result.outcome === "refused") return result;
+      const answer =
+        result.chord === null
+          ? "no chord at all"
+          : formatChordForPlatform(result.chord, HOST_KEYBOARD_CONVENTION);
+      return { message: `${row.title} now answers to ${answer}.`, showOnRow: true };
+    });
   }
 
-  async function reset(row?: KeybindingRow): Promise<void> {
-    const failure = row
-      ? await keybindingOverrides.reset(row.commandId)
-      : await keybindingOverrides.resetAll();
-    if (failure) {
-      reportFailure(row?.commandId, failure, () => reset(row));
-      return;
-    }
-    setReport(undefined);
-    announce(
-      row
-        ? `${row.title} is back to the chord the app ships.`
-        : "Every chord is back to the one the app ships.",
-    );
+  function reset(row?: KeybindingRow): Promise<void> {
+    return change(row?.commandId, async () => {
+      const refusal = row
+        ? await keybindingOverrides.reset(row.commandId)
+        : await keybindingOverrides.resetAll();
+      if (refusal) return { refusal };
+      return {
+        showOnRow: false,
+        message: row
+          ? `${row.title} is back to the chord the app ships.`
+          : "Every chord is back to the one the app ships.",
+      };
+    });
   }
 
   return (
@@ -147,6 +181,14 @@ export function KeyboardPage(): ReactNode {
             </p>
           </div>
         </div>
+        {readFailure ? (
+          <InlineRefusal
+            {...readFailure}
+            attempt={canRetryRead ? readFailure : undefined}
+            isQuiet
+            onTryAgain={canRetryRead ? () => void keybindingOverrides.retryRead() : undefined}
+          />
+        ) : null}
         {rows.length > 0 && visibleRows.length === 0 ? (
           <p className="meridian-keymap__empty">No shortcut matches that.</p>
         ) : (
@@ -160,6 +202,7 @@ export function KeyboardPage(): ReactNode {
                     <li key={row.commandId} className="meridian-keymap__row">
                       <KeybindingRowBody
                         row={row}
+                        canEdit={canEdit && !saving}
                         recording={recordingCommandId === row.commandId}
                         message={report?.commandId === row.commandId ? report.message : undefined}
                         refusal={report?.commandId === row.commandId ? report.refusal : undefined}
@@ -189,6 +232,7 @@ export function KeyboardPage(): ReactNode {
         </p>
         <ResetAllKeybindings
           changedRows={changedRows}
+          canEdit={canEdit && !saving}
           onResetAll={() => {
             void reset();
           }}
@@ -210,10 +254,10 @@ export function KeyboardPage(): ReactNode {
         <p className="meridian-settings-page__row-description">
           <BoundChordHint commandId="window.close" /> closes the focused session view. When it is
           the only view, it closes the window.
-          {mac ? null : (
+          {HOST_KEYBOARD_CONVENTION.windowCloseChord && (
             <>
               {" "}
-              <ChordHint chord="Alt+F4" /> closes the window.
+              <ChordHint chord={HOST_KEYBOARD_CONVENTION.windowCloseChord} /> closes the window.
             </>
           )}
         </p>
@@ -222,7 +266,12 @@ export function KeyboardPage(): ReactNode {
   );
 }
 
+type KeyboardOutcome =
+  | { readonly refusal: Refusal }
+  | { readonly message: string; readonly showOnRow: boolean };
+
 interface KeyboardActReport {
+  readonly map: KeyboardMap;
   readonly commandId: string | undefined;
   readonly message?: string;
   readonly refusal?: Refusal;

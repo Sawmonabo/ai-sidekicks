@@ -9,7 +9,7 @@
 // whether its chord can be bound. Letters follow the layout
 // unless Alt or a non-Latin key requires the physical position.
 
-import { isAltGraphPress, isModifierKey } from "#shared/chord.js";
+import { followsKeyPosition, isAltGraphPress, isModifierKey } from "#shared/chord.js";
 import { reservedChordReason } from "#renderer/registries/keybindings/audit.js";
 import { type Keybinding } from "#renderer/registries/commands/keybinding.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
@@ -199,11 +199,10 @@ export function readChordFromEvent(
   if (isModifierKey(event.key) || isModifierKey(event.code)) {
     return { outcome: "incomplete", heldModifiers: held };
   }
-  const keyToken =
-    (convention.applicationModifier !== "Meta" || !held.includes("Alt")) &&
-    /^[a-z]$/i.test(event.key)
-      ? event.key.toLowerCase()
-      : event.code || event.key;
+  const option = convention.applicationModifier === "Meta" && held.includes("Alt");
+  const keyToken = followsKeyPosition(event.key, option)
+    ? event.code || event.key
+    : event.key.toLowerCase();
   if (keyToken === "") {
     return { outcome: "incomplete", heldModifiers: held };
   }

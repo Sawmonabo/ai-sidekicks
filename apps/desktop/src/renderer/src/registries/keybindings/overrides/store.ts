@@ -3,6 +3,8 @@
 
 import type { KeyboardMap, KeyboardMapReading, MenuKey, Unsubscribe } from "#shared/preload-api.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import {
@@ -76,13 +78,30 @@ export interface KeybindingOverrideStoreOptions {
   readonly convention?: KeyboardConvention;
 }
 
-/** The one latch key hydration is taken under; a rebinding supersedes every key. */
+type MapBridge = PlatformBridge["keyboardMap"];
+type MenuReading = { readonly keys: readonly MenuKey[] } | { readonly refusal: Refusal };
+
+async function readMenu(map: MapBridge): Promise<MenuReading> {
+  try {
+    return { keys: await map.readMenuKeys() };
+  } catch {
+    return {
+      refusal: refuse(
+        KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
+        "menu-keys-unavailable",
+        "Couldn’t read menu shortcuts.",
+      ),
+    };
+  }
+}
+
+/** The one latch key hydration is taken under. */
 const HYDRATION_KEY = "hydrate";
 
 /**
  * The override map, what it composes to, and where it is kept. The cached snapshot is dropped
- * whenever the map or the recording flag moves, and a hydration never overwrites a rebinding or a
- * later hydration that happened while its read was in flight.
+ * whenever the map or the recording flag moves. A read waits for writes already under way, and
+ * editing stays unavailable until the latest reading confirms both the file and the menu.
  */
 export class KeybindingOverrideStore {
   readonly #readDefaults: () => readonly Keybinding[];
@@ -90,23 +109,19 @@ export class KeybindingOverrideStore {
   readonly #convention: KeyboardConvention;
   readonly #changes = new Emitter<void>("keybinding override change");
   #overrides: KeyboardMap = {};
-  #written: Promise<Refusal | undefined> = Promise.resolve(undefined);
-  #keyboardMap: PlatformBridge["keyboardMap"] | undefined;
+  #written: Promise<Refusal | undefined> | undefined;
+  #keyboardMap: MapBridge | undefined;
   #recording = false;
-  #recordingKeys: Promise<{ keys: readonly MenuKey[] } | { refusal: Refusal }> | undefined;
+  #source: "confirmed" | "defaults" | "lastGoodCopy" = "defaults";
+  #retries: ReadRetries | undefined;
+  #readFailure: Refusal | undefined;
   #snapshot: KeybindingSnapshot | undefined;
   #hydrationRefusals: readonly KeybindingHydrationRefusal[] = [];
-  /** The ordinal of the failed read this window runs on the shipped chords after, if any. */
-  #unreadKeyboardMapRead: number | undefined;
-  #failedKeyboardMapReads = 0;
+  #failedReads = 0;
   #repair: KeyboardMapReading["repair"];
   #isKeyboardMapRead = false;
   #hydrationsInFlight = 0;
-  /**
-   * One generation with two roles, as in `lib/reads/generation-latch.ts`: a rebinding supersedes a
-   * hydration in flight (its read holds the map from before the choice), and a second hydration
-   * supersedes the first. A superseded settlement is ignored, not stopped.
-   */
+  // Only the latest read can install a map. Edits wait for the confirmed result.
   readonly #overrideRounds = new GenerationLatch();
 
   public constructor(options: KeybindingOverrideStoreOptions) {
@@ -146,12 +161,47 @@ export class KeybindingOverrideStore {
     return this.#hydrationRefusals;
   }
 
-  /**
-   * The ordinal of the failed read this window runs on the shipped chords after, or `undefined`
-   * while the stored map was read; each failed read takes the next number.
-   */
+  /** The ordinal of the most recent unresolved file failure, separate from the menu. */
   public get unreadKeyboardMapRead(): number | undefined {
-    return this.#unreadKeyboardMapRead;
+    return this.#readFailure?.code === "keyboard-map-unavailable" ? this.#failedReads : undefined;
+  }
+
+  /** A whole-file write is safe only after confirming this bridge's map and menu. */
+  public get canEdit(): boolean {
+    return (
+      !this.#keyboardMap ||
+      (this.#source === "confirmed" &&
+        !this.#readFailure &&
+        !this.#overrideRounds.isHeld(this, HYDRATION_KEY))
+    );
+  }
+
+  /** The opening failure stays beside the shortcuts until a retry succeeds. */
+  public get readFailure(): Refusal | undefined {
+    return this.#readFailure;
+  }
+
+  /** One failure can surface beside the shortcuts or as a notice while Settings is closed. */
+  public get failedReadNumber(): number {
+    return this.#failedReads;
+  }
+
+  public get usingDefaults(): boolean {
+    return this.#source === "defaults";
+  }
+
+  public get canRetryRead(): boolean {
+    return (
+      this.#readFailure !== undefined &&
+      this.#retries?.standing !== "retrying" &&
+      !this.#overrideRounds.isHeld(this, HYDRATION_KEY)
+    );
+  }
+
+  /** One retry shared by every open Keyboard page. */
+  public async retryRead(): Promise<void> {
+    if (!this.#keyboardMap || !this.canRetryRead) return;
+    await this.hydrateFrom(this.#keyboardMap);
   }
 
   /** The repair main made when the stored map was broken: what it put back, until the next write. */
@@ -168,72 +218,86 @@ export class KeybindingOverrideStore {
     return this.#isKeyboardMapRead;
   }
 
+  /** The app owns timed retries for the lifetime of this bridge, including outside Settings. */
+  public attach(keyboardMap: MapBridge, clock: Clock): Unsubscribe {
+    this.#retries?.cancel();
+    const retries = new ReadRetries(clock);
+    this.#retries = retries;
+    void this.hydrateFrom(keyboardMap);
+    return () => {
+      if (this.#retries !== retries) return;
+      retries.cancel();
+      this.#retries = undefined;
+      this.#overrideRounds.supersedeAll();
+    };
+  }
+
   /**
-   * Attaches this machine's keyboard map and reads the overrides back. The map is attached before
-   * the await so a rebinding made meanwhile is written. Entries for unregistered commands are
-   * skipped. Validate the map as a whole so swapping two keys survives a restart.
-   * A failed read keeps the shipped chords and sets {@link unreadKeyboardMapRead}.
-   *
-   * Two guards: the round orders the read against a rebinding, and the map identity orders it
-   * against a bridge replacement, so a reading installs only into the map it was read from.
+   * A failed read leaves the last confirmed keyboard in place. Validate the map as a whole
+   * so swapping two keys survives a restart. Discard replies from a previous bridge or read.
    */
-  public async hydrateFrom(keyboardMap: PlatformBridge["keyboardMap"]): Promise<void> {
+  public async hydrateFrom(keyboardMap: MapBridge): Promise<void> {
+    this.#retries?.cancel();
     const round = this.#overrideRounds.supersedeAndClaim(this, HYDRATION_KEY);
-    this.#keyboardMap = keyboardMap;
+    if (this.#keyboardMap !== keyboardMap) {
+      this.#keyboardMap = keyboardMap;
+      this.#source = "defaults";
+      this.#isKeyboardMapRead = false;
+      this.#overrides = {};
+      this.#hydrationRefusals = [];
+      this.#readFailure = undefined;
+      this.#repair = undefined;
+    }
     this.#hydrationsInFlight += 1;
-    let reading: KeyboardMapReading;
-    let menuKeys: readonly MenuKey[];
+    this.#publish();
     try {
-      [reading, menuKeys] = await Promise.all([keyboardMap.read(), keyboardMap.readMenuKeys()]);
-    } catch {
-      this.#answerHydration();
-      if (round.isCurrent && this.#keyboardMap === keyboardMap) {
-        this.#failedKeyboardMapReads += 1;
-        this.#unreadKeyboardMapRead = this.#failedKeyboardMapReads;
+      // A retry cannot read a map from just before a pending write.
+      if (this.#written) await this.#written;
+      if (!round.isCurrent) return;
+      let reading: KeyboardMapReading;
+      let menu: MenuReading;
+      try {
+        [reading, menu] = await Promise.all([keyboardMap.read(), readMenu(keyboardMap)]);
+      } catch {
+        if (round.isCurrent) this.#fileUnreadable();
+        return;
       }
-      this.#publish();
-      return;
-    }
-    this.#answerHydration();
-    if (!round.isCurrent || this.#keyboardMap !== keyboardMap) {
-      // Superseded, so it installs nothing; with no later read out, it still ends the opening.
-      this.#publish();
-      return;
-    }
-    const defaults = this.#readDefaults();
-    const admitted: Record<string, KeybindingOverride> = {};
-    const refusals: KeybindingHydrationRefusal[] = [];
-    for (const [commandId, override] of Object.entries(reading.map)) {
-      if (this.#readCommand(commandId) === undefined) continue;
-      if (override === null) {
-        if (defaults.some((entry) => entry.commandId === commandId)) admitted[commandId] = null;
-        continue;
+      if (!round.isCurrent) return;
+      if (reading.readOnlyFallback) {
+        // A menu read is required even for a last-good copy. Keep a known working keyboard
+        // if the next read is less certain or if a new copy cannot yet be checked.
+        if (
+          this.#source === "defaults" &&
+          reading.readOnlyFallback === "lastGoodCopy" &&
+          "keys" in menu
+        ) {
+          this.#install(reading.map, menu.keys);
+          this.#source = "lastGoodCopy";
+        }
+        this.#fileUnreadable();
+        return;
       }
-      const chord = normalizeChord(override, this.#convention);
-      if (!isShippedChord(defaults, commandId, chord, this.#convention)) {
-        admitted[commandId] = chord;
+      this.#repair = reading.repair;
+      if ("refusal" in menu) {
+        this.#readFailure = menu.refusal;
+        return;
       }
-    }
-    // Dropping an invalid entry restores its shipped keys. Recheck any rows they could displace.
-    let dropped: boolean;
-    do {
-      dropped = false;
-      for (const commandId of Object.keys(admitted).sort()) {
-        const { [commandId]: chord, ...others } = admitted;
-        if (typeof chord !== "string") continue;
-        const refusal = this.#refuse(commandId, chord, others, menuKeys);
-        if (refusal) {
-          delete admitted[commandId];
-          refusals.push({ commandId, chord, refusal });
-          dropped = true;
+      this.#install(reading.map, menu.keys);
+      this.#source = "confirmed";
+      this.#readFailure = undefined;
+    } finally {
+      if (round.isCurrent) {
+        if (this.#readFailure) {
+          this.#failedReads += 1;
+          this.#retries?.noteFailed(() => void this.hydrateFrom(keyboardMap));
+        } else {
+          this.#retries?.noteRead();
         }
       }
-    } while (dropped);
-    this.#overrides = admitted;
-    this.#hydrationRefusals = refusals;
-    this.#unreadKeyboardMapRead = undefined;
-    this.#repair = reading.repair;
-    this.#publish();
+      round.release();
+      this.#answerHydration();
+      this.#publish();
+    }
   }
 
   /** Record a chord. A press of either shipped key restores every binding on the row. */
@@ -265,17 +329,7 @@ export class KeybindingOverrideStore {
 
   /** Suspends the app keyboard while a chord is being recorded. */
   public beginRecording(): void {
-    if (!this.#recording) {
-      this.#recordingKeys = this.#keyboardMap?.readMenuKeys().then(
-        (keys) => ({ keys }),
-        () => ({
-          refusal: refuse(
-            KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
-            "menu-keys-unavailable",
-            "Couldn’t read menu shortcuts. Press Rebind to try again.",
-          ),
-        }),
-      );
+    if (this.canEdit && !this.#recording) {
       this.#recording = true;
       this.#publish();
     }
@@ -291,7 +345,49 @@ export class KeybindingOverrideStore {
     }
   }
 
-  // A read a rebinding superseded still ends the opening; one a later read superseded waits for it.
+  #fileUnreadable(): void {
+    this.#readFailure = refuse(
+      KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
+      "keyboard-map-unavailable",
+      "Couldn’t read the keyboard map.",
+    );
+  }
+
+  #install(map: KeyboardMap, menuKeys: readonly MenuKey[]): void {
+    const defaults = this.#readDefaults();
+    const admitted: Record<string, KeybindingOverride> = {};
+    const refusals: KeybindingHydrationRefusal[] = [];
+    for (const [commandId, override] of Object.entries(map)) {
+      if (this.#readCommand(commandId) === undefined) continue;
+      if (override === null) {
+        if (defaults.some((entry) => entry.commandId === commandId)) admitted[commandId] = null;
+        continue;
+      }
+      const chord = normalizeChord(override, this.#convention);
+      if (!isShippedChord(defaults, commandId, chord, this.#convention)) {
+        admitted[commandId] = chord;
+      }
+    }
+    // Dropping an invalid entry restores its shipped keys. Recheck any rows they could displace.
+    let dropped: boolean;
+    do {
+      dropped = false;
+      for (const commandId of Object.keys(admitted).sort()) {
+        const { [commandId]: chord, ...others } = admitted;
+        if (typeof chord !== "string") continue;
+        const refusal = this.#refuse(commandId, chord, others, menuKeys);
+        if (refusal) {
+          delete admitted[commandId];
+          refusals.push({ commandId, chord, refusal });
+          dropped = true;
+        }
+      }
+    } while (dropped);
+    this.#overrides = admitted;
+    this.#hydrationRefusals = refusals;
+  }
+
+  // An opening settles after every overlapping read, including superseded replies.
   #answerHydration(): void {
     this.#hydrationsInFlight -= 1;
     if (this.#hydrationsInFlight === 0) {
@@ -305,10 +401,18 @@ export class KeybindingOverrideStore {
     chord: KeybindingOverride | undefined,
     event?: KeyboardEvent,
   ): Promise<Refusal | undefined> {
-    const recordingKeys = this.#recordingKeys;
-    this.#recordingKeys = undefined;
-    this.#overrideRounds.supersedeAll();
-    this.#written = this.#written.then(async () => {
+    const map = this.#keyboardMap;
+    const unavailable = () =>
+      this.#readFailure ??
+      refuse(
+        KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
+        "keyboard-map-unavailable",
+        "Shortcuts are loading.",
+      );
+    if (!this.canEdit) return Promise.resolve(unavailable());
+    const pending = this.#written ?? Promise.resolve(undefined);
+    const write = pending.then(async () => {
+      if (this.#keyboardMap !== map || !this.canEdit) return unavailable();
       const defaults = this.#readDefaults();
       const next: Record<string, KeybindingOverride> = commandId ? { ...this.#overrides } : {};
       if (commandId !== undefined) {
@@ -316,9 +420,11 @@ export class KeybindingOverrideStore {
           typeof chord === "string" &&
           !isShippedChord(defaults, commandId, chord, this.#convention)
         ) {
-          const menu = await recordingKeys;
-          if (menu && "refusal" in menu) return menu.refusal;
-          const refusal = this.#refuse(commandId, chord, this.#overrides, menu?.keys ?? [], event);
+          // A retried or programmatic change needs the same current menu as a recording.
+          const menu = map ? await readMenu(map) : { keys: [] };
+          if (this.#keyboardMap !== map || !this.canEdit) return unavailable();
+          if ("refusal" in menu) return menu.refusal;
+          const refusal = this.#refuse(commandId, chord, this.#overrides, menu.keys, event);
           if (refusal) return refusal;
           next[commandId] = chord;
         } else if (chord === null && defaults.some((entry) => entry.commandId === commandId)) {
@@ -336,10 +442,9 @@ export class KeybindingOverrideStore {
           if (conflict) return conflict;
         }
       }
-      const map = this.#keyboardMap;
       try {
         const saved = map === undefined ? next : await map.write(next);
-        if (map !== this.#keyboardMap) return undefined;
+        if (map !== this.#keyboardMap) return unavailable();
         this.#overrides = saved;
       } catch {
         return refuse(
@@ -356,7 +461,25 @@ export class KeybindingOverrideStore {
       this.#publish();
       return undefined;
     });
-    return this.#written;
+    this.#written = write;
+    return write
+      .finally(() => {
+        if (this.#written === write) this.#written = undefined;
+      })
+      .then(async (failure) => {
+        // An external edit can invalidate the file this change was based on. Read it before
+        // offering another save, outside the queue so the read cannot wait on its own write.
+        if (
+          failure?.code === "keyboard-map-unsaved" &&
+          map &&
+          this.#keyboardMap === map &&
+          !this.#written &&
+          !this.#overrideRounds.isHeld(this, HYDRATION_KEY)
+        ) {
+          await this.hydrateFrom(map);
+        }
+        return failure;
+      });
   }
 
   #refuse(

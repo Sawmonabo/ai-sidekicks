@@ -85,7 +85,11 @@ export interface OpenWindowsOptions {
   /** What the system says of a window's title bar and reveal and of the app with no window. */
   readonly operatingSystem: Pick<
     MainOperatingSystem,
-    "titleBar" | "unobtrusiveWindows" | "configureWindowRendering" | "keepsRunningWithNoWindow"
+    | "titleBar"
+    | "unobtrusiveWindows"
+    | "configureWindowRendering"
+    | "configureDocumentShortcuts"
+    | "keepsRunningWithNoWindow"
   >;
 }
 

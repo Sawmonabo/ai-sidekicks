@@ -11,6 +11,7 @@
 import { app, Menu, type MenuItemConstructorOptions } from "electron";
 
 import { SYSTEM_SCHEME_PREFERENCE, type SchemePreference } from "#shared/color-scheme.js";
+import { CLOSE_VIEW_KEY } from "#shared/chord.js";
 
 import type { MenuKey } from "#shared/preload-api.js";
 import type { KeptAppearance } from "./appearance/kept-record.js";
@@ -20,8 +21,6 @@ import type { MainDiagnosticLog } from "./services/diagnostic-log.js";
 import type { InstallLocation } from "./services/resource-file.js";
 import { describeFailure } from "#shared/failure-message.js";
 
-const NEW_WINDOW_ITEM_ID = "new-window";
-
 /** Read each installed accelerator, letting a person's system shortcut take precedence. */
 export function readMenuKeys(): readonly MenuKey[] {
   const keys: MenuKey[] = [];
@@ -29,8 +28,6 @@ export function readMenuKeys(): readonly MenuKey[] {
     for (const row of menu.items) {
       const label = row.label.replace(/&&|&(?=\S)/gu, (mark) => (mark === "&&" ? "&" : ""));
       if (row.submenu) visit(row.submenu, label);
-      // The window command owns its own live binding.
-      if (row.id === NEW_WINDOW_ITEM_ID) continue;
       const accelerator = row.userAccelerator || row.accelerator;
       if (!accelerator) continue;
       const chord = accelerator
@@ -40,7 +37,8 @@ export function readMenuKeys(): readonly MenuKey[] {
     }
   }
   const menu = Menu.getApplicationMenu();
-  if (menu) visit(menu, app.getName());
+  if (!menu) throw new Error("The application menu is unavailable.");
+  visit(menu, app.getName());
   return keys;
 }
 
@@ -126,13 +124,12 @@ function applicationMenuTemplate(
       label: "File",
       submenu: [
         {
-          id: NEW_WINDOW_ITEM_ID,
           label: "New window",
           click: () => windows.requestWindowAction("new"),
         },
         {
           label: "Close",
-          accelerator: "CommandOrControl+W",
+          accelerator: `CommandOrControl+${CLOSE_VIEW_KEY.toUpperCase()}`,
           click: () => windows.requestWindowAction("close"),
         },
         ...menuParts.fileMenuEnd,
@@ -157,7 +154,7 @@ function applicationMenuTemplate(
         ...developerToolsRows,
       ],
     },
-    { role: "windowMenu" },
+    menuParts.windowMenu,
     ...menuParts.trailingMenus(app.getName()),
   ];
 }

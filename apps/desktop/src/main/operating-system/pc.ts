@@ -3,6 +3,12 @@
 // Help menu.
 
 import { WINDOW_CAPTION_HEIGHT } from "#shared/window/size.js";
+import {
+  CLOSE_VIEW_KEY,
+  PC_WINDOW_CLOSE_CHORD,
+  encodeChordKeyCode,
+  followsKeyPosition,
+} from "#shared/chord.js";
 import { SystemLocaleClockReader } from "../bridge/machine-clock/reader.js";
 import { APP_ICON_FILE, resolveResourceFile } from "../services/resource-file.js";
 import type { MainOperatingSystem } from "./contract.js";
@@ -30,8 +36,31 @@ export function pcMainOperatingSystem(
       autoHideMenuBar: true,
     },
     keepsRunningWithNoWindow: false,
+    // In the console Ctrl+W reaches either the view command or the focused shell. Keep the
+    // menu accelerator available in other documents, including docked developer tools.
+    configureDocumentShortcuts: (contents) => {
+      contents.on("before-input-event", (_event, input) => {
+        contents.setIgnoreMenuShortcuts(
+          input.control &&
+            !input.alt &&
+            !input.meta &&
+            !input.shift &&
+            (followsKeyPosition(input.key)
+              ? input.code === encodeChordKeyCode(CLOSE_VIEW_KEY)
+              : input.key.toLowerCase() === CLOSE_VIEW_KEY),
+        );
+      });
+    },
     applicationMenu: {
       fileMenuEnd: [{ type: "separator" }, { role: "quit" }],
+      windowMenu: {
+        role: "windowMenu",
+        submenu: [
+          { role: "minimize" },
+          { role: "zoom" },
+          { role: "close", accelerator: PC_WINDOW_CLOSE_CHORD },
+        ],
+      },
       // Chrome's console keys, as Ctrl+Shift+I is the inspector's while the terminal has focus.
       developerToolsAccelerator: "Control+Shift+J",
       aboutPanelOptions: (_version, location) => ({

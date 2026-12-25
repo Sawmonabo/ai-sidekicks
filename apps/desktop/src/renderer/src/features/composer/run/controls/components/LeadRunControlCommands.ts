@@ -8,6 +8,7 @@ import { useComposerAddress } from "#renderer/features/composer/hooks/useCompose
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useRunControlCommands } from "../hooks/useRunControlCommands.js";
+import { useInterruptKeybinding } from "../hooks/useInterruptKeybinding.js";
 import type { RunControlDispatchState } from "../hooks/useRunControlDispatch.js";
 import { leadRunOf } from "../lead-run.js";
 
@@ -20,6 +21,7 @@ export function LeadRunControlCommands(props: {
   const target = useComposerAddress(props.sessionStore);
   const runs = useSessionPartition(props.sessionStore, "run");
   const run = useMemo(() => leadRunOf(target, runs), [target, runs]);
-  useRunControlCommands({ run, dispatchState: props.dispatchState });
+  const interrupt = useRunControlCommands({ run, dispatchState: props.dispatchState });
+  useInterruptKeybinding("lead", props.sessionStore, interrupt);
   return null;
 }

@@ -8,6 +8,7 @@ import type { KeybindingRow } from "../keybinding-map.js";
 export interface ResetAllKeybindingsProps {
   /** Every row whose chord is a person's rather than the app's. */
   readonly changedRows: readonly KeybindingRow[];
+  readonly canEdit: boolean;
   readonly onResetAll: () => void;
 }
 
@@ -18,10 +19,13 @@ export function ResetAllKeybindings(props: ResetAllKeybindingsProps): ReactNode 
   return (
     <div className="meridian-keymap__reset-all">
       {count === 0 ? (
-        <p className="meridian-keymap__empty">Every chord is the one the app ships.</p>
+        props.canEdit && (
+          <p className="meridian-keymap__empty">Every chord is the one the app ships.</p>
+        )
       ) : (
         <button
           type="button"
+          disabled={!props.canEdit}
           className="meridian-action-button meridian-settings-page__action"
           aria-label={`${label} to the ones the app ships: ${props.changedRows
             .map((row) => `${row.title} to ${describeShippedChords(row.shippedChords)}`)

@@ -46,6 +46,8 @@ export interface ApplicationMenuParts {
   readonly leadingMenus: readonly MenuItemConstructorOptions[];
   /** File ends with Quit on systems without a separate app menu. */
   readonly fileMenuEnd: readonly MenuItemConstructorOptions[];
+  /** The system's Window menu, including its own window close where applicable. */
+  readonly windowMenu: MenuItemConstructorOptions;
   /** The menus after Window, given the app's name. */
   readonly trailingMenus: (appName: string) => readonly MenuItemConstructorOptions[];
 }
@@ -80,6 +82,8 @@ export interface MainOperatingSystem
   >;
   /** Apply the platform's frame scheduling to a user window before it first gains focus. */
   readonly configureWindowRendering?: (window: BaseWindow, contents: WebContents) => void;
+  /** Leave shortcuts shared with the shell to the visible console document. */
+  readonly configureDocumentShortcuts?: (contents: WebContents) => void;
   /** Whether the app keeps running once the last window a person sees closes. */
   readonly keepsRunningWithNoWindow: boolean;
   readonly usesNativeViewDrag?: boolean;

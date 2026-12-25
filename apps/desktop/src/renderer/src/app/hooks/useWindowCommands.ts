@@ -122,26 +122,24 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
 
   const cycle = useRef(input.cycleAccounts);
   cycle.current = input.cycleAccounts;
-  const keyBindingsRef = useRef<KeybindingTable>(undefined);
-  keyBindingsRef.current ??= new KeybindingTable({
-    registry: commandRegistry,
-    readContext: () =>
-      ownerWindow.document.activeElement?.closest(PREVIEW_SELECTOR)
-        ? whenContextRef.current.previewContext
-        : whenContextRef.current.whenContext,
-    onWindowKey: (commandId, event) => {
-      if (commandId === "app.cycleAccounts") return cycle.current(event);
-      if (commandId !== "app.palette") return false;
-      setPaletteOpen((open) => !open);
-      return true;
-    },
-  });
-  const keyBindings = keyBindingsRef.current;
-
-  // Swapped in place, so a rebinding never detaches and re-attaches the listener.
-  useLayoutEffect(() => {
-    keyBindings.setBindings(keybindingSnapshot.bindings);
-  }, [keyBindings, keybindingSnapshot.bindings]);
+  // Draw each palette hint from the same table the layout effect installs for this render.
+  const keyBindings = useMemo(() => {
+    const table = new KeybindingTable({
+      registry: commandRegistry,
+      readContext: () =>
+        ownerWindow.document.activeElement?.closest(PREVIEW_SELECTOR)
+          ? whenContextRef.current.previewContext
+          : whenContextRef.current.whenContext,
+      onWindowKey: (commandId, event) => {
+        if (commandId === "app.cycleAccounts") return cycle.current(event);
+        if (commandId !== "app.palette") return false;
+        setPaletteOpen((open) => !open);
+        return true;
+      },
+    });
+    table.setBindings(keybindingSnapshot.bindings);
+    return table;
+  }, [ownerWindow, keybindingSnapshot.bindings]);
 
   // Absent while a chord is recorded: it listens in the capture phase, so recording `$mod+b`
   // would navigate to Sessions instead of binding it. Absent under the boot cover too, so no
@@ -153,12 +151,11 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
     return keyBindings.install(ownerWindow);
   }, [keyBindings, keybindingSnapshot.recording, ownerWindow, canTakeChords]);
 
-  // Off the snapshot rather than the table: the table takes a rebinding in an effect, after the
-  // render that draws the new chord.
+  // A local hint can sit outside the scope that takes its key, such as Find with no query.
   const readBoundChord = useCallback(
     (commandId: string) =>
       keybindingSnapshot.bindings.find((binding) => binding.commandId === commandId)?.chord,
-    [keybindingSnapshot],
+    [keybindingSnapshot.bindings],
   );
 
   return {
