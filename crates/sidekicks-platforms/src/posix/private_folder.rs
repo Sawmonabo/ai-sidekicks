@@ -2,10 +2,17 @@
 //! parents, where a folder that already exists is either made private again or left as it is, or
 //! made alone where none exists yet.
 
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt as _, PermissionsExt};
 use std::path::Path;
+
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
+use nix::unistd::getuid;
+
+#[cfg(target_os = "macos")]
+use crate::macos::access_control_list::{FolderRights, grants_others};
 
 /// Read, write and enter for the owner alone.
 pub(crate) const PRIVATE_FOLDER_MODE: u32 = 0o700;
@@ -32,6 +39,57 @@ pub fn create_missing_private_folders(folder: &Path) -> io::Result<()> {
 /// `NotFound` when its parent is missing, leaving nothing made.
 pub fn create_new_private_folder(folder: &Path) -> io::Result<()> {
     DirBuilder::new().mode(PRIVATE_FOLDER_MODE).create(folder)
+}
+
+/// Opens or creates a regular lock file in the user's state folder without following links
+/// at either entry. Fails on a wrong owner, an accessible parent or any I/O error.
+pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<(File, File)> {
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    create_missing_private_folders(folder)?;
+    let parent = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(folder)?;
+    verify_private_parent(&parent)?;
+    let file = File::from(openat(
+        &parent,
+        name,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )?);
+    verify_lock_file(&file)?;
+    Ok((file, parent))
+}
+
+/// Rechecks both handles after any wait for the lock. Fails on a change of access or owner.
+pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result<()> {
+    verify_private_parent(parent)?;
+    verify_lock_file(file)
+}
+
+fn verify_private_parent(parent: &File) -> io::Result<()> {
+    const OTHER_ACCESS: u32 = 0o077;
+    let user = getuid().as_raw();
+    let directory = parent.metadata()?;
+    if directory.uid() != user || directory.mode() & OTHER_ACCESS != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(target_os = "macos")]
+    if grants_others(parent, user, FolderRights::Any)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn verify_lock_file(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    // A provider can create its lock with the user's umask, including mode 0664.
+    // The private parent and single link keep it out of reach of other accounts.
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != getuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

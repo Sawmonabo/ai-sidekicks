@@ -2,12 +2,10 @@
 //! `uds_windows`' blocking connect run on the blocking pool, then the socket driven by `async-io`
 //! and handed to tokio through `tokio_util`'s compatibility layer.
 
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawSocket as _, AsSocket, BorrowedSocket, RawSocket};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -15,17 +13,13 @@ use async_io::{Async, IoSafe};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt as _};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileAttributeTagInfo, READ_CONTROL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo,
 };
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 
 use crate::socket::path::SocketPathEntry;
 use crate::windows::entry_identity::{open_entry, open_file_identity};
 use crate::windows::file_information::read_information;
-use crate::windows::folder_security::FolderSecurity;
-use crate::windows::process_user::ProcessUser;
 
 /// An open `AF_UNIX` stream to a local socket, read and written as tokio's streams are.
 #[derive(Debug)]
@@ -53,34 +47,6 @@ impl UnixDomainStream {
     pub(crate) fn as_raw_socket(&self) -> RawSocket {
         self.stream.get_ref().get_ref().0.as_raw_socket()
     }
-}
-
-/// Holds a private service's socket directory against replacement across both dials.
-/// Resolves its ancestors alone. Refuses reparse points or a different owner or grant.
-pub(crate) fn private_socket_path(path: &Path) -> io::Result<(PathBuf, File)> {
-    let path = std::path::absolute(path)?;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let parent = folder.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let folder =
-        crate::real_path(parent)?.join(folder.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-    // Listing access makes omission of delete sharing effective for a directory handle.
-    let guard = File::options()
-        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&folder)?;
-    let metadata = guard.metadata()?;
-    if !metadata.is_dir()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || !FolderSecurity::read(&guard)?.is_user_only(&ProcessUser::of_this_process()?)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the service socket directory is not private to this account",
-        ));
-    }
-    Ok((folder.join(name), guard))
 }
 
 /// Connects to the `AF_UNIX` socket at `socket_path`. Fails with the system's error: `NotFound` or

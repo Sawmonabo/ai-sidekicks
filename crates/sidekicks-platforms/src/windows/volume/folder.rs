@@ -9,9 +9,8 @@ use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::FALSE;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_WRITE_ATTRIBUTES, FileBasicInfo, READ_CONTROL, SetFileInformationByHandle,
 };
@@ -19,8 +18,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::volume::user_folder_name;
 use crate::windows::file_information::read_information;
 use crate::windows::folder_security::{FolderSecurity, is_admitted};
-use crate::windows::process_user::{ProcessUser, UserOnlyDescriptor, read_user_sid_text};
-use crate::windows::real_path::verbatim_path;
+use crate::windows::private_folder::create_user_only_folder;
+use crate::windows::process_user::{ProcessUser, read_user_sid_text};
 
 /// Makes or finds this user's folder `.ai-sidekicks-<SID>` in `place`, its access list naming the
 /// user alone, marks it hidden and answers its path. Answers `None` where `place` refuses the make
@@ -29,26 +28,10 @@ use crate::windows::real_path::verbatim_path;
 pub(crate) fn create_user_folder_in(place: &Path) -> io::Result<Option<PathBuf>> {
     let user_sid = read_user_sid_text()?;
     let folder = place.join(user_folder_name(&user_sid));
-    // A descriptor given at the make replaces the one the folder would inherit.
-    let descriptor = UserOnlyDescriptor::for_folder(&user_sid)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-            .expect("the attributes' size fits a u32"),
-        lpSecurityDescriptor: descriptor.as_raw(),
-        bInheritHandle: FALSE,
-    };
-    let mut wide_folder = verbatim_path(&folder)?;
-    wide_folder.push(0);
-    // SAFETY: the path is a live NUL-ended string, and the attributes and the descriptor they
-    // point at live past the call.
-    if unsafe { CreateDirectoryW(wide_folder.as_ptr(), &raw const attributes) } == FALSE {
-        let error = io::Error::last_os_error();
-        if is_refusal(&error) {
-            return Ok(None);
-        }
-        if error.kind() != ErrorKind::AlreadyExists {
-            return Err(error);
-        }
+    match create_user_only_folder(&folder, &user_sid) {
+        Ok(()) => {}
+        Err(error) if is_refusal(&error) => return Ok(None),
+        Err(error) => return Err(error),
     }
     // Opened without following a reparse point, so the checks and the hidden mark reach the entry
     // at the name itself.

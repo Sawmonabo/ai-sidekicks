@@ -2,18 +2,14 @@
 //! its text form; each platform's module reads the identity from one stat or one handle.
 
 use std::fmt;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::fs::File;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::io;
 use std::num::ParseIntError;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::Path;
 use std::str::FromStr;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::open_file_identity;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use crate::posix::entry_identity::named_identity;
 #[cfg(target_os = "windows")]
 use crate::windows::entry_identity::named_identity;
@@ -55,7 +51,6 @@ pub enum NotAnEntryIdentity {
 /// Answers whether `path` names the open `file` itself, failing with `NotFound` when it does not:
 /// nothing there, or another entry, as a path read back from a removed file's handle can leave.
 /// Fails with the system's error when either identity cannot be read.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn require_named_entry(path: &Path, file: &File) -> io::Result<()> {
     if named_identity(path)? != open_file_identity(file)? {
         return Err(io::Error::new(

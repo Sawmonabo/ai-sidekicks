@@ -1,8 +1,23 @@
 //! A folder for its owner on Windows, made with any missing parents or made alone where none
 //! exists yet.
 
+use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Foundation::FALSE;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, READ_CONTROL,
+};
+
+use crate::windows::file_facts::file_facts_of;
+use crate::windows::folder_security::FolderSecurity;
+use crate::windows::process_user::{ProcessUser, UserOnlyDescriptor, read_user_sid_text};
+use crate::windows::real_path::verbatim_path;
 
 /// Makes `folder` and every missing folder above it; each inherits the access list of the folder
 /// it is made in, so one under the account's profile keeps the profile's. Fails with the system's
@@ -24,4 +39,115 @@ pub fn create_missing_private_folders(folder: &Path) -> io::Result<()> {
 /// `NotFound` when its parent is missing, leaving nothing made.
 pub fn create_new_private_folder(folder: &Path) -> io::Result<()> {
     std::fs::create_dir(folder)
+}
+
+/// Opens or creates a regular lock file in a protected directory owned by the user. Neither
+/// entry may be a reparse point. Deny delete sharing while the lock is open.
+/// Fails on an unexpected owner or access list, a linked file or any I/O error.
+pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<(File, File)> {
+    let (path, guard) = hold_private_parent(path, ParentAccess::CreateIfMissing)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    verify_lock_file(&file)?;
+    Ok((file, guard))
+}
+
+/// Rechecks the lock file and its directory after contention. Fails on an unsafe change.
+pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result<()> {
+    verify_private_parent(parent)?;
+    verify_lock_file(file)
+}
+
+fn verify_lock_file(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    let security = FolderSecurity::read(file)?;
+    let user = ProcessUser::of_this_process()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || file_facts_of(file)?.link_count != 1
+        || security.owner.is_null()
+        || !user.has_sid(security.owner)
+        || security.first_other_account(&user)?.is_some()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// How a caller treats a missing private directory.
+pub(crate) enum ParentAccess {
+    /// Only the owner of a socket may publish its folder.
+    Existing,
+    /// A start lock needs its protected state folder before the first launch.
+    CreateIfMissing,
+}
+
+/// Holds a service's private parent directory against replacement during a dial or file open.
+/// Resolves its ancestors alone. Refuses reparse points or a different owner or grant.
+pub(crate) fn hold_private_parent(
+    path: &Path,
+    access: ParentAccess,
+) -> io::Result<(PathBuf, File)> {
+    let path = std::path::absolute(path)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = folder.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if matches!(access, ParentAccess::CreateIfMissing) {
+        create_missing_private_folders(parent)?;
+    }
+    let folder =
+        crate::real_path(parent)?.join(folder.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    if matches!(access, ParentAccess::CreateIfMissing) {
+        create_user_only_folder(&folder, &read_user_sid_text()?)?;
+    }
+    // Listing access makes omission of delete sharing effective for a directory handle.
+    let guard = File::options()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&folder)?;
+    verify_private_parent(&guard)?;
+    Ok((folder.join(name), guard))
+}
+
+fn verify_private_parent(guard: &File) -> io::Result<()> {
+    let metadata = guard.metadata()?;
+    if !metadata.is_dir()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !FolderSecurity::read(guard)?.is_user_only(&ProcessUser::of_this_process()?)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the service directory is not private to this account",
+        ));
+    }
+    Ok(())
+}
+
+/// Makes the folder with a protected, inheritable grant for this user alone. Existing entries
+/// are left unchanged for the caller to check by handle. Fails on any other creation error.
+pub(crate) fn create_user_only_folder(folder: &Path, user_sid: &str) -> io::Result<()> {
+    let descriptor = UserOnlyDescriptor::for_folder(user_sid)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("the attributes' size fits a u32"),
+        lpSecurityDescriptor: descriptor.as_raw(),
+        bInheritHandle: FALSE,
+    };
+    let mut wide_folder = verbatim_path(folder)?;
+    wide_folder.push(0);
+    // SAFETY: the path is NUL-ended, and the attributes and descriptor outlive the call.
+    if unsafe { CreateDirectoryW(wide_folder.as_ptr(), &raw const attributes) } == FALSE {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    Ok(())
 }

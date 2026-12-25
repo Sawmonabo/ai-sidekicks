@@ -13,19 +13,22 @@
 //! process, sockets and whether a shutdown might have been requested.
 
 use std::error::Error;
-use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::error::Category;
 use sidekicks_platforms::{
-    LeftoverSweep, ProcessRecord, create_private_folder, real_path, replace_file_atomically,
+    LeftoverSweep, PrivateFileLock, ProcessRecord, real_path, replace_file_atomically,
 };
 use sidekicks_provider::service_log::provider_home_key;
 use sidekicks_std::missing_entry::MissingEntry as _;
+use tokio_util::sync::CancellationToken;
+
+use crate::lifecycle::CODEX_SERVICE_STARTUP_TIMEOUT;
 
 /// The folder in the data folder that holds the lasting services' records.
 pub(crate) const RECORD_FOLDER_NAME: &str = "codex-services";
@@ -115,7 +118,7 @@ pub(crate) struct LastingServiceRecordFile {
 /// A record file while its Codex folder's lock is held; reads and writes need the hold.
 pub(crate) struct LockedServiceRecord {
     file: LastingServiceRecordFile,
-    hold: Arc<File>,
+    hold: Arc<PrivateFileLock>,
 }
 
 impl LastingServiceRecord {
@@ -207,17 +210,11 @@ impl LastingServiceRecordFile {
     /// answer and every record held through it drop, the holder's crash included. Fails with the
     /// system's error from making the folder, opening the lock file or taking the lock.
     pub(crate) fn lock(&self) -> io::Result<LockedServiceRecord> {
-        let folder = self
-            .lock
-            .parent()
-            .expect("a record file sits in its folder");
-        create_private_folder(folder)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock)?;
-        lock.lock()?;
+        let lock = PrivateFileLock::acquire(
+            &self.lock,
+            Instant::now() + CODEX_SERVICE_STARTUP_TIMEOUT,
+            &CancellationToken::new(),
+        )?;
         Ok(LockedServiceRecord {
             file: self.clone(),
             hold: Arc::new(lock),

@@ -219,7 +219,7 @@ pub use file_watch::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use footprint::ProcessFootprint;
-pub use held_file::{create_held_file, is_held, remove_unless_held};
+pub use held_file::{PrivateFileLock, create_held_file, is_held, remove_unless_held};
 pub use held_folder::{HeldFolder, HeldFolderPlace};
 pub use hidden_entry::is_hidden_entry;
 #[cfg(any(test, feature = "test-support"))]

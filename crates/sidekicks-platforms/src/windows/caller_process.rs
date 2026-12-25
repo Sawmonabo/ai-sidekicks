@@ -25,9 +25,10 @@ use crate::caller_process::ParentProcess;
 use crate::socket::connection::{SocketUse, peer_read_error};
 use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{PinnedProcess, open_process};
+use crate::windows::private_folder::{ParentAccess, hold_private_parent};
 use crate::windows::process_start::read_parent_id;
 use crate::windows::process_user::ProcessUser;
-use crate::windows::socket::unix_domain::{UnixDomainStream, private_socket_path};
+use crate::windows::socket::unix_domain::UnixDomainStream;
 
 /// Pins the named pipe's peer and checks that its process token names this account. Returns
 /// `None` for a peer that cannot be pinned, has exited or is no longer named by the pipe. Fails
@@ -62,7 +63,7 @@ pub(crate) fn connect_pinned(
     // All blocking work stays together so cancellation cannot release the directory guard in
     // the middle of a connect. A probe never receives a stream it could write to.
     let guarded = match purpose {
-        SocketUse::Service => Some(private_socket_path(path)?),
+        SocketUse::Service => Some(hold_private_parent(path, ParentAccess::Existing)?),
         SocketUse::Probe => None,
     };
     let path = guarded.as_ref().map_or(path, |(path, _)| path.as_path());

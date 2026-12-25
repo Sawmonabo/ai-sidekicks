@@ -12,6 +12,8 @@ use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{ROOT, getuid};
 
+#[cfg(target_os = "macos")]
+use crate::macos::access_control_list::{FolderRights, grants_others};
 use crate::posix::error_codes::is_link_loop;
 use crate::posix::private_folder::PRIVATE_FOLDER_MODE;
 use crate::volume::user_folder_name;
@@ -48,8 +50,7 @@ pub(crate) fn create_user_folder_in(place: &Path) -> io::Result<Option<PathBuf>>
     }
     // An access list entry grants what the mode does not show.
     #[cfg(target_os = "macos")]
-    if crate::macos::access_control_list::grants_others_delete_child(&opened_place, user.as_raw())?
-    {
+    if grants_others(&opened_place, user.as_raw(), FolderRights::DeleteChild)? {
         return Ok(None);
     }
     match mkdirat(&opened_place, name.as_str(), Mode::S_IRWXU) {

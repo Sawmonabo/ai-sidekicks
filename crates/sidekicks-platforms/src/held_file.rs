@@ -6,18 +6,70 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::AtomicWriteError;
-use crate::entry_identity::EntryIdentity;
+use crate::entry_identity::{EntryIdentity, require_named_entry};
 use crate::open_file_identity;
 #[cfg(unix)]
 use crate::posix::entry_identity::{is_marked_for_deletion, named_identity};
+#[cfg(unix)]
+use crate::posix::private_folder::{open_private_lock_file, verify_private_lock_file};
 #[cfg(target_os = "windows")]
 use crate::windows::entry_identity::{is_marked_for_deletion, named_identity};
+#[cfg(target_os = "windows")]
+use crate::windows::private_folder::{open_private_lock_file, verify_private_lock_file};
 
-// How many fresh names a held create tries: a name is lost only when a sweep removed the file in
-// the instant between its create and its lock.
+// A sweep can remove the writer's file between its creation and its lock.
 const HELD_CREATE_ATTEMPTS: usize = 8;
+
+/// An exclusive file lock in a private directory. Both handles stay open through the hold.
+/// Dropping the value releases the lock before its directory.
+#[derive(Debug)]
+pub struct PrivateFileLock {
+    _file: File,
+    _parent: File,
+}
+
+impl PrivateFileLock {
+    /// Waits until the deadline or cancellation for a private lock on `path`. Fails if
+    /// either the file or its parent is replaced or becomes unsafe while waiting, or on an
+    /// I/O error. Blocking, for a caller already on the blocking pool.
+    pub fn acquire(path: &Path, deadline: Instant, cancel: &CancellationToken) -> io::Result<Self> {
+        const RETRY: Duration = Duration::from_millis(50);
+        let remaining = || {
+            if cancel.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+        };
+        let parent_path = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        remaining()?;
+        let (file, parent) = open_private_lock_file(path)?;
+        loop {
+            let wait = remaining()?;
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(wait.min(RETRY)),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        remaining()?;
+        verify_private_lock_file(&file, &parent)?;
+        require_named_entry(parent_path, &parent)?;
+        require_named_entry(path, &file)?;
+        remaining()?;
+        Ok(Self {
+            _file: file,
+            _parent: parent,
+        })
+    }
+}
 
 /// Makes a file through `create` (a new file under a fresh name at each call), locks it until it
 /// is closed and checks the name still names it, trying a fresh name when a sweep removed the file

@@ -1,6 +1,6 @@
 //! A file's or a folder's access list on macOS: its removal, whose entries a mode change leaves in
 //! place, so a folder made private keeps none it inherited from its parent, and the read of whether
-//! it lets another account remove or rename the entries of a folder.
+//! it grants access to another account.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -26,12 +26,17 @@ const ACL_NEXT_ENTRY: libc::c_int = -1;
 // `ACL_EXTENDED_ALLOW` of the SDK's `acl_tag_t`: an entry that grants what it names.
 const ACL_EXTENDED_ALLOW: libc::c_int = 1;
 
-// `ACL_DELETE_CHILD` of the SDK's `acl_perm_t`: the right to remove or rename a folder's entries.
-const ACL_DELETE_CHILD: u64 = 1 << 6;
-
 // `ACL_ENTRY_ONLY_INHERIT` of the SDK's `acl_flag_t`: an entry only passed down, which grants
 // nothing on the folder itself.
 const ACL_ENTRY_ONLY_INHERIT: libc::c_int = 1 << 8;
+
+/// Rights checked on the open directory itself.
+pub(crate) enum FolderRights {
+    /// Any grant of access to the directory.
+    Any,
+    /// The right to remove or rename a child entry.
+    DeleteChild,
+}
 
 unsafe extern "C" {
     // `filesec_t filesec_init(void)`, declared in the SDK's `sys/fcntl.h`: a new, empty file
@@ -100,11 +105,18 @@ pub(crate) fn remove_access_control_list(file: &File) -> io::Result<()> {
     removed
 }
 
-/// Whether the access list of the open folder `folder` lets an account other than the user
-/// `user` and root remove or rename its entries: an allowing entry that is not only passed down
-/// and grants `delete_child` to any other account or group. A folder with no access list, or on a
-/// volume that keeps none, grants none. Fails with the system's error.
-pub(crate) fn grants_others_delete_child(folder: &File, user: libc::uid_t) -> io::Result<bool> {
+/// Whether the open directory's access list grants `rights` to an account besides this
+/// user and root. Ignores entries only passed to children. Fails on a read error.
+pub(crate) fn grants_others(
+    folder: &File,
+    user: libc::uid_t,
+    rights: FolderRights,
+) -> io::Result<bool> {
+    // ACL_DELETE_CHILD from the SDK's acl_perm_t.
+    let mask = match rights {
+        FolderRights::Any => u64::MAX,
+        FolderRights::DeleteChild => 1 << 6,
+    };
     // SAFETY: the descriptor is the open folder's, alive for the call.
     let acl = unsafe { acl_get_fd_np(folder.as_raw_fd(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
@@ -122,15 +134,15 @@ pub(crate) fn grants_others_delete_child(folder: &File, user: libc::uid_t) -> io
     // SAFETY: `acl` is a live list, and `entry` a live slot the call writes an entry of it into.
     while unsafe { acl_get_entry(acl.0, entry_id, &raw mut entry) } == 0 {
         entry_id = ACL_NEXT_ENTRY;
-        if grants_delete_child(entry)? && !trusted.contains(&qualifier(entry)?) {
+        if grants_access(entry, mask)? && !trusted.contains(&qualifier(entry)?) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-// Whether `entry`, of a live list, allows `delete_child` on the folder itself.
-fn grants_delete_child(entry: *mut c_void) -> io::Result<bool> {
+// Whether the entry allows any right in the mask on the folder itself.
+fn grants_access(entry: *mut c_void, mask: u64) -> io::Result<bool> {
     let mut tag: libc::c_int = 0;
     // SAFETY: `entry` is an entry of a live list, and `tag` a live slot the call writes.
     if unsafe { acl_get_tag_type(entry, &raw mut tag) } != 0 {
@@ -151,7 +163,7 @@ fn grants_delete_child(entry: *mut c_void) -> io::Result<bool> {
         -1 => return Err(io::Error::last_os_error()),
         flag => flag == 1,
     };
-    Ok(tag == ACL_EXTENDED_ALLOW && rights & ACL_DELETE_CHILD != 0 && !is_only_passed_down)
+    Ok(tag == ACL_EXTENDED_ALLOW && rights & mask != 0 && !is_only_passed_down)
 }
 
 // The UUID of the account or group `entry`, of a live list, names.
