@@ -180,7 +180,7 @@ pub(crate) fn compose_claude_launcher(
             Arc::clone(&services.ports.raw_provider_messages),
             &services.data_folder,
         )
-        .handing_over(Arc::clone(own_setup)),
+        .with_settings(Arc::clone(own_setup), Arc::clone(&services.command_search)),
     )
 }
 

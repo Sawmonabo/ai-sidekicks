@@ -1,27 +1,79 @@
-//! Claude Code offers two settings to later sessions and an action on each terminal installation.
+//! Claude Code's account choices, shared command timeout and terminal plugin action.
+
+use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use futures::{FutureExt as _, future::BoxFuture};
+use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::provider::settings::ProviderPlaceReading;
-use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::settings::{ProviderAction, ProviderSettings};
-
-use crate::lifecycle::ClaudeDriver;
-
-use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::declaration::{
     PROVIDER_DECLARATION_TEXT_MAX_LEN, ProviderActionPlaces, ProviderActionWords,
     ProviderChoiceOption, ProviderChoiceOptions, ProviderDeclarationId, ProviderDeclarationText,
     ProviderRow, ProviderSettingControl, ProviderValueText,
 };
+use sidekicks_contracts::provider::settings::ProviderPlaceReading;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::settings::{ProviderAction, ProviderSettings};
 use sidekicks_std::text_cut::cut_to_code_points;
 
+use crate::lifecycle::ClaudeDriver;
 use crate::session::answered_commands::{
     ClaudeAdvisorChoices, ClaudeCommandChoices, ClaudeOutputStyleDescriptions,
 };
 use crate::session::establishment::context::{
     CLAUDE_ADVISOR_ROW_ID, CLAUDE_OUTPUT_STYLE_ROW_ID, read_claude_row_choice, read_claude_row_text,
 };
+
+const COMMAND_TIMEOUT_ROW_ID: &str = "commandTimeoutHours";
+const COMMAND_TIMEOUT_HOURS: RangeInclusive<u8> = 2..=168;
+
+/// Compare session settings on resume. The maximum applies at the next process start and
+/// changing it alone must never displace a live process.
+pub(crate) fn session_rows(
+    rows: &ProviderRowValues,
+) -> impl Iterator<Item = (&ProviderDeclarationId, &ProviderRowValue)> {
+    rows.as_map()
+        .iter()
+        .filter(|(id, _)| id.as_str() != COMMAND_TIMEOUT_ROW_ID)
+}
+
+/// The command timeout in hours, shared by every Claude Code account.
+pub(crate) struct ClaudeCommandTimeout(u8);
+
+impl ClaudeCommandTimeout {
+    /// Settings and process launches use the same range and default for an unset row.
+    pub(crate) fn read(rows: &ProviderRowValues) -> Self {
+        let hours = read_claude_row_text(rows, COMMAND_TIMEOUT_ROW_ID)
+            .and_then(|text| text.parse::<u8>().ok())
+            .filter(|hours| COMMAND_TIMEOUT_HOURS.contains(hours))
+            .unwrap_or(12);
+        Self(hours)
+    }
+
+    /// The maximum to offer a new process when Claude Code has no explicit setting.
+    pub(crate) fn maximum(&self) -> Duration {
+        Duration::from_hours(u64::from(self.0))
+    }
+
+    fn row(&self) -> ProviderRow {
+        let options = COMMAND_TIMEOUT_HOURS
+            .map(|hours| ProviderChoiceOption {
+                value: ProviderValueText::new(hours.to_string()).expect("a short hour count"),
+                label: written_text(&format!("{hours} hours")),
+                line: None,
+                unavailable_reason: None,
+            })
+            .collect();
+        compose_choice_row(
+            COMMAND_TIMEOUT_ROW_ID,
+            "Maximum command timeout",
+            "Bash and PowerShell · All accounts · Explicit settings take precedence",
+            Some(self.0.to_string()),
+            None,
+            ProviderChoiceOptions::new(options).expect("the hour choices fit a provider row"),
+        )
+    }
+}
 
 impl ProviderSettings for ClaudeDriver {
     fn read_rows<'a>(
@@ -30,7 +82,9 @@ impl ProviderSettings for ClaudeDriver {
         places: &'a [ProviderPlaceReading],
     ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>> {
         async move {
+            let timeout = ClaudeCommandTimeout::read(&app_values);
             let mut rows = self.read_rows(app_values).await?;
+            rows.push(timeout.row());
             rows.push(ProviderRow::Action {
                 id: self.row_id(),
                 is_terminal_plugin: true,

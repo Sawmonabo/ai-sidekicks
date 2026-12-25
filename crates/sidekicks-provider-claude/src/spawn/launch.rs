@@ -20,6 +20,7 @@ use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::account::credential_home::{ensure_agent_memory_link, is_account_home};
+use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -154,10 +155,14 @@ pub(crate) struct ClaudeProcessLauncher {
     data_folder: PathBuf,
     control_only_folder: PathBuf,
     private_files_folder: PathBuf,
-    // The person's own setup, handed to an account's home before a process starts on it; none for
-    // a test's launcher.
-    own_setup: Option<Arc<ClaudeOwnSetup>>,
+    // A standalone test launcher has no personal or machine settings.
+    settings: Option<LaunchSettingsSources>,
     live: Mutex<LiveProcesses>,
+}
+
+struct LaunchSettingsSources {
+    own_setup: Arc<ClaudeOwnSetup>,
+    command_search: Arc<ProviderCommandSearch>,
 }
 
 // The processes started and not yet exited, and the deadline of the daemon's stop once it began.
@@ -194,14 +199,21 @@ impl ClaudeProcessLauncher {
                 .fold(data_folder.to_path_buf(), |folder, name| folder.join(name)),
             private_files_folder: compose_claude_private_files_folder(data_folder),
             data_folder: data_folder.to_path_buf(),
-            own_setup: None,
+            settings: None,
             live: Mutex::new(LiveProcesses::default()),
         }
     }
 
-    /// The launcher handing `own_setup` to the account's home a process runs on before it starts.
-    pub(crate) fn handing_over(mut self, own_setup: Arc<ClaudeOwnSetup>) -> Self {
-        self.own_setup = Some(own_setup);
+    /// Read the person's setup and machine preferences again before each process starts.
+    pub(crate) fn with_settings(
+        mut self,
+        own_setup: Arc<ClaudeOwnSetup>,
+        command_search: Arc<ProviderCommandSearch>,
+    ) -> Self {
+        self.settings = Some(LaunchSettingsSources {
+            own_setup,
+            command_search,
+        });
         self
     }
 
@@ -232,7 +244,7 @@ impl ClaudeProcessLauncher {
                 ensure_agent_memory_link(&self.data_folder, &crate::DESCRIPTOR, &account_home)
                     .await
                     .map_err(ClaudeLaunchError::MemoryLink)?;
-                if let Some(own_setup) = &self.own_setup {
+                if let Some(LaunchSettingsSources { own_setup, .. }) = &self.settings {
                     own_setup
                         .sync_project_trust(&account_home, &launch.environment)
                         .await?;

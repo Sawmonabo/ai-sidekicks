@@ -106,8 +106,8 @@ pub struct CreateSessionParams {
     /// an option left out keeps the provider's default. What the provider reports is read through
     /// `observed_binding_for`.
     pub options: Vec<ProviderOptionSetting>,
-    /// The values set in the app on the rows the driver declares, passed to the process through
-    /// the provider's own command-line layer; a row left out follows the provider's own settings.
+    /// The app's provider preferences for this session. An omitted row uses the driver's
+    /// declared default. The driver reads process preferences again at each launch.
     pub row_values: ProviderRowValues,
     /// The daemon's callback tools (gated on `callbackTools`); a driver may host them as an
     /// ephemeral tool server, under whose name they then surface.

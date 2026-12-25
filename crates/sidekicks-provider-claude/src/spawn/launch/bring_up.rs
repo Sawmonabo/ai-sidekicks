@@ -51,6 +51,7 @@ use crate::spawn::arguments::{
     ClaudeArgumentsRequest, ClaudeConversationStart, ClaudeToolServerSources,
     compose_claude_arguments,
 };
+use crate::spawn::environment::with_headless_defaults;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher, initialize_reply};
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::{
@@ -310,7 +311,15 @@ pub(crate) async fn bring_up_claude_process(
                 arguments,
                 settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
                 project_tool_servers,
-                environment: executable.environment.clone(),
+                environment: with_headless_defaults(
+                    executable.environment.clone(),
+                    spawn.path_rules,
+                    launcher
+                        .settings
+                        .as_ref()
+                        .map(|s| s.command_search.as_ref()),
+                )
+                .await?,
                 working_folder: legs.working_directory.clone(),
                 provider_session_id: request.provider_session_id,
                 account: request.account,

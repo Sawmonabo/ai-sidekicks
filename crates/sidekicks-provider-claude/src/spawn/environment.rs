@@ -4,16 +4,18 @@
 //! daemon keeps in the providers' scratch folder for each configuration home, the daemon's plugin
 //! home signed in nowhere with its scratch folder beside it, a throwaway folder that holds all
 //! three for one read, or a throwaway folder on an account's own credential store; or, for a read
-//! that fills a server entry's variables, no home at all. The variables the app sets on every
-//! process travel in its settings document, never here, and a session that set its `Auto memory`
-//! switch starts without the inherited auto-memory variable.
+//! that fills a server entry's variables, no home at all. Session defaults travel in the launch
+//! environment so Claude Code's settings can override them. The settings document carries the
+//! variables the app sets on every process.
 
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::scratch_folder::scratch_folder_key;
 use sidekicks_provider::spawn_environment::{
@@ -27,9 +29,8 @@ use crate::account::credentials::{
     API_KEY_VARIABLE, CONFIG_FOLDER_VARIABLE, OAUTH_REFRESH_TOKEN_VARIABLE, OAUTH_SCOPES_VARIABLE,
     OAUTH_TOKEN_VARIABLE, SECURE_STORAGE_FOLDER_VARIABLE,
 };
+use crate::settings_rows::ClaudeCommandTimeout;
 use crate::spawn::settings::telemetry_switches::CLAUDE_TELEMETRY_VARIABLES;
-
-use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
 
 // The person's telemetry settings no Claude Code process inherits, so its exports reach only the
 // daemon's receiver: every `OTEL_` name, the undocumented `ANT_OTEL_` aliases and the switches
@@ -497,6 +498,30 @@ pub(crate) fn compose_claude_person_config_environment(
         )],
         CLAUDE_TELEMETRY_WITHHELD,
     )
+}
+
+/// Adds defaults only to the session process, after merging the launch environment. An explicit
+/// value, even an empty one, wins. Claude Code applies its own settings and policy over these
+/// values and decides which calls qualify under its disable switches and timing thresholds.
+pub(crate) async fn with_headless_defaults(
+    mut environment: Vec<(String, String)>,
+    rules: PathRules,
+    command_search: Option<&ProviderCommandSearch>,
+) -> Result<Vec<(String, String)>, DriverError> {
+    const AUTO: &str = "CLAUDE_AUTO_BACKGROUND_TASKS";
+    const MAXIMUM: &str = "BASH_MAX_TIMEOUT_MS";
+    if rules.environment_value(&environment, AUTO).is_none() {
+        environment.push((AUTO.to_owned(), "1".to_owned()));
+    }
+    if rules.environment_value(&environment, MAXIMUM).is_none() {
+        let rows = match command_search {
+            Some(search) => search.provider_rows(&DESCRIPTOR.provider_id()).await?,
+            None => Default::default(),
+        };
+        let maximum = ClaudeCommandTimeout::read(&rows).maximum();
+        environment.push((MAXIMUM.to_owned(), maximum.as_millis().to_string()));
+    }
+    Ok(environment)
 }
 
 /// `environment` without the inherited auto-memory variable where the session set its `Auto memory`

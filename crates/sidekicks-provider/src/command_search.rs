@@ -15,9 +15,8 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::driver::contract::error::DriverError;
-use crate::installation::command_override;
 use semver::Version;
+use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
@@ -31,7 +30,9 @@ use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::OnceCell;
 
 use crate::driver::ProviderDescriptor;
+use crate::driver::contract::error::DriverError;
 use crate::driver::install_table::InstallFolderBase;
+use crate::installation::command_override;
 use crate::program_run::{ProgramRunRequest, run_program_to_end};
 use crate::spawn_environment::{place_folder_first_on_search_path, remove_environment_names};
 use crate::spawned_version::parse_cli_version_report;
@@ -96,11 +97,34 @@ impl ProviderCommandSearch {
         }
     }
 
-    /// Resolve overrides from the same source that handles Settings edits.
+    /// Resolve command paths and launch settings from the source that handles Settings edits.
     #[must_use]
     pub fn with_settings(mut self, settings: Arc<dyn MachineSettingsReader>) -> Self {
         self.settings = Some(settings);
         self
+    }
+
+    async fn launch_settings(&self) -> Result<MachineSettings, DriverError> {
+        let Some(settings) = &self.settings else {
+            return Ok(MachineSettings::default());
+        };
+        settings
+            .read_machine_settings()
+            .await
+            .map_err(DriverError::Internal)
+    }
+
+    /// The current machine preferences for a provider, even on a session's relaunch.
+    pub async fn provider_rows(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<ProviderRowValues, DriverError> {
+        let file = self.launch_settings().await?;
+        Ok(file
+            .provider_settings
+            .into_map()
+            .remove(provider)
+            .unwrap_or_default())
     }
 
     /// The path to launch in one place, or automatic lookup. A read error fails the launch.
@@ -109,13 +133,7 @@ impl ProviderCommandSearch {
         provider: &ProviderId,
         place: Option<&Place>,
     ) -> Result<Option<String>, DriverError> {
-        let Some(settings) = &self.settings else {
-            return Ok(None);
-        };
-        let file = settings
-            .read_machine_settings()
-            .await
-            .map_err(DriverError::Internal)?;
+        let file = self.launch_settings().await?;
         Ok(
             command_override(&file.provider_command_paths, provider, place)
                 .map(|path| path.as_str().to_owned()),

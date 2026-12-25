@@ -512,9 +512,8 @@ pub struct MachineSettings {
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>")]
     pub editor_id: Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>,
-    /// The values set in the app on the Settings rows each provider's driver declares, written by
-    /// `provider.update` and passed to the app's own sessions; empty until one is set, while each
-    /// provider's own values are followed.
+    /// Settings values written by `provider.update`. An omitted row uses the default declared
+    /// by its provider's driver.
     #[garde(dive)]
     pub provider_settings: ProviderSettingValues,
     /// Each provider's `Command` path per place, written by `provider.update`; a place without one

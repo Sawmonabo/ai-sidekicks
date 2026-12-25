@@ -47,6 +47,7 @@ use crate::session::errors::{
 use crate::session::slots::ClaudeResumeSlot;
 use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::ultracode::requested_claude_ultracode;
+use crate::settings_rows::session_rows;
 use crate::spawn::arguments::ClaudeConversationStart;
 
 /// The turn a resumed process continues: the run in progress on the binding the resume answers,
@@ -355,7 +356,7 @@ pub(crate) fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionPara
             == params.callback_tools.as_deref().unwrap_or_default()
         && requested.agent_pack == params.agent_pack
         && matches_requested_agents(live, params)
-        && requested.row_values == params.row_values
+        && session_rows(&requested.row_values).eq(session_rows(&params.row_values))
         && legs.output_schema == params.output_schema
         && claude_full_model_id(&live.initialize, &settings.running_model)
             == claude_full_model_id(&live.initialize, params.model.as_str())

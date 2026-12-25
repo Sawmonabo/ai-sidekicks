@@ -204,15 +204,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         // Its two update switches, so the build recorded at start is the one that runs.
         ("DISABLE_AUTOUPDATER", "1"),
         ("DISABLE_UPDATES", "1"),
-        // A tool-server call, or a helper started in the foreground, still running after 120 s
-        // moves to the background.
-        ("CLAUDE_AUTO_BACKGROUND_TASKS", "1"),
         // Set, the variable decides the cross-session inbox, so a remote flag cannot close it.
         ("CLAUDE_CODE_HARBOR_KITE", "1"),
         // A waiting dialog arms no deadline.
         ("CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS", "0"),
-        // A background command's `timeout` is honored up to Claude Code's own cap.
-        ("BASH_MAX_TIMEOUT_MS", "2147483647"),
         // The question tool's two switches: options carry markdown previews, and the tool also
         // asks text and number questions under a title; unset, a process asks neither.
         ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown"),
@@ -290,7 +285,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     agent_tool_instructions: AgentToolInstructions::OnConnection,
     // A held call costs it no model pass, so a wait holds the call open.
     agent_tool_wait: AgentToolWait::Held,
-    // A tool-server call still running after 120 s moves to its own background task.
+    // Claude Code decides which calls it can move to the background.
     agent_tool_long_call: AgentToolLongCall::ProviderBackgrounds,
     offers_helper_depth: true,
     // Its own wake-up tool, so it is not offered the daemon's reminder tool.

@@ -30,13 +30,13 @@ pub enum ProviderRowValue {
     Value(#[schemars(with = "NullableSchema<ProviderValueText>")] Option<ProviderValueText>),
 }
 
-/// One provider's values of the Settings rows its driver declares, by row. A row left out follows
-/// the provider's own value. A row id never reads `__proto__`, which its pattern excludes, and the
+/// One provider's values of the Settings rows its driver declares, by row. An omitted row uses
+/// the driver's declared default. A row id never reads `__proto__`, which its pattern excludes. The
 /// schema refuses it too.
 pub type ProviderRowValues = Record<ProviderDeclarationId, ProviderRowValue>;
 
-/// Each provider's values of its declared Settings rows, by provider; a provider left out follows
-/// its own values on every row. A provider id never reads `__proto__`, which its pattern excludes,
+/// Each provider's values of its declared Settings rows, by provider. An omitted provider uses
+/// each row's default. A provider id never reads `__proto__`, which its pattern excludes,
 /// and the schema refuses it too.
 pub type ProviderSettingValues = Record<ProviderId, ProviderRowValues>;
 
