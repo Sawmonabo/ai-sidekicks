@@ -7,7 +7,7 @@ import { MissingTargetLine } from "#renderer/components/MissingTargetLine/Missin
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";

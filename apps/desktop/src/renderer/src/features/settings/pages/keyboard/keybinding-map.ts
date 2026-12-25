@@ -9,7 +9,7 @@
 // whether its chord can be bound. Letters follow the layout
 // unless Alt or a non-Latin key requires the physical position.
 
-import { isAltGraphPress } from "#renderer/registries/keybindings/chord.js";
+import { isAltGraphPress, isModifierKey } from "#shared/chord.js";
 import { reservedChordReason } from "#renderer/registries/keybindings/audit.js";
 import { type Keybinding } from "#renderer/registries/commands/keybinding.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
@@ -17,7 +17,7 @@ import { GROUP_ROW_ORDER } from "#renderer/registries/commands/groups.js";
 import type { KeyboardMap } from "#shared/preload-api.js";
 import { appFuzzyMatcher, matchesName } from "#renderer/lib/fuzzy-matcher.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import {
   SPELLED_MODIFIER_TOKENS,
@@ -176,28 +176,6 @@ export function matchKeybindingRows(
   return [...matched];
 }
 
-/** A command's place in its group's declared order; a command the group does not list goes last. */
-function rankInGroup(command: Pick<CommandDefinition, "group" | "title">): number {
-  const rank = GROUP_ROW_ORDER[command.group]?.indexOf(command.title) ?? -1;
-  return rank === -1 ? Number.MAX_SAFE_INTEGER : rank;
-}
-
-/** The strings one row offers the scorer; the chord is dropped where the row has none. */
-function matchCandidatesOf(row: KeybindingRow, convention: KeyboardConvention): readonly string[] {
-  return [row.title, ...row.chords.map((chord) => formatChordForPlatform(chord, convention))];
-}
-
-/** Keys that are only ever held, never the key OF a chord. */
-const MODIFIER_KEYS: ReadonlySet<string> = new Set([
-  "Alt",
-  "AltGraph",
-  "CapsLock",
-  "Control",
-  "Meta",
-  "OS",
-  "Shift",
-]);
-
 /**
  * Read one keystroke as a chord, a cancellation, a clearing, or nothing yet.
  *
@@ -218,7 +196,7 @@ export function readChordFromEvent(
   if (bare && (event.key === "Backspace" || event.key === "Delete")) {
     return { outcome: "cleared" };
   }
-  if (MODIFIER_KEYS.has(event.key)) {
+  if (isModifierKey(event.key) || isModifierKey(event.code)) {
     return { outcome: "incomplete", heldModifiers: held };
   }
   const keyToken =
@@ -263,4 +241,15 @@ export function readHeldModifiersFromEvent(
     Shift: event.shiftKey,
   };
   return SPELLED_MODIFIER_TOKENS.filter((token) => held[token]);
+}
+
+/** A command's place in its group's declared order; a command the group does not list goes last. */
+function rankInGroup(command: Pick<CommandDefinition, "group" | "title">): number {
+  const rank = GROUP_ROW_ORDER[command.group]?.indexOf(command.title) ?? -1;
+  return rank === -1 ? Number.MAX_SAFE_INTEGER : rank;
+}
+
+/** The strings one row offers the scorer; the chord is dropped where the row has none. */
+function matchCandidatesOf(row: KeybindingRow, convention: KeyboardConvention): readonly string[] {
+  return [row.title, ...row.chords.map((chord) => formatChordForPlatform(chord, convention))];
 }

@@ -2,8 +2,9 @@
 // browser would: the host's own text bindings, each a `Selection.modify` step, and a page step,
 // which `Selection.modify` lacks, taken line by line as the browser's own page move takes it.
 
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { SelectionGranularity } from "#renderer/lib/chord/convention/selection-keys.js";
+import { isAltGraphPress } from "#shared/chord.js";
 
 /** How one shift-press moves the focus end. */
 export interface SelectionExtension {
@@ -23,7 +24,7 @@ const PAGE_STEP_LINE_LIMIT = 1024;
  * one with two modifiers beside Shift.
  */
 export function extensionOf(event: KeyboardEvent): SelectionExtension | undefined {
-  if (!event.shiftKey) {
+  if (!event.shiftKey || event.isComposing || isAltGraphPress(event, HOST_KEYBOARD_CONVENTION)) {
     return undefined;
   }
   const held = (["alt", "ctrl", "meta"] as const).filter((modifier) => event[`${modifier}Key`]);
@@ -84,7 +85,7 @@ export function extendSelection(browserSelection: Selection, extension: Selectio
 function pageStepOf(ownerDocument: Document): number | undefined {
   const focused = ownerDocument.activeElement;
   const ownerWindow = ownerDocument.defaultView;
-  if (!(focused instanceof HTMLElement) || ownerWindow === null) {
+  if (ownerWindow === null || !(focused instanceof ownerWindow.HTMLElement)) {
     return undefined;
   }
   const overflowY = ownerWindow.getComputedStyle(focused).overflowY;

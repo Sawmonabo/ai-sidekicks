@@ -28,9 +28,10 @@ import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/r
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { widestCompactCount } from "#renderer/lib/wire/figures.js";
+import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 import { readWorkflowSelection } from "#renderer/services/workflow-input.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { tokenReference } from "#renderer/styles/tokens.js";
@@ -396,10 +397,7 @@ export function WorkflowCanvas({
       select([id]);
       return;
     }
-    if (
-      event.getModifierState(HOST_KEYBOARD_CONVENTION.applicationModifier) &&
-      event.code === "KeyA"
-    ) {
+    if (matchesApplicationKey(event.nativeEvent, "a")) {
       event.preventDefault();
       select(boxes.map((box) => box.id));
       return;
@@ -569,6 +567,7 @@ export function WorkflowCanvas({
             selectionOnDrag
             panOnScroll
             zoomOnScroll={false}
+            zoomActivationKeyCode={HOST_KEYBOARD_CONVENTION.applicationModifier}
             panOnDrag={[1]}
             panActivationKeyCode="Space"
             snapToGrid

@@ -37,11 +37,11 @@ import {
   LAST_UNDRAWN_ITEM_ATTRIBUTE,
   UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
 } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { type OffScreenMeasurement } from "#renderer/lib/off-screen-measurement.js";
 import { isHighSurrogate } from "#renderer/lib/text/pieces.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { useIntralineSegmentCache } from "../hooks/useIntralineSegmentCache.js";
 import { useDiffSyntax } from "../hooks/useDiffSyntax.js";
 import type { DiffSyntax } from "../syntax.js";

@@ -10,6 +10,7 @@ import type { PreviewInputMessageId, PreviewPageId } from "@ai-sidekicks/contrac
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { PageKeys } from "./keys.js";
+import type { KeyboardInputRules } from "#shared/chord.js";
 import type {
   PreviewChord,
   PreviewPlacement,
@@ -25,6 +26,7 @@ import { PageDebugger } from "./debugger.js";
 import { installPageMenu } from "./menu.js";
 
 interface PageOptions {
+  readonly keyboard: KeyboardInputRules;
   readonly pageId: PreviewPageId;
   readonly sessionId: SessionId | undefined;
   readonly partition: Session;
@@ -58,11 +60,13 @@ export class HostedPage {
   #dock: Rectangle | undefined;
   #stopDock: (() => void) | undefined;
   #detached = false;
-  readonly #keys = new PageKeys();
+  readonly #keys: PageKeys;
+  #inputGeneration = 0;
   readonly ready: Promise<void>;
 
   public constructor(options: PageOptions) {
     this.#options = options;
+    this.#keys = new PageKeys(options.keyboard);
     const { sessionId, pageId, partition, client, onFailure } = options;
     this.#view = createPreviewView(partition);
     const contents = this.#view.webContents;
@@ -96,6 +100,7 @@ export class HostedPage {
       event.preventDefault();
     });
     const localInput = (): void => {
+      this.#inputGeneration++;
       if (!this.#relayed) return;
       this.#relayed = undefined;
       void client()
@@ -104,14 +109,27 @@ export class HostedPage {
           onFailure("Couldn’t report the local page input.");
         });
     };
+    const invalidateInput = (): void => {
+      this.#inputGeneration++;
+      this.#keys.cancelHold();
+    };
+    contents.on("blur", invalidateInput);
+    contents.on("did-start-navigation", invalidateInput);
     contents.on("before-mouse-event", (_event, input) => {
       if (input.type === "mouseDown") localInput();
     });
     contents.on("before-input-event", (event, input) => {
-      if (input.type !== "keyDown") return;
-      localInput();
+      if (input.type === "keyDown") localInput();
       const address = this.#placement?.address;
-      if (!address || input.isComposing) return;
+      if (!address || !address.visible || this.#frozen || input.isComposing) return;
+      const { windowId, paneId, sessionId, pageId: activePageId } = address;
+      const target = { windowId, paneId, sessionId, pageId: activePageId };
+      if (input.type === "keyUp") {
+        const up = this.#keys.release(input);
+        if (up) options.onChord({ ...target, ...up, phase: "release" });
+        return;
+      }
+      if (input.type !== "keyDown") return;
       const answer = this.#keys.claim(input);
       if (!answer) return;
       event.preventDefault();
@@ -119,8 +137,16 @@ export class HostedPage {
         if (!input.isAutoRepeat) this.toggleTools();
         return;
       }
-      const { windowId, paneId, sessionId, pageId: activePageId } = address;
-      options.onChord({ windowId, paneId, sessionId, pageId: activePageId, ...answer });
+      const chord: PreviewChord = {
+        ...target,
+        ...answer.press,
+        phase: answer.action === "hold" ? "hold" : "press",
+      };
+      if (answer.action === "yield-to-copy") {
+        if (!input.isAutoRepeat) void this.#copyOrForward(chord);
+        return;
+      }
+      options.onChord(chord);
     });
     contents.on("devtools-opened", () => {
       const tools = contents.devToolsWebContents;
@@ -207,6 +233,25 @@ export class HostedPage {
     );
   }
 
+  async #copyOrForward(chord: PreviewChord): Promise<void> {
+    const generation = this.#inputGeneration;
+    const { contents } = this;
+    const copy = await pageMayHaveSelection(contents);
+    if (
+      generation !== this.#inputGeneration ||
+      this.#closed ||
+      this.#frozen ||
+      !this.belongsTo(chord) ||
+      !this.#placement?.address.visible ||
+      contents.isDestroyed() ||
+      !contents.isFocused()
+    ) {
+      return;
+    }
+    if (copy) contents.copy();
+    else this.#options.onChord(chord);
+  }
+
   #pageBounds(): Rectangle {
     const { width, height } = this.#view.getBounds();
     const dock = this.#dock;
@@ -246,6 +291,7 @@ export class HostedPage {
     }
     this.#placement = placement;
     if (address.bindings) {
+      this.#inputGeneration++;
       this.#keys.update(address.bindings);
       this.#conditions();
     }
@@ -268,6 +314,8 @@ export class HostedPage {
     const prior = this.#placement;
     if (!prior) return;
     this.#placement = undefined;
+    this.#inputGeneration++;
+    this.#keys.update(undefined);
     this.#motion = false;
     this.#marking = false;
     this.#capture++;
@@ -332,6 +380,7 @@ export class HostedPage {
   }
 
   public hold(motion = false): void {
+    this.#inputGeneration++;
     this.#capture++;
     this.#motion = motion;
     this.#marking = !motion;
@@ -361,6 +410,40 @@ export class HostedPage {
     this.debugger.disconnect();
     if (this.#signIn && !this.#signIn.isDestroyed()) this.#signIn.destroy();
     if (!this.contents.isDestroyed()) this.contents.close({ waitForBeforeUnload: false });
+  }
+}
+
+// The console's selection cannot answer for a page. Only an explicit empty selection may
+// trigger an interrupt. Never ask the page's scripts for the answer or transfer selected text.
+const READ_SELECTION = `(() => {
+  if (!document.hasFocus()) return true;
+  let field = document.activeElement;
+  while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+  if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+    return field.selectionStart === null || field.selectionStart !== field.selectionEnd;
+  }
+  return document.getSelection()?.isCollapsed !== true;
+})()`;
+
+async function pageMayHaveSelection(contents: WebContents): Promise<boolean> {
+  // An unresponsive page must neither delay a copy indefinitely nor run an interrupt later.
+  let expire: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (contents.focusedFrame !== contents.mainFrame || contents.isLoadingMainFrame()) return true;
+    const timeout = new Promise<boolean>((resolve) => {
+      expire = setTimeout(() => resolve(true), 500);
+    });
+    const reading: unknown = await Promise.race([
+      contents.executeJavaScriptInIsolatedWorld(1001, [{ code: READ_SELECTION }]),
+      timeout,
+    ]);
+    return (
+      reading !== false || contents.isDestroyed() || contents.focusedFrame !== contents.mainFrame
+    );
+  } catch {
+    return true;
+  } finally {
+    clearTimeout(expire);
   }
 }
 

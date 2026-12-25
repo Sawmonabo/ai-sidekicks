@@ -40,7 +40,7 @@ import { BootCover } from "#renderer/layout/AppShell/BootCover.js";
 import { useBootCover } from "#renderer/layout/AppShell/hooks/useBootCover.js";
 import { OfflineRestore } from "#renderer/features/settings/index.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { CommandPalette } from "#renderer/layout/CommandPalette/CommandPalette.js";
 import { describePaletteScope } from "#renderer/layout/CommandPalette/describe-scope.js";
@@ -62,6 +62,7 @@ import { useGoneSessionReturn } from "./hooks/useGoneSessionReturn.js";
 import { useHashRouteBinding } from "./hooks/useHashRouteBinding.js";
 import { useHeldPaste } from "./hooks/useHeldPaste.js";
 import { useWindowFocusRefresh } from "./hooks/useWindowFocusRefresh.js";
+import { PreviewKeyContext } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
 import { BoundChordContext } from "#renderer/components/ChordHint/ChordHint.js";
 import { AccountCycle } from "#renderer/layout/AccountCycle/AccountCycle.js";
 import { useAccountCycle } from "#renderer/layout/AccountCycle/hooks/useAccountCycle.js";
@@ -170,7 +171,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
     { bridge, frameStore, route, sessionStoreRegistry: appStores.sessionStoreRegistry },
     ownerWindow,
   );
-  const { palette, readBoundChord } = useWindowCommands({
+  const { palette, previewContext, readBoundChord } = useWindowCommands({
     cycleAccounts: cycle.press,
     route,
     lastOpenedSessionId,
@@ -225,54 +226,56 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
       }}
     >
       {hasServiceAnswered ? <WindowTitle {...props} /> : null}
-      <BoundChordContext value={readBoundChord}>
-        <SessionDestinationsProvider context={screenContext}>
-          {detachedPane ? (
-            <LiveAnnouncerProvider clock={clock}>
-              <DetachedPane
-                context={screenContext}
-                address={detachedPane}
-                windowId={props.openWindow.windowId}
-                onReturn={() =>
-                  windows.returnPane({ store: frameStore, openWindow: props.openWindow })
-                }
-              />
-              <CommandPalette
-                {...palette}
-                registry={commandRegistry}
-                convention={HOST_KEYBOARD_CONVENTION}
-                scopeLabel={describePaletteScope(route)}
-              />
-            </LiveAnnouncerProvider>
-          ) : (
-            <>
-              <SessionSearch bridge={bridge} frameStore={frameStore} />
-              <AppShell
-                context={screenContext}
-                screenRegistry={screenRegistry}
-                lastSettingsPage={appStores.lastSettingsPage}
-                palette={palette}
-                readBoundChord={readBoundChord}
-                isUpdateStaged={isUpdateStaged(updateReading.reading)}
-                isUnderBootCover={!hasServiceAnswered}
-                onWindowFloorChange={(floor) => {
-                  bridge.window
-                    .setMinimumSize(props.openWindow.windowId, floor)
-                    .catch((failure: unknown) => {
-                      recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
-                    });
-                }}
-              >
-                {isViewRoute(route) ? (
-                  <SessionViews context={screenContext} windows={windows} drag={drag} />
-                ) : (
-                  <AppRouter context={screenContext} />
-                )}
-              </AppShell>
-            </>
-          )}
-        </SessionDestinationsProvider>
-      </BoundChordContext>
+      <PreviewKeyContext value={previewContext}>
+        <BoundChordContext value={readBoundChord}>
+          <SessionDestinationsProvider context={screenContext}>
+            {detachedPane ? (
+              <LiveAnnouncerProvider clock={clock}>
+                <DetachedPane
+                  context={screenContext}
+                  address={detachedPane}
+                  windowId={props.openWindow.windowId}
+                  onReturn={() =>
+                    windows.returnPane({ store: frameStore, openWindow: props.openWindow })
+                  }
+                />
+                <CommandPalette
+                  {...palette}
+                  registry={commandRegistry}
+                  convention={HOST_KEYBOARD_CONVENTION}
+                  scopeLabel={describePaletteScope(route)}
+                />
+              </LiveAnnouncerProvider>
+            ) : (
+              <>
+                <SessionSearch bridge={bridge} frameStore={frameStore} />
+                <AppShell
+                  context={screenContext}
+                  screenRegistry={screenRegistry}
+                  lastSettingsPage={appStores.lastSettingsPage}
+                  palette={palette}
+                  readBoundChord={readBoundChord}
+                  isUpdateStaged={isUpdateStaged(updateReading.reading)}
+                  isUnderBootCover={!hasServiceAnswered}
+                  onWindowFloorChange={(floor) => {
+                    bridge.window
+                      .setMinimumSize(props.openWindow.windowId, floor)
+                      .catch((failure: unknown) => {
+                        recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
+                      });
+                  }}
+                >
+                  {isViewRoute(route) ? (
+                    <SessionViews context={screenContext} windows={windows} drag={drag} />
+                  ) : (
+                    <AppRouter context={screenContext} />
+                  )}
+                </AppShell>
+              </>
+            )}
+          </SessionDestinationsProvider>
+        </BoundChordContext>
+      </PreviewKeyContext>
       {cycle.mark ? <AccountCycle {...cycle.mark} /> : null}
     </SessionViewsContext>
   );

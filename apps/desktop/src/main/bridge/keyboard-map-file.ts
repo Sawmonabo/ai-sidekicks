@@ -17,6 +17,7 @@ import type {
 import * as z from "zod/mini";
 
 import type { KeyboardMap, KeyboardMapReading } from "#shared/preload-api.js";
+import { KEYBOARD_MAP_TEXT_MAX_LEN } from "#shared/chord.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import { isMissingPath } from "../services/missing-path.js";
 import { describeFailure } from "#shared/failure-message.js";
@@ -29,9 +30,6 @@ import {
 
 /** The file's name inside the app's user-data folder. */
 export const KEYBOARD_MAP_FILE_NAME = "keyboard-map.json";
-
-/** The longest command id or chord the file admits. */
-const KEYBOARD_MAP_TEXT_MAX_LEN = 256;
 
 const keyboardMapTextSchema = z
   .string()

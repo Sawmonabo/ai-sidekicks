@@ -1,7 +1,6 @@
 // The shape of one operating system's selection keys: the shift-presses that move the focus end of
 // a selection in read-only text, as its own text bindings move it, how much of the page a page
-// step leaves in view, the press that selects everything, and the presses that take a read-only
-// view to its start or its end. Each system's table sits in its keyboard convention.
+// step leaves in view, and the presses that take a read-only view to its start or its end.
 
 /** How far one shift-press moves the focus end. */
 export type SelectionGranularity =
@@ -24,8 +23,6 @@ export interface SelectionKeys {
    * where only its share of the page bounds the step.
    */
   readonly pageOverlapPx: number;
-  /** The presses that select everything in what has focus. */
-  readonly selectAll: readonly KeyChord[];
   /** The presses that take a read-only view to its start, and those that take it to its end. */
   readonly jumps: Readonly<Record<"start" | "end", readonly KeyChord[]>>;
 }

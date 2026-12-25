@@ -3,7 +3,7 @@ import { Fragment, useRef, useState, type ReactNode } from "react";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import {
   readChordFromEvent,

@@ -1,7 +1,13 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { createContext, useCallback, useSyncExternalStore } from "react";
 
 import type { KeybindingOverrideStore } from "../overrides/store.js";
 import type { KeybindingSnapshot } from "../overrides/store.js";
+import type { WindowWhenClauseContext } from "../../commands/when-clause/vocabulary.js";
+
+/** A native page's window scope, absent while the console cannot take shortcuts. */
+export const PreviewKeyContext: React.Context<WindowWhenClauseContext | undefined> = createContext<
+  WindowWhenClauseContext | undefined
+>(undefined);
 
 /**
  * Reads the override store from a component and re-renders when an override is written. It uses

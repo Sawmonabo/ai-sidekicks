@@ -2,7 +2,7 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { SessionInterruptOutcome } from "@ai-sidekicks/contracts/run/children";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";

@@ -7,7 +7,7 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
 import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import { BoundChordHint, ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";

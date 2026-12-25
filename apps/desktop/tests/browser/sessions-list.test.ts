@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { mountApp, SESSIONS_HASH, type MountedApp } from "../helpers/mount-app.js";
 import { crossMacrotaskBoundary } from "../helpers/macrotask-boundary.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 
 /** A screen other than Sessions, so a chord that navigated would move the window off it. */
 const WORKFLOWS_HASH = "#/workflows";

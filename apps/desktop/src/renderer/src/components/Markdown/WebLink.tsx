@@ -2,9 +2,9 @@ import { createContext, useContext, useMemo, useState } from "react";
 import { parseAppLink } from "@ai-sidekicks/contracts/app-link/uri";
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { navigationRoute } from "#renderer/routing/readers.js";
+import { KeyboardConventionContext } from "../ChordHint/ChordHint.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 import { RouteLink, type RouteNavigation } from "../RouteLink/RouteLink.js";
@@ -37,6 +37,7 @@ export function WebLink(props: {
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const links = useContext(LinkContext);
+  const convention = useContext(KeyboardConventionContext);
   const [refusal, setRefusal] = useState<Refusal | undefined>(undefined);
   if (!links) return <span className="meridian-markdown__link--inert">{props.children}</span>;
   const { labelText } = props;
@@ -82,10 +83,7 @@ export function WebLink(props: {
           data-address={props.address}
           onClick={(event) => {
             event.stopPropagation();
-            const modifier =
-              HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta"
-                ? event.metaKey
-                : event.ctrlKey;
+            const modifier = convention && event.getModifierState(convention.applicationModifier);
             void links.open(address, props.isOutput ? undefined : modifier).then(setRefusal);
           }}
         >

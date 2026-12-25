@@ -13,7 +13,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { isScreenBehindList } from "#renderer/store/window/store.js";
 import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { railDestinationFor } from "#renderer/routing/readers.js";
 import type { LastSettingsPage } from "#renderer/store/last-settings-page.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";

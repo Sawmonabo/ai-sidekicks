@@ -30,6 +30,7 @@ import {
 import { BANNER_ARGUMENT } from "@ai-sidekicks/contracts/app-identity";
 import { DAEMON_DATA_FOLDER_NAME } from "@ai-sidekicks/contracts/daemon/data";
 import { appFactsSwitches } from "#shared/app-facts.js";
+import { KEYBOARD_INPUT_RULES } from "#shared/chord.js";
 import { fixtureLaunchSwitches, type FixtureLaunch } from "#shared/fixture-launch.js";
 import { ConsoleThemeReport } from "./appearance/console-theme-report.js";
 import { KeptAppearance } from "./appearance/kept-record.js";
@@ -366,6 +367,7 @@ function startApplication(): void {
         },
       });
       const previewPages = new PreviewPages({
+        keyboard: KEYBOARD_INPUT_RULES[operatingSystem.platform],
         link: daemonLink,
         windows: openWindows,
         onFailure: (message) => {

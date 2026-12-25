@@ -2,7 +2,7 @@
 // palette, the chord table and the rail share one closed set, a chord for those that hold one, the
 // rows of the rail's controls and the sessions list and picker the rail opens.
 
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { RAIL_DESTINATIONS, type RailDestination } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";

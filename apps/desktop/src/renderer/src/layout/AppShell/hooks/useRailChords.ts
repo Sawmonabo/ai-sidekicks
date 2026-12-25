@@ -1,4 +1,4 @@
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import type { RailDestination } from "#renderer/routing/readers.js";
 import { SESSIONS_LIST_COMMAND } from "../../NavigationRail/commands.js";

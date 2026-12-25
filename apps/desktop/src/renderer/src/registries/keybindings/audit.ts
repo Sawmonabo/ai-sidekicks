@@ -3,11 +3,17 @@
 //
 // Preparing the bindings uses the same parser and conflict rules as installing them.
 
-import { prepareBindings, detectConflicts, type KeybindingConflict } from "./conflicts.js";
+import {
+  prepareBindings,
+  detectConflicts,
+  type KeybindingConflict,
+  type PreparedBinding,
+} from "./conflicts.js";
 import { type Keybinding } from "../commands/keybinding.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
-import { foldChordKeyToken, splitChordTokens } from "#renderer/lib/chord/format.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
+import { foldChordKeyToken } from "#shared/chord.js";
+import { normalizeChord, splitChordTokens } from "#renderer/lib/chord/format.js";
 
 /** A binding the keybinding table refused to install, with its own reason. */
 export interface DroppedBinding {
@@ -18,6 +24,7 @@ export interface DroppedBinding {
 
 /** Everything the keybinding table can say about a binding set without installing it. */
 export interface KeybindingAudit {
+  readonly prepared: readonly PreparedBinding[];
   readonly conflicts: readonly KeybindingConflict[];
   readonly dropped: readonly DroppedBinding[];
 }
@@ -32,7 +39,7 @@ export function reservedChordReason(
   convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
 ): string | undefined {
   const { reservedChords, reservedModifier } = convention;
-  const candidate = foldKeystroke(chord);
+  const candidate = foldKeystroke(normalizeChord(chord, convention));
   if (reservedModifier !== undefined && candidate.modifiers.includes(reservedModifier.modifier)) {
     return reservedModifier.reason;
   }
@@ -43,9 +50,13 @@ export function reservedChordReason(
 }
 
 /** Report every dropped or conflicting binding without installing any listener. */
-export function auditKeybindings(bindings: readonly Keybinding[]): KeybindingAudit {
-  const { prepared, diagnostics } = prepareBindings(bindings);
+export function auditKeybindings(
+  bindings: readonly Keybinding[],
+  convention: KeyboardConvention,
+): KeybindingAudit {
+  const { prepared, diagnostics } = prepareBindings(bindings, convention);
   return {
+    prepared,
     conflicts: detectConflicts(prepared),
     dropped: diagnostics.map(({ binding, detail }) => ({
       commandId: binding.commandId,

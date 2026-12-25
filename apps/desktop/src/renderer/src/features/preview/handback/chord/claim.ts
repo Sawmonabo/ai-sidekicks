@@ -6,29 +6,15 @@
 import { splitChordTokens } from "#renderer/lib/chord/format.js";
 import { CHORD_MODIFIER_TOKENS, type ChordModifierToken } from "#renderer/lib/chord/modifiers.js";
 
-/**
- * One keystroke, in the fields both halves of the handback read. A plain descriptor rather
- * than a `KeyboardEvent`, so the claim can be decided where there is no DOM (the main process).
- */
-export interface ChordDescriptor {
-  /** `KeyboardEvent.key` — layout-dependent, so it is the fallback and not the key. */
-  readonly key: string;
-  /** `KeyboardEvent.code` — layout-independent, which is what the console binds on. */
-  readonly code: string;
-  readonly ctrlKey: boolean;
-  readonly metaKey: boolean;
-  readonly altKey: boolean;
-  readonly shiftKey: boolean;
-  readonly isComposing: boolean;
-}
+import type { PreviewChord, PreviewPlacement } from "#shared/preview.js";
 
-/**
- * Whether a keystroke carries control, meta or alt, the first claim rule.
- * Shift is not tested: a shift-only combination is a capital letter.
- */
-export function carriesApplicationModifier(descriptor: ChordDescriptor): boolean {
-  return descriptor.ctrlKey || descriptor.metaKey || descriptor.altKey;
-}
+/** The key and modifier flags a native view can deliver to the console. */
+export type ChordDescriptor = Omit<
+  PreviewChord,
+  keyof PreviewPlacement | "bindingsId" | "repeat" | "phase"
+> & {
+  readonly repeat?: boolean;
+};
 
 /**
  * The modifier tokens that make an authored chord claimable: every chord modifier except Shift.

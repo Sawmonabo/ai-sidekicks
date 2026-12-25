@@ -19,7 +19,7 @@ import { isHTMLElement } from "@floating-ui/utils/dom";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import { isTerminalTarget, isTextEntryTarget } from "#renderer/lib/editable-target.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { CommandRegistry } from "../commands/registry.js";
 import { reportCommandFailure } from "../commands/refusal.js";
 import type { Keybinding } from "../commands/keybinding.js";
@@ -68,7 +68,7 @@ export interface KeybindingTableOptions {
   readonly onWindowKey?: (commandId: string, event: KeyboardEvent) => boolean;
   /** Reads the live context at dispatch time, never a snapshot taken at install. */
   readonly readContext: () => WhenClauseContext;
-  /** Whose keyboard decides each binding's key inside the terminal; defaults to the host's. */
+  /** Keyboard for parsing, conflict detection and dispatch, including inside the terminal. */
   readonly convention?: KeyboardConvention;
 }
 
@@ -121,7 +121,7 @@ export class KeybindingTable {
    * so one bad row cannot take the keyboard down; drops are reported by `diagnostics()`.
    */
   public setBindings(bindings: readonly Keybinding[]): void {
-    const { prepared, diagnostics } = prepareBindings(bindings);
+    const { prepared, diagnostics } = prepareBindings(bindings, this.#convention);
 
     const conflicts = detectConflicts(prepared);
     if (conflicts.length > 0) {
@@ -133,13 +133,16 @@ export class KeybindingTable {
     this.#preparedBindings = [...prepared].sort(
       (left, right) => right.specificity - left.specificity || left.ordinal - right.ordinal,
     );
-    this.#terminalPresses = deriveTerminalPresses(this.#preparedBindings, this.#convention);
+    this.#terminalPresses = deriveTerminalPresses(this.#preparedBindings, this.#convention).presses;
     this.#diagnostics = diagnostics;
   }
 
   /** Checks a candidate set for conflicts without installing it, so the caller can decide first. */
-  public static conflictsIn(bindings: readonly Keybinding[]): readonly KeybindingConflict[] {
-    return detectConflicts(prepareBindings(bindings).prepared);
+  public static conflictsIn(
+    bindings: readonly Keybinding[],
+    convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
+  ): readonly KeybindingConflict[] {
+    return detectConflicts(prepareBindings(bindings, convention).prepared);
   }
 
   /** Bindings dropped by the last `setBindings`, with the reason for each. */
@@ -207,7 +210,7 @@ export class KeybindingTable {
     const context = this.#readContext();
 
     for (const prepared of this.#preparedBindings) {
-      if (event.repeat && prepared.binding.commandId !== "app.cycleAccounts") continue;
+      if (event.repeat && !prepared.binding.local?.hold) continue;
       if (inTextEntry && prepared.binding.allowInTextInput !== true) {
         continue;
       }

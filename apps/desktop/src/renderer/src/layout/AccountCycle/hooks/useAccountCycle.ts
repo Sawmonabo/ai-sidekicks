@@ -1,4 +1,5 @@
 import { useContext, useEffect, useRef, useState } from "react";
+import { releasesChord } from "#shared/chord.js";
 import {
   listedAccount,
   type ListedProviderAccount,
@@ -58,17 +59,7 @@ export function useAccountCycle(
         resolve();
       }
       function release(up: KeyboardEvent): void {
-        const held = event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
-        if (held) {
-          if (
-            (!event.ctrlKey || up.ctrlKey) &&
-            (!event.metaKey || up.metaKey) &&
-            (!event.altKey || up.altKey) &&
-            (!event.shiftKey || up.shiftKey)
-          )
-            return;
-        } else if (event.code !== up.code) return;
-        detach();
+        if (releasesChord(event, up)) detach();
       }
       owner.addEventListener("keyup", release, true);
       owner.addEventListener("blur", current.cancel);

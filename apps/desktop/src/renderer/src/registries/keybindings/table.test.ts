@@ -68,8 +68,8 @@ describe("KeybindingTable — a stale disposer cannot orphan the live listener",
 describe("KeybindingTable — the sessions list's key inside the terminal off macOS", () => {
   it("answers Ctrl+Alt+Shift+B in the terminal and leaves plain Ctrl+Alt+B to the program", () => {
     // Mutation: treating the terminal as text entry drops the list's key there; matching the
-    // chord as written takes plain Ctrl+Alt+B from the program. The chord is the list's off macOS,
-    // written here rather than read from the rail, whose `$mod` resolves by the host running this.
+    // chord as written takes plain Ctrl+Alt+B from the program. The table uses a Linux keyboard
+    // even when the rail on the machine running this case ships a different chord.
     let toggles = 0;
     const registry = new CommandRegistry();
     registry.register({
@@ -85,8 +85,7 @@ describe("KeybindingTable — the sessions list's key inside the terminal off ma
       readContext: () => ({}),
       convention: LINUX_KEYBOARD_CONVENTION,
     });
-    // Written with Control rather than `$mod`, which tinykeys resolves by the host running the test.
-    table.setBindings([{ chord: "Control+Alt+KeyB", commandId: "frame.toggleSessionsList" }]);
+    table.setBindings([{ chord: "$mod+Alt+KeyB", commandId: "frame.toggleSessionsList" }]);
     const terminal = document.createElement("div");
     terminal.className = "xterm";
     const terminalInput = document.createElement("textarea");

@@ -1,4 +1,4 @@
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { PANE_LAYOUT_COMMAND_GROUP } from "#renderer/registries/commands/groups.js";
 import { terminalTargets, type TerminalScroll } from "#renderer/registries/commands/terminal.js";

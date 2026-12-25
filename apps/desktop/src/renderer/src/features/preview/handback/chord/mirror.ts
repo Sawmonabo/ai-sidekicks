@@ -1,49 +1,45 @@
-// The key a chord mirror is compared by, and the register of what the page host holds.
-// The key joins chords on a space, lossless because `claim.ts` refuses spaced sequences.
-// "Nothing published" is a state, not an empty value: unbinding the last claimable chord owes the
-// host an empty publication, or the old mirror stays installed.
+import type { PreviewBindings } from "#shared/preview.js";
+import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
+import type { Keybinding } from "#renderer/registries/commands/keybinding.js";
+import { parseChord } from "#renderer/registries/keybindings/chord.js";
+import { INSPECT_COMMAND_ID } from "../../contributions/keybindings.js";
+import { chordCarriesApplicationModifier } from "./claim.js";
 
-/** What a mirror key joins on; no chord contains it, because sequences never reach a mirror. */
-const MIRROR_CHORD_SEPARATOR = " ";
+/** The page and its containing pane accept the same three zoom shortcuts. */
+export const PREVIEW_ZOOM_KEYS = [
+  { key: "Equal", change: 1 },
+  { key: "Minus", change: -1 },
+  { key: "Digit0", change: 0 },
+] as const;
 
-/** The key of a mirror holding no chord, and of a host that has been told nothing. */
-const EMPTY_CHORD_MIRROR_KEY = "";
+/** A pane-local zoom key or an entry from the effective command table. */
+export type PreviewBindingSource = Pick<Keybinding, "chord" | "yieldsToCopy" | "local"> &
+  Partial<Pick<Keybinding, "commandId">>;
 
 /**
- * What one pane's page host is currently holding, so a publication can be owed. Minted per
- * subject: a pane rebound to another window addresses a host that has been told nothing.
- *
- * Recorded at dispatch, not settlement: a failed publish leaves nothing to clear, while a
- * lost reply may have landed, and skipping that clear would leave the mirror installed.
+ * Publish only parsed, literal presses. An empty publication clears the previous set on
+ * recording or unbinding. A reply for an older publication cannot run a newly rebound command.
  */
-export class ChordMirrorPublication {
-  /** Empty rather than absent: a host nobody has published to claims no chord. */
-  #publishedChordKey: string = EMPTY_CHORD_MIRROR_KEY;
-
-  /** Whether this projection differs from what the host is known to be holding. */
-  public needsPublication(mirrorKey: string): boolean {
-    return mirrorKey !== this.#publishedChordKey;
+export function composePreviewBindings(
+  bindings: readonly PreviewBindingSource[],
+  convention: KeyboardConvention,
+): PreviewBindings {
+  const keys: PreviewBindings["keys"][number][] = [];
+  for (const binding of bindings) {
+    const inspect = binding.commandId === INSPECT_COMMAND_ID;
+    if (!inspect && !chordCarriesApplicationModifier(binding.chord)) continue;
+    const parsed = parseChord(binding.chord, convention);
+    if (!parsed.ok) continue;
+    const [required, optional, key] = parsed.press;
+    if (typeof key !== "string") continue;
+    let action: PreviewBindings["keys"][number]["action"] = "forward";
+    if (inspect) action = "inspect";
+    else if (binding.yieldsToCopy) action = "yield-to-copy";
+    else if (binding.local?.hold) action = "hold";
+    keys.push({ press: [required, optional, key], action });
   }
-
-  /** Record the projection just dispatched, the empty one included. */
-  public recordPublication(mirrorKey: string): void {
-    this.#publishedChordKey = mirrorKey;
-  }
-}
-
-/**
- * One projection as a single value an effect can be keyed on. An unreadable registry and an
- * empty projection share a key on purpose: the page is owed the same "claims nothing" for both.
- */
-export function composeChordMirrorKey(mirrorChords: readonly string[] | undefined): string {
-  return mirrorChords === undefined
-    ? EMPTY_CHORD_MIRROR_KEY
-    : mirrorChords.join(MIRROR_CHORD_SEPARATOR);
-}
-
-/**
- * The chords a key carries, as the wire takes them. Empty key, empty list.
- */
-export function readChordMirrorKey(mirrorKey: string): readonly string[] {
-  return mirrorKey === EMPTY_CHORD_MIRROR_KEY ? [] : mirrorKey.split(MIRROR_CHORD_SEPARATOR);
+  return {
+    id: crypto.randomUUID(),
+    keys,
+  };
 }

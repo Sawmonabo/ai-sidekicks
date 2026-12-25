@@ -9,6 +9,7 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
@@ -94,7 +95,10 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                 cancelOpen();
                 if (!canOpen) {
                   menu.open(event);
-                } else if ((event.ctrlKey || event.metaKey) && !views.isOnScreen(sessionId)) {
+                } else if (
+                  event.getModifierState(HOST_KEYBOARD_CONVENTION.applicationModifier) &&
+                  !views.isOnScreen(sessionId)
+                ) {
                   views.openBeside(sessionId);
                 } else if (canEdit && event.detail > 1) {
                   setEdit({ kind: "rename", sessionId, source: "row" });

@@ -4,7 +4,7 @@
 // refusal in a toast in that window.
 
 import { useEffect } from "react";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 
 import type { WindowStores } from "../window/stores.js";
 import {

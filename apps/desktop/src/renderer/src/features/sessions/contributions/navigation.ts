@@ -1,5 +1,5 @@
 import { Emitter } from "#renderer/lib/emitter.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import type { CommandContribution } from "#renderer/registries/commands/contributions.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";

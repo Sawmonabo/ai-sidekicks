@@ -2,9 +2,11 @@
 // them on the scroll container and its document and tells the frame what the reader did; every
 // decision about the window, the position and the selection stays with the frame.
 
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { isChordPress, type KeyChord } from "#renderer/lib/chord/convention/selection-keys.js";
 import { type WindowSide } from "#renderer/lib/scroll/window-side.js";
+import { isAltGraphPress } from "#shared/chord.js";
+import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 
 /** What the reader's input asks of the frame, each call made as the input is heard. */
 export interface ViewportReaderInputOptions {
@@ -47,7 +49,11 @@ export class ViewportReaderInput {
    * own Select All because it selects only the rows drawn.
    */
   readonly #onScrollContainerKeyDown = (event: KeyboardEvent): void => {
-    if (event.defaultPrevented) {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      isAltGraphPress(event, HOST_KEYBOARD_CONVENTION)
+    ) {
       return;
     }
     // Any key the log hears may scroll it, from the box or from a row the focus sits in. With
@@ -59,7 +65,7 @@ export class ViewportReaderInput {
     if (event.target !== event.currentTarget) {
       return;
     }
-    if (isAnyChordPress(event, HOST_KEYBOARD_CONVENTION.selectionKeys.selectAll)) {
+    if (matchesApplicationKey(event, "a")) {
       event.preventDefault();
       this.#options.selectWholeConversation();
     } else if (isAnyChordPress(event, HOST_KEYBOARD_CONVENTION.selectionKeys.jumps.start)) {

@@ -5,7 +5,7 @@
 import { cdp } from "vitest/browser";
 
 import { MAC_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/mac.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 
 /** The bits of a protocol key event's modifiers, by the name the app's chords spell them. */
 const MODIFIER = { Alt: 1, Control: 2, Meta: 4, Shift: 8 } as const;

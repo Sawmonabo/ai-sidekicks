@@ -2,6 +2,7 @@ import type { Session } from "electron";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { OpenWindows } from "#main/windows/registry.js";
+import type { KeyboardInputRules } from "#shared/chord.js";
 import type {
   BrowserPlacementBridge,
   PreviewPaneAction,
@@ -16,6 +17,7 @@ import { stageDownload } from "./download.js";
 import { HostedPage } from "./page.js";
 
 interface PageOptions {
+  readonly keyboard: KeyboardInputRules;
   readonly link: DaemonLink;
   readonly windows: Pick<
     OpenWindows,
@@ -189,6 +191,7 @@ export class PreviewPages implements BrowserPlacementBridge {
     }
     const { onFailure } = this.#options;
     const page = new HostedPage({
+      keyboard: this.#options.keyboard,
       client: () => this.#client,
       onConditions: (reading) => {
         this.#options.windows.forwardPreviewConditions(reading);

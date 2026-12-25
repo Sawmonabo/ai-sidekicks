@@ -3,6 +3,8 @@
 // so the Keyboard settings page can ask without committing.
 
 import type { KeybindingPress } from "tinykeys";
+import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { Keybinding } from "../commands/keybinding.js";
 import { normalizePressForComparison, parseChord } from "./chord.js";
 import {
@@ -54,12 +56,15 @@ export interface PreparedBindingSet {
  * Validates and parses a candidate binding set once. `setBindings` and `conflictsIn` share it so
  * a preview and the real install cannot disagree about which bindings are well formed.
  */
-export function prepareBindings(bindings: readonly Keybinding[]): PreparedBindingSet {
+export function prepareBindings(
+  bindings: readonly Keybinding[],
+  convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
+): PreparedBindingSet {
   const prepared: PreparedBinding[] = [];
   const diagnostics: KeybindingDiagnostic[] = [];
 
   bindings.forEach((binding, index) => {
-    const chord = parseChord(binding.chord);
+    const chord = parseChord(binding.chord, convention);
     if (!chord.ok) {
       diagnostics.push({ binding, reason: "chord-unparseable", detail: chord.message });
       return;

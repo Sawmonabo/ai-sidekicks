@@ -17,7 +17,6 @@ export const PC_SELECTION_KEYS: SelectionKeys = {
     PageDown: { none: "page" },
   },
   pageOverlapPx: Infinity,
-  selectAll: [{ key: "a", modifier: "ctrl" }],
   jumps: {
     start: [
       { key: "Home", modifier: "none" },

@@ -1,5 +1,5 @@
-// One keystroke, parsed, matched and compared. The only tinykeys use is here: `parseKeybinding`
-// turns `"$mod+k"` into modifier sets and a key, and `matchKeybindingPress` matches a
+// One keystroke, parsed, matched and compared. After expanding the application modifier,
+// `parseKeybinding` reads modifier sets and a key, and `matchKeybindingPress` matches a
 // `KeyboardEvent` against a parsed press. `tinykeys()` itself is not used (see
 // `table.ts`). Printing and speaking chords lives in `lib/chord/format.ts`; the shared
 // key fold keeps the printer and the conflict comparator agreeing that `k` and `KeyK` are one
@@ -7,17 +7,21 @@
 
 import { matchKeybindingPress, parseKeybinding, type KeybindingPress } from "tinykeys";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
-import { encodeChordKeyCode, foldChordKeyToken } from "#renderer/lib/chord/format.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
+import { resolvePlatformModifier } from "#renderer/lib/chord/format.js";
 import {
-  PLATFORM_MODIFIER_CHORD_TOKEN,
-  SPELLED_MODIFIER_TOKENS,
-} from "#renderer/lib/chord/modifiers.js";
+  encodeChordKeyCode,
+  foldChordKeyToken,
+  isModifierKey,
+  pressForEvent,
+  PRESS_MODIFIERS,
+} from "#shared/chord.js";
 
 /** Why a chord string was refused. */
 export type ChordParseErrorKind =
   | "empty-chord"
   | "sequence-unsupported"
+  | "invalid-key"
   | "no-key"
   | "unknown-modifier";
 
@@ -32,25 +36,34 @@ export type ChordParseResult =
  * A modifier named other than as spelled (`Cmd`, `Ctrl`, `shift`) is refused too, since tinykeys
  * asks the event for it by that name and no event answers.
  */
-export function parseChord(chord: string): ChordParseResult {
+export function parseChord(
+  chord: string,
+  convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
+): ChordParseResult {
   const trimmed = chord.trim();
   if (trimmed.length === 0) {
     return { ok: false, kind: "empty-chord", message: "The chord is empty" };
   }
-  const presses = parseKeybinding(trimmed);
-  if (presses.length > 1) {
+  if (trimmed.includes(" ")) {
     return {
       ok: false,
       kind: "sequence-unsupported",
       message: `"${trimmed}" is a sequence of presses, and a shortcut is one chord`,
     };
   }
-  const press = presses[0];
+  let press: KeybindingPress | undefined;
+  try {
+    press = parseKeybinding(resolvePlatformModifier(trimmed, convention))[0];
+  } catch (error) {
+    // A malformed key pattern in the stored map must not prevent loading the other shortcuts.
+    if (!(error instanceof SyntaxError)) throw error;
+    return { ok: false, kind: "invalid-key", message: `"${trimmed}" has an invalid key pattern` };
+  }
   if (press === undefined) {
     return { ok: false, kind: "empty-chord", message: "The chord is empty" };
   }
   const key = press[2];
-  if (typeof key === "string" && key.length === 0) {
+  if (typeof key === "string" && (key.length === 0 || isModifierKey(key))) {
     return { ok: false, kind: "no-key", message: `"${trimmed}" names modifiers but no key` };
   }
   const unknownModifier = [...press[0], ...press[1]].find(
@@ -69,34 +82,21 @@ export function parseChord(chord: string): ChordParseResult {
   return { ok: true, press: [press[0], press[1], token] };
 }
 
-/** AltGr produces text even on systems reporting the press as Ctrl+Alt. */
-export function isAltGraphPress(
-  event: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey"> &
-    Partial<Pick<KeyboardEvent, "key" | "code" | "getModifierState">>,
-  convention: KeyboardConvention,
-): boolean {
-  if (convention.applicationModifier !== "Control") return false;
-  if (event.getModifierState?.("AltGraph")) return true;
-  return (
-    event.ctrlKey &&
-    event.altKey &&
-    event.key !== undefined &&
-    convention.controlAltTypes?.(event.key, event.code ?? "", event.shiftKey) === true
-  );
-}
-
 /** Follow the typed letter across layouts, falling back to its US position on non-Latin keys. */
 export function chordMatchesEvent(
   press: KeybindingPress,
   event: KeyboardEvent,
   convention: KeyboardConvention = HOST_KEYBOARD_CONVENTION,
 ): boolean {
-  const [required, optional, key] = press;
-  const option = convention.applicationModifier === "Meta" && required.includes("Alt");
-  if (typeof key === "string" && key.length === 1 && (option || !/^[a-z]$/i.test(event.key))) {
-    press = [required, optional, encodeChordKeyCode(key)];
-  }
-  return matchKeybindingPress(event, press) && !isAltGraphPress(event, convention);
+  const candidate = pressForEvent(press, event, convention);
+  return candidate !== undefined && matchKeybindingPress(event, candidate);
+}
+
+/** Match a control's fixed application shortcut after the window's bindings have had a turn. */
+export function matchesApplicationKey(event: KeyboardEvent, key: string): boolean {
+  if (event.defaultPrevented) return false;
+  const modifier = HOST_KEYBOARD_CONVENTION.applicationModifier;
+  return chordMatchesEvent([[modifier], [], key], event);
 }
 
 /**
@@ -112,6 +112,4 @@ export function normalizePressForComparison(press: KeybindingPress): string {
 }
 
 /** The modifier names a parsed press may hold: the spelled ones, with `$mod` already resolved. */
-const KEYBINDING_MODIFIER_NAMES: ReadonlySet<string> = new Set(
-  SPELLED_MODIFIER_TOKENS.filter((token) => token !== PLATFORM_MODIFIER_CHORD_TOKEN),
-);
+const KEYBINDING_MODIFIER_NAMES: ReadonlySet<string> = new Set(PRESS_MODIFIERS);

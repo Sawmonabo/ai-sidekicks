@@ -4,10 +4,9 @@
 // `k`, `K` and `KeyK` are one keystroke.
 //
 // Each key carries a glyph to show and words to speak, since a screen reader mispronounces glyphs
-// such as ⌘; each operating system's keyboard supplies them (`./convention/`). Every reader takes
-// the keyboard as a parameter, and `HOST_KEYBOARD_CONVENTION` is the only reading of the host, so a
-// fixture can pin one.
+// such as ⌘. Every reader takes the keyboard as a parameter so a fixture can pin one.
 
+import { decodeChordKeyToken, PUNCTUATION_CODES } from "#shared/chord.js";
 import type { ChordKeyRendering, KeyboardConvention } from "./convention/contract.js";
 import {
   CHORD_MODIFIER_TOKENS,
@@ -27,13 +26,27 @@ export interface ChordPressRendering {
  * Split a chord into its modifier tokens and its key token, preserving `$mod`.
  *
  * Follows tinykeys' press grammar (`<mod>+<mod>+<key>`, `[mod]` optional; the lookbehind makes
- * `$mod++` split as the parser does). It exists beside `parseKeybinding` because that resolves
- * `$mod` against the host, while rendering must work for any platform.
+ * `$mod++` split as the parser does).
  */
 export function splitChordTokens(chord: string): { modifiers: readonly string[]; key: string } {
   const parts = chord.trim().split(/(?<=\w|\])\+/);
   const key = parts.pop() ?? "";
   return { modifiers: parts, key };
+}
+
+/**
+ * Resolve required and optional modifiers before tinykeys can pick a key from the browser.
+ * Leave the key itself, including a literal plus or a key pattern, untouched.
+ */
+export function resolvePlatformModifier(chord: string, convention: KeyboardConvention): string {
+  if (!chord.includes(PLATFORM_MODIFIER_CHORD_TOKEN)) return chord;
+  const { modifiers, key } = splitChordTokens(chord);
+  const resolved = modifiers.map((token) =>
+    token === `[${PLATFORM_MODIFIER_CHORD_TOKEN}]`
+      ? `[${convention.applicationModifier}]`
+      : resolveModifierToken(token, convention),
+  );
+  return [...resolved, key].join("+");
 }
 
 /**
@@ -49,51 +62,6 @@ export function normalizeChord(chord: string, convention: KeyboardConvention): s
     .filter((press) => press.length > 0)
     .map((press) => normalizePress(press, convention))
     .join(" ");
-}
-
-/**
- * `KeyboardEvent.code` spellings for keys whose printed form is punctuation.
- *
- * Chords are authored in the layout-independent `code` form, so the printed form must decode
- * `Slash` to `/`. The spoken form keeps the word.
- */
-const PUNCTUATION_CODES: Readonly<Record<string, ChordKeyRendering>> = {
-  Comma: { glyph: ",", spoken: "Comma" },
-  Period: { glyph: ".", spoken: "Period" },
-  Slash: { glyph: "/", spoken: "Slash" },
-  Backslash: { glyph: "\\", spoken: "Backslash" },
-  Semicolon: { glyph: ";", spoken: "Semicolon" },
-  Quote: { glyph: "'", spoken: "Apostrophe" },
-  Backquote: { glyph: "`", spoken: "Backtick" },
-  BracketLeft: { glyph: "[", spoken: "Left bracket" },
-  BracketRight: { glyph: "]", spoken: "Right bracket" },
-  Minus: { glyph: "-", spoken: "Minus" },
-  Equal: { glyph: "=", spoken: "Equals" },
-};
-
-/**
- * A key token folded the way tinykeys compares a key, so `k`, `K` and `KeyK` are one keystroke.
- */
-export function foldChordKeyToken(key: string): string {
-  return (PUNCTUATION_CODES[key]?.glyph ?? decodeChordKeyToken(key)).toUpperCase();
-}
-
-/**
- * A key token as the physical key's `KeyboardEvent.code` (`,` is `Comma`, `k` is `KeyK`, `1` is
- * `Digit1`), so a press with Shift added still matches where Shift changes the typed character. A
- * token that is already a code or a named key (`PageUp`) is returned as written.
- */
-export function encodeChordKeyCode(key: string): string {
-  if (/^[a-z]$/i.test(key)) {
-    return `Key${key.toUpperCase()}`;
-  }
-  if (/^[0-9]$/.test(key)) {
-    return `Digit${key}`;
-  }
-  const punctuationCode = Object.entries(PUNCTUATION_CODES).find(
-    ([, rendering]) => rendering.glyph === key,
-  )?.[0];
-  return punctuationCode ?? key;
 }
 
 /**
@@ -126,23 +94,8 @@ export function formatChordForPlatform(chord: string, convention: KeyboardConven
     .join(" ");
 }
 
-// A key token reduced to the character or name it stands for; the printer and the key fold both
-// read it. The exact-length tests keep a name such as `Keyboard` from losing its `Key` prefix.
-function decodeChordKeyToken(key: string): string {
-  const withoutKeyPrefix = key.startsWith("Key") && key.length === 4 ? key.slice(3) : key;
-  return withoutKeyPrefix.startsWith("Digit") && withoutKeyPrefix.length === 6
-    ? withoutKeyPrefix.slice(5)
-    : withoutKeyPrefix;
-}
-
-function modifierRendering(
-  token: string,
-  convention: KeyboardConvention,
-): ChordKeyRendering | undefined {
-  // `$mod` is resolved first, so no keycap table needs a row for it.
-  return convention.modifierKeys[
-    token === PLATFORM_MODIFIER_CHORD_TOKEN ? convention.applicationModifier : token
-  ];
+function resolveModifierToken(token: string, convention: KeyboardConvention): string {
+  return token === PLATFORM_MODIFIER_CHORD_TOKEN ? convention.applicationModifier : token;
 }
 
 function keyRendering(key: string, convention: KeyboardConvention): ChordKeyRendering {
@@ -168,7 +121,8 @@ function renderSinglePress(press: string, convention: KeyboardConvention): Chord
     if (token.startsWith("[") && token.endsWith("]")) {
       continue;
     }
-    renderedModifiers.push(modifierRendering(token, convention) ?? { glyph: token, spoken: token });
+    const modifier = convention.modifierKeys[resolveModifierToken(token, convention)];
+    renderedModifiers.push(modifier ?? { glyph: token, spoken: token });
   }
   return { modifiers: renderedModifiers, key: keyRendering(key, convention) };
 }

@@ -19,7 +19,8 @@ import { type NavigationReading } from "../types.js";
 import { offerInspector } from "../contributions/keybindings.js";
 import { type PageListReading } from "../page-list-reading.js";
 import { PageTabStrip } from "./PageTab/PageTabStrip.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
+import { PREVIEW_ZOOM_KEYS } from "../handback/chord/mirror.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
 import { useAnnounceBannerRefusal } from "#renderer/hooks/announce/useAnnounceBannerRefusal.js";
@@ -100,17 +101,14 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   }, [root, inspect]);
   const onKeyDown = (event: React.KeyboardEvent<HTMLElement>): void => {
     if (event.nativeEvent.isComposing) return;
-    const modifier =
-      HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta" ? event.metaKey : event.ctrlKey;
     if (event.key === "Escape" && props.marks?.tool) {
       props.marks.resume();
-    } else if (
-      modifier &&
-      !event.altKey &&
-      props.zoom &&
-      ["Equal", "Minus", "Digit0"].includes(event.code)
-    ) {
-      props.zoom(event.code === "Digit0" ? 0 : event.code === "Minus" ? -1 : 1);
+    } else if (props.zoom) {
+      const zoom = PREVIEW_ZOOM_KEYS.find(({ key }) =>
+        matchesApplicationKey(event.nativeEvent, key),
+      );
+      if (!zoom) return;
+      props.zoom(zoom.change);
     } else return;
     event.preventDefault();
     event.stopPropagation();

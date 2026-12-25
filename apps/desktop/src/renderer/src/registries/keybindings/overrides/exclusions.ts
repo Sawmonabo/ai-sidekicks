@@ -1,9 +1,6 @@
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import {
-  foldChordKeyToken,
-  formatChordForPlatform,
-  splitChordTokens,
-} from "#renderer/lib/chord/format.js";
+import { foldChordKeyToken, isFunctionKey } from "#shared/chord.js";
+import { formatChordForPlatform, splitChordTokens } from "#renderer/lib/chord/format.js";
 
 /** Explain a key already used by text input or a focused control. */
 export function excludedPressReason(
@@ -30,7 +27,7 @@ export function excludedPressReason(
   if (token === "CONTEXTMENU" || (shifted && token === "F10")) {
     return already("opens the right-click menu");
   }
-  if (!altGraph && /^F(?:[1-9]|1[0-9]|2[0-4])$/.test(token)) return undefined;
+  if (!altGraph && isFunctionKey(token)) return undefined;
   if (typed === "Dead") return already("types text");
   if (typed !== undefined && [...typed].length === 1) {
     return already(`types ${typed.trim() === "" ? "a space" : typed}`);

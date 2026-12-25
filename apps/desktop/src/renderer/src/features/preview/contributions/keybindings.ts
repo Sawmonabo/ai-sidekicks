@@ -38,6 +38,7 @@ export function registerPreviewKeys(registry: CommandContributionRegistry): void
     keyBindings: ["$mod+Alt+KeyI", "F12"].map((chord) => ({
       chord,
       commandId: INSPECT_COMMAND_ID,
+      answersInTerminal: false,
       when,
       allowInTextInput: true,
     })),

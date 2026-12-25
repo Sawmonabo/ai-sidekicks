@@ -4,10 +4,13 @@ import "./ChordHint.css";
 
 import { createContext, useContext } from "react";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { renderChordForPlatform } from "#renderer/lib/chord/format.js";
 
 type BoundChordReader = (commandId: string) => string | undefined;
+
+/** The host keyboard shared by shortcut hints and modified clicks. */
+export const KeyboardConventionContext: React.Context<KeyboardConvention | undefined> =
+  createContext<KeyboardConvention | undefined>(undefined);
 
 /** The current window's effective shortcuts, including deliberate unbindings. */
 export const BoundChordContext: React.Context<BoundChordReader | null> =
@@ -32,7 +35,10 @@ export function BoundChordHint(props: { readonly commandId: string }): React.JSX
  * label built from the same tokens.
  */
 export function ChordHint(props: ChordHintProps): React.JSX.Element {
-  const presses = renderChordForPlatform(props.chord, props.convention ?? HOST_KEYBOARD_CONVENTION);
+  const host = useContext(KeyboardConventionContext);
+  const convention = props.convention ?? host;
+  if (!convention) throw new Error("ChordHint needs a keyboard convention.");
+  const presses = renderChordForPlatform(props.chord, convention);
   const keysPerPress = presses.map((press) => [...press.modifiers, press.key]);
 
   const spokenLabel = keysPerPress

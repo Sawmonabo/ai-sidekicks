@@ -1,4 +1,12 @@
-import { useState, useLayoutEffect, useRef, useCallback, useEffect, useMemo } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { PreviewPage } from "@ai-sidekicks/contracts/preview/methods";
 import type {
   PreviewConditions,
@@ -9,14 +17,18 @@ import type {
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
-import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
-import { INSPECT_COMMAND_ID } from "../contributions/keybindings.js";
-import { KeyboardHandback, resolvePlatformModifier } from "../handback/keyboard.js";
 import {
-  ChordMirrorPublication,
-  composeChordMirrorKey,
-  readChordMirrorKey,
+  PreviewKeyContext,
+  useKeybindingSnapshot,
+} from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
+import { commandRegistry } from "#renderer/registries/commands/registry.js";
+import { WhenClauseCache } from "#renderer/registries/commands/when-clause/cache.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
+import { KeyboardHandback } from "../handback/keyboard.js";
+import {
+  composePreviewBindings,
+  PREVIEW_ZOOM_KEYS,
+  type PreviewBindingSource,
 } from "../handback/chord/mirror.js";
 import { usePageMotion } from "./usePageMotion.js";
 import type { PageHost } from "../geometry/page-host.js";
@@ -41,27 +53,38 @@ export function useNativePage(
 ): NativePage {
   const root = useRef<HTMLDivElement>(null);
   const windowId = useOwnerWindow().name;
+  const context = useContext(PreviewKeyContext);
   const snapshot = useKeybindingSnapshot(keybindingOverrides);
-  const { handback, mirror, inspect } = useMemo(() => {
-    const keys = snapshot.recording ? [] : snapshot.bindings;
-    const inspect = keys
-      .filter((binding) => binding.commandId === INSPECT_COMMAND_ID)
-      .map((binding) => resolvePlatformModifier(binding.chord, HOST_KEYBOARD_CONVENTION));
-    const installed = keys
-      .filter((binding) => binding.local === undefined || binding.allowInTextInput)
-      .map((binding) => binding.chord);
-    if (!snapshot.recording) installed.push("$mod+Equal", "$mod+Minus", "$mod+Digit0");
-    const handback = new KeyboardHandback({
-      convention: HOST_KEYBOARD_CONVENTION,
-      readInstalledChords: () => installed,
-    });
-    const mirror = composeChordMirrorKey(
-      handback
-        .mirrorChords()
-        ?.map((chord) => resolvePlatformModifier(chord, HOST_KEYBOARD_CONVENTION)),
-    );
-    return { handback, mirror, inspect };
-  }, [snapshot]);
+  const { handback, mirror } = useMemo(() => {
+    const keys: PreviewBindingSource[] = [];
+    if (context && !snapshot.recording) {
+      // Main must leave inactive shortcuts with the page. Declining after handback is too late.
+      const clauses = new WhenClauseCache();
+      for (const binding of snapshot.bindings) {
+        if (!clauses.evaluate(binding.when, context)) continue;
+        if (binding.local) {
+          if (!binding.allowInTextInput) continue;
+        } else {
+          // Availability getters follow the last used window at dispatch time. Only the
+          // declared scope can be evaluated ahead of time for this particular pane.
+          const command = commandRegistry.get(binding.commandId);
+          if (!command || !clauses.evaluate(command.when, context)) continue;
+        }
+        keys.push(binding);
+      }
+      for (const { key } of PREVIEW_ZOOM_KEYS) {
+        keys.push({ chord: `$mod+${key}` });
+      }
+    }
+    const installed = keys.map((binding) => binding.chord);
+    return {
+      handback: new KeyboardHandback({
+        convention: HOST_KEYBOARD_CONVENTION,
+        readInstalledChords: () => installed,
+      }),
+      mirror: composePreviewBindings(keys, HOST_KEYBOARD_CONVENTION),
+    };
+  }, [snapshot, context]);
   const pageId = page?.pageId;
   const zoomFactor = page?.zoomFactor ?? 1;
   const placement = useMemo(
@@ -98,10 +121,11 @@ export function useNativePage(
     },
     [act, failure],
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!placement) return;
     return bridge.browser.onChord((input) => {
       if (
+        input.bindingsId !== mirror.id ||
         input.sessionId !== sessionId ||
         input.windowId !== windowId ||
         input.paneId !== paneId ||
@@ -109,25 +133,26 @@ export function useNativePage(
         !root.current
       )
         return;
-      const answer = handback.forwardChord(input, root.current);
+      if (input.phase === "release") {
+        handback.releaseChord(input, root.current);
+        return;
+      }
+      const answer = handback.forwardChord(input, root.current, input.phase === "hold");
       if (answer.status === "refused")
         refuse("preview-unavailable", "Couldn’t send that shortcut to the window.");
     });
-  }, [placement, bridge, handback, pageId, paneId, sessionId, windowId, refuse]);
+  }, [placement, bridge, handback, mirror, pageId, paneId, sessionId, windowId, refuse]);
   const { moved, picture } = usePageMotion(act, failure);
   const host = useMemo<PageHost>(() => {
-    const sent = new ChordMirrorPublication();
-    const projection = `${mirror}|${composeChordMirrorKey(inspect)}`;
+    let published = false;
     return {
       transport: "browser",
       setRect: (sample) => {
         const { bounds, visible, rect } = sample;
         if (placement) {
           moved(sample);
-          const bindings = sent.needsPublication(projection)
-            ? { chords: readChordMirrorKey(mirror), inspect }
-            : undefined;
-          sent.recordPublication(projection);
+          const bindings = visible && !published ? mirror : undefined;
+          published = visible;
           void bridge.browser
             .publishPaneRect({
               ...placement,
@@ -136,12 +161,15 @@ export function useNativePage(
               zoomFactor,
               bindings,
             })
-            .catch(failure);
+            .catch(() => {
+              published = false;
+              failure();
+            });
         }
         return { status: "accepted" };
       },
     };
-  }, [bridge, placement, zoomFactor, failure, mirror, inspect, moved]);
+  }, [bridge, placement, zoomFactor, failure, mirror, moved]);
   return useMemo(
     () => ({ host, act, root, conditions, picture }),
     [host, act, conditions, picture],

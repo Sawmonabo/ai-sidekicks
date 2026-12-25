@@ -34,6 +34,7 @@ import { CommandRegistry } from "#renderer/registries/commands/registry.js";
 import { KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import { PaneRegistry } from "#renderer/registries/panes/registry.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
 
 /** The window clock the box's loading line waits on; these cases never reach the delay. */
@@ -47,7 +48,7 @@ const WORKSPACE_ID = "0193a6c0-0000-7000-8000-00000000c002";
 const REPO_MOUNT_ID = "0193a6c0-0000-7000-8000-00000000c003";
 
 /** The key `$mod` stands for on the machine running the test, as the chord library reads it. */
-const PLATFORM_MODIFIER_KEY = /Mac|iPod|iPhone|iPad/.test(navigator.platform) ? "Meta" : "Control";
+const PLATFORM_MODIFIER_KEY = HOST_KEYBOARD_CONVENTION.applicationModifier;
 
 afterEach(() => {
   cleanup();

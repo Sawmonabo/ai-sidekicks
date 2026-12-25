@@ -1,3 +1,5 @@
+import type { ChordPress } from "./chord.js";
+
 /** One visible console pane and its current native page. Ids are owned by different layers. */
 export interface PreviewPlacement {
   readonly windowId: string;
@@ -14,12 +16,22 @@ export interface PreviewBounds {
   readonly height: number;
 }
 
+/** A native page only needs the shortcut's routing, never a command or a key pattern. */
+export const PREVIEW_KEY_ACTIONS = ["forward", "hold", "inspect", "yield-to-copy"] as const;
+
+/** The effective set at publication, including an empty set while recording a shortcut. */
+export interface PreviewBindings {
+  readonly id: string;
+  readonly keys: readonly {
+    readonly press: ChordPress;
+    readonly action: (typeof PREVIEW_KEY_ACTIONS)[number];
+  }[];
+}
+
 /** A hidden pane releases its native placement. A clipped one keeps the full page size. */
 export interface PreviewPaneRect extends PreviewPlacement {
   readonly bounds: PreviewBounds;
-  readonly bindings?:
-    | { readonly chords: readonly string[]; readonly inspect: readonly string[] }
-    | undefined;
+  readonly bindings?: PreviewBindings | undefined;
   readonly visible: PreviewBounds | null;
   readonly zoomFactor: number;
 }
@@ -56,6 +68,9 @@ export interface BrowserPlacementBridge {
 
 /** Only claimed application keys are handed back to the console. */
 export interface PreviewChord extends PreviewPlacement {
+  readonly bindingsId: string;
+  readonly phase: "press" | "hold" | "release";
+  readonly repeat: boolean;
   readonly key: string;
   readonly code: string;
   readonly ctrlKey: boolean;

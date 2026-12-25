@@ -12,6 +12,8 @@ export interface Keybinding {
     readonly title: string;
     readonly group: string;
     readonly description: string;
+    /** Continue on repeat and settle when a held modifier is released. */
+    readonly hold?: true;
   };
   /** A `when-clause/semantics.ts` expression. Absent means the binding is always live. */
   readonly when?: string;

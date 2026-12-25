@@ -1,5 +1,6 @@
 // The Linux keyboard.
 
+import { KEYBOARD_INPUT_RULES } from "#shared/chord.js";
 import type { ResolvedModifierToken } from "../modifiers.js";
 import type { ChordKeyRendering, KeyboardConvention } from "./contract.js";
 import { PC_KEY_PRINTING, PC_MODIFIER_KEYS } from "./pc-keycaps.js";
@@ -10,7 +11,7 @@ import { PC_SELECTION_KEYS } from "./pc-selection-keys.js";
  * and GNOME's own Escape chords are taken.
  */
 export const LINUX_KEYBOARD_CONVENTION: KeyboardConvention = {
-  applicationModifier: "Control",
+  ...KEYBOARD_INPUT_RULES.linux,
   modifierKeys: {
     ...PC_MODIFIER_KEYS,
     Meta: { glyph: "Super", spoken: "Super" },

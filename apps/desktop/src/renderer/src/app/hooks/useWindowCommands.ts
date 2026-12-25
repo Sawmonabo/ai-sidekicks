@@ -2,12 +2,11 @@
 // own document, since a key pressed in one window reaches only that window, and reads the window's
 // own `when` context; the commands are registered once for the app (`useAppCommands.ts`).
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { plainSessionFolder } from "#renderer/features/repos/index.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
-import type { WhenClauseContext } from "#renderer/registries/commands/when-clause/semantics.js";
 import { type WindowWhenClauseContext } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
@@ -39,6 +38,8 @@ export interface WindowCommandsInput {
 
 /** One window's palette props and its reading of the chords bound now. */
 export interface WindowCommands {
+  /** The same scope when a native page in this window holds focus. */
+  readonly previewContext: WindowWhenClauseContext | undefined;
   /** The palette's props: its `when` context, its bindings, its open state and folder. */
   readonly palette: Pick<
     CommandPaletteProps,
@@ -81,7 +82,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   );
 
   // Derived from the route, so the palette cannot disagree with the rail about where it is.
-  const whenContext: WindowWhenClauseContext = useMemo(
+  const windowContext = useMemo(
     () => ({
       sessionActive: route.kind !== "draft" && lastOpenedSessionId !== undefined,
       onSessions: route.kind === "sessions",
@@ -89,8 +90,6 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       onWorkflows: route.kind === "workflows",
       onSettings: route.kind === "settings",
       transcriptHoldsRunGroup,
-      paneFocused,
-      previewFocused,
       commandCanMoveToBackground,
       sidekicksBadgeVisible,
       canInitializeGit: folder !== undefined,
@@ -99,18 +98,24 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       route,
       lastOpenedSessionId,
       transcriptHoldsRunGroup,
-      paneFocused,
-      previewFocused,
       commandCanMoveToBackground,
       sidekicksBadgeVisible,
       folder,
     ],
   );
 
-  // Read through a ref: a closure captured at construction would evaluate every chord against
-  // the opening route.
-  const whenContextRef = useRef<WhenClauseContext>(whenContext);
-  whenContextRef.current = whenContext;
+  const whenContext = useMemo<WindowWhenClauseContext>(
+    () => ({ ...windowContext, paneFocused, previewFocused }),
+    [windowContext, paneFocused, previewFocused],
+  );
+  // A native page holds focus in a separate WebContents. Its shortcut can reach the pane
+  // immediately after focus transfers, before the console has rendered the focus change.
+  const previewContext = useMemo<WindowWhenClauseContext>(
+    () => ({ ...windowContext, paneFocused: true, previewFocused: true }),
+    [windowContext],
+  );
+  const whenContextRef = useRef({ whenContext, previewContext });
+  whenContextRef.current = { whenContext, previewContext };
 
   // The shipped chords with this person's overrides, and whether a recording suspends them.
   const keybindingSnapshot = useKeybindingSnapshot(keybindingOverrides);
@@ -120,7 +125,10 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   const keyBindingsRef = useRef<KeybindingTable>(undefined);
   keyBindingsRef.current ??= new KeybindingTable({
     registry: commandRegistry,
-    readContext: () => whenContextRef.current,
+    readContext: () =>
+      ownerWindow.document.activeElement?.closest(PREVIEW_SELECTOR)
+        ? whenContextRef.current.previewContext
+        : whenContextRef.current.whenContext,
     onWindowKey: (commandId, event) => {
       if (commandId === "app.cycleAccounts") return cycle.current(event);
       if (commandId !== "app.palette") return false;
@@ -131,19 +139,19 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   const keyBindings = keyBindingsRef.current;
 
   // Swapped in place, so a rebinding never detaches and re-attaches the listener.
-  useEffect(() => {
+  useLayoutEffect(() => {
     keyBindings.setBindings(keybindingSnapshot.bindings);
-  }, [keyBindings, keybindingSnapshot]);
+  }, [keyBindings, keybindingSnapshot.bindings]);
 
   // Absent while a chord is recorded: it listens in the capture phase, so recording `$mod+b`
   // would navigate to Sessions instead of binding it. Absent under the boot cover too, so no
   // chord reaches the inert console behind it.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!canTakeChords || keybindingSnapshot.recording) {
       return undefined;
     }
     return keyBindings.install(ownerWindow);
-  }, [keyBindings, keybindingSnapshot, ownerWindow, canTakeChords]);
+  }, [keyBindings, keybindingSnapshot.recording, ownerWindow, canTakeChords]);
 
   // Off the snapshot rather than the table: the table takes a rebinding in an effect, after the
   // render that draws the new chord.
@@ -154,6 +162,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   );
 
   return {
+    previewContext: canTakeChords && !keybindingSnapshot.recording ? previewContext : undefined,
     palette: {
       context: whenContext,
       bindings: keyBindings,

@@ -15,10 +15,7 @@ import { KeybindingTable } from "../table.js";
 import type { ChordHolder } from "./effective-bindings.js";
 import { KeybindingOverrideStore } from "./store.js";
 
-/**
- * The shipped table on `Alt`, not `$mod`, which tinykeys resolves per host; the cases test which
- * command runs.
- */
+/** The two navigation keys before either is rebound. */
 const DEFAULTS: readonly Keybinding[] = [
   { chord: "Alt+Digit1", commandId: "frame.goToSessions" },
   { chord: "Alt+Digit2", commandId: "frame.goToWorkflows" },
@@ -141,6 +138,7 @@ describe("an override reaches the keyboard, not just the page", () => {
     const table = new KeybindingTable({
       registry: navigationRegistry(ran),
       readContext: () => ({}),
+      convention: MAC_KEYBOARD_CONVENTION,
     });
     table.setBindings(overrides.snapshot.bindings);
 
@@ -167,6 +165,7 @@ describe("a chord is held in one spelling", () => {
     const table = new KeybindingTable({
       registry: navigationRegistry(ran),
       readContext: () => ({}),
+      convention: MAC_KEYBOARD_CONVENTION,
     });
     table.setBindings(overrides.snapshot.bindings);
     const controlK = shortcutKeydown({ key: "k", code: "KeyK", ctrlKey: true });

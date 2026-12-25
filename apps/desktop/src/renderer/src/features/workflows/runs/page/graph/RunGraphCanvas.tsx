@@ -18,6 +18,7 @@ import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { tokenReference } from "#renderer/styles/tokens.js";
 import { WORKFLOW_CANVAS_MEASURES } from "#renderer/features/workflows/canvas/measures.js";
 import { RUN_GRAPH_NODE_TYPE } from "./elements.js";
@@ -129,6 +130,7 @@ function RunGraphFlow(props: RunGraphCanvasProps): React.JSX.Element {
         deleteKeyCode={null}
         selectionKeyCode={null}
         multiSelectionKeyCode={null}
+        zoomActivationKeyCode={HOST_KEYBOARD_CONVENTION.applicationModifier}
         nodesFocusable
         edgesFocusable={false}
         minZoom={RUN_GRAPH_MIN_ZOOM}

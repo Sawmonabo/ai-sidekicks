@@ -3,6 +3,9 @@
 // context so the fixture is substitutable, and a lint rule in `eslint.config.mjs` bans the direct
 // read elsewhere. A preload that did not run is a real state, so `readInstalledBridge` returns
 // `undefined` and the caller renders a stated failure instead of a blank window.
+import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
+import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
+import { selectKeyboardConvention } from "#renderer/lib/chord/convention/selection.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
 import { FIXTURE_LAUNCH_GLOBAL, type FixtureLaunch } from "#shared/fixture-launch.js";
 import type { PreloadApi } from "#shared/preload-api.js";
@@ -63,6 +66,20 @@ const PRELOAD_NAMESPACE_PRESENCE: Readonly<Record<keyof PreloadApi, true>> = {
 };
 
 const PRELOAD_NAMESPACES = Object.keys(PRELOAD_NAMESPACE_PRESENCE);
+
+/**
+ * Command contributions read the host before React mounts. Preload publishes main's platform
+ * synchronously, including for fixture launches. A browser client uses its own keyboard.
+ */
+export const HOST_KEYBOARD_CONVENTION: KeyboardConvention = selectKeyboardConvention(
+  readInstalledBridge()?.app.platform ?? readBrowserPlatform(),
+);
+
+function readBrowserPlatform(): SupportedPlatform {
+  if (typeof navigator !== "object") return "linux";
+  if (/Mac|iPod|iPhone|iPad/.test(navigator.platform)) return "darwin";
+  return /win/i.test(`${navigator.platform} ${navigator.userAgent}`) ? "win32" : "linux";
+}
 
 /**
  * A shallow "did the preload run" probe over the namespaces the contract declares, not a

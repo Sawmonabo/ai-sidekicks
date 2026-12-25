@@ -13,11 +13,10 @@ import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { Keybinding } from "../../commands/keybinding.js";
 import type { CommandDefinition } from "../../commands/definition.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform, normalizeChord } from "#renderer/lib/chord/format.js";
 import { normalizePressForComparison, parseChord } from "../chord.js";
-import { prepareBindings } from "../conflicts.js";
-import { deriveTerminalPresses } from "../terminal.js";
+import { deriveTerminalPresses, terminalClipboardPresses } from "../terminal.js";
 import { auditKeybindings, reservedChordReason } from "../audit.js";
 
 /**
@@ -59,7 +58,7 @@ export interface CandidateChordInput {
   readonly menuKeys?: readonly MenuKey[];
   /** The act a command id names, or `undefined` for an act this window lacks. */
   readonly readCommand: (commandId: string) => ChordHolder | undefined;
-  /** Whose reserved chords to refuse; defaults to the host being run on. */
+  /** Keyboard for comparing this chord with defaults, menu entries and other bindings. */
   readonly convention?: KeyboardConvention;
 }
 
@@ -82,7 +81,9 @@ export function composeEffectiveBindings(
     if (override === undefined) {
       effective.push(binding);
     } else if (override !== null) {
-      effective.push({ ...binding, chord: override });
+      // Only the shipped Ctrl+C can copy selected text. A replacement is a normal shortcut.
+      const { yieldsToCopy: _copy, ...scope } = binding;
+      effective.push({ ...scope, chord: override });
     }
   }
   for (const commandId of Object.keys(overrides).sort()) {
@@ -104,14 +105,14 @@ export function refuseCandidateChord(
 ): KeybindingOverrideRefusal | undefined {
   const { defaults, overrides, commandId, chord } = input;
   const convention = input.convention ?? HOST_KEYBOARD_CONVENTION;
-  if (isShippedChord(defaults, commandId, chord)) return undefined;
-  const candidate = parseChord(chord);
+  if (isShippedChord(defaults, commandId, chord, convention)) return undefined;
+  const candidate = parseChord(chord, convention);
   if (!candidate.ok || candidate.press[1].length || typeof candidate.press[2] !== "string") {
     return refuseOverride("chord-unbindable", "A shortcut takes one key and its modifiers.");
   }
   const target = normalizePressForComparison(candidate.press);
   for (const row of input.menuKeys ?? []) {
-    const menuPress = parseChord(normalizeChord(row.chord, convention));
+    const menuPress = parseChord(normalizeChord(row.chord, convention), convention);
     if (menuPress.ok && normalizePressForComparison(menuPress.press) === target) {
       const label = formatChordForPlatform(chord, convention);
       return refuseOverride(
@@ -127,36 +128,58 @@ export function refuseCandidateChord(
   if (reserved !== undefined) {
     return refuseOverride("chord-reserved", reserved);
   }
-  const audit = auditKeybindings(
-    composeEffectiveBindings(defaults, { ...overrides, [commandId]: chord }),
+  const { copy, paste } = terminalClipboardPresses(convention);
+  const copies = target === normalizePressForComparison(copy);
+  if (copies || target === normalizePressForComparison(paste)) {
+    const act = copies ? "copies text" : "pastes text";
+    return refuseOverride(
+      "chord-taken",
+      `${formatChordForPlatform(chord, convention)} already ${act} in the terminal.`,
+    );
+  }
+  return refuseBindingConflict(
+    defaults,
+    { ...overrides, [commandId]: chord },
+    commandId,
+    input.readCommand,
+    convention,
   );
+}
+
+/**
+ * A reset, a rebinding and a reload must agree on the final table. A shipped shifted binding
+ * can take precedence over a terminal key. A custom one cannot displace it, in either order.
+ */
+export function refuseBindingConflict(
+  defaults: readonly Keybinding[],
+  overrides: KeyboardMap,
+  commandId: string,
+  readCommand: CandidateChordInput["readCommand"],
+  convention: KeyboardConvention,
+): KeybindingOverrideRefusal | undefined {
+  const audit = auditKeybindings(composeEffectiveBindings(defaults, overrides), convention);
   const dropped = audit.dropped.find((entry) => entry.commandId === commandId);
   if (dropped !== undefined) {
     return refuseOverride("chord-unbindable", dropped.reason);
   }
-  const conflict = audit.conflicts.find((entry) => entry.commandIds.includes(commandId));
-  if (conflict !== undefined) {
-    const holder = conflict.commandIds.find((id) => id !== commandId) ?? commandId;
+  const taken = (chord: string, other: string) => {
+    const label = formatChordForPlatform(chord, convention);
     return refuseOverride(
       "chord-taken",
-      `${formatChordForPlatform(chord, convention)} already ${describeHeldAct(input.readCommand(holder))}.`,
+      `${label} already ${describeHeldAct(readCommand(other))}.`,
     );
+  };
+  const conflict = audit.conflicts.find((entry) => entry.commandIds.includes(commandId));
+  if (conflict !== undefined) {
+    return taken(conflict.chord, conflict.commandIds.find((id) => id !== commandId) ?? commandId);
   }
-  // Check the table before applying the override. Adding a shifted chord would otherwise
-  // displace the terminal key that another row already answers.
-  const before = prepareBindings(composeEffectiveBindings(defaults, overrides)).prepared;
-  for (const [held, press] of deriveTerminalPresses(before, convention)) {
-    if (
-      held.binding.commandId !== commandId &&
-      normalizePressForComparison(held.press) !== target &&
-      normalizePressForComparison(press) === target
-    ) {
-      const act = describeHeldAct(input.readCommand(held.binding.commandId));
-      return refuseOverride(
-        "chord-taken",
-        `${formatChordForPlatform(chord, convention)} already ${act}.`,
-      );
-    }
+  const { blocked } = deriveTerminalPresses(audit.prepared, convention);
+  for (const { candidate, holder } of blocked) {
+    const shifted = holder.binding.commandId;
+    const unshifted = candidate.binding.commandId;
+    if (shifted === unshifted || overrides[shifted] === undefined) continue;
+    if (commandId === shifted) return taken(holder.binding.chord, unshifted);
+    if (commandId === unshifted) return taken(holder.binding.chord, shifted);
   }
   return undefined;
 }
@@ -166,13 +189,14 @@ export function isShippedChord(
   defaults: readonly Keybinding[],
   commandId: string,
   chord: string,
+  convention: KeyboardConvention,
 ): boolean {
-  const candidate = parseChord(chord);
+  const candidate = parseChord(chord, convention);
   if (!candidate.ok) return false;
   const target = normalizePressForComparison(candidate.press);
   return defaults.some((binding) => {
     if (binding.commandId !== commandId) return false;
-    const shipped = parseChord(binding.chord);
+    const shipped = parseChord(binding.chord, convention);
     return shipped.ok && normalizePressForComparison(shipped.press) === target;
   });
 }

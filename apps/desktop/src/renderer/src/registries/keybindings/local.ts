@@ -24,6 +24,7 @@ export const LOCAL_KEYBINDINGS: readonly LocalKeybinding[] = [
     local: {
       title: "Cycle accounts",
       group: "App",
+      hold: true,
       description:
         "Moves the Default mark through a provider's saved accounts while the key is held, " +
         "and settles on the one under the mark when it is released.",

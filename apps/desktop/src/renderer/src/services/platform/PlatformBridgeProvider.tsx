@@ -9,6 +9,7 @@
 // mid-scenario.
 
 import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { KeyboardConventionContext } from "#renderer/components/ChordHint/ChordHint.js";
 import { RealClock, type Clock, type FrameScheduling } from "#renderer/lib/clock.js";
 import { ForwardingClock } from "#renderer/lib/forwarding-clock.js";
 import type { PlatformBridge } from "./bridge.js";
@@ -19,7 +20,7 @@ import {
   type BridgeResolution,
   type ComposedBridge,
 } from "./bridge-context.js";
-import { createLiveBridge, readInstalledBridge } from "./live-bridge.js";
+import { createLiveBridge, HOST_KEYBOARD_CONVENTION, readInstalledBridge } from "./live-bridge.js";
 
 /** The bridge provider's props. */
 export interface PlatformBridgeProviderProps {
@@ -77,7 +78,11 @@ export function PlatformBridgeProvider(props: PlatformBridgeProviderProps): Reac
 
   return (
     <BridgeCompositionContext.Provider value={composition}>
-      <BridgeContext.Provider value={resolved.resolution}>{children}</BridgeContext.Provider>
+      <BridgeContext.Provider value={resolved.resolution}>
+        <KeyboardConventionContext value={HOST_KEYBOARD_CONVENTION}>
+          {children}
+        </KeyboardConventionContext>
+      </BridgeContext.Provider>
     </BridgeCompositionContext.Provider>
   );
 }

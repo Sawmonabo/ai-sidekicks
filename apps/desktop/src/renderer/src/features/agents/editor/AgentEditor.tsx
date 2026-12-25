@@ -6,6 +6,7 @@ import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibility.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
@@ -149,7 +150,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   }
   useDestinationKeys(frameStore, (event) => {
     if (event.shiftKey) return;
-    if (event.key.toLowerCase() === "s" && (event.ctrlKey || event.metaKey)) {
+    if (matchesApplicationKey(event, "s")) {
       event.preventDefault();
       void save();
     }

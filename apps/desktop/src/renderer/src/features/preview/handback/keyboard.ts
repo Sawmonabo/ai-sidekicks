@@ -6,12 +6,8 @@
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { chordMatchesEvent, parseChord } from "#renderer/registries/keybindings/chord.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { PLATFORM_MODIFIER_CHORD_TOKEN } from "#renderer/lib/chord/modifiers.js";
-import {
-  carriesApplicationModifier,
-  projectClaimableChords,
-  type ChordDescriptor,
-} from "./chord/claim.js";
+import { carriesApplicationModifier, isModifierKey, releasesChord } from "#shared/chord.js";
+import { projectClaimableChords, type ChordDescriptor } from "./chord/claim.js";
 
 /** The subsystem name every refusal this module raises carries. */
 export const KEYBOARD_HANDBACK_REFUSAL_ORIGIN = "preview-keyboard-handback";
@@ -66,6 +62,7 @@ export class KeyboardHandback {
   readonly #readInstalledChords: () => readonly string[] | undefined;
   readonly #convention: KeyboardConvention;
   #forwardCount = 0;
+  #held: ChordDescriptor | undefined;
 
   public constructor(options: KeyboardHandbackOptions) {
     this.#readInstalledChords = options.readInstalledChords;
@@ -111,7 +108,11 @@ export class KeyboardHandback {
    * pane's `onKeyDownCapture` would never run. `window` still hears it as
    * the event bubbles.
    */
-  public forwardChord(descriptor: ChordDescriptor, paneRoot: HTMLElement): ChordForwardOutcome {
+  public forwardChord(
+    descriptor: ChordDescriptor,
+    paneRoot: HTMLElement,
+    hold = false,
+  ): ChordForwardOutcome {
     const decision = this.decide(descriptor);
     if (!decision.claimed) {
       return this.#refuse(
@@ -129,9 +130,17 @@ export class KeyboardHandback {
       );
     }
     paneRoot.focus();
-    paneRoot.dispatchEvent(authorKeyboardEvent(descriptor));
+    const consumed = !paneRoot.dispatchEvent(authorKeyboardEvent(descriptor));
+    if (hold && !descriptor.repeat) this.#held = consumed ? descriptor : undefined;
     this.#forwardCount += 1;
     return { status: "forwarded" };
+  }
+
+  /** Only finish a held shortcut that this page handed back and the window accepted. */
+  public releaseChord(up: ChordDescriptor, paneRoot: HTMLElement): void {
+    if (!this.#held || !isModifierKey(up.key) || !releasesChord(this.#held, up)) return;
+    this.#held = undefined;
+    if (paneRoot.isConnected) paneRoot.dispatchEvent(authorKeyboardEvent(up, "keyup"));
   }
 
   /**
@@ -144,7 +153,7 @@ export class KeyboardHandback {
   #isMirrored(descriptor: ChordDescriptor, mirror: readonly string[]): boolean {
     const pressed = authorKeyboardEvent(descriptor);
     return mirror.some((chord) => {
-      const parsed = parseChord(resolvePlatformModifier(chord, this.#convention));
+      const parsed = parseChord(chord, this.#convention);
       return parsed.ok && chordMatchesEvent(parsed.press, pressed, this.#convention);
     });
   }
@@ -155,22 +164,17 @@ export class KeyboardHandback {
 }
 
 /**
- * An authored chord with `$mod` resolved for the platform the keystroke was raised on. The
- * parser resolves it against the host at import time; the platform is an input here so a test
- * can drive all three.
- */
-export function resolvePlatformModifier(chord: string, convention: KeyboardConvention): string {
-  return chord.replaceAll(PLATFORM_MODIFIER_CHORD_TOKEN, convention.applicationModifier);
-}
-
-/**
  * The keystroke as a `KeyboardEvent` again, shared by the matcher and the forward so a stand-in
  * built for the match cannot answer `getModifierState` differently from the event dispatched.
  */
-function authorKeyboardEvent(descriptor: ChordDescriptor): KeyboardEvent {
-  return new KeyboardEvent("keydown", {
+function authorKeyboardEvent(
+  descriptor: ChordDescriptor,
+  type: "keydown" | "keyup" = "keydown",
+): KeyboardEvent {
+  return new KeyboardEvent(type, {
     key: descriptor.key,
     code: descriptor.code,
+    repeat: descriptor.repeat ?? false,
     ctrlKey: descriptor.ctrlKey,
     metaKey: descriptor.metaKey,
     altKey: descriptor.altKey,

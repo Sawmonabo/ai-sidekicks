@@ -13,9 +13,7 @@ import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 /**
  * Press a key with the platform modifier, whichever `$mod` resolves to on this host.
  *
- * Both presses are dispatched and exactly one can match: tinykeys resolves `$mod` to `Meta` on a
- * Mac user agent and `Control` elsewhere, and a press with the wrong modifiers is dropped, so the
- * test need not re-derive the platform rule.
+ * Both presses are dispatched. Only the one matching the host keyboard can open the palette.
  */
 async function pressWithModifier(
   ownerWindow: Window,

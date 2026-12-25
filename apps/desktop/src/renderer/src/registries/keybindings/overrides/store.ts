@@ -13,14 +13,14 @@ import { commandRegistry } from "../../commands/registry.js";
 import { type Keybinding } from "../../commands/keybinding.js";
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
-import { auditKeybindings } from "../audit.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { LOCAL_KEYBINDINGS } from "../local.js";
-import { formatChordForPlatform, normalizeChord } from "#renderer/lib/chord/format.js";
+import { normalizeChord } from "#renderer/lib/chord/format.js";
 import {
   KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
   composeEffectiveBindings,
   isShippedChord,
+  refuseBindingConflict,
   refuseCandidateChord,
   type ChordHolder,
   type KeybindingOverride,
@@ -72,7 +72,7 @@ export interface KeybindingOverrideStoreOptions {
    * a missing act is skipped silently and dropped from the next write.
    */
   readonly readCommand: (commandId: string) => ChordHolder | undefined;
-  /** Whose reserved chords to refuse; defaults to the host being run on. */
+  /** Keyboard for reading stored chords, checking conflicts and explaining refusals. */
   readonly convention?: KeyboardConvention;
 }
 
@@ -210,7 +210,9 @@ export class KeybindingOverrideStore {
         continue;
       }
       const chord = normalizeChord(override, this.#convention);
-      if (!isShippedChord(defaults, commandId, chord)) admitted[commandId] = chord;
+      if (!isShippedChord(defaults, commandId, chord, this.#convention)) {
+        admitted[commandId] = chord;
+      }
     }
     // Dropping an invalid entry restores its shipped keys. Recheck any rows they could displace.
     let dropped: boolean;
@@ -310,7 +312,10 @@ export class KeybindingOverrideStore {
       const defaults = this.#readDefaults();
       const next: Record<string, KeybindingOverride> = commandId ? { ...this.#overrides } : {};
       if (commandId !== undefined) {
-        if (typeof chord === "string" && !isShippedChord(defaults, commandId, chord)) {
+        if (
+          typeof chord === "string" &&
+          !isShippedChord(defaults, commandId, chord, this.#convention)
+        ) {
           const menu = await recordingKeys;
           if (menu && "refusal" in menu) return menu.refusal;
           const refusal = this.#refuse(commandId, chord, this.#overrides, menu?.keys ?? [], event);
@@ -321,17 +326,14 @@ export class KeybindingOverrideStore {
         } else {
           delete next[commandId];
           // Another row may have taken this key after the person cleared it.
-          const conflict = auditKeybindings(composeEffectiveBindings(defaults, next)).conflicts[0];
-          if (conflict) {
-            const other = conflict.commandIds.find((id) => id !== commandId);
-            const holder = other && this.#readCommand(other);
-            const label = formatChordForPlatform(conflict.chord, this.#convention);
-            return refuse(
-              KEYBINDING_OVERRIDE_REFUSAL_ORIGIN,
-              "chord-taken",
-              `${label} already opens ${holder ? holder.title : "another command"}.`,
-            );
-          }
+          const conflict = refuseBindingConflict(
+            defaults,
+            next,
+            commandId,
+            this.#readCommand,
+            this.#convention,
+          );
+          if (conflict) return conflict;
         }
       }
       const map = this.#keyboardMap;

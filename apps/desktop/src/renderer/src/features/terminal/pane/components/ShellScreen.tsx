@@ -6,11 +6,13 @@ import { FindBox } from "#renderer/components/FindBox/FindBox.js";
 import { SendToDraft, type SelectionEnd } from "#renderer/components/SendToDraft/SendToDraft.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { isTerminalTarget } from "#renderer/lib/editable-target.js";
 import type { FindStepDirection } from "#renderer/lib/find.js";
 import { terminalTargets } from "#renderer/registries/commands/terminal.js";
+import { chordMatchesEvent } from "#renderer/registries/keybindings/chord.js";
+import { terminalClipboardPresses } from "#renderer/registries/keybindings/terminal.js";
 import { useFindKeybindings } from "#renderer/registries/keybindings/hooks/useFindKeybindings.js";
 import { pasteInWindow } from "#renderer/services/platform/clipboard/paste.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -20,6 +22,7 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import type { XtermTerminalAdapter } from "../../emulator/xterm/adapter.js";
 
 const NO_MATCHES = { resultIndex: -1, resultCount: 0 };
+const CLIPBOARD = terminalClipboardPresses(HOST_KEYBOARD_CONVENTION);
 
 /** A shell's local controls. Its selection and search remain available while input is locked. */
 export function ShellScreen(props: {
@@ -99,15 +102,18 @@ export function ShellScreen(props: {
   });
 
   const takeKey = (event: React.KeyboardEvent<HTMLDivElement>): void => {
-    if (!adapter || !isTerminalTarget(event.target) || event.nativeEvent.isComposing) return;
+    if (
+      !adapter ||
+      !isTerminalTarget(event.target) ||
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing
+    ) {
+      return;
+    }
     const { ctrlKey, shiftKey, metaKey, altKey, key } = event;
-    const isClipboard =
-      HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta"
-        ? metaKey && !ctrlKey && !shiftKey && !altKey
-        : ctrlKey && shiftKey && !metaKey && !altKey;
-    if (isClipboard && key.toLowerCase() === "c") {
+    if (chordMatchesEvent(CLIPBOARD.copy, event.nativeEvent)) {
       if (adapter.selection) copy.copy();
-    } else if (isClipboard && key.toLowerCase() === "v") {
+    } else if (chordMatchesEvent(CLIPBOARD.paste, event.nativeEvent)) {
       if (adapter.isWriteEnabled) {
         void pasteInWindow(
           props.bridge,

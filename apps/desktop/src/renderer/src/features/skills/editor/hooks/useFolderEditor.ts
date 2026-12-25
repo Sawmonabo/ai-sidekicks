@@ -6,6 +6,7 @@ import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
+import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 import { skillRoute } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -179,7 +180,7 @@ export function useFolderEditor(
 
   useDestinationKeys(frameStore, (event) => {
     if (event.shiftKey) return;
-    if (event.key.toLowerCase() === "s" && (event.ctrlKey || event.metaKey)) {
+    if (matchesApplicationKey(event, "s")) {
       event.preventDefault();
       if (question === undefined) void save();
     } else if (event.key === "Escape" && !event.ctrlKey && !event.metaKey) {

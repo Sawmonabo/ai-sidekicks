@@ -1,5 +1,6 @@
 // The macOS keyboard.
 
+import { KEYBOARD_INPUT_RULES } from "#shared/chord.js";
 import type { ResolvedModifierToken } from "../modifiers.js";
 import type { ChordKeyRendering, KeyboardConvention } from "./contract.js";
 
@@ -8,7 +9,7 @@ import type { ChordKeyRendering, KeyboardConvention } from "./contract.js";
  * with no separator, and Spotlight, the app switcher and Emoji & Symbols take their chords.
  */
 export const MAC_KEYBOARD_CONVENTION: KeyboardConvention = {
-  applicationModifier: "Meta",
+  ...KEYBOARD_INPUT_RULES.darwin,
   modifierKeys: {
     Meta: { glyph: "⌘", spoken: "Command" },
     Control: { glyph: "⌃", spoken: "Control" },
@@ -47,7 +48,6 @@ export const MAC_KEYBOARD_CONVENTION: KeyboardConvention = {
       PageDown: { none: "page" },
     },
     pageOverlapPx: 40,
-    selectAll: [{ key: "a", modifier: "meta" }],
     jumps: {
       start: [
         { key: "Home", modifier: "none" },

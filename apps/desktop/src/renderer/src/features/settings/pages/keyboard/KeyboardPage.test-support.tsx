@@ -12,6 +12,8 @@ import { afterEach, beforeEach } from "vitest";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import { KeyboardConventionContext } from "#renderer/components/ChordHint/ChordHint.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { KeyboardPage } from "./KeyboardPage.js";
 
 /**
@@ -32,7 +34,9 @@ export const RECORDED_PRESS = { key: "F8", code: "F8", shiftKey: true } as const
 export function renderKeyboardPage(): ReturnType<typeof render> {
   return render(
     <LiveAnnouncerProvider>
-      <KeyboardPage />
+      <KeyboardConventionContext value={HOST_KEYBOARD_CONVENTION}>
+        <KeyboardPage />
+      </KeyboardConventionContext>
     </LiveAnnouncerProvider>,
   );
 }

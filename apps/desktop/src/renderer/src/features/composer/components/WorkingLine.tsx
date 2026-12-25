@@ -11,7 +11,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useDaemonStartAction } from "#renderer/hooks/useDaemonStartAction.js";
 import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
-import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
+import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ServiceBootStage } from "#renderer/store/window/main-process-state.js";
