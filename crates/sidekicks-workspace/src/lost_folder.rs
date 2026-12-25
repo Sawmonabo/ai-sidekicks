@@ -76,6 +76,8 @@ const SELECT_MOUNT_ROOT_SQL: &str =
 
 const TREE_GONE_MESSAGE: &str =
     "The session's worktree folder is gone and cannot be rebuilt, so the message was not sent.";
+const TREE_UNAVAILABLE_MESSAGE: &str =
+    "The session's worktree is no longer available, so the message was not sent.";
 
 /// Why the check could not tell whether the session's working folder is in place.
 #[derive(Debug, thiserror::Error)]
@@ -278,7 +280,7 @@ impl LostFolderCheck {
             return Err(folder_gone(
                 session_id,
                 Some(&workspace.canonical_root),
-                "The session's worktree is no longer available, so the message was not sent.",
+                TREE_UNAVAILABLE_MESSAGE,
             )?
             .into());
         }
@@ -295,7 +297,7 @@ impl LostFolderCheck {
                 return Err(folder_gone(
                     session_id,
                     Some(&workspace.canonical_root),
-                    TREE_GONE_MESSAGE,
+                    TREE_UNAVAILABLE_MESSAGE,
                 )?
                 .into());
             }

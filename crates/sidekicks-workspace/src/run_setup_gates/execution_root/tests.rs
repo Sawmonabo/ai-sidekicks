@@ -567,30 +567,35 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         ],
     )
     .await;
-    let interrupted = PendingRebuild {
-        beside: tree.with_file_name("tree.rebuilding-0123456789abcdef0123456789abcdef"),
-        claim: RebuildClaim::Registered {
-            head: git_in(&fixture.roots.git, repository, &["rev-parse", &branch]).await,
-            registration: read_registration(
-                &fixture.roots.git,
-                None,
-                &tree,
-                RegistrationRead::Register,
-            )
+    let record_interrupted = async |beside: PathBuf, reason: &str| {
+        let git = &fixture.roots.git;
+        let registration = read_registration(git, None, &tree, RegistrationRead::Register)
             .await
             .expect("the moved checkout reads")
-            .expect("the moved checkout is registered"),
-            reason: "0123456789abcdef0123456789abcdef".into(),
-        },
+            .expect("the moved checkout is registered");
+        let interrupted = PendingRebuild {
+            beside,
+            claim: RebuildClaim::Registered {
+                head: git_in(git, repository, &["rev-parse", &branch]).await,
+                registration,
+                reason: reason.into(),
+            },
+        };
+        fixture
+            .roots
+            .rows
+            .execute(
+                "UPDATE worktrees SET pending_rebuild = ?",
+                [interrupted.text()],
+            )
+            .expect("the rebuild remains registered until work is restored");
     };
-    fixture
-        .roots
-        .rows
-        .execute(
-            "UPDATE worktrees SET pending_rebuild = ?",
-            [interrupted.text()],
-        )
-        .expect("the rebuild was recorded before checkout");
+    let reason = "0123456789abcdef0123456789abcdef";
+    record_interrupted(
+        tree.with_file_name(format!("tree.rebuilding-{reason}")),
+        reason,
+    )
+    .await;
     std::fs::write(tree.join("tracked.txt"), "half").expect("the cut checkout's file is written");
     fixture
         .roots
@@ -680,30 +685,7 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         &["checkout", "--no-guess", &branch, "--"],
     )
     .await;
-    let interrupted = PendingRebuild {
-        beside,
-        claim: RebuildClaim::Registered {
-            head: git_in(&fixture.roots.git, repository, &["rev-parse", &branch]).await,
-            registration: read_registration(
-                &fixture.roots.git,
-                None,
-                &tree,
-                RegistrationRead::Register,
-            )
-            .await
-            .expect("the checked-out tree reads")
-            .expect("the checked-out tree is registered"),
-            reason: "fedcba9876543210fedcba9876543210".into(),
-        },
-    };
-    fixture
-        .roots
-        .rows
-        .execute(
-            "UPDATE worktrees SET pending_rebuild = ?",
-            [interrupted.text()],
-        )
-        .expect("the rebuild remains registered until work is restored");
+    record_interrupted(beside, "fedcba9876543210fedcba9876543210").await;
     // The person changed the tree since: a file the capture changed, and one where it adds a file.
     std::fs::write(tree.join("tracked.txt"), "the person's edit").expect("the file is changed");
     std::fs::write(tree.join("notes.txt"), "the person's notes").expect("the file is written");
