@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_platforms::{
-    CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, POSIX_SHELL,
+    CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, CAN_SIGNAL_A_STOP, POSIX_SHELL, ProcessRecord,
     pin_child_process, shell_line_command, short_socket_folder,
 };
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
@@ -20,7 +20,9 @@ use tokio_util::sync::CancellationToken;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::process::{CodexProcessLaunch, repin_lasting_codex_service};
 use crate::service::record::{LastingServiceRecord, LastingServiceRecordFile, LockedServiceRecord};
-use crate::service::supervisor::own_record::{retire_own_record, socket_record_file};
+use crate::service::supervisor::own_record::{
+    PublishedRecordFile, retire_own_record, socket_record_file,
+};
 use crate::service::supervisor::start::kept_records::lock_record;
 use crate::service::supervisor::start::kept_records::stop::{KeptServicesStop, stop_kept_services};
 use crate::service::supervisor::start::lasting_launch::{
@@ -104,13 +106,18 @@ async fn prepare_beside_launch(folder: &Path, home_socket: PathBuf) -> Option<Be
         panic!("the launch was not composed");
     };
     let log_file = name_lasting_log_file(&service)
+        .await
         .unwrap_or_else(|failure| panic!("the log is named: {:?}", failure.error));
     // A running service in it, so a stop finds the folder before the launch writes its record.
-    let home_record = socket_record_file(&service).expect("the home's record file is named");
-    let home_service =
+    let home_record = socket_record_file(&service, service.socket_path())
+        .await
+        .expect("the home's record file is named");
+    let (home_service, original) =
         spawn_recorded_stand_in(&home_record, &home_socket, "echo; exec sleep 60").await;
-    service.set_process_record_file(Some(home_record.clone()));
-    let beside_record = LastingServiceRecordFile::of_socket(&data_folder, &codex_home, &own_socket)
+    let _earlier =
+        PublishedRecordFile::publish(&service, home_record.clone(), &original).hand_back();
+    let beside_record = socket_record_file(&service, &own_socket)
+        .await
         .expect("the record file is named");
     Some(BesideLaunch {
         service,
@@ -277,10 +284,13 @@ async fn a_start_failing_after_its_launch_leaves_the_retire_to_the_home_socket_s
     let Err(failure) = started else {
         panic!("the start moved the home's link into a folder that is not there");
     };
-    let answered = locked
-        .read()
-        .expect("the beside record reads")
-        .is_some_and(|record| record.physical_socket.is_some());
+    let answered = crate::service::supervisor::start::kept_records::on_record(
+        &locked,
+        LockedServiceRecord::read,
+    )
+    .await
+    .expect("the beside record reads")
+    .is_some_and(|record| record.physical_socket.is_some());
     drop(locked);
 
     // The teardown: the launched process retired under its own record's name, then the name before
@@ -320,7 +330,7 @@ async fn spawn_recorded_stand_in(
     record_file: &LastingServiceRecordFile,
     socket: &Path,
     script: &str,
-) -> tokio::process::Child {
+) -> (tokio::process::Child, ProcessRecord) {
     let mut child = shell_line_command(Path::new(POSIX_SHELL), script)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -340,14 +350,11 @@ async fn spawn_recorded_stand_in(
         .record()
         .expect("the record reads")
         .expect("the stand-in runs");
-    record_file
-        .lock()
-        .expect("the records lock")
-        .write(&LastingServiceRecord::launched(
-            process,
-            socket.to_owned(),
-            None,
-        ))
+    let file = record_file.clone();
+    let launched = LastingServiceRecord::launched(process.clone(), socket.to_owned(), None);
+    tokio::task::spawn_blocking(move || file.lock()?.write(&launched))
+        .await
+        .expect("the record task completes")
         .expect("the record is written");
-    child
+    (child, process)
 }

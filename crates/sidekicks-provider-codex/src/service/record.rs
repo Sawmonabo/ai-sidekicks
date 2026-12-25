@@ -274,12 +274,17 @@ impl LockedServiceRecord {
         &self.file
     }
 
-    /// The record `file` of the same Codex folder under this same hold.
-    pub(crate) fn sibling(&self, file: LastingServiceRecordFile) -> Self {
-        Self {
+    /// The record `file` under this hold. Refuses a file from a different Codex folder.
+    pub(crate) fn sibling(&self, file: LastingServiceRecordFile) -> io::Result<Self> {
+        if self.file.lock != file.lock {
+            return Err(io::Error::other(
+                "the Codex service's record folder changed",
+            ));
+        }
+        Ok(Self {
             file,
             hold: Arc::clone(&self.hold),
-        }
+        })
     }
 
     /// Every other record file kept for the same Codex folder, each under this same hold, so no
@@ -294,10 +299,7 @@ impl LockedServiceRecord {
         for entry in std::fs::read_dir(folder)? {
             let path = entry?.path();
             if is_record_file(&path) && path != self.file.record {
-                others.push(Self {
-                    file: LastingServiceRecordFile::at(path),
-                    hold: Arc::clone(&self.hold),
-                });
+                others.push(self.sibling(LastingServiceRecordFile::at(path))?);
             }
         }
         Ok(others)

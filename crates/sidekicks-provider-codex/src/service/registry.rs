@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::{BoxFuture, join_all};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{CAN_LINK_A_SOCKET, create_private_folder, read_socket_link};
+use sidekicks_platforms::{CAN_LINK_A_SOCKET, create_private_folder};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::service_log::provider_service_log_file_of_key;
@@ -40,7 +40,8 @@ use crate::service::home::{
 use crate::service::record::recorded_home_keys;
 use crate::service::registry::personal_folder::stored_turns::StoredTurnWaits;
 use crate::service::registry::transient::SharedTransients;
-use crate::service::socket_link::{is_listening, point_socket_link_at_service};
+use crate::service::socket_link::{SocketLinkMove, is_listening, prepare_socket_link};
+use crate::service::start_lock::take_codex_start_lock;
 use crate::service::supervisor::own_record::mark_own_record_replaced;
 use crate::service::supervisor::start::kept_records::read_running_kept_services;
 use crate::service::supervisor::start::kept_records::stop::{
@@ -435,7 +436,7 @@ impl CodexServiceRegistry {
     /// starts once any held switch has landed. Fails as the start does, the
     /// first then kept as the home's service; when the first's record could not be marked or the
     /// home's service changed while the second started, the second then stopped; and when the
-    /// home's socket could not be pointed at the second, which then runs on unreached.
+    /// home's socket could not be pointed at the second, which then stops.
     pub(crate) async fn replace(
         &self,
         service: &Arc<CodexService>,
@@ -513,42 +514,50 @@ impl CodexServiceRegistry {
             replacement.stop().await;
             return Err(error);
         }
-        let is_swapped = {
-            let mut services = self.lock();
-            let is_registered = services
-                .by_home
-                .get(&home.codex_home)
-                .is_some_and(|registered| Arc::ptr_eq(registered, service));
-            if is_registered {
-                services
-                    .by_home
-                    .insert(home.codex_home, Arc::clone(&replacement));
-                if is_beside {
-                    services.replaced.push(Arc::clone(service));
+        let swap = async {
+            let change = if can_move_link {
+                Some(prepare_replacement_link(service, &replacement).await?)
+            } else {
+                None
+            };
+            let (services, original, next) = (
+                Arc::clone(&self.services),
+                Arc::clone(service),
+                Arc::clone(&replacement),
+            );
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _guard = cancel.clone().drop_guard();
+            tokio::task::spawn_blocking(move || {
+                let mut services = lock(&services);
+                if cancel.is_cancelled()
+                    || services.is_shutting_down
+                    || !services
+                        .by_home
+                        .get(&home.codex_home)
+                        .is_some_and(|current| Arc::ptr_eq(current, &original))
+                {
+                    return Err(io::Error::other("the Codex folder's service changed"));
                 }
-                service.set_holds_home_link(false);
-                service.mark_replaced();
-            }
-            is_registered
+                if let Some(change) = change {
+                    change.apply(&cancel)?;
+                    next.set_holds_home_link(true);
+                }
+                services.by_home.insert(home.codex_home, next);
+                original.set_holds_home_link(false);
+                original.mark_replaced();
+                if is_beside {
+                    services.replaced.push(original);
+                }
+                Ok(())
+            })
+            .await?
         };
-        if !is_swapped {
+        if let Err(error) = swap.await {
             self.discard_replacement(replacement, is_beside).await;
             return Err(CodexError::Transport {
-                detail: "The Codex folder's service changed while its second service started."
-                    .to_owned(),
-                cause: None,
+                detail: "The Codex folder could not switch to its second service.".to_owned(),
+                cause: Some(Box::new(error)),
             });
-        }
-        if can_move_link && may_take_socket_link(&home_socket, service).await? {
-            point_socket_link_at_service(&home_socket, &path).map_err(|error| {
-                CodexError::Transport {
-                    detail: "The Codex folder's socket could not be pointed at the second \
-                             service."
-                        .to_owned(),
-                    cause: Some(Box::new(error)),
-                }
-            })?;
-            replacement.set_holds_home_link(true);
         }
         Ok(replacement)
     }
@@ -697,25 +706,32 @@ impl CodexHomeResolver for OneHome {
     }
 }
 
-/// Whether a planned restart may move the home's link off `first`: it names the first's socket,
-/// or nothing answers on it; a service answering in its place, Codex's managed daemon in use,
-/// keeps it. Fails with the link's read error and the connect's other failures.
-async fn may_take_socket_link(
-    home_socket: &Path,
+// A planned restart takes the link only from the exact process the first service owned,
+// or while it lies vacant. A personal listener, even on the same path, keeps its link.
+async fn prepare_replacement_link(
     first: &CodexService,
-) -> Result<bool, CodexError> {
-    let read = async {
-        let names_first = read_socket_link(home_socket)?.is_some_and(|target| {
-            first
-                .physical_socket()
-                .is_some_and(|first_socket| first_socket == target)
-        });
-        Ok::<_, io::Error>(names_first || !is_listening(home_socket).await?)
-    };
-    read.await.map_err(|error| CodexError::Transport {
-        detail: "The Codex folder's socket link could not be checked.".to_owned(),
-        cause: Some(Box::new(error)),
-    })
+    replacement: &CodexService,
+) -> io::Result<SocketLinkMove> {
+    let held = take_codex_start_lock(
+        &replacement.home().codex_home,
+        replacement.dependencies().startup_timeout,
+    )
+    .await?;
+    let socket = replacement
+        .physical_socket()
+        .ok_or(io::ErrorKind::NotConnected)?;
+    let process = replacement
+        .lasting_process()
+        .ok_or(io::ErrorKind::NotConnected)?;
+    prepare_socket_link(
+        &held,
+        replacement.home_socket_path(),
+        &socket,
+        &process,
+        first.lasting_process().as_slice(),
+    )
+    .await?
+    .ok_or_else(|| io::Error::other("another service holds the Codex folder's socket"))
 }
 
 /// Removes a capability read's scratch folder and everything written there. An already absent

@@ -41,12 +41,15 @@ pub(super) struct LaunchedLastingService {
 
 /// Names the log every lasting service on `service`'s home writes and records it as the service's.
 /// Fails when the log cannot be named.
-pub(super) fn name_lasting_log_file(service: &CodexService) -> Result<PathBuf, StartFailure> {
-    let log_file = provider_service_log_file(
-        &service.dependencies().logs_folder,
-        &DESCRIPTOR.provider_id(),
-        &service.home().codex_home,
-    )
+pub(super) async fn name_lasting_log_file(service: &CodexService) -> Result<PathBuf, StartFailure> {
+    let folder = service.dependencies().logs_folder.clone();
+    let home = service.home().codex_home.clone();
+    let log_file = tokio::task::spawn_blocking(move || {
+        provider_service_log_file(&folder, &DESCRIPTOR.provider_id(), &home)
+    })
+    .await
+    .map_err(io::Error::other)
+    .and_then(|file| file)
     .map_err(|error| start_failed("The Codex service's log could not be named.", error))?;
     service.set_lasting_log_file(log_file.clone());
     Ok(log_file)
@@ -80,7 +83,7 @@ pub(super) async fn launch_lasting_service(
     .map_err(|error| start_failed("The Codex service could not be started.", error))?;
     let record_file = locked.file().clone();
     // Published before the write, so a daemon stop under way leaves the record to this service.
-    let published = PublishedRecordFile::publish(service, record_file.clone());
+    let published = PublishedRecordFile::publish(service, record_file.clone(), lasting.record());
     let launched = LastingServiceRecord::launched(
         lasting.record().clone(),
         service.socket.home_socket.clone(),
@@ -186,6 +189,7 @@ pub(in crate::service::supervisor) async fn connect(
     };
     tokio::select! {
         biased;
+        () = cancel.cancelled() => Err(super::start_stood_down().error),
         exit = ended.fuse() => Err(CodexError::Transport {
             detail: "The Codex service ended before it answered.".to_owned(),
             cause: Some(match exit {

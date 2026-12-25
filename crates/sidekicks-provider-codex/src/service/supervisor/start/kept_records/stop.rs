@@ -115,25 +115,26 @@ async fn stop_folder_kept_services(
 ) -> Vec<CodexError> {
     let held = async {
         let locked = lock_record(file).await?;
-        let others = on_record(&locked, LockedServiceRecord::others)
-            .await
-            .map_err(|error| {
-                start_failed("The Codex services' records could not be listed.", error)
-            })?;
-        Ok::<_, StartFailure>(
+        let services = live_services.to_vec();
+        let (others, live_records) = on_record(&locked, move |locked| {
+            Ok((locked.others()?, live_record_files(&services)))
+        })
+        .await
+        .map_err(|error| start_failed("The Codex services' records could not be listed.", error))?;
+        // Read under the hold, which every start publishes under, so a stop leaves a live
+        // record to its supervisor and never signals it twice.
+        Ok::<_, StartFailure>((
+            live_records,
             std::iter::once(locked)
                 .chain(others.into_iter().map(Arc::new))
                 .collect::<Vec<_>>(),
-        )
+        ))
     }
     .await;
-    let records = match held {
+    let (live_records, records) = match held {
         Ok(records) => records,
         Err(failure) => return vec![failure.error],
     };
-    // Read under the hold, which every start publishes under, so a launch or a join under way is
-    // seen; a live service's record is left to its supervisor, so no second stopper signals it.
-    let live_records = live_record_files(live_services);
     join_all(
         records
             .iter()

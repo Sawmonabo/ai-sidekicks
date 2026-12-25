@@ -4,7 +4,8 @@ use std::io;
 use std::path::Path;
 
 use sidekicks_platforms::wsl::WslStream;
-use sidekicks_platforms::{connect_unix_domain_socket, found_no_listener};
+
+use crate::start_lock::{check_and_clear_socket, is_listening, take_start_lock};
 
 /// Holds the guest's own lock across launch. A bare check never changes anything on disk.
 pub(super) async fn inspect(
@@ -12,19 +13,22 @@ pub(super) async fn inspect(
     lock: Option<(std::path::PathBuf, std::time::Duration)>,
     mut stream: WslStream,
 ) -> io::Result<()> {
-    let held = if let Some((path, deadline)) = lock {
-        Some(crate::start_lock::take_start_lock(&path, deadline).await?)
-    } else {
-        None
+    let inspect = async {
+        let Some((path, bound)) = lock else {
+            return Ok::<_, io::Error>((is_listening(socket).await?, None));
+        };
+        tokio::time::timeout(bound, async {
+            let held = take_start_lock(&path, bound).await?;
+            let listening = check_and_clear_socket(socket, &held, None).await?;
+            Ok((listening, Some(held)))
+        })
+        .await?
     };
-    let listening = match connect_unix_domain_socket(socket).await {
-        Ok(_) => true,
-        Err(error) if found_no_listener(&error) => false,
-        Err(error) => return Err(error),
+    let (listening, held) = tokio::select! {
+        biased;
+        ended = super::wait_for_end(&mut stream) => return ended,
+        checked = inspect => checked?,
     };
-    if held.is_some() && !listening && sidekicks_platforms::read_socket_link(socket)?.is_some() {
-        sidekicks_platforms::remove_socket_link(socket)?;
-    }
     stream.reply(&listening).await?;
     if held.is_some() {
         super::wait_for_end(&mut stream).await?;

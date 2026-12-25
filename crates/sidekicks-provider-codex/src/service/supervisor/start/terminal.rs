@@ -1,7 +1,7 @@
-//! The terminal service's start, on the person's own Codex folder with terminal reach on: it
-//! clears a link that would block a plain `codex`; the service's first start then settles every
-//! record a former daemon left, joining the running service that holds the home's link or one it
-//! points the link back at and draining the rest, while a later start reads only its own records.
+//! The terminal service starts on the person's own Codex folder with terminal reach on.
+//! Its first start settles every record a former daemon left. It joins the running service
+//! that holds the home's link or one it points the link back at, draining the rest. A later
+//! start reads only its own records. A stale link is cleared immediately before launch.
 //! With a draining service holding the home's own socket, it launches beside it on a socket of its
 //! own and moves the home's link there. It joins any independent listener as it is. When the
 //! socket is free, it starts a lasting service under Codex's start lock with only the daemon's
@@ -14,18 +14,21 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
-use sidekicks_platforms::replace_socket_link;
+use sidekicks_platforms::ProcessRecord;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::start_lock::check_and_clear_socket;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::service::home::CodexServiceKind;
 use crate::service::record::LockedServiceRecord;
-use crate::service::socket_link::{clear_blocking_socket_link, is_listening, restore_socket_link};
-use crate::service::start_lock::CodexStartLock;
+use crate::service::socket_link::{is_listening, restore_socket_link};
+use crate::service::start_lock::{CodexStartLock, take_codex_start_lock};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::socket_record_file;
 use crate::service::supervisor::start::kept_records::{
-    KeptRecordsOutcome, lock_record, reconcile_kept_records, retire_kept_record, settle_own_records,
+    KeptRecordsOutcome, lock_record, on_record, reconcile_kept_records, retire_kept_record,
+    settle_own_records,
 };
 use crate::service::supervisor::start::lasting_launch::{
     LaunchedLastingService, connect, launch_lasting_service, name_lasting_log_file,
@@ -33,7 +36,7 @@ use crate::service::supervisor::start::lasting_launch::{
 };
 use crate::service::supervisor::start::{
     StartFailure, StartedService, compose_launch, join_former_service, name_beside,
-    read_service_version, start_failed, take_start_lock,
+    read_service_version, start_failed, start_stood_down, take_start_lock,
 };
 use crate::service::trust::TerminalHooks;
 use crate::session::errors::CodexError;
@@ -41,14 +44,67 @@ use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::transport::socket::CodexSocketWait;
 
+/// A vacancy observed while holding the folder's records first, then Codex's own lock.
+/// Both travel to the launch, so a joined socket cannot change hands in between.
+pub(in super::super) struct TerminalVacancy {
+    record: Arc<LockedServiceRecord>,
+    start_lock: CodexStartLock,
+}
+
+impl TerminalVacancy {
+    /// Checks a personal listener's departure without ever stopping that listener.
+    pub(in super::super) async fn observe(service: &Arc<CodexService>) -> io::Result<Option<Self>> {
+        if is_listening(service.socket_path()).await? {
+            return Ok(None);
+        }
+        let file = socket_record_file(service, service.socket_path()).await?;
+        let record = tokio::task::spawn_blocking(move || {
+            let held = file.lock()?;
+            Ok::<_, io::Error>(held.read()?.is_none().then_some(Arc::new(held)))
+        })
+        .await??;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let start_lock = take_codex_start_lock(
+            &service.home().codex_home,
+            service.dependencies().startup_timeout,
+        )
+        .await?;
+        let is_free = !is_listening(service.socket_path()).await?;
+        Ok(is_free.then_some(Self { record, start_lock }))
+    }
+}
+
+/// Bounds a cancellable step of a start. A dispatched native launch must finish recording
+/// its process separately so a late failure can always hand it back to teardown.
+pub(super) async fn while_starting<T>(
+    cancel: &CancellationToken,
+    deadline: Instant,
+    work: impl Future<Output = Result<T, StartFailure>>,
+) -> Result<T, StartFailure> {
+    if Instant::now() >= deadline {
+        return Err(start_failed(
+            "The Codex service did not start in time.",
+            io::Error::from(io::ErrorKind::TimedOut),
+        ));
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(start_stood_down()),
+        result = tokio::time::timeout_at(deadline, work) =>
+            result.map_err(|cut| start_failed("The Codex service did not start in time.", cut))?,
+    }
+}
+
 /// Starts the terminal service on the person's own Codex folder under the start ticket `launch`;
-/// `cancel` stands the start down. A supplied `start_lock` guards a vacancy already observed.
+/// `cancel` stands the start down. A supplied `vacancy` holds both locks.
 pub(super) async fn start_terminal_service(
     service: &Arc<CodexService>,
     launch: u64,
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
-    start_lock: Option<CodexStartLock>,
+    vacancy: Option<TerminalVacancy>,
 ) -> Result<StartedService, StartFailure> {
     let dependencies = service.dependencies();
     let codex_home = service.home().codex_home.clone();
@@ -61,14 +117,20 @@ pub(super) async fn start_terminal_service(
             .expect("the home socket is inside the control directory");
         let lock = sidekicks_platforms::PathRules::NATIVE
             .posix_form(&crate::service::start_lock::start_lock_path(linux_home));
-        let (listening, _held) = sidekicks_provider::wsl::inspect_socket(
+        let inspecting = sidekicks_provider::wsl::inspect_socket(
             &dependencies.spawner,
             &guest.place,
             &socket,
             Some((lock.into(), dependencies.startup_timeout)),
-        )
-        .await
-        .map_err(socket_unreached)?;
+        );
+        let (listening, _held) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(start_stood_down()),
+            result = tokio::time::timeout(dependencies.startup_timeout, inspecting) =>
+                result.map_err(|cut| {
+                    socket_unreached(io::Error::new(io::ErrorKind::TimedOut, cut))
+                })?.map_err(socket_unreached)?,
+        };
         if listening {
             let (connection, reply) = connect(
                 service,
@@ -83,33 +145,32 @@ pub(super) async fn start_terminal_service(
         }
         return super::start_own_child_service(service, launch, cancel, executable).await;
     }
-    let record_file = socket_record_file(service)
+    if let Some(vacancy) = vacancy {
+        return launch_terminal_service(
+            service,
+            launch,
+            cancel,
+            executable,
+            vacancy.start_lock,
+            &vacancy.record,
+            &socket,
+        )
+        .await;
+    }
+    let record_file = socket_record_file(service, service.socket_path())
+        .await
         .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
     let locked = lock_record(record_file).await?;
     let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
     // A planned restart's second service, on a socket of its own and a record of its own: the
     // first may still run beside it. Its crash restart first ends what its ended process left.
     if !service.socket.is_home_socket() {
-        retire_kept_record(&locked).await?;
+        retire_kept_record(&locked, service.lasting_process().as_ref()).await?;
         let start_lock = take_start_lock(&codex_home, dependencies.startup_timeout).await?;
         return launch_terminal_service(
             service, launch, cancel, executable, start_lock, &locked, &socket,
         )
         .await;
-    }
-    // The runner observed a vacant socket under this lock.
-    if let Some(start_lock) = start_lock {
-        return launch_terminal_service(
-            service, launch, cancel, executable, start_lock, &locked, &socket,
-        )
-        .await;
-    }
-    if let Err(error) = clear_blocking_socket_link(&socket).await {
-        tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            socket = %socket.display(),
-            "the Codex folder's socket link could not be checked"
-        );
     }
     // Only the service's first start finds again what a former daemon left; a later one, whose
     // process came up before, reads only its own records.
@@ -146,10 +207,7 @@ pub(super) async fn start_terminal_service(
     }
     let start_lock = loop {
         if cancel.is_cancelled() {
-            return Err(StartFailure::from(CodexError::Transport {
-                detail: "The Codex service's start was stood down.".to_owned(),
-                cause: None,
-            }));
+            return Err(start_stood_down());
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -203,7 +261,7 @@ async fn launch_beside(
     locked: &Arc<LockedServiceRecord>,
     deadline: tokio::time::Instant,
 ) -> Result<StartedService, StartFailure> {
-    let (socket, beside) = name_beside(service, locked)?;
+    let (socket, beside) = name_beside(service, locked).await?;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let start_lock = take_start_lock(&service.home().codex_home, remaining).await?;
     launch_terminal_service(
@@ -247,24 +305,28 @@ pub(super) async fn launch_terminal_service(
     locked: &Arc<LockedServiceRecord>,
     launch_socket: &Path,
 ) -> Result<StartedService, StartFailure> {
-    // Codex's managed daemon may have left a link to its ended socket.
-    if let Err(error) = clear_blocking_socket_link(service.socket_path()).await {
-        tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            "the Codex folder's socket link could not be checked"
-        );
-    }
-    let mut overrides = service.launch_config_overrides();
-    let hooks = TerminalHooks::prepare(service, &mut overrides).await?;
-    let process_launch = compose_launch(service, executable, overrides, launch_socket).await?;
+    let deadline = Instant::now() + service.dependencies().startup_timeout;
+    let prepare = async {
+        let mut overrides = service.launch_config_overrides();
+        let hooks = TerminalHooks::prepare(service, &mut overrides).await?;
+        let process_launch = compose_launch(service, executable, overrides, launch_socket).await?;
+        let log_file = name_lasting_log_file(service).await?;
+        if check_and_clear_socket(launch_socket, &start_lock, None)
+            .await
+            .map_err(socket_unreached)?
+        {
+            return Err(socket_unreached(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another service took the launch socket",
+            )));
+        }
+        Ok((hooks, process_launch, log_file))
+    };
+    let (hooks, process_launch, log_file) = while_starting(cancel, deadline, prepare).await?;
     // A start stood down before its launch launches nothing.
     if cancel.is_cancelled() {
-        return Err(StartFailure::from(CodexError::Transport {
-            detail: "The Codex service's start was stood down.".to_owned(),
-            cause: None,
-        }));
+        return Err(start_stood_down());
     }
-    let log_file = name_lasting_log_file(service)?;
     let LaunchedLastingService {
         process,
         connection,
@@ -286,16 +348,19 @@ pub(super) async fn launch_terminal_service(
         let version = read_service_version(&reply, executable)?;
         // Only a start that succeeded takes the link. A plain `codex` that waited on Codex's
         // start lock re-reads the link once it is free, so the link names this service first.
+        let target = process
+            .lasting_process()
+            .expect("a lasting launch owns its process");
         if launch_socket != service.socket_path() {
-            move_home_link_beside(service, &physical_socket).await?;
+            move_home_link_beside(service, locked, &start_lock, &physical_socket, target).await?;
         } else if service.holds_home_link() {
-            restore_held_socket_link(service, &physical_socket).await;
+            restore_held_socket_link(service, &start_lock, &physical_socket, target).await;
         }
         // Held only for the seconds the start takes.
         drop(start_lock);
-        Ok::<_, CodexError>(version)
-    }
-    .await;
+        Ok::<_, StartFailure>(version)
+    };
+    let trusted = while_starting(cancel, deadline, trusted).await;
     let earlier_record_file = Some(Box::new(earlier_record_file));
     match trusted {
         Ok(version) => Ok(StartedService {
@@ -308,8 +373,8 @@ pub(super) async fn launch_terminal_service(
             earlier_record_file,
         }),
         // Its process is handed back with the name before the launch's, put back once it ends.
-        Err(error) => Err(StartFailure {
-            error,
+        Err(failure) => Err(StartFailure {
+            error: failure.error,
             process: Some(Box::new(process)),
             earlier_record_file,
         }),
@@ -320,19 +385,44 @@ pub(super) async fn launch_terminal_service(
 // launched beside it, which then holds it. Fails as the move does.
 async fn move_home_link_beside(
     service: &CodexService,
+    locked: &Arc<LockedServiceRecord>,
+    start_lock: &CodexStartLock,
     physical_socket: &Path,
+    target: &ProcessRecord,
 ) -> Result<(), CodexError> {
-    let home_socket = service.socket.home_socket.clone();
-    let target = physical_socket.to_owned();
-    tokio::task::spawn_blocking(move || replace_socket_link(&home_socket, &target))
+    let moved = async {
+        let home = service.socket.home_socket.clone();
+        let draining = on_record(locked, move |locked| {
+            let mut draining = Vec::new();
+            for sibling in locked.others()? {
+                if let Some(record) = sibling.read()?
+                    && record.is_draining
+                    && record.home_socket == home
+                {
+                    draining.push(record.process);
+                }
+            }
+            Ok(draining)
+        })
+        .await?;
+        restore_socket_link(
+            start_lock,
+            &service.socket.home_socket,
+            physical_socket,
+            target,
+            draining.as_slice(),
+        )
         .await
-        .map_err(io::Error::other)
-        .and_then(|moved| moved)
-        .map_err(|error| CodexError::Transport {
-            detail: "The Codex folder's socket link could not be moved onto its service."
-                .to_owned(),
-            cause: Some(Box::new(error)),
-        })?;
+    };
+    if !moved.await.map_err(|error| CodexError::Transport {
+        detail: "The Codex folder's socket link could not be moved onto its service.".to_owned(),
+        cause: Some(Box::new(error)),
+    })? {
+        return Err(CodexError::Transport {
+            detail: "Another service took the Codex folder's socket.".to_owned(),
+            cause: None,
+        });
+    }
     service.set_holds_home_link(true);
     Ok(())
 }
@@ -340,8 +430,21 @@ async fn move_home_link_beside(
 // Points the home's link back at the restarted service that holds it, on `physical_socket`. A
 // service answering on the link in its place, Codex's managed daemon in use, keeps it, and this
 // service lets go of it; a failed move is reported, the service then unreached by a plain `codex`.
-async fn restore_held_socket_link(service: &CodexService, physical_socket: &Path) {
-    match restore_socket_link(&service.socket.home_socket, physical_socket, &[]).await {
+async fn restore_held_socket_link(
+    service: &CodexService,
+    start_lock: &CodexStartLock,
+    physical_socket: &Path,
+    target: &ProcessRecord,
+) {
+    match restore_socket_link(
+        start_lock,
+        &service.socket.home_socket,
+        physical_socket,
+        target,
+        &[],
+    )
+    .await
+    {
         Ok(true) => {}
         Ok(false) => service.set_holds_home_link(false),
         Err(error) => CodexTransportDiagnostic::HomeLinkRestoreFailed {

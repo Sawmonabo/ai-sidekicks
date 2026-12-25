@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::create_private_folder;
+use sidekicks_platforms::{ProcessRecord, create_private_folder};
 use sidekicks_provider::driver::ReportedVersionReading;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::output_validation::check_cli_version_report;
@@ -42,10 +42,13 @@ use crate::service::process::{
 use crate::service::record::{KeptLaunchTelemetry, LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::registry::own_socket_path;
 use crate::service::start_lock::{CodexStartLock, take_codex_start_lock};
-use crate::service::supervisor::own_record::{EarlierRecordFile, PublishedRecordFile};
+use crate::service::supervisor::own_record::{
+    EarlierRecordFile, PublishedRecordFile, socket_record_file,
+};
 use crate::service::supervisor::start::account::start_account_home_service;
 use crate::service::supervisor::start::lasting_launch::{connect, read_physical_socket};
-use crate::service::supervisor::start::terminal::start_terminal_service;
+pub(super) use crate::service::supervisor::start::terminal::TerminalVacancy;
+use crate::service::supervisor::start::terminal::{start_terminal_service, while_starting};
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::service::telemetry_switches::{
     CodexLaunchTelemetry, compose_telemetry_switches, restore_daemon_export,
@@ -158,6 +161,14 @@ impl CodexServiceProcess {
         }
     }
 
+    /// The owned process recorded through a restart, if any.
+    pub(super) fn lasting_process(&self) -> Option<&ProcessRecord> {
+        match self {
+            Self::Managed(_) => None,
+            Self::Lasting { service, .. } => Some(service.record()),
+        }
+    }
+
     /// The process's id, when the system gave one.
     pub(super) fn process_id(&self) -> Option<u32> {
         match self {
@@ -168,30 +179,26 @@ impl CodexServiceProcess {
 }
 
 /// Starts or joins `service` under the start ticket `launch`; `cancel` stands the start down.
-/// A supplied `start_lock` guards a vacancy on the terminal socket. The service keeps the
+/// A supplied `vacancy` guards the terminal socket and its record. The service keeps the
 /// native program its launch ran, or the one resolved here for a service it only joined.
 pub(super) async fn start_codex_service(
     service: Arc<CodexService>,
     launch: u64,
     cancel: CancellationToken,
-    start_lock: Option<CodexStartLock>,
+    vacancy: Option<TerminalVacancy>,
 ) -> Result<StartedService, StartFailure> {
-    tokio::time::timeout(
-        service.dependencies().startup_timeout,
-        service.hook_identities.clear(),
-    )
-    .await
-    .map_err(|error| start_failed("The last Codex hook read has not finished.", error))?;
-    service.set_hook_commands(None);
-    let executable = service
-        .dependencies()
-        .program
-        .resolve(service.home())
-        .await
-        .map_err(|error| CodexError::Transport {
-            detail: "The Codex command could not be resolved.".to_owned(),
-            cause: Some(Box::new(error)),
-        })?;
+    let prepare = async {
+        service.hook_identities.clear().await;
+        service.set_hook_commands(None);
+        service
+            .dependencies()
+            .program
+            .resolve(service.home())
+            .await
+            .map_err(|error| start_failed("The Codex command could not be resolved.", error))
+    };
+    let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
+    let executable = while_starting(&cancel, deadline, prepare).await?;
     service.set_native_command(None);
     // A transient service is the daemon's own child on any home, as the capability read's is.
     let started = if service.kind() == CodexServiceKind::Transient {
@@ -210,7 +217,7 @@ pub(super) async fn start_codex_service(
                 start_own_child_service(&service, launch, &cancel, &executable).await
             }
             CodexHomeKind::PersonalFolder => {
-                start_terminal_service(&service, launch, &cancel, &executable, start_lock).await
+                start_terminal_service(&service, launch, &cancel, &executable, vacancy).await
             }
         }
     }?;
@@ -414,7 +421,20 @@ async fn start_own_child_service(
     let (process_launch, telemetry) =
         compose_launch(service, executable, overrides, service.socket_path()).await?;
     let dependencies = service.dependencies();
-    let managed = launch_child(dependencies, process_launch, telemetry).await?;
+    if cancel.is_cancelled() {
+        return Err(start_stood_down());
+    }
+    let launching = launch_child(dependencies, process_launch, telemetry);
+    let managed = if executable.guest.is_some() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(start_stood_down()),
+            child = tokio::time::timeout(dependencies.startup_timeout, launching) =>
+                child.map_err(|cut| start_failed("The Codex service did not start in time.", cut))??,
+        }
+    } else {
+        launching.await?
+    };
     let opened = connect(
         service,
         service.socket_path(),
@@ -478,7 +498,7 @@ async fn start_own_child_service(
 
 /// A socket of its own beside the home's for a launch next to a service still holding the home's
 /// own socket, with its record held beside `locked` under the same hold. Fails as either is named.
-pub(super) fn name_beside(
+pub(super) async fn name_beside(
     service: &CodexService,
     locked: &LockedServiceRecord,
 ) -> Result<(PathBuf, Arc<LockedServiceRecord>), StartFailure> {
@@ -486,13 +506,11 @@ pub(super) fn name_beside(
     let socket = own_socket_path(codex_home).map_err(|error| {
         start_failed("The Codex service's own socket could not be named.", error)
     })?;
-    let record_file = LastingServiceRecordFile::of_socket(
-        &service.dependencies().data_folder,
-        codex_home,
-        &socket,
-    )
-    .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
-    Ok((socket, Arc::new(locked.sibling(record_file))))
+    let sibling = socket_record_file(service, &socket)
+        .await
+        .and_then(|file| locked.sibling(file))
+        .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
+    Ok((socket, Arc::new(sibling)))
 }
 
 /// A lasting service of `kind` a former daemon left, joined on `physical_socket`, where its record
@@ -529,7 +547,7 @@ pub(super) async fn join_former_service(
     });
     lasting.keep_telemetry(restored);
     // Published first, so a daemon stop under way leaves the joined record to this service.
-    let published = PublishedRecordFile::publish(service, record_file.clone());
+    let published = PublishedRecordFile::publish(service, record_file.clone(), lasting.record());
     let joined = async {
         let (connection, reply) = connect(
             service,
@@ -816,6 +834,14 @@ async fn take_start_lock(
     take_codex_start_lock(codex_home, remaining)
         .await
         .map_err(|error| start_failed("Codex's start lock on the folder was not free.", error))
+}
+
+// No process to tear down when cancellation wins before launch or closes the guest stream.
+fn start_stood_down() -> StartFailure {
+    StartFailure::from(CodexError::Transport {
+        detail: "The Codex service's start was stood down.".to_owned(),
+        cause: None,
+    })
 }
 
 /// A start's failure for `detail`, caused by `error`, with nothing launched to tear down.

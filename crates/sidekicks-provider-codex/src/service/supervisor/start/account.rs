@@ -36,10 +36,11 @@ pub(super) async fn start_account_home_service(
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
 ) -> Result<StartedService, StartFailure> {
-    let record_file = socket_record_file(service)
+    let record_file = socket_record_file(service, service.socket_path())
+        .await
         .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
     let locked = lock_record(record_file).await?;
-    let log_file = name_lasting_log_file(service)?;
+    let log_file = name_lasting_log_file(service).await?;
     let (socket, locked) = match settle_account_records(service, &locked).await? {
         KeptRecordsOutcome::Join {
             lasting,
@@ -61,7 +62,7 @@ pub(super) async fn start_account_home_service(
             .await;
         }
         KeptRecordsOutcome::LaunchOnHome => (service.socket_path().to_owned(), locked),
-        KeptRecordsOutcome::LaunchBeside => name_beside(service, &locked)?,
+        KeptRecordsOutcome::LaunchBeside => name_beside(service, &locked).await?,
     };
     let process_launch = compose_launch(
         service,

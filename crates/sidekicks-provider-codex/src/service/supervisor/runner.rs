@@ -24,13 +24,12 @@ use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use sidekicks_std::output_tail::OutputTail;
 use sidekicks_std::retry::jitter::draw_jitter_sample;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::service::home::CodexServiceKind;
-use crate::service::socket_link::{clear_socket_link_of, is_listening};
-use crate::service::start_lock::{CodexStartLock, take_codex_start_lock};
+use crate::service::socket_link::{clear_ended_socket_link, is_listening};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::drain::drain_lasting_service;
 use crate::service::supervisor::own_record::{EarlierRecordFile, retire_own_record};
@@ -38,8 +37,8 @@ use crate::service::supervisor::reconnect::reconnect_wait;
 use crate::service::supervisor::refusals::SharedCodexError;
 use crate::service::supervisor::start::lasting_launch::connect;
 use crate::service::supervisor::start::{
-    CodexServiceProcess, StartedService, read_codex_loaded_threads, read_service_version,
-    start_codex_service,
+    CodexServiceProcess, StartedService, TerminalVacancy, read_codex_loaded_threads,
+    read_service_version, start_codex_service,
 };
 use crate::service::supervisor::transition::SERVICE_SILENCE_LIMIT;
 use crate::service::supervisor::transition::action::{LastingServiceEnd, SupervisorAction};
@@ -65,16 +64,17 @@ pub(super) struct RunnerInput {
     // What the outcome parked, under its ticket.
     parked: Option<(u64, Parked)>,
     exit: Option<ProcessExit>,
-    // Codex's start lock, held for the start the event leads to.
-    start_lock: Option<CodexStartLock>,
+    // Both locks guarding a terminal vacancy through the following start.
+    vacancy: Option<TerminalVacancy>,
     // The daemon's stop deadline, carried by the shutdown alone.
     deadline: Option<tokio::time::Instant>,
 }
 
 /// What an outcome left for the runner, under its ticket.
 enum Parked {
-    Started(StartedService),
+    Started(StartedService, OwnedMutexGuard<()>),
     Failed {
+        starting: OwnedMutexGuard<()>,
         process: Option<CodexServiceProcess>,
         // The name to put back once `process` is stopped.
         earlier_record_file: Option<EarlierRecordFile>,
@@ -94,6 +94,8 @@ pub(super) struct ServiceRunner {
     // When the oldest frame the service's thread index holds falls due.
     held_frame_expiry: watch::Receiver<Option<tokio::time::Instant>>,
     parked: HashMap<u64, Parked>,
+    // A retry cannot adopt a failed predecessor's process while its teardown still owns it.
+    starting: Arc<AsyncMutex<()>>,
     process: Option<CodexServiceProcess>,
     // Stands down the start, redial or wait under way.
     pending: CancellationToken,
@@ -101,8 +103,8 @@ pub(super) struct ServiceRunner {
     silence: CancellationToken,
     // How the process last ended, until the exit is reported.
     last_exit: Option<ProcessExit>,
-    // Codex's start lock an input carried, for the start its event leads to.
-    start_lock: Option<CodexStartLock>,
+    // The vacancy carried by an input for the start it leads to.
+    vacancy: Option<TerminalVacancy>,
     // The first stop deadline an input carried, which bounds every stop for the runner's life,
     // since the shutdown is for good.
     stop_deadline: Option<tokio::time::Instant>,
@@ -115,7 +117,7 @@ impl RunnerInput {
             event,
             parked: None,
             exit: None,
-            start_lock: None,
+            vacancy: None,
             deadline: None,
         }
     }
@@ -150,11 +152,12 @@ impl ServiceRunner {
             inputs,
             held_frame_expiry,
             parked: HashMap::new(),
+            starting: Arc::default(),
             process: None,
             pending: CancellationToken::new(),
             silence: CancellationToken::new(),
             last_exit: None,
-            start_lock: None,
+            vacancy: None,
             stop_deadline: None,
         }
     }
@@ -193,7 +196,7 @@ impl ServiceRunner {
                 mut event,
                 parked,
                 exit,
-                start_lock,
+                vacancy,
                 deadline,
             } = input;
             if let Some((ticket, parked)) = parked {
@@ -202,7 +205,7 @@ impl ServiceRunner {
             if exit.is_some() {
                 self.last_exit = exit;
             }
-            self.start_lock = start_lock;
+            self.vacancy = vacancy;
             self.stop_deadline = self.stop_deadline.or(deadline);
             self.read_process_gone(&mut event).await;
             let actions = service.lock_supervision().transition(event);
@@ -210,7 +213,7 @@ impl ServiceRunner {
                 self.carry_out(&service, action).await;
             }
             // A lock no start took is let go of with its event.
-            self.start_lock = None;
+            self.vacancy = None;
         }
     }
 
@@ -250,8 +253,9 @@ impl ServiceRunner {
             SupervisorAction::TearDown { ticket, end } => self.tear_down(service, ticket, end),
             SupervisorAction::Disconnect { is_process_gone } => {
                 self.disconnect(service, is_process_gone);
-                if is_process_gone {
-                    clear_home_socket_link(service, service.physical_socket()).await;
+                if is_process_gone && self.vacancy.is_none() {
+                    clear_home_socket_link(service, service.physical_socket(), self.stop_deadline)
+                        .await;
                 }
             }
             SupervisorAction::Dial { dial, attempt } => self.dial(service, dial, attempt),
@@ -325,7 +329,8 @@ impl ServiceRunner {
                     .process_exited(service, Some(&exit));
             }
             SupervisorAction::ReportCrashLoop(start_failure) => {
-                clear_home_socket_link(service, service.physical_socket()).await;
+                clear_home_socket_link(service, service.physical_socket(), self.stop_deadline)
+                    .await;
                 report_crash_loop(service);
                 service
                     .dependencies
@@ -367,9 +372,11 @@ impl ServiceRunner {
         service.routed_dial.store(launch, Ordering::Release);
         let starting = Arc::clone(service);
         let cancel = self.pending.child_token();
-        let start_lock = self.start_lock.take();
+        let vacancy = self.vacancy.take();
+        let pending = Arc::clone(&self.starting);
         tokio::spawn(async move {
-            let started = start_codex_service(Arc::clone(&starting), launch, cancel, start_lock);
+            let held = pending.lock_owned().await;
+            let started = start_codex_service(Arc::clone(&starting), launch, cancel, vacancy);
             let input = match started.await {
                 Ok(started) => RunnerInput {
                     event: SupervisorEvent::Started {
@@ -377,9 +384,9 @@ impl ServiceRunner {
                         at: Instant::now(),
                         kind: started.kind,
                     },
-                    parked: Some((launch, Parked::Started(started))),
+                    parked: Some((launch, Parked::Started(started, held))),
                     exit: None,
-                    start_lock: None,
+                    vacancy: None,
                     deadline: None,
                 },
                 Err(failure) => RunnerInput {
@@ -391,6 +398,7 @@ impl ServiceRunner {
                     parked: Some((
                         launch,
                         Parked::Failed {
+                            starting: held,
                             process: failure.process.map(|process| *process),
                             earlier_record_file: failure
                                 .earlier_record_file
@@ -398,7 +406,7 @@ impl ServiceRunner {
                         },
                     )),
                     exit: None,
-                    start_lock: None,
+                    vacancy: None,
                     deadline: None,
                 },
             };
@@ -407,7 +415,7 @@ impl ServiceRunner {
     }
 
     fn adopt_start(&mut self, service: &Arc<CodexService>, launch: u64) {
-        let Some(Parked::Started(started)) = self.parked.remove(&launch) else {
+        let Some(Parked::Started(started, _starting)) = self.parked.remove(&launch) else {
             return;
         };
         if let Some(exit) = started
@@ -426,7 +434,7 @@ impl ServiceRunner {
                         },
                         parked: None,
                         exit: exit.ok(),
-                        start_lock: None,
+                        vacancy: None,
                         deadline: None,
                     });
                 }
@@ -434,10 +442,9 @@ impl ServiceRunner {
         }
         log_version(service, &started.version);
         *service.lock_physical_socket() = Some(started.physical_socket);
-        service.set_process_record_file(match &started.process {
-            Some(CodexServiceProcess::Lasting { record_file, .. }) => Some(record_file.clone()),
-            Some(CodexServiceProcess::Managed(_)) | None => None,
-        });
+        if !matches!(&started.process, Some(CodexServiceProcess::Lasting { .. })) {
+            service.forget_owned_record();
+        }
         *service.lock_live() = super::LiveService {
             connection: Some(started.connection),
             process: started
@@ -485,7 +492,7 @@ impl ServiceRunner {
         let deadline = self.stop_deadline;
         tokio::spawn(async move {
             match parked {
-                Some(Parked::Started(started)) => {
+                Some(Parked::Started(started, _starting)) => {
                     close_connection(&started.connection, deadline).await;
                     // A canceled join owns no right to stop the previous daemon's terminal.
                     if let Some(process) = started.process
@@ -493,13 +500,15 @@ impl ServiceRunner {
                             || process.exited().is_some())
                         && stop_process(&stopping, process, end, deadline).await
                     {
-                        clear_home_socket_link(&stopping, Some(started.physical_socket)).await;
+                        clear_home_socket_link(&stopping, Some(started.physical_socket), deadline)
+                            .await;
                     }
                     if let Some(earlier_record_file) = started.earlier_record_file {
                         earlier_record_file.restore(&stopping);
                     }
                 }
                 Some(Parked::Failed {
+                    starting: _starting,
                     process,
                     earlier_record_file,
                 }) => {
@@ -525,6 +534,7 @@ impl ServiceRunner {
             let mut live = service.lock_live();
             if is_process_gone {
                 live.process = None;
+                live.version = None;
             }
             live.connection.take()
         };
@@ -597,7 +607,7 @@ impl ServiceRunner {
                             },
                         )),
                         exit: None,
-                        start_lock: None,
+                        vacancy: None,
                         deadline: None,
                     }
                 }
@@ -651,7 +661,7 @@ impl ServiceRunner {
             if let Some(process) = process
                 && stop_process(&stopping, process, end, deadline).await
             {
-                clear_home_socket_link(&stopping, stopping.physical_socket()).await;
+                clear_home_socket_link(&stopping, stopping.physical_socket(), deadline).await;
             }
             stopping.send(SupervisorEvent::StopDone { ticket: launch });
         });
@@ -681,27 +691,19 @@ fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
                 return;
             }
         }
-        let dependencies = &checking.dependencies;
-        let vacant = async {
-            if is_listening(checking.socket_path()).await? {
-                return Ok(None);
-            }
-            let lock =
-                take_codex_start_lock(&checking.home.codex_home, dependencies.startup_timeout)
-                    .await?;
-            let is_free = !is_listening(checking.socket_path()).await?;
-            Ok::<_, io::Error>(is_free.then_some(lock))
-        };
-        match vacant.await {
+        match TerminalVacancy::observe(&checking).await {
             Ok(Some(lock)) => checking.send_input(RunnerInput {
                 event: SupervisorEvent::JoinedServiceFreed { dial },
                 parked: None,
                 exit: None,
-                start_lock: Some(lock),
+                vacancy: Some(lock),
                 deadline: None,
             }),
             Ok(None) => {}
-            Err(error) => tracing::debug!(%error, "The terminal socket could not be checked"),
+            Err(error) => tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the terminal socket could not be checked"
+            ),
         }
     });
 }
@@ -848,21 +850,29 @@ async fn stop_process(
 // Takes the home's link off `physical_socket`, where the socket of the service's ended process
 // really was: a clean exit removed Codex's own link already, a killed one left it dangling, and a
 // link the daemon moved onto another service's socket is left.
-async fn clear_home_socket_link(service: &CodexService, physical_socket: Option<PathBuf>) {
-    // The distribution checks its own link under the Linux start lock.
-    if service.dependencies.guest.is_some() {
+async fn clear_home_socket_link(
+    service: &CodexService,
+    physical_socket: Option<PathBuf>,
+    deadline: Option<tokio::time::Instant>,
+) {
+    // Joined services own their own links. The distribution checks its own link under its lock.
+    if service.dependencies.guest.is_some() || service.process_record_file().is_none() {
         return;
     }
     let Some(physical_socket) = physical_socket else {
         return;
     };
-    let home_socket = service.socket.home_socket.clone();
-    let cleared =
-        tokio::task::spawn_blocking(move || clear_socket_link_of(&home_socket, &physical_socket))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|cleared| cleared);
-    if let Err(error) = cleared {
+    let now = tokio::time::Instant::now();
+    let end = deadline.unwrap_or_else(|| now + service.dependencies.startup_timeout);
+    if end <= now {
+        return;
+    }
+    let clear = clear_ended_socket_link(&service.socket.home_socket, &physical_socket);
+    if let Err(error) = tokio::time::timeout_at(end, clear)
+        .await
+        .map_err(io::Error::from)
+        .and_then(|cleared| cleared)
+    {
         report_stop_failed(error);
     }
 }

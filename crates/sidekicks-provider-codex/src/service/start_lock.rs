@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) use sidekicks_platforms::PrivateFileLock as CodexStartLock;
+pub(crate) use sidekicks_provider::start_lock::ServiceStartLock as CodexStartLock;
 
 /// The folder under a Codex home where Codex keeps its managed daemon's lock, pid files and logs.
 const CODEX_DAEMON_STATE_FOLDER: &str = "app-server-daemon";

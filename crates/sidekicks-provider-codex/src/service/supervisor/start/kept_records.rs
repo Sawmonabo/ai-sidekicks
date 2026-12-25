@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sidekicks_platforms::{CAN_LINK_A_SOCKET, ProcessRecord, read_socket_link};
+use sidekicks_platforms::{CAN_LINK_A_SOCKET, ProcessRecord};
 use sidekicks_std::missing_entry::MissingEntry;
 use tokio::time::Instant;
 
@@ -28,7 +28,10 @@ use crate::service::record::{
     UnreadableServiceRecord,
 };
 use crate::service::registry::home_socket_path;
-use crate::service::socket_link::{clear_socket_link_of, is_listening, restore_socket_link};
+use crate::service::socket_link::{
+    clear_draining_socket_link, clear_ended_socket_link, is_listening, link_target,
+    restore_socket_link,
+};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::drain::{LastingServiceDrainWatch, read_drain_end};
 use crate::service::supervisor::own_record::retire_last_process_record;
@@ -74,6 +77,7 @@ pub(super) enum KeptRecordsOutcome {
 // A drain on a socket a launch on the home's own would meet: the home socket's own record's, or
 // the one on the socket the home's link names.
 struct LaunchBlockingDrain {
+    process: ProcessRecord,
     is_home_record: bool,
     physical_socket: Option<PathBuf>,
     end: LastingServiceDrainWatch,
@@ -107,6 +111,8 @@ pub(crate) struct RunningKeptService {
 
 /// A running record a start drained: its file, where its socket really is, and its drain's end.
 pub(super) struct DrainedRecord {
+    /// The specific service asked to drain.
+    pub(super) process: ProcessRecord,
     /// The record's file.
     pub(super) record_file: LastingServiceRecordFile,
     /// Where its record says its socket really is.
@@ -222,12 +228,9 @@ async fn end_former_service(
 // Takes the home's link off the socket where `record`'s ended service really listened, while the
 // link still names it, so a plain `codex` finds the home's socket free; answers why it could not.
 async fn clear_home_link(record: &LastingServiceRecord) -> Option<CodexError> {
-    let physical_socket = record.physical_socket.clone()?;
-    let home_socket = record.home_socket.clone();
-    tokio::task::spawn_blocking(move || clear_socket_link_of(&home_socket, &physical_socket))
+    let socket = record.physical_socket.as_deref()?;
+    clear_ended_socket_link(&record.home_socket, socket)
         .await
-        .map_err(io::Error::other)
-        .and_then(|cleared| cleared)
         .err()
         .map(|error| {
             start_failed(
@@ -243,10 +246,17 @@ async fn clear_home_link(record: &LastingServiceRecord) -> Option<CodexError> {
 /// Fails as the read, re-pin, stop or removal does, preserving a failed stop's record.
 pub(in super::super) async fn retire_kept_record(
     locked: &Arc<LockedServiceRecord>,
+    expected: Option<&ProcessRecord>,
 ) -> Result<(), StartFailure> {
-    let Some(record) = read_record(locked).await? else {
+    let Some(record) = read_record_untouched(locked).await? else {
         return Ok(());
     };
+    if expected != Some(&record.process) {
+        return Err(start_failed(
+            "The Codex service's record changed before it could be retired.",
+            io::Error::from(io::ErrorKind::AlreadyExists),
+        ));
+    }
     end_recorded_service(locked, record, SERVICE_STOP_GRACE, false)
         .await
         .reported()
@@ -464,7 +474,7 @@ pub(super) async fn reconcile_kept_records(
 ) -> Result<KeptRecordsOutcome, StartFailure> {
     let (running, ended_services) =
         sort_kept_records(read_kept_records(locked).await?, service.socket_path()).await?;
-    let link_target = read_socket_link(service.socket_path()).map_err(|error| {
+    let link_target = link_target(service.socket_path()).await.map_err(|error| {
         start_failed("The Codex folder's socket link could not be read.", error)
     })?;
     let holder_socket = find_holder_socket(
@@ -499,6 +509,7 @@ pub(super) async fn reconcile_kept_records(
                 drained.physical_socket.is_some() && drained.physical_socket == holder_socket;
             (is_home_record || is_on_link).then_some(LaunchBlockingDrain {
                 is_home_record,
+                process: drained.process,
                 physical_socket: drained.physical_socket,
                 end: drained.end,
             })
@@ -539,6 +550,7 @@ pub(super) async fn join_one_drain_others(
         let record_file = running.locked.file().clone();
         let end = drain_running_record(service, running.locked, running.lasting).await?;
         drained.push(DrainedRecord {
+            process: running.record.process,
             record_file,
             physical_socket: running.record.physical_socket,
             end,
@@ -636,16 +648,17 @@ pub(super) async fn settle_own_records(
 ) -> Result<KeptRecordsOutcome, StartFailure> {
     let socket = service.socket_path();
     retire_last_process_record(service, locked).await?;
-    if let Some(record) = read_record(locked).await?
+    if let Some(record) = read_record_untouched(locked).await?
         && record.is_draining
         && let Some(lasting) = repin(record.process.clone()).await?
     {
         let end = drain_running_record(service, Arc::clone(locked), lasting).await?;
-        let link_target = read_socket_link(socket).map_err(|error| {
+        let link_target = link_target(socket).await.map_err(|error| {
             start_failed("The Codex folder's socket link could not be read.", error)
         })?;
         let is_link_unrecorded = link_target.is_some() && link_target != record.physical_socket;
         let drain = LaunchBlockingDrain {
+            process: record.process,
             is_home_record: true,
             physical_socket: record.physical_socket,
             end,
@@ -653,7 +666,7 @@ pub(super) async fn settle_own_records(
         return settle_launch_blocking_drains(service, vec![drain], is_link_unrecorded, deadline)
             .await;
     }
-    retire_kept_record(locked).await?;
+    retire_kept_record(locked, service.lasting_process().as_ref()).await?;
     Ok(KeptRecordsOutcome::LaunchOnHome)
 }
 
@@ -707,26 +720,18 @@ async fn settle_launch_blocking_drains(
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     let start_lock = take_start_lock(&service.home().codex_home, remaining).await?;
-    let home_socket = service.socket_path().to_owned();
-    let draining_sockets: Vec<PathBuf> = drains
-        .into_iter()
-        .filter_map(|drain| drain.physical_socket)
-        .collect();
-    tokio::task::spawn_blocking(move || {
-        for draining_socket in draining_sockets {
-            clear_socket_link_of(&home_socket, &draining_socket)?;
+    for drain in drains {
+        if let Some(socket) = drain.physical_socket {
+            clear_draining_socket_link(&start_lock, service.socket_path(), &socket, &drain.process)
+                .await
+                .map_err(|error| {
+                    start_failed(
+                        "The Codex folder's socket link could not be taken off a draining service.",
+                        error,
+                    )
+                })?;
         }
-        Ok::<_, io::Error>(())
-    })
-    .await
-    .map_err(io::Error::other)
-    .and_then(|cleared| cleared)
-    .map_err(|error| {
-        start_failed(
-            "The Codex folder's socket link could not be taken off a draining service.",
-            error,
-        )
-    })?;
+    }
     // A plain `codex` that waited on the lock finds the home's socket free.
     drop(start_lock);
     Ok(KeptRecordsOutcome::LaunchOnHome)
@@ -749,14 +754,20 @@ async fn restore_link_to_running(
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
     let start_lock = take_start_lock(&service.home().codex_home, remaining).await?;
-    let is_pointed = restore_socket_link(service.socket_path(), &physical_socket, ended_services)
-        .await
-        .map_err(|error| {
-            start_failed(
-                "The Codex folder's socket link could not be pointed at its running service.",
-                error,
-            )
-        })?;
+    let is_pointed = restore_socket_link(
+        &start_lock,
+        service.socket_path(),
+        &physical_socket,
+        &running[index].record.process,
+        ended_services,
+    )
+    .await
+    .map_err(|error| {
+        start_failed(
+            "The Codex folder's socket link could not be pointed at its running service.",
+            error,
+        )
+    })?;
     // A plain `codex` that waited on the lock reads the link once it is free.
     drop(start_lock);
     Ok(is_pointed.then_some((index, physical_socket)))

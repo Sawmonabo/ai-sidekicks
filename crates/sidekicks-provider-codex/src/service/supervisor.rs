@@ -35,10 +35,10 @@ use crate::server_requests::{CodexServerRequestResponder, CodexTokenRefresher};
 use crate::service::asks::CodexServiceAsks;
 use crate::service::command_line::CodexHookCommands;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-use crate::service::record::LastingServiceRecordFile;
 use crate::service::supervisor::connection_events::ServiceConnectionEvents;
 use crate::service::supervisor::drain::LastingServiceDrains;
 use crate::service::supervisor::events::CodexServiceEvents;
+use crate::service::supervisor::own_record::OwnedServiceRecord;
 use crate::service::supervisor::refusals::{crash_loop_refusal, shut_down_refusal, start_failure};
 use crate::service::supervisor::routing::CodexServiceRouting;
 use crate::service::supervisor::runner::{RunnerInput, ServiceRunner};
@@ -216,7 +216,7 @@ pub(crate) struct CodexService {
     physical_socket: Mutex<Option<PathBuf>>,
     // The record file of the lasting process the last start brought up, which a former daemon's
     // service joined keeps under its own socket's name; a launch publishes it before writing it.
-    process_record_file: Mutex<Option<LastingServiceRecordFile>>,
+    owned_record: Mutex<Option<Arc<OwnedServiceRecord>>>,
     // The log of the lasting process a start named, which the diagnostic-log expiry leaves alone
     // while the service runs.
     lasting_log_file: Mutex<Option<PathBuf>>,
@@ -275,7 +275,7 @@ impl CodexService {
             live: Mutex::default(),
             installed_skills: tokio::sync::Mutex::default(),
             physical_socket: Mutex::default(),
-            process_record_file: Mutex::default(),
+            owned_record: Mutex::default(),
             lasting_log_file: Mutex::default(),
             native_command: Mutex::default(),
             hook_commands: Mutex::default(),
