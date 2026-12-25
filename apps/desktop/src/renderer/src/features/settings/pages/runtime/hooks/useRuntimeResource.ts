@@ -19,7 +19,8 @@ export interface RuntimeResource<Reading, Change> {
   readonly pending?: Change | undefined;
   readonly isReading: boolean;
   readonly refresh: () => void;
-  readonly save: (change: Change) => Promise<boolean>;
+  /** A control with its own refusal row can claim the failure of this press. */
+  readonly save: (change: Change, onRefused?: (failure: Refusal) => void) => Promise<boolean>;
 }
 
 /** The one configuration shared by the page's cache, limits and diagnostics controls. */
@@ -61,7 +62,7 @@ function useRuntimeResource<Reading, Change>(
     (_, signal) => read(signal),
     { unsettled: () => undefined, settled: (answer) => answer },
   );
-  async function save(change: Change): Promise<boolean> {
+  async function save(change: Change, onRefused?: (failure: Refusal) => void): Promise<boolean> {
     if (value?.status !== "served") return false;
     const claim = latch.claim(bridge, "save");
     if (!claim) return false;
@@ -73,7 +74,7 @@ function useRuntimeResource<Reading, Change>(
         claim.settle(() => {
           setPending(undefined);
           if (reply.status === "served") publish(reply);
-          else setFailure(reply.refusal);
+          else (onRefused ?? setFailure)(reply.refusal);
         }) && reply.status === "served"
       );
     } finally {

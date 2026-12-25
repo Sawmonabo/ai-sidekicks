@@ -835,7 +835,7 @@ Every desktop ↔ backend operation below has its name, its owning spec and its 
 | `workflow.version.list` | Version history (Versions panel list, the pinned-version chip) | [Spec-015](../../specs/015-workflow-authoring-and-execution.md) | [Plan-014](../../plans/014-workflow-authoring-and-execution.md) T1.10 |
 | `workflow.version.diff.read` | Structural difference between two versions (panel count, canvas highlight, old and new params, the trigger's old and new inputs) | [Spec-015](../../specs/015-workflow-authoring-and-execution.md) | [Plan-014](../../plans/014-workflow-authoring-and-execution.md) T1.10 |
 | `workflow.version.read` | Read one saved version (Versions panel, run graph) | [Spec-015](../../specs/015-workflow-authoring-and-execution.md) | [Plan-014](../../plans/014-workflow-authoring-and-execution.md) T1.2 |
-| `workflow.webhookListener.read` | Webhook listener state: port, and whether it is listening or the port is taken | [Spec-015](../../specs/015-workflow-authoring-and-execution.md) | [Plan-014](../../plans/014-workflow-authoring-and-execution.md) T5.17 |
+| `workflow.webhookListener.read` | The fixed webhook port and [listener state](./workflow-builder-and-runs-payloads.md), including a busy port or other bind failure | [Spec-015](../../specs/015-workflow-authoring-and-execution.md) | [Plan-014](../../plans/014-workflow-authoring-and-execution.md) T5.17 |
 | `workflow.webhookToken.rotate` | Create or rotate a workflow's webhook token; the token is shown once | [Spec-015](../../specs/015-workflow-authoring-and-execution.md) | [Plan-014](../../plans/014-workflow-authoring-and-execution.md) T5.17 |
 
 ### `worktree.*`

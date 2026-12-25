@@ -449,17 +449,25 @@ export function formatZonedDateTime(iso: string, locale: string, timeZone?: stri
   return dateTimeFormatFor("zonedDateTime", locale, timeZone).format(instant.epochMilliseconds);
 }
 
-/** A calendar day, omitting the year on compact rows with the full instant on hover. */
+/** A calendar day. Compact rows can omit the year or name today on the local clock. */
 export function formatDate(
   iso: string,
   locale: string,
-  style: "date" | "monthDay" = "date",
+  style: "date" | "monthDay" | { readonly nowMilliseconds: number } = "date",
 ): string {
   const instant = parseInstant(iso);
   if (instant.kind === "malformed") {
     return UNREADABLE_FIGURE;
   }
-  return dateTimeFormatFor(style, locale).format(instant.epochMilliseconds);
+  if (
+    typeof style === "object" &&
+    calendarDaysBetween(style.nowMilliseconds, instant.epochMilliseconds) === 0
+  ) {
+    return relativeTimeFormatFor(locale).format(0, "day");
+  }
+  return dateTimeFormatFor(typeof style === "object" ? "date" : style, locale).format(
+    instant.epochMilliseconds,
+  );
 }
 
 /**

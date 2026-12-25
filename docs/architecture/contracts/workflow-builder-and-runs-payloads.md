@@ -794,12 +794,12 @@ interface WorkflowWebhookTokenRotateResponse {
 
 // WorkflowWebhookListenerRead — workflow.webhookListener.read. The daemon's loopback webhook
 // listener: the one port every workflow's address uses, set in Settings, and whether it listens. It
-// does not listen when the port was already held at daemon start (`portTaken`); nothing moves to
-// another port, and every webhook trigger shows that reason in place of its address.
+// reports an occupied port as portTaken and a different listener failure as unavailable.
+// Neither tries another port. Each trigger shows the reason in place of the address.
 // The request is `EmptyPayload`: it takes no members.
 interface WorkflowWebhookListenerReadResponse {
   port: number; // 1 to 65535
-  state: "listening" | "portTaken";
+  state: "listening" | "portTaken" | "unavailable";
 }
 
 // ---- Workflow secrets. A secret's value is sealed in the keychain, or secrets.json (ADR-036), and

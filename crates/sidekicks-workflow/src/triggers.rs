@@ -88,8 +88,8 @@ pub struct WorkflowTriggers {
     /// The workflow screen and the trigger worker see the same committed session events.
     pub(crate) followers: Arc<SessionEventFollowers>,
     commands: mpsc::Sender<Command>,
-    listener: watch::Receiver<Option<WorkflowWebhookListenerReadResponse>>,
-    configured_port: Arc<dyn Fn() -> Port + Send + Sync>,
+    listener: watch::Receiver<Option<webhook::Binding>>,
+    configured_port: Arc<dyn Fn() -> (Port, u64) + Send + Sync>,
     ready: Arc<Notify>,
     sessions: watch::Sender<Option<SessionForWorkflow>>,
 }
@@ -153,7 +153,7 @@ impl WorkflowTriggers {
     pub fn launch<Configuration: Send + Sync + 'static>(
         services: TriggerServices,
         port: watch::Receiver<Configuration>,
-        port_of: fn(&Configuration) -> Port,
+        port_of: fn(&Configuration) -> (Port, u64),
         stop: CancellationToken,
     ) -> (Self, JoinHandle<()>) {
         let (commands, receiver) = mpsc::channel(64);
@@ -252,14 +252,17 @@ impl WorkflowTriggers {
                     .wait_for(|state| {
                         state
                             .as_ref()
-                            .is_some_and(|state| state.port == configured())
+                            .is_some_and(|binding| binding.setting == configured())
                     })
                     .await
                     .map_err(|_stopped| HandlerError::Canceled)?;
-                Ok(state
+                let binding = state
                     .as_ref()
-                    .expect("the requested listener has an answer")
-                    .clone())
+                    .expect("the requested listener has an answer");
+                Ok(WorkflowWebhookListenerReadResponse {
+                    port: binding.setting.0,
+                    state: binding.state,
+                })
             }
             .boxed()
         })

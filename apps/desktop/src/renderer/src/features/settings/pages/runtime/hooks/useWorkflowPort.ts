@@ -1,59 +1,58 @@
 import { useState } from "react";
-import type { WorkflowWebhookListenerReadResponse } from "@ai-sidekicks/contracts/workflow/definition/builder";
 
-import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import type { DaemonConnection } from "#shared/daemon/status-topic.js";
+import { useWorkflowListener } from "#renderer/services/daemon/hooks/useWorkflowListener.js";
+import type { RuntimeConfig } from "./useRuntimeResource.js";
 
-/** The editor reads the actual listener and keeps a failed change alongside it. */
-export interface WorkflowPortView {
-  readonly listener: WorkflowWebhookListenerReadResponse | undefined;
-  readonly refusal: Refusal | undefined;
-  readonly isSaving: boolean;
-  readonly save: (port: number) => Promise<void>;
-  readonly refresh: () => void;
-}
-
-/** The saved webhook port and the outcome of binding it, refreshed after a change or reconnect. */
-export function useWorkflowPort(connection: DaemonConnection): WorkflowPortView {
-  const bridge = usePlatformBridge();
+/** Keep the field's draft and refusal local. Read the actual bind after a successful save. */
+export function useWorkflowPort(config: RuntimeConfig) {
   const [revision, setRevision] = useState(0);
-  const [isSaving, setIsSaving] = useState(false);
-  const [failure, setFailure] = useState<Refusal>();
-  const { value } = useSubjectRead<
-    DaemonReply<WorkflowWebhookListenerReadResponse>,
-    DaemonReply<WorkflowWebhookListenerReadResponse> | undefined
-  >(
-    bridge,
-    connection.kind,
-    (_, signal) => callDaemon(bridge, "workflow.webhookListener.read", {}, { signal }),
-    { unsettled: () => undefined, settled: (reply) => reply },
-    revision,
-  );
+  const [draft, setDraft] = useState<string>();
+  const [isInvalid, setIsInvalid] = useState(false);
+  const [failure, setFailure] = useState<{ refusal: Refusal; port: number }>();
+  const status = useWorkflowListener(revision);
+  const disabled = !config.value || config.pending !== undefined || !status.listener;
 
-  function refresh(): void {
-    setRevision((current) => current + 1);
+  function edit(value?: string): void {
+    setDraft(value);
+    setIsInvalid(false);
+    setFailure(undefined);
   }
 
   async function save(port: number): Promise<void> {
-    setIsSaving(true);
-    const answer = await callDaemon(bridge, "daemon.config.update", { workflowListenerPort: port });
-    setIsSaving(false);
-    if (answer.status === "refused") {
-      setFailure(answer.refusal);
-    } else {
-      setFailure(undefined);
-      refresh();
+    if (disabled) return;
+    if (port === status.listener?.port && status.listener.state === "listening") {
+      edit();
+      return;
+    }
+    setFailure(undefined);
+    const saved = await config.save({ workflowListenerPort: port }, (refusal) => {
+      setDraft(undefined);
+      setFailure({ refusal, port });
+    });
+    if (saved) {
+      setRevision((current) => current + 1);
+      edit();
     }
   }
 
+  function commit(field: HTMLInputElement): void {
+    if (!field.validity.valid || !/^\d+$/.test(field.value)) {
+      setIsInvalid(true);
+      return;
+    }
+    void save(field.valueAsNumber);
+  }
+
   return {
-    listener: value?.status === "served" ? value.value : undefined,
-    refusal: failure ?? (value?.status === "refused" ? value.refusal : undefined),
-    isSaving,
-    save,
-    refresh,
+    status,
+    disabled,
+    failure: failure?.refusal,
+    retrySave: failure && !disabled ? () => void save(failure.port) : undefined,
+    isInvalid,
+    draft,
+    edit,
+    commit,
+    value: draft ?? status.listener?.port ?? config.value?.workflowListenerPort ?? "",
   };
 }

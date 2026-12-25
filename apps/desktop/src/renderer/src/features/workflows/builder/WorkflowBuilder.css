@@ -410,6 +410,15 @@
   min-block-size: 10rem;
   font-family: var(--meridian-font-mono);
 }
+.meridian-workflow-webhook code {
+  font-family: var(--meridian-font-mono);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.meridian-workflow-webhook small {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
 .meridian-workflow-fields pre,
 .meridian-workflow-popup pre {
   white-space: pre-wrap;
@@ -438,6 +447,7 @@
   padding: var(--meridian-space-2) var(--meridian-space-4);
 }
 .meridian-workflow-validation strong,
+.meridian-workflow-webhook .meridian-workflow-webhook__failure,
 .meridian-workflow-fields [role="alert"] {
   color: var(--meridian-red-text);
 }

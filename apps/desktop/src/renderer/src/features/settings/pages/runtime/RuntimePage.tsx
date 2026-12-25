@@ -85,7 +85,7 @@ function ConnectedRuntime({ context }: { readonly context: SettingsPageContext }
       <BackupsBlock context={context} />
       <ExportBlock />
       <EraseBlock />
-      <WorkflowPort connection={context.mainProcessState.connection} />
+      <WorkflowPort config={config} />
       <RuntimeLimits config={config} />
     </>
   );

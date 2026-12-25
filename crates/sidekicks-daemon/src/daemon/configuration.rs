@@ -41,13 +41,15 @@ const READ_ROW_SQL: &str = "SELECT keep_diagnostic_logs_days, keep_sessions_days
   package_cache_limit_bytes, record_traces, record_provider_messages
   FROM daemon_configuration WHERE singleton = 1";
 
-/// The configuration as the row holds it.
+/// The configuration and the current service's port-save revision.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DaemonConfiguration {
     /// `Keep diagnostic logs for` and `Keep sessions for`, in whole days.
     pub(crate) retention: DaemonRetentionBounds,
     /// The port a workflow started by a web request listens on.
     pub(crate) workflow_listener_port: Port,
+    /// Each explicit port save permits one bind attempt, even when the number stays the same.
+    pub(crate) workflow_listener_revision: u64,
     /// `Stop a run after`; `None` is `No limit`.
     pub(crate) run_time_limit_minutes: Option<RunTimeLimitMinutes>,
     /// `Ask me after one start leads to`; `None` is `Never ask`.
@@ -199,6 +201,7 @@ fn read_configuration(connection: &Connection) -> Result<DaemonConfiguration, Co
                 keep_sessions_days: safe_int_column(row, 1)?,
             },
             workflow_listener_port: integer_column(row, 2, Port::new)?,
+            workflow_listener_revision: 0,
             run_time_limit_minutes: optional_integer_column(row, 3, RunTimeLimitMinutes::new)?,
             workflow_chain_ask_after_runs: optional_integer_column(
                 row,
@@ -315,6 +318,8 @@ fn apply_change(configuration: &mut DaemonConfiguration, change: ConfigurationCh
         ConfigurationChange::Setting(setting) => match setting {
             DaemonConfigUpdateRequest::WorkflowListenerPort(port) => {
                 configuration.workflow_listener_port = *port;
+                configuration.workflow_listener_revision =
+                    configuration.workflow_listener_revision.wrapping_add(1);
             }
             DaemonConfigUpdateRequest::RunTimeLimitMinutes(minutes) => {
                 configuration.run_time_limit_minutes = *minutes;

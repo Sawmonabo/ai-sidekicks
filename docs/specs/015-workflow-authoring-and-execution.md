@@ -399,7 +399,7 @@ The wire registry carries the `workflow.*` methods, each named by the wire-name 
 | `workflow.expression.preview` | An expression's value against the last run; a sensitive field previews a secret's name, never its value. |
 | `workflow.fixSession.create` | Opens a fresh session to fix a failed step; the run keeps a link to it. |
 | `workflow.webhookToken.rotate` | Creates or rotates a workflow's webhook token, shown once; only its hash is stored, so a rotation replaces it and the old token is refused from that moment, and every call is refused while no token exists; a presented token's hash is compared with the stored one in constant time. |
-| `workflow.webhookListener.read` | The webhook listener's port and whether it is listening or the port is taken. |
+| `workflow.webhookListener.read` | The fixed webhook port and whether the listener is running, the port is occupied or the listener is otherwise unavailable. |
 | `workflow.secret.list` | Every secret, the shared ones and each project's, by name, for a step's Credential chooser; never a value. |
 | `workflow.secret.create` | Seals a new secret's value in the keychain or the daemon's `secrets.json` file under a scope and a name, then records it. |
 | `workflow.secret.update` | Replaces a secret's value in its store. |

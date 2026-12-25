@@ -522,9 +522,13 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     },
     pin,
     setting: (patch) => {
-      setSaved((latest) =>
-        latest === undefined ? latest : ({ ...latest, ...patch } as WorkflowDefinitionReadResponse),
-      );
+      setSaved((latest) => {
+        if (latest === undefined) return undefined;
+        const changed = { ...latest, ...patch } as WorkflowDefinitionReadResponse;
+        if (patch.webhookTokenCreatedAt === undefined) return changed;
+        const { webhookTokenLastUsedAt: _previousUse, ...definition } = changed;
+        return definition;
+      });
     },
     undo:
       previous === undefined

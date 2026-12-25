@@ -138,7 +138,16 @@ export function Inspector(props: Inspection): React.JSX.Element {
               editing.saved !== undefined && (
                 <KeptValues inspection={props} definitionId={editing.saved.id} />
               )}
-            {node.kind === "trigger.webhook" && <Webhook inspection={props} />}
+            {node.kind === "trigger.webhook" &&
+              (editing.saved?.document.trigger.kind === "trigger.webhook" ? (
+                <Webhook
+                  key={JSON.stringify([editing.saved.id, node.id])}
+                  saved={editing.saved}
+                  setting={editing.setting}
+                />
+              ) : (
+                <small>Save the workflow to get its address and create a token</small>
+              ))}
           </>
         ) : tab === "Settings" ? (
           <>

@@ -241,7 +241,12 @@ pub(crate) fn prepare_workflows(
                 appender: Arc::clone(&session.appender),
             },
             configuration.clone(),
-            |config| config.workflow_listener_port,
+            |config| {
+                (
+                    config.workflow_listener_port,
+                    config.workflow_listener_revision,
+                )
+            },
             stop.clone(),
         );
         let limits = {

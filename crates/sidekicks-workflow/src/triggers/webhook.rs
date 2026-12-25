@@ -1,5 +1,7 @@
 //! A single IPv4 loopback listener. Only a token digest crosses into the trigger worker.
 
+use std::error::Error;
+use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -7,7 +9,8 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{FromRequest as _, Path, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse as _, Response},
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -17,8 +20,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_contracts::workflow::definition::builder::{
-    WorkflowWebhookListenerReadResponse, WorkflowWebhookListenerState, WorkflowWebhookToken,
-    WorkflowWebhookTokenRotateResponse,
+    WorkflowWebhookListenerState, WorkflowWebhookToken, WorkflowWebhookTokenRotateResponse,
 };
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::methods::WorkflowWebhookFireOutcome;
@@ -85,60 +87,104 @@ impl Endpoint {
     }
 }
 
-/// Binds one port without probing for alternatives. A bind failure is visible in Settings.
+/// The bind result belongs to a specific port save, even when its number is unchanged.
+#[derive(Clone, Copy)]
+pub(super) struct Binding {
+    /// The port and the save revision this result answers.
+    pub(super) setting: (Port, u64),
+    /// What the operating system allowed.
+    pub(super) state: WorkflowWebhookListenerState,
+}
+
+/// Binds only the configured loopback port. A failed listener waits for another explicit save.
 pub(super) async fn listen<Configuration: Send + Sync + 'static>(
     mut ports: watch::Receiver<Configuration>,
-    port_of: fn(&Configuration) -> Port,
-    status: watch::Sender<Option<WorkflowWebhookListenerReadResponse>>,
+    port_of: fn(&Configuration) -> (Port, u64),
+    status: watch::Sender<Option<Binding>>,
     endpoint: Endpoint,
 ) {
     let stop = &endpoint.stop;
-    loop {
-        let port = port_of(&ports.borrow_and_update());
-        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                tracing::warn!(port=port.get(),%error,"workflow webhooks have no address");
-                status.send_replace(Some(WorkflowWebhookListenerReadResponse {
-                    port,
-                    state: WorkflowWebhookListenerState::PortTaken,
-                }));
-                tokio::select! {
-                    ()=stop.cancelled()=>return,
-                    changed=ports.wait_for(|current|port_of(current)!=port)=> {
-                        if changed.is_err(){return;}
-                    },
+    while !stop.is_cancelled() {
+        let mut setting = port_of(&ports.borrow_and_update());
+        let port = setting.0;
+        let state = match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).await {
+            Ok(listener) => {
+                let shutdown = stop.child_token();
+                let active = Endpoint {
+                    stop: shutdown.clone(),
+                    ..endpoint.clone()
+                };
+                let app = Router::new()
+                    .route("/hooks/{id}", post(receive))
+                    .with_state(Arc::new(active));
+                let serve = axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+                let mut serving = std::pin::pin!(async { serve.await });
+                loop {
+                    status.send_replace(Some(Binding {
+                        setting,
+                        state: WorkflowWebhookListenerState::Listening,
+                    }));
+                    let next = tokio::select! {
+                        () = stop.cancelled() => None,
+                        result = &mut serving => {
+                            if let Err(error) = result {
+                                tracing::error!(
+                                    error = &error as &(dyn Error + 'static),
+                                    "the workflow webhook listener stopped"
+                                );
+                            }
+                            break Some(WorkflowWebhookListenerState::Unavailable);
+                        },
+                        changed = ports.wait_for(|current| port_of(current) != setting) => {
+                            changed.ok().map(|current| port_of(&current))
+                        },
+                    };
+                    // A save of the active port acknowledges that save without dropping requests.
+                    if let Some(next) = next
+                        && next.0 == port
+                    {
+                        setting = next;
+                        continue;
+                    }
+                    status.send_replace(None);
+                    shutdown.cancel();
+                    if let Err(error) = serving.await {
+                        tracing::error!(
+                            error = &error as &(dyn Error + 'static),
+                            "the workflow webhook listener failed to shut down"
+                        );
+                    }
+                    if next.is_none() {
+                        return;
+                    }
+                    break None;
                 }
-                continue;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    port = port.get(),
+                    error = &error as &(dyn Error + 'static),
+                    "workflow webhooks have no address"
+                );
+                Some(if error.kind() == ErrorKind::AddrInUse {
+                    WorkflowWebhookListenerState::PortTaken
+                } else {
+                    WorkflowWebhookListenerState::Unavailable
+                })
             }
         };
-        status.send_replace(Some(WorkflowWebhookListenerReadResponse {
-            port,
-            state: WorkflowWebhookListenerState::Listening,
-        }));
-        let shutdown = stop.child_token();
-        let endpoint = Endpoint {
-            stop: shutdown.clone(),
-            ..endpoint.clone()
-        };
-        let app = Router::new()
-            .route("/hooks/{id}", post(receive))
-            .with_state(Arc::new(endpoint));
-        let change = async {
+        if let Some(state) = state {
+            status.send_replace(Some(Binding { setting, state }));
             tokio::select! {
-                ()=stop.cancelled()=>{},
-                _=ports.wait_for(|current|port_of(current)!=port)=>{},
+                () = stop.cancelled() => return,
+                changed = ports.wait_for(|current| port_of(current) != setting) => {
+                    if changed.is_err() {
+                        return;
+                    }
+                },
             }
-            shutdown.cancel();
-        };
-        let serve =
-            axum::serve(listener, app).with_graceful_shutdown(shutdown.clone().cancelled_owned());
-        let (result, ()) = tokio::join!(async { serve.await }, change);
-        if let Err(error) = result {
-            tracing::error!(%error,"the workflow webhook listener stopped");
-        }
-        if stop.is_cancelled() || ports.has_changed().is_err() {
-            return;
+            status.send_replace(None);
         }
     }
 }
@@ -147,9 +193,9 @@ async fn receive(
     State(endpoint): State<Arc<Endpoint>>,
     Path(id): Path<String>,
     request: Request,
-) -> Reply {
+) -> Response {
     let Ok(_request) = endpoint.requests.try_acquire() else {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({})));
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))).into_response();
     };
     let token = request
         .headers()
@@ -160,16 +206,26 @@ async fn receive(
         .map_or("", |(_, token)| token.trim());
     let digest = blake3::hash(token.as_bytes());
     let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
-    tokio::select! {
+    let reply = tokio::select! {
         ()=endpoint.stop.cancelled()=>unavailable(),
         response=respond(&endpoint,id,digest,request)=>match response{
             Ok(reply)=>reply,
             Err(error)=>{
-                tracing::error!(%error,"a workflow webhook could not answer");
+                tracing::error!(
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    "a workflow webhook could not answer"
+                );
                 unavailable()
             }
         },
+    };
+    let mut response = reply.into_response();
+    if response.status() == StatusCode::UNAUTHORIZED {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
+    response
 }
 
 async fn respond(
@@ -254,6 +310,7 @@ pub(super) async fn rotate(
     let insert = WriteStatement {
         sql: "INSERT INTO workflow_webhook_tokens(definition_id,token_hash,created_at)
              SELECT id,@hash,@at FROM workflow_definitions WHERE id=@id AND deleted_at IS NULL
+                AND json_extract(definition_body,'$.trigger.kind')='trigger.webhook'
              ON CONFLICT(definition_id) DO UPDATE
                 SET token_hash=@hash,created_at=@at,last_used_at=NULL"
             .into(),
@@ -287,7 +344,8 @@ pub(super) fn record(
     WriteStatement {
         sql: "UPDATE workflow_definitions SET webhook_last_fire_at=@at,
                 webhook_last_fire_outcome=@outcome
-                WHERE id=@id AND deleted_at IS NULL"
+                WHERE id=@id AND deleted_at IS NULL
+                AND json_extract(definition_body,'$.trigger.kind')='trigger.webhook'"
             .into(),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", id.text().as_str()),
@@ -311,7 +369,10 @@ impl Worker {
             .authenticate(id, digest, body)
             .await
             .unwrap_or_else(|error| {
-                tracing::error!(%error,"a webhook could not start its workflow");
+                tracing::error!(
+                    error = error.as_ref() as &(dyn Error + 'static),
+                    "a webhook could not start its workflow"
+                );
                 Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))))
             });
         let _unheard = reply.send(answer);
@@ -333,7 +394,8 @@ impl Worker {
                         .prepare_cached(
                             "SELECT token_hash FROM workflow_webhook_tokens t
                 JOIN workflow_definitions d ON t.definition_id=d.id
-                WHERE d.id=?1 AND d.deleted_at IS NULL",
+                WHERE d.id=?1 AND d.deleted_at IS NULL
+                  AND json_extract(d.definition_body,'$.trigger.kind')='trigger.webhook'",
                         )?
                         .query_row([address], |row| row.get(0))
                         .optional()?,

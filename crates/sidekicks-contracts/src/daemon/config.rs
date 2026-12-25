@@ -17,10 +17,6 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::{Port, SafeInt};
 
-/// The port a workflow started by a web request listens on until the person picks another: one
-/// constant, from a range no common developer tool uses, never a free port picked at the start.
-pub const DEFAULT_WORKFLOW_LISTENER_PORT: u16 = 7391;
-
 /// Declares a whole number that takes one of a fixed list of steps, as its own definition.
 macro_rules! step_set {
     ($(#[doc = $doc:literal])+ $name:ident, $steps:ident = [$($step:literal),+]) => {
@@ -78,6 +74,8 @@ step_set! {
 }
 
 ts_constants! {
+    /// The fixed loopback port used until the person picks another in Settings.
+    pub const DEFAULT_WORKFLOW_LISTENER_PORT: u16 = 7391;
     /// Run durations offered by the service, in minutes.
     RUN_TIME_LIMIT_MINUTES = RUN_TIME_LIMIT_MINUTES;
     /// Counts the user may choose before a chain of runs pauses.

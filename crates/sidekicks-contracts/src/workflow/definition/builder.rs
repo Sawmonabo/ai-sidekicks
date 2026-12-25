@@ -541,15 +541,16 @@ pub struct WorkflowWebhookTokenRotateResponse {
     pub created_at: WireInstant,
 }
 
-/// Whether the webhook listener listens.
+/// Outcome of binding the configured webhook port on loopback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkflowWebhookListenerState {
     /// It listens on its port.
     Listening,
-    /// Another program held the port when the daemon started, so it does not listen and no
-    /// workflow has an address.
+    /// Another listener held the port at startup or when the setting changed.
     PortTaken,
+    /// The service could not listen for a reason other than an occupied port.
+    Unavailable,
 }
 
 /// The `workflow.webhookListener.read` result: the one loopback port the listener binds, and
