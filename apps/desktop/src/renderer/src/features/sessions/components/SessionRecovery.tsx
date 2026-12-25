@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { sessionDeletionQuestion } from "../rows/lifecycle.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
@@ -14,20 +15,23 @@ export function SessionRecovery({
   readonly row: SessionListEntry;
   readonly damage: NonNullable<SessionListEntry["historyDamage"]>;
 }): React.JSX.Element {
-  const { bridge, frameStore } = useSessionActions();
+  const { perform } = useSessionActions();
+  const status = useRef<HTMLDivElement>(null);
+  const [refusal, setRefusal] = useState<Refusal>();
   const [isDeleting, setDeleting] = useState(false);
   const [isPending, setPending] = useState(false);
   const locale = useClockLocale();
-  async function recover(
-    method: "session.recovery.delete" | "session.recovery.continue",
-  ): Promise<void> {
-    setPending(true);
-    const reply = await callDaemon(bridge, method, { sessionId: row.sessionId });
-    setPending(false);
-    if (reply.status === "refused") frameStore.raiseRefusalBanner(reply.refusal);
+  function recover(method: "session.recovery.delete" | "session.recovery.continue"): void {
+    const dispatched = perform(method, { sessionId: row.sessionId }, (answer) => {
+      if (!status.current) return false;
+      setPending(false);
+      setRefusal(answer);
+      return true;
+    });
+    if (dispatched) setPending(true);
   }
   return (
-    <div className="meridian-session-screen__status">
+    <div ref={status} className="meridian-session-screen__status">
       {isDeleting ? (
         <>
           {sessionDeletionQuestion(row)}
@@ -35,7 +39,10 @@ export function SessionRecovery({
             className="meridian-clickable-word"
             type="button"
             disabled={isPending}
-            onClick={() => setDeleting(false)}
+            onClick={() => {
+              setRefusal(undefined);
+              setDeleting(false);
+            }}
           >
             Cancel
           </button>
@@ -50,7 +57,7 @@ export function SessionRecovery({
             className="meridian-clickable-word"
             type="button"
             disabled={isPending}
-            onClick={() => void recover("session.recovery.continue")}
+            onClick={() => recover("session.recovery.continue")}
           >
             Continue from here
           </button>
@@ -62,12 +69,16 @@ export function SessionRecovery({
         disabled={isPending}
         onClick={(event) => {
           if (event.detail > 1) return;
-          if (isDeleting) void recover("session.recovery.delete");
-          else setDeleting(true);
+          if (isDeleting) recover("session.recovery.delete");
+          else {
+            setRefusal(undefined);
+            setDeleting(true);
+          }
         }}
       >
         Delete session
       </button>
+      {refusal ? <InlineRefusal {...refusal} attempt={refusal} isQuiet /> : null}
     </div>
   );
 }

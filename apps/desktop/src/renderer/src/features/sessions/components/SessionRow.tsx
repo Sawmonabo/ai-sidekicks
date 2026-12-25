@@ -7,10 +7,10 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { STATUS_DOT_WORDS, StatusDot } from "#renderer/components/StatusDot/StatusDot.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
+import { canOpenSession } from "#renderer/store/session/directory/state.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { SessionMenu } from "../header/components/SessionMenu.js";
@@ -42,7 +42,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
     const { row, activity, cancelOpen } = props;
     const { sessionId, state } = row;
     const position = useContext(SessionPositions)?.get(sessionId);
-    const { bridge, perform, dragging, setEdit } = useSessionActions();
+    const { perform, dragging, setEdit } = useSessionActions();
     const menu = useRowMenu();
     const views = useSessionViews();
     const isBeside = !props.isCurrent && views.isOnScreen(sessionId);
@@ -56,7 +56,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
     const isRetired = isRetiredSession(row);
     const canEdit = canEditSession(row);
     const canDelete = canDeleteSession(row);
-    const canOpen = state !== "purgeRequested" && row.historyDamage?.state !== "damaged";
+    const canOpen = canOpenSession(row);
     const hasMenu = canEdit || isArchived || canDelete;
     const archive = isArchived ? "Unarchive" : "Archive";
     return (
@@ -151,7 +151,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                     onClick={() => {
                       cancelOpen();
                       const method = isArchived ? "session.reactivate" : "session.archive";
-                      perform(callDaemon(bridge, method, { sessionId }));
+                      perform(method, { sessionId });
                     }}
                   >
                     {archive}

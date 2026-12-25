@@ -1,14 +1,12 @@
 // The person's compaction as the window names and reads it: the word `/compact`, and the one place
 // a compaction that did not compact becomes words, from the answer's own `refused` and `failed`
 // arms, a held compaction's end that carries the same arms, or a refusal from the service. The
-// provider's own words are shown as it wrote them, one closing full stop dropped; a code reads
-// through `code-words.ts` only where it is one the service registered, and where no plain words
-// are known there is no cause.
+// provider's words and known causes use the same short form as any refused act.
 
 import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
 import type { CompactionNotApplied } from "@ai-sidekicks/contracts/provider/driver/compaction";
 
-import { refusalWords } from "./code-words.js";
+import { providerSentences, refusedActCause } from "./code-words.js";
 import type { ExtendedRefusal } from "./refusal/extensions.js";
 
 /** The command's id and the word a person types for it, `/compact`, and how a held one reads. */
@@ -34,7 +32,7 @@ export function readCompactionNotApplied(
   if (!("status" in end)) {
     return {
       kind: end.code === PROVIDER_CAPABILITY_UNSUPPORTED_CODE ? "sendAsTyped" : "notCompacted",
-      cause: refusalWords(end.code, end.reason),
+      cause: refusedActCause(end),
     };
   }
   if (end.status === "refused") {
@@ -47,7 +45,7 @@ export function readCompactionNotApplied(
   }
   return {
     kind: "notCompacted",
-    cause: end.detail === undefined ? undefined : withoutClosingFullStop(end.detail),
+    cause: end.detail === undefined ? undefined : providerSentences(end.detail) || undefined,
   };
 }
 
@@ -57,7 +55,3 @@ const PROVIDER_CAPABILITY_UNSUPPORTED_CODE =
 
 /** The cause for a conversation with nothing in it to compact. */
 const CONVERSATION_TOO_SHORT = "Conversation too short";
-
-function withoutClosingFullStop(words: string): string {
-  return words.endsWith(".") ? words.slice(0, -1) : words;
-}

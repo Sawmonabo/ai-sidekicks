@@ -40,7 +40,7 @@ export class UnsettledClone {
       this.#pending = undefined;
       void withdraw(pending).then((failure) => {
         if (failure !== undefined) {
-          reportAway(pending.frameStore, failure);
+          pending.frameStore.showFailure(failure);
         }
       });
     }
@@ -133,7 +133,7 @@ export class UnsettledClone {
 
     function reportFailure(detail: string): string {
       if (!isCurrent()) {
-        reportAway(frameStore, detail);
+        frameStore.showFailure(detail);
       }
       return detail;
     }
@@ -184,15 +184,6 @@ function answerLost(reply: DaemonReply<unknown>): boolean {
       reply.refusal.code === "call-rejected" ||
       reply.refusal.code === "reply-unreadable")
   );
-}
-
-function reportAway(frameStore: WindowStore, detail: string): void {
-  frameStore.raiseBanner({
-    id: crypto.randomUUID(),
-    dismissible: true,
-    code: "clone-refused",
-    detail,
-  });
 }
 
 function startFailure(refusal: ExtendedRefusal, destination: string | undefined): string {

@@ -69,3 +69,8 @@ export function listedSessionOf(
     ? directory.sessions.find((session) => session.sessionId === sessionId)
     : undefined;
 }
+
+/** Only sessions with readable history may be opened from a row, command or result. */
+export function canOpenSession(row: SessionListEntry): boolean {
+  return row.state !== "purgeRequested" && row.historyDamage?.state !== "damaged";
+}

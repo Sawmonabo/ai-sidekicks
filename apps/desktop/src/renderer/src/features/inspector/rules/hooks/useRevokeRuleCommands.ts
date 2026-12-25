@@ -26,7 +26,7 @@ export function useRevokeRuleCommands(input: RevokeRuleCommandInput): void {
               (candidate) => candidate.ruleId === rule.ruleId,
             );
             if (live !== undefined && ruleLabel(live) === label)
-              current.current.onRevoke(live.ruleId);
+              current.current.onRevoke(live.ruleId, "palette");
           },
         };
       }),

@@ -39,9 +39,9 @@ export interface CommandDefinition {
   /** Extra words a person might type for this command. Matched below the title. */
   readonly keywords?: readonly string[];
   /**
-   * Performs the act. The registry never awaits it; the palette, a chord and the `/` list state a
-   * rejection on the window (see `reportCommandFailure`), so a command that can fail may throw its
-   * refusal, whose words become the failure's cause.
+   * Performs the act. A command that can fail may throw its refusal. The palette and chords
+   * report the result in the originating window through `captureCommandResult`. The composer
+   * keeps its command failure beside the draft.
    */
   readonly run: (folder?: CommandFolder) => void | Promise<void>;
   /**

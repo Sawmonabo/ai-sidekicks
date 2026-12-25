@@ -25,3 +25,7 @@
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
 }
+
+.meridian-remembered-rules__row > .meridian-refusal {
+  grid-column: 1 / -1;
+}

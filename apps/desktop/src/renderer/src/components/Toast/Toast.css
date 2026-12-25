@@ -30,6 +30,7 @@
 }
 
 .meridian-toast {
+  position: relative;
   display: flex;
   flex: none;
   align-items: flex-start;
@@ -81,7 +82,39 @@
   flex: none;
 }
 
+.meridian-toast__session {
+  min-inline-size: 0;
+  max-inline-size: 45%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--meridian-text-muted);
+  font: inherit;
+  overflow-wrap: anywhere;
+  text-align: end;
+}
+
+button.meridian-toast__session {
+  cursor: pointer;
+}
+
+button.meridian-toast__session::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.meridian-toast:has(button.meridian-toast__session:hover) {
+  background: var(--meridian-hover);
+}
+
+.meridian-toast:has(.meridian-toast__session:focus-visible) {
+  border-color: var(--meridian-accent);
+}
+
 .meridian-toast__close {
+  position: relative;
+  z-index: 1;
   box-sizing: border-box;
   display: inline-flex;
   flex: none;

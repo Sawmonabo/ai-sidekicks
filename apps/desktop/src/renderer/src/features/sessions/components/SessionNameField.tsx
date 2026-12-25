@@ -1,7 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useSessionActions, type SessionEdit } from "../hooks/useSessionActions.js";
 
@@ -16,7 +14,8 @@ export function SessionNameField({
   const { bridge, frameStore, setEdit } = useSessionActions();
   const input = useRef<HTMLInputElement>(null);
   const [isSaving, setSaving] = useState(false);
-  const [refusal, setRefusal] = useState<ExtendedRefusal>();
+  const [invalid, setInvalid] = useState(false);
+  const withdraw = useRef<(() => void) | undefined>(undefined);
   function dismiss(): void {
     setEdit((current) => (current === edit ? undefined : current));
   }
@@ -28,6 +27,17 @@ export function SessionNameField({
     if (isSaving || (edit.kind !== "rename" && !name)) {
       return;
     }
+    const sessionId =
+      edit.kind === "rename"
+        ? edit.sessionId
+        : edit.kind === "newGroup"
+          ? edit.row.sessionId
+          : undefined;
+    const groupId = edit.kind === "renameGroup" ? edit.groupId : undefined;
+    const actions = frameStore.toasts.pendingActs(sessionId);
+    const claim = actions.claim(frameStore, JSON.stringify([edit.kind, groupId]));
+    if (!claim) return;
+    const field = input.current;
     setSaving(true);
     const reply =
       edit.kind === "rename"
@@ -41,39 +51,53 @@ export function SessionNameField({
               name,
             })
           : await callDaemon(bridge, "session.group.rename", { groupId: edit.groupId, name });
-    setSaving(false);
-    if (reply.status === "refused") {
-      if (input.current === null) frameStore.raiseRefusalBanner(reply.refusal);
-      else setRefusal(reply.refusal);
-      return;
+    if (!claim.isCurrent) return;
+    claim.release();
+    withdraw.current = frameStore.reportAct(
+      NAME_ACTS[edit.kind],
+      reply.status === "refused" ? reply.refusal : undefined,
+      sessionId,
+      groupId,
+    );
+    if (field && field === input.current) {
+      setSaving(false);
+      setInvalid(reply.status === "refused");
+      if (reply.status === "served") dismiss();
     }
-    dismiss();
   }
   return (
-    <>
-      <input
-        className="meridian-form__input"
-        aria-label={edit.kind === "rename" ? "Session name" : "Group name"}
-        ref={input}
-        readOnly={isSaving}
-        defaultValue={initialName}
-        onBlur={() => {
-          if (!isSaving) dismiss();
-        }}
-        onChange={() => setRefusal(undefined)}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || isSaving) return;
-          if (event.key === "Escape" || event.key === "Enter") {
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.key === "Escape") dismiss();
-            else void save(event.currentTarget.value.trim());
-          }
-        }}
-      />
-      {refusal === undefined ? null : <InlineRefusal {...refusal} isQuiet />}
-    </>
+    <input
+      className="meridian-form__input"
+      aria-invalid={invalid || undefined}
+      aria-label={edit.kind === "rename" ? "Session name" : "Group name"}
+      ref={input}
+      readOnly={isSaving}
+      defaultValue={initialName}
+      onBlur={() => {
+        if (!isSaving) dismiss();
+      }}
+      onChange={() => {
+        withdraw.current?.();
+        withdraw.current = undefined;
+        setInvalid(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || isSaving) return;
+        if (event.key === "Escape" || event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.key === "Escape") dismiss();
+          else void save(event.currentTarget.value.trim());
+        }
+      }}
+    />
   );
 }
 
 type NameEdit = Exclude<SessionEdit, { kind: "convert" }>;
+
+const NAME_ACTS: Readonly<Record<NameEdit["kind"], string>> = {
+  rename: "rename session",
+  renameGroup: "rename group",
+  newGroup: "create group",
+};

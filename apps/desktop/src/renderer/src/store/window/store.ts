@@ -10,6 +10,7 @@
 // record of which sessions are open.
 
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import type { ExtendedRefusal, RefusalExtensions } from "#renderer/lib/refusal/extensions.js";
@@ -73,7 +74,7 @@ export interface GoneSessionRaise {
 /** How one `navigate` moves: what runs once it commits, and the control pressed to ask for it. */
 export interface RouteMove {
   /** Runs only once the move has happened, never after a no. */
-  readonly afterCommit?: () => void;
+  readonly afterCommit?: (destination: WindowStore) => void;
   readonly afterCancel?: () => void;
   /**
    * A stable key of the control pressed, so a step back off a session gone by then can draw its
@@ -167,6 +168,7 @@ export class WindowStore {
   /** The shared queue also holds this window's own results until it closes. */
   public readonly toasts: ToastQueue;
   readonly #store: StoreApi<WindowStoreState>;
+  readonly #ownerDocument: Document;
   /**
    * The open modal dialogs this window holds, and the one writer of `isModalDialogOpen`. Built
    * here because a caller-supplied register could publish into a cell no dialog's claim reached.
@@ -199,6 +201,7 @@ export class WindowStore {
 
   public constructor(options: WindowStoreOptions = {}) {
     const initialRoute = options.initialRoute ?? DEFAULT_ROUTE;
+    this.#ownerDocument = options.ownerDocument ?? document;
     this.#openingCause = options.openingCause;
     this.#redirect = options.redirect;
     this.#releaseSession = options.releaseSession;
@@ -219,7 +222,7 @@ export class WindowStore {
       isFrameFolded: false,
       sessionsTrackList: initialRoute.kind === "sessions" ? "sessions" : undefined,
       newSessionPicker: undefined,
-      isWindowFocused: documentReportsWindowFocus(options.ownerDocument ?? document),
+      isWindowFocused: documentReportsWindowFocus(this.#ownerDocument),
       mainProcessState: UNREPORTED_MAIN_PROCESS_STATE,
     }));
     this.#modalDialogClaims = new ModalDialogClaims((isAnyHeld) => {
@@ -284,6 +287,17 @@ export class WindowStore {
       lastOpenedSessionId: routeSessionId(view.route),
       ...this.#trackForDestination(view.route),
     });
+  }
+
+  /** Give a deliberate keyboard move or navigation press to the selected view in this window. */
+  public focusSelectedView(): void {
+    const { layout, route, isModalDialogOpen } = this.getState();
+    if (!isViewRoute(route) || isModalDialogOpen || isScreenBehindList(this.getState())) return;
+    const views = this.#ownerDocument.querySelectorAll<HTMLElement>("[data-session-view]");
+    const target = views[layout.focused];
+    if (target && target.dataset["sessionView"] === layout.views[layout.focused]?.id) {
+      target.focus({ preventScroll: true });
+    }
   }
 
   /** Place a new or moved view in this window. A drag within it preserves the mounted view. */
@@ -554,6 +568,29 @@ export class WindowStore {
     return this.toasts.show(this, content);
   }
 
+  /** Keep a refused act whose control has gone until dismissed or its session is opened. */
+  public showFailure(title: string, sessionId?: string, key?: string): (() => void) | undefined {
+    return this.toasts.show(
+      this,
+      { title, ink: "refused", leaving: { kind: "close" } },
+      sessionId,
+      key,
+    );
+  }
+
+  /** Keep one answer per action and subject across retries, even after the control has gone. */
+  public reportAct(
+    act: string,
+    refusal: ExtendedRefusal | undefined,
+    sessionId?: string,
+    subjectId?: string,
+  ): (() => void) | undefined {
+    const key = JSON.stringify([act, subjectId]);
+    if (refusal) return this.showFailure(refusedActWords(act, refusal), sessionId, key);
+    this.toasts.resolve(this, sessionId, key);
+    return undefined;
+  }
+
   /** Folding keeps the deepest view in front. Widening restores its companion list. */
   public setFrameFolded(isFrameFolded: boolean): void {
     const state = this.getState();
@@ -616,7 +653,7 @@ export class WindowStore {
       () => {
         if (this.#redirect?.(route, move)) return;
         this.#setRoute(route, routeHistoryWrite, move);
-        move.afterCommit?.();
+        move.afterCommit?.(this);
       },
       move.afterCancel,
     );

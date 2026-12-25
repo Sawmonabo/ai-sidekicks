@@ -3,6 +3,7 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
+import { canOpenSession } from "#renderer/store/session/directory/state.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { sessionNavigation } from "../contributions/navigation.js";
 import { sessionDirectoryRows } from "../rows/session-directory-rows.js";
@@ -62,8 +63,7 @@ export function useSessionNavigation({
             ];
           if (
             row &&
-            row.state !== "purgeRequested" &&
-            row.historyDamage?.state !== "damaged" &&
+            canOpenSession(row) &&
             (request.kind === "open" || !isOnScreen(row.sessionId))
           ) {
             frameStore.navigate({ kind: "session", sessionId: row.sessionId });

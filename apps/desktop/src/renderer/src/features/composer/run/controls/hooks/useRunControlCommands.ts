@@ -4,7 +4,7 @@
 // rebuilt only when what the rows say changes. Everything that moves underneath them, the
 // comparand most of all, is read at invoke time through a ref.
 
-import { reportCommandFailure } from "#renderer/registries/commands/refusal.js";
+import { captureCommandResult } from "#renderer/registries/commands/refusal.js";
 import { INTERRUPT_BINDING_ID } from "#renderer/registries/keybindings/local.js";
 import { useMemo } from "react";
 
@@ -44,9 +44,11 @@ export function useRunControlCommands(input: RunControlCommandInput): (() => voi
 
   useRegisterCommands(RUN_CONTROL_COMMAND_OWNER, commands);
   const interrupt = commands[rows.findIndex((row) => row.control === "interrupt")];
-  return interrupt
-    ? () => reportCommandFailure(interrupt, Promise.resolve(interrupt.run()))
-    : undefined;
+  if (!interrupt) return undefined;
+  return () => {
+    const report = captureCommandResult();
+    report(interrupt, Promise.resolve(interrupt.run()));
+  };
 }
 
 /**

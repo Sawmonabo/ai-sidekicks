@@ -36,7 +36,11 @@ function registerCommand(command: {
 /** The window's toast as a list of what it was handed, published until the case ends. */
 function toastSink(): Refusal[] {
   const stated: Refusal[] = [];
-  withdrawals.push(publishCommandRefusalSink(() => (refusal) => stated.push(refusal)));
+  withdrawals.push(
+    publishCommandRefusalSink(() => () => (refusal) => {
+      if (refusal) stated.push(refusal);
+    }),
+  );
   return stated;
 }
 
@@ -88,13 +92,13 @@ describe("createConsoleCommandExecutor", () => {
     );
   });
 
-  it("names a refused command and its code's words, never the service's sentence", async () => {
+  it("names a refused command with only a known plain cause, never the service's sentence", async () => {
     const cause = "Run 019b7a20-0280-75e5-8510-ada11a5a5999 already ended";
     registerCommand({
       id: "test.stopRun",
       title: "Stop run",
       run: () => {
-        throw new RefusalError(refuse("runs", "run.notRunning", cause));
+        throw new RefusalError(refuse("runs", "provider.account.notAuthenticated", cause));
       },
     });
     registerCommand({
@@ -109,11 +113,11 @@ describe("createConsoleCommandExecutor", () => {
 
     expect(await executor(commandLine("test.stopRun"))).toMatchObject({
       status: "refused",
-      refusal: { detail: "Couldn't stop run · Run not running" },
+      refusal: { detail: "Couldn't stop run · Login expired" },
     });
     expect(await executor(commandLine("test.undo"))).toMatchObject({
       status: "refused",
-      refusal: { detail: "Couldn't undo changes · Session restore failed" },
+      refusal: { detail: "Couldn't undo changes" },
     });
     expect(toast).toHaveLength(0);
     // A cause drawn in words is not captured as a defect.

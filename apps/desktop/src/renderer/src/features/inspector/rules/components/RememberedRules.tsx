@@ -1,6 +1,8 @@
-import type { RememberedScope } from "@ai-sidekicks/contracts/approval";
+import type { RememberedRuleId, RememberedScope } from "@ai-sidekicks/contracts/approval";
 import type { SessionWaitingChange } from "@ai-sidekicks/contracts/session/controls/events";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import {
   RULE_SCOPE_LABELS,
@@ -16,6 +18,7 @@ import "./RememberedRules.css";
 export function RememberedRules(
   props: RevokeRuleCommandInput & {
     readonly waiting?: readonly SessionWaitingChange[] | undefined;
+    readonly failures?: ReadonlyMap<RememberedRuleId, Refusal>;
   },
 ): React.JSX.Element {
   const revoked = props.waiting?.filter((change) => change.kind === "ruleRevoked");
@@ -38,24 +41,28 @@ export function RememberedRules(
   }
   return (
     <ul className="meridian-remembered-rules__list">
-      {rules.map((rule) => (
-        <li key={rule.ruleId} className="meridian-remembered-rules__row">
-          <RuleLine scope={rule.scope} />
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            aria-description={ruleLabel(rule)}
-            onClick={() => props.onRevoke(rule.ruleId)}
-          >
-            Revoke
-          </button>
-          {rule.scope.kind === "project" ? (
-            <span className="meridian-remembered-rules__timing">
-              Applies from the next tool call
-            </span>
-          ) : null}
-        </li>
-      ))}
+      {rules.map((rule) => {
+        const failure = props.failures?.get(rule.ruleId);
+        return (
+          <li key={rule.ruleId} className="meridian-remembered-rules__row">
+            <RuleLine scope={rule.scope} />
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              aria-description={ruleLabel(rule)}
+              onClick={() => props.onRevoke(rule.ruleId, "row")}
+            >
+              Revoke
+            </button>
+            {failure && <InlineRefusal {...failure} isQuiet attempt={failure} />}
+            {rule.scope.kind === "project" ? (
+              <span className="meridian-remembered-rules__timing">
+                Applies from the next tool call
+              </span>
+            ) : null}
+          </li>
+        );
+      })}
       {revoked?.map((change) => (
         <li key={JSON.stringify(change)} className="meridian-remembered-rules__row">
           <RuleLine scope={change.scope} />

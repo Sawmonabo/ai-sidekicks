@@ -59,7 +59,10 @@ export async function startSession(start: SessionStart): Promise<DaemonReply<voi
       refusal = created.refusal;
       return created;
     }
-    return await settleSessionStart(start, created.value.session, created.value.original);
+    const result = await settleSessionStart(start, created.value.session, created.value.original);
+    // A clone can lose its session during verification. Until promotion the draft owns retry.
+    if (result.status === "refused" && ownsDraft(start)) refusal = result.refusal;
+    return result;
   } catch (failure: unknown) {
     recordRejectedRequest("features/sessions", "session-start-failed", failure);
     refusal = normalizeWireRejection("sessions", failure, {
@@ -118,7 +121,7 @@ async function settleSessionStart(
   // Clone has no first message to hold back. Finish edits to an already attached session
   // before opening its composer, and leave large-file progress independent of sending.
   const attached = draft.isClone && clone === undefined ? await verify(session) : undefined;
-  if (!ownsDraft(start)) {
+  if (!ownsDraft(start) || sessionStoreRegistry.peek(sessionId) !== store) {
     return refusedStart("draft-unavailable", "Draft unavailable");
   }
   if (clone !== undefined) {
@@ -135,12 +138,10 @@ async function settleSessionStart(
 
   if (draft.isClone) {
     if (attached?.status === "refused") {
-      frameStore.raiseBanner({
-        id: draft.draftId,
-        code: "session-start-failed",
-        detail: refusedActWords("apply session settings", attached.refusal),
-        dismissible: true,
-      });
+      frameStore.showFailure(
+        refusedActWords("apply session settings", attached.refusal),
+        sessionId,
+      );
     }
     return attached ?? { status: "served", value: undefined };
   }

@@ -162,12 +162,31 @@ export function useAppCommands(input: AppCommandsInput): void {
       if (windowStore === undefined) {
         return undefined;
       }
-      return (refusal) => {
-        windowStore.showToast({
-          title: refusal.detail,
-          ink: "refused",
-          leaving: { kind: "close" },
-        });
+      const active = windowStore.lastOpenedSessionId;
+      return ({ id, when }, folder) => {
+        const sessionId =
+          when === WHEN_SESSION_ACTIVE
+            ? active
+            : when === "canInitializeGit"
+              ? folder?.sessionId
+              : undefined;
+        const key = `command:${id}`;
+        // A second press can be a successful no-op while the command still owns its first call.
+        // Only that call can clear a standing failure.
+        const actions = windowStore.toasts.pendingActs(sessionId);
+        const attempt = actions.claim(windowStore, key);
+        return (refusal) => {
+          // Independent calls can overlap too. Report every real refusal and keep an older
+          // success from clearing a failure that occurred after it was requested.
+          if (!windowStore.toasts.acceptsResult(sessionId, actions)) return;
+          if (refusal) {
+            actions.supersede(windowStore, key);
+            windowStore.showFailure(refusal.detail, sessionId, key);
+          } else if (attempt?.isCurrent) {
+            attempt.release();
+            windowStore.toasts.resolve(windowStore, sessionId, key);
+          }
+        };
       };
     });
     const withdrawCommandWindow = publishCommandWindow(documentUsedLast, (listener) =>

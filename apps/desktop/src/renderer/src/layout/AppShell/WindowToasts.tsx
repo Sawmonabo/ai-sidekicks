@@ -2,7 +2,12 @@ import { useEffect } from "react";
 import { useStore } from "zustand";
 import { Toast } from "#renderer/components/Toast/Toast.js";
 import { ToastStack } from "#renderer/components/Toast/ToastStack.js";
+import { formatWireString } from "#renderer/lib/wire/figures.js";
+import { routeSessionId, sessionRoute } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
+import { canOpenSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { isScreenBehindList, type WindowStore } from "#renderer/store/window/store.js";
 
@@ -17,6 +22,7 @@ export function WindowToasts({
   readonly isCovered: boolean;
 }): React.JSX.Element | null {
   const clock = useClock();
+  const { directory } = useAttention();
   const { toasts } = frameStore;
   const stack = useStore(toasts.readable);
   const route = useWindowStore(frameStore, (state) => state.route);
@@ -32,22 +38,46 @@ export function WindowToasts({
   if (visible.length === 0) return null;
   return (
     <ToastStack isCovered={isCovered || modal}>
-      {visible.reverse().map((toast) => (
-        <Toast
-          key={toast.id}
-          title={toast.title}
-          detail={toast.detail}
-          ink={toast.ink}
-          leaving={toast.leaving}
-          act={toast.act}
-          isWindowFocused={active}
-          isStanding={toasts.wasAnnounced(toast)}
-          attempt={"source" in toast ? toast.revision : toast.id}
-          isShownInline={!behindList && "source" in toast && toast.shownOnPage?.(route) === true}
-          clock={clock}
-          onGone={() => toasts.dismiss(toast)}
-        />
-      ))}
+      {visible.reverse().map((toast) => {
+        const sessionId = "owner" in toast ? toast.sessionId : undefined;
+        const row =
+          sessionId !== undefined && (behindList || routeSessionId(route) !== sessionId)
+            ? listedSessionOf(directory, sessionId)
+            : undefined;
+        const session = row && {
+          name: formatWireString(sessionDisplayTitleOf(row).text),
+          onOpen: canOpenSession(row)
+            ? (committed: () => void) =>
+                frameStore.navigate(sessionRoute(row.sessionId, undefined), {
+                  afterCommit: (destination) => {
+                    committed();
+                    toasts.dismiss(toast);
+                    queueMicrotask(() => {
+                      if (destination.activeSessionId === row.sessionId)
+                        destination.focusSelectedView();
+                    });
+                  },
+                })
+            : undefined,
+        };
+        return (
+          <Toast
+            key={toast.id}
+            title={toast.title}
+            detail={toast.detail}
+            ink={toast.ink}
+            leaving={toast.leaving}
+            act={toast.act}
+            session={session}
+            isWindowFocused={active}
+            isStanding={toasts.wasAnnounced(toast)}
+            attempt={"source" in toast ? toast.revision : toast.id}
+            isShownInline={!behindList && "source" in toast && toast.shownOnPage?.(route) === true}
+            clock={clock}
+            onGone={() => toasts.dismiss(toast)}
+          />
+        );
+      })}
     </ToastStack>
   );
 }

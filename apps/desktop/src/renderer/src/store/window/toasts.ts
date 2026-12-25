@@ -1,5 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import type { ToastContent } from "#renderer/components/Toast/Toast.js";
+import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
 
@@ -15,6 +16,7 @@ export type AppToastSource =
 export class ToastQueue {
   readonly #store = createStore<readonly WindowToast[]>(() => []);
   readonly #closed = new WeakSet<object>();
+  readonly #pending = new Map<string | undefined, GenerationLatch>();
   readonly #announced = new WeakSet<WindowToast>();
   readonly #dismissed = new Map<AppToastSource, AppToast["revision"]>();
   #nextId = 1;
@@ -50,18 +52,58 @@ export class ToastQueue {
   }
 
   /** Return the withdrawal for this attempt only, so a late reply cannot clear a newer retry. */
-  public show(owner: object, content: ToastContent): (() => void) | undefined {
+  public show(
+    owner: object,
+    content: ToastContent,
+    sessionId?: string,
+    key?: string,
+  ): (() => void) | undefined {
     if (this.#closed.has(owner)) return undefined;
     const stack = this.#store.getState();
     const local = stack.filter((item) => "owner" in item && item.owner === owner);
-    const previous = local.find((item) => sameContent(item, content));
-    // Coalesce identical results. At capacity discard a receipt before any lasting failure.
-    const receipt = local.find((item) => item.leaving.kind === "fade");
-    const oldest = local.length >= LOCAL_LIMIT ? (receipt ?? local[0]) : undefined;
-    if (!previous && oldest && !receipt && content.leaving.kind === "fade") return undefined;
-    const toast = { ...content, owner, id: this.#nextId++ };
+    const previous = local.find(
+      (item) =>
+        "owner" in item &&
+        item.sessionId === sessionId &&
+        item.key === key &&
+        (key !== undefined || sameContent(item, content)),
+    );
+    // A background window cannot expire receipts. Only receipts may displace one another.
+    const receipts = local.filter((item) => item.leaving.kind === "fade");
+    const oldest =
+      content.leaving.kind === "fade" && receipts.length >= RECEIPT_LIMIT ? receipts[0] : undefined;
+    const toast = { ...content, owner, sessionId, key, id: this.#nextId++ };
     this.#store.setState([...stack.filter((item) => item !== (previous ?? oldest)), toast], true);
     return () => this.dismiss(toast);
+  }
+
+  /** A successful repeat settles the same act on that subject only. */
+  public resolve(owner: object, sessionId: string | undefined, key: string): void {
+    this.#remove(
+      (item) =>
+        "owner" in item && item.owner === owner && item.sessionId === sessionId && item.key === key,
+    );
+  }
+
+  /** A command or control can outlive its own mount and precede the session's first listing. */
+  public pendingActs(sessionId?: string): GenerationLatch {
+    const current = this.#pending.get(sessionId);
+    if (current) return current;
+    const held = new GenerationLatch();
+    this.#pending.set(sessionId, held);
+    return held;
+  }
+
+  /** Concurrent commands can report independent failures while the session still exists. */
+  public acceptsResult(sessionId: string | undefined, acts: GenerationLatch): boolean {
+    return this.#pending.get(sessionId) === acts;
+  }
+
+  /** A complete directory has confirmed this session no longer exists in any window. */
+  public forgetSession(sessionId: string): void {
+    this.#pending.get(sessionId)?.supersedeAll();
+    this.#pending.delete(sessionId);
+    this.#remove((item) => "owner" in item && item.sessionId === sessionId);
   }
 
   /** Release any local results and reject late deliveries to a window that has closed. */
@@ -103,12 +145,17 @@ interface AppToast extends ToastContent {
 }
 
 /** A local result stays with its originating window. An app event follows focus. */
-type WindowToast = (AppToast | (ToastContent & { readonly owner: object })) & {
+type WindowToast = (AppToast | LocalToast) & {
   readonly id: number;
 };
 
-// A burst of repeated local commands must not retain an unbounded history in a background window.
-const LOCAL_LIMIT = 12;
+interface LocalToast extends ToastContent {
+  readonly owner: object;
+  readonly sessionId: string | undefined;
+  readonly key: string | undefined;
+}
+
+const RECEIPT_LIMIT = 12;
 
 function sameWords(left: ToastContent, right: ToastContent): boolean {
   return left.title === right.title && left.detail === right.detail;

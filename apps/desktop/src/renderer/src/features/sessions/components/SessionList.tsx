@@ -8,6 +8,7 @@ import { ListActionButton } from "#renderer/components/ListActionButton/ListActi
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { ScheduledHandle } from "#renderer/lib/clock.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
@@ -17,6 +18,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list.js";
+import { canOpenSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
@@ -45,6 +47,7 @@ export function SessionList(
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
   const positions = useSessionPositions(isOpen);
   const { directory, recheckDirectory } = useAttention();
+  const listed = useLatestRef(directory);
   const projectFeed = projectListFeedFor(bridge);
   const projectList = useProjectList(projectFeed);
   const projects = projectList.status === "served" ? projectList.projects : NO_PROJECTS;
@@ -77,10 +80,11 @@ export function SessionList(
       // A second press edits the row in place before navigation would unmount the list.
       opening.current = clock.scheduleTimeout(() => {
         opening.current = undefined;
-        destinations.openSession(sessionId);
+        const row = listedSessionOf(listed.current, sessionId);
+        if (row && canOpenSession(row)) destinations.openSession(sessionId);
       }, 300);
     },
-    [cancelOpen, clock, destinations],
+    [cancelOpen, clock, destinations, listed],
   );
   useLayoutEffect(() => {
     const { isFrameFolded, newSessionPicker } = frameStore.getState();

@@ -76,6 +76,7 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   "repoMount.rootResolutionFailed": "Folder unavailable",
   "repoMount.notFound": "Working folder gone",
   "repoMount.git.alreadyInitialized": "Git already initialized",
+  "repoMount.git.initializeFailed": "Git could not set up this folder",
 };
 
 const RESOLUTION_CAUSES: Readonly<
@@ -125,19 +126,7 @@ export function refusalWords(code: string, reason?: string): string | undefined 
  * app's own sentence for one it wrote. A call the connection refused reads `Not connected` where
  * it never left, as no link stood, and `Connection lost` otherwise.
  */
-export function refusalCause(
-  code: string,
-  reason: string | undefined,
-  message: string,
-  cause?: string,
-): string {
-  // Git's cleaned failure is the message. A folder lookup carries its system cause separately.
-  if (code === "repoMount.git.initializeFailed") {
-    return message;
-  }
-  if (code === "repoMount.rootResolutionFailed" && cause !== undefined) {
-    return cause;
-  }
+export function refusalCause(code: string, reason: string | undefined, message: string): string {
   if (code === CONNECTION_UNAVAILABLE_CODE) {
     return connectionWords(reason);
   }

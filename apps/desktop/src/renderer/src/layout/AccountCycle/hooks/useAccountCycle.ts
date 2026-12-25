@@ -23,10 +23,6 @@ export function useAccountCycle(
   const [mark, setMark] = useState<AccountMark>();
   useEffect(() => () => gesture.current?.cancel(), [owner, frameStore, route]);
 
-  function showFailure(title: string): void {
-    frameStore.showToast({ title, ink: "refused", leaving: { kind: "close" } });
-  }
-
   function press(event: KeyboardEvent): boolean {
     if (gesture.current) {
       gesture.current.steps += 1;
@@ -71,9 +67,9 @@ export function useAccountCycle(
       if (signal.aborted) return;
       const reply = await callDaemon(bridge, "provider.account.list", {}, { signal });
       if (signal.aborted) return;
+      frameStore.reportAct("load accounts", reply.status === "refused" ? reply.refusal : undefined);
       if (reply.status === "refused") {
         current.cancel();
-        showFailure(reply.refusal.detail);
         return;
       }
       current.accounts = reply.value.accounts.flatMap((account) =>
@@ -93,7 +89,12 @@ export function useAccountCycle(
       const result = await callDaemon(bridge, "provider.account.current.update", {
         accountId: account.accountId,
       });
-      if (result.status === "refused") showFailure(result.refusal.detail);
+      frameStore.reportAct(
+        "switch accounts",
+        result.status === "refused" ? result.refusal : undefined,
+        undefined,
+        section.provider,
+      );
     });
     return true;
   }

@@ -11,7 +11,6 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
 import { canConvertSession } from "../rows/lifecycle.js";
@@ -95,12 +94,10 @@ export function SessionRowGroup(props: {
             initialPath: project.folderPath,
           });
         } else if (row.group?.groupId !== group?.groupId) {
-          perform(
-            callDaemon(bridge, "session.group.move", {
-              sessionId: row.sessionId,
-              groupId: group?.groupId ?? null,
-            }),
-          );
+          perform("session.group.move", {
+            sessionId: row.sessionId,
+            groupId: group?.groupId ?? null,
+          });
         }
       }}
     >
@@ -169,9 +166,7 @@ export function SessionRowGroup(props: {
             </Menu.Item>
             <Menu.Item
               className="meridian-session-menu__row"
-              onClick={() =>
-                perform(callDaemon(bridge, "session.group.ungroup", { groupId: group.groupId }))
-              }
+              onClick={() => perform("session.group.ungroup", { groupId: group.groupId })}
             >
               Ungroup
             </Menu.Item>
@@ -181,7 +176,7 @@ export function SessionRowGroup(props: {
       {groups !== undefined &&
       edit?.kind === "newGroup" &&
       edit.row.projectId === project?.projectId ? (
-        <SessionNameField edit={edit} initialName="" />
+        <SessionNameField key={edit.row.sessionId} edit={edit} initialName="" />
       ) : null}
       {isFolded || groups === undefined
         ? null

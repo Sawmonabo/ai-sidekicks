@@ -7,7 +7,7 @@ import {
 import { withPaletteSource } from "#renderer/registries/commands/terminal.js";
 import type { CommandDefinition, CommandFolder } from "#renderer/registries/commands/definition.js";
 import type { CommandSearchResult } from "#renderer/registries/commands/ranking.js";
-import { reportCommandFailure } from "#renderer/registries/commands/refusal.js";
+import { captureCommandResult } from "#renderer/registries/commands/refusal.js";
 import type { CommandRegistry } from "#renderer/registries/commands/registry.js";
 import type { WhenClauseContext } from "#renderer/registries/commands/when-clause/semantics.js";
 
@@ -53,9 +53,10 @@ export function capturePaletteScope(
       if (registry.get(command.id) !== command || !stillHere(command)) {
         return;
       }
+      const report = captureCommandResult();
       const outcome = withPaletteSource(source, () => registry.invoke(command.id, context, folder));
       if (outcome.status === "ran") {
-        reportCommandFailure(outcome.command, outcome.completion);
+        report(outcome.command, outcome.completion, folder);
       }
     },
   };

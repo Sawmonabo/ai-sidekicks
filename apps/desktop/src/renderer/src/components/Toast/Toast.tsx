@@ -33,6 +33,13 @@ export interface ToastContent {
 
 /** Props for `Toast`. */
 export interface ToastProps extends ToastContent {
+  /** A result for another session opens it from anywhere on the notice except its close button. */
+  readonly session?:
+    | {
+        readonly name: string;
+        readonly onOpen: ((committed: () => void) => void) | undefined;
+      }
+    | undefined;
   /** Whether the window is in front; behind, a fading toast's time stops. */
   readonly isWindowFocused: boolean;
   readonly isStanding: boolean;
@@ -61,8 +68,9 @@ export function Toast(props: ToastProps): React.JSX.Element | null {
     props.onGone,
   );
   const sentence = props.detail === undefined ? props.title : `${props.title} · ${props.detail}`;
+  const announcement = props.session ? `${props.session.name} · ${sentence}` : sentence;
   useAnnounceWhenChanged(
-    props.isWindowFocused ? sentence : undefined,
+    props.isWindowFocused ? announcement : undefined,
     props.ink === "refused" ? "assertive" : "polite",
     { isStanding: props.isStanding, attempt: props.attempt },
   );
@@ -104,7 +112,22 @@ export function Toast(props: ToastProps): React.JSX.Element | null {
           <p className="meridian-toast__detail">{props.detail}</p>
         )}
       </div>
-      {props.act === undefined ? null : props.act.kind === "retry" ? (
+      {props.session && !props.session.onOpen ? (
+        <span className="meridian-toast__session">{props.session.name}</span>
+      ) : props.session ? (
+        <button
+          type="button"
+          className="meridian-toast__session"
+          aria-label={`Open session ${props.session.name}`}
+          onClick={() =>
+            props.session?.onOpen?.(() => {
+              priorFocus.current = undefined;
+            })
+          }
+        >
+          {props.session.name}
+        </button>
+      ) : props.act === undefined ? null : props.act.kind === "retry" ? (
         <TryAgainButton onPress={props.act.onAct} />
       ) : (
         <button

@@ -22,7 +22,6 @@ import {
   findComposerRenderers,
 } from "#renderer/registries/composer/registry.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
 import {
   NO_INSPECTED_CHECKOUT_SENTENCE,
   readSessionWorkspace,
@@ -87,17 +86,6 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
     function add(id: string, title: string, run: () => void): void {
       items.push({ id, title, run, group: SESSIONS_COMMAND_GROUP, when: WHEN_SESSION_ACTIVE });
     }
-    function change(
-      method:
-        | "session.pin"
-        | "session.unpin"
-        | "session.mute"
-        | "session.unmute"
-        | "session.archive"
-        | "session.reactivate",
-    ): void {
-      perform(callDaemon(bridge, method, { sessionId }));
-    }
     function choose(next: Choice): void {
       setChoice(next);
       setOpen(true);
@@ -107,13 +95,13 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
         setEdit({ kind: "rename", source, sessionId }),
       );
       add("session.pin", isPinned ? "Unpin" : "Pin to top", () =>
-        change(isPinned ? "session.unpin" : "session.pin"),
+        perform(isPinned ? "session.unpin" : "session.pin", { sessionId }),
       );
       if (row.shape === "project") {
         add("session.moveToGroup", "Move to group", () => choose("move"));
       }
       add("session.mute", row.muted ? "Unmute notifications" : "Mute notifications", () =>
-        change(row.muted ? "session.unmute" : "session.mute"),
+        perform(row.muted ? "session.unmute" : "session.mute", { sessionId }),
       );
       if (canConvert) {
         add("session.convert", "Convert to project…", () =>
@@ -124,17 +112,16 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
         setOpen(true);
         copyLink.current();
       });
-      add("session.archive", "Archive session", () => change("session.archive"));
+      add("session.archive", "Archive session", () => perform("session.archive", { sessionId }));
       add("session.close", "Close session…", () => choose("close"));
     } else if (canRestore) {
-      add("session.reactivate", "Unarchive", () => change("session.reactivate"));
+      add("session.reactivate", "Unarchive", () => perform("session.reactivate", { sessionId }));
     }
     if (canDelete) {
       add("session.delete", "Delete session", () => choose("delete"));
     }
     return items;
   }, [
-    bridge,
     canConvert,
     canDelete,
     canRestore,
@@ -195,13 +182,9 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
                 className="meridian-session-menu__row"
                 onClick={(event) => {
                   if (event.detail > 1) return;
-                  perform(
-                    callDaemon(
-                      bridge,
-                      choice === "close" ? "session.close" : "session.recovery.delete",
-                      { sessionId },
-                    ),
-                  );
+                  perform(choice === "close" ? "session.close" : "session.recovery.delete", {
+                    sessionId,
+                  });
                 }}
               >
                 {choice === "close" ? "Close session" : "Delete session"}
@@ -312,7 +295,7 @@ function MoveToGroup({
   readonly row: Extract<SessionListEntry, { shape: "project" }>;
 }): React.JSX.Element {
   const { directory } = useAttention();
-  const { bridge, frameStore, perform, setEdit } = useSessionActions();
+  const { frameStore, perform, setEdit } = useSessionActions();
   const groups = new Map<SessionGroupId, string>();
   if (directory.status === "served") {
     for (const entry of directory.sessions) {
@@ -327,7 +310,7 @@ function MoveToGroup({
     }
   }
   function move(groupId: SessionGroupId | null): void {
-    perform(callDaemon(bridge, "session.group.move", { sessionId: row.sessionId, groupId }));
+    perform("session.group.move", { sessionId: row.sessionId, groupId });
   }
   return (
     <>

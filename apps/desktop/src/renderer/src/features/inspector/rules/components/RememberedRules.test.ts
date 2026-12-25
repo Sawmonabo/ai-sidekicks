@@ -22,13 +22,16 @@ describe("revoking a remembered rule", () => {
     expect(block?.textContent).toContain("Block api.example.com · this project");
 
     fireEvent.click(screen.getAllByRole("button", { name: "Revoke" })[0]!);
-    expect(onRevoke.mock.calls).toStrictEqual([[rule().ruleId]]);
+    expect(onRevoke.mock.calls).toStrictEqual([[rule().ruleId, "row"]]);
 
     const command = commandRegistry.get(`approvals.ruleRevoke.${SECOND_RULE_ID}`);
     expect(command?.title).toBe("Revoke · Block api.example.com · this project");
     act(() => {
       command?.run();
     });
-    expect(onRevoke.mock.calls).toStrictEqual([[rule().ruleId], [SECOND_RULE_ID]]);
+    expect(onRevoke.mock.calls).toStrictEqual([
+      [rule().ruleId, "row"],
+      [SECOND_RULE_ID, "palette"],
+    ]);
   });
 });

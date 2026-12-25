@@ -21,7 +21,7 @@ import { isTerminalTarget, isTextEntryTarget } from "#renderer/lib/editable-targ
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import type { CommandRegistry } from "../commands/registry.js";
-import { reportCommandFailure } from "../commands/refusal.js";
+import { captureCommandResult } from "../commands/refusal.js";
 import type { Keybinding } from "../commands/keybinding.js";
 import { chordMatchesEvent } from "./chord.js";
 import {
@@ -244,12 +244,13 @@ export class KeybindingTable {
   }
 
   #dispatch(prepared: PreparedBinding, event: KeyboardEvent, context: WhenClauseContext): boolean {
+    const report = captureCommandResult();
     const outcome = this.#registry.invoke(prepared.binding.commandId, context);
     if (outcome.status !== "ran") {
       // Only a press that ran something is consumed; a refused binding leaves the key to others.
       return false;
     }
-    reportCommandFailure(outcome.command, outcome.completion);
+    report(outcome.command, outcome.completion);
     event.preventDefault();
     event.stopPropagation();
     return true;

@@ -7,7 +7,7 @@
 import { useEffect } from "react";
 
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
-import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { canOpenSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { type SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
@@ -31,7 +31,7 @@ export function useGoneSessionReturn(
         !entry ||
         entry.state === "archived" ||
         entry.state === "closed" ||
-        entry.state === "purgeRequested"
+        !canOpenSession(entry)
       ) {
         frameStore.dropSessionView(route.sessionId);
         registry.close(route.sessionId);

@@ -13,6 +13,7 @@ import {
   tornOffWindowId,
 } from "#shared/window/frame-name.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
+import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { railDestinationFor, routeSessionId, sessionRoute } from "#renderer/routing/readers.js";
 import { isViewRoute, type SessionView } from "#renderer/store/window/layout/views.js";
 import { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
@@ -88,8 +89,8 @@ export class WindowStores {
 
   /** A new window opens on the picker, with the sessions list underneath. */
   public newWindow(): void {
-    const { windowId } = this.#windows.open(consoleWindowId(crypto.randomUUID()));
-    this.#heldByWindowId.get(windowId)?.store.toggleNewSessionPicker();
+    const opened = this.#open(consoleWindowId(crypto.randomUUID()));
+    if (opened) this.#heldByWindowId.get(opened.windowId)?.store.toggleNewSessionPicker();
   }
 
   /** Open beside the selected view, or focus the existing copy. */
@@ -123,10 +124,11 @@ export class WindowStores {
       return;
     }
     const view = layout?.views.find((each) => routeSessionId(each.route) === sessionId);
-    const opened = this.#windows.open(consoleWindowId(crypto.randomUUID()), {
-      hash: formatRoute(view?.route ?? sessionRoute(sessionId, undefined)),
-    });
-    if (view && source) {
+    const opened = this.#open(
+      consoleWindowId(crypto.randomUUID()),
+      view?.route ?? sessionRoute(sessionId, undefined),
+    );
+    if (opened && view && source) {
       source.store.removeView(view.id);
       this.#heldByWindowId
         .get(opened.windowId)
@@ -151,12 +153,8 @@ export class WindowStores {
     if (!drag || drag.floating) return drag?.floating;
     const windowId = tornOffWindowId(crypto.randomUUID());
     drag.floating = windowId;
-    try {
-      this.#windows.open(windowId, { hash: formatRoute(drag.view.route) });
-    } catch (error) {
+    if (!this.#open(windowId, drag.view.route, drag.source)) {
       delete drag.floating;
-      if (!(error instanceof WindowNotOpenedError)) throw error;
-      this.#couldNotOpen(drag.source);
       return undefined;
     }
     this.#heldByWindowId
@@ -255,14 +253,8 @@ export class WindowStores {
   ): boolean {
     const id = paneWindowId(address.kind, sessionId);
     if (!create && !this.#heldByWindowId.has(id)) return false;
-    try {
-      this.#windows.open(id, { hash: formatRoute(sessionRoute(sessionId, undefined)) });
-    } catch (error) {
-      if (!(error instanceof WindowNotOpenedError)) throw error;
-      if (restored) throw error;
-      this.#couldNotOpen(this.lastConsole()?.store);
-      return false;
-    }
+    const route = sessionRoute(sessionId, undefined);
+    if (!this.#open(id, route, this.lastConsole()?.store, restored)) return false;
     this.#heldByWindowId.get(id)?.store.showDetachedPane(address, restored);
     return true;
   }
@@ -285,8 +277,7 @@ export class WindowStores {
         afterCommit: finish,
         afterCancel: () => store.setReturningPane(false),
       });
-    } else {
-      this.#windows.open(consoleWindowId(crypto.randomUUID()), { hash: formatRoute(route) });
+    } else if (this.#open(consoleWindowId(crypto.randomUUID()), route, store)) {
       finish();
     }
   }
@@ -299,9 +290,7 @@ export class WindowStores {
     const next = layout.focused + step;
     if (!isViewRoute(route) || !layout.views[next]) return;
     current.store.focusView(next);
-    const views =
-      current.openWindow.window.document.querySelectorAll<HTMLElement>("[data-session-view]");
-    views[next]?.focus({ preventScroll: true });
+    current.store.focusSelectedView();
   }
 
   /**
@@ -408,12 +397,28 @@ export class WindowStores {
     this.#publish();
   }
 
-  #couldNotOpen(source: WindowStore | undefined): void {
-    source?.showToast({
-      title: "Couldn't open a new window",
-      ink: "refused",
-      leaving: { kind: "close" },
-    });
+  /** Only a successful open can release the source view. Restore owns its retries separately. */
+  #open(
+    windowId: string,
+    route?: AppRoute,
+    source?: WindowStore,
+    restored = false,
+  ): OpenWindow | undefined {
+    // A native close can arrive after the detached pane has already gone.
+    const owner =
+      this.#usedLastFirst.find(({ store }) => store === source)?.store ??
+      this.#usedLastFirst[0]?.store;
+    const creating = !this.#heldByWindowId.has(windowId);
+    try {
+      const opened = this.#windows.open(windowId, route && { hash: formatRoute(route) });
+      if (owner && creating && !restored) this.toasts.resolve(owner, undefined, "open-window");
+      return opened;
+    } catch (error) {
+      if (!(error instanceof WindowNotOpenedError) || restored) throw error;
+      if (owner) owner.showFailure("Couldn't open a new window", undefined, "open-window");
+      else recordRejectedRequest("app/window", "window-open-failed", error);
+      return undefined;
+    }
   }
 
   #closePane(windowId: string): void {
@@ -429,9 +434,8 @@ export class WindowStores {
     for (const { store, openWindow } of this.#usedLastFirst) {
       if (!store.getState().detachedPane) store.forgetSession(sessionId);
       else if (store.activeSessionId === sessionId) {
-        if (this.#usedLastFirst.length === 1) {
-          this.#windows.open(consoleWindowId(crypto.randomUUID()));
-        }
+        if (this.#usedLastFirst.length === 1 && !this.#open(consoleWindowId(crypto.randomUUID())))
+          return;
         this.#closePane(openWindow.windowId);
       }
     }
@@ -449,8 +453,13 @@ export class WindowStores {
       redirect: (route, move) => {
         let destination = this.destinationFor(route);
         if (!destination && !isConsoleWindowId(openWindow.windowId)) {
-          if (!this.lastConsole()) this.#windows.open(consoleWindowId(crypto.randomUUID()));
           destination = this.lastConsole();
+          if (!destination) {
+            const opened = this.#open(consoleWindowId(crypto.randomUUID()), undefined, store);
+            if (opened) this.#heldByWindowId.get(opened.windowId)?.store.navigate(route, move);
+            else move.afterCancel?.();
+            return true;
+          }
         }
         if (!destination || destination.openWindow === openWindow) return false;
         this.#windows.open(destination.openWindow.windowId);

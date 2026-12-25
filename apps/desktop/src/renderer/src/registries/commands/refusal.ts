@@ -3,7 +3,7 @@
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { RealClock } from "#renderer/lib/clock.js";
-import { refusalCause, refusedActCause } from "#renderer/lib/code-words.js";
+import { refusedActCause } from "#renderer/lib/code-words.js";
 import {
   diagnosticStampAt,
   windowDiagnosticCapture,
@@ -12,10 +12,10 @@ import { PublishedValue } from "#renderer/lib/published-value.js";
 import { RefusalError, isRefusal, refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { isErrorInstance, lossyStringify, readGuardedProperty } from "#renderer/lib/wire/errors.js";
-import type { CommandDefinition } from "./definition.js";
+import type { CommandDefinition, CommandFolder } from "./definition.js";
 
 /** Publish how to capture the window taking a press. Only the app publishes it. */
-export function publishCommandRefusalSink(read: () => CommandRefusalSink | undefined): Unsubscribe {
+export function publishCommandRefusalSink(read: CaptureCommandSink): Unsubscribe {
   return commandRefusals.publish(read);
 }
 
@@ -51,32 +51,38 @@ export function commandFailure(
     return commandFailedRefusal(origin, command, undefined);
   }
   if (refusal.code === COMMAND_FAILED) return refusal;
-  const cause =
-    refusedActCause(refusal) ??
-    refusalCause(refusal.code, refusal.reason, refusal.detail, refusal.cause);
-  return commandFailedRefusal(origin, command, cause);
+  return commandFailedRefusal(origin, command, refusedActCause(refusal));
 }
 
-/** Report a palette or chord command's failure in the window that ran it. */
-export function reportCommandFailure(
-  command: Pick<CommandDefinition, "id" | "title" | "name">,
+/** Capture before invoking, since even a synchronous command can switch windows or sessions. */
+export function captureCommandResult(): (
+  command: CommandDefinition,
   completion: Promise<void>,
-): void {
-  const sink = commandRefusals.current?.();
-  completion.catch((failure: unknown) => {
-    if (sink === undefined) {
-      recordCommandFailure("commands", command.id, failure);
-      return;
-    }
-    sink(commandFailure("commands", command, failure));
-  });
+  folder?: CommandFolder,
+) => void {
+  const windowSink = commandRefusals.current?.();
+  return (command, completion, folder) => {
+    // Only a command that actually ran can supersede an earlier result.
+    const settle = windowSink?.(command, folder);
+    void completion.then(
+      () => settle?.(undefined),
+      (failure: unknown) => {
+        if (settle === undefined) recordCommandFailure("commands", command.id, failure);
+        else settle(commandFailure("commands", command, failure));
+      },
+    );
+  };
 }
 
-type CommandRefusalSink = (refusal: Refusal) => void;
+type CommandSink = (
+  command: Pick<CommandDefinition, "id" | "when">,
+  folder?: CommandFolder,
+) => (refusal: Refusal | undefined) => void;
+type CaptureCommandSink = () => CommandSink | undefined;
 
 /** A command that has already named its act needs no second prefix. */
 const COMMAND_FAILED = "command-failed";
-const commandRefusals = new PublishedValue<() => CommandRefusalSink | undefined>();
+const commandRefusals = new PublishedValue<CaptureCommandSink>();
 
 /** Records a command's own failure in the window's diagnostic capture, under its origin and id. */
 function recordCommandFailure(origin: string, commandId: string, failure: unknown): void {
