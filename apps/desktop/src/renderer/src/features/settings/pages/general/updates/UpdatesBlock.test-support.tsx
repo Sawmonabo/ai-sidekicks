@@ -1,6 +1,6 @@
 // The updater double, the machine-settings service double and the settled render the
-// updates-block suite drives. The render binds the window's one updater reading and hands it to the
-// block, as the window does.
+// updates-block suite drives. The render binds the shared updater reading and hands it to the
+// block, as the app does.
 
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { act, render } from "@testing-library/react";
@@ -155,7 +155,7 @@ function UpdatesBlockOnMachineSettings(props: {
 }
 
 /**
- * The block handed the reading bound over `updater`, as the window binds it once, and the loading
+ * The block handed the reading bound over `updater`, as the app binds it once, and the loading
  * delay its page arms.
  */
 function UpdatesBlockOnReading(props: {

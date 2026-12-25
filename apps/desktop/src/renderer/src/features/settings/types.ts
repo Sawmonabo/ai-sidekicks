@@ -76,8 +76,8 @@ export interface SettingsPageContext {
   /** The same appearance client that updates the open windows. */
   readonly appearance: AppearanceClient;
   /**
-   * This window's one reading of the updater, bound by the window so the rail's Settings dot and
-   * the General page's update block share one subscription.
+   * The app binds one subscription for every rail's Settings dot and the General page's
+   * update block.
    */
   readonly updateReading: UpdateReadingBinding;
 }

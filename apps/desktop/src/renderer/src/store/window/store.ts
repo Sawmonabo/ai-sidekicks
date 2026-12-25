@@ -1,4 +1,4 @@
-// Window-level state: the route, the modal-dialog flag, the banner stack, the one fading note,
+// Window-level state: the route, the modal-dialog flag, the banner stack,
 // which list the sessions track holds, the pane a screen asked a session to open, and the guard a
 // screen holding unsaved edits keeps over leaving it. The appearance is not here: main keeps it, and the window applies
 // what main kept (`app/hooks/useAppearance.ts`).
@@ -17,6 +17,7 @@ import { isViewRoute, showRoute, type SessionViews, type SessionView } from "./l
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import { ModalDialogClaims } from "./modal-dialog-claims.js";
 import { PaneOpenRequests } from "./pane-open-requests.js";
+import { ToastQueue } from "./toasts.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
 import type { MissingTarget } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
 import type { ToastContent } from "#renderer/components/Toast/Toast.js";
@@ -35,20 +36,6 @@ export interface WindowBanner extends Pick<Refusal, "code" | "detail"> {
   readonly id: string;
   readonly dismissible: boolean;
   readonly reason?: RefusalExtensions["reason"];
-}
-
-/**
- * What a caller asks the window to raise as a toast. A `key` names what the toast is about, such
- * as a settings file's repair: a toast whose key the window has already raised is not raised
- * again, so a later reading of the same repair raises nothing and a closed toast stays closed.
- */
-export interface ToastRequest extends ToastContent {
-  readonly key?: string;
-}
-
-/** A toast the window shows, under the id its raiser takes it away by. */
-export interface WindowToast extends ToastRequest {
-  readonly id: number;
 }
 
 /**
@@ -106,7 +93,7 @@ export interface RouteMove {
 export type SessionsTrackList = "sessions" | "notifications";
 
 /**
- * The window store's state: route, modal-dialog flag, banners, fading note, sessions track, focus,
+ * The window store's state: route, modal-dialog flag, banners, sessions track, focus,
  * report.
  */
 export interface WindowStoreState {
@@ -132,16 +119,12 @@ export interface WindowStoreState {
   /** The last move off a session the background service does not hold; `undefined` before any. */
   readonly goneSessionRaise: GoneSessionRaise | undefined;
   /**
-   * True while a modal dialog the frame cannot name owns the window. The dialog runs under
-   * `modal="trap-focus"`, which leaves inerting the app root to `AppShell`; the frame knows the
-   * palette but imports no feature, so a feature's card has to publish here. The palette is not
-   * recorded here because its open state has an owner one layer up. Derived from
-   * {@link WindowStore.modalDialogClaims}, which owns the only write: this cell is `size > 0`.
+   * True while any modal popup owns the window. A trap-focus dialog leaves the background
+   * to `AppShell`, which also covers the palette between the open request and the popup mount.
+   * Derived from {@link WindowStore.modalDialogClaims}.
    */
   readonly isModalDialogOpen: boolean;
   readonly banners: readonly WindowBanner[];
-  /** The toasts at the window's bottom right, oldest first. */
-  readonly toasts: readonly WindowToast[];
   /**
    * The list the sessions track holds, or `undefined` while the track is closed. One cell, so the
    * track never holds two lists at once.
@@ -171,6 +154,7 @@ export interface WindowStoreOptions {
   readonly redirect?: (route: AppRoute, move: RouteMove) => boolean;
   readonly releaseSession?: (sessionId: string) => void;
   readonly paneOpenRequests?: PaneOpenRequests;
+  readonly toasts?: ToastQueue;
   readonly initialRoute?: AppRoute;
   /** What named `initialRoute`; absent for a window opened on its start screen. */
   readonly openingCause?: WindowOpeningCause;
@@ -180,6 +164,8 @@ export interface WindowStoreOptions {
 
 /** The per-window frame store. No setter escapes the class. */
 export class WindowStore {
+  /** The shared queue also holds this window's own results until it closes. */
+  public readonly toasts: ToastQueue;
   readonly #store: StoreApi<WindowStoreState>;
   /**
    * The open modal dialogs this window holds, and the one writer of `isModalDialogOpen`. Built
@@ -201,15 +187,12 @@ export class WindowStore {
   /** What named the route the window opened at, while it still shows it; a move clears it. */
   #openingCause: WindowOpeningCause | undefined;
   #listBeforeFold: SessionsTrackList | undefined;
-  #nextToastId = 1;
-  /** The keys of every toast this window has raised, so none is raised twice. */
-  readonly #raisedToastKeys = new Set<string>();
   readonly #leaveGuard = new LeaveGuard((failure) => {
     this.showToast({
       title: "Couldn't check for unsaved changes",
       detail: "Screen unchanged",
       ink: "settled",
-      leaving: { kind: "fade" },
+      leaving: { kind: "close" },
     });
     recordRejectedRequest("store/window", "leave-ask-failed", failure);
   });
@@ -220,6 +203,7 @@ export class WindowStore {
     this.#redirect = options.redirect;
     this.#releaseSession = options.releaseSession;
     this.#paneOpenRequests = options.paneOpenRequests ?? new PaneOpenRequests();
+    this.toasts = options.toasts ?? new ToastQueue();
     this.#store = createStore<WindowStoreState>(() => ({
       route: initialRoute,
       layout: showRoute({ views: [], focused: 0 }, initialRoute),
@@ -232,7 +216,6 @@ export class WindowStore {
       goneSessionRaise: undefined,
       isModalDialogOpen: false,
       banners: [],
-      toasts: [],
       isFrameFolded: false,
       sessionsTrackList: initialRoute.kind === "sessions" ? "sessions" : undefined,
       newSessionPicker: undefined,
@@ -566,30 +549,9 @@ export class WindowStore {
     this.#store.setState({ banners: banners.filter((banner) => banner.id !== bannerId) });
   }
 
-  /**
-   * Raise `request` as a toast at the bottom of the window's stack. Returns the id
-   * {@link takeToast} takes it away by, or `undefined` when a toast with its key was raised before.
-   */
-  public showToast(request: ToastRequest): number | undefined {
-    if (request.key !== undefined) {
-      if (this.#raisedToastKeys.has(request.key)) {
-        return undefined;
-      }
-      this.#raisedToastKeys.add(request.key);
-    }
-    const id = this.#nextToastId;
-    this.#nextToastId += 1;
-    this.#store.setState({ toasts: [...this.#store.getState().toasts, { id, ...request }] });
-    return id;
-  }
-
-  /** Take the toast `toastId` away; a toast that has already gone stays gone. */
-  public takeToast(toastId: number): void {
-    const toasts = this.#store.getState().toasts;
-    if (!toasts.some((toast) => toast.id === toastId)) {
-      return;
-    }
-    this.#store.setState({ toasts: toasts.filter((toast) => toast.id !== toastId) });
+  /** Keep a local result in the window where its action started. */
+  public showToast(content: ToastContent): (() => void) | undefined {
+    return this.toasts.show(this, content);
   }
 
   /** Folding keeps the deepest view in front. Widening restores its companion list. */
@@ -729,12 +691,12 @@ export function goneSessionRaiseOfThisMove(state: WindowStoreState): GoneSession
 /**
  * Whether somebody is looking at this window right now, asked of its own document.
  *
- * A seed only; the frame's focus and blur listeners keep the cell current. It is read rather than
- * assumed because a window opened without focus (behind another, minimized, or while the person
- * is in another application) never receives the `blur` that would correct a `true` seed. Both
+ * Read at open, listener attachment and visibility changes. A window opened without focus
+ * (behind another, minimized, or while the person is in another application) never receives
+ * the `blur` that would correct a `true` seed. Both
  * readings must hold: `hasFocus()` says this document holds the keyboard and `visibilityState`
  * says it is on screen, and neither implies the other.
  */
-function documentReportsWindowFocus(ownerDocument: Document): boolean {
+export function documentReportsWindowFocus(ownerDocument: Document): boolean {
   return ownerDocument.hasFocus() && ownerDocument.visibilityState === "visible";
 }

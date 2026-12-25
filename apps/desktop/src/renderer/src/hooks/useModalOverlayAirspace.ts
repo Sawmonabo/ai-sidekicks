@@ -20,7 +20,18 @@
 // and a popup claiming the whole window would suppress every native view for the length of a
 // menu press.
 
+import { createContext, useCallback, useContext, useId, type Context } from "react";
 import { useAirspaceRegistration, type AirspaceOverlayRef } from "./useAirspaceRegistration.js";
+
+interface ModalClaims {
+  hold(id: string): void;
+  release(id: string): void;
+}
+
+/** Each window supplies its own register. A popup outside a window has no frame to cover. */
+export const ModalClaimsContext: Context<ModalClaims | undefined> = createContext<
+  ModalClaims | undefined
+>(undefined);
 
 /**
  * The two refs a modal wrapper attaches, one per part that occupies the window.
@@ -38,6 +49,21 @@ export interface ModalOverlayAirspace {
 /** Register a modal's backdrop and popup as airspace, for its lifetime. */
 export function useModalOverlayAirspace(): ModalOverlayAirspace {
   const backdropRef = useAirspaceRegistration();
-  const popupRef = useAirspaceRegistration();
+  const register = useAirspaceRegistration();
+  const claims = useContext(ModalClaimsContext);
+  const id = useId();
+  // A closed dialog can keep the wrapper mounted. Only the popup itself holds the frame.
+  const popupRef = useCallback<AirspaceOverlayRef>(
+    (element) => {
+      const remove = register(element);
+      if (!remove) return undefined;
+      claims?.hold(id);
+      return () => {
+        remove();
+        claims?.release(id);
+      };
+    },
+    [register, claims, id],
+  );
   return { backdropRef, popupRef };
 }

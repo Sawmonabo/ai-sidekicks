@@ -57,6 +57,7 @@ export function UpdateReadOut(props: {
       <InlineRefusal
         code={reading.refusal.code}
         detail={reading.refusal.detail}
+        attempt={reading.refusal}
         onTryAgain={props.onReadAgain}
       />
     );

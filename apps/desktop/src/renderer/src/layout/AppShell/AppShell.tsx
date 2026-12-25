@@ -7,9 +7,7 @@
 
 import { useId, useLayoutEffect, useRef } from "react";
 
-import { Toast } from "#renderer/components/Toast/Toast.js";
-import { ToastStack } from "#renderer/components/Toast/ToastStack.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { WindowToasts } from "./WindowToasts.js";
 import { isScreenBehindList } from "#renderer/store/window/store.js";
 import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
@@ -18,7 +16,7 @@ import { railDestinationFor } from "#renderer/routing/readers.js";
 import type { LastSettingsPage } from "#renderer/store/last-settings-page.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
-import { SessionList } from "#renderer/features/sessions/index.js";
+import { SessionList, SessionSearch } from "#renderer/features/sessions/index.js";
 import type { WindowSize } from "#shared/window/size.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import type { ScreenRegistry } from "#renderer/registries/screens/registry.js";
@@ -39,6 +37,7 @@ import { useRailChords } from "./hooks/useRailChords.js";
 /** What the window hands `AppShell`: its store, screens, palette and chords, and the screen. */
 export interface AppShellProps {
   readonly context: Pick<ScreenContext, "frameStore" | "bridge">;
+  readonly isActiveWindow: boolean;
   /** The screen registry the window mounts through, for warming a destination on selection. */
   readonly screenRegistry: ScreenRegistry;
   /** The settings page last open, which the rail's Settings opens again. */
@@ -75,20 +74,19 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const isFrameFolded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const isBehindList = useWindowStore(frameStore, isScreenBehindList);
   const isSessionDetail = isFrameFolded && !isBehindList && isViewRoute(route);
-  const toasts = useWindowStore(frameStore, (state) => state.toasts);
   const isWindowFocused = useWindowStore(frameStore, (state) => state.isWindowFocused);
   useMarkAttentionSeen(
     context.bridge,
     frameStore,
     route,
     reading,
-    isWindowFocused &&
+    props.isActiveWindow &&
+      isWindowFocused &&
       !isBehindList &&
       !props.isUnderBootCover &&
       !palette.open &&
       !isModalDialogOpen,
   );
-  const clock = useClock();
   const sessionsListId = useId();
   const notificationsListId = useId();
   const railChords = useRailChords(props.readBoundChord);
@@ -167,25 +165,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       }
       modalOverlayOpen={props.isUnderBootCover || palette.open || isModalDialogOpen}
       toasts={
-        toasts.length === 0 ? undefined : (
-          <ToastStack>
-            {toasts.map((toast) => (
-              <Toast
-                key={toast.id}
-                title={toast.title}
-                detail={toast.detail}
-                ink={toast.ink}
-                leaving={toast.leaving}
-                act={toast.act}
-                isWindowFocused={isWindowFocused}
-                clock={clock}
-                onGone={() => {
-                  frameStore.takeToast(toast.id);
-                }}
-              />
-            ))}
-          </ToastStack>
-        )
+        <WindowToasts
+          frameStore={frameStore}
+          isActiveWindow={props.isActiveWindow}
+          isCovered={props.isUnderBootCover || palette.open}
+        />
       }
       onWindowFloorChange={props.onWindowFloorChange}
       banners={banners}
@@ -193,12 +177,15 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         frameStore.dismissBanner(bannerId);
       }}
       overlays={
-        <CommandPalette
-          {...palette}
-          registry={commandRegistry}
-          convention={HOST_KEYBOARD_CONVENTION}
-          scopeLabel={describePaletteScope(route)}
-        />
+        <>
+          <SessionSearch bridge={context.bridge} frameStore={frameStore} />
+          <CommandPalette
+            {...palette}
+            registry={commandRegistry}
+            convention={HOST_KEYBOARD_CONVENTION}
+            scopeLabel={describePaletteScope(route)}
+          />
+        </>
       }
     >
       {props.children}

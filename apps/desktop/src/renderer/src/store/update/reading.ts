@@ -1,8 +1,6 @@
-// The window's one reading of the updater, sequenced across its two sources. The window binds it
-// once and hands it to the rail's Settings dot and the General page's update block, so a window
-// subscribes once.
+// The app's one reading of the updater, shared by every rail and Settings page.
 //
-// The holder subscribes and then reads the current state once, and the answers race: an opening
+// The holder subscribes and then reads the current state, and the answers race: an opening
 // read that installed unconditionally would overwrite a transition pushed meanwhile, hiding a
 // `ready`, `downloading` or error until the next push, which a terminal arm never makes. So the
 // sources are sequenced: the opening read installs only while nothing has been pushed.
@@ -23,14 +21,18 @@ import {
 import { Emitter } from "#renderer/lib/emitter.js";
 import { READ_FAILED } from "#renderer/lib/reads/failure-codes.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
-import { GenerationLatch, type GenerationClaim } from "#renderer/lib/reads/generation-latch.js";
+import {
+  GenerationLatch,
+  type CurrentGenerationClaim,
+} from "#renderer/lib/reads/generation-latch.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { UPDATER_UNREACHABLE_DETAIL } from "./unreachable.js";
 
 /** The updater's calls: the state read, its subscription, and its controls. */
 export type UpdaterCalls = PreloadApi["update"];
 
 /**
- * What this window knows about the updater: nothing read yet, the state it reported, or the
+ * What the app knows about the updater: nothing read yet, the state it reported, or the
  * refusal its opening read was answered with.
  */
 export type UpdateReading =
@@ -52,26 +54,28 @@ const UPDATER_READ_ORIGIN = "updater-read";
 const OPENING_KEY = "open";
 
 /**
- * One window's reading of the updater, sequenced across its two sources.
+ * The app's reading of the updater, sequenced across its two sources.
  *
  * A class with private fields because it owns a subscription, an opening generation, and the
  * rule for which answer installs. The React binding is `useUpdateReading`.
  */
 export class UpdaterReadingHolder {
   readonly #updater: UpdaterCalls;
-  /** The window's clock, which stamps a recorded failure. */
+  /** The app's clock, which stamps a recorded failure. */
   readonly #clock: Clock;
   readonly #changes = new Emitter<void>("updater reading change");
   #snapshot: UpdaterReadingSnapshot = NOTHING_READ;
   #release: (() => void) | undefined = undefined;
   /** The openings this holder has made. One round per `open`, released by `close`. */
   readonly #openings = new GenerationLatch();
+  readonly #retries: ReadRetries;
   /** Reset per opening, because each opening subscribes afresh. */
   #hasObservedPush = false;
 
   public constructor(updater: UpdaterCalls, clock: Clock) {
     this.#updater = updater;
     this.#clock = clock;
+    this.#retries = new ReadRetries(clock);
   }
 
   public snapshot(): UpdaterReadingSnapshot {
@@ -83,55 +87,58 @@ export class UpdaterReadingHolder {
   }
 
   /**
-   * Subscribe, then read once, in that order: a transition landing between a read and the
-   * handler attaching would be lost, while the reverse costs one redundant render. A rejected
-   * read installs its fixed refusal under the same rule as an answer: only while nothing was
-   * pushed.
+   * Subscribe before the first read so a transition cannot fall between the two. A push
+   * cancels any scheduled read and takes precedence over the reply to one still in flight.
    */
   public open(): void {
     this.close();
     const opening = this.#openings.supersedeAndClaim(this, OPENING_KEY);
     this.#hasObservedPush = false;
+    if (this.#snapshot.reading.kind === "failed") this.#install(NOTHING_READ.reading);
     this.#release = this.#updater.subscribe((state) => {
-      this.#observePush(opening, state);
+      opening.settle(() => {
+        this.#hasObservedPush = true;
+        this.#retries.noteRead();
+        this.#install({ kind: "state", state });
+      });
     });
-    void this.#updater.getState().then(
-      (state) => {
-        this.#observeOpening(opening, { kind: "state", state });
-      },
-      () => {
-        this.#observeOpening(opening, {
-          kind: "failed",
-          refusal: refuse(UPDATER_READ_ORIGIN, READ_FAILED, UPDATER_UNREACHABLE_DETAIL.read),
-        });
-      },
-    );
+    if (!this.#hasObservedPush) this.#read(opening);
+  }
+
+  /** A retry in any window shares the existing subscription and immediately disarms the rest. */
+  public readAgain(): void {
+    if (!this.#release || this.#snapshot.reading.kind !== "failed") return;
+    const opening = this.#openings.currentClaim(this, OPENING_KEY);
+    this.#install(NOTHING_READ.reading);
+    this.#read(opening);
   }
 
   /** Release the current opening. Not terminal: {@link open} starts another. */
   public close(): void {
     this.#openings.supersedeAll();
+    this.#retries.noteRead();
     const release = this.#release;
     this.#release = undefined;
     release?.();
   }
 
-  /** A transition the updater pushed: always the newest fact this window has. */
-  #observePush(opening: GenerationClaim, state: UpdateState): void {
-    opening.settle(() => {
-      this.#hasObservedPush = true;
-      this.#install({ kind: "state", state });
-    });
-  }
-
-  /** The opening read's answer, installed only while nothing has been pushed; a push is newer. */
-  #observeOpening(opening: GenerationClaim, reading: UpdateReading): void {
-    opening.settle(() => {
-      if (this.#hasObservedPush) {
-        return;
-      }
-      this.#install(reading);
-    });
+  #read(opening: CurrentGenerationClaim): void {
+    void this.#updater.getState().then(
+      (state) => {
+        if (!opening.isCurrent || this.#hasObservedPush) return;
+        this.#retries.noteRead();
+        this.#install({ kind: "state", state });
+      },
+      () => {
+        if (!opening.isCurrent || this.#hasObservedPush) return;
+        if (this.#retries.noteFailed(() => this.#read(opening)) === "spent") {
+          this.#install({
+            kind: "failed",
+            refusal: refuse(UPDATER_READ_ORIGIN, READ_FAILED, UPDATER_UNREACHABLE_DETAIL.read),
+          });
+        }
+      },
+    );
   }
 
   #install(reading: UpdateReading): void {

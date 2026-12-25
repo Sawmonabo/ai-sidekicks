@@ -8,13 +8,16 @@
 // layout and leaves it as it was, until `Restore windows` reopens the kept windows and tells main
 // the safe start ended.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { isViewRoute } from "#renderer/store/window/layout/views.js";
 import { navigationRoute, railDestinationFor, routeSessionId } from "#renderer/routing/readers.js";
 import { DEFAULT_ROUTE, formatRoute, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowRestore } from "#renderer/services/window/hooks/useWindowRestore.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
@@ -24,15 +27,17 @@ import {
   readKeptWindows,
   type KeptWindow,
 } from "#renderer/store/window/layout/kept.js";
-import { isConsoleWindowId } from "#shared/window/frame-name.js";
 import { SAFE_START_ATTRIBUTE } from "#shared/window/safe-start.js";
 import { prepareWindowDocument } from "../window/document.js";
 import type { WindowStores } from "../window/stores.js";
 
 /** What the windows' opening offers the person: the safe start's way back to the kept windows. */
 export interface KeptWindowLayout {
-  /** Whether a safe start is holding the kept windows back, so its line shows. */
+  /** A safe start or failed read holds the saved layout back until restored. */
   readonly isRestoreOffered: boolean;
+  readonly isRestoring: boolean;
+  /** Each unsuccessful request is new feedback, even in the same words. */
+  readonly restoreFailures: number;
   /**
    * Reopen every kept window on its kept address and end the safe start; the kept layout follows
    * the windows after.
@@ -57,39 +62,62 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   const [isSafeStart] = useState(() =>
     consoleDocument.documentElement.hasAttribute(SAFE_START_ATTRIBUTE),
   );
+  const [launchHash] = useState(() => (isSafeStart ? "" : consoleDocument.location.hash));
+  const restoredIds = useRef<Set<string> | undefined>(undefined);
   // Whether the kept layout follows the windows: once its read settled, or once restored.
   const [isLayoutKept, setLayoutKept] = useState(false);
-  const [didRestoreFail, setRestoreFailed] = useState(false);
+  const [restoreFailures, setRestoreFailures] = useState(0);
+  const didRestoreFail = restoreFailures > 0;
+  const [isRestoring, setRestoring] = useState(false);
+  const clock = useBridgeClock();
+  const restorations = useGenerationLatch();
+
+  const applySaved = useCallback(
+    async (isCurrent: () => boolean) => {
+      // A failed acknowledgement can leave the restored windows in use.
+      const restored = restoredIds.current;
+      if (!restored) return;
+      const kept = await readKeptWindows(uiStateStore);
+      if (!isCurrent() || restoredIds.current !== restored) return;
+      restoreLayout(
+        openWindows,
+        windowStores,
+        kept,
+        bridge.window.lastUsedWindowId,
+        launchHash,
+        restored,
+      );
+      restoredIds.current = undefined;
+    },
+    [bridge, launchHash, openWindows, uiStateStore, windowStores],
+  );
 
   useEffect(() => {
     let isOpening = true;
+    const retries = new ReadRetries(clock);
     const stopPreparing = openWindows.prepareEveryDocument(prepareWindowDocument);
     const windowUsedLast = bridge.window.lastUsedWindowId;
     const consoleLocation = consoleDocument.location;
-    const launchHash = consoleLocation.hash;
+    restoredIds.current = new Set();
     if (isSafeStart) {
       openAt(openWindows, windowUsedLast, DEFAULT_ROUTE);
     } else {
       openAt(openWindows, windowUsedLast, parseRoute(launchHash), "address");
     }
     if (!isSafeStart) {
-      void readKeptWindows(uiStateStore)
-        .then((keptWindows) => {
-          if (!isOpening) return;
-          restoreLayout(openWindows, windowStores, keptWindows, windowUsedLast, launchHash);
-          setLayoutKept(true);
-        })
-        .catch((failure: unknown) => {
+      const openKeptWindows = async (): Promise<void> => {
+        try {
+          await applySaved(() => isOpening);
+          if (isOpening) setLayoutKept(true);
+        } catch (failure) {
           if (!isOpening) return;
           recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "restore-windows-failed", failure);
-          windowStores.lastConsole()?.store.showToast({
-            title: "Couldn't reopen windows",
-            detail: "This view starts from its defaults",
-            ink: "settled",
-            leaving: { kind: "close" },
-          });
-          setRestoreFailed(true);
-        });
+          if (retries.noteFailed(() => void openKeptWindows()) === "spent") {
+            setRestoreFailures((total) => total + 1);
+          }
+        }
+      };
+      void openKeptWindows();
     }
     // The launch's address went to the window used last; the console document routes nothing.
     consoleDocument.defaultView?.history.replaceState(
@@ -99,10 +127,12 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     );
     return () => {
       isOpening = false;
+      restoredIds.current = undefined;
+      retries.cancel();
       stopPreparing();
       openWindows.closeAll();
     };
-  }, [openWindows, bridge, isSafeStart, uiStateStore, consoleDocument, windowStores]);
+  }, [openWindows, bridge, isSafeStart, applySaved, consoleDocument, clock, launchHash]);
 
   // A link that launched the app waits for the kept windows, so a run already open comes
   // forward and a late restore cannot replace the address requested by the person.
@@ -116,19 +146,13 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         openAt(openWindows, bridge.window.lastUsedWindowId, navigationRoute(request), "address");
         return;
       }
-      destination.store.navigate(navigationRoute(request), {
+      const route = navigationRoute(request);
+      destination.store.navigate(route, {
         afterCommit: () => {
-          const route = navigationRoute(request);
-          const recipient = windowStores
-            .list()
-            .find(
-              ({ store, openWindow }) =>
-                isConsoleWindowId(openWindow.windowId) &&
-                (route.kind === "session"
-                  ? store.activeSessionId === route.sessionId
-                  : store.getState().route.kind === route.kind),
-            );
-          if (recipient) openWindows.open(recipient.openWindow.windowId);
+          const recipient = windowStores.destinationFor(route) ?? destination;
+          // A redirected move already brought its recipient forward.
+          if (recipient.store === destination.store)
+            openWindows.open(recipient.openWindow.windowId);
         },
       });
     });
@@ -185,19 +209,33 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   const endSafeStart = useWindowRestore(bridge.window, reopenWindow);
 
   const restoreWindows = useCallback(() => {
-    readKeptWindows(uiStateStore)
-      .then((keptWindows) => {
-        restoreLayout(openWindows, windowStores, keptWindows, bridge.window.lastUsedWindowId, "");
-        return endSafeStart().then(() => setLayoutKept(true));
-      })
-      // A read that failed leaves `Restore windows` offered, so it can be pressed again; either
-      // failure goes to the diagnostic capture.
-      .catch((failure: unknown) => {
+    if (isLayoutKept) return;
+    const claim = restorations.claim(windowStores, "restore");
+    if (!claim) return;
+    setRestoring(true);
+    const reopen = async (): Promise<void> => {
+      try {
+        await applySaved(() => claim.isCurrent);
+        if (!claim.isCurrent) return;
+        if (isSafeStart) await endSafeStart();
+        claim.settle(() => setLayoutKept(true));
+      } catch (failure) {
         recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "restore-windows-failed", failure);
-      });
-  }, [openWindows, uiStateStore, endSafeStart, windowStores, bridge]);
+        claim.settle(() => setRestoreFailures((total) => total + 1));
+      } finally {
+        claim.settle(() => setRestoring(false));
+        claim.release();
+      }
+    };
+    void reopen();
+  }, [applySaved, endSafeStart, windowStores, isLayoutKept, restorations, isSafeStart]);
 
-  return { isRestoreOffered: isSafeStart && !isLayoutKept, restoreWindows };
+  return {
+    isRestoreOffered: (isSafeStart || didRestoreFail) && !isLayoutKept,
+    isRestoring,
+    restoreFailures,
+    restoreWindows,
+  };
 }
 
 /**
@@ -227,25 +265,43 @@ function restoreLayout(
   kept: readonly KeptWindow[],
   lastId: string,
   launchHash: string,
+  restoredIds: Set<string>,
 ): void {
   const first = stores.list().find(({ openWindow }) => openWindow.windowId === lastId);
   const launch = parseRoute(launchHash);
-  const changed = first && first.store.getState().routeWriteCount > 0;
+  const changed =
+    first &&
+    (first.store.getState().routeWriteCount > 0 ||
+      !first.store.leaveGuard.canLeaveNow(DEFAULT_ROUTE));
   const sessions = new Set<string>();
   const destinations = new Set<string>();
-  const retained = kept.some((item) => item.windowId === lastId);
-  if (first && (changed || (!retained && launchHash !== ""))) {
-    const { route, layout } = first.store.getState();
+  const keptIds = new Set(kept.map((item) => item.windowId));
+  const retained = keptIds.has(lastId);
+  // Keep a partial restore's ids until it completes. A person may have edited a window since
+  // the last attempt, or deliberately closed it.
+  for (const { store, openWindow } of stores.list()) {
+    if (openWindow.windowId === lastId && !changed && (retained || launchHash === "")) continue;
+    if (keptIds.has(openWindow.windowId)) restoredIds.add(openWindow.windowId);
+    const { route, layout, detachedPane } = store.getState();
+    if (detachedPane) continue;
     for (const view of layout.views) {
       if (view.route.kind === "session") sessions.add(view.route.sessionId);
     }
     const destination = railDestinationFor(route);
     if (destination) destinations.add(destination);
   }
+  // Leave the launch screen intact until every other destination is available. A link might
+  // name a view in another saved window, so open that window last. If any earlier open fails
+  // the launch stays available in exactly one place.
+  let restoreFirst: (() => void) | undefined;
+  let restoreLinked: (() => void) | undefined;
+  const launchRail = railDestinationFor(launch);
   for (const item of kept) {
+    if (restoredIds.has(item.windowId)) continue;
     if (item.pane) {
       if (item.route.kind === "session") {
         stores.showPane(item.route.sessionId, item.pane, true, true);
+        restoredIds.add(item.windowId);
       }
       continue;
     }
@@ -267,11 +323,36 @@ function restoreLayout(
       if (destinations.has(rail)) route = views[focused]?.route ?? DEFAULT_ROUTE;
       destinations.add(rail);
     }
-    openAt(windows, item.windowId, route, "kept-layout");
-    const restored = stores.list().find(({ openWindow }) => openWindow.windowId === item.windowId);
-    restored?.store.restoreViews({ views, focused }, route);
+    const restore = (): void => {
+      openAt(windows, item.windowId, route, "kept-layout");
+      const restored = stores
+        .list()
+        .find(({ openWindow }) => openWindow.windowId === item.windowId);
+      restored?.store.restoreViews({ views, focused }, route);
+      restoredIds.add(item.windowId);
+    };
+    if (item.windowId === lastId) {
+      restoreFirst = restore;
+    } else if (
+      (launch.kind === "session" &&
+        views.some((view) => routeSessionId(view.route) === launch.sessionId)) ||
+      (launchRail && launchRail !== "sessions" && railDestinationFor(route) === launchRail)
+    ) {
+      restoreLinked = restore;
+    } else {
+      restore();
+    }
   }
+  restoreLinked?.();
+  restoreFirst?.();
   if (first && !changed) {
+    if (launchHash !== "") {
+      // A redirect brings its own recipient forward. A local address needs the same treatment
+      // after the platform has revealed the other reopened windows.
+      if (retained) first.store.replaceRoute(launch);
+      const recipient = stores.destinationFor(launch);
+      if (!recipient || recipient.store === first.store) windows.open(lastId);
+    }
     if (!retained && launchHash === "" && kept.length > 0 && stores.list().length > 1) {
       windows.close(lastId);
     }
@@ -279,7 +360,6 @@ function restoreLayout(
     if (launchHash === "" && focus && windows.list().some((item) => item.windowId === focus)) {
       windows.open(focus);
     }
-    if (launchHash !== "") first.store.replaceRoute(launch);
   }
 }
 

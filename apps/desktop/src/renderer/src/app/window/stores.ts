@@ -24,6 +24,7 @@ import {
 } from "#renderer/services/window/open-windows.js";
 import { serviceBootStageOf } from "#renderer/store/window/main-process-state.js";
 import { WindowStore } from "#renderer/store/window/store.js";
+import { ToastQueue } from "#renderer/store/window/toasts.js";
 
 /** One open window and the frame store it draws from. */
 export interface OpenWindowStore {
@@ -36,6 +37,7 @@ export interface OpenWindowStore {
  * service has answered yet.
  */
 export class WindowStores {
+  public readonly toasts: ToastQueue = new ToastQueue();
   readonly #heldByWindowId = new Map<string, HeldWindowStore>();
   readonly #listeners = new Set<() => void>();
   #usedLastFirst: readonly OpenWindowStore[] = [];
@@ -71,6 +73,16 @@ export class WindowStores {
         isConsoleWindowId(openWindow.windowId) &&
         openWindow.windowId !== this.#drag?.floating &&
         store.getState().layout.views.some((view) => routeSessionId(view.route) === sessionId),
+    );
+  }
+
+  /** A link and an in-app move bring the same existing session or rail screen forward. */
+  public destinationFor(route: AppRoute): OpenWindowStore | undefined {
+    if (route.kind === "session") return this.showing(route.sessionId);
+    const rail = railDestinationFor(route);
+    if (!rail || rail === "sessions") return undefined;
+    return this.#usedLastFirst.find(
+      ({ store }) => railDestinationFor(store.getState().route) === rail,
     );
   }
 
@@ -385,6 +397,7 @@ export class WindowStores {
     for (const [windowId, held] of this.#heldByWindowId) {
       if (!openWindowIds.has(windowId)) {
         held.stopHearingRoute();
+        this.toasts.closeWindow(held.store);
         this.#heldByWindowId.delete(windowId);
       }
     }
@@ -430,10 +443,11 @@ export class WindowStores {
       return held.store;
     }
     const store = new WindowStore({
+      toasts: this.toasts,
       paneOpenRequests: this.#requests,
       releaseSession: (sessionId) => this.#releaseSession(sessionId),
       redirect: (route, move) => {
-        let destination = this.#destination(route);
+        let destination = this.destinationFor(route);
         if (!destination && !isConsoleWindowId(openWindow.windowId)) {
           if (!this.lastConsole()) this.#windows.open(consoleWindowId(crypto.randomUUID()));
           destination = this.lastConsole();
@@ -462,15 +476,6 @@ export class WindowStores {
     });
     this.#heldByWindowId.set(openWindow.windowId, { store, stopHearingRoute });
     return store;
-  }
-
-  #destination(route: AppRoute): OpenWindowStore | undefined {
-    if (route.kind === "session") return this.showing(route.sessionId);
-    const rail = railDestinationFor(route);
-    if (!rail || rail === "sessions") return undefined;
-    return this.#usedLastFirst.find(
-      ({ store }) => railDestinationFor(store.getState().route) === rail,
-    );
   }
 
   #publish(): void {

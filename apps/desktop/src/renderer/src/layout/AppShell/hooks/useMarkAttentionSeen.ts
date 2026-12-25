@@ -1,9 +1,11 @@
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { attentionTarget } from "#shared/attention.js";
 import { routeSessionId, workflowsRunId } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { AttentionReading } from "#renderer/store/attention/summary.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
@@ -15,6 +17,7 @@ export function useMarkAttentionSeen(
   reading: AttentionReading,
   isVisible: boolean,
 ): void {
+  const clock = useClock();
   const session = routeSessionId(route);
   const run = workflowsRunId(route);
   const newest =
@@ -31,17 +34,36 @@ export function useMarkAttentionSeen(
   const target = newest && newest.trigger !== "providerBuild" ? attentionTarget(newest) : undefined;
   const runId = target?.kind === "workflowRun" ? target.workflowRunId : undefined;
   const source = newest?.id;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (sessionId === undefined || source === undefined) return;
     const subject = runId === undefined ? { sessionId } : { sessionId, runId };
-    void callDaemon(bridge, "attention.seen.update", { subject }).then((reply) => {
-      if (reply.status === "refused") {
-        frameStore.showToast({
-          title: "Couldn’t mark notifications as seen",
+    const retries = new ReadRetries(clock);
+    let active = true;
+    let writing = false;
+    let withdraw: (() => void) | undefined;
+    // The mark advances to the newest event at write time. A queued retry belongs only to
+    // this visible subject and must not mark later events after the person moves away.
+    const markSeen = (): void => {
+      if (!active || writing) return;
+      writing = true;
+      withdraw?.();
+      void callDaemon(bridge, "attention.seen.update", { subject }).then((reply) => {
+        writing = false;
+        if (!active || reply.status === "served") return;
+        if (retries.noteFailed(markSeen) === "retrying") return;
+        withdraw = frameStore.showToast({
+          title: "Couldn't mark notifications as seen",
           ink: "refused",
-          leaving: { kind: "fade" },
+          leaving: { kind: "close" },
+          act: { kind: "retry", onAct: markSeen },
         });
-      }
-    });
-  }, [bridge, frameStore, sessionId, runId, source]);
+      });
+    };
+    queueMicrotask(markSeen);
+    return () => {
+      active = false;
+      retries.cancel();
+      withdraw?.();
+    };
+  }, [bridge, frameStore, sessionId, runId, source, clock]);
 }

@@ -8,18 +8,30 @@
  * at every text size, and the measure, counted in characters.
  */
 .meridian-toast-stack {
+  /* Leave the outer shadows inside the scroll port and its scrollbar within reach. */
   position: fixed;
-  inset-block-end: var(--meridian-space-6);
-  inset-inline-end: var(--meridian-space-6);
+  inset-block-end: 0;
+  inset-inline-end: 0;
+  box-sizing: content-box;
+  padding: var(--meridian-space-6);
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   align-items: flex-end;
   gap: var(--meridian-space-2);
   max-inline-size: min(64ch, calc(100% - 2 * var(--meridian-space-6)));
+  max-block-size: calc(100% - 2 * var(--meridian-space-6) - env(titlebar-area-height, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.meridian-toast-stack[hidden],
+.meridian-toast-stack:empty {
+  display: none;
 }
 
 .meridian-toast {
   display: flex;
+  flex: none;
   align-items: flex-start;
   gap: var(--meridian-space-3);
   inline-size: fit-content;
@@ -85,7 +97,11 @@
   cursor: pointer;
 }
 
-.meridian-toast__close:hover {
+.meridian-toast__close[aria-disabled] {
+  cursor: default;
+}
+
+.meridian-toast__close:hover:not([aria-disabled]) {
   background: var(--meridian-surface);
   color: var(--meridian-text);
 }

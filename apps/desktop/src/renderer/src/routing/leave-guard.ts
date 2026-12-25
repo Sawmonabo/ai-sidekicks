@@ -54,20 +54,25 @@ export class LeaveGuard {
     };
   }
 
+  /** A late restore may move an untouched screen only when leaving would require no answer. */
+  public canLeaveNow(to: AppRoute): boolean {
+    return this.#askingRegistration === undefined && (this.#registration?.isStayingOn(to) ?? true);
+  }
+
   /**
    * Move to `to`, returning whether `commit` ran now: at once when no screen is registered or the
    * registered one stays on `to`, after a yes otherwise, never on a no, never for a move made
    * while an ask is in flight, which is dropped, and never once the asking screen unregistered.
    */
   public leave(to: AppRoute, commit: () => void, cancel?: () => void): boolean {
-    if (this.#askingRegistration !== undefined) {
-      cancel?.();
-      return false;
-    }
-    const registration = this.#registration;
-    if (registration === undefined || registration.isStayingOn(to)) {
+    if (this.canLeaveNow(to)) {
       commit();
       return true;
+    }
+    const registration = this.#registration;
+    if (this.#askingRegistration !== undefined || registration === undefined) {
+      cancel?.();
+      return false;
     }
     let answer: Promise<boolean>;
     try {

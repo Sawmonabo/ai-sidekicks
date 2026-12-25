@@ -11,7 +11,7 @@ import type { UpdateReadingBinding } from "#renderer/store/update/hooks/useUpdat
 import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import type { PaneRegistry } from "../panes/registry.js";
 
-/** Everything a screen is handed; all of it is per window. */
+/** Everything a screen is handed in this window. */
 export interface ScreenContext {
   readonly route: AppRoute;
   readonly bridge: PlatformBridge;
@@ -43,6 +43,6 @@ export interface ScreenContext {
   readonly lastSettingsPage: LastSettingsPage;
   /** The shared window appearance and its controls, including choices from the View menu. */
   readonly appearance: AppearanceClient;
-  /** This window's one reading of the updater, which the rail's Settings dot and Settings read. */
+  /** The shared updater reading behind every window's Settings dot and update controls. */
   readonly updateReading: UpdateReadingBinding;
 }

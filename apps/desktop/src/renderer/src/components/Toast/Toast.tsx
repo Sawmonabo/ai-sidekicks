@@ -5,47 +5,29 @@
 // and while the window is in the background. It joins the window's airspace, so a native page view
 // under it yields. A caller mounts one per toast, keyed on it.
 
-import { useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { isHTMLElement } from "@floating-ui/utils/dom";
 
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useAirspaceRegistration } from "#renderer/hooks/useAirspaceRegistration.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
+import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
 import { useIsNoteFading } from "./hooks/useIsNoteFading.js";
 
 import "./Toast.css";
-
-/**
- * A toast's ink: `settled` where nothing is left to fix, its second line gray; `refused` for an
- * act that was not done, its title in a refused line's ink.
- */
-export type ToastInk = "settled" | "refused";
-
-/** How long a note that fades stays while nothing holds it, where its caller asks no other time. */
-export const FADING_NOTE_DURATION_MS = 5000;
-
-/**
- * How a toast leaves: by its `×`, or by fading once `durationMs` (by default
- * {@link FADING_NOTE_DURATION_MS}) has run while nothing holds it.
- */
-export type ToastLeaving =
-  | { readonly kind: "close" }
-  | { readonly kind: "fade"; readonly durationMs?: number | undefined };
-
-/** The one act a toast offers beside its `×`; its raiser takes the toast away once it is done. */
-export interface ToastAct {
-  readonly label: string;
-  readonly onAct: () => void;
-}
 
 /** What a toast says and how it leaves. */
 export interface ToastContent {
   readonly title: string;
   /** The line under the title. */
   readonly detail?: string | undefined;
-  readonly ink: ToastInk;
-  readonly leaving: ToastLeaving;
+  /** Only a refused action needs the refusal ink. */
+  readonly ink: "settled" | "refused";
+  /** A lasting event leaves by its close button, a short receipt by fading. */
+  readonly leaving: { readonly kind: "close" } | { readonly kind: "fade" };
   readonly act?: ToastAct | undefined;
 }
 
@@ -53,6 +35,10 @@ export interface ToastContent {
 export interface ToastProps extends ToastContent {
   /** Whether the window is in front; behind, a fading toast's time stops. */
   readonly isWindowFocused: boolean;
+  readonly isStanding: boolean;
+  readonly attempt: string | number;
+  /** Keep one announcement across windows even when this screen draws its own line. */
+  readonly isShownInline: boolean;
   /** The window's clock, so a fixture window's toast waits on the frozen one. */
   readonly clock: Clock;
   /** Called once the toast has faded out or its `×` was pressed. */
@@ -60,26 +46,49 @@ export interface ToastProps extends ToastContent {
 }
 
 /** One toast in the window's bottom-right stack. */
-export function Toast(props: ToastProps): React.JSX.Element {
+export function Toast(props: ToastProps): React.JSX.Element | null {
   const airspaceRef = useAirspaceRegistration();
+  const wordsId = useId();
+  const words = useRef<HTMLDivElement>(null);
+  const priorFocus = useRef<HTMLElement | undefined>(undefined);
+  const isBusy = props.act?.kind === "action" && props.act.isBusy;
   const [isPointerOn, setIsPointerOn] = useState(false);
-  const fadeMs =
-    props.leaving.kind === "fade" ? (props.leaving.durationMs ?? FADING_NOTE_DURATION_MS) : 0;
   // A toast that leaves by its `×` is held from the start, so no time runs for it.
   const isFading = useIsNoteFading(
     props.clock,
-    fadeMs,
+    FADING_NOTE_DURATION_MS,
     props.leaving.kind === "close" || isPointerOn || !props.isWindowFocused,
     props.onGone,
   );
+  const sentence = props.detail === undefined ? props.title : `${props.title} · ${props.detail}`;
   useAnnounceWhenChanged(
-    props.detail === undefined ? props.title : `${props.title} · ${props.detail}`,
-    "polite",
+    props.isWindowFocused ? sentence : undefined,
+    props.ink === "refused" ? "assertive" : "polite",
+    { isStanding: props.isStanding, attempt: props.attempt },
   );
+  useLayoutEffect(() => {
+    const toast = words.current?.parentElement;
+    return () => {
+      const origin = priorFocus.current;
+      if (!origin || !toast?.ownerDocument.hasFocus()) return;
+      if (toast.contains(toast.ownerDocument.activeElement) && isVisibleKeyTarget(origin)) {
+        origin.focus({ preventScroll: true });
+      }
+    };
+  }, [props.isShownInline]);
+  if (props.isShownInline) return null;
   return (
     <div
       ref={airspaceRef}
       className="meridian-toast"
+      role="group"
+      aria-labelledby={wordsId}
+      onFocusCapture={(event) => {
+        const origin = event.relatedTarget;
+        if (isHTMLElement(origin) && !event.currentTarget.contains(origin)) {
+          priorFocus.current = origin;
+        }
+      }}
       data-ink={props.ink}
       data-fading={isFading ? "" : undefined}
       onPointerEnter={() => {
@@ -89,17 +98,20 @@ export function Toast(props: ToastProps): React.JSX.Element {
         setIsPointerOn(false);
       }}
     >
-      <div className="meridian-toast__words">
+      <div className="meridian-toast__words" id={wordsId} ref={words}>
         <p className="meridian-toast__title">{props.title}</p>
         {props.detail === undefined ? null : (
           <p className="meridian-toast__detail">{props.detail}</p>
         )}
       </div>
-      {props.act === undefined ? null : (
+      {props.act === undefined ? null : props.act.kind === "retry" ? (
+        <TryAgainButton onPress={props.act.onAct} />
+      ) : (
         <button
           type="button"
-          className="meridian-action-button meridian-action-button--regular meridian-toast__act"
-          onClick={props.act.onAct}
+          className="meridian-action-button meridian-action-button--regular meridian-action-button--raised meridian-toast__act"
+          aria-disabled={isBusy || undefined}
+          onClick={isBusy ? undefined : props.act.onAct}
         >
           {props.act.label}
         </button>
@@ -108,7 +120,8 @@ export function Toast(props: ToastProps): React.JSX.Element {
         <button
           type="button"
           className="meridian-toast__close"
-          onClick={props.onGone}
+          aria-disabled={isBusy || undefined}
+          onClick={isBusy ? undefined : props.onGone}
           aria-label="Dismiss this notice"
         >
           <Glyph name="close" size={GLYPH_SIZE_CHROME} />
@@ -117,3 +130,16 @@ export function Toast(props: ToastProps): React.JSX.Element {
     </div>
   );
 }
+
+/** The source withdraws its own notice once the action completes. */
+type ToastAct =
+  | { readonly kind: "retry"; readonly onAct: () => void }
+  | {
+      readonly kind: "action";
+      readonly label: string;
+      readonly isBusy?: boolean;
+      readonly onAct: () => void;
+    };
+
+// Only time spent in an uncovered foreground window, away from the pointer, counts.
+const FADING_NOTE_DURATION_MS = 5000;

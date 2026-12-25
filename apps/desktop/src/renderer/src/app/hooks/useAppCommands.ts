@@ -157,7 +157,8 @@ export function useAppCommands(input: AppCommandsInput): void {
     });
     // Published for as long as the commands are registered.
     const withdrawRefusalSink = publishCommandRefusalSink(() => {
-      const windowStore = windowStoreUsedLast();
+      // The detached pane can dispatch a command against its session in another window.
+      const windowStore = windowStores.list()[0]?.store;
       if (windowStore === undefined) {
         return undefined;
       }

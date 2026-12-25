@@ -184,7 +184,7 @@ export function KeyboardPage(): ReactNode {
         {readFailure ? (
           <InlineRefusal
             {...readFailure}
-            attempt={canRetryRead ? readFailure : undefined}
+            isStanding
             isQuiet
             onTryAgain={canRetryRead ? () => void keybindingOverrides.retryRead() : undefined}
           />

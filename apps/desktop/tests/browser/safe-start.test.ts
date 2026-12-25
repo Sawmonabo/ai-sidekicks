@@ -25,7 +25,7 @@ import { FrameWindows } from "../helpers/frame-windows.js";
 import { crossMacrotaskBoundary } from "../helpers/macrotask-boundary.js";
 import { untilInsideAct } from "../helpers/settle.js";
 
-const SAFE_START_LINE = "The app restarted after repeated problems and did not reopen its windows.";
+const SAFE_START_LINE = "Restarted after repeated problems";
 
 /** The window the fixture launch names as used last, as the last run kept it. */
 const USED_LAST_KEPT: KeptWindow = { windowId: FIXTURE_WINDOW_ID, route: { kind: "workflows" } };
@@ -122,6 +122,7 @@ describe("a safe start", () => {
     const main = standInForMain(FIRST_RUN_SCENARIO_ID);
 
     const usedLast = await renderAppSettled(FIRST_RUN_SCENARIO_ID, frames, main.composition);
+    act(() => usedLast.focus());
     const shown = within(usedLast.document.body);
     await untilInsideAct(() =>
       expect.poll(() => shown.queryByText(SAFE_START_LINE)).not.toBeNull(),
@@ -159,6 +160,7 @@ describe("a safe start", () => {
   it("negative control: an ordinary load opens the kept windows where they were", async () => {
     const frames = new FrameWindows();
     const usedLast = await renderAppSettled(FIRST_RUN_SCENARIO_ID, frames);
+    act(() => usedLast.focus());
 
     await untilInsideAct(() =>
       expect.poll(() => frames.openedIds()).toEqual([FIXTURE_WINDOW_ID, ...KEPT_WINDOW_IDS]),

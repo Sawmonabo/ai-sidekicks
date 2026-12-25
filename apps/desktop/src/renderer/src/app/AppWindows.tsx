@@ -21,6 +21,8 @@ import { pictureCacheByteCap } from "#renderer/lib/picture-cache-cap.js";
 import { useMachineSettingsStore } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { providerSectionsFeedFor } from "#renderer/services/daemon/provider-sections.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useUpdateReading } from "#renderer/store/update/hooks/useUpdateReading.js";
 import { type OpenWindows } from "#renderer/services/window/open-windows.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
@@ -101,8 +103,12 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   useDiagramFaceWarm(diagramPictures, openWindows);
 
   const sessionStoreRegistry = useSessionStoreRegistry(entityProjectorRegistry, props.readSession);
+  // A staged update still belongs to the app while all of its windows are closed.
+  const clock = useBridgeClock();
+  const updateReading = useUpdateReading(bridge.update, clock);
 
   const appStores: AppStores = {
+    updateReading,
     sessionStoreRegistry,
     uiStateStore,
     draftStore,
@@ -157,7 +163,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     lastSettingsPage,
   });
 
-  const { isRestoreOffered, restoreWindows } = useKeptWindowLayout({
+  const layout = useKeptWindowLayout({
     openWindows,
     bridge,
     uiStateStore,
@@ -184,8 +190,8 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
       }),
     [bridge, windowStores],
   );
-  useSafeStartToast(windows, isRestoreOffered, restoreWindows);
-  useSettingsFileToasts(windows, machineSettings, appearance);
+  useSafeStartToast(windowStores.toasts, layout);
+  useSettingsFileToasts(windowStores.toasts, machineSettings, appearance);
 
   return (
     <DefinitionOrderContext.Provider value={order}>

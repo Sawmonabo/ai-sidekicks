@@ -5,9 +5,9 @@
 // The store's `isWindowFocused` holds whether the window was focused, so no second copy is kept.
 // A destination's listener would stop hearing the transition once a person navigated away.
 
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
 
-import type { WindowStore } from "#renderer/store/window/store.js";
+import { documentReportsWindowFocus, type WindowStore } from "#renderer/store/window/store.js";
 import type { SessionStoreRegistry } from "#renderer/store/session/registry.js";
 
 /**
@@ -20,7 +20,7 @@ export function useWindowFocusRefresh(
   sessionStoreRegistry: SessionStoreRegistry,
   ownerWindow: Window,
 ): void {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onFocus = (): void => {
       if (frameStore.getState().isWindowFocused) {
         return;
@@ -31,11 +31,18 @@ export function useWindowFocusRefresh(
     const onBlur = (): void => {
       frameStore.setWindowFocused(false);
     };
+    const reconcile = (): void => {
+      if (documentReportsWindowFocus(ownerWindow.document)) onFocus();
+      else onBlur();
+    };
     ownerWindow.addEventListener("focus", onFocus);
     ownerWindow.addEventListener("blur", onBlur);
+    ownerWindow.document.addEventListener("visibilitychange", reconcile);
+    reconcile();
     return () => {
       ownerWindow.removeEventListener("focus", onFocus);
       ownerWindow.removeEventListener("blur", onBlur);
+      ownerWindow.document.removeEventListener("visibilitychange", reconcile);
     };
   }, [frameStore, sessionStoreRegistry, ownerWindow]);
 }

@@ -8,7 +8,10 @@
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { OpenWindowFrames } from "#renderer/lib/open-window-frames.js";
-import type { WindowOpeningCause } from "#renderer/store/window/store.js";
+import {
+  documentReportsWindowFocus,
+  type WindowOpeningCause,
+} from "#renderer/store/window/store.js";
 import { StylesheetMirror } from "./stylesheet-mirror.js";
 
 /**
@@ -140,7 +143,10 @@ export class OpenWindows {
       },
     });
     this.#options.frames.hold(opened);
-    this.#usedLastFirst = [...this.#usedLastFirst, openWindow];
+    // The native window can already hold focus by the time its listener is attached.
+    this.#usedLastFirst = documentReportsWindowFocus(opened.document)
+      ? [openWindow, ...this.#usedLastFirst]
+      : [...this.#usedLastFirst, openWindow];
     this.#publish();
     return openWindow;
   }

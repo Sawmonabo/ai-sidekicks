@@ -103,7 +103,7 @@ describe("leaving a screen that holds unsaved edits", () => {
 
     expect(frameStore.getState().route).toEqual(EDITOR_ROUTE);
     expect(frameStore.getState().banners).toStrictEqual([]);
-    expect(frameStore.getState().toasts).toMatchObject([
+    expect(frameStore.toasts.readable.getState()).toMatchObject([
       {
         title: "Couldn't check for unsaved changes",
         detail: "Screen unchanged",

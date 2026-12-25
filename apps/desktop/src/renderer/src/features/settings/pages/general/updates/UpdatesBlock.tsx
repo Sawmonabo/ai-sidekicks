@@ -39,7 +39,7 @@ const UPDATER_CONTROL_FAILED = "updater-control-failed";
 
 /** What the update block is handed. */
 export interface UpdatesBlockProps {
-  /** The window's one reading of the updater, which the read-out draws. */
+  /** The shared updater reading, also shown on every window's rail. */
   readonly reading: UpdateReading;
   /** The version this install runs, which the idle line names as the newest seen. */
   readonly runningVersion: string;
