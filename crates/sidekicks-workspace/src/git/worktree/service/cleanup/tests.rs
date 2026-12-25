@@ -25,7 +25,7 @@ use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use super::{RetiredWorktreeKeeper, WorktreeCleanupError, WorktreeCleanupFailure, stop_file_watch};
+use super::{FileWatch, RetiredWorktreeKeeper, WorktreeCleanupError, WorktreeCleanupFailure};
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::environment::find_git_executable;
@@ -606,7 +606,12 @@ async fn the_cleanup_stops_a_running_file_watch_daemon_whatever_the_repository_s
     };
     assert!(status().await.is_ok(), "the daemon runs before the stop");
 
-    stop_file_watch(&fixture.git, None, &folder)
+    let record = fixture.repository.join(".git/worktrees/watched");
+    FileWatch::for_git(&fixture.git, None)
+        .await
+        .expect("Git reports its capabilities")
+        .expect("the running file watch is supported")
+        .stop(&folder, &record)
         .await
         .expect("the stop succeeds");
 

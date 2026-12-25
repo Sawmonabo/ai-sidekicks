@@ -7,8 +7,8 @@
 //! under `refs/sidekicks/removed/<removed id>/`, which `git gc` keeps. The record keeps its lock:
 //! nothing here unlocks a record or prunes the repository's records.
 //!
-//! A move aside writes the kept copy's row first, so a crash leaves nothing the row does not list.
-//! Beside that write it reads git's record of the tree, HEAD, `ORIG_HEAD` and the store settings.
+//! A move aside reads Git's record of the tree, HEAD, `ORIG_HEAD` and the store settings.
+//! It writes the pending row and rechecks the checkout before stopping its file watch.
 //! It copies the record and the payload refs, then compares the copied index with the commit
 //! it pins. The resulting objects go into the pack and the LFS store. Each stage settles before
 //! cleanup, and a failed cleanup leaves the row for repair. Once the row records the copy, the
@@ -43,7 +43,7 @@ use crate::git::worktree::kept_copy::folder_move::{
 };
 use crate::git::worktree::kept_copy::identity::CopyIdentity;
 use crate::git::worktree::kept_copy::original::{
-    Original, pending_original, require_owner, require_record,
+    Original, WorktreeSource, pending_original, require_owner, require_record,
 };
 use crate::git::worktree::kept_copy::pins::{delete_pins, write_pins};
 use crate::git::worktree::kept_copy::saved_state::{
@@ -55,6 +55,7 @@ use crate::git::worktree::reads::{
     LinkedTreeRecordError, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
     common_folder_of_record,
 };
+use crate::git::worktree::service::cleanup::{FileWatch, file_watch_stop_message};
 use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 
 pub mod folder_move;
@@ -147,6 +148,8 @@ pub(crate) struct KeptCopyTools<'a> {
 /// A tree to move aside and where its kept copy goes.
 #[derive(Clone, Copy)]
 pub(crate) struct WorktreeAside<'a> {
+    /// The checkout verified against the mounted repository before stopping its file watch.
+    pub(crate) source: &'a WorktreeSource,
     /// The tree's folder.
     pub(crate) tree_folder: &'a Path,
     /// The kept copy's folder, made by the move.
@@ -191,6 +194,9 @@ pub(crate) enum KeepStepError {
     /// The kept copy's row could not be written.
     #[error("the kept copy's row could not be written")]
     Row(#[source] RowWriteError),
+    /// A watch could not be stopped before the move.
+    #[error("{}", file_watch_stop_message(.0))]
+    FileWatch(#[source] GitError),
     /// The kept folder could not be made.
     #[error("the kept folder could not be made")]
     KeptFolder(#[source] io::Error),
@@ -638,15 +644,11 @@ async fn keep_saved_state(
         ..
     } = aside;
 
-    let pending = async {
-        row_writes
-            .record_pending()
+    let watch_read = async {
+        FileWatch::for_git(git, place)
             .await
-            .map_err(KeepStepError::Row)?;
-        *is_pending_written = true;
-        Ok::<_, KeepStepError>(())
+            .map_err(KeepStepError::FileWatch)
     };
-    let record_read = Original::identify(git, place, tree_folder);
     let head_read = async {
         read_head_refs(git, place, tree_folder)
             .await
@@ -657,18 +659,30 @@ async fn keep_saved_state(
             .await
             .map_err(KeepStepError::State)
     };
-    let ((record_folder, original), head, settings) =
-        match tokio::join!(pending, record_read, head_read, settings_read) {
-            (Ok(()), Ok(record), Ok(head), Ok(settings)) => (record, head, settings),
-            (made, record, head, settings) => {
-                return Err(failures_of([
-                    made.err(),
-                    record.err(),
-                    head.err(),
-                    settings.err(),
-                ]));
-            }
-        };
+    let (watch, head, settings) = settle_all(
+        tokio::join!(watch_read, head_read, settings_read),
+        KEEPING_THE_WORKTREE,
+    )?;
+    // Recheck the registration in the pending write after the reads above. The
+    // checkout check and stop share one owning process, even across a guest reconnect.
+    row_writes
+        .record_pending()
+        .await
+        .map_err(KeepStepError::Row)
+        .map_err(SettleFailures::One)?;
+    *is_pending_written = true;
+    let (record_folder, original) = aside
+        .source
+        .recheck(tree_folder)
+        .await
+        .map_err(SettleFailures::One)?;
+    if let Some(watch) = watch {
+        watch
+            .stop(tree_folder, &record_folder)
+            .await
+            .map_err(KeepStepError::FileWatch)
+            .map_err(SettleFailures::One)?;
+    }
     let common_folder = common_folder_of_record(&record_folder)
         .expect("a linked tree's record sits two folders below its common folder")
         .to_path_buf();
@@ -676,7 +690,7 @@ async fn keep_saved_state(
         .claim(kept_folder, *removed_worktree_id)
         .await
         .map_err(KeepStepError::KeptFolder)
-        .map_err(|error| failures_of([Some(error)]))?;
+        .map_err(SettleFailures::One)?;
     *claimed = Some((identity, common_folder.clone()));
 
     let kept_record = kept_folder.join(KEPT_RECORD_ENTRY);
@@ -798,16 +812,6 @@ async fn keep_saved_state(
         },
         common_folder,
     })
-}
-
-// The failures of a stage whose steps have all settled, at least one of them failed.
-fn failures_of<const STEPS: usize>(
-    failures: [Option<KeepStepError>; STEPS],
-) -> SettleFailures<KeepStepError> {
-    let outcomes: Vec<Result<(), KeepStepError>> =
-        failures.into_iter().flatten().map(Err).collect();
-    settle_all(outcomes, KEEPING_THE_WORKTREE)
-        .expect_err("a stage answers its failures only when a step failed")
 }
 
 // Copies each entry of git's record of the tree into `kept_record`, but those it leaves out, cloned

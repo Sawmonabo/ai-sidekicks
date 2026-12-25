@@ -83,12 +83,17 @@ const FILE_WATCH_INCOMPATIBLE_LINES: [(&str, &str); 3] = [
     ),
 ];
 
+// A pending discard owns its live or retired row through repair. A failed repair
+// must leave even an empty checkout slot for the next pass to resolve.
+const NO_PENDING_DISCARD: &str = "wt.id NOT IN (
+         SELECT original_worktree_id FROM removed_worktrees WHERE removed_at IS NULL)";
+
 // Live worktrees on a mount no longer `attached`.
 static SELECT_SWEEPABLE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {WORKTREE_ROW_COLUMNS}
   FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
- WHERE mount.state <> '{}' AND {}
+ WHERE mount.state <> '{}' AND {} AND {NO_PENDING_DISCARD}
  ORDER BY wt.created_at ASC, wt.id ASC",
         <&'static str>::from(RepoMountState::Attached),
         live_worktree_state_predicate("wt")
@@ -104,6 +109,7 @@ static SELECT_UNCLEANED_RETIRED_SQL: LazyLock<String> = LazyLock::new(|| {
        wt.cleanup_started_at, mount.state = '{attached}'
   FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
  WHERE wt.state = '{retired}' AND wt.cleaned_at IS NULL
+   AND {NO_PENDING_DISCARD}
    AND NOT EXISTS (
          SELECT 1 FROM worktrees AS live
           WHERE live.fs_root = wt.fs_root AND {live})
@@ -172,7 +178,7 @@ pub enum WorktreeCleanupError {
     #[error(transparent)]
     EndProcesses(#[from] FolderProcessesEndError),
     /// The tree's git file-watch daemon could not be stopped.
-    #[error("the tree's git file-watch daemon could not be stopped")]
+    #[error("{}", file_watch_stop_message(.0))]
     FileWatchStop(#[source] GitError),
     /// The tree's record or folder could not be removed.
     #[error("the tree's record or folder could not be removed")]
@@ -378,9 +384,19 @@ impl WorktreeService {
         holds.push(Box::new(deletion));
         let index_entries = match &record_folder {
             Some(record_folder) => {
-                stop_file_watch(&self.deps.git, place, folder)
+                if let Some(watch) = FileWatch::for_git(&self.deps.git, place)
                     .await
-                    .map_err(WorktreeCleanupError::FileWatchStop)?;
+                    .map_err(WorktreeCleanupError::FileWatchStop)?
+                {
+                    let current = read_linked_tree_record(&self.deps.git, place, folder).await?;
+                    if current.as_ref() != Some(record_folder) {
+                        return Ok(RetiredFolderOutcome::Deferred);
+                    }
+                    watch
+                        .stop(folder, record_folder)
+                        .await
+                        .map_err(WorktreeCleanupError::FileWatchStop)?;
+                }
                 count_index_entries(&self.deps.git, place, record_folder).await
             }
             None => 0,
@@ -467,37 +483,66 @@ impl WorktreeService {
     }
 }
 
-/// Stops git's built-in file-watch daemon for the tree in `folder` wherever the git program has
-/// one, whatever the repository sets today, since a daemon started under an earlier setting or by
-/// another tool outlives its folder; git answering that none runs is nothing to stop. A remote
-/// volume is let through, so a daemon git started there is reached. Fails with git's failure,
-/// a stop past its own time bound among them.
-pub(crate) async fn stop_file_watch(
-    git: &GitRunner,
-    place: Option<&Place>,
-    folder: &Path,
-) -> Result<(), GitError> {
-    if !git.has_built_in_file_watch(place).await? {
-        return Ok(());
+/// Includes Git's final fatal line on the disk where the stop ran, before a
+/// distribution sends its error to the desktop.
+pub(crate) fn file_watch_stop_message(source: &GitError) -> String {
+    let message = "the worktree's git file-watch daemon could not be stopped";
+    if let GitError::Exited { stderr, .. } = source
+        && let Some(line) = last_fatal_line(stderr)
+    {
+        return format!("{message}: {line}");
     }
-    let stop = GitCall::read(in_folder(
-        folder,
-        &[
-            "-c",
-            "fsmonitor.allowRemote=true",
-            "fsmonitor--daemon",
-            "stop",
-        ],
-    ))
-    .with_timeout(Some(FILE_WATCH_STOP_TIMEOUT));
-    match git.run(place, stop).await {
-        Ok(_) => Ok(()),
-        Err(GitError::Exited {
-            code: Some(FILE_WATCH_STOP_NOTHING_EXIT_CODE),
-            stderr,
-            ..
-        }) if is_nothing_to_stop(&stderr) => Ok(()),
-        Err(failure) => Err(failure),
+    message.to_owned()
+}
+
+/// A Git installation with built-in file watches. Resolve support before checking
+/// ownership so the first Git version probe cannot delay a verified stop.
+pub(crate) struct FileWatch<'a> {
+    git: &'a GitRunner,
+    place: Option<&'a Place>,
+}
+
+impl<'a> FileWatch<'a> {
+    /// Returns the watch capability or fails with Git's probe error.
+    pub(crate) async fn for_git(
+        git: &'a GitRunner,
+        place: Option<&'a Place>,
+    ) -> Result<Option<Self>, GitError> {
+        Ok(git
+            .has_built_in_file_watch(place)
+            .await?
+            .then_some(Self { git, place }))
+    }
+
+    /// Stops a watch even if the repository now disables it. Allows remote volumes and
+    /// accepts Git's answer that none runs. Fails with Git's error, including a timeout.
+    pub(crate) async fn stop(self, folder: &Path, record: &Path) -> Result<(), GitError> {
+        // A relative .git pointer can resolve to a different repository after a move.
+        let mut arguments = vec![
+            "--git-dir".into(),
+            record.as_os_str().to_owned(),
+            "--work-tree".into(),
+            folder.as_os_str().to_owned(),
+        ];
+        arguments.extend(in_folder(
+            folder,
+            &[
+                "-c",
+                "fsmonitor.allowRemote=true",
+                "fsmonitor--daemon",
+                "stop",
+            ],
+        ));
+        let stop = GitCall::read(arguments).with_timeout(Some(FILE_WATCH_STOP_TIMEOUT));
+        match self.git.run(self.place, stop).await {
+            Ok(_) => Ok(()),
+            Err(GitError::Exited {
+                code: Some(FILE_WATCH_STOP_NOTHING_EXIT_CODE),
+                stderr,
+                ..
+            }) if is_nothing_to_stop(&stderr) => Ok(()),
+            Err(failure) => Err(failure),
+        }
     }
 }
 

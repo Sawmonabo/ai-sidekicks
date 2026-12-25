@@ -154,8 +154,8 @@ pub(crate) fn standing_worktree_state_predicate(table: &str) -> String {
     format!("{table}.state IN ({standing})")
 }
 
-// A made tree on disk that a run or a move may use.
-fn is_standing(state: WorktreeState) -> bool {
+/// A made tree on disk that a run or a move may use.
+pub(crate) fn is_standing(state: WorktreeState) -> bool {
     match state {
         WorktreeState::Ready | WorktreeState::Dirty | WorktreeState::Merged => true,
         WorktreeState::Creating | WorktreeState::Retired | WorktreeState::Failed => false,

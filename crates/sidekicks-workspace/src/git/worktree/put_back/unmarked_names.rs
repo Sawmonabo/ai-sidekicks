@@ -449,22 +449,22 @@ pub(super) async fn undo_before_placement(
 }
 
 /// Removes only the names this kept row claimed before its mark, under the repository
-/// hold. A live tree, a put-back or a replaced name stays in place. Fails on a read or
-/// cleanup error so the next pass can retry.
+/// hold. A live tree, a put-back or a replaced name stays in place. Returns false when
+/// a temporary hold needs another pass. Fails on a read or cleanup error.
 pub(crate) async fn remove_unmarked_names(
     tools: StaleRecordTools<'_>,
     target: KeptRecord<'_>,
     _records_hold: &KeyHold<'static, PathBuf>,
-) -> Result<(), StaleRecordError> {
+) -> Result<bool, StaleRecordError> {
     let kept = target.kept;
     let Some(copy) = CopyIdentity::recover(kept, target.id)
         .await
         .map_err(at(kept))?
     else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(claims) = copy.names else {
-        return Ok(());
+        return Ok(true);
     };
     let checkout = if claims.target_number == 0 {
         target.original.to_path_buf()
@@ -476,10 +476,14 @@ pub(crate) async fn remove_unmarked_names(
         copy,
     };
     if tools.names_in_use.is_held(&checkout) {
-        return Ok(());
+        return Ok(false);
     }
     if tools.claims.is_live_tree_at(&checkout).await? {
-        return reservation.finish(None).await.map_err(at(kept));
+        return reservation
+            .finish(None)
+            .await
+            .map(|()| true)
+            .map_err(at(kept));
     }
     let record = if let Some(claim) = claims.record {
         let parent = target
@@ -492,10 +496,14 @@ pub(crate) async fn remove_unmarked_names(
         let base = sanitize_record_name(&name.to_string_lossy());
         let record = parent.join(numbered_record_name(&base, claim.number));
         if tools.names_in_use.is_held(&record) {
-            return Ok(());
+            return Ok(false);
         }
         if tools.claims.is_record_being_restored(&record, None).await? {
-            return reservation.finish(None).await.map_err(at(kept));
+            return reservation
+                .finish(None)
+                .await
+                .map(|()| true)
+                .map_err(at(kept));
         }
         Some(record)
     } else {
@@ -504,5 +512,6 @@ pub(crate) async fn remove_unmarked_names(
     reservation
         .finish(Some((&checkout, record.as_deref())))
         .await
+        .map(|()| true)
         .map_err(at(kept))
 }

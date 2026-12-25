@@ -10,6 +10,7 @@ use super::{
     HeldWorkSubject, RemovedWorktreeRow, RemovedWorktreeStore, RemovedWorktreeStoreError, at,
     common_folder_of_kept, copies, log_landed_late,
 };
+use crate::git::worktree::stale_record::RecordRetirement;
 use crate::git::worktree::tree_records::try_hold_records_in;
 
 impl RemovedWorktreeStore {
@@ -61,9 +62,9 @@ impl RemovedWorktreeStore {
 
     /// Removes a kept copy's old tree record when it is still the copy's own, under the copy's
     /// lock, so git never counts it a duplicate of a tree put back, then the names a put-back cut
-    /// short before its mark left; once a run per copy, a run that finds the repository's records
-    /// held looked at again next time. Fails as the removal does, the copy looked at again next
-    /// time.
+    /// short before its mark left. Remember only finished cleanups. A busy repository,
+    /// a claim, an interrupted cleanup or a failure gets another look on the next pass.
+    /// Fails as the removal does.
     pub(crate) async fn remove_stale_record_of(
         self: &Arc<Self>,
         removed_worktree_id: RemovedWorktreeId,
@@ -88,10 +89,16 @@ impl RemovedWorktreeStore {
                 else {
                     return Ok(());
                 };
-                store
+                let result = store
                     .remove_stale_record(&kept, &records_hold, true)
                     .await?;
-                lock(&store.stale_record_checked_ids).insert(removed_worktree_id);
+                if matches!(
+                    result,
+                    RecordRetirement::Removed | RecordRetirement::Settled
+                ) && kept.put_back_mark.is_none()
+                {
+                    lock(&store.stale_record_checked_ids).insert(removed_worktree_id);
+                }
                 Ok(())
             },
         )

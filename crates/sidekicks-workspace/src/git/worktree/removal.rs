@@ -38,35 +38,35 @@ use sidekicks_contracts::worktree::lifecycle::{
     WorktreeRetireResponse, WorktreeState,
 };
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::DOES_WATCH_OUTLIVE_TREE_MOVE;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::{HeldWorkEnd, KeyedLock};
+use sidekicks_std::settle_all::SettleFailures;
 
 use crate::folder::canonical_path::folder_key;
-use crate::git::branch_name_pattern::last_fatal_line;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::copies::{self, Row, Task, exchange};
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::kept_copy::folder_move::FolderMoveError;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
+use crate::git::worktree::kept_copy::original::WorktreeSource;
 use crate::git::worktree::kept_copy::{
-    KEPT_TREE_ENTRY, KeepFailure, KeptCopyTools, MoveAsideError, MovedAsideWorktree, WorktreeAside,
+    KeepFailure, KeepStepError, KeptCopyTools, MoveAsideError, MovedAsideWorktree, WorktreeAside,
     move_worktree_aside,
 };
 use crate::git::worktree::occupancy::MountOccupancyReader;
 use crate::git::worktree::reads::tree_name_of;
-use crate::git::worktree::removed_store::rows::{KeptWorktreeRecord, finish_statement};
+use crate::git::worktree::removed_store::rows::{KeptWorktreeRecord, finish_retirement_statement};
 use crate::git::worktree::removed_store::{
     RemovedWorktreeStore, RemovedWorktreeStoreError, kept_folder_for,
 };
 use crate::git::worktree::risks::{has_something_to_lose, read_removal_risks};
 use crate::git::worktree::rows::{AttachedMountRow, WorktreeRow};
-use crate::git::worktree::service::cleanup::{RetiredWorktreeKeeper, stop_file_watch};
+use crate::git::worktree::service::cleanup::{RetiredWorktreeKeeper, file_watch_stop_message};
 use crate::git::worktree::service::{
     RecordRetirementOptions, WorktreeService, WorktreeServiceError,
 };
-use crate::wsl::{distribution_place, join};
+use crate::wsl::distribution_place;
 
 mod repair;
 #[cfg(test)]
@@ -191,14 +191,8 @@ pub enum WorktreeRemovalError {
     #[error(transparent)]
     EndProcesses(#[from] FolderProcessesEndError),
     /// git's file-watch daemon for the tree could not be stopped; nothing moved.
-    #[error("{}", file_watch_stop_message(.line.as_deref()))]
-    FileWatchStop {
-        /// git's last `fatal:` line, when it wrote one.
-        line: Option<String>,
-        /// git's failure.
-        #[source]
-        source: GitError,
-    },
+    #[error("{}", file_watch_stop_message(.0))]
+    FileWatchStop(#[source] GitError),
     /// Whether a folder exists could not be read, or a leftover copy could not be removed.
     #[error("a worktree's folder could not be read or removed")]
     Folder(#[source] io::Error),
@@ -228,7 +222,7 @@ impl From<WorktreeRemovalError> for HandlerError {
         match error {
             WorktreeRemovalError::Refused(refusal) => Self::Refused(refusal.into()),
             fault @ (WorktreeRemovalError::EndProcesses(_)
-            | WorktreeRemovalError::FileWatchStop { .. }
+            | WorktreeRemovalError::FileWatchStop(_)
             | WorktreeRemovalError::Folder(_)
             | WorktreeRemovalError::Sweep(_)
             | WorktreeRemovalError::RecordRemoval { .. }
@@ -269,14 +263,6 @@ impl From<RemovedWorktreeStoreError> for WorktreeRemovalError {
     }
 }
 
-fn file_watch_stop_message(line: Option<&str>) -> String {
-    let message = "the worktree's git file-watch daemon could not be stopped";
-    match line {
-        Some(line) => format!("{message}: {line}"),
-        None => message.to_owned(),
-    }
-}
-
 fn record_removal_message(sweep: Option<&(dyn Error + Send + Sync + 'static)>) -> String {
     let message = "git's record of the moved worktree could not be removed";
     match sweep {
@@ -286,22 +272,6 @@ fn record_removal_message(sweep: Option<&(dyn Error + Send + Sync + 'static)>) -
         ),
         None => message.to_owned(),
     }
-}
-
-// The stop's failure, carrying git's line.
-fn file_watch_stop_failed(source: GitError) -> WorktreeRemovalError {
-    let line = match &source {
-        GitError::Exited { stderr, .. } => last_fatal_line(stderr).map(str::to_owned),
-        GitError::NotFound
-        | GitError::Start(_)
-        | GitError::TimedOut { .. }
-        | GitError::OutputTooLarge { .. }
-        | GitError::Read(_)
-        | GitError::PathText(_)
-        | GitError::UnreadableVersion
-        | GitError::NotStartable => None,
-    };
-    WorktreeRemovalError::FileWatchStop { line, source }
 }
 
 /// Answers `worktree.retire`, keeps aside a retired tree the sweep must not delete, and puts right
@@ -399,7 +369,7 @@ impl RemovalShared {
         let (row, place) = worktrees
             .require_worktree_at_place(&request.worktree_id)
             .await?;
-        self.finish_interrupted_discards_in(place.as_ref(), &row.fs_root)
+        self.finish_interrupted_discards_in(place.as_ref(), &row)
             .await?;
         // Read again: the repair may have retired it.
         let (row, place) = worktrees
@@ -441,6 +411,16 @@ impl RemovalShared {
                 .into());
             }
         }
+        let source = if request.discard && has_folder {
+            Some(
+                self.deps
+                    .removed_worktrees
+                    .capture_source(&row, place.as_ref())
+                    .await?,
+            )
+        } else {
+            None
+        };
         // Held until this task ends, past the move or the sweep.
         let _process_holds = if has_folder {
             let key = folder_key(&self.deps.git, place.as_ref(), &folder)
@@ -450,18 +430,20 @@ impl RemovalShared {
         } else {
             Vec::new()
         };
-        if !request.discard || !has_folder {
+        let Some(source) = source else {
             self.record_plain_retirement(&row).await?;
             self.sweep(&row)
                 .await
                 .map_err(WorktreeRemovalError::Sweep)?;
             return Ok(retired(row.id, None));
-        }
+        };
 
         let mount = worktrees.require_attached_mount(&row.repo_mount_id).await?;
-        stop_file_watch(&self.deps.git, mount.place.as_ref(), &folder)
-            .await
-            .map_err(file_watch_stop_failed)?;
+        if mount.place != place {
+            return Err(WorktreeRemovalError::Folder(io::Error::other(
+                "the worktree moved",
+            )));
+        }
         let removed_worktree_id = new_removed_worktree_id();
         let record_removal = {
             let _kept_copy = self
@@ -470,7 +452,8 @@ impl RemovalShared {
                 .kept_copy_lock()
                 .acquire(removed_worktree_id)
                 .await;
-            self.discard_held(&row, &mount, removed_worktree_id).await?
+            self.discard_held(&row, &mount, removed_worktree_id, &source)
+                .await?
         };
         self.sweep_after_record(&row, record_removal).await?;
         Ok(retired(
@@ -491,24 +474,18 @@ impl RemovalShared {
         row: &WorktreeRow,
     ) -> Result<(), WorktreeRemovalError> {
         let worktrees = &self.deps.worktrees;
-        let folder = PathBuf::from(row.fs_root.as_str());
         let mount = worktrees.require_attached_mount(&row.repo_mount_id).await?;
         if self
-            .finish_interrupted_discards_in(mount.place.as_ref(), &row.fs_root)
+            .finish_interrupted_discards_in(mount.place.as_ref(), row)
             .await?
         {
-            // A folder left beside the listed copy is no longer the sweep's to copy or delete.
-            if copies::exists(&self.deps.git, mount.place.as_ref(), &folder)
-                .await
-                .map_err(WorktreeRemovalError::Folder)?
-            {
-                worktrees.stamp_cleaned(&row.id).await?;
-            }
             return Ok(());
         }
-        stop_file_watch(&self.deps.git, mount.place.as_ref(), &folder)
-            .await
-            .map_err(file_watch_stop_failed)?;
+        let source = self
+            .deps
+            .removed_worktrees
+            .capture_source(row, mount.place.as_ref())
+            .await?;
         let removed_worktree_id = new_removed_worktree_id();
         let _kept_copy = self
             .deps
@@ -516,7 +493,8 @@ impl RemovalShared {
             .kept_copy_lock()
             .acquire(removed_worktree_id)
             .await;
-        self.keep_aside_held(row, &mount, removed_worktree_id).await
+        self.keep_aside_held(row, &mount, removed_worktree_id, &source)
+            .await
     }
 
     // A discard's work under the kept copy's lock: the move, the retirement with the finished
@@ -527,16 +505,21 @@ impl RemovalShared {
         row: &WorktreeRow,
         mount: &AttachedMountRow,
         removed_worktree_id: RemovedWorktreeId,
+        source: &WorktreeSource,
     ) -> Result<Option<RemovedWorktreeStoreError>, WorktreeRemovalError> {
         let kept_folder = kept_folder_for(row, mount.place.as_ref(), &removed_worktree_id);
         let moved = self
-            .move_aside(row, mount, removed_worktree_id, &kept_folder)
+            .move_aside(row, mount, removed_worktree_id, &kept_folder, source)
             .await?;
         let recorded = self.deps.worktrees.record_retirement(
             row,
             RecordRetirementOptions {
                 removed_worktree_id: Some(removed_worktree_id),
-                transactional_prelude: vec![finish_statement(&removed_worktree_id)],
+                transactional_prelude: vec![finish_retirement_statement(
+                    &removed_worktree_id,
+                    &source.registered,
+                    mount.place.as_ref(),
+                )],
                 ..RecordRetirementOptions::default()
             },
         );
@@ -545,17 +528,6 @@ impl RemovalShared {
         self.deps
             .removed_worktrees
             .measure_later(removed_worktree_id, kept_folder.clone());
-        // The move has landed, so a daemon left watching the kept tree is logged, not refused.
-        if let Err(failure) = self
-            .stop_file_watch_after_move(mount.place.as_ref(), &kept_folder)
-            .await
-        {
-            tracing::warn!(
-                removed_worktree_id = %removed_worktree_id,
-                error = &failure as &(dyn Error + 'static),
-                "git's file-watch daemon could not be stopped at a discarded worktree's kept copy"
-            );
-        }
         Ok(self
             .deps
             .removed_worktrees
@@ -571,40 +543,24 @@ impl RemovalShared {
         row: &WorktreeRow,
         mount: &AttachedMountRow,
         removed_worktree_id: RemovedWorktreeId,
+        source: &WorktreeSource,
     ) -> Result<(), WorktreeRemovalError> {
         let worktrees = &self.deps.worktrees;
         let kept_folder = kept_folder_for(row, mount.place.as_ref(), &removed_worktree_id);
-        let moved = match self
-            .move_aside(row, mount, removed_worktree_id, &kept_folder)
-            .await
-        {
-            Ok(moved) => moved,
-            Err(failure) => {
-                if matches!(
-                    failure,
-                    WorktreeRemovalError::Refused(WorktreeRefusal::RetireIncomplete { .. })
-                ) {
-                    worktrees.stamp_cleaned(&row.id).await?;
-                }
-                return Err(failure);
-            }
-        };
-        let recorded = worktrees.record_kept_aside(&row.id, finish_statement(&removed_worktree_id));
+        let moved = self
+            .move_aside(row, mount, removed_worktree_id, &kept_folder, source)
+            .await?;
+        let finish = finish_retirement_statement(
+            &removed_worktree_id,
+            &source.registered,
+            mount.place.as_ref(),
+        );
+        let recorded = worktrees.record_kept_aside(&row.id, finish);
         self.record_or_undo(&moved, mount.place.as_ref(), removed_worktree_id, recorded)
             .await?;
         self.deps
             .removed_worktrees
             .measure_later(removed_worktree_id, kept_folder.clone());
-        if let Err(failure) = self
-            .stop_file_watch_after_move(mount.place.as_ref(), &kept_folder)
-            .await
-        {
-            tracing::warn!(
-                removed_worktree_id = %removed_worktree_id,
-                error = &failure as &(dyn Error + 'static),
-                "git's file-watch daemon could not be stopped at a kept-aside worktree's copy"
-            );
-        }
         self.deps
             .removed_worktrees
             .remove_record_after_move(removed_worktree_id)
@@ -625,6 +581,7 @@ impl RemovalShared {
         mount: &AttachedMountRow,
         removed_worktree_id: RemovedWorktreeId,
         kept_folder: &Path,
+        source: &WorktreeSource,
     ) -> Result<MovedAsideWorktree, WorktreeRemovalError> {
         let store = &self.deps.removed_worktrees;
         let tree_folder = PathBuf::from(row.fs_root.as_str());
@@ -640,9 +597,12 @@ impl RemovalShared {
         let row_writes = store.pending_kept_copy(KeptWorktreeRecord {
             removed_worktree_id,
             worktree: row.clone(),
+            registered: source.registered.clone(),
+            place: mount.place.clone(),
             kept_folder: kept_folder.to_path_buf(),
         });
         let aside = WorktreeAside {
+            source,
             tree_folder: &tree_folder,
             kept_folder,
             removed_worktree_id: &removed_worktree_id,
@@ -663,20 +623,37 @@ impl RemovalShared {
             Err(MoveAsideError::Distribution(error)) => {
                 Err(WorktreeRemovalError::Failed(Box::new(error)))
             }
-            Err(MoveAsideError::Incomplete(source)) => {
-                store.finish(&removed_worktree_id).await?;
+            Err(MoveAsideError::Incomplete(failure)) => {
+                if row.state == WorktreeState::Retired {
+                    let finish = finish_retirement_statement(
+                        &removed_worktree_id,
+                        &source.registered,
+                        mount.place.as_ref(),
+                    );
+                    self.deps
+                        .worktrees
+                        .record_kept_aside(&row.id, finish)
+                        .await?;
+                } else {
+                    store.finish(&removed_worktree_id).await?;
+                }
                 store.measure_later(removed_worktree_id, kept_folder.to_path_buf());
                 Err(WorktreeRefusal::RetireIncomplete {
                     details: WorktreeRetireIncompleteDetails {
                         worktree_id: row.id,
                         removed_worktree_id,
                     },
-                    source: Box::new(source),
+                    source: Box::new(failure),
                 }
                 .into())
             }
             Err(MoveAsideError::Failed(failure)) if failure.cleanup_failures().is_empty() => {
                 match (*failure).into_parts() {
+                    (
+                        KeepFailure::Steps(SettleFailures::One(KeepStepError::FileWatch(error))),
+                        _,
+                        _,
+                    ) => Err(WorktreeRemovalError::FileWatchStop(error)),
                     (KeepFailure::Move(FolderMoveError::Held(source)), _, _) => {
                         Err(WorktreeRefusal::RetireFolderHeld {
                             worktree_id: row.id,
@@ -730,25 +707,6 @@ impl RemovalShared {
                 CleanupFailures::new(record_failure, vec![undo_failure], "keeping the worktree"),
             ))),
         }
-    }
-
-    // Stops git's file-watch daemon at the kept tree once the tree has moved, where the system's
-    // watch outlives a moved tree; the kept tree's `.git` still names the record, so git finds the
-    // daemon there. Fails with git's failure.
-    async fn stop_file_watch_after_move(
-        &self,
-        place: Option<&Place>,
-        kept_folder: &Path,
-    ) -> Result<(), GitError> {
-        if distribution_place(place).is_some() || !DOES_WATCH_OUTLIVE_TREE_MOVE {
-            return Ok(());
-        }
-        stop_file_watch(
-            &self.deps.git,
-            place,
-            &join(place, kept_folder, KEPT_TREE_ENTRY),
-        )
-        .await
     }
 
     // Records a plain retirement; one another call recorded first is this call's too.

@@ -85,6 +85,11 @@ async fn a_tree_on_a_branch_is_kept_at_the_commit_its_branch_names_as_the_record
         total_bytes: SafeInt::ZERO,
     };
 
+    let source = fixture
+        .store
+        .capture_source(&tree, None)
+        .await
+        .expect("the tree's record");
     let kept = keep_saved_state(
         KeptCopyTools {
             git: &git,
@@ -92,6 +97,7 @@ async fn a_tree_on_a_branch_is_kept_at_the_commit_its_branch_names_as_the_record
             folder_moves: fixture.store.folder_move_tools(),
         },
         WorktreeAside {
+            source: &source,
             tree_folder: &tree_folder,
             kept_folder: &kept_folder,
             removed_worktree_id: &removed_worktree_id,

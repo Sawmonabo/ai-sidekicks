@@ -21,37 +21,105 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::{RemovedWorktreeId, WorktreeId, WorktreeState};
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
 use sidekicks_store::database::stored_column::{
     optional_text_column, place_column, safe_int_column, text_column,
 };
 
 use crate::git::worktree::kept_copy::KeptWorktreeState;
+use crate::git::worktree::kept_copy::original::RegisteredWorktree;
 use crate::git::worktree::put_back::{PutBackBranch, PutBackMark};
-use crate::git::worktree::rows::{WorktreeRow, live_worktree_state_predicate};
+use crate::git::worktree::rows::{
+    WorktreeRow, is_standing, live_worktree_state_predicate, standing_worktree_state_predicate,
+};
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
 
-// Written before anything it lists is made, so it names no `removed_at` until the retirement sets
-// it, and no `head_commit` until the copy's state is read.
-const INSERT_PENDING_SQL: &str = "INSERT INTO removed_worktrees (
+// Sharing a folder name cannot authorize a discard. Check the attachment and
+// registration in each write, including after a long move or an interruption.
+static STANDING: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "CASE WHEN {} THEN 1 WHEN tree.state = '{}' THEN 0 END",
+        standing_worktree_state_predicate("tree"),
+        <&'static str>::from(WorktreeState::Retired),
+    )
+});
+
+// Readiness may change during a keep. Creating and failed trees never match.
+fn standing_value(state: WorktreeState) -> Value {
+    if is_standing(state) || state == WorktreeState::Retired {
+        Value::Integer(i64::from(is_standing(state)))
+    } else {
+        Value::Null
+    }
+}
+
+static REGISTRATION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "tree.git_worktree_id = @git_id
+         AND {} = @standing
+         AND json_extract(mount.metadata, @common_path) = @common
+         AND mount.place IS @place AND mount.state = @attached",
+        STANDING.as_str()
+    )
+});
+
+static SELECT_REGISTRATION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT json_extract(mount.metadata, ?1), tree.git_worktree_id
+           FROM worktrees AS tree JOIN repo_mounts AS mount ON mount.id = tree.repo_mount_id
+          WHERE tree.id = ?2 AND tree.repo_mount_id = ?3
+            AND tree.fs_root = ?4 AND mount.place IS ?5 AND mount.state = ?6
+            AND tree.cleaned_at IS NULL AND {} = ?7",
+        STANDING.as_str()
+    )
+});
+
+// Written before anything it lists is made. No removal time or saved state yet.
+static INSERT_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO removed_worktrees (
     id, mount_id, project_id, created_by_session_id, worktree_name, original_path, kept_path,
     branch, base_ref, original_worktree_id
   )
-  SELECT @id, repo_mounts.id, repo_mounts.project_id, @created_by_session_id, @worktree_name,
+  SELECT @id, mount.id, mount.project_id, @created_by_session_id, @worktree_name,
          @original_path, @kept_path, @branch, @base_ref, @original_worktree_id
-    FROM repo_mounts
-   WHERE repo_mounts.id = @mount_id";
+    FROM repo_mounts AS mount JOIN worktrees AS tree ON tree.repo_mount_id = mount.id
+   WHERE mount.id = @mount_id AND tree.id = @original_worktree_id
+     AND tree.fs_root = @original_path AND tree.cleaned_at IS NULL AND {}",
+        REGISTRATION.as_str()
+    )
+});
 
-// What the kept copy records, filled in before the tree moves; a detached HEAD keeps the tree's
-// own branch for the list.
-const RECORD_KEPT_STATE_SQL: &str = "UPDATE removed_worktrees SET head_commit = @head_commit,
+static REGISTERED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "EXISTS (
+      SELECT 1 FROM worktrees AS tree JOIN repo_mounts AS mount ON mount.id = tree.repo_mount_id
+       WHERE tree.id = removed_worktrees.original_worktree_id
+         AND tree.repo_mount_id = removed_worktrees.mount_id
+         AND tree.fs_root = removed_worktrees.original_path
+         AND {}
+    )",
+        REGISTRATION.as_str()
+    )
+});
+
+// A detached HEAD keeps the tree's own branch for the list.
+static RECORD_KEPT_STATE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE removed_worktrees SET head_commit = @head_commit,
          branch = coalesce(@branch, branch), is_on_branch = @branch IS NOT NULL,
          record_folder = @record_folder
-  WHERE id = @id AND removed_at IS NULL";
+  WHERE id = @id AND removed_at IS NULL AND {}",
+        REGISTERED.as_str()
+    )
+});
 
 const FINISH_SQL: &str = "UPDATE removed_worktrees SET removed_at = @removed_at
   WHERE id = @id AND removed_at IS NULL";
+
+static FINISH_RETIREMENT_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("{FINISH_SQL} AND {}", REGISTERED.as_str()));
 
 // Links the kept copy to the tree put back, in the put-back's own write, and clears the put-back's
 // mark. A rebuild moves the link from the unreadable tree it read, compared and swapped here.
@@ -187,6 +255,10 @@ pub(crate) struct KeptWorktreeRecord {
     pub(crate) removed_worktree_id: RemovedWorktreeId,
     /// The tree being discarded, as its row stands.
     pub(crate) worktree: WorktreeRow,
+    /// The registration the original checkout was verified against.
+    pub(crate) registered: RegisteredWorktree,
+    /// Where the original worktree lives.
+    pub(crate) place: Option<Place>,
     /// Where its kept copy goes.
     pub(crate) kept_folder: PathBuf,
 }
@@ -255,51 +327,108 @@ pub(crate) fn insert_pending_statement(record: &KeptWorktreeRecord) -> WriteStat
         .expect("a tree's folder ends in its name")
         .to_string_lossy();
     statement(
-        INSERT_PENDING_SQL,
-        vec![
-            id_binding(&record.removed_worktree_id),
-            text_binding("@mount_id", record.worktree.repo_mount_id.text().as_str()),
-            text_binding(
-                "@created_by_session_id",
-                record.worktree.created_by_session_id.text().as_str(),
-            ),
-            text_binding("@original_worktree_id", record.worktree.id.text().as_str()),
-            text_binding("@worktree_name", &worktree_name),
-            text_binding("@original_path", fs_root),
-            text_binding("@kept_path", &record.kept_folder.to_string_lossy()),
-            text_binding("@branch", record.worktree.branch_name.as_str()),
-            text_binding("@base_ref", record.worktree.base_ref.as_str()),
-        ],
+        &INSERT_PENDING_SQL,
+        capture_bindings(
+            record,
+            [
+                id_binding(&record.removed_worktree_id),
+                text_binding("@mount_id", record.worktree.repo_mount_id.text().as_str()),
+                text_binding(
+                    "@created_by_session_id",
+                    record.worktree.created_by_session_id.text().as_str(),
+                ),
+                text_binding("@original_worktree_id", record.worktree.id.text().as_str()),
+                text_binding("@worktree_name", &worktree_name),
+                text_binding("@original_path", fs_root),
+                text_binding("@kept_path", &record.kept_folder.to_string_lossy()),
+                text_binding("@branch", record.worktree.branch_name.as_str()),
+                text_binding("@base_ref", record.worktree.base_ref.as_str()),
+            ],
+        ),
         Some(1),
     )
 }
 
 /// The statement filling in what the kept copy records, before the tree moves.
 pub(crate) fn record_kept_state_statement(
-    removed_worktree_id: &RemovedWorktreeId,
+    record: &KeptWorktreeRecord,
     state: &KeptWorktreeState,
 ) -> WriteStatement {
     statement(
-        RECORD_KEPT_STATE_SQL,
-        vec![
-            id_binding(removed_worktree_id),
-            text_binding("@head_commit", state.head_commit.as_str()),
-            nullable_text_binding("@branch", state.branch.as_deref()),
-            text_binding("@record_folder", &state.record_folder.to_string_lossy()),
-        ],
+        &RECORD_KEPT_STATE_SQL,
+        capture_bindings(
+            record,
+            [
+                id_binding(&record.removed_worktree_id),
+                text_binding("@head_commit", state.head_commit.as_str()),
+                nullable_text_binding("@branch", state.branch.as_deref()),
+                text_binding("@record_folder", &state.record_folder.to_string_lossy()),
+            ],
+        ),
         Some(1),
     )
 }
 
-/// The statement setting the kept copy's `removed_at` to now, which the tree's retirement writes
-/// in its own write.
+fn capture_bindings(
+    record: &KeptWorktreeRecord,
+    bindings: impl IntoIterator<Item = (Cow<'static, str>, Value)>,
+) -> Vec<(Cow<'static, str>, Value)> {
+    registered_bindings(
+        &record.registered,
+        record.place.as_ref(),
+        record.worktree.state,
+        bindings,
+    )
+}
+
+fn registered_bindings(
+    registered: &RegisteredWorktree,
+    place: Option<&Place>,
+    state: WorktreeState,
+    bindings: impl IntoIterator<Item = (Cow<'static, str>, Value)>,
+) -> Vec<(Cow<'static, str>, Value)> {
+    let mut values = vec![
+        text_binding("@git_id", &registered.git_id),
+        (Cow::Borrowed("@standing"), standing_value(state)),
+        text_binding("@common_path", COMMON_DIR_METADATA_PATH),
+        text_binding("@common", &registered.common.to_string_lossy()),
+        (Cow::Borrowed("@place"), place_value(place)),
+        text_binding("@attached", <&'static str>::from(RepoMountState::Attached)),
+    ];
+    values.extend(bindings);
+    values
+}
+
+/// Lists the copy only if the row being retired or marked clean still owns the record.
+pub(crate) fn finish_retirement_statement(
+    id: &RemovedWorktreeId,
+    registered: &RegisteredWorktree,
+    place: Option<&Place>,
+) -> WriteStatement {
+    statement(
+        &FINISH_RETIREMENT_SQL,
+        registered_bindings(
+            registered,
+            place,
+            WorktreeState::Retired,
+            finish_bindings(id),
+        ),
+        Some(1),
+    )
+}
+
+fn finish_bindings(id: &RemovedWorktreeId) -> [(Cow<'static, str>, Value); 2] {
+    [
+        id_binding(id),
+        text_binding("@removed_at", WireInstant::now().as_str()),
+    ]
+}
+
+/// Lists the copy alone, without changing any worktree row.
 pub(crate) fn finish_statement(removed_worktree_id: &RemovedWorktreeId) -> WriteStatement {
     statement(
         FINISH_SQL,
-        vec![
-            id_binding(removed_worktree_id),
-            text_binding("@removed_at", WireInstant::now().as_str()),
-        ],
+        finish_bindings(removed_worktree_id).into(),
         Some(1),
     )
 }
@@ -468,6 +597,34 @@ pub(crate) fn query_ids(
         .collect()
 }
 
+/// The repository and record name of this tree, live or retired. Fails if the original
+/// row has moved, lost its registration or changed its mount or place.
+pub(crate) fn query_registration(
+    connection: &Connection,
+    tree: &WorktreeRow,
+    place: Option<&Place>,
+) -> rusqlite::Result<RegisteredWorktree> {
+    connection
+        .prepare_cached(&SELECT_REGISTRATION_SQL)?
+        .query_row(
+            params![
+                COMMON_DIR_METADATA_PATH,
+                tree.id.text().as_str(),
+                tree.repo_mount_id.text().as_str(),
+                tree.fs_root.as_str(),
+                place_value(place),
+                <&'static str>::from(RepoMountState::Attached),
+                standing_value(tree.state),
+            ],
+            |row| {
+                Ok(RegisteredWorktree {
+                    common: PathBuf::from(row.get::<_, String>(0)?),
+                    git_id: row.get(1)?,
+                })
+            },
+        )
+}
+
 /// The project's attached mount, `None` when it has none. Fails as [`query_listed`].
 pub(crate) fn query_project_mount(
     connection: &Connection,
@@ -528,10 +685,7 @@ pub(crate) fn query_is_uncleaned_retired_at(
 ) -> rusqlite::Result<bool> {
     connection
         .prepare_cached(&SELECT_UNCLEANED_RETIRED_AT_FOLDER_SQL)?
-        .exists(params![
-            sidekicks_store::database::statement::place_value(place),
-            folder
-        ])
+        .exists(params![place_value(place), folder])
 }
 
 fn removed_worktree_of(row: &Row<'_>) -> rusqlite::Result<RemovedWorktreeRow> {

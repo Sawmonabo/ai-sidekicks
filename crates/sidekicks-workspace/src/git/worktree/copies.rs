@@ -17,7 +17,9 @@ use sidekicks_std::file::remove_tree_awaited;
 use super::claims::KeptCopyClaims;
 use super::copy_progress::WorktreeCopiesUnderWay;
 use super::kept_copy::folder_move::{FolderMoveError, FolderMoveTools, list_leftover_copies};
-use super::kept_copy::original::{DiscardLocation, recover_discard};
+use super::kept_copy::original::{
+    DiscardLocation, RegisteredWorktree, WorktreeSource, recover_discard,
+};
 use super::kept_copy::{
     KeepFailure, KeptCopyTools, KeptDeletion, MoveAsideError, MovedAsideWorktree, WorktreeAside,
     delete_kept_copy, measure_kept_copy, move_worktree_aside,
@@ -35,6 +37,7 @@ use super::removed_store::{
 use super::staged_changes::StagedChangesWorktree;
 use super::stale_record::{KeptRecord, StaleRecordTools, remove_stale_record_and_refs};
 use super::tree_records::{hold_records, read_index_entry_count};
+use super::unfinished_discards::UnfinishedKeptWorktree;
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
 
@@ -56,9 +59,22 @@ pub(crate) enum Task {
     CloseStaged(PathBuf, PathBuf),
     Leftovers,
     RemoveLeftover(PathBuf),
-    Keep(PathBuf, PathBuf, RemovedWorktreeId, WorktreeCopy),
+    Identify(PathBuf, RegisteredWorktree),
+    Keep(
+        PathBuf,
+        PathBuf,
+        RemovedWorktreeId,
+        WorktreeCopy,
+        Box<WorktreeSource>,
+    ),
     UndoKeep(Box<MovedAsideWorktree>),
-    RecoverDiscard(PathBuf, PathBuf, RemovedWorktreeId, Option<PathBuf>),
+    RecoverDiscard(
+        PathBuf,
+        PathBuf,
+        RemovedWorktreeId,
+        Option<PathBuf>,
+        Option<RegisteredWorktree>,
+    ),
     Restore(Box<(RemovedWorktreeRow, KeptCopyMount)>),
     UndoRestore(PutBackMark, WorktreeCopy),
     RemoveStale {
@@ -89,6 +105,7 @@ pub(crate) async fn keep(
         aside.kept_folder.into(),
         *aside.removed_worktree_id,
         aside.copy.clone(),
+        Box::new(aside.source.clone()),
     );
     match exchange(store, place, task, Row::Keeping(pending))
         .await
@@ -125,20 +142,29 @@ pub(crate) async fn exists(
 /// complete copy and the live tree. Fails on invalid names, a new claim or a failed read.
 pub(crate) async fn recover(
     git: &GitRunner,
-    place: Option<&Place>,
     root: &Path,
-    tree: &Path,
-    kept: &Path,
-    id: RemovedWorktreeId,
-    record: Option<&Path>,
+    unfinished: &UnfinishedKeptWorktree,
 ) -> io::Result<DiscardLocation> {
-    if let Some(place) = distribution_place(place) {
-        let record = record.map(Path::to_path_buf);
-        let task = Task::RecoverDiscard(tree.into(), kept.into(), id, record);
+    let tree = Path::new(unfinished.original_path.as_str());
+    let kept = Path::new(unfinished.kept_folder.as_str());
+    let id = unfinished.removed_worktree_id;
+    let record = unfinished
+        .record_folder
+        .as_ref()
+        .map(|path| Path::new(path.as_str()));
+    let registered = unfinished.registered.as_ref();
+    if let Some(place) = distribution_place(unfinished.place.as_ref()) {
+        let task = Task::RecoverDiscard(
+            tree.into(),
+            kept.into(),
+            id,
+            record.map(Path::to_path_buf),
+            registered.cloned(),
+        );
         return request(git, place, task).await;
     }
     check_discard(root, tree, kept, id)?;
-    recover_discard(tree, kept, id, record).await
+    recover_discard(tree, kept, id, record, registered).await
 }
 
 /// Performs one worktree operation that requires no database callbacks.
@@ -274,12 +300,20 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             }
             stream.reply(&()).await
         }
-        Task::Keep(tree, kept, id, copy) => {
+        Task::Identify(tree, registered) => {
+            check_tree(&root, &tree)?;
+            let source = WorktreeSource::identify(git, None, &tree, registered)
+                .await
+                .map_err(io::Error::other)?;
+            stream.reply(&source).await
+        }
+        Task::Keep(tree, kept, id, copy, source) => {
             check_discard(&root, &tree, &kept, id)?;
             let git = git.clone();
             records::serve(stream, async move |desktop, copies| {
                 records::hold_discard(id, async move {
                     let aside = WorktreeAside {
+                        source: &source,
                         tree_folder: &tree,
                         kept_folder: &kept,
                         removed_worktree_id: &id,
@@ -327,13 +361,13 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             })
             .await
         }
-        Task::RecoverDiscard(tree, kept, id, record) => {
+        Task::RecoverDiscard(tree, kept, id, record, registered) => {
             check_discard(&root, &tree, &kept, id)?;
             if let Some(path) = &record {
                 require_absolute(path)?;
             }
             let positions = records::hold_discard(id, async move {
-                recover_discard(&tree, &kept, id, record.as_deref()).await
+                recover_discard(&tree, &kept, id, record.as_deref(), registered.as_ref()).await
             })
             .await?;
             stream.reply(&positions).await
@@ -436,7 +470,6 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                     };
                     remove_stale_record_and_refs(tools, &git, None, target, &hold, clear_names)
                         .await
-                        .map(drop)
                         .map_err(io::Error::other)
                 })
                 .await

@@ -20,7 +20,7 @@ use crate::git::worktree::kept_copy::pins::{KeptPin, pick_pins, pin_ref_names};
 use crate::git::worktree::kept_copy::saved_state::{SavedStateError, read_rebase_folder};
 use crate::git::worktree::reads::{BRANCH_REF_PREFIX, UpstreamDistanceRead, read_ref_heads};
 use crate::git::worktree::stale_record::{
-    KeptRecord, StaleRecordError, at, remove_stale_record_and_refs,
+    KeptRecord, RecordRetirement, StaleRecordError, at, remove_stale_record_and_refs,
 };
 use crate::git::worktree::tree_records::hold_records;
 
@@ -112,7 +112,7 @@ pub(crate) async fn choose_put_back_branch(
     }
     let ref_name_refs: Vec<&str> = ref_names.iter().map(String::as_str).collect();
     let kept_record = kept.kept_folder.join(KEPT_RECORD_ENTRY);
-    let (refs, rebase_folder, is_stale_record_removed) = settle_all(
+    let (refs, rebase_folder, retirement) = settle_all(
         tokio::join!(
             async {
                 read_ref_heads(
@@ -149,6 +149,7 @@ pub(crate) async fn choose_put_back_branch(
                     true,
                 )
                 .await
+                .and_then(RecordRetirement::require_settled)
                 .map_err(BranchChoiceStepError::StaleRecord)
             },
         ),
@@ -181,7 +182,7 @@ pub(crate) async fn choose_put_back_branch(
     let holder = own_head.and_then(|head| head.checked_out_at.as_deref());
     // The removed record named the tree's old folder, so a branch only it held is free.
     let is_held_by_removed_record = match holder {
-        Some(holder) if is_stale_record_removed => {
+        Some(holder) if retirement == RecordRetirement::Removed => {
             canonical_folder_path(holder)
                 .await
                 .map_err(BranchChoiceError::Resolve)?

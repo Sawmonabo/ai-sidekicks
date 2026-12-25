@@ -9,18 +9,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_std::file::remove_tree_awaited;
 use tokio_util::sync::CancellationToken;
 
-use super::{RemovalShared, WorktreeRemoval, WorktreeRemovalError, file_watch_stop_failed};
+use super::{RemovalShared, WorktreeRemoval, WorktreeRemovalError};
 use crate::git::worktree::copies::{self, Task};
 use crate::git::worktree::kept_copy::folder_move::list_leftover_copies;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
 use crate::git::worktree::kept_copy::original::DiscardLocation;
 use crate::git::worktree::removed_store::RemovedWorktreeStoreError;
-use crate::git::worktree::removed_store::rows::finish_statement;
+use crate::git::worktree::removed_store::rows::finish_retirement_statement;
 use crate::git::worktree::rows::WorktreeRow;
 use crate::git::worktree::service::RecordRetirementOptions;
 use crate::git::worktree::unfinished_discards::UnfinishedKeptWorktree;
@@ -240,16 +239,20 @@ impl WorktreeRemoval {
 }
 
 impl RemovalShared {
-    // Puts right each discard of the tree at `folder` a crash cut short, failing with the first
+    // Puts right this row's interrupted discards at its folder, failing with the first
     // failure; answers whether any of them listed a kept copy.
     pub(super) async fn finish_interrupted_discards_in(
         self: &Arc<Self>,
         place: Option<&Place>,
-        folder: &FilesystemPath,
+        row: &WorktreeRow,
     ) -> Result<bool, WorktreeRemovalError> {
         let mut is_any_listed = false;
         for unfinished in self.deps.removed_worktrees.list_unfinished().await? {
-            if unfinished.place.as_ref() == place && unfinished.original_path == *folder {
+            if unfinished.original_worktree_id == row.id
+                && unfinished.mount_id == row.repo_mount_id
+                && unfinished.place.as_ref() == place
+                && unfinished.original_path == row.fs_root
+            {
                 let outcome = self
                     .finish_interrupted_discard_of(unfinished.removed_worktree_id)
                     .await?;
@@ -318,39 +321,17 @@ impl RemovalShared {
         let store = &self.deps.removed_worktrees;
         let removed_worktree_id = unfinished.removed_worktree_id;
         let kept_folder = PathBuf::from(unfinished.kept_folder.as_str());
-        let original_path = PathBuf::from(unfinished.original_path.as_str());
-        let place = unfinished.place.as_ref();
-        let DiscardLocation {
-            has_copy: has_kept_tree,
-            has_tree,
-            folder,
-        } = copies::recover(
-            &self.deps.git,
-            place,
-            &self.deps.worktrees_folder,
-            &original_path,
-            &kept_folder,
-            removed_worktree_id,
-            unfinished
-                .record_folder
-                .as_ref()
-                .map(|path| Path::new(path.as_str())),
-        )
-        .await
-        .map_err(WorktreeRemovalError::Folder)?;
-        // The tree moves only once what the copy records is written, so without it nothing moved.
-        // A copy takes the kept tree's name only once whole, and a deletion takes the tree off it
-        // first, so with no kept tree the live tree is the whole one, and a partial copy goes with
-        // the kept folder.
-        if unfinished.record_folder.is_none() || (!has_kept_tree && has_tree) {
+        let location = copies::recover(&self.deps.git, &self.deps.worktrees_folder, unfinished)
+            .await
+            .map_err(WorktreeRemovalError::Folder)?;
+        if let DiscardLocation::Original(folder) = location {
             store.discard_unfinished(unfinished, folder).await?;
             return Ok(InterruptedDiscardRepair {
                 outcome: DiscardRepairOutcome::Undone,
                 sweep: None,
             });
         }
-        // With neither there, nothing is known to be whole, so the person decides.
-        if !has_kept_tree && !has_tree {
+        if matches!(location, DiscardLocation::Missing) {
             store.finish_without_tree(&removed_worktree_id).await?;
             return Ok(InterruptedDiscardRepair {
                 outcome: DiscardRepairOutcome::Listed,
@@ -358,12 +339,16 @@ impl RemovalShared {
             });
         }
         let mut sweep = None;
-        if has_kept_tree && !has_tree {
-            // The moved tree's record goes now, so a file-watch daemon the move left running is
-            // stopped through it first.
-            self.stop_file_watch_after_move(unfinished.place.as_ref(), &kept_folder)
-                .await
-                .map_err(file_watch_stop_failed)?;
+        let moved = matches!(location, DiscardLocation::Moved);
+        if moved || (matches!(location, DiscardLocation::Both) && unfinished.worktree.is_none()) {
+            let registered = unfinished.registered.as_ref().ok_or_else(|| {
+                WorktreeRemovalError::Folder(std::io::Error::other("the worktree moved"))
+            })?;
+            let finish = finish_retirement_statement(
+                &removed_worktree_id,
+                registered,
+                unfinished.place.as_ref(),
+            );
             if let Some(row) = &unfinished.worktree {
                 self.deps
                     .worktrees
@@ -371,7 +356,7 @@ impl RemovalShared {
                         row,
                         RecordRetirementOptions {
                             removed_worktree_id: Some(removed_worktree_id),
-                            transactional_prelude: vec![finish_statement(&removed_worktree_id)],
+                            transactional_prelude: vec![finish],
                             ..RecordRetirementOptions::default()
                         },
                     )
@@ -385,22 +370,23 @@ impl RemovalShared {
                     record_removal,
                 });
             } else {
-                // A retired tree the sweep was keeping aside: listing the copy finishes it, and
-                // the sweep stamps the row once it finds the folder gone.
-                store.finish(&removed_worktree_id).await?;
-                store
-                    .remove_record_after_move(removed_worktree_id)
-                    .await
-                    .map_err(|record| WorktreeRemovalError::RecordRemoval {
-                        record,
-                        sweep: None,
-                    })?;
+                // A retired tree the sweep was keeping aside. Finish both writes together.
+                self.deps
+                    .worktrees
+                    .record_kept_aside(&unfinished.original_worktree_id, finish)
+                    .await?;
+                if moved {
+                    store
+                        .remove_record_after_move(removed_worktree_id)
+                        .await
+                        .map_err(|record| WorktreeRemovalError::RecordRemoval {
+                            record,
+                            sweep: None,
+                        })?;
+                }
             }
         } else {
-            // With both there, either a move across volumes copied the tree whole and the crash
-            // came before or while the original was removed, or an undo across volumes was cut
-            // short while removing the kept tree, which may then be partial. The copy is listed
-            // either way, so nothing that may be whole is deleted, and the person decides.
+            // A live checkout or a lost registration can never authorize retirement.
             store.finish(&removed_worktree_id).await?;
         }
         store.measure_later(removed_worktree_id, kept_folder);

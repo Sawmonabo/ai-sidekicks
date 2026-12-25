@@ -177,9 +177,17 @@ impl RemovalFixture {
             copied_bytes: SafeInt::ZERO,
             total_bytes: SafeInt::ZERO,
         };
+        let source = self
+            .kept
+            .store
+            .capture_source(tree, None)
+            .await
+            .expect("the tree matches its Git record");
         let row_writes = self.kept.store.pending_kept_copy(KeptWorktreeRecord {
             removed_worktree_id,
             worktree: tree.clone(),
+            registered: source.registered.clone(),
+            place: None,
             kept_folder: kept_folder.clone(),
         });
         let moved = move_worktree_aside(
@@ -189,6 +197,7 @@ impl RemovalFixture {
                 folder_moves: self.kept.store.folder_move_tools(),
             },
             WorktreeAside {
+                source: &source,
                 tree_folder: &tree_folder,
                 kept_folder: &kept_folder,
                 removed_worktree_id: &removed_worktree_id,
@@ -466,6 +475,12 @@ async fn a_keeping_aside_whose_caller_stops_waiting_holds_the_tree_s_turn_until_
         .retire(&retire_request(&tree, false))
         .await
         .expect("the plain removal succeeds");
+    let (tree, _) = fixture
+        .kept
+        .worktrees
+        .require_worktree_at_place(&tree.id)
+        .await
+        .expect("the cleanup reads the retired row");
     let released_before = fixture.owner.released().len();
     let process_holds = vec![
         fixture

@@ -13,7 +13,7 @@ use sidekicks_platforms::{
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
-use super::original::{EntryStamp, RecordLinks};
+use super::original::{EntryStamp, RecordLinks, require_pointer, require_record};
 use super::{
     KEPT_LFS_ENTRY, KEPT_OBJECTS_ENTRY, KEPT_RECORD_ENTRY, KEPT_REF_STORE_ENTRY,
     KEPT_TREE_DELETING_ENTRY, KEPT_TREE_ENTRY,
@@ -22,6 +22,7 @@ use crate::git::GIT_ENTRY_NAME;
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name};
 use crate::git::worktree::put_back::unmarked_names::NameClaims;
+use crate::git::worktree::reads::read_pointer;
 
 const COPY_IDENTITY: &str = "copy-identity";
 
@@ -242,6 +243,20 @@ impl CopyIdentity {
         Ok(())
     }
 
+    /// Checks the retained tree and the live record together, including all Git pointers.
+    /// Blocks and fails on a replaced checkout, record, pointer or claim.
+    pub(in super::super) fn require_captured_record(
+        self,
+        kept: &Path,
+        live: &Path,
+    ) -> io::Result<()> {
+        self.require_captured_tree(kept)?;
+        if self.record != folder_identity(live)? {
+            return Err(changed());
+        }
+        self.links.check(live, true)
+    }
+
     /// Checks the captured tree and its Git pointer before retiring the old record.
     /// Blocks and fails on a changed claim or pointer, even within the original directory.
     pub(in super::super) fn require_captured_tree(self, kept: &Path) -> io::Result<()> {
@@ -260,6 +275,31 @@ impl CopyIdentity {
             return Err(changed());
         }
         Ok(())
+    }
+
+    /// Checks the moved tree's pointer at its original location and the saved record.
+    /// Fails on a changed identity, pointer, index or per-worktree ref.
+    pub(in super::super) async fn check_move(
+        self,
+        kept: &Path,
+        tree: &Path,
+        record: &Path,
+    ) -> io::Result<()> {
+        let copy = kept.join(KEPT_TREE_ENTRY);
+        let contents = read_pointer(&copy.join(GIT_ENTRY_NAME))
+            .await?
+            .ok_or_else(changed)?;
+        require_pointer(&contents, tree, record).await?;
+        let kept = kept.to_path_buf();
+        let record = record.to_path_buf();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                self.require_captured_record(&kept, &record)?;
+                require_record(&record, &kept.join(KEPT_RECORD_ENTRY))?;
+                self.require_captured_record(&kept, &record)
+            })
+            .await,
+        )
     }
 }
 

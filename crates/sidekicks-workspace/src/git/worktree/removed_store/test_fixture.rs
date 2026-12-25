@@ -23,7 +23,7 @@ use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use tempfile::TempDir;
 
-use super::rows::{KeptWorktreeRecord, finish_statement};
+use super::rows::{KeptWorktreeRecord, finish_retirement_statement};
 use super::{
     REMOVED_WORKTREE_STORE_STATEMENT_CAPACITY, RemovedWorktreeStore, RemovedWorktreeStoreDeps,
     kept_folder_for,
@@ -42,6 +42,7 @@ use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::service::{
     RecordRetirementOptions, WorktreeService, WorktreeServiceDeps,
 };
+use crate::git::worktree::tree_records::read_tree_git_id;
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 // The worktree service's statements beside the store's.
@@ -183,14 +184,18 @@ impl KeptCopyFixture {
             ],
         )
         .await;
+        let git_id = read_tree_git_id(&self.git, None, &folder)
+            .await
+            .expect("Git reads the linked tree")
+            .expect("a linked tree has a record");
         let worktree_id = mint_uuid_v7().to_string();
         let session_id = mint_uuid_v7().to_string();
         self.database
             .reader()
             .execute(
                 "INSERT INTO worktrees (id, repo_mount_id, created_by_session_id, branch_name, \
-                 base_ref, fs_root, state, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, 'main', ?5, ?6, ?7, ?7)",
+                 base_ref, fs_root, state, created_at, updated_at, git_worktree_id) \
+                 VALUES (?1, ?2, ?3, ?4, 'main', ?5, ?6, ?7, ?7, ?8)",
                 params![
                     worktree_id,
                     self.mount,
@@ -199,6 +204,7 @@ impl KeptCopyFixture {
                     folder.to_string_lossy(),
                     <&'static str>::from(WorktreeState::Ready),
                     PARENT_ROWS_AT,
+                    git_id,
                 ],
             )
             .expect("the worktree is stored");
@@ -246,9 +252,16 @@ impl KeptCopyFixture {
             copied_bytes: SafeInt::ZERO,
             total_bytes: SafeInt::ZERO,
         };
+        let source = self
+            .store
+            .capture_source(tree, None)
+            .await
+            .expect("the tree matches its Git record");
         let row_writes = self.store.pending_kept_copy(KeptWorktreeRecord {
             removed_worktree_id,
             worktree: tree.clone(),
+            registered: source.registered.clone(),
+            place: None,
             kept_folder: kept_folder.clone(),
         });
         move_worktree_aside(
@@ -261,6 +274,7 @@ impl KeptCopyFixture {
                 },
             },
             WorktreeAside {
+                source: &source,
                 tree_folder: &tree_folder,
                 kept_folder: &kept_folder,
                 removed_worktree_id: &removed_worktree_id,
@@ -275,7 +289,11 @@ impl KeptCopyFixture {
                 tree,
                 RecordRetirementOptions {
                     removed_worktree_id: Some(removed_worktree_id),
-                    transactional_prelude: vec![finish_statement(&removed_worktree_id)],
+                    transactional_prelude: vec![finish_retirement_statement(
+                        &removed_worktree_id,
+                        &source.registered,
+                        None,
+                    )],
                     ..RecordRetirementOptions::default()
                 },
             )

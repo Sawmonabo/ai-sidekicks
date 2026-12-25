@@ -33,46 +33,129 @@ use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::GitRunner;
 use crate::git::turn_snapshot::capture_steps::{IndexLock, joined};
 use crate::git::worktree::reads::{
-    RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME, common_folder_of_record, linked_pointers,
-    own_worktree_record, parse_git_file, read_linked_tree_record, read_pointer,
+    LINKED_RECORDS_FOLDER_NAME, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
+    common_folder_of_record, linked_pointers, own_worktree_record, parse_git_file,
+    read_linked_tree_record, read_pointer,
 };
 use crate::git::worktree::tree_records::INDEX_FILE_NAME;
+use crate::trust_envelope::components_equal;
+
+/// The Git record belonging to the worktree row at its registered mount and path.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegisteredWorktree {
+    /// The mount's Git common folder.
+    pub(crate) common: PathBuf,
+    /// The name Git gave the linked record.
+    pub(crate) git_id: String,
+}
+
+impl RegisteredWorktree {
+    /// The mount stores a resolved common folder. Never follow a new link at that
+    /// location. Fail if the current record resolves elsewhere or cannot be read.
+    async fn require_record(&self, record: &Path) -> io::Result<()> {
+        if !self.common.is_absolute()
+            || !record.is_absolute()
+            || record.file_name() != Some(OsStr::new(&self.git_id))
+        {
+            return Err(changed());
+        }
+        let expected = self
+            .common
+            .join(LINKED_RECORDS_FOLDER_NAME)
+            .join(&self.git_id);
+        if !components_equal(&resolve_real_path(record).await?, &expected) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+/// The verified checkout before its processes and file watch are stopped.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub(crate) struct WorktreeSource {
+    /// The registration checked again when the copy's state is recorded.
+    pub(crate) registered: RegisteredWorktree,
+    record: PathBuf,
+    original: Original,
+}
+
+impl WorktreeSource {
+    /// Identifies the checkout and checks both Git links against the stored registration.
+    /// Fails on a missing link, a different repository or a different worktree.
+    pub(crate) async fn identify(
+        git: &GitRunner,
+        place: Option<&Place>,
+        tree: &Path,
+        registered: RegisteredWorktree,
+    ) -> Result<Self, KeepStepError> {
+        // Sample all three links before Git reads them. In particular, a late
+        // commondir change must not become the trusted version after rev-parse.
+        let path = tree.to_path_buf();
+        let expected = registered
+            .common
+            .join(LINKED_RECORDS_FOLDER_NAME)
+            .join(&registered.git_id);
+        registered
+            .require_record(&expected)
+            .await
+            .map_err(KeepStepError::RecordListing)?;
+        let original = joined(
+            tokio::task::spawn_blocking(move || {
+                Ok(Original {
+                    checkout: Checkout::read(&path)?,
+                    record: folder_identity(&expected)?,
+                    links: RecordLinks::read(&expected)?,
+                })
+            })
+            .await,
+        )
+        .map_err(KeepStepError::RecordListing)?;
+        let record = read_linked_tree_record(git, place, tree)
+            .await
+            .map_err(KeepStepError::Record)?
+            .ok_or(KeepStepError::NoOwnRecord)?;
+        let source = Self {
+            registered,
+            record,
+            original,
+        };
+        source.recheck(tree).await?;
+        Ok(source)
+    }
+
+    /// Requires the checkout and record that were present before stopping processes.
+    /// Fails if a name or a link has been replaced.
+    pub(super) async fn recheck(&self, tree: &Path) -> Result<(PathBuf, Original), KeepStepError> {
+        self.registered
+            .require_record(&self.record)
+            .await
+            .map_err(KeepStepError::RecordListing)?;
+        require_owner(tree, tree, &self.record)
+            .await
+            .map_err(KeepStepError::RecordListing)?;
+        let path = tree.to_path_buf();
+        let original = self.original;
+        let record = self.record.clone();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                original.require(&path, &record)?;
+                Ok((record, original))
+            })
+            .await,
+        )
+        .map_err(KeepStepError::RecordListing)
+    }
+}
 
 /// The original checkout, its link to Git and the record whose index is being saved.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Original {
     checkout: Checkout,
     record: EntryIdentity,
     links: RecordLinks,
 }
 
-impl CopyIdentity {
-    /// Checks the moved tree's pointer at its original location and the saved record.
-    /// Fails on a changed identity, pointer, index or per-worktree ref.
-    pub(in super::super) async fn check_move(
-        self,
-        kept: &Path,
-        tree: &Path,
-        record: &Path,
-    ) -> io::Result<()> {
-        let copy = kept.join(KEPT_TREE_ENTRY);
-        let contents = read_pointer(&copy.join(GIT_ENTRY_NAME))
-            .await?
-            .ok_or_else(changed)?;
-        require_pointer(&contents, tree, record).await?;
-        let kept = kept.to_path_buf();
-        let record = record.to_path_buf();
-        joined(
-            tokio::task::spawn_blocking(move || {
-                self.require_copy(&kept, &copy, &record)?;
-                require_record(&record, &kept.join(KEPT_RECORD_ENTRY))
-            })
-            .await,
-        )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 struct Checkout {
     tree: EntryIdentity,
     git_file: EntryStamp,
@@ -218,7 +301,9 @@ pub(super) async fn require_owner(actual: &Path, tree: &Path, record: &Path) -> 
     require_pointer(&contents, tree, record).await
 }
 
-async fn require_pointer(contents: &[u8], tree: &Path, record: &Path) -> io::Result<()> {
+/// Reads a moved .git pointer relative to its original slot. Fails unless the
+/// record in this repository still points back to that slot.
+pub(super) async fn require_pointer(contents: &[u8], tree: &Path, record: &Path) -> io::Result<()> {
     let common = common_folder_of_record(record).ok_or_else(changed)?;
     let named = tree.join(GIT_ENTRY_NAME);
     let path = parse_git_file(&named, contents)?.ok_or_else(changed)?;
@@ -266,40 +351,6 @@ impl Original {
             self.links,
         )
         .await
-    }
-
-    /// Reads the checkout before Git resolves its record. Fails if the checkout changed
-    /// around that read, if it is no linked worktree, or if either folder is unreadable.
-    pub(super) async fn identify(
-        git: &GitRunner,
-        place: Option<&Place>,
-        tree: &Path,
-    ) -> Result<(PathBuf, Self), KeepStepError> {
-        let path = tree.to_path_buf();
-        let checkout = joined(tokio::task::spawn_blocking(move || Checkout::read(&path)).await)
-            .map_err(KeepStepError::RecordListing)?;
-        let record = read_linked_tree_record(git, place, tree)
-            .await
-            .map_err(KeepStepError::Record)?
-            .ok_or(KeepStepError::NoOwnRecord)?;
-        let path = tree.to_path_buf();
-        let (record, original) = joined(
-            tokio::task::spawn_blocking(move || {
-                let original = Self {
-                    checkout,
-                    record: folder_identity(&record)?,
-                    links: RecordLinks::read(&record)?,
-                };
-                original.require(&path, &record)?;
-                Ok((record, original))
-            })
-            .await,
-        )
-        .map_err(KeepStepError::RecordListing)?;
-        require_owner(tree, tree, &record)
-            .await
-            .map_err(KeepStepError::RecordListing)?;
-        Ok((record, original))
     }
 
     /// Requires the same tree, Git file and record as at capture. Blocks and fails if a
@@ -401,15 +452,19 @@ pub(super) fn pending_original(tree: &Path, id: RemovedWorktreeId) -> PathBuf {
     tree.with_file_name(format!(".retiring-{id}"))
 }
 
-/// The confirmed locations of a pending discard after any protected original was restored.
+/// The verified outcome of an interrupted discard on the checkout's filesystem.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct DiscardLocation {
-    /// A published copy remains.
-    pub(crate) has_copy: bool,
-    /// The live slot is occupied.
-    pub(crate) has_tree: bool,
-    /// The only folder that may be cleaned up if the move never happened.
-    pub(crate) folder: Option<EntryIdentity>,
+pub(crate) enum DiscardLocation {
+    /// No move took place. Only this claimed folder, if any, may be cleaned up.
+    Original(Option<EntryIdentity>),
+    /// The live tree and the published copy are both missing.
+    Missing,
+    /// The copy is verified but cannot authorize changes to the checkout or record.
+    Preserve,
+    /// The original and the copy both remain.
+    Both,
+    /// Only the verified moved tree remains.
+    Moved,
 }
 
 /// Returns the presence of the kept tree and the live tree, restoring any unverified original
@@ -420,6 +475,7 @@ pub(crate) async fn recover_discard(
     kept: &Path,
     id: RemovedWorktreeId,
     record: Option<&Path>,
+    registered: Option<&RegisteredWorktree>,
 ) -> io::Result<DiscardLocation> {
     let original = pending_original(tree, id);
     let copy = kept.join(KEPT_TREE_ENTRY);
@@ -429,40 +485,47 @@ pub(crate) async fn recover_discard(
     if record.is_none() && (has_original || has_copy || !has_tree) {
         return Err(changed());
     }
-    let Some(identity) = CopyIdentity::recover(kept, id).await? else {
-        if has_original || has_copy {
-            return Err(changed());
+    let identity = CopyIdentity::recover(kept, id).await?;
+    if !has_copy && !has_tree && !has_original {
+        return Ok(DiscardLocation::Missing);
+    }
+    if has_copy && !has_original {
+        let identity = identity.ok_or_else(changed)?;
+        let folder = kept.to_path_buf();
+        joined(tokio::task::spawn_blocking(move || identity.require_tree(&folder, &copy)).await)?;
+        if registered.is_none() || identity.retired {
+            // Losing the mount or its row cannot hide the person's only copy. Close
+            // the record claim before listing, even if interrupted between the writes.
+            if !identity.retired {
+                identity.finish_retirement(kept).await?;
+            }
+            return Ok(DiscardLocation::Preserve);
         }
-        return Ok(DiscardLocation {
-            has_copy,
-            has_tree,
-            folder: None,
-        });
-    };
+        if has_tree {
+            return Ok(DiscardLocation::Both);
+        }
+    }
+    let registered = registered.ok_or_else(changed)?;
+    if let Some(record) = record {
+        registered.require_record(record).await?;
+    }
     if has_original {
         if !has_copy || has_tree {
             return Err(changed());
         }
+        let identity = identity.ok_or_else(changed)?;
         return_original(identity, &original, tree, kept, record.ok_or_else(changed)?).await?;
-    } else if has_copy && has_tree {
-        // No removal or retirement is authorized by this observation. Edits to the live
-        // checkout after a failed discard must not prevent listing the surviving copy.
-        let kept = kept.to_path_buf();
-        joined(
-            tokio::task::spawn_blocking(move || {
-                if identity.folder != folder_identity(&kept)?
-                    || identity.copy != folder_identity(&copy)?
-                {
-                    return Err(changed());
-                }
-                Ok(())
-            })
-            .await,
-        )?;
-    } else if has_copy {
+        return Ok(DiscardLocation::Both);
+    }
+    if has_copy {
         let record = record.ok_or_else(changed)?;
-        identity.check_move(kept, tree, record).await?;
-    } else if has_tree {
+        identity
+            .ok_or_else(changed)?
+            .check_move(kept, tree, record)
+            .await?;
+        return Ok(DiscardLocation::Moved);
+    }
+    if let Some(identity) = identity {
         let path = tree.to_path_buf();
         let live = record.map(Path::to_path_buf);
         joined(
@@ -483,11 +546,9 @@ pub(crate) async fn recover_discard(
             require_owner(tree, tree, record).await?;
         }
     }
-    Ok(DiscardLocation {
-        has_copy,
-        has_tree: has_tree || has_original,
-        folder: Some(identity.folder),
-    })
+    Ok(DiscardLocation::Original(
+        identity.map(|claim| claim.folder),
+    ))
 }
 
 // The Git pointer is the last file removed. A crash or refusal at the final rmdir can

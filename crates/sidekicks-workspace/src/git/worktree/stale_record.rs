@@ -12,14 +12,14 @@ use std::sync::Arc;
 use ignore::WalkBuilder;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
-use sidekicks_platforms::{EntryIdentity, entry_identity};
-use sidekicks_std::file::real_location::resolve_real_location;
+use sidekicks_platforms::{DOES_WATCH_OUTLIVE_TREE_MOVE, EntryIdentity, entry_identity};
+use sidekicks_std::file::real_location::{resolve_real_location, resolve_real_path};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::GIT_ENTRY_NAME;
-use crate::git::process::GitRunner;
+use crate::git::process::{GitError, GitRunner};
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::claims::{KeptCopyClaims, KeptCopyClaimsReadError};
 use crate::git::worktree::folder_names::read_folder_names;
@@ -36,10 +36,11 @@ use crate::git::worktree::path_holds::PathHolds;
 use crate::git::worktree::put_back::unmarked_names::remove_unmarked_names;
 use crate::git::worktree::reads::{
     LINKED_RECORDS_FOLDER_NAME, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
-    common_folder_of_record, read_record_git_file, read_record_named_by,
+    common_folder_of_record, own_worktree_record, read_record_git_file, read_record_named_by,
 };
 use crate::git::worktree::removed_store::kept_folder_for_tree;
 use crate::git::worktree::removed_store::rows::RemovedWorktreeRow;
+use crate::git::worktree::service::cleanup::{FileWatch, file_watch_stop_message};
 
 /// What a stale record's removal reads before it removes anything: what live trees and put-backs
 /// hold, and the names in use.
@@ -54,6 +55,9 @@ pub(crate) struct StaleRecordTools<'a> {
 /// Why a stale record's removal stopped; what it set aside stays for the next look.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StaleRecordError {
+    /// A pending cleanup must keep its saved tree for the next attempt.
+    #[error("the worktree's Git record or a reserved name is still in use")]
+    InUse,
     /// What live trees and put-backs hold could not be read.
     #[error(transparent)]
     Claims(#[from] KeptCopyClaimsReadError),
@@ -72,6 +76,9 @@ pub(crate) enum StaleRecordError {
     /// The system gave no random bytes for the record's name aside.
     #[error("the record's name aside could not be made")]
     LeftoverName(#[source] getrandom::Error),
+    /// A watch that can outlive the move must stop before its record goes.
+    #[error("{}", file_watch_stop_message(.0))]
+    FileWatch(#[source] GitError),
     /// The repository's refs payload could not be read to remove the tree's refs there.
     #[error("the repository's refs payload could not be read")]
     RefStore(#[source] SavedStateError),
@@ -111,8 +118,32 @@ fn changed() -> io::Error {
     io::Error::other("the captured Git record or its refs changed")
 }
 
+/// Only this attempt's successful removal can free a branch seen in the same pass.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordRetirement {
+    /// The captured record was removed.
+    Removed,
+    /// No further cleanup was needed.
+    Settled,
+    /// Another tree owns a name. It stays in place even if the person deletes the copy.
+    Retained,
+    /// A competing operation or interrupted cleanup requires a later look.
+    Deferred,
+}
+
+impl RecordRetirement {
+    /// Fails while a later pass still needs the saved tree to finish an interrupted
+    /// cleanup. A name now belonging to a different checkout may stay in place.
+    pub(crate) fn require_settled(self) -> Result<Self, StaleRecordError> {
+        match self {
+            Self::Deferred => Err(StaleRecordError::InUse),
+            Self::Removed | Self::Settled | Self::Retained => Ok(self),
+        }
+    }
+}
+
 /// Checks a completed discard and removes the record and payload only while they still
-/// belong to it. Returns whether the record was removed. Fails on a read, a changed
+/// belong to it. Returns the status of this attempt. Fails on a read, a changed
 /// capture or a failed removal. The caller holds this row and its repository throughout.
 pub(crate) async fn remove_stale_record_and_refs(
     tools: StaleRecordTools<'_>,
@@ -121,7 +152,7 @@ pub(crate) async fn remove_stale_record_and_refs(
     target: KeptRecord<'_>,
     records_hold: &KeyHold<'static, PathBuf>,
     clear_names: bool,
-) -> Result<bool, StaleRecordError> {
+) -> Result<RecordRetirement, StaleRecordError> {
     let KeptRecord {
         id,
         kept,
@@ -146,17 +177,17 @@ pub(crate) async fn remove_stale_record_and_refs(
     }
     let Some(copy) = CopyIdentity::recover(kept, id).await.map_err(at(kept))? else {
         // Deletion can have finished on disk before its row was cleared.
-        return Ok(false);
+        return Ok(RecordRetirement::Settled);
     };
-    let removed = if copy.retired || !exists(&kept.join(KEPT_TREE_ENTRY)).await? {
-        false
+    let status = if copy.retired || !exists(&kept.join(KEPT_TREE_ENTRY)).await? {
+        RecordRetirement::Settled
     } else {
         retire_record(tools, git, place, target, &copy, common, name).await?
     };
-    if clear_names {
-        remove_unmarked_names(tools, target, records_hold).await?;
+    if clear_names && !remove_unmarked_names(tools, target, records_hold).await? {
+        return Ok(RecordRetirement::Deferred);
     }
-    Ok(removed)
+    Ok(status)
 }
 
 async fn retire_record(
@@ -167,7 +198,7 @@ async fn retire_record(
     copy: &CopyIdentity,
     common: &Path,
     name: &str,
-) -> Result<bool, StaleRecordError> {
+) -> Result<RecordRetirement, StaleRecordError> {
     let KeptRecord {
         kept,
         record,
@@ -187,22 +218,13 @@ async fn retire_record(
         identity: copy.record,
         links: Some(copy.links),
     };
-    let fresh = captured.owns(record).await?;
-    if fresh {
-        if !captured.can_remove(guard, record).await? {
-            return Ok(false);
-        }
-        copy.check_move(kept, original, record)
-            .await
-            .map_err(at(record))?;
-    } else {
-        let folder = kept.to_path_buf();
-        joined(tokio::task::spawn_blocking(move || copy.require_captured_tree(&folder)).await)
-            .map_err(at(kept))?;
+    let obstruction = guard.obstruction(record).await?;
+    if obstruction == Some(RecordRetirement::Deferred) {
+        return Ok(RecordRetirement::Deferred);
     }
     // Locate and check the captured payload before the record can disappear. A new
     // repository setting must never silently turn a changed payload into a missing one.
-    let refs = if let Some(identity) = copy.refs {
+    let payload = if let Some(identity) = copy.refs {
         let settings = RepositoryStoreSettings::read(git, place, common)
             .await
             .map_err(StaleRecordError::RefStore)?;
@@ -226,29 +248,109 @@ async fn retire_record(
         if current != identity.parent {
             return Err(at(&refs.name)(changed()));
         }
+        Some(refs)
+    } else {
+        None
+    };
+    let fresh = captured.owns(record).await?;
+    // Git keeps the record's identity on worktree move. A reciprocal pointer
+    // now at the new checkout is an owner's claim, even after its old slot is free.
+    let moved = if fresh && let Some(pointer) = read_named_git_file(record).await? {
+        pointer.file_name() == Some(OsStr::new(GIT_ENTRY_NAME))
+            && !is_same_git_file(Some(&pointer), Some(&original.join(GIT_ENTRY_NAME))).await?
+            && own_worktree_record(&pointer, common)
+                .await
+                .map_err(at(&pointer))?
+                == Some(resolve_real_path(record).await.map_err(at(record))?)
+    } else {
+        false
+    };
+    if obstruction.is_some() || moved || (!fresh && exists(record).await?) {
+        return replacement_status(&captured, payload.as_ref()).await;
+    }
+    if fresh {
+        if !captured.can_remove(guard, record).await? {
+            return Ok(RecordRetirement::Deferred);
+        }
+        copy.check_move(kept, original, record)
+            .await
+            .map_err(at(record))?;
+        // The same step runs after a crash and on the distribution that owns the
+        // watcher. A failed stop leaves the record intact for another pass.
+        if DOES_WATCH_OUTLIVE_TREE_MOVE
+            && let Some(watch) = FileWatch::for_git(git, place)
+                .await
+                .map_err(StaleRecordError::FileWatch)?
+        {
+            if !captured.can_remove(guard, record).await? {
+                return Ok(RecordRetirement::Deferred);
+            }
+            let kept_path = kept.to_path_buf();
+            let live = record.to_path_buf();
+            joined(
+                tokio::task::spawn_blocking(move || {
+                    copy.require_captured_record(&kept_path, &live)
+                })
+                .await,
+            )
+            .map_err(at(record))?;
+            watch
+                .stop(&kept.join(KEPT_TREE_ENTRY), record)
+                .await
+                .map_err(StaleRecordError::FileWatch)?;
+        }
+    } else {
+        let folder = kept.to_path_buf();
+        joined(tokio::task::spawn_blocking(move || copy.require_captured_tree(&folder)).await)
+            .map_err(at(kept))?;
+    }
+    let refs = if let Some(refs) = payload {
         let present = refs.owns(&refs.name).await?;
         if present {
             refs.compare(&refs.name, true).await?;
-        } else if fresh || exists(&refs.name).await? {
-            return Ok(false);
+        } else if exists(&refs.name).await? {
+            return replacement_status(&captured, Some(&refs)).await;
+        } else if fresh {
+            return Ok(RecordRetirement::Deferred);
         }
         Some((refs, present))
     } else {
         None
     };
     let removed = captured.remove(guard, fresh).await?;
-    if exists(record).await? || guard.is_claimed(record).await? {
-        return Ok(false);
+    if guard.obstruction(record).await?.is_some() || exists(record).await? {
+        return Ok(RecordRetirement::Deferred);
     }
     if let Some((refs, present)) = refs {
         let path = refs.name.clone();
         refs.remove(guard, present).await?;
         if exists(&path).await? || exists(record).await? {
-            return Ok(false);
+            return Ok(RecordRetirement::Deferred);
         }
     }
     copy.finish_retirement(kept).await.map_err(at(kept))?;
-    Ok(removed)
+    Ok(if removed {
+        RecordRetirement::Removed
+    } else {
+        RecordRetirement::Settled
+    })
+}
+
+// A replacement can arrive during either removal, including after the record went
+// while the refs are under their private name. Keep the proof until both are settled.
+async fn replacement_status(
+    record: &CapturedFolder,
+    refs: Option<&CapturedFolder>,
+) -> Result<RecordRetirement, StaleRecordError> {
+    if record.interrupted().await?.is_some() {
+        return Ok(RecordRetirement::Deferred);
+    }
+    if let Some(refs) = refs
+        && refs.interrupted().await?.is_some()
+    {
+        return Ok(RecordRetirement::Deferred);
+    }
+    Ok(RecordRetirement::Retained)
 }
 
 async fn exists(path: &Path) -> Result<bool, StaleRecordError> {
@@ -267,17 +369,25 @@ struct Claims<'a> {
 }
 
 impl Claims<'_> {
-    async fn is_claimed(self, actual: &Path) -> Result<bool, StaleRecordError> {
-        let pointer = self.original.join(GIT_ENTRY_NAME);
-        Ok(self.tools.names_in_use.is_held(self.record)
-            || self.tools.claims.is_live_tree_at(self.original).await?
+    async fn obstruction(
+        self,
+        actual: &Path,
+    ) -> Result<Option<RecordRetirement>, StaleRecordError> {
+        if self.tools.names_in_use.is_held(self.record)
+            || self.tools.names_in_use.is_held(self.original)
             || self
                 .tools
                 .claims
                 .is_record_being_restored(self.record, None)
                 .await?
+        {
+            return Ok(Some(RecordRetirement::Deferred));
+        }
+        let pointer = self.original.join(GIT_ENTRY_NAME);
+        let in_use = self.tools.claims.is_live_tree_at(self.original).await?
             || is_record_named_by(&pointer, self.record).await?
-            || (actual != self.record && is_record_named_by(&pointer, actual).await?))
+            || (actual != self.record && is_record_named_by(&pointer, actual).await?);
+        Ok(in_use.then_some(RecordRetirement::Retained))
     }
 }
 
@@ -334,7 +444,7 @@ impl CapturedFolder {
 
     async fn can_remove(&self, guard: Claims<'_>, path: &Path) -> Result<bool, StaleRecordError> {
         if !self.owns(path).await?
-            || guard.is_claimed(path).await?
+            || guard.obstruction(path).await?.is_some()
             || (path != guard.record && exists(guard.record).await?)
             || (path != self.name && exists(&self.name).await?)
         {

@@ -51,7 +51,7 @@ use self::rows::{
     SELECT_LISTED_IDS_SQL, SELECT_RESTORED_IDS_SQL, clear_put_back_mark_statement,
     delete_row_statement, finish_statement, forget_pending_statement, insert_pending_statement,
     query_ids, query_listed, query_listed_one, query_live_tree, query_mount,
-    query_mount_of_kept_copy, query_project_mount, record_kept_state_statement,
+    query_mount_of_kept_copy, query_project_mount, query_registration, record_kept_state_statement,
     record_size_statement,
 };
 use crate::git::process::GitRunner;
@@ -61,6 +61,7 @@ use crate::git::worktree::copy_progress::WorktreeCopiesUnderWay;
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::kept_copy::folder_move::FolderMoveTools;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
+use crate::git::worktree::kept_copy::original::WorktreeSource;
 use crate::git::worktree::kept_copy::{
     KeptCopyRowWrites, KeptCopyTools, KeptDeletion, KeptWorktreeState, RowWriteError,
     delete_kept_copy, measure_kept_copy,
@@ -69,9 +70,10 @@ use crate::git::worktree::path_holds::PathHolds;
 use crate::git::worktree::put_back::undo::undo_put_back;
 use crate::git::worktree::put_back::{PutBackTools, UnsoundTreeError, require_sound_restored_tree};
 use crate::git::worktree::reads::common_folder_of_record;
+use crate::git::worktree::rows::WorktreeRow;
 use crate::git::worktree::service::{WorktreeRowsReadError, WorktreeService};
 use crate::git::worktree::stale_record::{
-    KeptRecord, StaleRecordTools, at, remove_stale_record_and_refs,
+    KeptRecord, RecordRetirement, StaleRecordTools, at, remove_stale_record_and_refs,
 };
 use crate::git::worktree::tree_records::hold_records_in;
 use crate::git::worktree::unfinished_discards::{UnfinishedKeptWorktree, read_unfinished_discards};
@@ -87,8 +89,8 @@ pub(crate) mod rows;
 pub(crate) mod test_fixture;
 
 /// The statements the kept worktrees' store prepares on a read connection: its listings, its id
-/// reads, its mount reads, the live tree read and the retired folder read.
-pub const REMOVED_WORKTREE_STORE_STATEMENT_CAPACITY: usize = 11;
+/// reads, its mount and registration reads, the live tree read and the retired folder read.
+pub const REMOVED_WORKTREE_STORE_STATEMENT_CAPACITY: usize = 12;
 
 /// What the kept worktrees' store runs with.
 pub struct RemovedWorktreeStoreDeps {
@@ -205,6 +207,30 @@ impl RemovedWorktreeStore {
             copies: &self.deps.copies,
             names_in_use: &self.deps.names_in_use,
         }
+    }
+
+    /// Verifies this row's checkout on its own disk before a discard or a keeping aside.
+    /// Fails if the row or either Git link changed, or the checkout cannot be identified.
+    pub(crate) async fn capture_source(
+        &self,
+        tree: &WorktreeRow,
+        place: Option<&Place>,
+    ) -> Result<WorktreeSource, RemovedWorktreeStoreError> {
+        let row = tree.clone();
+        let expected_place = place.cloned();
+        let registered = self
+            .read(move |connection| query_registration(connection, &row, expected_place.as_ref()))
+            .await?;
+        let folder = Path::new(tree.fs_root.as_str());
+        if let Some(distribution) = distribution_place(place) {
+            let task = Task::Identify(folder.into(), registered);
+            return copies::request(&self.deps.git, distribution, task)
+                .await
+                .map_err(RemovedWorktreeStoreError::failed);
+        }
+        WorktreeSource::identify(&self.deps.git, place, folder, registered)
+            .await
+            .map_err(RemovedWorktreeStoreError::failed)
     }
 
     /// The row writes of one discard, for its move aside.
@@ -605,7 +631,10 @@ impl RemovedWorktreeStore {
         let records_hold = hold_records_in(&self.deps.git, kept.place.as_ref(), common_folder)
             .await
             .map_err(|failure| RemovedWorktreeStoreError::failed(at(common_folder)(failure)))?;
-        self.remove_stale_record(kept, &records_hold, true).await?;
+        self.remove_stale_record(kept, &records_hold, true)
+            .await?
+            .require_settled()
+            .map_err(RemovedWorktreeStoreError::failed)?;
         drop(records_hold);
         let pins = self.find_pin_repository(kept).await?;
         self.delete_kept_folder(
@@ -670,7 +699,9 @@ impl RemovedWorktreeStore {
         let hold = hold_records_in(&self.deps.git, kept.place.as_ref(), common)
             .await
             .map_err(|error| RemovedWorktreeStoreError::failed(at(common)(error)))?;
-        self.remove_stale_record(&kept, &hold, false).await
+        self.remove_stale_record(&kept, &hold, false)
+            .await
+            .map(|_| ())
     }
 
     async fn remove_stale_record(
@@ -678,7 +709,7 @@ impl RemovedWorktreeStore {
         kept: &RemovedWorktreeRow,
         hold: &KeyHold<'static, PathBuf>,
         clear_names: bool,
-    ) -> Result<(), RemovedWorktreeStoreError> {
+    ) -> Result<RecordRetirement, RemovedWorktreeStoreError> {
         let clear_names = clear_names && kept.put_back_mark.is_none();
         let target = KeptRecord::from(kept);
         if let Some(distribution) = distribution_place(kept.place.as_ref()) {
@@ -700,7 +731,6 @@ impl RemovedWorktreeStore {
         let place = kept.place.as_ref();
         remove_stale_record_and_refs(tools, &self.deps.git, place, target, hold, clear_names)
             .await
-            .map(drop)
             .map_err(RemovedWorktreeStoreError::failed)
     }
 
@@ -781,10 +811,7 @@ impl KeptCopyRowWrites for PendingKeptCopy<'_> {
     async fn record_state(&self, state: &KeptWorktreeState) -> Result<(), RowWriteError> {
         Ok(self
             .store
-            .write(vec![record_kept_state_statement(
-                &self.record.removed_worktree_id,
-                state,
-            )])
+            .write(vec![record_kept_state_statement(&self.record, state)])
             .await?)
     }
 
