@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::AsRawHandle as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::caller_process::ParentProcess;
+use crate::socket::connection::peer_read_error;
 use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{PinnedProcess, open_process};
 use crate::windows::process_start::read_parent_id;
@@ -51,13 +52,41 @@ pub fn read_peer_process(stream: &Stream) -> io::Result<Option<PinnedProcess>> {
     Ok(Some(process))
 }
 
-/// The process at the other end of the `AF_UNIX` `stream`, as the socket names it, pinned by an
-/// open handle opened after the read, so a peer that ended in between and whose id passed on names
-/// the new process. `None` once that process has ended. Fails with the system's error, and with
-/// `Other` when the socket names no process.
-pub fn unix_domain_peer_process(stream: &UnixDomainStream) -> io::Result<Option<PinnedProcess>> {
+/// Windows reports only an id. Close the first connection without writing and open a new
+/// one while holding the candidate process. Its id must match the new socket and its handle
+/// must still be live after that read. A listener change fails the dial.
+pub(crate) async fn connect_pinned(
+    path: &Path,
+) -> io::Result<Option<(UnixDomainStream, PinnedProcess)>> {
+    let probe = crate::connect_unix_domain_socket(path).await?;
+    let Some(peer) = tokio::task::spawn_blocking(move || pin_live_process(peer_id(&probe)?))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(peer_read_error)?
+    else {
+        return Ok(None);
+    };
+    let stream = crate::connect_unix_domain_socket(path).await?;
+    tokio::task::spawn_blocking(move || {
+        if peer_id(&stream)? != peer.id() {
+            return Err(io::Error::other("the service socket changed listeners"));
+        }
+        ProcessUser::check_service_peer(peer.handle())?;
+        if peer.wait_for_exit(Duration::ZERO)? {
+            return Ok(None);
+        }
+        Ok(Some((stream, peer)))
+    })
+    .await
+    .map_err(io::Error::other)?
+    .map_err(peer_read_error)
+}
+
+// This id alone cannot identify a process that existed when the socket was opened.
+fn peer_id(stream: &UnixDomainStream) -> io::Result<u32> {
     let mut process_id = 0_u32;
     let mut written = 0_u32;
+    let size = u32::try_from(size_of::<u32>()).expect("a u32's size fits in a u32");
     // `SOCKET` is pointer-sized, so on the 64-bit Windows the daemon builds for every handle fits.
     let socket = SOCKET::try_from(stream.as_raw_socket())
         .expect("a socket handle fits in the system's socket type");
@@ -71,7 +100,7 @@ pub fn unix_domain_peer_process(stream: &UnixDomainStream) -> io::Result<Option<
             ptr::null(),
             0,
             (&raw mut process_id).cast(),
-            u32::try_from(size_of::<u32>()).expect("a u32's size fits in a u32"),
+            size,
             &raw mut written,
             ptr::null_mut(),
             None,
@@ -81,10 +110,11 @@ pub fn unix_domain_peer_process(stream: &UnixDomainStream) -> io::Result<Option<
         // SAFETY: the call takes nothing and reads this thread's last socket error.
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
-    if process_id == 0 {
+    // Older versions of Windows fill in the id but report zero bytes.
+    if (written != 0 && written != size) || process_id == 0 {
         return Err(io::Error::other("the socket names no peer process"));
     }
-    pin_live_process(process_id)
+    Ok(process_id)
 }
 
 /// Pins a running process with only the rights to read it and wait for its exit. Answers

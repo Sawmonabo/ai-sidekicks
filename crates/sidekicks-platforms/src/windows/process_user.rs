@@ -18,8 +18,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID,
-    TOKEN_ACCESS_MASK, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
-    TokenRestrictedSids, TokenUser,
+    TOKEN_ACCESS_MASK, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenRestrictedSids, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -51,6 +51,35 @@ impl ProcessUser {
     /// The user the token of the open process names. Fails if its token or user cannot be read.
     pub(crate) fn of_process(process: BorrowedHandle<'_>) -> io::Result<Self> {
         let record = read_token_information(process, TokenUser)?;
+        Ok(Self { record })
+    }
+
+    /// Checks both ends of an automatically selected service socket. Each token must be
+    /// readable and unelevated, with the same user on both ends.
+    pub(crate) fn check_service_peer(peer: BorrowedHandle<'_>) -> io::Result<()> {
+        let caller = Self::unelevated_user(current_process())?;
+        let service = Self::unelevated_user(peer)?;
+        if !caller.has_sid(service.sid()) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "the service socket belongs to another account",
+            ));
+        }
+        Ok(())
+    }
+
+    // Read elevation and user from the same open token.
+    fn unelevated_user(process: BorrowedHandle<'_>) -> io::Result<Self> {
+        let token = open_process_token(process, TOKEN_QUERY)?;
+        let elevation = token_information(token.as_handle(), TokenElevation)?;
+        // SAFETY: the query returned an aligned TOKEN_ELEVATION record.
+        if unsafe { (*elevation.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated } != 0 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "an elevated process cannot share a service socket",
+            ));
+        }
+        let record = token_information(token.as_handle(), TokenUser)?;
         Ok(Self { record })
     }
 
@@ -233,6 +262,13 @@ pub(crate) fn read_token_information(
     information: TOKEN_INFORMATION_CLASS,
 ) -> io::Result<Vec<u64>> {
     let token = open_process_token(process, TOKEN_QUERY)?;
+    token_information(token.as_handle(), information)
+}
+
+fn token_information(
+    token: BorrowedHandle<'_>,
+    information: TOKEN_INFORMATION_CLASS,
+) -> io::Result<Vec<u64>> {
     let mut length = 0_u32;
     // SAFETY: a null buffer of length 0 asks only for the length, which the call writes.
     unsafe {

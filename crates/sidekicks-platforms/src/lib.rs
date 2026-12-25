@@ -237,11 +237,8 @@ pub use lasting_child::{LastingChild, LastingCommand};
 pub use linux::SHELL_FOLDER_PROBES;
 #[cfg(target_os = "linux")]
 pub use linux::address_opening::open_address;
-// The daemon's own socket on macOS and Linux is AF_UNIX too, so one peer read serves both.
 #[cfg(target_os = "linux")]
-pub use linux::caller_process::{
-    read_peer_process, read_peer_process as unix_domain_peer_process, read_program_path,
-};
+pub use linux::caller_process::{read_peer_process, read_program_path};
 #[cfg(target_os = "linux")]
 pub use linux::descriptor_path::read_descriptor_path;
 #[cfg(target_os = "linux")]
@@ -293,10 +290,7 @@ pub use macos::SHELL_FOLDER_PROBES;
 #[cfg(target_os = "macos")]
 pub use macos::address_opening::open_address;
 #[cfg(target_os = "macos")]
-pub use macos::caller_process::{
-    read_peer_process, read_peer_process as unix_domain_peer_process, read_program_path,
-    read_responsible_process,
-};
+pub use macos::caller_process::{read_peer_process, read_program_path, read_responsible_process};
 #[cfg(target_os = "macos")]
 pub use macos::code_signature::DesktopClientRequirement;
 #[cfg(target_os = "macos")]
@@ -576,7 +570,7 @@ pub use shell_start::{ShellLaunchFailure, ShellStart, ShellStartError, shell_pro
 pub use sign_in_move::{CopyLeftCause, KeychainItemRefusal, KeychainSignIn, SignInMoveError};
 #[cfg(not(target_os = "macos"))]
 pub use sign_in_move::{SignInMove, sign_in_move};
-pub use socket::connection::found_no_listener;
+pub use socket::connection::{PinnedUnixDomainStream, found_no_listener};
 pub use socket::path::{LocalSocketAddress, SocketPathEntry, SocketPathRefused};
 pub use socket::{LocalSocketListener, LocalSocketListenerExt, LocalSocketStream};
 pub use spawner::Spawner;
@@ -641,7 +635,6 @@ pub use windows::askpass::askpass_listener;
 #[cfg(target_os = "windows")]
 pub use windows::caller_process::{
     pin_process_for_inspection, read_parent_process, read_peer_process, read_program_path,
-    unix_domain_peer_process,
 };
 #[cfg(target_os = "windows")]
 pub use windows::child_command::{

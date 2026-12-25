@@ -3,7 +3,7 @@
 use notify::{RecursiveMode, Watcher as _};
 use sidekicks_platforms::wsl::WslStream;
 use sidekicks_platforms::{
-    UnixDomainStream, connect_unix_domain_socket, create_private_folder, found_no_listener,
+    PinnedUnixDomainStream, connect_unix_domain_socket, create_private_folder, found_no_listener,
 };
 use std::io;
 use std::path::Path;
@@ -14,7 +14,7 @@ use tokio::sync::watch;
 pub(super) async fn dial_when_listening(
     socket: &Path,
     stream: &mut WslStream,
-) -> io::Result<UnixDomainStream> {
+) -> io::Result<Option<PinnedUnixDomainStream>> {
     let folder = socket
         .parent()
         .ok_or(io::ErrorKind::InvalidInput)?
@@ -67,9 +67,9 @@ pub(super) async fn dial_when_listening(
                 .map_err(io::Error::other)?;
             target = Some(folder.to_owned());
         }
-        match connect_unix_domain_socket(&path).await {
+        match PinnedUnixDomainStream::connect(&path).await {
             Ok(connection) => return Ok(connection),
-            Err(error) if found_no_listener(&error) || error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if found_no_listener(&error) => {}
             Err(error) => return Err(error),
         }
         tokio::select! {
@@ -92,7 +92,7 @@ pub(super) async fn inspect(
     };
     let listening = match connect_unix_domain_socket(socket).await {
         Ok(_) => true,
-        Err(error) if found_no_listener(&error) || error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) if found_no_listener(&error) => false,
         Err(error) => return Err(error),
     };
     if held.is_some() && !listening && sidekicks_platforms::read_socket_link(socket)?.is_some() {

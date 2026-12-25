@@ -5,9 +5,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::{
-    PinnedProcess, connect_unix_domain_socket, found_no_listener, unix_domain_peer_process,
-};
+use crate::{PinnedProcess, PinnedUnixDomainStream, found_no_listener};
 
 /// A pinned process's parent, or why a walk up from it ends there.
 #[derive(Clone, Debug)]
@@ -50,15 +48,11 @@ pub fn read_responsible_process(_process: &PinnedProcess) -> io::Result<Responsi
 /// `None` when nothing listens there (no socket, a refused connect) or the listener has ended;
 /// fails with the connect's other errors and the peer read's.
 pub async fn unix_domain_listener_process(socket_path: &Path) -> io::Result<Option<PinnedProcess>> {
-    let stream = match connect_unix_domain_socket(socket_path).await {
-        Ok(stream) => stream,
-        Err(error) if found_no_listener(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    // The read can touch the process table, so it runs on the blocking pool.
-    tokio::task::spawn_blocking(move || unix_domain_peer_process(&stream))
-        .await
-        .map_err(io::Error::other)?
+    match PinnedUnixDomainStream::connect(socket_path).await {
+        Ok(connection) => Ok(connection.map(|connection| connection.into_parts().1)),
+        Err(error) if found_no_listener(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

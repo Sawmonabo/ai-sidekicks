@@ -277,7 +277,7 @@ pub async fn serve(
             let service = if wait_for_listener {
                 socket::dial_when_listening(&socket, &mut stream).await?
             } else {
-                sidekicks_platforms::connect_unix_domain_socket(&socket).await?
+                sidekicks_platforms::PinnedUnixDomainStream::connect(&socket).await?
             };
             let (mut service, _hold) =
                 sidekicks_ipc::caller_process::provider_services::guest_services()

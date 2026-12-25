@@ -16,7 +16,7 @@ use sidekicks_ipc::caller_process::provider_services::{
     ProviderServiceHold, ProviderServiceProcesses,
 };
 use sidekicks_platforms::{
-    ProcessRecord, connect_unix_domain_socket, create_private_folder, found_no_listener, real_path,
+    PinnedUnixDomainStream, ProcessRecord, create_private_folder, found_no_listener, real_path,
 };
 use sidekicks_std::error_description::describe_error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -148,18 +148,24 @@ impl CodexServiceSocketReceiver {
     }
 }
 
-/// Dials a socket in the place that owns the service. A guest holds its own listener process.
+/// Dials and upgrades within the startup bound, holding the serving process until both halves
+/// drop. A guest holds its own listener process. Fails on cancellation, timeout or dial error.
 pub(crate) async fn dial_service(
     socket: &Path,
     wait: CodexSocketWait,
     dependencies: &CodexServiceDependencies,
     cancel: &CancellationToken,
 ) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
-    let Some(guest) = &dependencies.guest else {
-        return dial_codex_service_socket(socket, wait, &dependencies.provider_services, cancel)
-            .await;
-    };
     let dial = async {
+        let Some(guest) = &dependencies.guest else {
+            let services = &dependencies.provider_services;
+            return match wait {
+                CodexSocketWait::UntilListening => dial_when_listening(socket, services).await,
+                CodexSocketWait::Never => dial_once(socket, services, None)
+                    .await
+                    .map_err(DialAttemptError::into_codex_error),
+            };
+        };
         let stream = sidekicks_provider::wsl::connect(
             &dependencies.spawner,
             &guest.place,
@@ -172,45 +178,12 @@ pub(crate) async fn dial_service(
         upgrade(Box::new(stream), None).await
     };
     tokio::select! {
+        biased;
         () = cancel.cancelled() => Err(CodexError::Transport {
             detail: "the dial to the Codex service was canceled".to_owned(), cause: None,
         }),
         result = tokio::time::timeout(dependencies.startup_timeout, dial) =>
-            result.map_err(|error| transport_failure("the Codex service did not answer",error))?,
-    }
-}
-
-/// Opens a WebSocket to the service listening on `socket_path`, holding its serving process in
-/// `provider_services` until both halves drop; with `CodexSocketWait::UntilListening` it waits
-/// until the service listens. Fails with `CodexError::Transport` when `cancel` fires, when the
-/// socket cannot be reached (for a service the daemon just started, for another reason than not
-/// listening yet), when the system cannot name the serving process, or when the upgrade fails.
-pub(crate) async fn dial_codex_service_socket(
-    socket_path: &Path,
-    wait: CodexSocketWait,
-    provider_services: &ProviderServiceProcesses,
-    cancel: &CancellationToken,
-) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
-    let dial = async {
-        match wait {
-            CodexSocketWait::UntilListening => {
-                dial_when_listening(socket_path, provider_services).await
-            }
-            CodexSocketWait::Never => dial_once(socket_path, provider_services, None)
-                .await
-                .map_err(DialAttemptError::into_codex_error),
-        }
-    };
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(CodexError::Transport {
-            detail: format!(
-                "the dial to the Codex service's socket at {} was canceled",
-                socket_path.display()
-            ),
-            cause: None,
-        }),
-        dialed = dial => dialed,
+            result.map_err(|error| transport_failure("the Codex service did not answer", error))?,
     }
 }
 
@@ -290,11 +263,11 @@ async fn dial_once(
             .watch_folder(real_socket_folder)
             .map_err(DialAttemptError::Failed)?;
     }
-    let stream = connect_unix_domain_socket(&real_socket_path)
+    let connection = PinnedUnixDomainStream::connect(&real_socket_path)
         .await
         .map_err(classify_dial_failure)?;
     let (stream, hold) = provider_services
-        .hold_serving(crate::DESCRIPTOR.id, stream)
+        .hold_serving(crate::DESCRIPTOR.id, connection)
         .await
         .map_err(|error| {
             DialAttemptError::Failed(transport_failure(

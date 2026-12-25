@@ -7,9 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use sidekicks_platforms::{
-    PinnedProcess, ProcessRecord, UnixDomainStream, unix_domain_peer_process,
-};
+use sidekicks_platforms::{PinnedProcess, PinnedUnixDomainStream, ProcessRecord, UnixDomainStream};
 use sidekicks_std::mutex_lock::lock;
 
 // An id is enough to refuse a possible agent. Only a peer pinned at the dial can vouch for a hook.
@@ -77,25 +75,17 @@ pub fn guest_services() -> &'static Arc<ProviderServiceProcesses> {
 }
 
 impl ProviderServiceProcesses {
-    /// Holds the process serving the dialed `stream` until the returned hold drops, handing the
-    /// stream back beside it, with the process's record where the system reads one. The system
-    /// names the process from the socket, a read that can touch the process table, so it runs on
-    /// the blocking pool. An error when the system cannot name the process, the service having
-    /// closed its end included.
+    /// Holds the dial's original peer until the returned hold drops. The record read runs
+    /// on the blocking pool. Refuses a dial whose peer ended before it could be pinned.
     pub async fn hold_serving(
         &self,
         provider: &'static str,
-        stream: UnixDomainStream,
+        connection: Option<PinnedUnixDomainStream>,
     ) -> Result<(UnixDomainStream, ProviderServiceHold), HoldServingError> {
-        let (stream, read) = tokio::task::spawn_blocking(move || {
-            let read = unix_domain_peer_process(&stream).map(|peer| peer.map(ServicePeer::read));
-            (stream, read)
-        })
-        .await
-        .map_err(|join_error| HoldServingError::Read(io::Error::other(join_error)))?;
-        let peer = read
-            .map_err(HoldServingError::Read)?
-            .ok_or(HoldServingError::PeerClosed)?;
+        let (stream, process) = connection.ok_or(HoldServingError::PeerClosed)?.into_parts();
+        let peer = tokio::task::spawn_blocking(move || ServicePeer::read(process))
+            .await
+            .map_err(|join_error| HoldServingError::Read(io::Error::other(join_error)))?;
         Ok((stream, self.hold(provider, peer)?))
     }
 
