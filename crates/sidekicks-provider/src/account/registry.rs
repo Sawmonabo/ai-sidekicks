@@ -53,6 +53,7 @@ use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::memory_import::MemoryImportError;
 use crate::account::observed_auth_modes::ObservedAuthModes;
 use crate::account::sign_in::ProviderAccountNotificationPublisher;
+use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountLegs};
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 use crate::wsl::{GuestHome, prepare_home};
@@ -129,7 +130,7 @@ static RECORD_RESET_CREDITS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET reset_credits_available = @reset_credits_available, updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id AND removal_intent = 0"
+   WHERE account_id = @account_id AND credential_generation = @generation AND removal_intent = 0"
     )
 });
 
@@ -586,18 +587,18 @@ impl ProviderAccountRegistry {
             .map_err(refusal_or_failure)
     }
 
-    /// Stores `available`, the limit resets `account_id` can redeem as its last limits read
-    /// counted them, `None` where the read carried no count. Fails with
-    /// [`ProviderAccountRegistryError::NotFound`] for an account not registered or being removed.
+    /// Store the available reset count, or none if the provider omitted it.
+    /// A removed account or a replaced generation returns `NotFound`.
     pub async fn record_reset_credits(
         &self,
-        account_id: &ProviderAccountId,
+        account: &RegisteredAccount,
         available: Option<u32>,
     ) -> Result<(), ProviderAccountRegistryError> {
         self.write(vec![WriteStatement {
             sql: Cow::Borrowed(RECORD_RESET_CREDITS_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
-                text_binding("@account_id", account_id.as_str()),
+                text_binding("@account_id", account.account_id.as_str()),
+                credential_generation_binding("@generation", account.credential_generation),
                 (
                     Cow::Borrowed("@reset_credits_available"),
                     available.map_or(Value::Null, |count| Value::Integer(i64::from(count))),

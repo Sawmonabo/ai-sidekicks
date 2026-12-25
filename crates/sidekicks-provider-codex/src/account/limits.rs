@@ -19,6 +19,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
+use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation,
@@ -65,12 +66,12 @@ pub(super) async fn observe_codex_limits(
     folders: ProviderAccountFolders,
 ) -> Result<ProviderObservation, DriverError> {
     // An API-key account's read runs on its own kind of home, whose service is handed the key.
-    let mode = legs
+    let registered = legs
         .accounts()?
         .read(provider_account_id.clone())
         .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?
-        .observed_auth_mode;
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let mode = registered.observed_auth_mode;
     let codex_home = folders.configuration_folder;
     let before = read_codex_auth_file(&codex_home)
         .await
@@ -107,7 +108,7 @@ pub(super) async fn observe_codex_limits(
     };
     if let Some(reset_credits) = reset_credits {
         legs.accounts()?
-            .record_reset_credits(&provider_account_id, reset_credits)
+            .record_reset_credits(&registered, reset_credits)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
     }
@@ -125,7 +126,7 @@ pub(super) async fn observe_codex_limits(
         (ProviderObservation::RefusedInBand | ProviderObservation::Unanswered, Some(message)) => {
             judge_renewal(
                 legs,
-                provider_account_id,
+                &registered,
                 &codex_home,
                 before,
                 observation,
@@ -182,14 +183,14 @@ async fn read_refreshed_at(codex_home: &Path) -> Result<Option<WireInstant>, Dri
 // renewal leaves it.
 async fn judge_renewal(
     legs: &CodexAccountLegs,
-    provider_account_id: ProviderAccountId,
+    account: &RegisteredAccount,
     codex_home: &Path,
     before: Option<CodexAuthFile>,
     observation: ProviderObservation,
     message: &str,
 ) -> Result<ProviderObservation, DriverError> {
     let Some(before) = before else {
-        lock(&legs.dead_renewals).remove(&provider_account_id);
+        lock(&legs.dead_renewals).remove(&account.account_id);
         return Ok(observation);
     };
     let needed_renewal = before
@@ -207,10 +208,16 @@ async fn judge_renewal(
     });
     let mut dead_renewals = lock(&legs.dead_renewals);
     if !is_unchanged {
-        dead_renewals.remove(&provider_account_id);
+        dead_renewals.remove(&account.account_id);
         return Ok(observation);
     }
-    let count = dead_renewals.entry(provider_account_id).or_default();
+    let (generation, count) = dead_renewals
+        .entry(account.account_id.clone())
+        .or_insert((account.credential_generation, 0));
+    if *generation != account.credential_generation {
+        *generation = account.credential_generation;
+        *count = 0;
+    }
     *count = count.saturating_add(1);
     Ok(if *count >= DEAD_RENEWALS_FOR_SIGN_IN_GONE {
         sign_in_gone(message)

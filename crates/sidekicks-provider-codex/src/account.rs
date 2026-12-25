@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use secrecy::SecretString;
-use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, ProviderAccountId, ProviderAuthMode,
+};
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -77,9 +79,8 @@ pub(crate) struct CodexAccountLegs {
     // The status read each account's last finished sign-in took on its own connection, until the
     // broker observes it; shared with each running sign-in's task.
     finished_sign_ins: Arc<FinishedSignInReads>,
-    // Each account's limits reads in a row whose needed renewal left its `auth.json` unchanged,
-    // kept in memory as the observer's own misses are.
-    dead_renewals: Mutex<HashMap<ProviderAccountId, u8>>,
+    // Consecutive dead renewals for each account's current credential generation.
+    dead_renewals: Mutex<HashMap<ProviderAccountId, (CredentialGeneration, u8)>>,
     // The daemon's lock on account homes, which each renewal holds.
     account_home_lock: Arc<PortRegistration<Arc<AccountHomeLock>>>,
     // The renewals in flight, one per account, made at the first once the lock is registered.
