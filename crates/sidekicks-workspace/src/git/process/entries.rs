@@ -54,7 +54,7 @@ impl GitRunner {
                 &executable,
                 prepared.arguments,
                 prepared.environment,
-                false,
+                None,
                 Stdio::piped(),
             )
             .await?;

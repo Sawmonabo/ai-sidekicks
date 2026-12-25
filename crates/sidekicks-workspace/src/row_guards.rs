@@ -65,12 +65,8 @@ pub(crate) async fn probe_filesystem_path(
     let checked_at = WireInstant::now();
     let checked = match place {
         Some(Place::Wsl(place)) => {
-            sidekicks_platforms::wsl::request(
-                git.spawner(),
-                place,
-                &Request(Work::Check(path.to_owned())),
-            )
-            .await
+            git.guest_read(place, &Request(Work::Check(path.to_owned())))
+                .await
         }
         _ => read_within_ceiling(path, |path| std::fs::read_dir(path).map(drop)).await,
     };

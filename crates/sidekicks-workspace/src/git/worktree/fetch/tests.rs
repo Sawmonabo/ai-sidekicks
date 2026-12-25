@@ -1,23 +1,28 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rusqlite::params;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::WallClockTimer;
+use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::scheduler::Scheduler;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::open_log;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
-use super::{BackgroundFetch, BackgroundFetchDeps, FetchCounts, FetchedRepository};
+use super::{BackgroundFetch, BackgroundFetchDeps, FetchCounts};
 use crate::git::process::environment::find_git_executable;
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{GitRunner, test_git_runner_with_environment};
 use crate::git::worktree::schema::schema_parts;
+use crate::row_guards::COMMON_DIR_METADATA_PATH;
+use crate::service::WORKSPACE_SERVICE_STATEMENT_CAPACITY;
 use crate::test_rows::project_and_mount_rows;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -36,6 +41,9 @@ impl Fixture {
         let database = TestDatabase::new(schema_parts());
         let log = open_log(&database, None).await;
         let repository = make_test_repository(&git, scratch, "repository").await;
+        let repository = resolve_real_path(&repository)
+            .await
+            .expect("the test repository resolves");
         let mount_id = mint_uuid_v7().to_string();
         let connection = database.reader();
         for row in project_and_mount_rows(&mount_id, None) {
@@ -45,12 +53,26 @@ impl Fixture {
         }
         connection
             .execute(
-                "UPDATE repo_mounts SET canonical_root = ?1 WHERE id = ?2",
-                params![repository.to_string_lossy(), mount_id],
+                "UPDATE repo_mounts
+                    SET canonical_root = ?1, metadata = json_set(metadata, ?2, ?3)
+                  WHERE id = ?4",
+                params![
+                    repository.to_str().expect("the checkout path is text"),
+                    COMMON_DIR_METADATA_PATH,
+                    repository
+                        .join(".git")
+                        .to_str()
+                        .expect("the Git path is text"),
+                    mount_id,
+                ],
             )
             .expect("the mount points at the repository");
         let fetch = BackgroundFetch::new(BackgroundFetchDeps {
             git: git.clone(),
+            reads: Arc::new(DatabaseReadPool::new(
+                database.path(),
+                WORKSPACE_SERVICE_STATEMENT_CAPACITY,
+            )),
             writer: Arc::clone(&log.writer),
             scheduler: Arc::new(Scheduler::start(
                 Arc::new(WallClockTimer::new().expect("the wall-clock timer is made")),
@@ -64,14 +86,6 @@ impl Fixture {
             mount: RepoMountId::new(&mount_id).expect("a minted id is a mount id"),
             repository,
             fetch,
-        }
-    }
-
-    fn fetched_repository(&self) -> FetchedRepository {
-        FetchedRepository {
-            repo_mount_id: self.mount,
-            repository_root: self.repository.clone(),
-            place: None,
         }
     }
 
@@ -124,17 +138,21 @@ async fn a_fetch_asked_for_a_password_runs_no_askpass_program_and_records_its_fa
         .await
         .expect("a local listener binds");
     let address = listener.local_addr().expect("the listener's address reads");
+    let challenged = Arc::new(AtomicBool::new(false));
+    let answered = Arc::clone(&challenged);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut request = [0_u8; 4096];
-            if stream.read(&mut request).await.is_ok() {
-                let answered = stream
+            if matches!(stream.read(&mut request).await, Ok(1..))
+                && stream
                     .write_all(
                         b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\n\
                           Content-Length: 0\r\nConnection: close\r\n\r\n",
                     )
-                    .await;
-                drop(answered);
+                    .await
+                    .is_ok()
+            {
+                answered.store(true, Ordering::Release);
             }
         }
     });
@@ -150,12 +168,15 @@ async fn a_fetch_asked_for_a_password_runs_no_askpass_program_and_records_its_fa
     )
     .await;
 
-    let _hold = fixture.fetch.keep_fresh(fixture.fetched_repository());
+    let _hold = fixture.fetch.keep_fresh(fixture.mount);
     fixture.wait_for(|counts| counts.ended == 1).await;
 
     let (fetched_at, failed_at) = fixture.recorded();
     assert_eq!(fetched_at, None);
-    assert!(failed_at.is_some(), "the failure is recorded");
+    assert!(
+        challenged.load(Ordering::Acquire) && failed_at.is_some(),
+        "the remote asked for credentials and the failed fetch was recorded"
+    );
     let trace = std::fs::read_to_string(&trace).expect("git's trace reads");
     assert!(
         !trace

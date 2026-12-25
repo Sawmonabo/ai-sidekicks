@@ -20,7 +20,7 @@ use super::{
 };
 use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::SELECT_IDENTITY_HOLDER_SQL;
-use crate::repo::root_resolver::{has_visible_git_entry, require_unicode_path};
+use crate::repo::root_resolver::{RepoRootResolver, has_visible_git_entry, require_unicode_path};
 use crate::row_guards::{COMMON_DIR_METADATA_PATH, ROOT_COMMIT_METADATA_PATH};
 use crate::service::root_mismatch;
 use crate::trust_envelope::same_location;
@@ -87,14 +87,14 @@ impl RepoMountHealthReprobe {
     /// has one; a managed mount has no repository identity to keep.
     pub(super) async fn record_root_commit(
         &self,
+        resolver: &RepoRootResolver,
         mount: &AttachedMount,
     ) -> Result<(), MountPassFailure> {
         if mount.has_root_commit || mount.common_dir_anchor.is_none() || self.stop.is_cancelled() {
             return Ok(());
         }
         let repo_mount_id = mount.id;
-        let Some(root_commit) = self
-            .resolver
+        let Some(root_commit) = resolver
             .read_root_commit(mount.place.as_ref(), &mount.canonical_root)
             .await
             .map_err(|source| MountPassFailure::RootCommitRead {
@@ -142,13 +142,13 @@ impl RepoMountHealthReprobe {
             return Err(root_mismatch().into());
         }
         if let Some(common) = resolved.common_folder {
-            self.record_git(&mount, &common).await?;
+            self.record_git(&self.resolver, &mount, &common).await?;
             return Err(RepoRefusal::GitAlreadyInitialized.into());
         }
         self.resolver
             .initialize_git(mount.place.as_ref(), root)
             .await?;
-        self.adopt_git(&mount).await
+        self.adopt_git(&self.resolver, &mount).await
     }
 
     async fn read_for_git(
@@ -172,19 +172,23 @@ impl RepoMountHealthReprobe {
     ) -> Result<bool, GitInitializationError> {
         let _hold = self.passes.acquire(repo_mount_id).await;
         let mount = self.read_for_git(repo_mount_id).await?;
-        if !self.git_entry(&mount, root).await? {
+        if !Self::git_entry(&self.resolver, &mount, root).await? {
             return Ok(false);
         }
         if mount.vcs_type == VcsType::None {
-            self.adopt_git(&mount).await?;
+            self.adopt_git(&self.resolver, &mount).await?;
         }
         Ok(true)
     }
 
-    async fn git_entry(&self, mount: &AttachedMount, root: &Path) -> Result<bool, RepoRefusal> {
+    async fn git_entry(
+        resolver: &RepoRootResolver,
+        mount: &AttachedMount,
+        root: &Path,
+    ) -> Result<bool, RepoRefusal> {
         if let Some(sidekicks_contracts::place::Place::Wsl(place)) = &mount.place {
             return crate::wsl::repository(
-                &self.resolver.git,
+                &resolver.git,
                 place,
                 crate::wsl::Work::GitEntry(root.to_owned()),
             )
@@ -195,17 +199,21 @@ impl RepoMountHealthReprobe {
 
     pub(super) async fn adopt_git_if_present(
         &self,
+        resolver: &RepoRootResolver,
         mount: &AttachedMount,
     ) -> Result<(), GitInitializationError> {
-        if self.git_entry(mount, &mount.canonical_root).await? {
-            self.adopt_git(mount).await?;
+        if Self::git_entry(resolver, mount, &mount.canonical_root).await? {
+            self.adopt_git(resolver, mount).await?;
         }
         Ok(())
     }
 
-    async fn adopt_git(&self, mount: &AttachedMount) -> Result<(), GitInitializationError> {
-        let resolved = self
-            .resolver
+    async fn adopt_git(
+        &self,
+        resolver: &RepoRootResolver,
+        mount: &AttachedMount,
+    ) -> Result<(), GitInitializationError> {
+        let resolved = resolver
             .resolve_canonical_root(mount.place.as_ref(), &mount.canonical_root)
             .await?;
         if !same_location(
@@ -215,16 +223,17 @@ impl RepoMountHealthReprobe {
         ) {
             return Err(root_mismatch().into());
         }
-        self.record_git(mount, &resolved.common_folder).await
+        self.record_git(resolver, mount, &resolved.common_folder)
+            .await
     }
 
     async fn record_git(
         &self,
+        resolver: &RepoRootResolver,
         mount: &AttachedMount,
         common: &Path,
     ) -> Result<(), GitInitializationError> {
-        let root_commit = self
-            .resolver
+        let root_commit = resolver
             .read_root_commit(mount.place.as_ref(), &mount.canonical_root)
             .await?;
         let results = self

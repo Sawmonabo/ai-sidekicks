@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::{askpass_socket_path, inotify_watch_ceiling};
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::live_folders::{
@@ -109,7 +110,7 @@ pub(crate) struct RepoServices {
     pub(crate) folder_watch: Arc<WorkingFolderWatcher>,
     /// Each live project's repository fetched in the background; the stop stops it.
     pub(crate) fetch: Arc<BackgroundFetch>,
-    /// Each live session's working folder held watched and its repository fetched.
+    /// Fetches of live projects and the watches held on native working folders.
     pub(crate) live_folders: Arc<LiveSessionFolders>,
     /// A repository's branches, for the new-worktree form.
     pub(crate) branches: Arc<BranchListReader>,
@@ -238,6 +239,7 @@ pub(crate) fn build_repo_services(
     ));
     let fetch = Arc::new(BackgroundFetch::new(BackgroundFetchDeps {
         git: git.clone(),
+        reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         scheduler: Arc::clone(&scheduler),
     }));
@@ -334,7 +336,9 @@ pub(crate) async fn start_repo_attachments(
             async { Ok(()) }.boxed()
         },
     )?;
-    if let Err(error) = services.live_folders.start(followers).await {
+    let attachments = services.mounts.attach_notice().subscribe();
+    let git_added = services.mount_health.on_git_added();
+    if let Err(error) = services.live_folders.start(followers, attachments).await {
         health_tick.cancel();
         // The start attaches its follow before the read that failed.
         tokio::join!(services.live_folders.stop(), services.fetch.stop());
@@ -344,6 +348,7 @@ pub(crate) async fn start_repo_attachments(
         Arc::clone(&services.mount_health),
         Arc::clone(&services.live_folders),
         tick,
+        git_added,
         services.folder_watch.on_repository_change(),
         services.scheduler.on_wake(),
         services.stop.clone(),
@@ -380,11 +385,11 @@ async fn reprobe_mount_health(
     health: Arc<RepoMountHealthReprobe>,
     live_folders: Arc<LiveSessionFolders>,
     tick: Arc<Notify>,
+    mut git_added: broadcast::Receiver<RepoMountId>,
     mut changes: broadcast::Receiver<PathBuf>,
     mut wakes: broadcast::Receiver<WakeSignal>,
     stop: CancellationToken,
 ) {
-    let mut git_added = health.on_git_added();
     log_reprobe_failure(health.start_probe().await);
     let mut is_waking = true;
     loop {

@@ -32,7 +32,7 @@ pub(crate) struct Command {
 pub(crate) enum Action {
     Run(Duration),
     Entries { separator: u8, timeout: Duration },
-    Progress,
+    ControlledProgress,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,9 +89,13 @@ pub(crate) async fn open(
         input_bytes: call.input.as_ref().map(Vec::len),
         action,
     }));
-    let mut stream = wsl::open(git.spawner(), place, &request)
-        .await
-        .map_err(GitError::Start)?;
+    let mut stream = match git.launch_policy {
+        wsl::LaunchPolicy::AllowBoot => wsl::open(git.spawner(), place, &request).await,
+        wsl::LaunchPolicy::RunningOnly => wsl::observe(git.spawner(), place, &request)
+            .await
+            .and_then(|stream| stream.ok_or_else(|| io::ErrorKind::NotConnected.into())),
+    }
+    .map_err(GitError::Start)?;
     if let Some(bytes) = call.input {
         stream.write_all(&bytes).await.map_err(GitError::Read)?;
     }
@@ -219,7 +223,7 @@ pub(crate) async fn serve(
                 stderr,
             })
         }
-        Action::Progress => return streamed_git::serve(git, call, stream).await,
+        Action::ControlledProgress => return streamed_git::serve(git, call, stream).await,
     };
     let (outcome, stdout, stderr) = match ran {
         Ok(output) => (Outcome::Success, output.stdout, output.stderr),

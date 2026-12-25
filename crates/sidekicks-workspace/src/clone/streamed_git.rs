@@ -91,7 +91,7 @@ pub(crate) async fn run_streamed_git(
     if let Some(Place::Wsl(place)) = place {
         return follow(git, place, call, cancel, shutdown, on_stderr).await;
     }
-    let mut tree = git.start(call).await.map_err(StreamedGitError::Start)?;
+    let mut tree = start_until_stopped(git.start(call, cancel, shutdown), cancel, shutdown).await?;
     let stderr = tree
         .take_stderr()
         .expect("a started git's standard error is piped");
@@ -119,6 +119,29 @@ pub(crate) async fn run_streamed_git(
     })
 }
 
+// A canceled start drops its pending lookup or stream. The spawner checks again just before
+// launching, in case the command was already queued.
+async fn start_until_stopped<T>(
+    start: impl Future<Output = Result<T, GitError>>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<T, StreamedGitError> {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Err(GitError::Start(io::ErrorKind::Interrupted.into())),
+        () = cancel.cancelled() => Err(GitError::Start(io::ErrorKind::Interrupted.into())),
+        started = start => started,
+    }
+    .map_err(StreamedGitError::Start)
+}
+
+#[derive(Serialize, Deserialize)]
+enum Control {
+    Start,
+    Cancel,
+    Shutdown,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Update {
     Output(Vec<u8>),
@@ -138,21 +161,32 @@ async fn follow(
     shutdown: &CancellationToken,
     mut on_stderr: impl FnMut(&str),
 ) -> Result<StreamedGitExit, StreamedGitError> {
-    let stream = transport::open(git, place, call, Action::Progress)
-        .await
-        .map_err(StreamedGitError::Start)?;
-    let (mut updates, mut controls) = stream.split();
+    let launch = async {
+        let stream = transport::open(git, place, call, Action::ControlledProgress).await?;
+        let (updates, mut controls) = stream.split();
+        // Opening the channel can take time. Hand over the launch only while still held.
+        if cancel.is_cancelled() || shutdown.is_cancelled() {
+            return Err(GitError::Start(io::ErrorKind::Interrupted.into()));
+        }
+        controls
+            .reply(&Control::Start)
+            .await
+            .map_err(GitError::Start)?;
+        Ok((updates, controls))
+    };
+    let (mut updates, mut controls) = start_until_stopped(launch, cancel, shutdown).await?;
     let mut decoder = Utf8StreamDecoder::default();
     let mut stopping = false;
     loop {
         let update = tokio::select! {
-            () = cancel.cancelled(), if !stopping => {
-                controls.reply(&false).await.map_err(StreamedGitError::Stop)?;
+            biased;
+            () = shutdown.cancelled(), if !stopping => {
+                controls.reply(&Control::Shutdown).await.map_err(StreamedGitError::Stop)?;
                 stopping = true;
                 continue;
             }
-            () = shutdown.cancelled(), if !stopping => {
-                controls.reply(&true).await.map_err(StreamedGitError::Stop)?;
+            () = cancel.cancelled(), if !stopping => {
+                controls.reply(&Control::Cancel).await.map_err(StreamedGitError::Stop)?;
                 stopping = true;
                 continue;
             }
@@ -182,13 +216,24 @@ async fn follow(
 
 /// Streams progress from the distribution until Git exits or its owner asks it to stop.
 pub(crate) async fn serve(git: &GitRunner, call: GitCall, stream: WslStream) -> io::Result<()> {
-    let mut tree = git.start(call).await.map_err(io::Error::other)?;
+    let (mut controls, mut updates) = stream.split();
+    if !matches!(controls.read_reply::<Control>().await?, Control::Start) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let mut tree = tokio::select! {
+        biased;
+        command = controls.read_reply::<Control>() => {
+            cancel.cancel();
+            command?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        started = git.start(call, &cancel, &shutdown) => started.map_err(io::Error::other)?,
+    };
     let mut stderr = tree
         .take_stderr()
         .expect("a started Git has a piped standard error");
-    let (mut controls, mut updates) = stream.split();
-    let cancel = CancellationToken::new();
-    let shutdown = CancellationToken::new();
     let mut buffer = vec![0; OUTPUT_CHUNK_BYTES];
     let mut ended = false;
     let wait = wait_or_stop(&mut tree, &cancel, &shutdown);
@@ -196,11 +241,12 @@ pub(crate) async fn serve(git: &GitRunner, call: GitCall, stream: WslStream) -> 
     let (status, asked) = loop {
         tokio::select! {
             status = &mut wait => break status.map_err(io::Error::other)?,
-            command = controls.read_reply::<bool>(), if !cancel.is_cancelled() && !shutdown.is_cancelled() => {
-                if command? {
-                    shutdown.cancel();
-                } else {
-                    cancel.cancel();
+            command = controls.read_reply::<Control>(),
+                if !cancel.is_cancelled() && !shutdown.is_cancelled() => {
+                match command? {
+                    Control::Cancel => cancel.cancel(),
+                    Control::Shutdown => shutdown.cancel(),
+                    Control::Start => return Err(io::ErrorKind::InvalidData.into()),
                 }
             }
             read = stderr.read(&mut buffer), if !ended => {

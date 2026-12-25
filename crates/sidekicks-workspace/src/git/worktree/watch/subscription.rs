@@ -1,12 +1,14 @@
 //! A session follows its current project watch or its managed mount's shared write watch.
 //! Subscribing and following the same session take turns through lookup and attachment.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use notify::Watcher;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::{WorkingTreeChange, WorkingTreeChangeMode};
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -68,6 +70,22 @@ impl Subscription {
 }
 
 impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
+    /// Sessions with open readers, including archived sessions and readers awaiting a folder.
+    /// A change on one mount can skip readers already attached elsewhere.
+    pub fn subscribed_sessions(&self, mount: Option<RepoMountId>) -> BTreeSet<SessionId> {
+        self.shared
+            .lock_state()
+            .subscriptions
+            .values()
+            .filter(|sub| match (&sub.source, mount) {
+                (Some(Source::Project(folder, _)), Some(id)) => folder.repo_mount_id == id,
+                (Some(Source::Managed(_)), Some(_)) => false,
+                (None, _) | (_, None) => true,
+            })
+            .map(|sub| sub.session_id)
+            .collect()
+    }
+
     /// Follow a session's folder until the returned subscription drops.
     /// Fails for an unknown session, a stopped watch or an unreadable project folder.
     pub async fn subscribe(
@@ -96,7 +114,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             shared: Arc::downgrade(&self.shared),
             subscription_id,
         };
-        let target = self.read_target(session_id).await?;
+        let target = self.read_target(session_id, None).await?;
         self.attach(subscription_id, target.as_ref(), Attachment::Subscribe)
             .await?;
         Ok(subscription)
@@ -118,12 +136,13 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             // Resolving a project key can start its distribution.
             return Ok(());
         }
-        let target = match self.read_target(session_id).await {
+        let target = match self.read_target(session_id, Some(&listeners)).await {
             Ok(target) => target,
             Err(error) => {
-                // Readers still need to retire a stale answer when a new folder is unreadable.
+                // An unreadable replacement must not keep the old folder or guest alive.
+                // Keep the listeners parked and invalidate their previous answers.
                 for id in listeners {
-                    self.shared.refresh_listener(id);
+                    self.attach(id, None, Attachment::Follow).await?;
                 }
                 return Err(error);
             }
@@ -149,7 +168,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     /// Mark the session's folder stale for all its readers after an allowed approval.
     /// Fails as [`subscribe`](Self::subscribe) does.
     pub async fn raise_staleness(&self, session_id: &SessionId) -> Result<(), WorkingFolderError> {
-        match self.read_target(session_id).await? {
+        match self.read_target(session_id, None).await? {
             Some(Target::Managed(folder)) => {
                 self.managed_change(folder.owner, folder.place.as_ref());
             }
@@ -181,6 +200,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     async fn read_target(
         &self,
         session_id: &SessionId,
+        following: Option<&[u64]>,
     ) -> Result<Option<Target>, WorkingFolderError> {
         let session = *session_id;
         let working = self
@@ -202,6 +222,17 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 place,
                 repository: Arc::new(repository),
             })));
+        }
+        // The last listener can disappear during the database read. Only a remaining
+        // subscription needs a project key when moving the session's watches.
+        if let Some(listeners) = following {
+            let state = self.shared.lock_state();
+            if !listeners
+                .iter()
+                .any(|id| state.subscriptions.contains_key(id))
+            {
+                return Ok(None);
+            }
         }
         let key = folder_key(&self.shared.deps.git, place.as_ref(), &folder)
             .await

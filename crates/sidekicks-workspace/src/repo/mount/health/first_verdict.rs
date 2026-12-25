@@ -26,8 +26,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
 use super::{
-    AttachedMount, MountHealthReadError, MountPassFailure, ProbeTimeoutReading,
-    RepoMountHealthReprobe,
+    AttachedMount, MountHealthReadError, MountPassFailure, ProbeReason, RepoMountHealthReprobe,
 };
 
 /// Where a mount's row records the mount a re-attach or a move replaced with it while its first
@@ -103,15 +102,13 @@ UPDATE repo_mounts
 });
 
 impl RepoMountHealthReprobe {
-    /// Re-probes the one mount `repo_mount_id`, sending the first verdict it owes when a
-    /// re-attach or a move just made it. Fails as one mount's pass fails, with
-    /// [`MountPassFailure::FirstVerdictUnsent`] when the probe gave no verdict for a mount that
-    /// owes one.
+    /// Re-probes one mount on a send, re-attach or move. Fails as the mount's pass does,
+    /// including [`MountPassFailure::FirstVerdictUnsent`] when it still owes a verdict.
     pub(crate) async fn reprobe_mount(
         &self,
         repo_mount_id: RepoMountId,
     ) -> Result<(), Arc<MountPassFailure>> {
-        self.request_pass(repo_mount_id, ProbeTimeoutReading::NoVerdict)
+        self.request_pass(repo_mount_id, ProbeReason::Explicit)
             .await
     }
 

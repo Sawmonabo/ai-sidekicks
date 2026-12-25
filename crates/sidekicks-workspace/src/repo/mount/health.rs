@@ -12,8 +12,8 @@
 //!   was, so the next pass sends it again.
 //! - A mount a re-attach or a move made owes its first verdict, naming the mount it replaced, to
 //!   each session on it until every one has it (see `first_verdict`).
-//! - Mounts are probed as many at once as the machine has processors, one pass per mount at a
-//!   time; every call that arrives during a mount's pass is served by the one pass after it.
+//! - Probe at most one mount per processor and run one pass per mount at a time. Refreshes
+//!   share a pass. An explicit request can start a guest that a background refresh skipped.
 //! - A probe's file reads are held to the bounded read's ceiling: a root that does not open in
 //!   time, or whose resolve then gets no answer in time, reads `unreachable`.
 //! - Each probe is bounded by the git runner's bound. A probe that runs out of time reads
@@ -43,6 +43,7 @@ use sidekicks_contracts::repo::mount::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_platforms::wsl;
 use sidekicks_std::bounded_wait::wait_within;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
@@ -293,13 +294,13 @@ pub enum ReprobeError {
     Passes(#[from] SettleFailures<Arc<MountPassFailure>>),
 }
 
-// What a probe that runs out of time reads as.
-#[derive(Clone, Copy, Debug)]
-enum ProbeTimeoutReading {
-    // At the service's start, before any verdict was sent.
-    Unreachable,
-    // After it.
-    NoVerdict,
+// Only a send, re-attach or move can start a guest. Only startup infers an
+// unreachable root on timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeReason {
+    Startup,
+    Refresh,
+    Explicit,
 }
 
 // An attached mount's row, owned so a probe's task can carry it.
@@ -327,7 +328,7 @@ impl AttachedMount {
     }
 }
 
-type ProbeTask = JoinHandle<Result<RepoMountHealth, MountHealthProbeError>>;
+type ProbeTask = JoinHandle<Result<Option<RepoMountHealth>, MountHealthProbeError>>;
 
 // What the re-probe remembers of one mount.
 #[derive(Default)]
@@ -336,8 +337,10 @@ struct MountMemory {
     heard: HashMap<SessionId, RootVerdict>,
     // The health the mount's last pass read.
     health: Option<RepoMountHealth>,
-    // Every pass request numbered below this was served by a pass that started after it.
+    // Requests below this number all started before the last pass.
     served_below: u64,
+    // An observation of a sleeping guest cannot satisfy a pending explicit request.
+    was_explicit: bool,
     // The failure of the mount's last pass, which the requests it served answer with.
     last_failure: Option<Arc<MountPassFailure>>,
     // A probe a pass stopped waiting for, still running.
@@ -391,23 +394,12 @@ impl RepoMountHealthReprobe {
         }
     }
 
-    // Startup and wake must not boot a distribution solely to refresh a background verdict.
-    fn awake_mounts(&self, mounts: Vec<AttachedMount>) -> Vec<RepoMountId> {
-        let states = sidekicks_platforms::wsl::statuses(self.resolver.git.spawner());
-        mounts.into_iter().filter(|mount| match &mount.place {
-            Some(Place::Wsl(place)) => states.iter().any(|(known, status)| {
-                place == known && matches!(status, sidekicks_contracts::daemon::status::DaemonWslDistributionStatus::Running {})
-            }),
-            _ => true,
-        }).map(|mount| mount.id).collect()
-    }
-
     /// Probes attached mounts in active places. A mount whose probe runs out of time
     /// reads `unreachable`. Fails as [`reprobe`](Self::reprobe) does.
     pub async fn start_probe(&self) -> Result<(), ReprobeError> {
         let mounts = self.read_attached_mounts().await?;
         self.read_distributions(&mounts).await;
-        self.probe_each(self.awake_mounts(mounts), ProbeTimeoutReading::Unreachable)
+        self.probe_each(self.awake_mounts(mounts), ProbeReason::Startup)
             .await
     }
 
@@ -421,7 +413,7 @@ impl RepoMountHealthReprobe {
         let attached: HashSet<RepoMountId> = mounts.iter().map(|mount| mount.id).collect();
         self.lock_mounts()
             .retain(|repo_mount_id, _| attached.contains(repo_mount_id));
-        self.probe_each(self.awake_mounts(mounts), ProbeTimeoutReading::NoVerdict)
+        self.probe_each(self.awake_mounts(mounts), ProbeReason::Refresh)
             .await
     }
 
@@ -460,19 +452,18 @@ impl RepoMountHealthReprobe {
             .collect();
         repo_mount_ids.sort_unstable();
         repo_mount_ids.dedup();
-        self.probe_each(repo_mount_ids, ProbeTimeoutReading::NoVerdict)
-            .await
+        self.probe_each(repo_mount_ids, ProbeReason::Refresh).await
     }
 
     async fn probe_each(
         &self,
         repo_mount_ids: Vec<RepoMountId>,
-        on_timeout: ProbeTimeoutReading,
+        reason: ProbeReason,
     ) -> Result<(), ReprobeError> {
         map_with_processor_bound(
             repo_mount_ids,
             "re-probing the health of repo mounts",
-            |repo_mount_id| self.request_pass(repo_mount_id, on_timeout),
+            |repo_mount_id| self.request_pass(repo_mount_id, reason),
         )
         .await?;
         Ok(())
@@ -483,7 +474,7 @@ impl RepoMountHealthReprobe {
     async fn request_pass(
         &self,
         repo_mount_id: RepoMountId,
-        on_timeout: ProbeTimeoutReading,
+        reason: ProbeReason,
     ) -> Result<(), Arc<MountPassFailure>> {
         let request = self.pass_requests.fetch_add(1, Ordering::SeqCst);
         let hold = tokio::select! {
@@ -494,13 +485,15 @@ impl RepoMountHealthReprobe {
         {
             let mut mounts = self.lock_mounts();
             let memory = mounts.entry(repo_mount_id).or_default();
-            if memory.served_below > request {
+            if memory.served_below > request
+                && (reason != ProbeReason::Explicit || memory.was_explicit)
+            {
                 return memory.last_failure.clone().map_or(Ok(()), Err);
             }
-            // Every request numbered so far is served by this pass, which starts after each.
+            memory.was_explicit = reason == ProbeReason::Explicit;
             memory.served_below = self.pass_requests.load(Ordering::SeqCst);
         }
-        let outcome = self.run_pass(&hold, on_timeout).await.map_err(Arc::new);
+        let outcome = self.run_pass(&hold, reason).await.map_err(Arc::new);
         if let Some(memory) = self.lock_mounts().get_mut(&repo_mount_id) {
             memory.last_failure = outcome.as_ref().err().cloned();
         }
@@ -511,7 +504,7 @@ impl RepoMountHealthReprobe {
     async fn run_pass(
         &self,
         hold: &KeyHold<'_, RepoMountId>,
-        on_timeout: ProbeTimeoutReading,
+        reason: ProbeReason,
     ) -> Result<(), MountPassFailure> {
         let repo_mount_id = *hold.key();
         if self.stop.is_cancelled() {
@@ -532,7 +525,11 @@ impl RepoMountHealthReprobe {
             self.lock_mounts().remove(&repo_mount_id);
             return Ok(());
         };
-        let Some(health) = self.probe_within_bound(&mount, on_timeout).await? else {
+        let mut resolver = self.resolver.clone();
+        if reason != ProbeReason::Explicit {
+            resolver.git = resolver.git.running_guests_only();
+        }
+        let Some(health) = self.probe_within_bound(&mount, reason, &resolver).await? else {
             return self.answer_no_verdict(&mount);
         };
         let verdict = RootVerdict::of(&health);
@@ -617,11 +614,11 @@ impl RepoMountHealthReprobe {
             Ok(())
         };
         let recorded = if verdict == RootVerdict::Healthy && mount.vcs_type == VcsType::None {
-            self.adopt_git_if_present(&mount)
+            self.adopt_git_if_present(&resolver, &mount)
                 .await
                 .map_err(MountPassFailure::from)
         } else if verdict == RootVerdict::Healthy {
-            self.record_root_commit(&mount).await
+            self.record_root_commit(&resolver, &mount).await
         } else {
             Ok(())
         };
@@ -673,20 +670,21 @@ impl RepoMountHealthReprobe {
     async fn probe_within_bound(
         &self,
         mount: &AttachedMount,
-        on_timeout: ProbeTimeoutReading,
+        reason: ProbeReason,
+        resolver: &RepoRootResolver,
     ) -> Result<Option<RepoMountHealth>, MountPassFailure> {
         let repo_mount_id = mount.id;
-        let mut probe = self.take_or_start_probe(mount);
+        let mut probe = self.take_or_start_probe(mount, reason, resolver);
         let probed = wait_within(Pin::new(&mut probe), GIT_COMMAND_TIMEOUT, Some(&self.stop)).await;
         let Some(probed) = probed else {
             // Still running; the next pass waits on it instead of starting another.
             if let Some(memory) = self.lock_mounts().get_mut(&repo_mount_id) {
                 memory.probe_in_flight = Some(probe);
             }
-            return self.read_timed_out_probe(mount, on_timeout);
+            return self.read_timed_out_probe(mount, reason);
         };
         match probed {
-            Ok(Ok(health)) => Ok(Some(health)),
+            Ok(Ok(health)) => Ok(health),
             Ok(Err(MountHealthProbeError::GitUnanswered(refusal))) => {
                 tracing::warn!(
                     error = &refusal as &(dyn Error + 'static),
@@ -712,14 +710,14 @@ impl RepoMountHealthReprobe {
     fn read_timed_out_probe(
         &self,
         mount: &AttachedMount,
-        on_timeout: ProbeTimeoutReading,
+        reason: ProbeReason,
     ) -> Result<Option<RepoMountHealth>, MountPassFailure> {
         let repo_mount_id = mount.id;
         if self.stop.is_cancelled() {
             return Ok(None);
         }
-        match on_timeout {
-            ProbeTimeoutReading::NoVerdict => {
+        match reason {
+            ProbeReason::Refresh | ProbeReason::Explicit => {
                 tracing::warn!(
                     %repo_mount_id,
                     bound = ?GIT_COMMAND_TIMEOUT,
@@ -728,7 +726,7 @@ impl RepoMountHealthReprobe {
                 );
                 Ok(None)
             }
-            ProbeTimeoutReading::Unreachable => {
+            ProbeReason::Startup => {
                 tracing::warn!(
                     %repo_mount_id,
                     bound = ?GIT_COMMAND_TIMEOUT,
@@ -753,18 +751,37 @@ impl RepoMountHealthReprobe {
 
     // The mount's probe still running from an earlier pass, or a new one; a probe that finished
     // unwatched is no answer for this pass.
-    fn take_or_start_probe(&self, mount: &AttachedMount) -> ProbeTask {
+    fn take_or_start_probe(
+        &self,
+        mount: &AttachedMount,
+        reason: ProbeReason,
+        resolver: &RepoRootResolver,
+    ) -> ProbeTask {
         let in_flight = self
             .lock_mounts()
             .get_mut(&mount.id)
             .and_then(|memory| memory.probe_in_flight.take())
             .filter(|probe| !probe.is_finished());
         in_flight.unwrap_or_else(|| {
-            let resolver = self.resolver.clone();
+            let resolver = resolver.clone();
             let mount = mount.clone();
-            tokio::spawn(
-                async move { probe_repo_mount_health(&resolver, &mount.health_row()).await },
-            )
+            tokio::spawn(async move {
+                let guest = match &mount.place {
+                    Some(Place::Wsl(place)) if reason != ProbeReason::Explicit => {
+                        let Some(token) = wsl::server_disconnect(resolver.git.spawner(), place)
+                        else {
+                            return Ok(None);
+                        };
+                        Some(token)
+                    }
+                    _ => None,
+                };
+                let result = probe_repo_mount_health(&resolver, &mount.health_row()).await;
+                if guest.is_some_and(|token| token.is_cancelled()) {
+                    return Ok(None);
+                }
+                result.map(Some)
+            })
         })
     }
 

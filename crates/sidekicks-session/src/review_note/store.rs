@@ -49,6 +49,7 @@ use sidekicks_store::database::stored_column::{
     text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_workspace::git::worktree::watch::WatchSubscription;
 
 use crate::directory::lookups::{
     SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, session_exists, write_while_session_exists,
@@ -103,9 +104,6 @@ const DELETE_NOTES_SQL: &str = "DELETE FROM session_review_notes
   )
   RETURNING note_id";
 
-/// Stops following a session's working folder when called.
-pub(crate) type WorkingFolderDetach = Box<dyn FnOnce() + Send>;
-
 /// Why the session's working folder could not be read or followed for its notes; the
 /// implementation's own failure is kept as the cause.
 #[derive(Debug, thiserror::Error)]
@@ -126,14 +124,13 @@ pub(crate) trait ReviewNoteFolders: Send + Sync {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<NotedLineReader>, ReviewNoteFolderError>>;
 
-    /// Calls `on_change` on each change to the folder `session_id` works in until the returned
-    /// detach runs; `None` when the session works in no folder, so there is nothing to follow.
-    /// Fails when the folder cannot be followed.
+    /// Calls `on_change` on each change until the subscription drops, waiting through periods
+    /// with no folder. Fails when the folder cannot be followed.
     fn follow_working_folder(
         &self,
         session_id: SessionId,
         on_change: Arc<dyn Fn() + Send + Sync>,
-    ) -> BoxFuture<'_, Result<Option<WorkingFolderDetach>, ReviewNoteFolderError>>;
+    ) -> BoxFuture<'_, Result<WatchSubscription, ReviewNoteFolderError>>;
 }
 
 /// Why a review note call was refused or failed; a refused change keeps nothing.
@@ -381,12 +378,12 @@ impl SessionReviewNoteStore {
         }
         let wake = self.followers.add(session_id);
         let folder_wake = Arc::clone(&wake);
-        let folder_detach = match self
+        let subscription = match self
             .folders
             .follow_working_folder(session_id, Arc::new(move || folder_wake.notify_one()))
             .await
         {
-            Ok(detach) => detach,
+            Ok(subscription) => subscription,
             Err(error) => {
                 self.followers.remove(session_id, &wake);
                 return Err(error.into());
@@ -408,9 +405,7 @@ impl SessionReviewNoteStore {
         Ok(Box::new(move || {
             reading.abort();
             store.followers.remove(session_id, &wake);
-            if let Some(folder_detach) = folder_detach {
-                folder_detach();
-            }
+            drop(subscription);
         }))
     }
 

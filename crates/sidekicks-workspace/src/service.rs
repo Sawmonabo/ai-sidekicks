@@ -812,7 +812,8 @@ fn new_workspace_id() -> WorkspaceId {
     WorkspaceId::try_from(mint_uuid_v7()).expect("a minted UUID is a workspace id")
 }
 
-fn read_attached_mount(
+/// Reads the mount while attached. An invalid stored fact or a failed query fails the read.
+pub(crate) fn read_attached_mount(
     connection: &Connection,
     repo_mount_id: RepoMountId,
 ) -> Result<Option<AttachedMount>, WorkspaceServiceError> {

@@ -5,6 +5,7 @@
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::mount::{RepoMountHealth, RepoMountId};
+use sidekicks_platforms::wsl;
 use sidekicks_std::mutex_lock::lock;
 use std::collections::HashSet;
 use tokio::sync::broadcast;
@@ -14,6 +15,19 @@ use super::{AttachedMount, RepoMountHealthReprobe};
 use crate::project::folder_health::ProjectFolderHealth;
 
 impl RepoMountHealthReprobe {
+    /// Skip sleeping guests before scheduling. Each pass checks again under the mount lock.
+    pub(super) fn awake_mounts(&self, mounts: Vec<AttachedMount>) -> Vec<RepoMountId> {
+        mounts
+            .into_iter()
+            .filter(|mount| match &mount.place {
+                Some(Place::Wsl(place)) => wsl::is_live(self.resolver.git.spawner(), place),
+                _ => true,
+            })
+            .map(|mount| mount.id)
+            .collect()
+    }
+
+    /// Refresh the distribution list, keeping the last reading on failure.
     pub(super) async fn read_distributions(&self, mounts: &[AttachedMount]) {
         if !mounts
             .iter()
@@ -21,11 +35,13 @@ impl RepoMountHealthReprobe {
         {
             return;
         }
-        let list = match sidekicks_platforms::wsl::distributions(self.resolver.git.spawner()).await
-        {
+        let list = match wsl::distributions(self.resolver.git.spawner()).await {
             Ok(list) => list,
             Err(error) => {
-                tracing::warn!(%error,"retaining the last distribution inventory");
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "retaining the last distribution inventory"
+                );
                 return;
             }
         };

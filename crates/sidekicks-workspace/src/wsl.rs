@@ -246,7 +246,7 @@ pub(crate) async fn repository<T: DeserializeOwned>(
     place: &WslPlace,
     work: Work,
 ) -> Result<T, RepoRefusal> {
-    wsl::request(git.spawner(), place, &Request(work))
+    git.guest_read(place, &Request(work))
         .await
         .map_err(|error| refusal_of_filesystem_failure(&error))?
 }

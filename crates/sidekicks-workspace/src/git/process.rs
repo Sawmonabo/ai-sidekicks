@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_TERMINAL_DRAIN_MS;
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_platforms::wsl::{self, LaunchPolicy};
 use sidekicks_platforms::{
     ChildTree, ChildTreeOutputError, LoginEnvironment, NULL_DEVICE_PATH, PathRules, Spawner,
     path_from_program_output, read_child_exit, start_child_tree,
@@ -23,6 +24,7 @@ use sidekicks_platforms::{
 use sidekicks_std::child_run::{ChildRunError, run_child_to_end};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use environment::{GitLaunch, GitLookup, add_checkout_common_folder, git_environment};
@@ -344,6 +346,7 @@ impl GitLimits {
 #[derive(Clone)]
 pub struct GitRunner {
     spawner: Spawner,
+    launch_policy: LaunchPolicy,
     login_environment: LoginEnvironment,
     limits: GitLimits,
     lookup: Arc<Mutex<Option<GitLookup>>>,
@@ -356,10 +359,34 @@ impl GitRunner {
     pub fn new(spawner: Spawner, login_environment: LoginEnvironment, limits: GitLimits) -> Self {
         Self {
             spawner,
+            launch_policy: LaunchPolicy::AllowBoot,
             login_environment,
             limits,
             lookup: Arc::default(),
             tree_ends: TaskTracker::new(),
+        }
+    }
+
+    /// Restrict every Git operation on this runner to already connected distributions.
+    /// Local commands and other clones keep their existing behavior.
+    #[must_use]
+    pub(crate) fn running_guests_only(mut self) -> Self {
+        self.launch_policy = LaunchPolicy::RunningOnly;
+        self
+    }
+
+    /// Ask the guest for a repository observation under the runner's launch policy.
+    /// A background observation fails if the guest has stopped.
+    pub(crate) async fn guest_read<T: serde::de::DeserializeOwned>(
+        &self,
+        place: &WslPlace,
+        request: &impl wsl::Operation,
+    ) -> io::Result<T> {
+        match self.launch_policy {
+            LaunchPolicy::AllowBoot => wsl::request(&self.spawner, place, request).await,
+            LaunchPolicy::RunningOnly => wsl::request_if_running(&self.spawner, place, request)
+                .await?
+                .ok_or_else(|| io::ErrorKind::NotConnected.into()),
         }
     }
 
@@ -433,9 +460,14 @@ impl GitRunner {
     /// Starts a local call and hands back its tree, its standard error piped
     /// for the caller to read as git writes it, its standard input and output the null device and
     /// no bound on its time: the caller ends it, and dropping the tree before git exits ends it.
-    /// Fails with `NotStartable` for a call given input or a time bound, else as
-    /// [`run`](Self::run) does before git starts.
-    pub(crate) async fn start(&self, call: GitCall) -> Result<ChildTree, GitError> {
+    /// Fails with `NotStartable` for a call given input or a time bound, or if a stop or
+    /// a launch error prevents Git from starting.
+    pub(crate) async fn start(
+        &self,
+        call: GitCall,
+        cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Result<ChildTree, GitError> {
         if call.input.is_some() || call.timeout.is_some() {
             return Err(GitError::NotStartable);
         }
@@ -445,7 +477,7 @@ impl GitRunner {
             &executable,
             prepared.arguments,
             prepared.environment,
-            false,
+            Some((cancel.clone(), shutdown.clone())),
             Stdio::null(),
         )
         .await
@@ -587,14 +619,14 @@ impl GitRunner {
     }
 
     // Starts the git at `executable` with `arguments` in the login shell's environment from the
-    // spawner's thread, leading a tree of its own, its standard error piped, its standard input
-    // piped when `is_input_written` and its standard output as `stdout` sets it.
+    // spawner's thread, leading a tree of its own, its standard error piped and standard input
+    // closed. A canceled or abandoned start cannot launch after waiting on the spawner.
     async fn start_git(
         &self,
         executable: &GitLaunch,
         arguments: Vec<OsString>,
         environment: Vec<(OsString, OsString)>,
-        is_input_written: bool,
+        stops: Option<(CancellationToken, CancellationToken)>,
         stdout: Stdio,
     ) -> Result<ChildTree, GitError> {
         let command = Self::git_command(
@@ -602,12 +634,22 @@ impl GitRunner {
             &executable.login,
             arguments,
             environment,
-            is_input_written,
+            false,
             stdout,
         );
         let daemon_pid = std::process::id();
+        let abandoned = CancellationToken::new();
+        let _pending = abandoned.clone().drop_guard();
         self.spawner
-            .run(move || start_child_tree(command, daemon_pid))
+            .run(move || {
+                if abandoned.is_cancelled()
+                    || stops
+                        .is_some_and(|(cancel, stop)| cancel.is_cancelled() || stop.is_cancelled())
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                start_child_tree(command, daemon_pid)
+            })
             .await
             .map_err(GitError::Start)?
             .map_err(GitError::Start)

@@ -18,12 +18,13 @@
 //!   their own, so a remote that does not answer holds no other job. Each repository is due at once
 //!   when first held and again an interval after each of its fetches ends, and one time bound
 //!   covers a whole fetch however many remotes it asks.
-//! - The stop ends a fetch under way, which then records nothing.
+//! - The service stop or the last session leaving a project ends an active fetch.
+//! - A distribution without a live server skips this interval. Neither the listing
+//!   nor any remote's fetch can start or keep alive a guest.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -31,24 +32,29 @@ use futures::FutureExt as _;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_platforms::{ChildExit, wsl};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle, Scheduler};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::optional_text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::clone::progress::GitProgressReader;
-use crate::clone::streamed_git::run_streamed_git;
+use crate::clone::streamed_git::{CANCEL_STOP_GRACE, run_streamed_git};
 use crate::git::process::environment::NO_PROMPT_ENVIRONMENT;
 use crate::git::process::{
-    CONFIG_UNSET_EXIT_CODE, GIT_COMMAND_TIMEOUT, GitCall, GitError, GitRunner, background_read,
-    in_folder,
+    CONFIG_UNSET_EXIT_CODE, GIT_COMMAND_TIMEOUT, GitCall, GitError, GitRunner, SHUTDOWN_STOP_GRACE,
+    background_read, in_folder,
 };
+use crate::repo::root_resolver::RepoRootResolver;
+use crate::service::{AttachedMount, WorkspaceServiceError, read_attached_mount};
+use crate::trust_envelope::same_location;
 
 /// How long after one fetch of a repository ends the next begins: often enough that the figures a
 /// person reads are minutes old at most, rarely enough that a remote is asked a few times an hour.
@@ -62,27 +68,18 @@ const COUNTS_AS_OF_SQL: &str = "SELECT CASE WHEN fetch_failed_at IS NULL THEN NU
                 ELSE COALESCE(fetched_at, attached_at) END
   FROM repo_mounts WHERE id = ?";
 
-const RECORD_FETCHED_SQL: &str =
-    "UPDATE repo_mounts SET fetched_at = @now, fetch_failed_at = NULL WHERE id = @repoMountId";
+const RECORD_FETCHED_SQL: &str = "UPDATE repo_mounts SET fetched_at = @now, fetch_failed_at = NULL
+      WHERE id = @repoMountId AND state = @attached";
 
-const RECORD_FETCH_FAILED_SQL: &str =
-    "UPDATE repo_mounts SET fetch_failed_at = @now WHERE id = @repoMountId";
-
-/// The repository a held fetch keeps fresh.
-#[derive(Clone, Debug)]
-pub struct FetchedRepository {
-    /// The mount whose row keeps when its fetches last succeeded and failed.
-    pub repo_mount_id: RepoMountId,
-    /// The repository's own checkout, where the fetch runs.
-    pub repository_root: PathBuf,
-    /// Where the repository is: `None` on macOS and Linux.
-    pub place: Option<Place>,
-}
+const RECORD_FETCH_FAILED_SQL: &str = "UPDATE repo_mounts SET fetch_failed_at = @now
+      WHERE id = @repoMountId AND state = @attached";
 
 /// What the background fetch runs with.
 pub struct BackgroundFetchDeps {
     /// The daemon's git, for the remotes listing and each fetch.
     pub git: GitRunner,
+    /// The current attachment, read again before Git can update a remote's refs.
+    pub reads: Arc<DatabaseReadPool>,
     /// Where each fetch's success or failure is recorded on its mount's row.
     pub writer: Arc<DatabaseWriter>,
     /// Says when each repository is next due; the fetch itself runs outside its slot.
@@ -114,7 +111,7 @@ struct FetchShared {
 pub struct FetchCounts {
     /// Fetches begun.
     pub begun: u64,
-    /// Fetches that ended and recorded.
+    /// Attempts that finished, including a skipped or retired mount.
     pub ended: u64,
 }
 
@@ -130,7 +127,7 @@ struct FetchState {
 struct HeldRepository {
     // Tells this hold set from a later one on the same mount.
     id: u64,
-    repository: FetchedRepository,
+    retired: CancellationToken,
     hold_count: usize,
     // Its next fetch, while it waits for one.
     next_fetch: Option<ScheduledJobHandle>,
@@ -149,14 +146,15 @@ enum FetchOutcome {
     Fetched,
     // A remote's fetch failed, or git could not be run; the failure is logged.
     Failed,
-    // The stop ended it, so it records nothing.
-    Stopped,
+    // The mount was detached, the last hold ended, or a guest was asleep.
+    Skipped,
 }
 
 impl BackgroundFetch {
     /// A fetch running with `deps`, fetching nothing until a hold. Called inside the daemon's
     /// runtime, where its lane is spawned.
-    pub fn new(deps: BackgroundFetchDeps) -> Self {
+    pub fn new(mut deps: BackgroundFetchDeps) -> Self {
+        deps.git = deps.git.running_guests_only();
         let shared = Arc::new(FetchShared {
             deps,
             state: Mutex::new(FetchState::default()),
@@ -172,11 +170,9 @@ impl BackgroundFetch {
         }
     }
 
-    /// Keeps `repository` fetched until the returned hold drops: at once for the first hold on its
-    /// mount, then an interval after each fetch ends; the last hold's drop cancels its next fetch,
-    /// and a fetch under way then finishes and records.
-    pub fn keep_fresh(&self, repository: FetchedRepository) -> FetchHold {
-        let repo_mount_id = repository.repo_mount_id;
+    /// Fetches the attached repository at its first hold and periodically until its last
+    /// hold ends. The last release also ends any active fetch.
+    pub fn keep_fresh(&self, repo_mount_id: RepoMountId) -> FetchHold {
         let mut state = self.shared.lock_state();
         let id = if let Some(held) = state.held_by_mount.get_mut(&repo_mount_id) {
             held.hold_count += 1;
@@ -188,7 +184,7 @@ impl BackgroundFetch {
                 repo_mount_id,
                 HeldRepository {
                     id,
-                    repository,
+                    retired: CancellationToken::new(),
                     hold_count: 1,
                     next_fetch: None,
                 },
@@ -206,6 +202,7 @@ impl BackgroundFetch {
     /// Cancels every held repository's next fetch, ends the fetch under way, which records
     /// nothing, and waits for the lane to end; a later hold fetches nothing.
     pub async fn stop(&self) {
+        self.shared.stop.cancel();
         let held = {
             let mut state = self.shared.lock_state();
             state.due.clear();
@@ -216,7 +213,6 @@ impl BackgroundFetch {
                 next_fetch.cancel();
             }
         }
-        self.shared.stop.cancel();
         let lane = lock(&self.lane).take();
         if let Some(lane) = lane
             && let Err(error) = lane.await
@@ -281,10 +277,11 @@ impl FetchShared {
         if held.hold_count > 0 {
             return;
         }
-        if let Some(held) = state.held_by_mount.remove(repo_mount_id)
-            && let Some(next_fetch) = held.next_fetch
-        {
-            next_fetch.cancel();
+        if let Some(held) = state.held_by_mount.remove(repo_mount_id) {
+            held.retired.cancel();
+            if let Some(next_fetch) = held.next_fetch {
+                next_fetch.cancel();
+            }
         }
         state.due.retain(|due| due != repo_mount_id);
     }
@@ -297,24 +294,32 @@ impl FetchShared {
                 let mut state = self.lock_state();
                 // A release takes its mount off the queue, so a due mount is held.
                 let due = state.due.pop_front();
-                due.and_then(|repo_mount_id| state.held_by_mount.get(&repo_mount_id))
-                    .map(|held| (held.id, held.repository.clone()))
+                due.and_then(|mount| {
+                    let held = state.held_by_mount.get(&mount)?;
+                    Some((held.id, mount, held.retired.clone()))
+                })
             };
-            let Some((id, repository)) = next else {
+            let Some((id, mount, retired)) = next else {
                 tokio::select! {
                     biased;
                     () = self.stop.cancelled() => return,
                     () = self.due_added.notified() => continue,
                 }
             };
-            match self.fetch(&repository).await {
-                FetchOutcome::Stopped => return,
-                FetchOutcome::Fetched => self.record(&repository, RECORD_FETCHED_SQL).await,
-                FetchOutcome::Failed => self.record(&repository, RECORD_FETCH_FAILED_SQL).await,
+            let outcome = self.fetch(mount, &retired).await;
+            if self.stop.is_cancelled() {
+                return;
+            }
+            if !retired.is_cancelled() {
+                match outcome {
+                    FetchOutcome::Fetched => self.record(mount, RECORD_FETCHED_SQL).await,
+                    FetchOutcome::Failed => self.record(mount, RECORD_FETCH_FAILED_SQL).await,
+                    FetchOutcome::Skipped => {}
+                }
             }
             #[cfg(any(test, feature = "test-support"))]
             self.counts.send_modify(|counts| counts.ended += 1);
-            self.schedule_next(&repository.repo_mount_id, id);
+            self.schedule_next(&mount, id);
         }
     }
 
@@ -369,39 +374,95 @@ impl FetchShared {
         }
     }
 
-    // Fetches every remote of `repository`, one at a time, within one time bound; a failed remote's
-    // fetch lets the others still run.
-    async fn fetch(&self, repository: &FetchedRepository) -> FetchOutcome {
+    // A move retires a mount id, even if a new project takes the very same folder.
+    async fn attached(
+        &self,
+        mount: RepoMountId,
+    ) -> Result<Option<AttachedMount>, WorkspaceServiceError> {
+        let current = self
+            .deps
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                read_attached_mount(reader, mount)
+            })
+            .await?;
+        Ok(current.filter(|row| row.managed_session_id.is_none() && row.vcs_type == VcsType::Git))
+    }
+
+    // A failed remote lets the others run, all under one deadline and one hold set.
+    async fn fetch(&self, repo_mount_id: RepoMountId, retired: &CancellationToken) -> FetchOutcome {
         #[cfg(any(test, feature = "test-support"))]
         self.counts.send_modify(|counts| counts.begun += 1);
-        let bound = CancellationToken::new();
-        let fetching = self.fetch_remotes(repository, &bound);
-        tokio::pin!(fetching);
-        let fetched = tokio::select! {
-            fetched = &mut fetching => fetched,
-            () = tokio::time::sleep(GIT_COMMAND_TIMEOUT) => {
-                bound.cancel();
-                fetching.await
+        let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;
+        let current = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return FetchOutcome::Skipped,
+            () = retired.cancelled() => return FetchOutcome::Skipped,
+            () = sleep_until(deadline) => {
+                tracing::warn!(%repo_mount_id, "the background fetch timed out reading its mount");
+                return FetchOutcome::Failed;
+            }
+            current = self.attached(repo_mount_id) => current,
+        };
+        let repository = match current {
+            Ok(Some(repository)) => repository,
+            Ok(None) => return FetchOutcome::Skipped,
+            Err(error) => {
+                tracing::warn!(
+                    %repo_mount_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the background fetch could not read its mount"
+                );
+                return FetchOutcome::Failed;
             }
         };
-        if self.stop.is_cancelled() {
-            // A fetch the stop ended neither succeeded nor failed, unless git could not be stopped.
-            if let Err(error) = fetched {
-                tracing::warn!(
-                    repo_mount_id = %repository.repo_mount_id,
-                    error = &*error as &(dyn Error + 'static),
-                    "the background fetch of a project's repository failed as the service stopped"
-                );
+        let disconnect = if let Some(Place::Wsl(place)) = &repository.place {
+            let Some(token) = wsl::server_disconnect(self.deps.git.spawner(), place) else {
+                return FetchOutcome::Skipped;
+            };
+            token
+        } else {
+            retired.clone()
+        };
+        let bound = retired.child_token();
+        let fetching = self.fetch_remotes(&repository, &bound);
+        tokio::pin!(fetching);
+        let finished = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => None,
+            () = bound.cancelled() => None,
+            () = disconnect.cancelled() => None,
+            () = sleep_until(deadline) => None,
+            fetched = &mut fetching => Some(fetched),
+        };
+        let Some(fetched) = finished else {
+            // Allow the tree its stop grace and one drain window for the final reply. A
+            // stalled guest cannot block the lane even if it never acknowledges the stop.
+            bound.cancel();
+            let grace = if self.stop.is_cancelled() {
+                SHUTDOWN_STOP_GRACE
+            } else {
+                CANCEL_STOP_GRACE
+            };
+            if tokio::time::timeout(grace + SHUTDOWN_STOP_GRACE, fetching)
+                .await
+                .is_err()
+            {
+                tracing::warn!(%repo_mount_id, "the background fetch did not confirm its stop");
             }
-            return FetchOutcome::Stopped;
-        }
-        let repo_mount_id = &repository.repo_mount_id;
+            if self.stop.is_cancelled() || retired.is_cancelled() || disconnect.is_cancelled() {
+                return FetchOutcome::Skipped;
+            }
+            tracing::warn!(%repo_mount_id, "the background fetch timed out");
+            return FetchOutcome::Failed;
+        };
         match fetched {
             Ok(None) => FetchOutcome::Fetched,
             Ok(Some(failure)) => {
                 tracing::warn!(
                     repo_mount_id = %repo_mount_id,
-                    failure,
+                    code = failure.exit_code,
+                    signal = failure.signal_number,
                     "the background fetch of a project's repository failed, so its ahead and \
                      behind figures stay as last read"
                 );
@@ -419,34 +480,45 @@ impl FetchShared {
         }
     }
 
-    // The first remote's failure line, `None` when every remote fetched; fails when the remotes
-    // cannot be listed or a fetch cannot be started, followed or stopped.
+    // Keep only the first failed exit. A remote's diagnostics can include private addresses.
+    // Fails when the remotes cannot be listed or a fetch cannot be started, followed or stopped.
     async fn fetch_remotes(
         &self,
-        repository: &FetchedRepository,
+        repository: &AttachedMount,
         bound: &CancellationToken,
-    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Option<ChildExit>, Box<dyn Error + Send + Sync>> {
         let git = &self.deps.git;
         let place = repository.place.as_ref();
+        let root = &repository.canonical_root;
+        // Even an empty or entirely skipped remote list would mark this mount current.
+        if !self.confirm_fetch_target(repository, bound).await? {
+            return Ok(None);
+        }
         let listing = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Ok(None),
+            () = bound.cancelled() => return Ok(None),
             listed = git.run(
                 place,
-                GitCall::read(background_read(&repository.repository_root, &["remote"])),
+                GitCall::read(background_read(root, &["remote"])),
             ) => listed?,
-            () = self.stop.cancelled() => return Ok(None),
         };
         let skipped = tokio::select! {
-            skipped = read_skipped_remotes(git, repository) => skipped?,
+            biased;
             () = self.stop.cancelled() => return Ok(None),
+            () = bound.cancelled() => return Ok(None),
+            skipped = read_skipped_remotes(git, repository) => skipped?,
         };
-        let listed = String::from_utf8_lossy(&listing.stdout).into_owned();
+        let listed = String::from_utf8(listing.stdout)?;
         let remotes: Vec<&str> = listed
             .lines()
             .filter(|remote| !remote.is_empty() && !skipped.contains(*remote))
             .collect();
         let mut failure = None;
         for (index, remote) in remotes.iter().enumerate() {
-            if bound.is_cancelled() || self.stop.is_cancelled() {
+            // A long fetch of another remote can span a move, a detach or a replaced
+            // folder. Recheck both Git's identity and the stored attachment before writing.
+            if !self.confirm_fetch_target(repository, bound).await? {
                 break;
             }
             // git's own fetch of several remotes downloads the bundle list once, at its first.
@@ -468,40 +540,50 @@ impl FetchShared {
             }
             arguments.extend(["--", remote]);
             let call = NO_PROMPT_ENVIRONMENT.iter().fold(
-                GitCall::write(in_folder(&repository.repository_root, &arguments)),
+                GitCall::write(in_folder(root, &arguments)),
                 |call, (name, value)| call.with_environment(name, value),
             );
-            let mut reader = GitProgressReader::new(|_progress| {});
-            let exit = run_streamed_git(git, place, call, bound, &self.stop, |chunk| {
-                reader.read(chunk);
-            })
-            .await?;
+            let exit = run_streamed_git(git, place, call, bound, &self.stop, |_| {}).await?;
             if !exit.has_succeeded && failure.is_none() {
-                failure = Some(reader.failure_line().map_or_else(
-                    || {
-                        exit.exit.signal_name.clone().map_or_else(
-                            || format!("git ended with code {}", exit.exit.exit_code),
-                            |signal| format!("git ended with {signal}"),
-                        )
-                    },
-                    |line| line.as_str().to_owned(),
-                ));
+                failure = Some(exit.exit);
             }
-        }
-        if bound.is_cancelled() && failure.is_none() && !self.stop.is_cancelled() {
-            failure = Some(
-                GitError::TimedOut {
-                    timeout: GIT_COMMAND_TIMEOUT,
-                }
-                .to_string(),
-            );
         }
         Ok(failure)
     }
 
+    // A stopped fetch or retired mount has no target. Fail closed on a missing or different
+    // common directory, even if another checkout now occupies the same path.
+    async fn confirm_fetch_target(
+        &self,
+        repository: &AttachedMount,
+        bound: &CancellationToken,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let place = repository.place.as_ref();
+        let root = &repository.canonical_root;
+        let anchor = repository
+            .common_folder_anchor
+            .as_deref()
+            .ok_or_else(crate::service::root_mismatch)?;
+        let resolver = RepoRootResolver::new(self.deps.git.clone());
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => Ok(false),
+            () = bound.cancelled() => Ok(false),
+            checked = async {
+                let resolved = resolver.resolve_canonical_root(place, root).await?;
+                if !same_location(place, root, &resolved.canonical_root)
+                    || !same_location(place, anchor, &resolved.common_folder)
+                {
+                    return Err(crate::service::root_mismatch().into());
+                }
+                Ok(self.attached(repository.id).await?.is_some())
+            } => checked,
+        }
+    }
+
     // Records the fetch's end on its mount's row with `sql`; a failed write is logged, since no
     // caller waits on a background fetch and the next one records again.
-    async fn record(&self, repository: &FetchedRepository, sql: &'static str) {
+    async fn record(&self, repo_mount_id: RepoMountId, sql: &'static str) {
         let statement = WriteStatement {
             sql: Cow::Borrowed(sql),
             bindings: StatementBindings::Named(vec![
@@ -509,13 +591,14 @@ impl FetchShared {
                     Cow::Borrowed("@now"),
                     Value::Text(WireInstant::now().as_str().to_owned()),
                 ),
-                text_binding("@repoMountId", &repository.repo_mount_id.to_string()),
+                text_binding("@repoMountId", repo_mount_id.text().as_str()),
+                text_binding("@attached", <&'static str>::from(RepoMountState::Attached)),
             ]),
             expected_row_count: None,
         };
         if let Err(error) = self.deps.writer.write(vec![statement]).await {
             tracing::error!(
-                repo_mount_id = %repository.repo_mount_id,
+                %repo_mount_id,
                 error = &error as &(dyn Error + 'static),
                 "the background fetch of a project's repository could not be recorded"
             );
@@ -527,13 +610,13 @@ impl FetchShared {
 // setting is true. Fails with git's failure but for no setting matching.
 async fn read_skipped_remotes(
     git: &GitRunner,
-    repository: &FetchedRepository,
-) -> Result<HashSet<String>, GitError> {
+    repository: &AttachedMount,
+) -> Result<HashSet<String>, Box<dyn Error + Send + Sync>> {
     let read = git
         .run(
             repository.place.as_ref(),
             GitCall::read(background_read(
-                &repository.repository_root,
+                &repository.canonical_root,
                 &[
                     "config",
                     "--type=bool",
@@ -549,11 +632,11 @@ async fn read_skipped_remotes(
             code: Some(CONFIG_UNSET_EXIT_CODE),
             ..
         }) => return Ok(HashSet::new()),
-        Err(failure) => return Err(failure),
+        Err(failure) => return Err(failure.into()),
     };
     // Each setting both keys share is one flag, the last line for a remote winning.
     let mut is_skipped: HashMap<String, bool> = HashMap::new();
-    for line in String::from_utf8_lossy(&listing).lines() {
+    for line in std::str::from_utf8(&listing)?.lines() {
         let Some((key, value)) = line.split_once(' ') else {
             continue;
         };

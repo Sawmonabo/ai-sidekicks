@@ -591,6 +591,9 @@ impl CloneRuns {
         };
         // Released once git has ended, which refuses any question still open.
         drop(owner);
+        if exit.is_err() && self.shutdown.is_cancelled() {
+            return Err(CloneRunError::Interrupted);
+        }
         let exit = exit?;
         if exit.has_succeeded {
             return Ok(());
