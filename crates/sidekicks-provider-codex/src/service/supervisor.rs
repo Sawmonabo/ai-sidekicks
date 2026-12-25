@@ -13,7 +13,6 @@ use sidekicks_platforms::{ProcessRecord, Spawner};
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::mcp_server::private::PrivateMcpServers;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
@@ -55,17 +54,15 @@ use crate::shells::CodexShellKind;
 use crate::telemetry::exports::CodexExports;
 use crate::terminal_session::conversations::CodexTerminalConversations;
 use crate::transport::connection::{
-    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexConnectionEvents,
-    CodexConnectionHandlers, open_codex_connection,
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexConnectionHandlers,
 };
 use crate::transport::diagnostics::CodexTransportDiagnostic;
-use crate::transport::socket::{CodexSocketWait, dial_service};
-use crate::version::CODEX_CLIENT_NAME;
 
 mod timeline;
 pub(crate) use timeline::CodexAccountTimeline;
 pub(crate) mod away;
 pub(crate) mod connection_events;
+mod detached;
 pub(crate) mod drain;
 pub(crate) mod events;
 mod launch;
@@ -90,6 +87,14 @@ pub(crate) const CODEX_UNLOAD_TIMEOUT: Duration = CODEX_REQUEST_TIMEOUT;
 
 // The next service id; ids never repeat within a daemon.
 static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
+
+// Proof a requested restart took effect. A joined client changes its dial,
+// whereas the daemon must replace an account's launch.
+#[derive(Clone, Copy)]
+enum RestartAfter<'connection> {
+    Launch(u64),
+    Dial(&'connection Arc<CodexAppServerConnection>),
+}
 
 /// Resolves the configured command again on each start.
 pub(crate) trait CodexProgramResolver: Send + Sync {
@@ -411,10 +416,11 @@ impl CodexService {
         let mut availability = self.availability.subscribe();
         let current = availability.borrow_and_update().clone();
         match current {
-            CodexServiceAvailability::Up => return Ok(()),
+            CodexServiceAvailability::Up if self.is_ready(None) => return Ok(()),
             CodexServiceAvailability::CrashLoop => return Err(crash_loop_refusal()),
             CodexServiceAvailability::ShutDown => return Err(shut_down_refusal()),
-            CodexServiceAvailability::Stopped
+            CodexServiceAvailability::Up
+            | CodexServiceAvailability::Stopped
             | CodexServiceAvailability::Starting
             | CodexServiceAvailability::Reconnecting
             | CodexServiceAvailability::Restarting
@@ -422,7 +428,7 @@ impl CodexService {
             | CodexServiceAvailability::Stopping => {}
         }
         self.send(SupervisorEvent::Start);
-        Self::wait_for_start(availability, bound).await
+        self.wait_for_start(availability, bound, None).await
     }
 
     /// Joins a start or recovery another caller already requested. A passive reader must
@@ -437,12 +443,30 @@ impl CodexService {
         ) {
             availability.mark_changed();
         }
-        Self::wait_for_start(availability, bound).await
+        self.wait_for_start(availability, bound, None).await
+    }
+
+    // A status notification can still name the old dial while it is closing. A
+    // planned account restart requires a new launch, a joined service a new dial.
+    fn is_ready(&self, previous: Option<RestartAfter<'_>>) -> bool {
+        let Ok(connection) = self.connection() else {
+            return false;
+        };
+        !connection.is_closed()
+            && match previous {
+                None => true,
+                Some(RestartAfter::Dial(old)) => !Arc::ptr_eq(&connection, old),
+                Some(RestartAfter::Launch(launch)) => {
+                    self.current_launch().is_some_and(|next| next != launch)
+                }
+            }
     }
 
     async fn wait_for_start(
+        &self,
         mut availability: watch::Receiver<CodexServiceAvailability>,
         bound: Duration,
+        previous: Option<RestartAfter<'_>>,
     ) -> Result<(), CodexError> {
         let waited = tokio::time::timeout(bound, async {
             loop {
@@ -451,7 +475,11 @@ impl CodexService {
                 }
                 let current = availability.borrow_and_update().clone();
                 match current {
-                    CodexServiceAvailability::Up => return Ok(()),
+                    CodexServiceAvailability::Up => {
+                        if self.is_ready(previous) {
+                            return Ok(());
+                        }
+                    }
                     CodexServiceAvailability::StartFailed(failure) => {
                         return Err(start_failure(failure));
                     }
@@ -522,68 +550,6 @@ impl CodexService {
         Ok(())
     }
 
-    /// Opens a second connection on the running service that belongs to no session, for a read
-    /// that must not touch one, such as the capability probe, or a conversation of the driver's
-    /// own, such as a title's; its notifications and close go to `events`. Fails as a start or a
-    /// dial fails.
-    pub(crate) async fn open_detached_connection(
-        &self,
-        events: Arc<dyn CodexConnectionEvents>,
-    ) -> Result<CodexAppServerConnection, CodexError> {
-        self.ensure_started(self.dependencies.startup_timeout)
-            .await?;
-        let socket = self.physical_socket();
-        self.dial_detached_connection(
-            socket.as_deref().unwrap_or(self.socket_path()),
-            events,
-            self.dependencies.startup_timeout,
-        )
-        .await
-    }
-
-    /// Dials a connection that belongs to no session on whatever listens at `socket`, with no
-    /// start, its handshake answered within `bound`; its notifications and close go to `events`.
-    /// Fails as the dial or the handshake fails.
-    pub(crate) async fn dial_detached_connection(
-        &self,
-        socket: &Path,
-        events: Arc<dyn CodexConnectionEvents>,
-        bound: Duration,
-    ) -> Result<CodexAppServerConnection, CodexError> {
-        let (sender, receiver) = dial_service(
-            socket,
-            CodexSocketWait::Never,
-            &self.dependencies,
-            &CancellationToken::new(),
-        )
-        .await?;
-        let (connection, _reply) = open_codex_connection(
-            sender,
-            receiver,
-            self.detached_connection_handlers(events),
-            CODEX_CLIENT_NAME,
-            bound,
-        )
-        .await?;
-        Ok(connection)
-    }
-
-    /// The handlers of a connection on the service that belongs to no session: its notifications
-    /// and close to `events`, no ask routed, and the switching service's token refreshes answered
-    /// as on its main connection, since Codex sends one to every connection and takes the first
-    /// answer.
-    pub(crate) fn detached_connection_handlers(
-        &self,
-        events: Arc<dyn CodexConnectionEvents>,
-    ) -> CodexConnectionHandlers {
-        CodexConnectionHandlers {
-            events,
-            responder: None,
-            token_refresher: self.token_refresher(),
-            raw_messages: Arc::clone(&self.dependencies.raw_messages),
-        }
-    }
-
     // Only services running on handed tokens ask the daemon for a refresh.
     fn token_refresher(&self) -> Option<Arc<dyn CodexTokenRefresher>> {
         (matches!(self.home.kind, CodexHomeKind::Switching)
@@ -595,8 +561,8 @@ impl CodexService {
 
     /// Whether the service is up or on its way back up: starting, reconnecting or restarting.
     pub(crate) fn is_serving(&self) -> bool {
-        let is_up = matches!(*self.availability.borrow(), CodexServiceAvailability::Up);
-        is_up || self.is_coming_back()
+        let state = self.availability.borrow();
+        matches!(*state, CodexServiceAvailability::Up) || state.is_coming_back()
     }
 
     /// Whether the service stays down after its crash loop, until a restart starts it again.
@@ -619,35 +585,27 @@ impl CodexService {
             .await;
     }
 
-    /// Answers once the service is shut down for good with the daemon.
+    /// Whether the supervisor permanently closed admission.
+    pub(crate) fn is_shut_down(&self) -> bool {
+        matches!(
+            *self.availability.borrow(),
+            CodexServiceAvailability::ShutDown
+        )
+    }
+
+    /// Answers once the supervisor permanently closes admission.
     pub(crate) async fn when_shut_down(&self) {
         self.wait_for(|availability| matches!(availability, CodexServiceAvailability::ShutDown))
             .await;
     }
 
-    /// Stops the service and answers once it is stopped: the daemon's own process ends, a joined
-    /// one is only disconnected.
-    pub(crate) async fn stop(&self) {
-        self.send(SupervisorEvent::Stop);
-        self.wait_for(|availability| {
-            matches!(
-                availability,
-                CodexServiceAvailability::Stopped | CodexServiceAvailability::ShutDown
-            )
-        })
-        .await;
-    }
-
-    /// Shuts the service down for good as the daemon stops or restarts, every stop of it ending by
-    /// `deadline`, and answers once it has or the deadline passed; under a restart a lasting
-    /// service is only disconnected and keeps running in its record.
-    pub(crate) async fn shutdown(&self, intent: DaemonStopIntent, deadline: tokio::time::Instant) {
-        self.send_input(RunnerInput::shutdown(intent, deadline));
-        if tokio::time::timeout_at(deadline, self.when_shut_down())
-            .await
-            .is_err()
-        {
-            tracing::debug!("a Codex service's shutdown was cut at the daemon's stop deadline");
+    // A redial still belongs to the same launch, even as its connection changes.
+    fn current_launch(&self) -> Option<u64> {
+        match self.lock_supervision().state() {
+            SupervisorState::Starting { launch, .. }
+            | SupervisorState::Up { launch, .. }
+            | SupervisorState::Reconnecting { launch, .. } => Some(*launch),
+            _ => None,
         }
     }
 
@@ -681,7 +639,9 @@ impl CodexService {
     /// A start on the program as it is now: an account service stops and starts, a terminal
     /// service hands its planned restart to the session's recovery, a joined one is redialed.
     pub(crate) fn request_planned_restart(&self) {
-        self.send(SupervisorEvent::PlannedRestart);
+        if let Some(launch) = self.current_launch() {
+            self.send_input(RunnerInput::event(SupervisorEvent::PlannedRestart).for_launch(launch));
+        }
     }
 
     /// Restarts an account's service on the program as it is now, or dials a joined one again, and
@@ -689,17 +649,26 @@ impl CodexService {
     /// as that start fails.
     pub(crate) async fn restart_planned(&self) -> Result<(), CodexError> {
         let mut availability = self.availability.subscribe();
-        availability.borrow_and_update();
-        self.send(SupervisorEvent::PlannedRestart);
-        // Up again only once it left Up, so the old process is never taken for the new one.
-        if availability
-            .wait_for(|current| !matches!(current, CodexServiceAvailability::Up))
-            .await
-            .is_err()
-        {
-            return Err(shut_down_refusal());
+        let bound = self.dependencies.startup_timeout;
+        let current = availability.borrow_and_update().clone();
+        let Some(launch) = self.current_launch() else {
+            return self.ensure_started(bound).await;
+        };
+        let connection;
+        let previous = match self.kind() {
+            CodexServiceKind::Account => RestartAfter::Launch(launch),
+            CodexServiceKind::Joined if matches!(current, CodexServiceAvailability::Up) => {
+                connection = self.connection()?;
+                RestartAfter::Dial(&connection)
+            }
+            _ => return self.ensure_started(bound).await,
+        };
+        if self.current_launch() != Some(launch) {
+            return self.ensure_started(bound).await;
         }
-        self.ensure_started(self.dependencies.startup_timeout).await
+        self.send_input(RunnerInput::event(SupervisorEvent::PlannedRestart).for_launch(launch));
+        self.wait_for_start(availability, bound, Some(previous))
+            .await
     }
 
     // On a joined service the daemon holds no session on any more, Codex's managed daemon it

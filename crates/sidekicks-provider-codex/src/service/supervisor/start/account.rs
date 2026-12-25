@@ -88,7 +88,7 @@ pub(super) async fn start_account_home_service(
     )
     .await?;
     let earlier_record_file = Some(Box::new(earlier_record_file));
-    match read_service_version(&reply, executable) {
+    match read_service_version(&reply, &executable.resolved_executable_path) {
         Ok(version) => Ok(StartedService {
             kind: CodexServiceKind::Account,
             process: Some(process),

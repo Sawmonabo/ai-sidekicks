@@ -93,7 +93,8 @@ pub(super) async fn launch_lasting_service(
         return Err(StartFailure {
             error: record_unkept(error),
             process: Some(Box::new(CodexServiceProcess::Lasting {
-                service: lasting,
+                service: Arc::new(lasting),
+                unpublished: Some(Arc::clone(locked)),
                 record_file,
             })),
             earlier_record_file: Some(Box::new(published.hand_back())),
@@ -114,7 +115,8 @@ pub(super) async fn launch_lasting_service(
         lasting.kept_telemetry(),
     );
     let process = CodexServiceProcess::Lasting {
-        service: lasting,
+        service: Arc::new(lasting),
+        unpublished: None,
         record_file,
     };
     let kept = async {

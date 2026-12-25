@@ -85,7 +85,9 @@ pub(crate) enum CodexServiceProcess {
     /// record is kept in.
     Lasting {
         /// The service.
-        service: LastingCodexService,
+        service: Arc<LastingCodexService>,
+        /// A failed first publication keeps its original lock until this process stops.
+        unpublished: Option<Arc<LockedServiceRecord>>,
         /// Its record's file.
         record_file: LastingServiceRecordFile,
     },
@@ -470,7 +472,7 @@ async fn start_own_child_service(
     let process = Some(CodexServiceProcess::Managed(managed));
     let started = async {
         let (connection, reply) = opened?;
-        let version = read_service_version(&reply, executable)?;
+        let version = read_service_version(&reply, &executable.resolved_executable_path)?;
         if let Some(hooks) = hooks {
             hooks.confirm(service, &connection).await?;
         }
@@ -586,12 +588,13 @@ pub(super) async fn join_former_service(
         let is_restart_owed = kind == CodexServiceKind::Terminal
             && !service.is_retiring_terminal()
             && terminal_restart_owed(service, &connection).await?;
-        let version = read_service_version(&reply, executable)?;
+        let version = read_service_version(&reply, &executable.resolved_executable_path)?;
         Ok::<_, CodexError>((connection, version, is_restart_owed || moved))
     }
     .await;
     let process = Some(CodexServiceProcess::Lasting {
-        service: lasting,
+        service: Arc::new(lasting),
+        unpublished: None,
         record_file,
     });
     match joined {
@@ -686,7 +689,7 @@ pub(crate) async fn is_thread_unloaded(
 /// report passes those bounds.
 pub(in crate::service) fn read_service_version(
     reply: &RawValue,
-    executable: &ResolvedProviderExecutable,
+    executable: &Path,
 ) -> Result<SpawnedProviderVersionReading, CodexError> {
     let user_agent = read_codex_object::<CodexInitializeReply>(reply.get())
         .unwrap_or_default()
@@ -705,7 +708,7 @@ pub(in crate::service) fn read_service_version(
         }
     })?;
     Ok(SpawnedProviderVersionReading {
-        resolved_executable_path: executable.resolved_executable_path.clone(),
+        resolved_executable_path: executable.to_owned(),
         report,
     })
 }

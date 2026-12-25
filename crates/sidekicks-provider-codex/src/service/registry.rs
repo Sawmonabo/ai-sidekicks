@@ -28,7 +28,6 @@ use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use tokio::runtime::Handle;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
@@ -39,6 +38,7 @@ use crate::service::home::{
 };
 use crate::service::record::recorded_home_keys;
 use crate::service::registry::personal_folder::stored_turns::StoredTurnWaits;
+use crate::service::registry::retire::retire_service;
 use crate::service::registry::transient::SharedTransients;
 use crate::service::socket_link::{SocketLinkMove, is_listening, prepare_socket_link};
 use crate::service::start_lock::take_codex_start_lock;
@@ -49,12 +49,15 @@ use crate::service::supervisor::start::kept_records::stop::{
 };
 #[cfg(test)]
 use crate::service::supervisor::test_service::ScriptedCodexService;
-use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexServiceSocket};
+use crate::service::supervisor::{
+    CodexService, CodexServiceDependencies, CodexServiceId, CodexServiceSocket,
+};
 use crate::service::telemetry_switches::compose_command_telemetry_switches;
 use crate::session::errors::CodexError;
 
 pub(crate) mod account_home_read;
 mod distribution;
+mod retire;
 mod scratch;
 pub(crate) use distribution::personal_folder;
 mod kept_joins;
@@ -122,6 +125,8 @@ struct RegisteredServices {
     // Services that left their home and are ending, so a shutdown meanwhile stops them too: those a
     // planned restart took over from until they are retired, and the one the switch-off stops.
     replaced: Vec<Arc<CodexService>>,
+    // A failed account withdrawal remains retryable even after forgetting its carried login.
+    withdrawing: HashMap<CodexServiceId, ProviderAccountId>,
     // Services held by the reads and account acts no session names, on an account's home or the
     // person's own Codex folder, kept until stopped so a shutdown meanwhile stops them too.
     transient: Vec<Arc<CodexService>>,
@@ -261,102 +266,6 @@ impl CodexServiceRegistry {
         }
     }
 
-    /// Retires every service using this account, including replacements and switching services
-    /// in other places. Returns the tracked stop task when any service still holds the account.
-    pub(crate) fn stop_account_services(
-        &self,
-        account: &ProviderAccountId,
-    ) -> Option<JoinHandle<()>> {
-        let lasting = {
-            let mut registered = self.lock();
-            let removed: Vec<_> = registered
-                .by_home
-                .extract_if(|_, service| service.provider_account_id().as_ref() == Some(account))
-                .map(|(_, service)| service)
-                .collect();
-            registered.replaced.extend(removed);
-            registered
-                .replaced
-                .iter()
-                .filter(|service| service.provider_account_id().as_ref() == Some(account))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let transients = self.withdraw_account_transients(account);
-        self.mcp_observations.forget_account(account);
-        // Native launches reuse this sign-in holder even after the service has stopped.
-        self.dependencies.switching.forget_account(account);
-        for service in lasting.iter().chain(&transients) {
-            if service.dependencies().guest.is_some() {
-                service.dependencies().switching.forget_account(account);
-            }
-        }
-        if lasting.is_empty() && transients.is_empty() {
-            return None;
-        }
-        let services = Arc::clone(&self.services);
-        Some(self.dependencies.tasks.spawn(async move {
-            tokio::join!(
-                join_all(
-                    lasting
-                        .iter()
-                        .map(|service| retire_service(&services, service))
-                ),
-                join_all(transients.iter().map(|service| service.stop())),
-            );
-        }))
-    }
-
-    // Takes the service off `codex_home`, kept among the replaced while it ends.
-    fn leave_home(&self, codex_home: &Path) -> Option<Arc<CodexService>> {
-        let mut services = self.lock();
-        let service = services.by_home.remove(codex_home)?;
-        services.replaced.push(Arc::clone(&service));
-        Some(service)
-    }
-
-    // Keep a failed retirement among the replaced services. A retry can reclaim that exact
-    // process, but new terminal messages cannot use it while the switch is off.
-    fn retire_once_free(&self, service: Arc<CodexService>) -> JoinHandle<()> {
-        let services = Arc::clone(&self.services);
-        let changes = Arc::clone(&self.terminal_changes);
-        let retirement = service.retire_terminal();
-        self.dependencies.tasks.spawn(async move {
-            let place = service
-                .dependencies()
-                .guest
-                .as_ref()
-                .map(|guest| guest.place.clone());
-            loop {
-                let freed = tokio::select! {
-                    freed = service.when_free_to_stop() => freed,
-                    () = service.when_shut_down() => return,
-                    () = retirement.cancelled() => return,
-                };
-                // Wait outside the switch lock. Recheck after taking it, since new work
-                // could have arrived or a retry could have reclaimed this very service.
-                let _hold = changes.acquire(place.clone()).await;
-                if retirement.is_cancelled() {
-                    return;
-                }
-                let check = match freed {
-                    Ok(()) if service.is_serving() => service.terminal_sessions().await,
-                    Ok(()) => Ok(Vec::new()),
-                    Err(error) => Err(error),
-                };
-                match check {
-                    Ok(inside) if !inside.is_empty() => continue,
-                    Ok(_) => retire_service(&services, &service).await,
-                    Err(error) => tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "Codex could not verify that all terminal sessions left"
-                    ),
-                }
-                return;
-            }
-        })
-    }
-
     /// The person's own Codex folder, the one home the terminal service runs on.
     pub(crate) fn personal_home(&self) -> PathBuf {
         self.homes.terminal_reach_home().codex_home
@@ -433,10 +342,10 @@ impl CodexServiceRegistry {
     /// refuses to move it, the path being the socket itself, the first is stopped once no
     /// terminal session is inside it and no command left on it runs, and the second takes the
     /// home's own socket, terminals reconnecting by themselves. On the switching home the second
-    /// starts once any held switch has landed. Fails as the start does, the
-    /// first then kept as the home's service; when the first's record could not be marked or the
-    /// home's service changed while the second started, the second then stopped; and when the
-    /// home's socket could not be pointed at the second, which then stops.
+    /// starts once any held switch has landed. Fails on a start, stop, record or socket error
+    /// or if the home's service changed. A failed start leaves the original service in place
+    /// only where the second can start beside it. A fixed socket requires retiring the first
+    /// before the second can start.
     pub(crate) async fn replace(
         &self,
         service: &Arc<CodexService>,
@@ -470,7 +379,18 @@ impl CodexServiceRegistry {
                 path
             }
         } else {
-            service.stop().await;
+            // Close admission permanently before relinquishing the single listening
+            // address. On failure this exact supervisor retains the only stop authority.
+            let prior = self
+                .leave_home(service)
+                .ok_or_else(|| CodexError::Transport {
+                    detail: "The Codex terminal service changed before it could restart."
+                        .to_owned(),
+                    cause: None,
+                })?;
+            let _retiring = prior.retire_terminal();
+            prior.mark_replaced();
+            retire_service(&self.services, &prior).await?;
             home_socket.clone()
         };
         if home.kind == CodexHomeKind::Switching {
@@ -511,7 +431,7 @@ impl CodexServiceRegistry {
             && guest.is_none()
             && let Err(error) = mark_own_record_replaced(service).await
         {
-            replacement.stop().await;
+            self.discard_replacement(replacement, is_beside).await;
             return Err(error);
         }
         let swap = async {
@@ -531,10 +451,10 @@ impl CodexServiceRegistry {
                 let mut services = lock(&services);
                 if cancel.is_cancelled()
                     || services.is_shutting_down
-                    || !services
-                        .by_home
-                        .get(&home.codex_home)
-                        .is_some_and(|current| Arc::ptr_eq(current, &original))
+                    || match services.by_home.get(&home.codex_home) {
+                        Some(current) => !is_beside || !Arc::ptr_eq(current, &original),
+                        None => is_beside,
+                    }
                 {
                     return Err(io::Error::other("the Codex folder's service changed"));
                 }
@@ -544,8 +464,8 @@ impl CodexServiceRegistry {
                 }
                 services.by_home.insert(home.codex_home, next);
                 original.set_holds_home_link(false);
-                original.mark_replaced();
                 if is_beside {
+                    original.mark_replaced();
                     services.replaced.push(original);
                 }
                 Ok(())
@@ -562,12 +482,6 @@ impl CodexServiceRegistry {
         Ok(replacement)
     }
 
-    /// Stops a service that left its home and forgets it: one a planned restart took over from,
-    /// once no conversation is left on it, ends by Codex's own drain, after its running replies.
-    pub(crate) async fn retire(&self, service: &Arc<CodexService>) {
-        retire_service(&self.services, service).await;
-    }
-
     /// Shuts every service down for good, the replaced ones included, and answers once every one
     /// has: the daemon's own are stopped, a joined one only disconnected, under `Restart` every
     /// lasting service, the terminal service and each account home's, keeps running in its record
@@ -576,8 +490,6 @@ impl CodexServiceRegistry {
     /// joined among them; every drain's wait is called off, its service draining on by itself.
     /// Each service's stop ends by `deadline` and reports its own failure.
     pub(crate) async fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) {
-        // A stop never waits on a drain: each drains on by itself, its record left marked.
-        self.dependencies.drains.call_off();
         let services: Vec<Arc<CodexService>> = {
             let mut services = self.lock();
             services.is_shutting_down = true;
@@ -591,6 +503,8 @@ impl CodexServiceRegistry {
                 .chain(transient)
                 .collect()
         };
+        // Only after closing admission can a retirement safely leave its marked drain.
+        self.dependencies.drains.call_off();
         let live_stops = join_all(
             services
                 .iter()
@@ -742,24 +656,6 @@ pub(crate) async fn remove_capability_read_home(home: &Path) -> Result<(), Drive
         .none_if_missing()
         .map(drop)
         .map_err(|error| DriverError::Internal(Box::new(error)))
-}
-
-// Forgets `service`, which left its home, among `services`, stops it and tells its events it is
-// retired; once the daemon's stop has begun it is left to that stop, which under a restart keeps
-// it running in its record. The check and the forget share one hold, so a stop begun meanwhile
-// never meets it twice.
-async fn retire_service(services: &Mutex<RegisteredServices>, service: &Arc<CodexService>) {
-    {
-        let mut services = lock(services);
-        if services.is_shutting_down {
-            return;
-        }
-        services
-            .replaced
-            .retain(|replaced| !Arc::ptr_eq(replaced, service));
-    }
-    service.stop().await;
-    service.dependencies().events.retired(service);
 }
 
 // The kind of the daemon's own service on a home of `kind`: the terminal service on the person's

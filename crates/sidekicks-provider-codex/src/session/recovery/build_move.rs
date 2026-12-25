@@ -378,7 +378,7 @@ impl CodexServiceRecovery {
         match service.kind() {
             // A terminal service's planned restart is handed back to recovery, which replaces it.
             CodexServiceKind::Terminal => {
-                service.stop().await;
+                service.stop().await?;
                 service
                     .ensure_started(service.dependencies().startup_timeout)
                     .await?;
@@ -617,7 +617,8 @@ impl CodexServiceRecovery {
         }
         {
             let mut state = self.lock();
-            if state.moving_toward.contains_key(&service.id())
+            if service.is_shut_down()
+                || state.moving_toward.contains_key(&service.id())
                 || !state.retiring.insert(service.id())
             {
                 return;

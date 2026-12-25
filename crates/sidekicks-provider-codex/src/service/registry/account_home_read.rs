@@ -165,6 +165,7 @@ impl CodexServiceRegistry {
             codex_home: guest.map_or_else(|| folder.to_owned(), |guest| guest.host_path(folder)),
         };
         let hold = TRANSIENT_HOLDS.acquire(home).await;
+        let hold = self.settle_prior_transient(hold).await?;
         let transient = self.transient_service(
             hold,
             guest.map(|guest| (guest, folder)),
@@ -272,6 +273,7 @@ impl CodexServiceRegistry {
         guest: Option<&Arc<GuestHome>>,
         hold: HomeHold,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
+        home_hold = self.settle_prior_transient(home_hold).await?;
         let is_own_folder = hold == HomeHold::OwnFolder;
         if is_own_folder {
             // A cancelled reader must keep the home held until the disk operation

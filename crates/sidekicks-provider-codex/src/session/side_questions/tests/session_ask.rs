@@ -317,7 +317,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         (copy_thread, items)
     })
     .await;
-    service.stop().await;
+    service.stop().await.expect("the copy's service stops");
     let (copy_thread, items) = ran.expect("the turns end within their deadline");
 
     assert!(

@@ -184,6 +184,23 @@ impl Supervision {
                 });
                 self.fail_start(recovery, at, failure, vec![Action::CancelPending])
             }
+            // A login can change after startup has already read the previous account.
+            // Wait for that exact start's teardown before launching its successor.
+            (State::Starting { launch, .. }, Event::PlannedRestart)
+                if self.kind == CodexServiceKind::Account && !self.is_replaced =>
+            {
+                (
+                    State::Stopping {
+                        launch,
+                        then: StoppingThen::Starting,
+                        end: LastingServiceEnd::Stop,
+                    },
+                    vec![
+                        Action::CancelPending,
+                        Action::Publish(CodexServiceAvailability::Stopping),
+                    ],
+                )
+            }
             (State::Starting { launch, .. }, Event::Stop) => (
                 State::Stopping {
                     launch,
@@ -403,6 +420,16 @@ impl Supervision {
             (state @ State::Up { .. }, Event::PlannedRestart) if self.is_replaced => {
                 (state, Vec::new())
             }
+            (State::Reconnecting { launch, .. }, Event::PlannedRestart)
+                if !self.is_replaced && self.kind == CodexServiceKind::Account =>
+            {
+                Self::stop(
+                    launch,
+                    StoppingThen::Starting,
+                    LastingServiceEnd::Stop,
+                    vec![Action::CancelPending],
+                )
+            }
             (state @ State::Up { launch, .. }, Event::PlannedRestart) => match self.kind {
                 CodexServiceKind::Account => Self::stop(
                     launch,
@@ -568,9 +595,21 @@ impl Supervision {
                 self.start(Some(CodexServiceRecoveryCause::LoopRestart), Vec::new())
             }
 
-            (State::Stopping { launch, then, .. }, Event::StopDone { ticket })
+            (State::Stopping { launch, then, .. }, Event::StopDone { ticket, result })
                 if ticket == launch =>
             {
+                // A failed stop keeps its pin for recovery. Never rejoin it under a new
+                // launch or tell the waiting caller that a planned restart succeeded.
+                if then != StoppingThen::ShutDown
+                    && let Err(failure) = result
+                {
+                    return (
+                        State::Stopped,
+                        vec![Action::Publish(CodexServiceAvailability::StartFailed(
+                            failure,
+                        ))],
+                    );
+                }
                 match then {
                     // A replaced service's stop ends it, its home's socket the second's, and its
                     // record goes with what its last start left.

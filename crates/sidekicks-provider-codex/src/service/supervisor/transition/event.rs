@@ -77,6 +77,8 @@ pub(crate) enum SupervisorEvent {
     StopDone {
         /// The ticket.
         ticket: u64,
+        /// Whether teardown finished as requested, including an intentional keep.
+        result: Result<(), Arc<CodexError>>,
     },
     /// Codex answered on connection `dial` that it drains toward its exit.
     Draining {

@@ -143,12 +143,10 @@ impl ProviderAccountLegs for CodexAccountLegs {
         lock(&self.finished_sign_ins).remove(provider_account_id);
         let stopping = self.registry.stop_account_services(provider_account_id);
         async move {
-            if let Some(stopping) = stopping {
-                stopping
-                    .await
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            }
-            Ok(())
+            stopping?
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
+                .map_err(DriverError::from)
         }
         .boxed()
     }

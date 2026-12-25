@@ -198,13 +198,6 @@ impl LastingServiceRecordFile {
         Self { record, lock }
     }
 
-    /// Removes the record once the service whose process is `ended` has ended, when the record
-    /// still names that process; a record a later start wrote is left. Takes the folder's lock, so
-    /// it is blocking. Fails as the lock, the read or the removal does.
-    pub(crate) fn remove_if_naming(&self, ended: &ProcessRecord) -> io::Result<()> {
-        self.lock()?.remove_if_naming(ended)
-    }
-
     /// Takes the lock of the Codex folder's records, waiting while another daemon or another
     /// start holds it; blocking, so it runs in `spawn_blocking`. The lock is released when the
     /// answer and every record held through it drop, the holder's crash included. Fails with the

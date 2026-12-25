@@ -14,6 +14,7 @@ use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use tokio::task::JoinHandle;
 
 use super::distribution::personal_folder;
+use super::retire::retire_service;
 use super::{CodexServiceRegistry, home_socket_path, is_terminal_reach_home};
 use crate::DESCRIPTOR;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
@@ -157,7 +158,12 @@ impl CodexServiceRegistry {
         }
         if let Some(held) = self.retiring_terminal(&home) {
             let may_start = held.may_start_for(selected)?;
-            return self.reclaim_terminal(held, may_start).await;
+            if held.is_serving() {
+                return self.reclaim_terminal(held, may_start).await;
+            }
+            // A previous shutdown can still own a pin after a failed stop.
+            // Retry that supervisor before admitting a second one to the same home.
+            retire_service(&self.services, &held).await?;
         }
         // Only Codex's default folder may be created. An override must already exist.
         if let Some(make_default) = native_default {
@@ -219,9 +225,7 @@ impl CodexServiceRegistry {
         services
             .replaced
             .iter()
-            .find(|service| {
-                service.home() == home && service.is_retiring_terminal() && service.is_serving()
-            })
+            .find(|service| service.home() == home && service.is_retiring_terminal())
             .cloned()
     }
 
@@ -294,7 +298,10 @@ impl CodexServiceRegistry {
     /// A late replacement on the home socket may already be serving a terminal client.
     pub(super) async fn discard_replacement(&self, service: Arc<CodexService>, beside: bool) {
         if beside {
-            service.stop().await;
+            if service.retire().await.is_err() {
+                // A later shutdown must still be able to retry the pinned stop.
+                self.lock().replaced.push(service);
+            }
         } else {
             self.lock().replaced.push(Arc::clone(&service));
             drop(self.retire_once_free(service));
@@ -304,7 +311,7 @@ impl CodexServiceRegistry {
     /// Retires only this place's service when its last terminal and command leave it.
     pub(crate) fn stop_terminal_service(&self, place: Option<&WslPlace>) -> Option<JoinHandle<()>> {
         let service = self.terminal_home_service(place)?;
-        self.leave_home(&service.home().codex_home)
+        self.leave_home(&service)
             .map(|service| self.retire_once_free(service))
     }
 }

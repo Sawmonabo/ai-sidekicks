@@ -237,7 +237,7 @@ pub(crate) async fn sign_in_with_codex_client(
         request.authorization_url,
     )
     .await;
-    service.stop().await;
+    service.stop().await?;
     if let Some(sqlite) = sqlite {
         sqlite.remove().await;
     }

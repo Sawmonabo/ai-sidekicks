@@ -208,6 +208,7 @@ impl CodexServiceRegistry {
                 {
                     return Ok::<_, CodexError>(None);
                 }
+                let hold = self.settle_prior_transient(hold).await?;
                 let made = self.transient_service(
                     hold,
                     guest.zip(linux_home.as_deref()),

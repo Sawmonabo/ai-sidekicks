@@ -33,7 +33,7 @@ use crate::service::socket_link::{
     restore_socket_link,
 };
 use crate::service::supervisor::CodexService;
-use crate::service::supervisor::drain::{LastingServiceDrainWatch, read_drain_end};
+use crate::service::supervisor::drain::{LastingServiceDrainEnd, LastingServiceDrainWatch};
 use crate::service::supervisor::own_record::retire_last_process_record;
 use crate::service::supervisor::runner::SERVICE_STOP_GRACE;
 use crate::service::supervisor::start::unreadable_record::{
@@ -74,15 +74,6 @@ pub(super) enum KeptRecordsOutcome {
     LaunchBeside,
 }
 
-// A drain on a socket a launch on the home's own would meet: the home socket's own record's, or
-// the one on the socket the home's link names.
-struct LaunchBlockingDrain {
-    process: ProcessRecord,
-    is_home_record: bool,
-    physical_socket: Option<PathBuf>,
-    end: LastingServiceDrainWatch,
-}
-
 /// A kept record whose service still runs.
 pub(super) struct RunningRecord {
     /// The record, held under the folder's lock.
@@ -93,8 +84,7 @@ pub(super) struct RunningRecord {
     pub(super) lasting: LastingCodexService,
 }
 
-// What one kept record's end came to: each failure that left its service, or a process a gone one
-// left, running though its record goes, and the record's own outcome.
+// The record's outcome and any further failures that occurred during cleanup.
 struct KeptRecordEnd {
     unended: Vec<CodexError>,
     settled: Result<(), StartFailure>,
@@ -166,8 +156,7 @@ impl KeptRecordEnd {
         }
     }
 
-    // The record's outcome, with each service or process it could not end logged, as a start and
-    // the daemon's stop do, since it runs on with no record to answer for it.
+    // A start and the daemon's stop log additional failures and return the record's outcome.
     fn reported(self) -> Result<(), StartFailure> {
         for error in &self.unended {
             tracing::warn!(
@@ -186,10 +175,26 @@ impl KeptRecordEnd {
     }
 }
 
+/// Retire this drain only while its original process still owns the record. A waiting
+/// start may already have finished cleanup under the same lock. Fails on read or cleanup.
+pub(in super::super) async fn retire_drained_service(
+    locked: &Arc<LockedServiceRecord>,
+    process: &ProcessRecord,
+) -> Result<(), StartFailure> {
+    if let Some(record) = on_record(locked, LockedServiceRecord::read)
+        .await
+        .map_err(record_read_failed)?
+        .filter(|record| &record.process == process)
+    {
+        retire_former_service(locked, record).await?;
+    }
+    Ok(())
+}
+
 /// Lets go of a former lasting service its record no longer pins: ends what it left running and
 /// takes the home's link off its socket, then removes the record, so the fresh start that follows
-/// leaves no tree of the former one running; what it left that cannot be ended, and a link that
-/// cannot be taken off, is logged. Fails when the record cannot be removed.
+/// leaves no tree of the former one running. Logs link failures. Fails and keeps the record
+/// when a survivor could not be ended or the record cannot be removed.
 pub(super) async fn retire_former_service(
     locked: &Arc<LockedServiceRecord>,
     record: LastingServiceRecord,
@@ -206,10 +211,7 @@ async fn end_former_service(
     const LEFT_RUNNING: &str = "What a former Codex service left running could not be ended.";
     let entry = codex_lasting_service_environment_entry();
     let process = record.process.clone();
-    let ended = tokio::task::spawn_blocking(move || process.end_survivors(&entry))
-        .await
-        .map_err(io::Error::other)
-        .and_then(|ended| ended);
+    let ended = on_record(locked, move |_| process.end_survivors(&entry)).await;
     let mut unended: Vec<CodexError> = match ended {
         Ok(end) => end
             .unended
@@ -218,11 +220,17 @@ async fn end_former_service(
             .collect(),
         Err(error) => vec![start_failed(LEFT_RUNNING, error).error],
     };
-    unended.extend(clear_home_link(&record).await);
-    KeptRecordEnd {
-        unended,
-        settled: remove_record(locked).await,
+    if let Some(error) = unended.pop() {
+        return KeptRecordEnd {
+            unended,
+            settled: Err(StartFailure::from(error)),
+        };
     }
+    let unended = clear_home_link(&record).await.into_iter().collect();
+    let settled = on_record(locked, move |held| held.remove_if_naming(&record.process))
+        .await
+        .map_err(|error| start_failed("The Codex service's record could not be removed.", error));
+    KeptRecordEnd { unended, settled }
 }
 
 // Takes the home's link off the socket where `record`'s ended service really listened, while the
@@ -503,20 +511,14 @@ pub(super) async fn reconcile_kept_records(
     }
     let launch_blocking_drains = drained
         .into_iter()
-        .filter_map(|drained| {
-            let is_home_record = drained.record_file == *locked.file();
-            let is_on_link =
-                drained.physical_socket.is_some() && drained.physical_socket == holder_socket;
-            (is_home_record || is_on_link).then_some(LaunchBlockingDrain {
-                is_home_record,
-                process: drained.process,
-                physical_socket: drained.physical_socket,
-                end: drained.end,
-            })
+        .filter(|drained| {
+            &drained.record_file == locked.file()
+                || (drained.physical_socket.is_some() && drained.physical_socket == holder_socket)
         })
         .collect();
     settle_launch_blocking_drains(
         service,
+        locked,
         launch_blocking_drains,
         is_link_unrecorded,
         deadline,
@@ -657,14 +659,20 @@ pub(super) async fn settle_own_records(
             start_failed("The Codex folder's socket link could not be read.", error)
         })?;
         let is_link_unrecorded = link_target.is_some() && link_target != record.physical_socket;
-        let drain = LaunchBlockingDrain {
+        let drain = DrainedRecord {
             process: record.process,
-            is_home_record: true,
+            record_file: locked.file().clone(),
             physical_socket: record.physical_socket,
             end,
         };
-        return settle_launch_blocking_drains(service, vec![drain], is_link_unrecorded, deadline)
-            .await;
+        return settle_launch_blocking_drains(
+            service,
+            locked,
+            vec![drain],
+            is_link_unrecorded,
+            deadline,
+        )
+        .await;
     }
     retire_kept_record(locked, service.lasting_process().as_ref()).await?;
     Ok(KeptRecordsOutcome::LaunchOnHome)
@@ -680,7 +688,7 @@ pub(super) async fn drain_running_record(
     service
         .dependencies()
         .drains
-        .drain(&locked, lasting)
+        .drain(&locked, Arc::new(lasting))
         .await
         .map_err(|error| start_failed("A former Codex service could not be asked to drain.", error))
 }
@@ -694,7 +702,8 @@ pub(super) async fn drain_running_record(
 // socket's probe fails, and past `deadline`.
 async fn settle_launch_blocking_drains(
     service: &CodexService,
-    drains: Vec<LaunchBlockingDrain>,
+    locked: &Arc<LockedServiceRecord>,
+    drains: Vec<DrainedRecord>,
     is_link_unrecorded: bool,
     deadline: Instant,
 ) -> Result<KeptRecordsOutcome, StartFailure> {
@@ -704,10 +713,17 @@ async fn settle_launch_blocking_drains(
     if !CAN_LINK_A_SOCKET {
         for drain in drains {
             wait_for_drain_end(drain.end, deadline).await?;
+            let retiring = locked
+                .sibling(drain.record_file)
+                .map_err(record_read_failed)?;
+            retire_drained_service(&Arc::new(retiring), &drain.process).await?;
         }
         return Ok(KeptRecordsOutcome::LaunchOnHome);
     }
-    if drains.iter().any(|drain| drain.is_home_record) {
+    if drains
+        .iter()
+        .any(|drain| &drain.record_file == locked.file())
+    {
         let is_unrecorded_listening = is_link_unrecorded
             && is_listening(service.socket_path()).await.map_err(|error| {
                 start_failed("The Codex folder's socket could not be reached.", error)
@@ -774,15 +790,26 @@ async fn restore_link_to_running(
 }
 
 // Waits until `deadline` for the end of a drain on the socket the launch would meet, which the
-// service holds until it ends. Fails past the deadline, naming the running reply still finishing.
+// service holds until it ends. Fails if its end is unconfirmed or the deadline expires.
 async fn wait_for_drain_end(
-    end: LastingServiceDrainWatch,
+    mut end: LastingServiceDrainWatch,
     deadline: Instant,
 ) -> Result<(), StartFailure> {
-    match tokio::time::timeout_at(deadline, read_drain_end(end)).await {
-        // A drain that failed was reported and one called off ends with the daemon; either way
-        // the launch then finds whether the socket is free.
-        Ok(_ended_or_given_up) => Ok(()),
+    let exited = async {
+        end.wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|end| *end)
+    };
+    match tokio::time::timeout_at(deadline, exited).await {
+        Ok(Some(LastingServiceDrainEnd::Exited | LastingServiceDrainEnd::Ended)) => Ok(()),
+        Ok(Some(LastingServiceDrainEnd::CalledOff)) => Err(super::start_stood_down()),
+        Ok(Some(LastingServiceDrainEnd::Failed) | None) => {
+            Err(StartFailure::from(CodexError::Transport {
+                detail: "The previous Codex service could not be confirmed stopped.".to_owned(),
+                cause: None,
+            }))
+        }
         Err(elapsed) => Err(StartFailure::from(CodexError::Transport {
             detail: "The Codex folder's socket is held by a former service still finishing its \
                      running replies."

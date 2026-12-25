@@ -283,7 +283,7 @@ async fn join_listener(
     Ok(StartedService {
         kind: CodexServiceKind::Joined,
         process: None,
-        version: read_service_version(reply, executable)?,
+        version: read_service_version(reply, &executable.resolved_executable_path)?,
         physical_socket: if executable.guest.is_some() {
             socket.to_owned()
         } else {
@@ -348,7 +348,7 @@ pub(super) async fn launch_terminal_service(
     .await?;
     let trusted = async {
         hooks.confirm(service, &connection).await?;
-        let version = read_service_version(&reply, executable)?;
+        let version = read_service_version(&reply, &executable.resolved_executable_path)?;
         // Only a start that succeeded takes the link. A plain `codex` that waited on Codex's
         // start lock re-reads the link once it is free, so the link names this service first.
         let target = process

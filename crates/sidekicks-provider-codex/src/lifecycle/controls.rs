@@ -397,7 +397,7 @@ impl CodexDriver {
         let _one_read = self.capability_read.lock().await;
         let service = self.registry.capability_read_service().await?;
         let read = probe_codex_service_capabilities(&service).await;
-        service.stop().await;
+        service.stop().await?;
         let removed = remove_capability_read_home(&service.home().codex_home).await;
         match (read, removed) {
             (Ok(capabilities), removed) => removed.map(|()| capabilities),

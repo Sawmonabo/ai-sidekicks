@@ -2,8 +2,8 @@
 //! record across every service of a driver: Codex is asked once to drain, its own graceful end,
 //! and a possible delivery marks the record draining, so no start joins it, points
 //! the link at it or asks it again; one task then waits for its end with no thread while it
-//! finishes its running replies, tells every start and stop waiting on it, ends what it left and
-//! removes its record. The wait has no bound. The daemon's stop calls every wait off and leaves
+//! finishes its running replies. A start holding the folder lock may finish cleanup after exit.
+//! Retirement waits for cleanup too. The daemon's stop calls off pending drains and leaves
 //! the marked records for its next start, which waits on them again.
 
 use std::collections::HashMap;
@@ -17,14 +17,17 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::service::process::{LastingCodexService, codex_lasting_service_environment_entry};
+use crate::service::process::LastingCodexService;
 use crate::service::record::{LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::supervisor::runner::report_stop_failed;
+use crate::service::supervisor::start::kept_records::{lock_record, retire_drained_service};
 
 /// How a drain ended, as its one waiting task tells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LastingServiceDrainEnd {
-    /// The service ended by itself.
+    /// The leader exited. A start holding the folder lock must finish cleanup before launching.
+    Exited,
+    /// The service and its survivors ended and its record is retired.
     Ended,
     /// The daemon's stop called the wait off; the service drains on by itself.
     CalledOff,
@@ -60,13 +63,16 @@ impl LastingServiceDrains {
     pub(super) async fn drain(
         &self,
         locked: &Arc<LockedServiceRecord>,
-        lasting: LastingCodexService,
+        lasting: Arc<LastingCodexService>,
     ) -> io::Result<LastingServiceDrainWatch> {
         let key = (locked.file().clone(), lasting.record().clone());
         if let Some(end) = self.lock().get(&key) {
             return Ok(end.clone());
         }
-        lasting.ask_to_drain(locked, None).await?;
+        // An earlier cleanup may already have removed the exited process's record.
+        if !lasting.has_ended().await? {
+            lasting.ask_to_drain(locked, None).await?;
+        }
         let (told, end) = watch::channel(None);
         self.lock().insert(key.clone(), end.clone());
         tokio::spawn(wait_for_drained_end(
@@ -86,49 +92,39 @@ impl LastingServiceDrains {
 
 /// Drains `lasting`, whose record `record_file` keeps, as a replaced service's stop, its control
 /// socket taken from the record: the drain begun under the folder's lock, by `deadline` where the
-/// daemon's stop gives one, then its end awaited with the lock let go of. Answers whether the
-/// service ended; a failure is reported, and a begin the deadline cut leaves the service
-/// draining in its record for the next start.
+/// daemon's stop gives one, then its end awaited with the lock let go of. Returns false only
+/// when daemon shutdown calls off an established drain. Fails on a lock, delivery or wait error.
 pub(super) async fn drain_lasting_service(
     drains: &LastingServiceDrains,
-    lasting: LastingCodexService,
+    lasting: Arc<LastingCodexService>,
     record_file: LastingServiceRecordFile,
     deadline: Option<Instant>,
-) -> bool {
+) -> io::Result<bool> {
     let begun = async {
         let locked = tokio::task::spawn_blocking(move || record_file.lock())
             .await
             .map_err(io::Error::other)??;
         drains.drain(&Arc::new(locked), lasting).await
     };
-    let begun = run_until(deadline, begun)
+    let mut end = run_until(deadline, begun)
         .await
-        .unwrap_or_else(|cut| Err(io::Error::new(io::ErrorKind::TimedOut, cut)));
-    match begun {
-        Ok(end) => read_drain_end(end).await == Some(LastingServiceDrainEnd::Ended),
-        Err(error) => {
-            report_stop_failed(error);
-            false
-        }
+        .map_err(|cut| io::Error::new(io::ErrorKind::TimedOut, cut))??;
+    let finished = end
+        .wait_for(|state| !matches!(state, None | Some(LastingServiceDrainEnd::Exited)))
+        .await;
+    match finished.as_deref() {
+        Ok(Some(LastingServiceDrainEnd::Ended)) => Ok(true),
+        Ok(Some(LastingServiceDrainEnd::CalledOff)) => Ok(false),
+        _ => Err(io::Error::other(
+            "The Codex service's retirement could not be confirmed.",
+        )),
     }
 }
 
-/// How the drain `end` watches ended, once it has; `None` for a drain whose task ended without
-/// telling, which never happens short of a panic.
-pub(super) async fn read_drain_end(
-    mut end: LastingServiceDrainWatch,
-) -> Option<LastingServiceDrainEnd> {
-    end.wait_for(Option::is_some)
-        .await
-        .ok()
-        .and_then(|end| *end)
-}
-
-// The one wait of a drain: until the service ends or the daemon's stop calls it off; tells the
-// end first, since a start waiting on it holds the folder's lock the removal takes, then ends what
-// the ended service left and removes its record from `record_file` while it still names it.
+// Signal exit before taking the folder lock. A start waiting for that socket may hold it.
+// Whichever task gets there first cleans the original record under the lock.
 async fn wait_for_drained_end(
-    lasting: LastingCodexService,
+    lasting: Arc<LastingCodexService>,
     key: DrainKey,
     told: watch::Sender<Option<LastingServiceDrainEnd>>,
     under_way: DrainsUnderWay,
@@ -137,47 +133,29 @@ async fn wait_for_drained_end(
     let end = tokio::select! {
         biased;
         () = call_off.cancelled() => LastingServiceDrainEnd::CalledOff,
-        waited = lasting.wait_for_end() => waited.map_or_else(
-            |error| {
+        waited = lasting.wait_for_end() => match waited {
+            Err(error) => {
                 report_stop_failed(error);
                 LastingServiceDrainEnd::Failed
-            },
-            |()| LastingServiceDrainEnd::Ended,
-        ),
+            }
+            Ok(()) => {
+                told.send_replace(Some(LastingServiceDrainEnd::Exited));
+                let retired = async {
+                    let locked = lock_record(key.0.clone()).await?;
+                    retire_drained_service(&locked, &key.1).await
+                };
+                match retired.await {
+                    Ok(()) => LastingServiceDrainEnd::Ended,
+                    Err(failure) => {
+                        report_stop_failed(io::Error::other(failure.error));
+                        LastingServiceDrainEnd::Failed
+                    }
+                }
+            }
+        },
     };
-    told.send_replace(Some(end));
-    if end == LastingServiceDrainEnd::Ended {
-        let (retiring, ended) = key.clone();
-        let retired =
-            tokio::task::spawn_blocking(move || retire_drained_service(&ended, &retiring))
-                .await
-                .map_err(io::Error::other)
-                .and_then(|retired| retired);
-        if let Err(error) = retired {
-            report_stop_failed(error);
-        }
-    }
     lock(&under_way).remove(&key);
-}
-
-// Ends what the drained service `ended` left running, then removes its record from `record_file`
-// while the record still names it. Blocking. Fails as the removal does; a failed end of what it
-// left, and each process it could not end, is logged.
-fn retire_drained_service(
-    ended: &ProcessRecord,
-    record_file: &LastingServiceRecordFile,
-) -> io::Result<()> {
-    let warn = |error: &(dyn std::error::Error + 'static)| {
-        tracing::warn!(
-            error,
-            "what a drained Codex service left running could not be ended"
-        );
-    };
-    match ended.end_survivors(&codex_lasting_service_environment_entry()) {
-        Ok(end) => end.unended.iter().for_each(|process| warn(process)),
-        Err(error) => warn(&error),
-    }
-    record_file.remove_if_naming(ended)
+    told.send_replace(Some(end));
 }
 
 #[cfg(test)]
@@ -242,7 +220,7 @@ mod tests {
         child.wait().expect("the shell is reaped");
         let drains = LastingServiceDrains::default();
 
-        let drained = drains.drain(&locked, lasting).await;
+        let drained = drains.drain(&locked, Arc::new(lasting)).await;
         // The removal after the end waits for the lock the test still holds.
         let kept = locked.read().expect("the record reads");
         drop(locked);

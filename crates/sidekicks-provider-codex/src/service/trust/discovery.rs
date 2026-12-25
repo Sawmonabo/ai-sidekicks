@@ -298,7 +298,7 @@ async fn list_privately(
             open_codex_connection(sender, receiver, handlers, CODEX_CLIENT_NAME, bound)
                 .await
                 .map_err(list_failure)?;
-        let actual = read_service_version(&reply, &executable)?;
+        let actual = read_service_version(&reply, &executable.resolved_executable_path)?;
         if let Some(build) = build
             && (actual.resolved_executable_path != build.resolved_executable_path
                 || actual.report.raw_version != build.report.raw_version)

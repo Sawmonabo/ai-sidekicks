@@ -32,12 +32,13 @@ use tokio_util::task::TaskTracker;
 use crate::service::command_line::compose_thread_unload_override;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::registry::personal_folder::read::ReadFolderAction;
+use crate::service::registry::retire::retire_service;
 use crate::service::registry::{
     CodexServiceRegistry, RegisteredServices, home_config_overrides, home_socket_path,
     own_socket_path,
 };
 use crate::service::supervisor::refusals::shut_down_refusal;
-use crate::service::supervisor::{CodexService, CodexServiceSocket};
+use crate::service::supervisor::{CodexService, CodexServiceId, CodexServiceSocket};
 use crate::session::errors::CodexError;
 
 /// Held per home and home kind from a transient service's making until it has stopped: the kinds
@@ -80,9 +81,71 @@ pub(super) struct HeldTransientService {
 pub(super) struct SharedTransients {
     by_home: HashMap<CodexServiceHome, Weak<HeldTransientService>>,
     made: Arc<Notify>,
+    // A failed stop keeps the folders with the same service until a retry succeeds.
+    released: HashMap<CodexServiceId, ReleasedTransient>,
+}
+
+struct ReleasedTransient {
+    is_own_folder: bool,
+    sqlite_home: Option<ReadFolder>,
 }
 
 impl CodexServiceRegistry {
+    /// Retry both failed account withdrawals and this folder's earlier transient stop.
+    /// Keep the hold through cleanup even if the caller stops waiting.
+    pub(super) async fn settle_prior_transient(
+        &self,
+        hold: KeyHold<'static, CodexServiceHome>,
+    ) -> Result<KeyHold<'static, CodexServiceHome>, CodexError> {
+        let (prior, withdrawals) = {
+            let registered = self.lock();
+            if registered.is_shutting_down {
+                return Err(shut_down_refusal());
+            }
+            let withdrawn = |service: &&Arc<CodexService>| {
+                service.is_shut_down()
+                    && registered
+                        .withdrawing
+                        .get(&service.id())
+                        .is_some_and(|id| Some(id) == hold.key().provider_account_id())
+            };
+            // Admission is per account, including reads in another distribution.
+            let prior = registered
+                .transient
+                .iter()
+                .filter(|service| service.home() == hold.key() || withdrawn(service))
+                .cloned()
+                .collect::<Vec<_>>();
+            let withdrawals = registered
+                .replaced
+                .iter()
+                .filter(withdrawn)
+                .cloned()
+                .collect::<Vec<_>>();
+            (prior, withdrawals)
+        };
+        if prior.is_empty() && withdrawals.is_empty() {
+            return Ok(hold);
+        }
+        let services = Arc::clone(&self.services);
+        self.dependencies
+            .tasks
+            .spawn(async move {
+                for service in withdrawals {
+                    retire_service(&services, &service).await?;
+                }
+                for service in prior {
+                    retire_transient(&services, &service).await?;
+                }
+                Ok(hold)
+            })
+            .await
+            .map_err(|error| CodexError::Transport {
+                detail: "The previous Codex service could not be retired.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?
+    }
+
     // A transient service on the home `hold` holds, of the kind it holds it under, made but not
     // started, held among the transient services until the returned service is dropped. Fails as
     // its socket cannot be named, and once the daemon is shutting down, so a read that takes the
@@ -138,6 +201,11 @@ impl CodexServiceRegistry {
         let mut services = self.lock();
         if services.is_shutting_down {
             return Err(shut_down_refusal());
+        }
+        if let Some(account) = service.home().provider_account_id()
+            && services.withdrawing.values().any(|id| id == account)
+        {
+            return Err(withdrawn_refusal());
         }
         services.transient.push(Arc::clone(&service));
         let transient = Arc::new(HeldTransientService {
@@ -247,7 +315,7 @@ impl CodexServiceRegistry {
                 .await?;
         }
         if transient.is_withdrawn() {
-            transient.service.stop().await;
+            transient.service.retire().await?;
             return Err(withdrawn_refusal());
         }
         Ok(())
@@ -260,25 +328,24 @@ impl CodexServiceRegistry {
             .iter()
             .any(|transient| transient.home().codex_home == codex_home)
     }
+}
 
-    // Every transient service on `provider_account_id`'s home, which stays held until its last
-    // holder's retirement forgets it, each no longer shared, so a later caller on that home waits
-    // for the home's hold instead of starting it again.
+impl RegisteredServices {
+    /// Unshare the account's transients in the same snapshot as its lasting services.
+    /// Keep upgraded holders alive until the caller releases the registry lock.
     pub(super) fn withdraw_account_transients(
-        &self,
+        &mut self,
         provider_account_id: &ProviderAccountId,
+        withdrawn_holds: &mut Vec<Arc<HeldTransientService>>,
     ) -> Vec<Arc<CodexService>> {
-        let mut services = self.lock();
-        let transients: Vec<Arc<CodexService>> = services
+        let transients: Vec<Arc<CodexService>> = self
             .transient
             .iter()
             .filter(|transient| transient.home().provider_account_id() == Some(provider_account_id))
             .cloned()
             .collect();
-        // The last reader's drop also takes this mutex.
-        let mut withdrawn_holds = Vec::new();
         for transient in &transients {
-            let withdrawn = services
+            let withdrawn = self
                 .shared_transients
                 .by_home
                 .remove(transient.home())
@@ -288,8 +355,6 @@ impl CodexServiceRegistry {
                 withdrawn_holds.push(withdrawn);
             }
         }
-        drop(services);
-        drop(withdrawn_holds);
         transients
     }
 }
@@ -312,7 +377,7 @@ impl HeldTransientService {
         let mut retired = shared.retired.subscribe();
         drop(shared);
         if retired.wait_for(|is_retired| *is_retired).await.is_err() {
-            tracing::debug!("a codex transient service's retirement was left to the daemon's stop");
+            tracing::debug!("the Codex transient service still needs retirement");
         }
     }
 }
@@ -333,6 +398,13 @@ impl Drop for HeldTransientService {
         let retired = Arc::clone(&self.retired);
         {
             let mut registered = lock(&services);
+            registered.shared_transients.released.insert(
+                service.id(),
+                ReleasedTransient {
+                    is_own_folder,
+                    sqlite_home,
+                },
+            );
             let shared = &mut registered.shared_transients.by_home;
             if shared
                 .get(service.home())
@@ -344,7 +416,9 @@ impl Drop for HeldTransientService {
         self.tasks.spawn(async move {
             let freed = tokio::select! {
                 freed = service.when_free_to_stop() => freed,
-                () = service.when_shut_down() => return,
+                // Withdrawal also shuts the supervisor down. It still needs its last
+                // holder to finish the registration and folder cleanup.
+                () = service.when_shut_down() => Ok(()),
             };
             // No session runs on it, so a failed wait stops it all the same.
             if let Err(error) = freed {
@@ -353,32 +427,64 @@ impl Drop for HeldTransientService {
                     "whether a codex transient service is free could not be read; it is stopped"
                 );
             }
-            service.stop().await;
-            lock(&services)
-                .transient
-                .retain(|transient| !Arc::ptr_eq(transient, &service));
-            service.dependencies().events.retired(&service);
-            // A folder left behind is emptied by the next caller that makes a service in it.
-            if is_own_folder
-                && let Err(error) = ReadFolderAction::Retire
-                    .apply(
-                        service.dependencies(),
-                        service.dependencies().guest.as_deref(),
-                    )
-                    .await
-            {
-                tracing::warn!(
+            match retire_transient(&services, &service).await {
+                Ok(()) => {
+                    retired.send_replace(true);
+                }
+                Err(error) => tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
-                    "the empty codex folder a read ran in could not be removed"
-                );
+                    "the Codex transient service could not be retired"
+                ),
             }
-            if let Some(sqlite) = sqlite_home {
-                sqlite.remove().await;
-            }
-            retired.send_replace(true);
             drop(hold);
         });
     }
+}
+
+/// Retire a transient service permanently. Withdrawal can stop it before its
+/// last holder releases it. Only that release authorizes removing its folders.
+/// Fails while the stop remains unconfirmed or the daemon is shutting down.
+pub(super) async fn retire_transient(
+    services: &Mutex<RegisteredServices>,
+    service: &Arc<CodexService>,
+) -> Result<(), CodexError> {
+    if lock(services).is_shutting_down {
+        return Err(shut_down_refusal());
+    }
+    service.retire().await?;
+    let ReleasedTransient {
+        is_own_folder,
+        sqlite_home,
+    } = {
+        let mut registered = lock(services);
+        registered.withdrawing.remove(&service.id());
+        let Some(released) = registered.shared_transients.released.remove(&service.id()) else {
+            return Ok(());
+        };
+        registered
+            .transient
+            .retain(|prior| !Arc::ptr_eq(prior, service));
+        released
+    };
+    service.dependencies().events.retired(service);
+    // A folder left behind is emptied by the next caller that makes a service in it.
+    if is_own_folder
+        && let Err(error) = ReadFolderAction::Retire
+            .apply(
+                service.dependencies(),
+                service.dependencies().guest.as_deref(),
+            )
+            .await
+    {
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "the empty codex folder a read ran in could not be removed"
+        );
+    }
+    if let Some(sqlite) = sqlite_home {
+        sqlite.remove().await;
+    }
+    Ok(())
 }
 
 // The refusal of a start of a transient service withdrawn from a removed account's home.
