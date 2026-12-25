@@ -23,6 +23,7 @@ use sidekicks_provider::output_validation::check_cli_version_report;
 use sidekicks_provider::spawned_version::{
     ResolvedProviderExecutable, SpawnedProviderVersionReading, parse_cli_version_report,
 };
+use sidekicks_provider::wsl::GuestVacancy;
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
@@ -202,7 +203,7 @@ pub(super) async fn start_codex_service(
     service.set_native_command(None);
     // A transient service is the daemon's own child on any home, as the capability read's is.
     let started = if service.kind() == CodexServiceKind::Transient {
-        start_own_child_service(&service, launch, &cancel, &executable).await
+        start_own_child_service(&service, launch, &cancel, &executable, None).await
     } else {
         match service.home().kind {
             CodexHomeKind::Account(_)
@@ -214,7 +215,7 @@ pub(super) async fn start_codex_service(
             | CodexHomeKind::McpSignIn
             | CodexHomeKind::RemovedAccount
             | CodexHomeKind::TokenStatusRead => {
-                start_own_child_service(&service, launch, &cancel, &executable).await
+                start_own_child_service(&service, launch, &cancel, &executable, None).await
             }
             CodexHomeKind::PersonalFolder => {
                 start_terminal_service(&service, launch, &cancel, &executable, vacancy).await
@@ -282,7 +283,7 @@ async fn start_relayed_service(
         .start(executor_launch, executable.guest.as_deref())
         .await?;
     let started = if executable.guest.is_some() {
-        start_own_child_service(service, launch, cancel, executable).await?
+        start_own_child_service(service, launch, cancel, executable, None).await?
     } else {
         start_account_home_service(service, launch, cancel, executable).await?
     };
@@ -409,29 +410,42 @@ async fn start_own_child_service(
     launch: u64,
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
+    vacancy: Option<GuestVacancy>,
 ) -> Result<StartedService, StartFailure> {
-    let mut overrides = service.launch_config_overrides();
-    let terminal = service.home().kind == CodexHomeKind::PersonalFolder
-        && service.kind() != CodexServiceKind::Transient;
-    let hooks = if terminal {
-        Some(TerminalHooks::prepare(service, &mut overrides).await?)
-    } else {
-        None
-    };
-    let (process_launch, telemetry) =
-        compose_launch(service, executable, overrides, service.socket_path()).await?;
     let dependencies = service.dependencies();
+    let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
+    let terminal = vacancy.is_some();
+    let prepare = async {
+        let mut overrides = service.launch_config_overrides();
+        let hooks = if terminal {
+            Some(TerminalHooks::prepare(service, &mut overrides).await?)
+        } else {
+            None
+        };
+        let command = compose_launch(service, executable, overrides, service.socket_path()).await?;
+        Ok((command, hooks))
+    };
+    let ((process_launch, telemetry), hooks) = while_starting(cancel, deadline, prepare).await?;
     if cancel.is_cancelled() {
         return Err(start_stood_down());
     }
-    let launching = launch_child(dependencies, process_launch, telemetry);
-    let managed = if executable.guest.is_some() {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(start_stood_down()),
-            child = tokio::time::timeout(dependencies.startup_timeout, launching) =>
-                child.map_err(|cut| start_failed("The Codex service did not start in time.", cut))??,
+    let launching = async {
+        if let Some(vacancy) = vacancy {
+            let (child, reserved) = vacancy
+                .launch(process_launch.into_guest())
+                .await
+                .map_err(|error| start_failed("The Codex service could not be started.", error))?;
+            Ok((
+                ManagedCodexService::from_guest(child, telemetry),
+                Some(reserved),
+            ))
+        } else {
+            let child = launch_child(dependencies, process_launch, telemetry).await?;
+            Ok((child, None))
         }
+    };
+    let (managed, reserved) = if executable.guest.is_some() {
+        while_starting(cancel, deadline, launching).await?
     } else {
         launching.await?
     };
@@ -471,10 +485,12 @@ async fn start_own_child_service(
         {
             hand_api_key(service, &connection, provider_account_id).await?;
         }
-        Ok::<_, CodexError>((connection, version, physical_socket))
-    }
-    .await;
-    match started {
+        if let Some(reserved) = reserved {
+            reserved.confirm();
+        }
+        Ok::<_, StartFailure>((connection, version, physical_socket))
+    };
+    match while_starting(cancel, deadline, started).await {
         Ok((connection, version, physical_socket)) => Ok(StartedService {
             kind: if terminal {
                 CodexServiceKind::Terminal
@@ -488,8 +504,8 @@ async fn start_own_child_service(
             is_restart_owed: false,
             earlier_record_file: None,
         }),
-        Err(error) => Err(StartFailure {
-            error,
+        Err(failure) => Err(StartFailure {
+            error: failure.error,
             process: process.map(Box::new),
             earlier_record_file: None,
         }),

@@ -31,7 +31,8 @@ pub use home::{
 };
 pub use loopback::ProviderLoopback;
 pub use process::{
-    GuestChild, GuestCommand, GuestFile, launch, receive_child, serve_sandboxed_stdio,
+    GuestChild, GuestCommand, GuestFile, GuestStart, GuestVacancy, launch, receive_child,
+    serve_sandboxed_stdio,
 };
 
 /// Starts a driver-owned loopback endpoint for a local measurement. It lives until the
@@ -250,7 +251,7 @@ pub async fn serve(
                 }))
                 .await
         }
-        Request::Launch => process::serve(spawner, stream).await,
+        Request::Launch => process::serve(spawner, stream, None).await,
         Request::Calibration { provider } => {
             let serve = descriptor(&provider)?
                 .guest_calibration
@@ -265,7 +266,9 @@ pub async fn serve(
                 .ok_or(io::ErrorKind::Unsupported)?;
             serve(spawner, stream).await
         }
-        Request::ServiceSocket { socket, lock } => socket::inspect(&socket, lock, stream).await,
+        Request::ServiceSocket { socket, lock } => {
+            socket::inspect(spawner, &socket, lock, stream).await
+        }
         Request::Listen => loopback::listen(stream).await,
         Request::Accept { port } => loopback::accept(stream, port).await,
         Request::Connect {
@@ -296,14 +299,15 @@ pub async fn serve(
     }
 }
 
-/// Checks for a listener without waiting for it to appear. Where requested, the stream holds
-/// the provider's lock across the check and the subsequent start until the caller drops it.
+/// Checks for a listener without waiting for it to appear. A vacant socket inspected under
+/// a lock returns the only stream that can continue that launch.
 pub async fn inspect_socket(
     spawner: &Spawner,
     place: &WslPlace,
     socket: &Path,
     lock: Option<(PathBuf, std::time::Duration)>,
-) -> io::Result<(bool, WslStream)> {
+) -> io::Result<(bool, Option<GuestVacancy>)> {
+    let reserve = lock.is_some();
     let mut stream = wsl::open(
         spawner,
         place,
@@ -313,7 +317,11 @@ pub async fn inspect_socket(
         },
     )
     .await?;
-    Ok((stream.read_reply().await?, stream))
+    let listening: bool = stream.read_reply().await?;
+    Ok((
+        listening,
+        (reserve && !listening).then_some(GuestVacancy(stream)),
+    ))
 }
 
 /// Dials a Linux provider service through its local Unix socket. No TCP port is exposed.

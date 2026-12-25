@@ -3,12 +3,14 @@
 use std::io;
 use std::path::Path;
 
+use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::WslStream;
 
-use crate::start_lock::{check_and_clear_socket, is_listening, take_start_lock};
+use crate::start_lock::{is_listening, take_start_lock};
 
 /// Holds the guest's own lock across launch. A bare check never changes anything on disk.
 pub(super) async fn inspect(
+    spawner: &Spawner,
     socket: &Path,
     lock: Option<(std::path::PathBuf, std::time::Duration)>,
     mut stream: WslStream,
@@ -19,7 +21,7 @@ pub(super) async fn inspect(
         };
         tokio::time::timeout(bound, async {
             let held = take_start_lock(&path, bound).await?;
-            let listening = check_and_clear_socket(socket, &held, None).await?;
+            let listening = is_listening(socket).await?;
             Ok((listening, Some(held)))
         })
         .await?
@@ -30,8 +32,9 @@ pub(super) async fn inspect(
         checked = inspect => checked?,
     };
     stream.reply(&listening).await?;
-    if held.is_some() {
-        super::wait_for_end(&mut stream).await?;
+    if !listening && let Some(held) = held {
+        // The command can arrive only on the same stream, while this guard is still held.
+        return super::process::serve(spawner, stream, Some((socket.to_owned(), held))).await;
     }
     Ok(())
 }

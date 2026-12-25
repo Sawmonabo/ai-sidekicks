@@ -18,6 +18,7 @@ use sidekicks_platforms::{
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::Request;
@@ -25,6 +26,7 @@ use crate::child_ending::ChildEnds;
 use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
+use crate::start_lock::{ServiceStartLock, check_and_clear_socket};
 
 const CHUNK: usize = 64 * 1024;
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -69,12 +71,29 @@ pub struct GuestChild {
     pub ends: Arc<ChildEnds>,
     /// Completes after both output pipes have drained.
     pub exit: AbortOnDropHandle<io::Result<ChildExit>>,
+    release_start_lock: CancellationToken,
+}
+
+/// A vacant service socket on a private stream that holds the distribution's start lock.
+pub struct GuestVacancy(pub(super) WslStream);
+
+/// Explicit acknowledgement that a service is ready to take connections. A failed start
+/// never releases the reservation ahead of its child's cleanup.
+pub struct GuestStart(CancellationToken);
+
+// Drop the tree before releasing the reservation, including on failed delivery from the
+// spawner. The guest can release early only after the host has confirmed startup.
+struct GuestProcess {
+    tree: ChildTree,
+    start_lock: Option<ServiceStartLock>,
+    _files: Vec<tempfile::NamedTempFile>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Input {
     Write(usize),
     Close,
+    ReleaseStartLock,
     Stop,
     Kill,
 }
@@ -90,6 +109,22 @@ enum Output {
     },
 }
 
+impl GuestVacancy {
+    /// Launches only through the stream that observed the vacancy.
+    pub async fn launch(self, command: GuestCommand) -> io::Result<(GuestChild, GuestStart)> {
+        let child = launch_on_stream(self.0, command, None).await?;
+        let started = GuestStart(child.release_start_lock.clone());
+        Ok((child, started))
+    }
+}
+
+impl GuestStart {
+    /// Allows other clients to start once this service is ready.
+    pub fn confirm(self) {
+        self.0.cancel();
+    }
+}
+
 /// Starts a child. A pasted token travels on the open private channel to an inherited pipe in
 /// the distribution, never in arguments, in a stored request or as an environment value.
 pub async fn launch(
@@ -98,7 +133,15 @@ pub async fn launch(
     command: GuestCommand,
     secret: Option<(&str, &SecretString)>,
 ) -> io::Result<GuestChild> {
-    let mut stream = wsl::open(spawner, place, &Request::Launch).await?;
+    let stream = wsl::open(spawner, place, &Request::Launch).await?;
+    launch_on_stream(stream, command, secret).await
+}
+
+async fn launch_on_stream(
+    mut stream: WslStream,
+    command: GuestCommand,
+    secret: Option<(&str, &SecretString)>,
+) -> io::Result<GuestChild> {
     stream.reply(&command).await?;
     stream
         .reply(&secret.map(|(variable, value)| (variable, value.expose_secret())))
@@ -115,11 +158,13 @@ pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
     let (output, from_child) = tokio::io::duplex(CHUNK);
     let (error, from_error) = tokio::io::duplex(CHUNK);
     let (ends, requests) = ChildEnds::new();
+    let release_start_lock = CancellationToken::new();
+    let release = release_start_lock.clone();
     let exit = AbortOnDropHandle::new(tokio::spawn(async move {
         tokio::select! {
             biased;
             result = read_output(receiver, from_child, from_error) => result,
-            result = relay_input(sender, to_child, requests) => result,
+            result = relay_input(sender, to_child, requests, release) => result,
         }
     }));
     Ok(GuestChild {
@@ -130,6 +175,7 @@ pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
         error,
         ends: Arc::new(ends),
         exit,
+        release_start_lock,
     })
 }
 
@@ -148,11 +194,12 @@ pub async fn serve_sandboxed_stdio(
     let (mut receiver, mut sender) = stream.split();
     let input = async {
         let mut stdin = Some(child.input);
+        let mut start_lock = None;
         let mut bytes = vec![0; CHUNK];
         loop {
             tokio::select! {
                 result = &mut child.exit => return result,
-                end = read_input(&mut receiver, &mut stdin, &mut bytes) => child.ends.ask(end?),
+                end = read_input(&mut receiver, &mut stdin, &mut bytes, &mut start_lock) => child.ends.ask(end?),
             }
         }
     };
@@ -165,12 +212,18 @@ async fn relay_input(
     mut sender: WslSender,
     mut input: DuplexStream,
     mut ends: watch::Receiver<Option<ChildEnd>>,
+    release: CancellationToken,
 ) -> io::Result<ChildExit> {
     let mut bytes = vec![0; CHUNK];
     let mut is_open = true;
     let mut has_caller = true;
+    let mut released = false;
     loop {
         let request = tokio::select! {
+            () = release.cancelled(), if !released => {
+                released = true;
+                Input::ReleaseStartLock
+            }
             changed = ends.changed(), if has_caller => {
                 has_caller = changed.is_ok();
                 match *ends.borrow_and_update() {
@@ -219,69 +272,111 @@ async fn read_output(
     }
 }
 
-pub(super) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Result<()> {
+pub(super) async fn serve(
+    spawner: &Spawner,
+    mut stream: WslStream,
+    reservation: Option<(PathBuf, ServiceStartLock)>,
+) -> io::Result<()> {
     let launch = stream.read_reply::<GuestCommand>().await?;
     let secret = stream
         .read_reply::<Option<(String, String)>>()
         .await?
         .map(|(name, value)| (name, SecretString::from(value)));
     let private = wsl::guest_folders(spawner)?.data.join("private");
-    let (mut child, _files) = spawner
-        .run(move || {
-            let program = if launch.program.is_absolute() {
-                launch.program
-            } else {
-                let name = launch.program.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-                sidekicks_platforms::find_executables(
-                    name,
-                    &launch.environment,
-                    &launch.working_folder,
-                    &[],
-                )
-                .next()
-                .ok_or(io::ErrorKind::NotFound)?
-            };
-            let mut command = Command::new(program);
-            command
-                .args(launch.arguments)
-                .env_clear()
-                .envs(launch.environment)
-                .current_dir(launch.working_folder)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut files = Vec::new();
-            for file in launch.files {
-                create_missing_private_folders(&private)?;
-                let mut stored = tempfile::Builder::new()
-                    .suffix(".json")
-                    .tempfile_in(&private)?;
-                stored.write_all(file.document.as_bytes())?;
-                command.arg(file.flag).arg(stored.path());
-                files.push(stored);
-            }
-            let spawn = |command| wrap_leading_child_command(command, std::process::id()).spawn();
-            let child = match secret {
-                Some((name, value)) => secret_pipe()
-                    .ok_or(io::ErrorKind::Unsupported)?
-                    .spawn_with_secret(command, &name, value.expose_secret().as_bytes(), spawn)?,
-                None => spawn(command)?,
-            };
-            Ok::<_, io::Error>((child, files))
-        })
-        .await??;
-    let process_id = child
-        .id()
-        .ok_or_else(|| io::Error::other("provider exited at startup"))?;
-    let stdin = child.stdin().take().expect("piped input");
-    let stdout = child.stdout().take().expect("piped output");
-    let stderr = child.stderr().take().expect("piped errors");
-    let mut tree = ChildTree::from_process(child);
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    let spawning = async {
+        if let Some((socket, held)) = &reservation
+            && check_and_clear_socket(socket, held, None).await?
+        {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        let hold = reservation.as_ref().map(|(_, held)| Arc::downgrade(held));
+        spawner
+            .run(move || {
+                if cancel.is_cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let program = if launch.program.is_absolute() {
+                    launch.program
+                } else {
+                    let name = launch.program.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+                    sidekicks_platforms::find_executables(
+                        name,
+                        &launch.environment,
+                        &launch.working_folder,
+                        &[],
+                    )
+                    .next()
+                    .ok_or(io::ErrorKind::NotFound)?
+                };
+                let mut command = Command::new(program);
+                command
+                    .args(launch.arguments)
+                    .env_clear()
+                    .envs(launch.environment)
+                    .current_dir(launch.working_folder)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut files = Vec::new();
+                for file in launch.files {
+                    create_missing_private_folders(&private)?;
+                    let mut stored = tempfile::Builder::new()
+                        .suffix(".json")
+                        .tempfile_in(&private)?;
+                    stored.write_all(file.document.as_bytes())?;
+                    command.arg(file.flag).arg(stored.path());
+                    files.push(stored);
+                }
+                let spawn = |command| {
+                    if cancel.is_cancelled() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    wrap_leading_child_command(command, std::process::id()).spawn()
+                };
+                let start_lock = hold
+                    .map(|lock| lock.upgrade().ok_or(io::ErrorKind::Interrupted))
+                    .transpose()?;
+                let mut child = match secret {
+                    Some((name, value)) => secret_pipe()
+                        .ok_or(io::ErrorKind::Unsupported)?
+                        .spawn_with_secret(
+                            command,
+                            &name,
+                            value.expose_secret().as_bytes(),
+                            spawn,
+                        )?,
+                    None => spawn(command)?,
+                };
+                let process_id = child.id();
+                let stdin = child.stdin().take().expect("piped input");
+                let stdout = child.stdout().take().expect("piped output");
+                let stderr = child.stderr().take().expect("piped errors");
+                // A canceled spawner request drops the whole tree, including descendants.
+                let tree = ChildTree::from_process(child);
+                let id =
+                    process_id.ok_or_else(|| io::Error::other("provider exited at startup"))?;
+                let child = GuestProcess {
+                    tree,
+                    start_lock,
+                    _files: files,
+                };
+                Ok::<_, io::Error>((child, id, stdin, stdout, stderr))
+            })
+            .await?
+    };
+    let (mut child, process_id, stdin, stdout, stderr) = tokio::select! {
+        biased;
+        ended = super::wait_for_end(&mut stream) => return ended,
+        spawned = spawning => spawned?,
+    };
+    drop(reservation);
     let provider = crate::command::channel::guest::ChildRegistration::new(process_id)?;
     stream.reply(&(process_id, provider.key())).await?;
     let (receiver, mut sender) = stream.split();
     let (exit, ()) = tokio::try_join!(
-        own_child(&mut tree, receiver, stdin),
+        own_child(&mut child, receiver, stdin),
         write_output(&mut sender, stdout, stderr),
     )?;
     send_exit(&mut sender, read_child_exit(&exit, None)).await
@@ -298,10 +393,11 @@ async fn send_exit(sender: &mut WslSender, exit: ChildExit) -> io::Result<()> {
 }
 
 async fn own_child(
-    tree: &mut ChildTree,
+    child: &mut GuestProcess,
     mut receiver: WslReceiver,
     stdin: ChildStdin,
 ) -> io::Result<std::process::ExitStatus> {
+    let tree = &mut child.tree;
     let mut stdin = Some(stdin);
     let mut bytes = vec![0; CHUNK];
     let mut kill_at = None;
@@ -311,7 +407,7 @@ async fn own_child(
                 status?;
                 break;
             }
-            result = read_input(&mut receiver, &mut stdin, &mut bytes) => result?,
+            result = read_input(&mut receiver, &mut stdin, &mut bytes, &mut child.start_lock) => result?,
             () = async {
                 if let Some(deadline) = kill_at {
                     tokio::time::sleep_until(deadline).await;
@@ -336,10 +432,12 @@ async fn read_input(
     receiver: &mut WslReceiver,
     stdin: &mut Option<impl AsyncWrite + Unpin>,
     bytes: &mut [u8],
+    start_lock: &mut Option<ServiceStartLock>,
 ) -> io::Result<ChildEnd> {
     loop {
         match receiver.read_reply::<Input>().await? {
             Input::Close => drop(stdin.take()),
+            Input::ReleaseStartLock => drop(start_lock.take().ok_or(io::ErrorKind::InvalidData)?),
             Input::Stop => return Ok(ChildEnd::Stop),
             Input::Kill => return Ok(ChildEnd::Kill),
             Input::Write(size) => {

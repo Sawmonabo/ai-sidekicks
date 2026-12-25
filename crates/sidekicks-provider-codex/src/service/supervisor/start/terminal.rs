@@ -123,7 +123,7 @@ pub(super) async fn start_terminal_service(
             &socket,
             Some((lock.into(), dependencies.startup_timeout)),
         );
-        let (listening, _held) = tokio::select! {
+        let (listening, reserved) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(start_stood_down()),
             result = tokio::time::timeout(dependencies.startup_timeout, inspecting) =>
@@ -143,7 +143,10 @@ pub(super) async fn start_terminal_service(
             .await?;
             return join_listener(connection, &reply, executable, &socket).await;
         }
-        return super::start_own_child_service(service, launch, cancel, executable).await;
+        let vacancy =
+            reserved.ok_or_else(|| socket_unreached(io::ErrorKind::NotConnected.into()))?;
+        return super::start_own_child_service(service, launch, cancel, executable, Some(vacancy))
+            .await;
     }
     if let Some(vacancy) = vacancy {
         return launch_terminal_service(
