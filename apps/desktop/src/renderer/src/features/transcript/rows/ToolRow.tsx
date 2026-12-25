@@ -27,6 +27,7 @@ import { withoutResidualEscapes, withoutResidualEscapesInPieces } from "./ansi/e
 import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
 import { ToolOutput } from "./bodies/ToolOutput.js";
 import type { ToolRowProps } from "./card-props.js";
+import { RowToggleContext } from "./RowToggleProvider.js";
 import { FullBodyReadsContext } from "./full-body-reads.js";
 import { hasToolBody, toolMark } from "./kind.js";
 import { SessionToolRow } from "./SessionToolRow.js";
@@ -55,6 +56,7 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const heading = toolRowHeadingOf(row);
   const { word, file, argument, failed, exit, outcome } = heading;
   const workspace = useContext(WorkspaceFiles);
+  const toggles = useContext(RowToggleContext);
   const patchCall = workspace?.isProject ? heading.patchCall : undefined;
   const originalName = heading.originalName === word ? undefined : heading.originalName;
   const inputOnly = holdsToolInput(row);
@@ -160,7 +162,15 @@ function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   );
   if (!patchCall) return renderChanges(null);
   const patches = inlineCardRegistry.render(
-    { kind: "patches", sessionId: row.sessionId, toolCallId: patchCall, open, renderChanges },
+    {
+      kind: "patches",
+      sessionId: row.sessionId,
+      toolCallId: patchCall,
+      rowId: row.toolResult?.id ?? row.id,
+      held: toggles?.cardFolds,
+      open,
+      renderChanges,
+    },
     row.id,
   );
   return <>{patches ?? renderChanges(null)}</>;

@@ -44,6 +44,9 @@ import { TranscriptFeedHeader } from "./TranscriptFeedHeader.js";
 import { useTranscriptRowRenderer } from "../hooks/useTranscriptRowRenderer.js";
 import { useFullBodyReads } from "../hooks/useFullBodyReads.js";
 import { FullBodyReadsContext } from "../../rows/full-body-reads.js";
+import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
+import { OffListPatches, type SelectedPatches } from "../../rows/off-list-patches.js";
+import { OffListPatchFrames } from "../../rows/bodies/OffListPatchFrames.js";
 import { OffListTableFrames } from "../../rows/bodies/OffListTableFrames.js";
 import { ListedBodiesContext } from "../../rows/markdown/table-window/context.js";
 import { PreparedBodiesContext } from "../../rows/prepared-bodies.js";
@@ -302,8 +305,10 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     [runCallWindows, holdRowInPlace, openWindowedRunStretch],
   );
   const toggleCallOncePrepared = windows.toggleCall;
+  const { cardFolds } = folds;
   const rowToggle = useMemo<RowToggle>(
     () => ({
+      cardFolds,
       toggleCallFold: (rowId) => {
         toggleCallOncePrepared(rowId, () => {
           holdRowInPlace(rowId);
@@ -320,7 +325,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       },
       holdRowInPlace,
     }),
-    [toggleCallOncePrepared, holdRowInPlace, toggleCall, openOutput, toggleOutput],
+    [cardFolds, toggleCallOncePrepared, holdRowInPlace, toggleCall, openOutput, toggleOutput],
   );
   // Named off the props object because the callback below keys on it and `props` is a fresh
   // object every render; depending on the whole object rebuilt `renderRow` on every render and
@@ -433,12 +438,29 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     }),
     [revealChannel, foldedCallRowIds, clockLocale, openedSummaryRowIds, ownerWindow],
   );
+  const [offListPatches] = useState(() => new OffListPatches());
+  const isProject = useContext(WorkspaceFiles)?.isProject;
+  const { readRowWidthPx } = viewport;
+  const capturePatches = useCallback(
+    (signal: AbortSignal) =>
+      isProject
+        ? offListPatches.capture(
+            cardFolds,
+            ownerWindow,
+            readRowWidthPx(),
+            scrollController.geometry?.viewportHeight,
+            signal,
+          )
+        : undefined,
+    [isProject, cardFolds, ownerWindow, offListPatches, readRowWidthPx, scrollController],
+  );
   const rowText = useCallback(
     (
       rowKey: string,
       rowTextWindow: TranscriptWindowModel,
       fullBodyOf: (rowId: string) => ProjectedFullBody | undefined,
-    ) => readRowText(rowKey, rowTextSources(rowTextWindow, fullBodyOf)),
+      patches: SelectedPatches | undefined,
+    ) => readRowText(rowKey, { ...rowTextSources(rowTextWindow, fullBodyOf), patches }),
     [rowTextSources],
   );
   const rowBodyText = useCallback(
@@ -472,6 +494,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     selectedRowKeys: viewport.selectedRowKeys,
     rowSourceWindows: { unfurledWindow: windows.unfurledWindow, transcriptWindow },
     rowText,
+    capturePatches,
     rowBodyText,
     largeBodyRowIdOf,
     fullBodyReads,
@@ -596,6 +619,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
           </div>
         )}
         <OffListTableFrames offList={windows.offListTables} />
+        <OffListPatchFrames offList={offListPatches} held={cardFolds} />
       </div>
     </div>
   );

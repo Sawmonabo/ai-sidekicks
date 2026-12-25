@@ -1,20 +1,16 @@
-import { useCallback, useMemo, useState } from "react";
-import type {
-  TranscriptPatchListRequest,
-  TranscriptPatchListResponse,
-} from "@ai-sidekicks/contracts/transcript/operations";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
-import type { InlineCardPropsByKind } from "#renderer/registries/inline-cards/registry.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import {
-  abandonedReadRefusal,
-  callDaemon,
-  type DaemonReply,
-} from "#renderer/services/daemon/reply.js";
+  FOLDED_PATCH_COUNTS,
+  type InlineCardPropsByKind,
+} from "#renderer/registries/inline-cards/registry.js";
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import { ToolPatchReads } from "../tool-patches.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { diffChangeCounts, type DiffModel } from "../model.js";
@@ -28,41 +24,24 @@ export function ToolPatches({
   readonly card: InlineCardPropsByKind["patches"];
   readonly rowKey: string;
 }): React.JSX.Element {
-  const { sessionId, toolCallId } = card;
+  const { sessionId, toolCallId, rowId, held, measurement } = card;
   const bridge = usePlatformBridge();
   const clock = useClock();
-  const [openFileIndexes, setOpenFileIndexes] = useState<ReadonlySet<number>>(() => new Set());
+  const patches = useMemo(() => ToolPatchReads.of(held), [held]);
+  const openFiles = useSubjectScopedState(patches, rowId, () => patches.openFiles(rowId));
   const [attempt, retry] = useState(0);
+  type Reply = DaemonReply<DiffModel>;
   const read = useCallback(
-    async (signal: AbortSignal): Promise<DaemonReply<DiffModel>> => {
-      const pages: TranscriptPatchListResponse[] = [];
-      let request: TranscriptPatchListRequest = { sessionId, toolCallId };
-      for (;;) {
-        const reply = await callDaemon(bridge, "transcript.patch.list", request, { signal });
-        if (reply.status === "refused") return reply;
-        pages.push(reply.value);
-        if (!reply.value.next) break;
-        request = { sessionId, toolCallId, cursor: reply.value.next };
-      }
-      try {
-        const { diffModelFromPatchList } = await import("../read-model.js");
-        if (isReadAbandoned(signal)) return { status: "refused", refusal: abandonedReadRefusal() };
-        return {
-          status: "served",
-          value: diffModelFromPatchList(pages, { baseRef: "Before", headRef: "After" }),
-        };
-      } catch (error) {
-        return { status: "refused", refusal: coerceToRefusal(error, "patches") };
-      }
-    },
-    [bridge, sessionId, toolCallId],
+    (signal: AbortSignal, retained: Reply | undefined) =>
+      patches.read(bridge, { sessionId, toolCallId, rowId }, signal, retained),
+    [patches, bridge, sessionId, toolCallId, rowId],
   );
   // Closing cancels an outstanding read. A completed patch and its counts stay with this call.
-  type Reply = DaemonReply<DiffModel>;
   const { value: reply } = useSubjectRead<Reply, Reply | undefined>(
     read,
     String(attempt),
-    (_key, signal): Promise<Reply> | undefined => (card.open && !reply ? read(signal) : undefined),
+    (_key, signal): Promise<Reply> | undefined =>
+      (card.open && !reply) || reply?.status === "served" ? read(signal, reply) : undefined,
     { unsettled: () => undefined, settled: (answer) => answer },
     Number(card.open),
   );
@@ -75,7 +54,19 @@ export function ToolPatches({
       return undefined;
     return diffChangeCounts(files);
   }, [files]);
-  if (!card.open) return card.renderChanges(null, counts);
+  const folded = held?.valueOf(FOLDED_PATCH_COUNTS, () => new Map());
+  useLayoutEffect(() => {
+    if (!folded || measurement) return;
+    if (card.open) folded.delete(rowId);
+    else if (counts) folded.set(rowId, counts);
+  }, [card.open, counts, folded, measurement, rowId]);
+  useEffect(() => {
+    if (measurement && reply?.status === "refused") {
+      measurement.fail(new RefusalError(reply.refusal));
+    }
+  }, [measurement, reply]);
+  if (measurement && reply?.status !== "served") return <></>;
+  if (!card.open) return card.renderChanges(null, counts ?? folded?.get(rowId));
   if (!reply)
     return card.renderChanges(<LoadingNotice clock={clock} placement="inline" title="Loading…" />);
   if (reply.status === "refused") {
@@ -93,10 +84,11 @@ export function ToolPatches({
     <InlineDiffCard
       card={card}
       rowKey={rowKey}
+      counts={counts}
       diff={{
         model: reply.value,
-        openFileIndexes,
-        onOpenFile: (index) => setOpenFileIndexes((held) => new Set(held).add(index)),
+        openFileIndexes: measurement?.openFiles ?? openFiles.value,
+        onOpenFile: (index) => openFiles.publish(patches.openFile(rowId, index)),
       }}
     />,
     counts,

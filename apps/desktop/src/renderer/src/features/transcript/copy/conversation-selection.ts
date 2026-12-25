@@ -28,6 +28,7 @@ import {
 import {
   DIFF_FLOW_FILE_ATTRIBUTE,
   DIFF_FLOW_STEP_ATTRIBUTE,
+  DIFF_VISIBLE_END_ATTRIBUTE,
   type DrawnWindowSource,
   UNDRAWN_TEXT_SOURCE_ATTRIBUTE,
 } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
@@ -241,6 +242,7 @@ function selectedContentOf(
   for (const unread of content.querySelectorAll("button, [inert], [data-copy-excluded]")) {
     unread.remove();
   }
+  if (flavor === "text") keepVisibleDiff(part, content);
   for (const formula of content.querySelectorAll(FORMULA_SELECTOR)) {
     formula.replaceWith(formulaSourceNode(formula, flavor));
   }
@@ -248,6 +250,35 @@ function selectedContentOf(
   return flavor === "text"
     ? withinItsPreformattedBox(tableContent, part.commonAncestorContainer)
     : tableContent;
+}
+
+/** A step can hold wrapped text below its fade. The selection may start inside one
+ * syntax span, where cloning the range drops the code element. */
+function keepVisibleDiff(part: Range, content: DocumentFragment): void {
+  const selector = `[${DIFF_VISIBLE_END_ATTRIBUTE}]`;
+  const start = isElement(part.startContainer)
+    ? part.startContainer
+    : part.startContainer.parentElement;
+  const first = start?.closest(selector);
+  let skipped = 0;
+  if (first) {
+    const prefix = part.cloneRange();
+    prefix.selectNodeContents(first);
+    prefix.setEnd(part.startContainer, part.startOffset);
+    const before = prefix.cloneContents();
+    for (const hidden of before.querySelectorAll("[data-copy-excluded]")) hidden.remove();
+    skipped = before.textContent?.length ?? 0;
+    if (first.contains(part.commonAncestorContainer)) {
+      const end = Number(first.getAttribute(DIFF_VISIBLE_END_ATTRIBUTE));
+      content.textContent = (content.textContent ?? "").slice(0, Math.max(0, end - skipped));
+      return;
+    }
+  }
+  for (const clipped of content.querySelectorAll(selector)) {
+    const end = Number(clipped.getAttribute(DIFF_VISIBLE_END_ATTRIBUTE));
+    clipped.textContent = clipped.textContent.slice(0, Math.max(0, end - skipped));
+    skipped = 0;
+  }
 }
 
 /**

@@ -3,9 +3,11 @@
 // whole draws only the rows near the reader, so a copy across the rows it has not drawn reads them
 // here, as the same text the rows would copy as drawn.
 
+import { DIFF_VISIBLE_END_ATTRIBUTE } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
+import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { diffFileChangeCounts, diffLineText, type DiffFile, type DiffLineKind } from "../model.js";
-import type { DiffFlowRows } from "./flow.js";
+import type { DiffFlowRows, DiffFlowRowsByFile } from "./flow.js";
 
 /** The signs shared by both looks. A context line's cell is blank and keeps its width. */
 export const DIFF_LINE_SIGNS: Readonly<Record<DiffLineKind, string>> = {
@@ -55,22 +57,90 @@ export function diffFlowRowsText(
   firstIndex: number,
   endIndex: number,
 ): string {
-  const rows: string[] = [];
+  return Array.from(flowLines(flowRows, firstIndex, endIndex)).join("\n");
+}
+
+/** The displayed prefix of a measured card. For files opened whole, read their original
+ * rows lazily instead of mounting all their steps inside the measuring frame. */
+export function* diffFlowCardText(
+  card: HTMLElement,
+  blocks: DiffFlowRowsByFile,
+  count: number,
+  opened: ReadonlySet<number>,
+  signal: AbortSignal,
+): Generator<string> {
+  const boxes = card.querySelectorAll(":scope > .meridian-diff-block");
+  let needsBreak = false;
+  for (let index = 0; index < count; index += 1) {
+    const box = boxes[index];
+    if (!box) throw new Error("A copied file has no measurement.");
+    const rows = blocks.rowsOf(index);
+    const cut = opened.has(index) ? undefined : box;
+    const measured = cut?.querySelectorAll(".meridian-diff__row");
+    for (const line of flowLines(rows, 0, rows.rows.length, measured)) {
+      if (isReadAbandoned(signal)) return;
+      if (needsBreak) yield "\n";
+      yield line;
+      needsBreak = true;
+    }
+    if (rows.bodyNotes.length) {
+      if (needsBreak) yield "\n";
+      yield rows.bodyNotes.join(", ");
+      needsBreak = true;
+    }
+    const unavailable = rows.index.model.files[0]?.patchUnavailable;
+    if (unavailable?.reason === "unreadable" && unavailable.rawPatch !== undefined) {
+      const raw = cut?.querySelector(".meridian-diff-block__raw");
+      if (cut && !raw) throw new Error("A copied patch has no measurement.");
+      if (needsBreak) yield "\n";
+      yield raw ? visiblePart(raw, raw.textContent) : unavailable.rawPatch;
+      needsBreak = true;
+    }
+  }
+}
+
+function* flowLines(
+  flowRows: DiffFlowRows,
+  firstIndex: number,
+  endIndex: number,
+  measured?: NodeListOf<Element>,
+): Generator<string> {
   for (let rowIndex = firstIndex; rowIndex < endIndex; rowIndex += 1) {
+    const element = measured?.[rowIndex];
+    if (measured && (!element || element.hasAttribute("data-copy-excluded"))) return;
     const row = flowRows.rows[rowIndex];
     if (!row) continue;
     if (row.kind === "file-header") {
       const file = flowRows.index.model.files[row.fileIndex];
       if (!file) throw new Error("A copied diff row has no file.");
       const counts = flowFileCounts(file);
-      rows.push(counts ? `${file.path} ${counts.insertions} ${counts.deletions}` : file.path);
+      const path = visiblePart(element?.querySelector(".meridian-diff__flow-path"), file.path);
+      const numbers = counts
+        ? visiblePart(
+            element?.querySelector(".meridian-repos-flow__counts"),
+            ` ${counts.insertions} ${counts.deletions}`,
+          )
+        : "";
+      yield path + numbers;
     } else if (row.kind === "line") {
       const line = flowRows.index.lineFor(row);
-      rows.push(DIFF_LINE_SIGNS[line.kind] + diffLineText(line));
-      if (line.noNewlineAtEnd) rows.push(DIFF_NO_NEWLINE_AT_END_LABEL);
+      yield DIFF_LINE_SIGNS[line.kind] +
+        visiblePart(element?.querySelector("code"), diffLineText(line));
+      if (line.noNewlineAtEnd) {
+        const notice = visiblePart(
+          element?.querySelector(".meridian-diff__no-newline"),
+          DIFF_NO_NEWLINE_AT_END_LABEL,
+        );
+        if (notice) yield notice;
+      }
     } else {
-      rows.push(DIFF_SKIPPED_LINES_MARK);
+      yield DIFF_SKIPPED_LINES_MARK;
     }
   }
-  return rows.join("\n");
+}
+
+function visiblePart(element: Element | null | undefined, text: string): string {
+  if (element?.hasAttribute("data-copy-excluded")) return "";
+  const end = element?.getAttribute(DIFF_VISIBLE_END_ATTRIBUTE);
+  return end === undefined || end === null ? text : text.slice(0, Number(end));
 }

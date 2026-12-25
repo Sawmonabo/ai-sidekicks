@@ -11,6 +11,8 @@
 //     its badge, a turn recorded without content its sentence. A reasoning row copies all the
 //     reasoning recorded, even when its newest three lines alone are drawn.
 
+import type { SelectedPatches } from "../rows/off-list-patches.js";
+import type { PatchProjection } from "#renderer/registries/inline-cards/registry.js";
 import { joinIntoPieces, type PiecedText } from "#renderer/lib/text/pieces.js";
 import { formatClockTime, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
@@ -60,6 +62,8 @@ export interface RowTextSources extends RowBodySources {
    * a composition that reads no bodies; the row then copies its unread badge.
    */
   readonly fullBodyOf: (rowId: string) => ProjectedFullBody | undefined;
+  /** Project tools only, and only while a selection needs the full row. */
+  readonly patches?: SelectedPatches | undefined;
   /** The locale a row's time is written in. */
   readonly clockLocale: string;
   /** The system messages whose summary is open, which copy it under their line. */
@@ -226,9 +230,36 @@ function readToolRowText(
     );
   }
   const reading = toolRowHeadingOf(row);
-  const line = toolRowHeadingText(reading);
+  if (reading.patchCall && sources.patches && sources.densityOf(row.id) === "expanded") {
+    return sources.patches
+      .measure({
+        location: {
+          sessionId: row.sessionId,
+          toolCallId: reading.patchCall,
+          rowId: row.toolResult?.id ?? row.id,
+        },
+        heading: reading,
+        inRun: sources.transcriptWindow.runGroupKeyByRowId.has(row.id),
+      })
+      .then((patch) => readToolResult(row, sources, reading, patch));
+  }
+  return readToolResult(row, sources, reading);
+}
+
+function readToolResult(
+  row: ProjectedTranscriptRow,
+  sources: RowTextSources,
+  reading: ReturnType<typeof toolRowHeadingOf>,
+  patch?: PatchProjection,
+): SelectedPart | Promise<SelectedPart> {
+  const counts =
+    patch?.counts ??
+    (reading.patchCall && sources.densityOf(row.id) === "collapsed"
+      ? sources.patches?.foldedCounts.get(row.toolResult?.id ?? row.id)
+      : undefined);
+  const line = toolRowHeadingText(reading, counts);
   const body = rowBodyOf(row, sources);
-  const live = sources.reveal.publishedTextFor(row.id);
+  const live = reading.patchCall ? undefined : sources.reveal.publishedTextFor(row.id);
   const stored = holdsToolInput(row) || reading.patchCall ? undefined : storedBodyOf(row.content);
   const summary =
     body === undefined || reading.failed || reading.outcome !== undefined
@@ -236,16 +267,21 @@ function readToolRowText(
       : "";
   const result = [reading.exit, summary].filter(Boolean).join(" ");
   const heading = result ? line + "\n" + result : line;
+  const partOf = (output?: PiecedText): SelectedPart => ({
+    flavor: "text",
+    ...(patch ? { preformatted: true } : {}),
+    ...joinIntoPieces([
+      heading,
+      ...(patch?.changes.text.length ? ["\n", ...patch.changes.pieces] : []),
+      ...(output ? ["\n", ...output.pieces] : []),
+    ]),
+  });
   if (
     body === undefined ||
     (reading.failed && !reading.outcome && !live && stored && isShortToolOutput(stored))
   ) {
-    return { flavor: "text", text: heading };
+    return patch ? partOf() : { flavor: "text", text: heading };
   }
-  const partOf = (output: PiecedText): SelectedPart => ({
-    flavor: "text",
-    ...joinIntoPieces([heading, "\n", ...output.pieces]),
-  });
   const output = withoutResidualEscapesInPieces(toolOutputOf(body, row, sources), sources.view);
   return output instanceof Promise ? output.then(partOf) : partOf(output);
 }

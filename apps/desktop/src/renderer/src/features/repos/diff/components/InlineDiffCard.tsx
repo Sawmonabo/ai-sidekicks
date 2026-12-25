@@ -7,17 +7,22 @@
 
 import "./InlineDiffCard.css";
 
-import { useContext, useMemo, useState } from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
 import { useWorkspaceOpen } from "#renderer/components/Markdown/hooks/useWorkspaceOpen.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
+import { joinIntoPiecesInSlices } from "#renderer/lib/text/pieces.js";
+import { rootFontSizePx } from "#renderer/lib/root-font-size.js";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type {
   DiffInlineCardProps,
   InlineCardPropsByKind,
+  PatchMeasurement,
+  PatchProjection,
 } from "#renderer/registries/inline-cards/registry.js";
 import { useDiffBlockOverhead } from "../hooks/useDiffBlockOverhead.js";
 import { useDiffRowHeightPx } from "../hooks/useDiffRowHeightPx.js";
@@ -26,6 +31,7 @@ import { type DiffModel } from "../model.js";
 // a value import would put the parser on the initial import graph.
 import type { ComparedStates } from "../patch-parse.js";
 import { DiffFlowRowsByFile } from "../rows/flow.js";
+import { diffFlowCardText } from "../rows/row-text.js";
 import { InlineDiffBlock } from "./InlineDiffBlock.js";
 import { OpenInReview } from "./OpenInReview.js";
 
@@ -36,6 +42,7 @@ export interface InlineDiffCardProps {
   readonly rowKey: string;
   /** The diff to render and which of its files are open; absent until a fetch produces one. */
   readonly diff?: OpenableDiff;
+  readonly counts?: PatchProjection["counts"];
 }
 
 /** A read diff and which of its files are open whole, both held by the card's host. */
@@ -50,7 +57,9 @@ export interface OpenableDiff {
 /** A transcript row's diff card: each file's rows in the flow, the rest folded past two screens. */
 export function InlineDiffCard(props: InlineDiffCardProps): React.JSX.Element {
   const [cardElement, setCardElement] = useState<HTMLDivElement | null>(null);
-  const flowHeightPx = useVisibleFlowHeight(cardElement);
+  const measurement = props.card.kind === "patches" ? props.card.measurement : undefined;
+  const visibleHeight = useVisibleFlowHeight(measurement ? null : cardElement);
+  const flowHeightPx = measurement?.flowHeightPx ?? visibleHeight;
 
   return (
     <div className="meridian-diff-card" ref={setCardElement}>
@@ -69,6 +78,8 @@ export function InlineDiffCard(props: InlineDiffCardProps): React.JSX.Element {
           rowKey={props.rowKey}
           flowHeightPx={flowHeightPx}
           cardElement={cardElement}
+          measurement={measurement}
+          counts={props.counts}
         />
       )}
     </div>
@@ -84,6 +95,8 @@ function InlineDiffBlocks(props: {
   readonly rowKey: string;
   readonly flowHeightPx: number;
   readonly cardElement: HTMLElement | null;
+  readonly measurement: PatchMeasurement | undefined;
+  readonly counts: PatchProjection["counts"];
 }): React.JSX.Element {
   const { flowHeightPx } = props;
   const workspace = useContext(WorkspaceFiles);
@@ -93,31 +106,67 @@ function InlineDiffBlocks(props: {
   const canReview = openChanges !== undefined;
   const rowsByFile = useMemo(() => new DiffFlowRowsByFile(diff, canReview), [diff, canReview]);
   const rowHeightPx = useDiffRowHeightPx();
+  const view = useOwnerWindow();
+  const { measurement, counts } = props;
+  const takeText = useCallback(
+    (element: HTMLElement, count: number) => {
+      if (!measurement || measurement.signal.aborted) return;
+      if (rootFontSizePx(view.document) !== measurement.fontSizePx) {
+        measurement.fail(new Error("Text size changed during the selection."));
+        return;
+      }
+      const lines = diffFlowCardText(
+        element,
+        rowsByFile,
+        count,
+        openFileIndexes,
+        measurement.signal,
+      );
+      try {
+        void Promise.resolve(joinIntoPiecesInSlices(lines, view)).then(
+          (changes) => measurement.complete({ counts, changes }),
+          measurement.fail,
+        );
+      } catch (error) {
+        measurement.fail(error);
+      }
+    },
+    [measurement, counts, rowsByFile, openFileIndexes, view],
+  );
   const drawnFileCount = useDiffBlockOverhead(
     props.cardElement,
     rowsByFile,
     flowHeightPx,
     rowHeightPx,
     openFileIndexes,
+    measurement ? takeText : undefined,
   );
   const foldedFileCount = diff.files.length - drawnFileCount;
 
+  const visible = diff.files.slice(0, drawnFileCount);
+  const block = (fileIndex: number, measuring: boolean): React.JSX.Element => (
+    <InlineDiffBlock
+      key={fileIndex}
+      file={visible[fileIndex]!}
+      rowKey={props.rowKey}
+      flowRows={rowsByFile.rowsOf(fileIndex)}
+      flowHeightPx={flowHeightPx}
+      rowHeightPx={rowHeightPx}
+      isOpen={!measuring && openFileIndexes.has(fileIndex)}
+      measuring={measuring}
+      onOpen={() => onOpenFile(fileIndex)}
+    />
+  );
   return (
     <>
-      {diff.files.slice(0, drawnFileCount).map((file, fileIndex) => (
-        <InlineDiffBlock
-          key={fileIndex}
-          file={file}
-          rowKey={props.rowKey}
-          flowRows={rowsByFile.rowsOf(fileIndex)}
-          flowHeightPx={flowHeightPx}
-          rowHeightPx={rowHeightPx}
-          isOpen={openFileIndexes.has(fileIndex)}
-          onOpen={() => {
-            onOpenFile(fileIndex);
-          }}
-        />
-      ))}
+      {visible.map((_file, index) => block(index, measurement !== undefined))}
+      {/* A file opened whole has different footer controls. Only its collapsed footprint
+          counts toward the fold, even after a remount or a change of text size. */}
+      {!measurement && diff.files.length > 1 && openFileIndexes.size > 0 && (
+        <div className="meridian-diff-card__samples" inert aria-hidden="true" data-copy-excluded="">
+          {visible.map((_file, index) => (openFileIndexes.has(index) ? block(index, true) : null))}
+        </div>
+      )}
       {foldedFileCount === 0 ? null : (
         <div className="meridian-diff-card__fold" data-copy-excluded="">
           <span>{`${formatCount(foldedFileCount)} more ${foldedFileCount === 1 ? "file" : "files"} changed`}</span>

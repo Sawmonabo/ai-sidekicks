@@ -4,6 +4,7 @@
 // run that ends stays as the person left it, and an output opened whole stays whole through a fold
 // and back. A system message's summary is closed until a press opens it.
 
+import { HeldValues } from "#renderer/store/session/held-values.js";
 import { type TranscriptRowDensity } from "../rows/renderer.js";
 
 /**
@@ -15,6 +16,9 @@ export class TranscriptFoldState {
   readonly #foldedCallRowIds = new Set<string>();
   readonly #openedOutputRowIds = new Set<string>();
   readonly #openedSummaryRowIds = new Set<string>();
+
+  /** A card's own disclosures survive a row scrolling away, alongside the call's fold. */
+  public readonly cardFolds = new HeldValues();
 
   /** Fold an open run group, or open a folded one: what a press on its header does. */
   public toggleRunGroup(runGroupKey: string): void {

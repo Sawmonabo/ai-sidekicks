@@ -105,7 +105,11 @@ export const DiffRowView: React.MemoExoticComponent<
           ) : (
             <>
               <Glyph name="diff" size={GLYPH_SIZE_ROW} />
-              {file?.path ?? ""}
+              {props.look === "flow" ? (
+                <span className="meridian-diff__flow-path">{file?.path ?? ""}</span>
+              ) : (
+                (file?.path ?? "")
+              )}
               {counts ? (
                 <span className="meridian-repos-flow__counts">
                   {" "}

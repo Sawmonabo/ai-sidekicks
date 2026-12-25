@@ -5,10 +5,12 @@
 // the cards a row draws need no write path of their own. Reads do not come through here: the feed
 // hands the row its density.
 
+import type { HeldValues } from "#renderer/store/session/held-values.js";
 import { createContext, type Context } from "react";
 
 /** What a control inside a row may ask of the feed it is drawn in. */
 export interface RowToggle {
+  readonly cardFolds: HeldValues;
   /** Fold an open call or open a folded one, holding its row where it stands. */
   readonly toggleCallFold: (rowId: string) => void;
   /** Draw a call's output whole, holding its row where it stands. */

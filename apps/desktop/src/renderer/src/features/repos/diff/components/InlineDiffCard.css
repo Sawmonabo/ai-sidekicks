@@ -1,7 +1,16 @@
 /* The diff the transcript draws inline: one block per file in the flow, no wrapper around them. */
 
 .meridian-diff-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
+}
+
+/* Keep the width and inherited type of the card without contributing to the flow. */
+.meridian-diff-card__samples {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  overflow: hidden;
 }

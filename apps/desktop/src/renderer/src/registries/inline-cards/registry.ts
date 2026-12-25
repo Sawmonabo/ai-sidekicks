@@ -7,6 +7,8 @@
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ToolCallId } from "@ai-sidekicks/contracts/provider/tool-call";
+import { HeldValueKey, type HeldValues } from "#renderer/store/session/held-values.js";
+import type { PiecedText } from "#renderer/lib/text/pieces.js";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import { type EntityRef } from "#renderer/lib/entity-kinds.js";
@@ -68,17 +70,48 @@ export interface ArtifactInlineCardProps {
   readonly artifact: ArtifactEntityRef;
 }
 
+/** One completed call. A provider may reuse a tool id in a later turn. */
+export interface PatchLocation {
+  readonly sessionId: SessionId;
+  readonly toolCallId: ToolCallId;
+  readonly rowId: string;
+}
+
+/** What the call's heading and its visible changes contribute to a selection. */
+export interface PatchProjection {
+  readonly counts: { readonly insertions: number; readonly deletions: number } | undefined;
+  readonly changes: PiecedText;
+}
+
+/** Show all replaces the set for its call. A pending copy can keep its earlier set. */
+export const OPEN_PATCH_FILES = new HeldValueKey<Map<string, ReadonlySet<number>>>();
+
+/** A folded tool keeps its heading through a scroll without reading a patch just to copy it. */
+export const FOLDED_PATCH_COUNTS = new HeldValueKey<
+  Map<string, NonNullable<PatchProjection["counts"]>>
+>();
+
+/** A selection asks the card to lay out only the collapsed prefix at the feed's current size. */
+export interface PatchMeasurement {
+  readonly flowHeightPx: number;
+  readonly fontSizePx: number;
+  readonly openFiles: ReadonlySet<number>;
+  readonly signal: AbortSignal;
+  readonly complete: (selection: PatchProjection) => void;
+  readonly fail: (error: unknown) => void;
+}
+
 /** The props each card kind's body receives, indexed by kind; the per-kind types derive from it. */
 export interface InlineCardPropsByKind {
   readonly diff: DiffInlineCardProps;
-  readonly patches: {
+  readonly patches: PatchLocation & {
     readonly kind: "patches";
-    readonly sessionId: SessionId;
-    readonly toolCallId: ToolCallId;
+    readonly held: HeldValues | undefined;
+    readonly measurement?: PatchMeasurement;
     readonly open: boolean;
     readonly renderChanges: (
       body: React.ReactNode,
-      counts?: { readonly insertions: number; readonly deletions: number },
+      counts?: PatchProjection["counts"],
     ) => React.JSX.Element;
   };
   readonly attachment: AttachmentInlineCardProps;

@@ -72,6 +72,8 @@ export interface InlineDiffBlockProps {
   readonly rowHeightPx: number;
   /** Whether the file is open whole; its host holds it, so it outlives the block's mount. */
   readonly isOpen: boolean;
+  /** Lay out a collapsed block for copy without tokenization or word alignment. */
+  readonly measuring?: boolean;
   /** Open the file whole, which `Show all` asks for. Nothing closes it again. */
   readonly onOpen: () => void;
 }
@@ -117,7 +119,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
   const { isCut, drawnLineCount } = useRowsCut(
     cutElement,
     cutHeightPx,
-    flowRows.lineCount,
+    flowRows,
     rawPatch === undefined ? !isWindowed && drawnRowCount < rowCount : drawnRawPatch !== rawPatch,
   );
   const rowsCutHeightPx = rawPatch === undefined ? cutHeightPx : undefined;
@@ -130,8 +132,8 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
       <FlowRowStep
         key={step}
         flowRows={flowRows}
-        intraline={intraline}
-        syntax={syntax}
+        intraline={props.measuring ? undefined : intraline}
+        syntax={props.measuring ? undefined : syntax}
         step={step}
         end={stepEndOf(step, drawnRowCount)}
         attach={undefined}
@@ -150,7 +152,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
     // No section or footer: either can be a landmark, one per file in the conversation.
     <div
       className="meridian-diff-block"
-      {...{ [DIFF_FLOW_FILE_ATTRIBUTE]: flowRows.fileIndex }}
+      {...{ [DIFF_FLOW_FILE_ATTRIBUTE]: props.measuring ? undefined : flowRows.fileIndex }}
       onClick={(event) => {
         if (!openInReview || (event.target as Element).closest("button, a")) return;
         if (event.getModifierState(HOST_KEYBOARD_CONVENTION.applicationModifier)) openInReview();
@@ -188,7 +190,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
         )}
       </div>
       {flowRows.bodyNotes.length === 0 ? null : (
-        <p className="meridian-diff-block__note">{flowRows.bodyNotes.join(", ")}</p>
+        <pre className="meridian-diff-block__note">{flowRows.bodyNotes.join(", ")}</pre>
       )}
       {rawPatch === undefined ? null : (
         <pre
@@ -283,13 +285,15 @@ function leadingLinesOf(text: string, lineCount: number): string {
       if (text.length <= characterLimit) {
         return text;
       }
-      const cut = isHighSurrogate(text.charCodeAt(characterLimit - 1))
-        ? characterLimit - 1
-        : characterLimit;
+      const splitPair =
+        isHighSurrogate(text.charCodeAt(characterLimit - 1)) ||
+        (text[characterLimit - 1] === "\r" && text[characterLimit] === "\n");
+      const cut = splitPair ? characterLimit - 1 : characterLimit;
       return text.slice(0, cut);
     }
   }
-  return lineEnd === text.length - 1 ? text : text.slice(0, lineEnd);
+  if (lineEnd === text.length - 1) return text;
+  return text.slice(0, text[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd);
 }
 
 /** The row after step `step`'s last, of a block drawing `rowCount` rows. */

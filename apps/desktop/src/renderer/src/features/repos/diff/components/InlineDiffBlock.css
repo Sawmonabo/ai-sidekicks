@@ -59,6 +59,8 @@
 /* A file with no lines to draw: what changed, where its lines would be, or why they are not. */
 .meridian-diff-block__note {
   margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   padding-inline: var(--meridian-space-3);
   color: var(--meridian-text-muted);
   font-family: var(--meridian-font-sans);

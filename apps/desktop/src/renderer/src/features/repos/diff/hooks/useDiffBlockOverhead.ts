@@ -19,6 +19,7 @@ export function useDiffBlockOverhead(
   flowHeightPx: number,
   rowHeightPx: number,
   openFileIndexes: ReadonlySet<number>,
+  onMeasured?: (element: HTMLElement, count: number) => void,
 ): number {
   const [measured, setMeasured] = useState<Measurement>();
   const current =
@@ -38,15 +39,20 @@ export function useDiffBlockOverhead(
     if (!cardElement) return;
     const view = getWindow(cardElement);
     const cutPx = diffFlowCutRowCount(flowHeightPx, rowHeightPx) * rowHeightPx;
+    const samples = cardElement.querySelector(":scope > .meridian-diff-card__samples");
+    let sample = 0;
     const boxes = Array.from(
       cardElement.querySelectorAll(":scope > .meridian-diff-block"),
-      (block) => ({
-        block,
-        rows: block.querySelector(".meridian-diff-block__rows"),
-        note: block.querySelector(".meridian-diff-block__note"),
-        raw: block.querySelector(".meridian-diff-block__raw"),
-        footer: block.querySelector(".meridian-diff-block__footer"),
-      }),
+      (visible, index) => {
+        const block = samples && openFileIndexes.has(index) ? samples.children[sample++]! : visible;
+        return {
+          block,
+          rows: block.querySelector(".meridian-diff-block__rows"),
+          note: block.querySelector(".meridian-diff-block__note"),
+          raw: block.querySelector(".meridian-diff-block__raw"),
+          footer: block.querySelector(".meridian-diff-block__footer"),
+        };
+      },
     );
     const measure = (): void => {
       const widthPx = cardElement.getBoundingClientRect().width;
@@ -63,6 +69,18 @@ export function useDiffBlockOverhead(
           (footer?.getBoundingClientRect().height ?? 0)
         );
       });
+      if (onMeasured) {
+        onMeasured(
+          cardElement,
+          diffFlowDrawnFileCount(
+            blocks,
+            flowHeightPx,
+            { collapsedPx: heights, gapPx },
+            rowHeightPx,
+          ),
+        );
+        return;
+      }
       setMeasured((previous) => {
         const retained =
           previous?.blocks === blocks &&
@@ -74,7 +92,6 @@ export function useDiffBlockOverhead(
         const collapsedPx = [...(retained?.collapsedPx ?? [])];
         let changed = retained?.gapPx !== gapPx;
         heights.forEach((height, index) => {
-          if (openFileIndexes.has(index) && collapsedPx[index] !== undefined) return;
           if (height === collapsedPx[index]) return;
           collapsedPx[index] = height;
           changed = true;
@@ -84,12 +101,23 @@ export function useDiffBlockOverhead(
           : previous;
       });
     };
+    if (onMeasured) {
+      // A copy only needs this layout once. Let the children's layout effects settle their
+      // wrapped text and controls before sampling the full candidate prefix.
+      let active = true;
+      queueMicrotask(() => {
+        if (active) measure();
+      });
+      return () => {
+        active = false;
+      };
+    }
     measure();
     const watch = watchElementsResize(view, measure);
     watch.observe(cardElement);
     for (const { block } of boxes) watch.observe(block);
     return () => watch.disconnect();
-  }, [cardElement, blocks, count, flowHeightPx, rowHeightPx, openFileIndexes]);
+  }, [cardElement, blocks, count, flowHeightPx, rowHeightPx, openFileIndexes, onMeasured]);
 
   return count;
 }

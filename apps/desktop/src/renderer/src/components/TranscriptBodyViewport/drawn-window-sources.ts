@@ -58,3 +58,6 @@ export const LAST_UNDRAWN_ITEM_ATTRIBUTE = "data-last-undrawn-item";
 /** A diff's steps restart at zero in each file. Together these indexes locate a selection. */
 export const DIFF_FLOW_FILE_ATTRIBUTE = "data-diff-flow-file";
 export const DIFF_FLOW_STEP_ATTRIBUTE = "data-diff-flow-step";
+
+/** The UTF-16 end of the code or raw text that starts above a diff block's cut. */
+export const DIFF_VISIBLE_END_ATTRIBUTE = "data-diff-visible-end";

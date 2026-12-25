@@ -13,6 +13,7 @@ import { TranscriptFoldState } from "../fold-state.js";
 
 /** What one session's reader folded and opened, and the acts that fold and open. */
 export interface TranscriptFolds {
+  readonly cardFolds: HeldValues;
   /** The run groups folded, by key; every other group is open. */
   readonly foldedRunGroupKeys: ReadonlySet<string>;
   /** The calls folded, by row id; every other call with a body is open. */
@@ -198,6 +199,7 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
   const openedSummaryRowIds = openedSummaryRowIdsState.value;
   return useMemo(
     () => ({
+      cardFolds: foldState.cardFolds,
       foldedRunGroupKeys,
       foldedCallRowIds,
       toggleRunGroup,
@@ -217,6 +219,7 @@ export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
       returnRunWindowsToNewestCalls,
     }),
     [
+      foldState,
       foldedRunGroupKeys,
       foldedCallRowIds,
       toggleRunGroup,

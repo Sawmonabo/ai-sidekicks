@@ -7,6 +7,7 @@ import type {
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import type { PublishedText } from "#renderer/lib/text/published.js";
+import type { PatchProjection } from "#renderer/registries/inline-cards/registry.js";
 import { formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -80,11 +81,15 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow): ToolRowHeading {
 }
 
 /** Text in row order for copy and Find. */
-export function toolRowHeadingText(heading: ToolRowHeading): string {
+export function toolRowHeadingText(
+  heading: ToolRowHeading,
+  counts?: PatchProjection["counts"],
+): string {
   return [
     heading.word,
     heading.server === undefined ? undefined : `· ${heading.server}`,
     heading.argument,
+    counts ? `+${formatCount(counts.insertions)} −${formatCount(counts.deletions)}` : undefined,
     heading.failed ? "Failed" : undefined,
     heading.elapsed,
   ]

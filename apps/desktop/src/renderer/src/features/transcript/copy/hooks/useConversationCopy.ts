@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import type { ReadRound } from "#renderer/lib/reads/scope.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -17,6 +19,7 @@ import {
 import { primarySelectionFor } from "#renderer/services/platform/primary-selection/host.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
+import type { SelectedPatches } from "../../rows/off-list-patches.js";
 import { type FullBodyReads } from "../../rows/full-body-reads.js";
 import type {
   DrawnWindowSource,
@@ -62,7 +65,10 @@ export interface ConversationCopySource {
     rowKey: string,
     transcriptWindow: TranscriptWindowModel,
     fullBodyOf: FullBodyOf,
+    patches: SelectedPatches | undefined,
   ) => SelectedPart | Promise<SelectedPart> | undefined;
+  /** Snapshot project-only patch disclosures when the copy starts, before any history read. */
+  readonly capturePatches?: (signal: AbortSignal) => SelectedPatches | undefined;
   /**
    * The text of a row's body alone, read as `rowText` reads it: at once, or once a long output is
    * stripped of its escape sequences in slices.
@@ -98,6 +104,7 @@ export interface ConversationCopyHistory {
 
 /** A copy whose rows the store let go, as it stood when the key was pressed. */
 interface HistoryCopy {
+  readonly patches: SelectedPatches | undefined;
   readonly selection: RowSelection;
   readonly span: SelectionEventSpan;
   /** Each end row as it was drawn, taken before anything waits. */
@@ -107,6 +114,7 @@ interface HistoryCopy {
 
 /** The rows a copy runs across, in log order, and where each is read from. */
 interface RowSpanCopy {
+  readonly patches: SelectedPatches | undefined;
   readonly selection: RowSelection;
   /** The rows' keys, each edge line of a run's window in place of the rows it cut. */
   readonly rowKeys: readonly string[];
@@ -163,6 +171,7 @@ export function useConversationCopy(
     selectionTracker,
     selectedRowKeys,
     rowText,
+    capturePatches,
     rowBodyText,
     largeBodyRowIdOf,
     fullBodyReads,
@@ -172,10 +181,11 @@ export function useConversationCopy(
   const primarySelection = useMemo(() => primarySelectionFor(bridge), [bridge]);
   const rowSourceWindows = useLatestRef(source.rowSourceWindows);
   const [eventSpan] = useState(() => new SelectionEventSpanRecord());
-  // Every copy takes the next number; a read back writes only while its number is the newest.
-  const copyCount = useRef(0);
-  // So does every settled selection, which puts its text only while its number is the newest.
-  const settleCount = useRef(0);
+  // Independent recipients can read one selected patch at the same time. Each one's
+  // newest request supersedes its own work, and unmount abandons all three.
+  const copies = useReadScope(selectionTracker, "clipboard");
+  const settles = useReadScope(selectionTracker, "primary");
+  const drafts = useReadScope(selectionTracker, "draft");
   useEffect(
     () =>
       selectionTracker.subscribeToRecord(() => {
@@ -190,21 +200,13 @@ export function useConversationCopy(
       }),
     [selectionTracker, rowSourceWindows, eventSpan],
   );
-  // A copy still building once the pane goes stops, and says nothing.
-  useEffect(
-    () => () => {
-      copyCount.current += 1;
-      settleCount.current += 1;
-    },
-    [],
-  );
   useEffect(() => {
     const sourceOf = (key: string): DrawnWindowSource | undefined =>
       selectionTracker.keptSourceOf(key) ?? drawnWindowSources.sourceOf(key);
     // The rows the log holds between the selection's ends, read where they are drawn now. A run's
     // rows its window cut may be let go, so a selection reaching an edge line is read back instead,
     // unless the copy is composed with no history, where the log holds every row.
-    const takeHeldCopy = (): RowSpanCopy | undefined => {
+    const takeHeldCopy = (signal: AbortSignal): RowSpanCopy | undefined => {
       const selection = selectionTracker.selection;
       const drawnKeys = selectedRowKeys();
       const windows = rowSourceWindows.current;
@@ -216,6 +218,7 @@ export function useConversationCopy(
       }
       return {
         selection,
+        patches: capturePatches?.(signal),
         rowKeys: rowKeysWithRunWindowCuts(drawnKeys, windows.transcriptWindow),
         unfurledWindow: windows.unfurledWindow,
         endRowElement: (rowKey) => selectionTracker.endRowElement(rowKey),
@@ -255,7 +258,8 @@ export function useConversationCopy(
       selection: copy.selection,
       rowKeys: copy.rowKeys,
       endRowElement: copy.endRowElement,
-      rowText: (rowKey, fullBodyOf) => rowText(rowKey, copy.unfurledWindow, fullBodyOf),
+      rowText: (rowKey, fullBodyOf) =>
+        rowText(rowKey, copy.unfurledWindow, fullBodyOf, copy.patches),
       rowBodyText: (rowKey, fullBodyOf) => rowBodyText(rowKey, copy.unfurledWindow, fullBodyOf),
       largeBodyRowIdOf: (rowKey) => largeBodyRowIdOf(rowKey, copy.unfurledWindow),
       fullBodyReads,
@@ -283,7 +287,7 @@ export function useConversationCopy(
       return { isBuilt: false, build };
     };
     // Everything the read back needs is taken here, before anything waits.
-    const takeHistoryCopy = (): HistoryCopy | undefined => {
+    const takeHistoryCopy = (signal: AbortSignal): HistoryCopy | undefined => {
       const selection = selectionTracker.selection;
       if (selection === undefined || history === undefined) {
         return undefined;
@@ -299,6 +303,7 @@ export function useConversationCopy(
       }
       return {
         selection,
+        patches: capturePatches?.(signal),
         span,
         endRows: keptEndRows(selection, (rowKey) => selectionTracker.endRowElement(rowKey)),
         held: {
@@ -313,12 +318,12 @@ export function useConversationCopy(
     const readBack = async (
       copy: HistoryCopy,
       readHistory: ConversationCopyHistory,
-      isCurrent: () => boolean,
+      round: ReadRound,
     ): Promise<ConversationCopyBuild | undefined> => {
       const events = await readSelectedEvents(copy.span, copy.held, {
         readPage: readHistory.readPage,
         sessionId: readHistory.sessionStore.sessionId,
-        isCurrent,
+        isCurrent: () => round.isCurrent,
       });
       if (events === undefined) {
         return undefined;
@@ -334,6 +339,7 @@ export function useConversationCopy(
       return new ConversationCopyBuild(
         rowsOf({
           selection: copy.selection,
+          patches: copy.patches,
           rowKeys: rowKeysWithRunWindowCuts(
             drawnKeys.slice(first, last + 1),
             windows.transcriptWindow,
@@ -393,11 +399,10 @@ export function useConversationCopy(
       if (event.defaultPrevented || selectionTracker.selection === undefined) {
         return;
       }
-      copyCount.current += 1;
-      const copyNumber = copyCount.current;
-      const isCurrent = (): boolean => copyCount.current === copyNumber;
+      const round = copies.openRound();
+      const isCurrent = (): boolean => round.isCurrent;
       // The log holds both ends, so it holds every row between.
-      const heldCopy = takeHeldCopy();
+      const heldCopy = takeHeldCopy(round.signal);
       if (heldCopy !== undefined) {
         // An excluded control or a missing source must never fall back to a partial DOM copy.
         event.preventDefault();
@@ -422,21 +427,22 @@ export function useConversationCopy(
         }
         return;
       }
-      const copy = takeHistoryCopy();
+      const copy = takeHistoryCopy(round.signal);
       if (copy === undefined || history === undefined) {
         return;
       }
       event.preventDefault();
       writeOnceBuilt(async (onText) => {
-        const build = await readBack(copy, history, isCurrent);
+        const build = await readBack(copy, history, round);
         return await build?.finish(ownerWindow, isCurrent, onText);
       }, isCurrent);
     };
     // A settled selection's text, its large bodies read in full, read back where the log does not
     // hold its rows; only the newest settle's is put.
-    const readSettledText = async (isCurrent: () => boolean): Promise<PiecedText | undefined> => {
-      const heldCopy = takeHeldCopy();
-      const historyCopy = heldCopy === undefined ? takeHistoryCopy() : undefined;
+    const readSettledText = async (round: ReadRound): Promise<PiecedText | undefined> => {
+      const isCurrent = (): boolean => round.isCurrent;
+      const heldCopy = takeHeldCopy(round.signal);
+      const historyCopy = heldCopy === undefined ? takeHistoryCopy(round.signal) : undefined;
       let text: PiecedText | undefined;
       if (heldCopy !== undefined) {
         const building = buildHeldCopy(heldCopy);
@@ -444,30 +450,27 @@ export function useConversationCopy(
           ? building.content?.text
           : await building.build.finishText(ownerWindow, isCurrent);
       } else if (historyCopy !== undefined && history !== undefined) {
-        const build = await readBack(historyCopy, history, isCurrent);
+        const build = await readBack(historyCopy, history, round);
         text = await build?.finishText(ownerWindow, isCurrent);
       }
       return isCurrent() ? text : undefined;
     };
     readSelection.current = async () => {
+      const round = drafts.openRound();
       try {
-        return (await readSettledText(() => true))?.text;
+        return (await readSettledText(round))?.text;
       } catch (failure: unknown) {
-        sayCopyFailed(failure);
+        if (round.isCurrent) sayCopyFailed(failure);
         return undefined;
       }
     };
     ownerWindow.document.addEventListener("copy", copySelection);
     const stopHearingSettles = selectionTracker.subscribeToSettledSelection(() => {
-      settleCount.current += 1;
-      const settleNumber = settleCount.current;
-      const isCurrent = (): boolean => settleCount.current === settleNumber;
+      const round = settles.openRound();
       primarySelection
-        .takeSettledSelection(() => readSettledText(isCurrent), ownerWindow)
+        .takeSettledSelection(() => readSettledText(round), ownerWindow)
         .catch((failure: unknown) => {
-          if (isCurrent()) {
-            sayCopyFailed(failure);
-          }
+          if (round.isCurrent) sayCopyFailed(failure);
         });
     });
     return () => {
@@ -483,6 +486,7 @@ export function useConversationCopy(
     selectionTracker,
     selectedRowKeys,
     rowText,
+    capturePatches,
     rowBodyText,
     largeBodyRowIdOf,
     fullBodyReads,
@@ -490,6 +494,9 @@ export function useConversationCopy(
     history,
     rowSourceWindows,
     eventSpan,
+    copies,
+    drafts,
+    settles,
   ]);
   return async () => await readSelection.current?.();
 }
