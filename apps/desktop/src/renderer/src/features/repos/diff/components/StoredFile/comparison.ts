@@ -1,39 +1,20 @@
-// Keep the line diff off the conversation's thread. Return only coordinates into the two
-// versions the pane already holds, with one byte per line for the change kind.
-import { diffLines } from "diff/lib/diff/line.js";
+// A single bounded stretch of two immutable versions, including each line's terminator.
+// The host keeps the seek positions, so a worker never needs the whole file.
 
-/** The two consecutive file versions selected in the reader. */
+import { alignedRuns, type AlignedRun } from "../../alignment.js";
+
+/** Tokens include their line endings. Long-line candidates are verified before painting. */
 export interface VersionPair {
-  readonly previous: string;
-  readonly current: string;
-}
-
-/** Each displayed line's zero-based source index and change (-1 removed, 0 kept, 1 added). */
-export interface LineComparison {
-  readonly lines: Uint32Array;
-  readonly changes: Int8Array;
+  readonly previous: readonly string[];
+  readonly current: readonly string[];
 }
 
 interface ComparisonScope {
   onmessage: (event: MessageEvent<VersionPair>) => void;
-  postMessage(result: LineComparison, transfer: Transferable[]): void;
+  postMessage(result: AlignedRun[]): void;
 }
 
 const scope = globalThis as unknown as ComparisonScope;
 scope.onmessage = ({ data }) => {
-  const runs = diffLines(data.previous, data.current);
-  const count = runs.reduce((sum, run) => sum + run.count, 0);
-  const lines = new Uint32Array(count);
-  const changes = new Int8Array(count);
-  let previous = 0;
-  let current = 0;
-  let offset = 0;
-  for (const run of runs) {
-    const start = run.removed ? previous : current;
-    changes.fill(run.removed ? -1 : run.added ? 1 : 0, offset, offset + run.count);
-    for (let index = 0; index < run.count; index++) lines[offset++] = start + index;
-    if (!run.added) previous += run.count;
-    if (!run.removed) current += run.count;
-  }
-  scope.postMessage({ lines, changes }, [lines.buffer, changes.buffer]);
+  scope.postMessage(alignedRuns(data.previous, data.current));
 };

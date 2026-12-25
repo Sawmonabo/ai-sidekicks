@@ -1,5 +1,6 @@
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { paneEntityKey } from "#renderer/routing/panes/entity-record.js";
 import { paneBodyForKind } from "#renderer/registries/panes/body-for-kind.js";
 import type { PaneContext } from "#renderer/registries/panes/context.js";
 import { StoredFile } from "../diff/components/StoredFile/StoredFile.js";
@@ -10,7 +11,7 @@ export const Body: (context: PaneContext) => React.ReactNode = paneBodyForKind(
   ({ entity, sessionStore, bridge }) => (
     <PaneFrame kind="file">
       <StoredFile
-        key={JSON.stringify([entity.id, entity.line])}
+        key={paneEntityKey(entity)}
         session={sessionStore}
         line={entity.line}
         artifactId={entity.id as ArtifactId}

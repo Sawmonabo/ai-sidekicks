@@ -52,7 +52,7 @@ export function readPaneEntityCandidate(entry: Readonly<Record<string, unknown>>
     : { kind, id, from: readPointMembers(entry, "from"), to: readPointMembers(entry, "to") };
 }
 
-/** Whether two entities name the same thing in every member a layout keeps, points included. */
+/** Whether two entities name the same live subject, including an explicit file visit. */
 export function paneEntitiesAreEqual(
   left: EntityRef | undefined,
   right: EntityRef | undefined,
@@ -68,7 +68,14 @@ export function paneEntitiesAreEqual(
  * session-scoped pane, which has none.
  */
 export function paneEntityKey(entity: EntityRef | undefined): string {
-  return entity === undefined ? "" : JSON.stringify(encodePaneEntity(entity));
+  if (entity === undefined) return "";
+  const record = encodePaneEntity(entity);
+  // An explicit reopen resets this file's reader without changing what a layout saves.
+  return JSON.stringify(
+    entity.kind === "artifact" && "visit" in entity && typeof entity.visit === "string"
+      ? { ...record, visit: entity.visit }
+      : record,
+  );
 }
 
 /**

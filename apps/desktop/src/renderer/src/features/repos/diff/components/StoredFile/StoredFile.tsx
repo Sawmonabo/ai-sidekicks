@@ -9,22 +9,16 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
-import { refuse } from "#renderer/lib/refusal/contract.js";
-import { isSavedFolder } from "#renderer/lib/wire/artifact.js";
 import { formatCount, formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
-import type { WorkerPort } from "#renderer/lib/worker-port.js";
-import { readArtifactPayload } from "#renderer/services/artifacts/payload-read.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useSavedFilePresence } from "../../hooks/useSavedFilePresence.js";
-import type { LineComparison, VersionPair } from "./comparison.js";
-import { FileLines, type FileComparison } from "./FileLines.js";
+import { FileLines } from "./FileLines.js";
+import { readVersion, VersionComparison, type FileVersion } from "./version-reader.js";
 import { FileActions } from "../FileActions.js";
-import ComparisonScript from "./comparison.js?worker";
 
 /** A session's saved file, always comparing with its own predecessor, independent of Git. */
 export function StoredFile({
@@ -41,9 +35,10 @@ export function StoredFile({
   }>();
   const [latestCount, setLatestCount] = useState(0);
   const [compare, setCompare] = useState(false);
+  const clock = useClock();
   const read = useCallback(
-    (signal: AbortSignal) => readVersion({ bridge, artifactId }, selection?.number, signal),
-    [bridge, artifactId, selection],
+    (signal: AbortSignal) => readVersion(bridge, artifactId, selection?.number, clock, signal),
+    [bridge, artifactId, selection, clock],
   );
   const { reply, retry } = useDaemonRead(read);
   const file = reply?.status === "served" ? reply.value : undefined;
@@ -52,7 +47,6 @@ export function StoredFile({
   const count = Math.max(version?.count ?? 0, latestCount);
   const title = file?.path ?? name ?? version?.name;
   const locale = useClockLocale();
-  const clock = useClock();
   function step(direction: number): void {
     if (version === undefined) return;
     setSelection({ number: version.number + direction, count, name: version.name });
@@ -125,19 +119,12 @@ export function StoredFile({
         />
       ) : file === undefined ? (
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
-      ) : file.text === undefined ? (
+      ) : file.pages === undefined ? (
         <p>{NO_PREVIEW_LINE}</p>
       ) : compare ? (
-        <CompareVersions
-          bridge={bridge}
-          artifactId={artifactId}
-          current={file.text}
-          name={title}
-          line={line}
-          previousNumber={file.number - 1}
-        />
+        <CompareVersions bridge={bridge} file={file} name={title} line={line} />
       ) : (
-        <FileLines name={title} line={line} current={file.text} />
+        <FileLines name={title} line={line} current={file.pages} />
       )}
     </div>
   );
@@ -191,95 +178,18 @@ function SavedPathActions({
   );
 }
 
-interface FileVersion {
-  readonly id: ArtifactId;
-  readonly path: string | undefined;
-  readonly name: string | undefined;
-  readonly createdAt: string;
-  readonly number: number;
-  readonly count: number;
-  readonly text: string | undefined;
-}
-
-async function readVersion(
-  { bridge, artifactId }: Pick<StoredFileProps, "bridge" | "artifactId">,
-  version: number | undefined,
-  signal: AbortSignal,
-): Promise<DaemonReply<FileVersion>> {
-  const result = await readArtifactPayload(
-    (params) => callDaemon(bridge, "artifact.read", params, { signal }),
-    artifactId,
-    version,
-  );
-  if (result.status === "refused") return result;
-  const { reply, content } = result.value;
-  const fileName = reply.manifest.metadata["fileName"];
-  return {
-    status: "served",
-    value: {
-      id: reply.manifest.id,
-      path: reply.workspacePath,
-      name: typeof fileName === "string" ? fileName : undefined,
-      createdAt: reply.manifest.createdAt,
-      number: reply.versionNumber,
-      count: reply.versionCount,
-      text:
-        !isSavedFolder(reply.manifest) && content.status === "text" && !content.text.includes("\0")
-          ? content.text
-          : undefined,
-    },
-  };
-}
-
 function CompareVersions({
   bridge,
-  artifactId,
-  current,
+  file,
   name,
   line,
-  previousNumber,
-}: Pick<StoredFileProps, "bridge" | "artifactId" | "line" | "name"> & {
-  readonly current: string;
-  readonly previousNumber: number;
+}: Pick<StoredFileProps, "bridge" | "line" | "name"> & {
+  readonly file: FileVersion;
 }): React.JSX.Element {
   const clock = useClock();
   const read = useCallback(
-    async (signal: AbortSignal): Promise<DaemonReply<FileComparison | undefined>> => {
-      const result = await readVersion({ bridge, artifactId }, previousNumber, signal);
-      if (result.status === "refused") return result;
-      const previous = result.value.text;
-      const previousName = result.value.path ?? result.value.name;
-      if (previous === undefined || signal.aborted) return { status: "served", value: undefined };
-      return new Promise((resolve) => {
-        let worker: WorkerPort<VersionPair, LineComparison> | undefined;
-        const stop = (): void => {
-          signal.removeEventListener("abort", stop);
-          worker?.terminate();
-          worker = undefined;
-        };
-        const failed = (): void => {
-          stop();
-          resolve({
-            status: "refused",
-            refusal: refuse("artifacts", "comparison-failed", "Couldn't compare these versions."),
-          });
-        };
-        try {
-          worker = new ComparisonScript();
-          signal.addEventListener("abort", stop, { once: true });
-          worker.onmessage = ({ data }) => {
-            stop();
-            resolve({ status: "served", value: { previous, previousName, ...data } });
-          };
-          worker.onerror = failed;
-          worker.onmessageerror = failed;
-          worker.postMessage({ current, previous });
-        } catch {
-          failed();
-        }
-      });
-    },
-    [bridge, artifactId, current, previousNumber],
+    (signal: AbortSignal) => VersionComparison.read(bridge, file, line, clock, signal),
+    [bridge, file, line, clock],
   );
   const { reply, retry } = useDaemonRead(read);
   if (!reply) return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
@@ -293,9 +203,9 @@ function CompareVersions({
         attempt={reply.refusal}
       />
     );
-  return reply.value === undefined ? (
+  return reply.value === undefined || file.pages === undefined ? (
     <p>{NO_PREVIEW_LINE}</p>
   ) : (
-    <FileLines name={name} line={line} current={current} comparison={reply.value} />
+    <FileLines name={name} line={line} current={file.pages} comparison={reply.value} />
   );
 }

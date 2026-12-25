@@ -32,10 +32,11 @@ type ScopedEntityRef<TEntityKind extends EntityKind> = EntityRef & {
   readonly kind: TEntityKind;
 };
 
-/** The name travels with the press. Only the artifact id persists in a saved layout. */
+/** The name and visit travel with the press. Only the id and line persist in a layout. */
 type StoredFileRef = ScopedEntityRef<"artifact"> & {
   readonly name?: string;
   readonly line?: number | undefined;
+  readonly visit?: string;
 };
 
 /**

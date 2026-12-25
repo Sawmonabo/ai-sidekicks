@@ -12,6 +12,7 @@ import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { PaneFrame, TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { paneEntityKey } from "#renderer/routing/panes/entity-record.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import { CheckoutReview } from "./CheckoutReview.js";
@@ -78,7 +79,7 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
     >
       {entity.kind === "artifact" ? (
         <StoredFile
-          key={JSON.stringify([entity.id, entity.line])}
+          key={paneEntityKey(entity)}
           session={context.sessionStore}
           line={entity.line}
           artifactId={entity.id as ArtifactId}

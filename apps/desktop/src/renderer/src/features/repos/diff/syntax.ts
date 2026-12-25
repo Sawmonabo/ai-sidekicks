@@ -69,17 +69,47 @@ export function fileLanguage(name: string | undefined): HighlightLanguage | unde
 }
 
 /** The same normalized source and offsets for a file and its diff. Oversized input stays plain. */
-export function syntaxSource(lines: readonly string[]): SyntaxSource | undefined {
+export function syntaxSource(
+  lines: readonly string[],
+  continuations?: readonly boolean[],
+): SyntaxSource | undefined {
   if (lines.length > HIGHLIGHT_SOURCE_MAX_BYTES) return undefined;
   const starts = new Uint32Array(lines.length);
   let length = 0;
   for (const [index, text] of lines.entries()) {
+    if (index > 0 && !continuations?.[index]) length += 1;
     starts[index] = length;
-    length += text.length + 1;
+    length += text.length;
     if (length > HIGHLIGHT_SOURCE_MAX_BYTES) return undefined;
   }
-  const source = lines.join("\n");
+  const source = continuations
+    ? lines.map((text, index) => (index > 0 && !continuations[index] ? "\n" + text : text)).join("")
+    : lines.join("\n");
   return canHighlight(source) ? { source, starts } : undefined;
+}
+
+/** Keep syntax stable as the viewport moves, including for multiline constructs. */
+export const SYNTAX_WINDOW_LINES = 256;
+
+/**
+ * The first row outside one syntax source. Each UTF-16 unit costs at most six JSON bytes,
+ * with two more for a separator or the outer quotes. A lone longer line gets the exact
+ * check in syntaxSource. A line on the other side costs nothing.
+ */
+export function syntaxWindowEnd(
+  first: number,
+  end: number,
+  length: (index: number) => number | undefined,
+): number {
+  let bytes = 0;
+  for (let index = first; index < end; index++) {
+    const units = length(index);
+    if (units === undefined) continue;
+    const cost = units * 6 + 2;
+    if (bytes > 0 && bytes + cost > HIGHLIGHT_SOURCE_MAX_BYTES) return index;
+    bytes += cost;
+  }
+  return end;
 }
 
 /** A row's spot on one side of a hunk, including a split row's paired insertion. */
@@ -95,32 +125,24 @@ interface SyntaxSource {
   readonly starts: Uint32Array;
 }
 
-// A large hunk can cover an entire file. Keep its first pass near the mounted rows, with
-// enough surrounding lines for multiline constructs even in a narrow viewport.
-const HUNK_WINDOW_LINES = 256;
-
-// Inside a hunk window, bound each read independently using only string lengths. Even the
-// longest JSON escape takes six bytes per UTF-16 unit. Each line costs two more bytes for
-// the escaped newline, or the outer quotes. A longer line gets the exact check on its own.
 function hunkWindow(
   lines: readonly DiffLine[],
   side: DiffSide,
   lineIndex: number,
 ): { first: number; end: number } {
-  let first = lineIndex - (lineIndex % HUNK_WINDOW_LINES);
-  const end = Math.min(lines.length, first + HUNK_WINDOW_LINES);
-  let bytes = 0;
-  for (let index = first; index < end; index += 1) {
+  let first = lineIndex - (lineIndex % SYNTAX_WINDOW_LINES);
+  const until = Math.min(lines.length, first + SYNTAX_WINDOW_LINES);
+  const length = (index: number): number | undefined => {
     const line = lines[index];
-    if (!line || !onSide(line, side)) continue;
-    let cost = 2;
-    for (const segment of line.segments) cost += 6 * segment.text.length;
-    if (bytes + cost > HIGHLIGHT_SOURCE_MAX_BYTES) {
-      if (index > lineIndex) return { first, end: index };
-      bytes = 0;
-      first = index;
-    }
-    bytes += cost;
+    if (!line || !onSide(line, side)) return undefined;
+    let units = 0;
+    for (const segment of line.segments) units += segment.text.length;
+    return units;
+  };
+  let end = syntaxWindowEnd(first, until, length);
+  while (end < until && end <= lineIndex) {
+    first = end;
+    end = syntaxWindowEnd(first, until, length);
   }
   return { first, end };
 }

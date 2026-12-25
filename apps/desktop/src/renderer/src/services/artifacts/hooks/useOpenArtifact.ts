@@ -58,7 +58,14 @@ export function useOpenArtifact(
           listedSessionOf(sessionDirectoryFeeds.stateOf(sessionDirectoryFeedFor(bridge)), sessionId)
             ?.shape;
         if (!shape) return;
-        const entity = { kind: "artifact", id: artifactId, name, line: request.line } as const;
+        // A second press opens the newest saved version again, even at the same line.
+        const entity = {
+          kind: "artifact",
+          id: artifactId,
+          name,
+          line: request.line,
+          visit: crypto.randomUUID(),
+        } as const;
         frameStore.paneOpenRequests.request({
           sessionId,
           address: shape === "chat" ? { kind: "file", entity } : { kind: "diff", entity },

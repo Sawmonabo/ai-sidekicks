@@ -11,11 +11,13 @@ export type ArtifactPayloadText =
 
 /**
  * Reads a payload's bytes as strict UTF-8, because the lenient decoder answers with replacement
- * characters a reader would draw as content.
+ * characters a reader would draw as content. Only the very first range may have an encoding
+ * marker. U+FEFF at the start of any later range belongs to the text.
  */
-export function decodeArtifactPayloadText(payload: Uint8Array): ArtifactPayloadText {
+export function decodeArtifactPayloadText(payload: Uint8Array, offset = 0): ArtifactPayloadText {
   try {
-    return { status: "text", text: new TextDecoder("utf-8", { fatal: true }).decode(payload) };
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: offset !== 0 });
+    return { status: "text", text: decoder.decode(payload) };
   } catch {
     return { status: "opaque", reason: "not-utf8" };
   }

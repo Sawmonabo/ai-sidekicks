@@ -1,6 +1,5 @@
-// An artifact's whole payload through `artifact.read`: in one reply when it fits one message,
-// else window by window at the version the first reply named. Windows are joined as bytes before
-// any is read as text, because a window may end inside a character.
+// The exact byte windows of one stored version. File panes read just the ranges they need.
+// Consumers that require a whole payload join the bytes before decoding text.
 
 import { ARTIFACT_CHUNK_MAX_BYTES } from "@ai-sidekicks/contracts/artifacts/ingest";
 import {
@@ -20,6 +19,12 @@ import type { DaemonReply } from "../daemon/reply.js";
 export type ArtifactReadCall = (
   request: ArtifactReadRequest,
 ) => Promise<DaemonReply<ArtifactReadResponse>>;
+
+/** A window may end inside a character. The consumer chooses how to continue decoding it. */
+export interface ArtifactWindow {
+  readonly reply: ArtifactReadResponse;
+  readonly bytes: Uint8Array;
+}
 
 /** A whole payload read: the first reply, and its bytes read as text or that they are not text. */
 export interface ArtifactPayloadRead {
@@ -43,6 +48,36 @@ export interface ArtifactPage {
       };
 }
 
+/** Read one bounded range. After the first range, require the exact selected manifest. */
+export async function readArtifactWindow(
+  read: ArtifactReadCall,
+  artifactId: ArtifactId,
+  version: number | undefined,
+  offset: number,
+  length: number = ARTIFACT_CHUNK_MAX_BYTES,
+  expected?: Pick<ArtifactReadResponse, "manifest" | "versionNumber">,
+): Promise<DaemonReply<ArtifactWindow>> {
+  const result = await read({
+    artifactId,
+    ...(version === undefined ? {} : { version }),
+    payloadSelection: { kind: "range", offset, length },
+  });
+  if (result.status === "refused") return result;
+  const reply = result.value;
+  const bytes = reply.payload;
+  if (
+    (version !== undefined && reply.versionNumber !== version) ||
+    (expected !== undefined &&
+      (reply.manifest.id !== expected.manifest.id ||
+        reply.manifest.size !== expected.manifest.size ||
+        reply.versionNumber !== expected.versionNumber)) ||
+    bytes?.length !== Math.min(reply.manifest.size - offset, length)
+  ) {
+    return unreadablePayload();
+  }
+  return { status: "served", value: { reply, bytes } };
+}
+
 /**
  * Read one artifact's whole payload. Answers the call's own refusal, or `payload-unreadable` when
  * a window comes back without its bytes or short of them. Bytes that are not UTF-8 are an answer,
@@ -51,11 +86,9 @@ export interface ArtifactPage {
 export async function readArtifactPayload(
   read: ArtifactReadCall,
   artifactId: ArtifactId,
-  version?: number,
 ): Promise<DaemonReply<ArtifactPayloadRead>> {
   const first = await read({
     artifactId,
-    ...(version === undefined ? {} : { version }),
     payloadSelection: { kind: "whole" },
   });
   if (first.status === "refused") {
@@ -81,19 +114,18 @@ async function completePayload(
   if (reply.payload !== undefined) joined.set(reply.payload);
   for (let offset = reply.payload?.length ?? 0; offset < size; offset += ARTIFACT_CHUNK_MAX_BYTES) {
     const length = Math.min(ARTIFACT_CHUNK_MAX_BYTES, size - offset);
-    const windowReply = await read({
+    const windowReply = await readArtifactWindow(
+      read,
       artifactId,
-      version: reply.versionNumber,
-      payloadSelection: { kind: "range", offset, length },
-    });
+      reply.versionNumber,
+      offset,
+      length,
+      reply,
+    );
     if (windowReply.status === "refused") {
       return windowReply;
     }
-    const bytes = windowReply.value.payload;
-    if (bytes?.length !== length) {
-      return unreadablePayload();
-    }
-    joined.set(bytes, offset);
+    joined.set(windowReply.value.bytes, offset);
   }
   return {
     status: "served",
@@ -112,17 +144,9 @@ export async function readArtifactPage(
   version: number | undefined,
 ): Promise<DaemonReply<ArtifactPage>> {
   const offset = page * PAGE_BYTES;
-  const result = await read({
-    artifactId,
-    ...(version === undefined ? {} : { version }),
-    payloadSelection: { kind: "range", offset, length: ARTIFACT_CHUNK_MAX_BYTES },
-  });
+  const result = await readArtifactWindow(read, artifactId, version, offset);
   if (result.status === "refused") return result;
-  const reply = result.value;
-  const bytes = reply.payload;
-  if (bytes?.length !== Math.min(reply.manifest.size - offset, ARTIFACT_CHUNK_MAX_BYTES)) {
-    return unreadablePayload();
-  }
+  const { reply, bytes } = result.value;
   const preview = reply.pdfPreview;
   if (reply.naturalSize !== undefined || preview !== undefined) {
     let picture = bytes;
@@ -148,10 +172,10 @@ export function readFileWindow(
   offset: number,
   size: number,
 ): Extract<ArtifactPage["body"], { kind: "page" }> {
-  const start = offset === 0 ? 0 : boundary(bytes, 0);
-  const end = boundary(bytes, PAGE_BYTES);
+  const start = offset === 0 ? 0 : artifactTextBoundary(bytes, 0);
+  const end = artifactTextBoundary(bytes);
   const visible = bytes.subarray(start, end);
-  const content = decodeArtifactPayloadText(visible);
+  const content = decodeArtifactPayloadText(visible, offset + start);
   return {
     kind: "page",
     text: content.status === "text" ? content.text : visible.join(" "),
@@ -160,7 +184,8 @@ export function readFileWindow(
   };
 }
 
-function boundary(bytes: Uint8Array, index: number): number {
+/** The first complete UTF-8 boundary at or after a text page's byte target. */
+export function artifactTextBoundary(bytes: Uint8Array, index: number = PAGE_BYTES): number {
   let position = index;
   while (position < Math.min(bytes.length, index + 3) && ((bytes[position] ?? 0) & 0xc0) === 0x80) {
     position++;

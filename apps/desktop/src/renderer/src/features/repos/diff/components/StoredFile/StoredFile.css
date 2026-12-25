@@ -45,11 +45,15 @@
 .meridian-stored-file__line {
   position: absolute;
   display: grid;
-  grid-template-columns: minmax(5ch, auto) minmax(0, 1fr);
+  /* Leave room to wrap code even when a pane is narrowed to its gutter. */
+  grid-template-columns: max-content minmax(8ch, 1fr);
   inline-size: 100%;
   font-family: var(--meridian-font-mono);
 }
 .meridian-stored-file__line > span {
+  box-sizing: content-box;
+  inline-size: calc(var(--meridian-diff-gutter-digits) * 1ch);
+  font-variant-numeric: tabular-nums;
   user-select: none;
   color: var(--meridian-text-muted);
   text-align: end;
@@ -59,6 +63,14 @@
   font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.meridian-stored-file__line > em {
+  grid-column: 2;
+  user-select: none;
+  overflow-wrap: anywhere;
+  font-family: var(--meridian-font-sans);
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
 }
 .meridian-stored-file__line[data-change="1"] {
   background: var(--meridian-diff-insert-ground);
