@@ -66,6 +66,8 @@ export interface QueueCalls {
   /** Absent on the lead. A helper has its own queue under the same session id. */
   readonly childHandle?: ChildHandle;
   readonly list: QueueListCall;
+  /** A session may hold a draft that needs a newly admitted item before the stream advances. */
+  readonly onItem?: (item: QueueItemSummary) => void;
   readonly tail: QueueTailCall;
   /** Cancels one waiting item before it is admitted. */
   readonly cancel: (queueItemId: string) => Promise<void>;
@@ -246,6 +248,7 @@ export class SessionQueueReading implements ReadTriggerTarget {
     this.#closeTail = this.#calls.tail(this.#sessionId, (frame) => {
       for (const change of frame.changes) {
         this.#order.merge(change.item);
+        this.#calls.onItem?.(change.item);
       }
       this.#items = this.#order.items();
       this.#publish();
@@ -288,6 +291,9 @@ export class SessionQueueReading implements ReadTriggerTarget {
       this.#snapshotRetries.noteRead();
       this.#order.replaceWithSnapshot(items, before);
       this.#items = this.#order.items();
+      for (const item of this.#items) {
+        if (item.state === "queued" || item.state === "notDelivered") this.#calls.onItem?.(item);
+      }
       this.#phase = "read";
       this.#readRefusal = undefined;
       this.#publish();

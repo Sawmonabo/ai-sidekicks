@@ -4,6 +4,7 @@ import type { QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
 
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
+import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { COMPACT_COMMAND_NAME } from "#renderer/lib/compaction.js";
 
 /** Whether the transcript draws a waiting row for this item. */
@@ -42,13 +43,17 @@ export function queueMessageExtras(
 }
 
 /** Even a message of words alone must save the draft it returns to. */
-export function handBackOf(item: Extract<QueueItemSummary, { kind: "message" }>): DraftHandBack {
+export function handBackOf(
+  item: Extract<QueueItemSummary, { kind: "message" }>,
+  press: ReturnType<SentMessages["pressFor"]>,
+): DraftHandBack {
   return {
     words: item.content,
+    ...(press?.caret === undefined ? {} : { caret: press.caret }),
     sent: {
       extras: queueMessageExtras(item),
       files: item.attachments ?? [],
-      callFormByPick: new Map(),
+      callFormByPick: press?.callFormByPick ?? new Map(),
     },
   };
 }

@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::orchestration::OrchestrationRunConfig;
@@ -268,11 +269,10 @@ impl QueueSends {
                 Err(SendFailure::RetryChanged) => {
                     let retried = retries.expect("only a retry has a retry guard");
                     // The agent took the failed message after all, or another retry replaced it.
-                    return Err(match self.read_item(retried.id).await? {
-                        Some(left) => left_queue_refusal(&left),
-                        None => queue_item_not_found(retried.id),
-                    }
-                    .into());
+                    let left = self
+                        .replacement_target(session_id, retried.id, retried.child_handle)
+                        .await?;
+                    return Err(left_queue_refusal(&left).into());
                 }
                 Err(SendFailure::Error(error)) => return Err(*error),
             };
@@ -352,17 +352,8 @@ impl QueueSends {
             .as_ref()
             .map(|followup| followup.child_handle.clone());
         let replaces = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(
-                    QueueItemReader::new(reader)
-                        .get_in_queue(&replaces_queue_item_id, handle.as_ref())?,
-                )
-            })
-            .await?
-            .filter(|item| item.session_id == session_id)
-            .ok_or_else(|| queue_item_not_found(replaces_queue_item_id))?;
+            .replacement_target(session_id, replaces_queue_item_id, handle)
+            .await?;
         match (&replaces.body, &replaces.state) {
             (QueueItemBody::Review { target }, RecordedQueueItemState::NotDelivered { .. }) => {
                 let members = message_extras(&message.body);
@@ -518,10 +509,8 @@ impl QueueSends {
         let run_id = item.target_run_id;
         let retries = if let Some(id) = replaces {
             let old = self
-                .read_item(id)
-                .await?
-                .filter(|old| old.session_id == session_id && old.child_handle == item.child_handle)
-                .ok_or_else(|| queue_item_not_found(id))?;
+                .replacement_target(session_id, id, item.child_handle.clone())
+                .await?;
             match old.state {
                 RecordedQueueItemState::Queued if old.target_run_id == Some(run_id) => {
                     if let (QueueItemBody::Message(edited), Some(original)) =
@@ -633,6 +622,8 @@ impl QueueSends {
     async fn record(&self, send: RecordedSend) -> Result<QueueItemRecord, SendFailure> {
         let session_id = send.item.session_id;
         let key = send.item.client_idempotency_key.clone();
+        let from_device = send.item.device_id.is_some();
+        let child = send.item.child_handle.clone();
         let new_run =
             matches!(send.route, SendRoute::NewRun { .. }).then_some(send.item.target_run_id);
         match self.deps.recorder.record_send(send).await {
@@ -662,7 +653,14 @@ impl QueueSends {
                     })
                     .await
                     .map_err(|error| SendFailure::Error(Box::new(error)))?;
-                // A row is never deleted while its session is kept, so the key's row reads back.
+                // A deduplication key never authorizes a different queue or sender.
+                if let Some(item) = &saved
+                    && (item.child_handle != child || item.device_id.is_some() != from_device)
+                {
+                    return Err(SendFailure::Error(Box::new(
+                        queue_item_not_found(item.id).into(),
+                    )));
+                }
                 saved.ok_or_else(|| {
                     SendFailure::Error(Box::new(persistence_unavailable(None).into()))
                 })
@@ -735,13 +733,22 @@ impl QueueSends {
         Ok(summaries.into_iter().map(|(_, file)| file).collect())
     }
 
-    async fn read_item(&self, item_id: QueueItemId) -> Result<Option<QueueItemRecord>, QueueError> {
+    async fn replacement_target(
+        &self,
+        session_id: SessionId,
+        id: QueueItemId,
+        handle: Option<ChildHandle>,
+    ) -> Result<QueueItemRecord, QueueError> {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).get(&item_id)?)
+                Ok::<_, QueueError>(
+                    QueueItemReader::new(reader).get_in_queue(&id, handle.as_ref())?,
+                )
             })
-            .await
+            .await?
+            .filter(|item| item.session_id == session_id)
+            .ok_or_else(|| queue_item_not_found(id).into())
     }
 
     async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, QueueError> {

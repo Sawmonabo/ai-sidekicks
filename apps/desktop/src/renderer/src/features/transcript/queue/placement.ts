@@ -16,6 +16,7 @@
 // admission and no handed-back turn is placed by appending it, with no pass over the log.
 
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { AgentRunFailedPayload } from "@ai-sidekicks/contracts/run/events";
 import type {
   AgentQueueItemHandedBackPayload,
@@ -47,9 +48,16 @@ export interface WaitingRow {
 
 /** What the queue reading reports that the placement reads. */
 export interface PlacedQueue {
+  readonly child?: Pick<ChildRunLink, "childHandle" | "childRunId"> | undefined;
+  /** A failed draft save adds to the provider hand-back already in the log. */
+  readonly handBackFailures?: ReadonlyMap<string, string>;
   /** Replies lost while the transcript was away have no visible failure line to match. */
   readonly hasUnanswered?: boolean;
-  readonly leadProvider?: string | undefined;
+  /** Resolve a historical refusal against its original binding, if the log can still identify it. */
+  readonly providerAt?: (
+    events: readonly ProjectedSessionEvent[],
+    index: number,
+  ) => string | undefined;
   /** The items, in queue order. */
   readonly items: readonly QueueItemSummary[];
   /** Each item a retry queued, to the item it sent again. */
@@ -58,6 +66,7 @@ export interface PlacedQueue {
 
 /** The log as the transcript derives it, the rows waiting after it, and what the sends learned. */
 export interface PlacedLog {
+  readonly handBackLabels: ReadonlyMap<string, string>;
   /** Accepted requests, keyed by the press even where an edit keeps its original row key. */
   readonly confirmed: ReadonlyMap<string, string>;
   /** The log with each message where it stands; no waiting row is among them. */
@@ -109,7 +118,9 @@ export class SentMessagePlacement {
       last !== undefined &&
       last.entries === entries &&
       last.hasUnanswered === queue.hasUnanswered &&
-      last.leadProvider === queue.leadProvider &&
+      last.handBackFailures === queue.handBackFailures &&
+      last.providerAt === queue.providerAt &&
+      last.child === queue.child &&
       last.items === items &&
       last.retriedItemFrom === retriedItemFrom &&
       last.isTailLive === isTailLive
@@ -134,7 +145,9 @@ export class SentMessagePlacement {
           isTailLive,
           placed,
           hasUnanswered: queue.hasUnanswered,
-          leadProvider: queue.leadProvider,
+          handBackFailures: queue.handBackFailures,
+          providerAt: queue.providerAt,
+          child: queue.child,
         };
         return placed;
       }
@@ -148,7 +161,9 @@ export class SentMessagePlacement {
       isTailLive,
       placed,
       hasUnanswered: queue.hasUnanswered,
-      leadProvider: queue.leadProvider,
+      handBackFailures: queue.handBackFailures,
+      providerAt: queue.providerAt,
+      child: queue.child,
     };
     return placed;
   }
@@ -160,8 +175,8 @@ export class SentMessagePlacement {
     isTailLive: boolean,
   ): PlacedLog {
     const { items, retriedItemFrom } = queue;
-    const handedBack = handedBackLinesOf(events, queue.leadProvider);
     const removed = new Set<string>();
+    const handedBack = handedBackLinesOf(events, queue, removed, this.#sessionId, isTailLive);
     for (const event of events) {
       if (removesMessage(event)) {
         const id = readWireString(event.payload?.["queueItemId"]);
@@ -250,14 +265,19 @@ export class SentMessagePlacement {
         const state = itemById.get(sentItemId)?.state;
         const line = handedBack.get(sentItemId);
         if (line !== undefined) {
-          if (message.runStamp?.superseded !== undefined && line.label === HANDED_BACK_LABEL) {
+          if (message.runStamp?.superseded !== undefined && line.isContextLimit) {
             // The rollback can arrive after the hand-back. Keep the message behind its line.
-            placed.push(this.#copied(line.event, undefined, line.label, message.runStamp), message);
+            placed.push(this.#copied(line.event, undefined, line, message.runStamp), message);
           } else {
-            placed.push(this.#copied(line.event, undefined, line.label));
+            placed.push(this.#copied(line.event, undefined, line));
           }
           handedBackDrawn.add(sentItemId);
-        } else if (!removed.has(sentItemId) && state !== "canceled" && state !== "superseded") {
+        } else if (
+          !removed.has(sentItemId) &&
+          state !== "canceled" &&
+          state !== "superseded" &&
+          state !== "handedBack"
+        ) {
           if (sendKey !== undefined) {
             rowKeyByEventId.set(event.id, sendKey);
           }
@@ -277,7 +297,7 @@ export class SentMessagePlacement {
         const line = handedBack.get(handedBackItemId);
         // A message the window no longer holds leaves its line where the turn ended.
         if (line !== undefined && !handedBackDrawn.has(handedBackItemId)) {
-          placed.push(this.#copied(line.event, undefined, line.label));
+          placed.push(this.#copied(line.event, undefined, line));
           handedBackDrawn.add(handedBackItemId);
         }
       } else {
@@ -293,6 +313,12 @@ export class SentMessagePlacement {
       }
     }
 
+    // A queue return can precede the log or be rejected before any message was admitted.
+    for (const [id, line] of handedBack) {
+      if (!handedBackDrawn.has(id)) {
+        placed.push(this.#madeEvent(madeEvents, line.event.id, line.event));
+      }
+    }
     const reportedKeys = new Map<string, string>();
     const releasableKeys = new Set<string>();
     const tail: WaitingTailRow[] = [];
@@ -399,6 +425,10 @@ export class SentMessagePlacement {
     const last = this.#last?.placed;
     return {
       events: placed,
+      handBackLabels:
+        handedBack.size === 0
+          ? NO_ROW_KEYS
+          : new Map([...handedBack].map(([id, line]) => [id, line.label])),
       waitingEvents:
         last !== undefined && sameObjects(last.waitingEvents, waitingEvents)
           ? last.waitingEvents
@@ -418,16 +448,16 @@ export class SentMessagePlacement {
   }
 
   /**
-   * `event` under `key`, or drawn as a failed send's line reading `label`, the same copy on every
+   * `event` under `key`, or drawn as a failed send's line, the same copy on every
    * pass; `event` itself when neither is asked.
    */
   #copied(
     event: ProjectedSessionEvent,
     key: string | undefined,
-    label?: string,
+    line?: HandedBackLine,
     runStamp = event.runStamp,
   ): ProjectedSessionEvent {
-    if (key === undefined && label === undefined) {
+    if (key === undefined && line === undefined) {
       return event;
     }
     const held = this.#copies.get(event);
@@ -435,18 +465,18 @@ export class SentMessagePlacement {
       held !== undefined &&
       held.id === (key ?? event.id) &&
       held.runStamp === runStamp &&
-      (label === undefined || label === held.payload?.["label"])
+      (line === undefined || line.label === held.payload?.["label"])
     ) {
       return held;
     }
     const copy =
-      label === undefined
+      line === undefined
         ? { ...event, id: key ?? event.id }
         : {
             ...event,
             ...(runStamp === undefined ? {} : { runStamp }),
             kind: SEND_FAILED_ROW_TYPE,
-            payload: { label },
+            payload: { label: line.label, isContextLimit: line.isContextLimit },
           };
     this.#copies.set(event, copy);
     return copy;
@@ -483,8 +513,10 @@ function handedBackItemIdOf(event: ProjectedSessionEvent): string | undefined {
 
 /** What one pass was handed, and what it answered. */
 interface PlacementPass {
+  readonly child: PlacedQueue["child"];
+  readonly handBackFailures: PlacedQueue["handBackFailures"];
   readonly hasUnanswered: boolean | undefined;
-  readonly leadProvider: string | undefined;
+  readonly providerAt: PlacedQueue["providerAt"];
   readonly events: readonly ProjectedSessionEvent[];
   readonly entries: readonly SentMessageEntry[];
   readonly items: readonly QueueItemSummary[];
@@ -563,6 +595,7 @@ function movesAMessage(event: ProjectedSessionEvent): boolean {
 
 /** The event that handed a message back, and the words its line reads. */
 interface HandedBackLine {
+  readonly isContextLimit: boolean;
   readonly event: ProjectedSessionEvent;
   readonly label: string;
 }
@@ -570,19 +603,70 @@ interface HandedBackLine {
 /** Each message the service handed back, by its item, with the event that handed it back. */
 function handedBackLinesOf(
   events: readonly ProjectedSessionEvent[],
-  provider: string | undefined,
+  queue: PlacedQueue,
+  removed: Set<string>,
+  sessionId: string,
+  isTailLive: boolean,
 ): Map<string, HandedBackLine> {
   const lines = new Map<string, HandedBackLine>();
-  for (const event of events) {
+  const live = new Map<string, QueueItemSummary>();
+  for (const item of queue.items) {
+    if (item.kind === "message" && item.state === "handedBack") live.set(item.id, item);
+  }
+  for (const [index, event] of events.entries()) {
     const queueItemId = handedBackItemIdOf(event);
     if (queueItemId !== undefined) {
-      if (event.kind === HANDED_BACK_EVENT_TYPE) {
-        const reason = (event.payload as Partial<AgentQueueItemHandedBackPayload> | undefined)
-          ?.handedBackReason;
-        lines.set(queueItemId, { event, label: handBackLabel(reason, provider) });
-      } else if (!lines.has(queueItemId)) {
-        lines.set(queueItemId, { event, label: HANDED_BACK_LABEL });
+      if (removed.has(queueItemId)) continue;
+      if (event.kind !== HANDED_BACK_EVENT_TYPE && lines.has(queueItemId)) continue;
+      const payload =
+        event.kind === HANDED_BACK_EVENT_TYPE
+          ? (event.payload as Partial<AgentQueueItemHandedBackPayload> | undefined)
+          : undefined;
+      const reason = payload?.handedBackReason;
+      // A helper's carrier may be the lead, but the returned words belong to its own queue.
+      // Only a folded turn survives a reopen. A single-message failure needs its live return.
+      if (
+        (payload && payload.childHandle !== queue.child?.childHandle) ||
+        (queue.child && payload?.runId && payload.runId !== queue.child.childRunId) ||
+        (reason?.kind === "messageTooLarge" && !live.has(queueItemId))
+      ) {
+        lines.delete(queueItemId);
+        removed.add(queueItemId);
+        continue;
       }
+      lines.set(queueItemId, {
+        event,
+        isContextLimit: reason?.kind !== "messageTooLarge",
+        label: handBackLabel(
+          reason,
+          reason?.kind === "messageTooLarge" ? queue.providerAt?.(events, index) : undefined,
+          queue.handBackFailures?.get(queueItemId),
+        ),
+      });
+    }
+  }
+  if (isTailLive) {
+    for (const [id, item] of live) {
+      if (lines.has(id) || removed.has(id) || item.state !== "handedBack") continue;
+      const reason = item.handedBackReason;
+      // The queue follows a handle across runs. Only the matching event proves which
+      // run's provider declined this press.
+      const label = handBackLabel(reason, undefined, queue.handBackFailures?.get(id));
+      const anchor = events.at(-1);
+      const isContextLimit = reason.kind !== "messageTooLarge";
+      lines.set(id, {
+        label,
+        isContextLimit,
+        event: {
+          id: `handed-back:${id}`,
+          sessionId,
+          sequence: anchor?.sequence ?? 0,
+          cursor: anchor?.cursor ?? "",
+          occurredAt: item.updatedAt,
+          kind: SEND_FAILED_ROW_TYPE,
+          payload: { label, isContextLimit },
+        },
+      });
     }
   }
   return lines;
@@ -670,6 +754,7 @@ function nothingPlacedIn(events: readonly ProjectedSessionEvent[]): PlacedLog {
     waitingRowByKey: NO_WAITING_ROWS,
     rowKeyByEventId: NO_ROW_KEYS,
     confirmed: NO_ROW_KEYS,
+    handBackLabels: NO_ROW_KEYS,
     reportedKeys: NO_ROW_KEYS,
     releasableKeys: NO_KEYS,
   };
@@ -677,19 +762,20 @@ function nothingPlacedIn(events: readonly ProjectedSessionEvent[]): PlacedLog {
 
 /** The line a message the service hands back leaves where it stood. */
 const HANDED_BACK_EVENT_TYPE = "agent.queueItem.handedBack" satisfies SessionEventType;
-/** The failure that also heads the cut rows when a too-long turn is rolled back. */
-export const HANDED_BACK_LABEL = "Send failed · Too long for this session's context window";
-
 /** The provider's own limit belongs to a single-message refusal only. */
-export function handBackLabel(
+function handBackLabel(
   reason: QueueItemHandBackReason | undefined,
   provider: string | undefined,
+  saveFailure?: string,
 ): string {
-  if (reason?.kind !== "messageTooLarge") {
-    return HANDED_BACK_LABEL;
-  }
   const name = provider === undefined ? "" : ` ${provider}`;
-  return `Send failed · Too long for one${name} message · ${formatCount(reason.length.limit)} characters at most`;
+  const label =
+    reason?.kind === "messageTooLarge"
+      ? `Send failed · Too long for one${name} message · ${formatCount(reason.length.limit)} characters at most`
+      : reason?.kind === "cutWithEarlierTooLongTurn"
+        ? "Send failed · An earlier turn was too long for this session's context window"
+        : "Send failed · Too long for this session's context window";
+  return saveFailure === undefined ? label : `${label} · ${saveFailure}`;
 }
 
 /**

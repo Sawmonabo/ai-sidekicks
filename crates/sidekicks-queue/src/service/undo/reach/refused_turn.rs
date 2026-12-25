@@ -73,7 +73,7 @@ pub(crate) fn read_refused_turn(
             ReachedRow::Item(item) => Some(*item),
             ReachedRow::TurnStart => None,
         })
-        .filter(|item| item.child_handle.is_none() && item.body.as_message().is_some())
+        .filter(|item| item.child_handle.is_none() && item.person_message().is_some())
         .collect();
     Ok(Some(RefusedTurnReach {
         checkpoint: start.checkpoint,

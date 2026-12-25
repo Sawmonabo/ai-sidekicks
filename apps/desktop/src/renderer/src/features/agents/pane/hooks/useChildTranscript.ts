@@ -15,13 +15,9 @@ import {
   payloadOf,
   type ProjectedSessionEvent,
 } from "#renderer/store/session/entities/vocabulary.js";
-import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { CLOSED_WINDOW_EDGE, type SessionStoreState } from "#renderer/store/session/state.js";
-import { SessionStore } from "#renderer/store/session/store.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ChildRunDisclosure, ChildRunExpansion } from "../child-run-expansion.js";
-
-// A new run keeps its child's queue, unresolved presses and draft, separate from the lead.
-const CHILD_STORES = new HeldValueKey<Map<string, SessionStore>>();
 
 /** One page of the child's record and the stream since it was read, even off the lead's tail. */
 export function useChildTranscript(
@@ -35,15 +31,12 @@ export function useChildTranscript(
   // Like a page, the stream files agent-only reports with the newest run of that agent.
   const agentId = isLatestRun && child.kind === "run" ? child.agentId : undefined;
   const { readPage } = disclosure;
-  const store = useMemo(() => {
-    const stores = parent.heldValues.valueOf(CHILD_STORES, () => new Map<string, SessionStore>());
-    let held = stores.get(childHandle);
-    if (held === undefined) {
-      held = new SessionStore({ sessionId: parent.sessionId });
-      stores.set(childHandle, held);
-    }
-    return held;
-  }, [parent, childHandle]);
+  const store = useMemo(() => parent.childStore(childHandle), [parent, childHandle]);
+
+  useLayoutEffect(() => {
+    store.sentMessages.openView();
+    return () => store.sentMessages.closeView();
+  }, [store]);
 
   // Rejoin even when the lead was reading earlier pages while this child was out of view.
   const opened = useRef<string | undefined>(undefined);
@@ -67,6 +60,8 @@ export function useChildTranscript(
 
   useLayoutEffect(() => {
     const belongs = (event: ProjectedSessionEvent): boolean => {
+      const returned = payloadOf(event, "agent.queueItem.handedBack");
+      if (returned) return returned.childHandle === childHandle && returned.runId === childRunId;
       if (event.runStamp?.runId === childRunId) return true;
       if (payloadOf(event, "agent.run.queued")?.parentRunId === childRunId) return true;
       if (event.runStamp !== undefined || agentId === undefined) return false;
@@ -141,7 +136,7 @@ export function useChildTranscript(
         update(state, state.lastAdmittedEvents);
       }
     });
-  }, [parent, store, childRunId, agentId, page, readPage]);
+  }, [parent, store, childRunId, childHandle, agentId, page, readPage]);
   // A failed first page can still open a finished child's live document. Require the full
   // stretch, from its own creation through the reported end, within the held window.
   const mayUseLive = page.status === "expand-failed" && page.entries.length === 0;

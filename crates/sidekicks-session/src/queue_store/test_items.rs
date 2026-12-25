@@ -4,6 +4,7 @@
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -28,15 +29,17 @@ pub fn words(text: &str) -> QueueMessageBody {
 }
 
 /// An item carrying `body` for `run_id` of `session_id`, under a fresh id and a fresh send key,
-/// from no device and replacing none; a test sets any other field on it.
+/// replacing none. A message comes from a device, as the person's drafts do.
 pub fn test_queue_item(session_id: SessionId, run_id: RunId, body: QueueItemBody) -> NewQueueItem {
     NewQueueItem {
         id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
         session_id,
+        device_id: body
+            .as_message()
+            .map(|_| DeviceId::new("device-1".to_owned()).expect("a test device id")),
         body,
         child_handle: None,
         target_run_id: run_id,
-        device_id: None,
         client_idempotency_key: Some(
             ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client key"),
         ),

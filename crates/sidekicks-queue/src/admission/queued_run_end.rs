@@ -257,7 +257,7 @@ impl QueueAdmission {
             .into_iter()
             .map(|item| {
                 let outcome = if Some(item.id) == returned
-                    && let Some(message) = item.body.as_message()
+                    && let Some(message) = item.person_message()
                 {
                     statements.extend(returned_messages_statement(
                         hold.key(),

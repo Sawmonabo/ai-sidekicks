@@ -7,6 +7,8 @@ use strum::{EnumDiscriminants, IntoStaticStr, VariantArray};
 
 use super::refusals::SessionMessageTooLargeDetails;
 use super::{QueueItemId, queue_item_event_payload};
+use crate::agent::tree::ChildHandle;
+use crate::run::id::RunId;
 use crate::session::id::SessionId;
 use crate::wire::literal;
 
@@ -61,6 +63,22 @@ queue_item_event_payload! {
     /// The `agent.queueItem.handedBack` payload: the provider refused the message, which goes back
     /// to the person as a failed send, and why.
     AgentQueueItemHandedBackPayload(AgentQueueItemHandedBackState) {
+        /// The message's transcript run, including a helper's own run inside its parent.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "RunId")]
+        pub run_id: Option<RunId>,
+        /// The queue that receives the returned words, absent on the lead's queue.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ChildHandle")]
+        pub child_handle: Option<ChildHandle>,
         /// Why it was handed back.
         pub handed_back_reason: QueueItemHandBackReason,
     }

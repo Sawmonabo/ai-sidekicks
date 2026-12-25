@@ -151,8 +151,6 @@ export class OpenSessionEntry {
   readonly #releaseCauseCapture: () => void;
   readonly #releaseTailRejoin: () => void;
   readonly #offScreenRowLimit: () => number;
-  /** How many screens show this session now; at none its window keeps the off-screen bound. */
-  #onScreenCount = 0;
 
   public constructor(sessionId: string, options: OpenSessionEntryOptions) {
     const clock = options.clock ?? new RealClock();
@@ -229,7 +227,7 @@ export class OpenSessionEntry {
 
   /** Release the store subscriptions, drop every listener and dispose the queue and scheduler. */
   public dispose(): void {
-    this.store.composerRequests.dispose();
+    this.store.dispose();
     this.#releaseCauseCapture();
     this.#releaseTailRejoin();
     this.#streamPositions.clear();
@@ -265,7 +263,7 @@ export class OpenSessionEntry {
 
   /** Whether any screen shows this session now. */
   public get isOnScreen(): boolean {
-    return this.#onScreenCount > 0;
+    return this.store.sentMessages.hasOpenView;
   }
 
   /**
@@ -297,20 +295,14 @@ export class OpenSessionEntry {
    * once no mark stands, the session's view is closed and the window keeps the off-screen bound.
    */
   public markOnScreen(): Unsubscribe {
-    if (this.#onScreenCount === 0) {
-      this.store.sentMessages.openView();
-    }
-    this.#onScreenCount += 1;
+    this.store.sentMessages.openView();
     let isEnded = false;
     return () => {
       if (isEnded) {
         return;
       }
       isEnded = true;
-      this.#onScreenCount -= 1;
-      if (this.#onScreenCount === 0) {
-        this.store.sentMessages.closeView();
-      }
+      this.store.sentMessages.closeView();
       this.#boundOffScreenWindow();
     };
   }
@@ -437,7 +429,7 @@ export class OpenSessionEntry {
 
   /** A window no screen shows lets go of all but its newest rows past the off-screen bound. */
   #boundOffScreenWindow(): void {
-    if (this.#onScreenCount === 0) {
+    if (!this.isOnScreen) {
       this.store.releaseBeyondNewest(this.#offScreenRowLimit());
     }
   }

@@ -62,7 +62,7 @@ pub(crate) fn failed_delivery_outcome(
     error: &(dyn Error + 'static),
     cause: QueueItemDeliveryFailureCause,
 ) -> QueueItemOutcome {
-    if item.body.as_message().is_some()
+    if item.person_message().is_some()
         && let Some(length) = std::iter::successors(Some(error), |&current| current.source())
             .find_map(too_large_length)
     {
@@ -81,7 +81,7 @@ pub(crate) fn hand_back_companions(
     now: &WireInstant,
 ) -> Result<RunWriteCompanions, SessionEventDraftError> {
     let mut companions = RunWriteCompanions::default();
-    for item in items {
+    for item in items.iter().filter(|item| item.person_message().is_some()) {
         let event = handed_back_event(item, reason.clone());
         companions
             .preceding_events
@@ -102,6 +102,8 @@ pub(crate) fn handed_back_event(
         session_id: item.session_id,
         queue_item_id: item.id,
         state: AgentQueueItemHandedBackState::Value,
+        run_id: item.body.transcript_run_id(item.target_run_id),
+        child_handle: item.child_handle.clone(),
         handed_back_reason: reason,
     })
 }
@@ -204,7 +206,9 @@ fn ends_at_stop(
 // holds it.
 fn returned_message_outcome(item: &QueueItemRecord) -> QueueItemOutcome {
     match &item.body {
-        QueueItemBody::Message(_) if is_lead_message(item) => QueueItemOutcome::Canceled,
+        QueueItemBody::Message(_) if is_lead_message(item) && item.person_message().is_some() => {
+            QueueItemOutcome::Canceled
+        }
         QueueItemBody::Message(_)
         | QueueItemBody::Review { .. }
         | QueueItemBody::Compaction {}

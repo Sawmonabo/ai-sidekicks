@@ -814,12 +814,7 @@ fn sent_message_draft(
         client_idempotency_key: item
             .body
             .client_send_key(item.client_idempotency_key.clone()),
-        run_id: Some(
-            item.body
-                .as_message()
-                .and_then(|body| body.followup.as_ref())
-                .map_or(item.target_run_id, |followup| followup.child_run_id),
-        ),
+        run_id: item.body.transcript_run_id(Some(item.target_run_id)),
         actor: FreeFormText::new(device_id.as_str().to_owned())
             .expect("a device id is non-blank, NUL-free text within an event field's cap"),
         device_id: Some(device_id),

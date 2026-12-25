@@ -94,7 +94,9 @@ impl RunQueue {
             .read_saved_item(session_id, &client_idempotency_key)
             .await?
         {
-            if saved.child_handle.as_ref() != Some(&child_handle) {
+            if saved.child_handle.as_ref() != Some(&child_handle)
+                || saved.person_message().is_none()
+            {
                 return Err(queue_item_not_found(saved.id).into());
             }
             return Ok(created_response_of(saved));
@@ -377,7 +379,8 @@ impl RunQueue {
                 request.client_idempotency_key,
             ),
         };
-        if let Some(saved) = self.saved_dispatch(session_id, &key).await? {
+        let from_device = matches!(&sender, AgentRunSender::Device(_));
+        if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
             return Ok(saved);
         }
         self.refuse_unchangeable(session_id).await?;
@@ -396,7 +399,7 @@ impl RunQueue {
             )
             .await;
         let hold = self.session_lock.hold_session(session_id).await;
-        if let Some(saved) = self.saved_dispatch(session_id, &key).await? {
+        if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
             return Ok(saved);
         }
         let (parent, mut dispatch) = match prepared {
@@ -509,10 +512,14 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         key: &ClientUuid,
+        from_device: bool,
     ) -> Result<Option<(AgentRunCreateResponse, QueueItemRecord)>, QueueError> {
         let Some(item) = self.read_saved_item(session_id, key).await? else {
             return Ok(None);
         };
+        if item.device_id.is_some() != from_device {
+            return Err(queue_item_not_found(item.id).into());
+        }
         let run_id = item
             .target_run_id
             .filter(|_| {

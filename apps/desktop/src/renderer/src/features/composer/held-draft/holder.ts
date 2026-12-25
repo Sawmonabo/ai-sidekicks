@@ -28,6 +28,7 @@ import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
 import {
   SESSION_GONE,
   type DraftHandBack,
+  type DraftSaveOwner,
   type SentDraftExtras,
 } from "#renderer/store/session/composer-requests.js";
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "../bounds.js";
@@ -223,9 +224,7 @@ export class ComposerHeldDraft {
   public takeReturnedCaret(): DraftHandBack["caret"] {
     const caret = this.#pendingCaret;
     this.#pendingCaret = undefined;
-    return this.#draftStore.read(this.#draftKey)?.text === this.#returnedEntry?.text
-      ? caret
-      : undefined;
+    return this.#draftStore.read(this.#draftKey) === this.#returnedEntry ? caret : undefined;
   }
 
   /**
@@ -281,7 +280,9 @@ export class ComposerHeldDraft {
   public replaceExtras(
     extras: SessionDraftExtras,
     files: readonly MessageAttachmentSummary[],
+    calls?: ReadonlyMap<string, string>,
   ): void {
+    if (calls) for (const [key, form] of calls) this.#callFormByPick.set(key, form);
     this.#publish({ ...this.#reading, extras, files });
     this.#armPause();
   }
@@ -462,9 +463,17 @@ export class ComposerHeldDraft {
       unanswered.onConfirmation = () => this.#withdraw(handBack);
     }
     this.#writeReturns(typed);
-    if (this.#views === 0 && saveFailureOwner === "failed-send") {
-      this.#pendingCaret =
-        this.#returnedEntry?.text === handBack.words ? handBack.caret : undefined;
+    const caret = handBack.caret;
+    if (caret && this.#returnedEntry) {
+      // A later failed press sits after earlier returns and before anything typed since.
+      const start = this.#returnedWords().length - handBack.words.length;
+      this.#pendingCaret = {
+        selectionStart: start + Math.min(caret.selectionStart, handBack.words.length),
+        selectionEnd: start + Math.min(caret.selectionEnd, handBack.words.length),
+        textLength: this.#returnedEntry.text.length,
+      };
+    } else {
+      this.#pendingCaret = undefined;
     }
     this.#returnedExtras = {
       ...(attachments.length === 0 ? {} : { attachments }),
@@ -748,11 +757,11 @@ export class ComposerHeldDraft {
       this.#saveWatchers = [];
     }
     if (refusal && !this.#discarded) {
-      const owner = watchers.find(
-        (watcher) => watcher.owner !== "failed-send" && watcher.owner?.signal.aborted === false,
-      )?.owner;
-      const send = watchers.some((watcher) => watcher.owner === "failed-send");
-      this.#publishRefusal(refusal, send ? "failed-send" : owner);
+      const visible = watchers.flatMap(({ owner }) =>
+        owner && !owner.signal.aborted ? [owner] : [],
+      );
+      const sends = visible.filter((owner) => owner.failedSend);
+      this.#publishRefusal(refusal, sends.length > 0 ? sends : visible.slice(0, 1));
     }
     for (const watcher of watchers) {
       // Notes may have been undone while an earlier save was in flight. Only a saved draft
@@ -798,22 +807,30 @@ export class ComposerHeldDraft {
 
   #publishRefusal(
     refusal: ExtendedRefusal | undefined,
-    owner?: DraftHandBack["saveFailureOwner"],
+    owners: readonly DraftSaveOwner[] = [],
     saveWasShown = false,
   ): void {
     this.#releaseFailureOwner?.();
     this.#releaseFailureOwner = undefined;
     // The signal only transfers the line. A save already sent always runs to completion.
-    if (owner && owner !== "failed-send") {
-      const transfer = (): void => this.#publishRefusal(refusal, undefined, true);
-      owner.signal.addEventListener("abort", transfer, { once: true });
-      owner.publish(refusal);
+    if (owners.length > 0) {
+      const transfer = (): void => {
+        if (owners.every(({ signal }) => signal.aborted)) {
+          this.#publishRefusal(refusal, [], true);
+        }
+      };
+      for (const owner of owners) {
+        owner.signal.addEventListener("abort", transfer, { once: true });
+        owner.publish(refusal);
+      }
       this.#releaseFailureOwner = () => {
-        owner.signal.removeEventListener("abort", transfer);
-        if (!owner.signal.aborted) owner.publish(undefined);
+        for (const owner of owners) {
+          owner.signal.removeEventListener("abort", transfer);
+          if (!owner.signal.aborted) owner.publish(undefined);
+        }
       };
     }
-    this.#reportedElsewhere = owner !== undefined;
+    this.#reportedElsewhere = owners.length > 0;
     const saveRefusal = this.#reportedElsewhere ? undefined : refusal;
     if (this.#reading.saveRefusal !== saveRefusal) {
       this.#publish({ ...this.#reading, saveRefusal, saveWasShown });

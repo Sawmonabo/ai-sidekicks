@@ -136,6 +136,8 @@ export class SessionStore {
   public readonly composerRequests: ComposerRequests = new ComposerRequests();
   /** What the views over this session keep while the store lives, as the transcript's window. */
   public readonly heldValues: HeldValues = new HeldValues();
+  readonly #children = new Map<string, SessionStore>();
+  #disposed = false;
   readonly #sessionId: string;
   readonly #store: StoreApi<SessionStoreState>;
   readonly #hueAllocator = new AgentHueAllocator();
@@ -165,6 +167,25 @@ export class SessionStore {
   /** The session this store is bound to. */
   public get sessionId(): string {
     return this.#sessionId;
+  }
+
+  /** Child runs share a draft and queue by stable handle, only within this parent session. */
+  public childStore(handle: string): SessionStore {
+    const existing = this.#children.get(handle);
+    if (existing) return existing;
+    const child = new SessionStore({ sessionId: this.sessionId });
+    if (this.#disposed) child.dispose();
+    else this.#children.set(handle, child);
+    return child;
+  }
+
+  /** Retire outstanding draft hand-backs only when the owning session itself is gone. */
+  public dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.composerRequests.dispose();
+    for (const child of this.#children.values()) child.dispose();
+    this.#children.clear();
   }
 
   /** The zustand store React subscribes to. Read-only by type: no setter escapes. */

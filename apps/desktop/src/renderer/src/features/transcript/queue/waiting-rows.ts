@@ -41,7 +41,7 @@ export interface WaitingRows {
   readonly editingRowKey: string | undefined;
   /** Whether the lead has a turn running, which `Send now` interrupts. */
   readonly hasActiveTurn: boolean;
-  /** Whether the service is out of reach, so each waiting row reads `Queued` under it. */
+  /** Offline, waiting rows read `Queued` and failed rows keep their original reasons. */
   readonly isServiceUnreachable: boolean;
   /** The pointer drag that moves a waiting row within the stack. */
   readonly drag: ReorderDrag<string>;

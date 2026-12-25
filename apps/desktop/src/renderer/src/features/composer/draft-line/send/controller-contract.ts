@@ -13,7 +13,7 @@ import type { ComposerStaging } from "../../attachments/staging.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 import type { ComposerTarget } from "../../target.js";
 import type { CommandExecutor } from "../../types.js";
-import type { DraftCaret } from "../caret.js";
+import type { DraftCaret } from "#renderer/store/session/sent-messages.js";
 import type { ComposerSendCalls } from "./dispatch.js";
 import type { ConsoleCommandPredicate } from "./resolutions.js";
 import type { ComposerRefusalsByOperation } from "./settlement.js";
@@ -25,8 +25,8 @@ export type SendControllerStatus = "idle" | "sending";
 export interface DraftLineCaret {
   /** The caret as it stands, or `undefined` while no line is drawn. */
   read(): DraftCaret | undefined;
-  /** Focus the line and put the caret at `caret` once the line holds the words written back. */
-  place(caret: DraftCaret, takeFocus?: boolean): void;
+  /** A deferred selection may withdraw when the line changes before the next frame. */
+  place(caret: DraftCaret | (() => DraftCaret | undefined), takeFocus?: boolean): void;
 }
 
 /** Everything the controller is built from, as one object. */

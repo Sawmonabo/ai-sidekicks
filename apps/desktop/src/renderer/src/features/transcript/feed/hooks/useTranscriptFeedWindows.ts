@@ -109,7 +109,7 @@ export interface TranscriptFeedWindows {
   readonly firstReadSettled: boolean;
   readonly childLinks: readonly ChildRunLink[];
   readonly dispatches: ReadonlyMap<string, readonly string[]>;
-  readonly queueProvider: string | undefined;
+  readonly handBackLabels: ReadonlyMap<string, string>;
   /** What this session's reader folded, and the acts that fold and open. */
   readonly folds: TranscriptFolds;
   /** Every member row of every run group, before any fold, and the waiting rows after them. */
@@ -175,7 +175,7 @@ export function useTranscriptFeedWindows(
     logWindow,
     childLinks,
     waitingTail,
-    queueProvider,
+    handBackLabels,
     waitingRowByKey,
     rowKeyByEventId,
     runEntities,
@@ -633,7 +633,7 @@ export function useTranscriptFeedWindows(
     firstReadSettled,
     childLinks,
     dispatches,
-    queueProvider,
+    handBackLabels,
     folds,
     unfurledWindow,
     waitingRowByKey,

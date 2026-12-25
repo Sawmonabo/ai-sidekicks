@@ -487,7 +487,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     sessionStore: props.sessionStore,
     queue,
     waitingRowByKey: windows.waitingRowByKey,
-    queueProvider: windows.queueProvider,
+    handBackLabels: windows.handBackLabels,
     hasActiveTurn,
     isServiceUnreachable: props.isServiceUnreachable ?? false,
     clock,

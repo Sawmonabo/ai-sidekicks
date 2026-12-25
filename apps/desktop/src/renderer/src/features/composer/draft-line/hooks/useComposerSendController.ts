@@ -84,7 +84,7 @@ export function draftLineCaretIn(
             textLength: line.value.length,
           };
     },
-    place: (caret, takeFocus = false) => {
+    place: (selection, takeFocus = false) => {
       clock.scheduleFrame(() => {
         const line = lineOf();
         if (
@@ -94,6 +94,8 @@ export function draftLineCaretIn(
         ) {
           return;
         }
+        const caret = typeof selection === "function" ? selection() : selection;
+        if (!caret) return;
         line.focus();
         line.setSelectionRange(caret.selectionStart, caret.selectionEnd);
       });

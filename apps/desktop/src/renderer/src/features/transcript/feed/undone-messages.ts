@@ -2,7 +2,7 @@ import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/oper
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
-import { HANDED_BACK_LABEL } from "../queue/placement.js";
+import { readWireString } from "#renderer/lib/wire/strings.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
 import type { ViewportRow } from "../viewport/snapshot.js";
 import { FilteredMap } from "../window/map-views.js";
@@ -20,17 +20,16 @@ export function foldUndoneMessages(
   const rows: ProjectedTranscriptRow[] = [];
   const hidingKeyByRowId = new Map<string, string>();
   const labelByKey = new Map<string, string>();
-  let group: { key: string; count: number; failure: boolean } | undefined;
+  let group: { key: string; count: number; failure: string | undefined } | undefined;
   function finishGroup(): void {
     if (group !== undefined) {
       const { key, count, failure } = group;
       labelByKey.set(
         key,
-        failure
-          ? HANDED_BACK_LABEL
-          : count === 0
+        failure ??
+          (count === 0
             ? "Undone"
-            : `${formatCount(count)} ${count === 1 ? "message" : "messages"} undone`,
+            : `${formatCount(count)} ${count === 1 ? "message" : "messages"} undone`),
       );
       group = undefined;
     }
@@ -48,8 +47,9 @@ export function foldUndoneMessages(
     if (!isCut) {
       finishGroup();
     } else {
+      const payload = row?.type === SEND_FAILED_ROW_TYPE ? projectedPayload(row) : undefined;
       const failure =
-        row?.type === SEND_FAILED_ROW_TYPE && projectedPayload(row)["label"] === HANDED_BACK_LABEL;
+        payload?.["isContextLimit"] === true ? readWireString(payload["label"]) : undefined;
       const user =
         row?.type === USER_MESSAGE_EVENT_TYPE && projectedPayload(row)["planMessage"] === undefined;
       if (group === undefined || failure || (group.failure && user && group.count > 0)) {

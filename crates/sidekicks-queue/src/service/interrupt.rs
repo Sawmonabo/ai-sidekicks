@@ -335,7 +335,9 @@ impl RunQueue {
                 // may only be sent now on the exact run to which it belongs.
                 Ok::<_, QueueError>(if child {
                     items.get(&item_id)?.filter(|item| {
-                        item.target_run_id == Some(run_id) && item.child_handle.is_some()
+                        item.target_run_id == Some(run_id)
+                            && item.child_handle.is_some()
+                            && item.person_message().is_some()
                     })
                 } else {
                     items.get_in_queue(&item_id, None)?

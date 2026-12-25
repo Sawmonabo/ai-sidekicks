@@ -14,7 +14,7 @@ import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts
 import type { SessionRestoreResend } from "@ai-sidekicks/contracts/session/restore";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
-import type { UnansweredSend } from "./sent-messages.js";
+import type { DraftCaret, UnansweredSend } from "./sent-messages.js";
 import type { HeldValues } from "./held-values.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
@@ -49,6 +49,8 @@ export interface SentDraftExtras {
 
 /** A pane can show the draft holder's refusal for as long as this control is present. */
 export interface DraftSaveOwner {
+  /** Each failed send shows the outcome on its own line while that line is mounted. */
+  readonly failedSend?: true;
   readonly signal: AbortSignal;
   readonly publish: (refusal: ExtendedRefusal | undefined) => void;
 }
@@ -56,7 +58,7 @@ export interface DraftSaveOwner {
 /** What goes back into the draft: words, ahead of anything typed, and what a send took too. */
 export interface DraftHandBack {
   /** A failed send reports its own save. A pane owns the line while it is still on screen. */
-  readonly saveFailureOwner?: "failed-send" | DraftSaveOwner;
+  readonly saveFailureOwner?: DraftSaveOwner;
   /** A retry of the same Review transfer must save the existing text only. */
   readonly reviewNotes?: true;
   /** A single staged attachment edited outside the composer leaves its words untouched. */
@@ -69,11 +71,7 @@ export interface DraftHandBack {
   readonly words: string;
   /** Insert a selection below the existing draft and move the caret to its end. */
   readonly append?: true;
-  readonly caret?: {
-    readonly selectionStart: number;
-    readonly selectionEnd: number;
-    readonly textLength: number;
-  };
+  readonly caret?: DraftCaret;
   /** What a failed send took from the held draft, which goes back with its words. */
   readonly sent?: SentDraftExtras;
 }
@@ -86,6 +84,7 @@ export type MessageEdit = {
 } & (
   | {
       readonly queueItemId: string;
+      readonly callFormByPick?: ReadonlyMap<string, string> | undefined;
       readonly resend?: never;
       readonly original: Pick<SessionDraftExtras, "skills" | "outputSpeedForTurn" | "workspaceId">;
       readonly leave?: never;

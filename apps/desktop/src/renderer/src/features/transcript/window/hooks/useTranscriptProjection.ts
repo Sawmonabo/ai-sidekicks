@@ -5,12 +5,9 @@ import {
   useSessionPartition,
   useSessionStore,
 } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { providerNameOf } from "#renderer/store/providers/name.js";
+import { historicalProviderName } from "#renderer/store/providers/name.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import {
-  readLeadAgentId,
-  readLeadProviderId,
-} from "#renderer/services/daemon/session/event/agents.js";
+import { readLeadAgentId, leadProviderAt } from "#renderer/services/daemon/session/event/agents.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -42,7 +39,7 @@ export interface TranscriptProjection {
   /** The log's rows, with no waiting row among them: what the run group fold reads. */
   readonly logWindow: TranscriptWindowModel;
   readonly childLinks: readonly ChildRunLink[];
-  readonly queueProvider: string | undefined;
+  readonly handBackLabels: ReadonlyMap<string, string>;
   /** The waiting rows' events, in the order drawn, which follow every row of `logWindow`. */
   readonly waitingTail: readonly ProjectedSessionEvent[];
   /** The waiting rows by key, in the order drawn. */
@@ -87,21 +84,37 @@ export function useTranscriptProjection(
   const isTailLive = useSessionStore(sessionStore, selectIsTailLive);
   const runEntities = useSessionPartition(sessionStore, "run");
   const { sentMessages } = sessionStore;
-  const sentEntries = useSyncExternalStore(sentMessages.subscribe, sentMessages.snapshot);
+  const { entries: sentEntries, handBackFailures } = useSyncExternalStore(
+    sentMessages.subscribe,
+    sentMessages.transcript,
+  );
   const held = sessionStore.heldValues.valueOf(HELD_WINDOW, () => ({
     derivation: new TranscriptWindowDerivation(),
     placement: new SentMessagePlacement(sessionStore.sessionId),
   }));
   const providers = useProviderSections();
   const standingEvents = useSessionStore(sessionStore, selectStandingEvents);
-  const leadProvider = useMemo(() => {
-    const provider = child?.head.providerName ?? readLeadProviderId(standingEvents);
-    return provider === undefined ? undefined : providerNameOf(providers, provider);
-  }, [child?.head.providerName, providers, standingEvents]);
+  const providerAt = useCallback(
+    (events: readonly ProjectedSessionEvent[], index: number) => {
+      const provider =
+        child === undefined
+          ? leadProviderAt(standingEvents, events, index)
+          : child.head.providerName;
+      return provider === undefined ? undefined : historicalProviderName(providers, provider);
+    },
+    [child, providers, standingEvents],
+  );
   const { hasUnanswered } = sentMessages;
   const queue = useMemo<PlacedQueue>(
-    () => ({ items: queueItems, retriedItemFrom, leadProvider, hasUnanswered }),
-    [queueItems, retriedItemFrom, leadProvider, hasUnanswered],
+    () => ({
+      items: queueItems,
+      retriedItemFrom,
+      child,
+      providerAt,
+      hasUnanswered,
+      handBackFailures,
+    }),
+    [queueItems, retriedItemFrom, child, providerAt, hasUnanswered, handBackFailures],
   );
   const agentId = useMemo(
     () =>
@@ -180,7 +193,7 @@ export function useTranscriptProjection(
       childLinks,
       logWindow: held.derivation.derive(placed.events, runEntities, messageContext),
       waitingTail: placed.waitingEvents,
-      queueProvider: queue.leadProvider,
+      handBackLabels: placed.handBackLabels,
       waitingRowByKey: placed.waitingRowByKey,
       rowKeyByEventId: placed.rowKeyByEventId,
       runEntities,

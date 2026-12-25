@@ -1,4 +1,4 @@
-//! The pending rows a screen draws for stored queue items, each message's files read with the rows
+//! Each stored item's sender, recipient and pending row, each message's files read with the rows
 //! in one call: a file as the daemon holds it, or the marker in its place where its stored copy no
 //! longer reads.
 
@@ -7,6 +7,7 @@ use std::hash::BuildHasher;
 
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::summary::{
     QueueCompactionSummary, QueueItemSummary, QueueMessageSummary, QueuePlanMessageSummary,
     QueueReviewSummary,
@@ -102,7 +103,33 @@ fn attachment_summary_of(attachment: ProviderAttachment) -> (ArtifactId, Message
     }
 }
 
+impl QueueItemRecord {
+    /// Only a person's text has a draft destination.
+    pub fn person_message(&self) -> Option<&QueueMessageBody> {
+        self.device_id.as_ref().and_then(|_| self.body.as_message())
+    }
+
+    /// Whether a lead hold or a change of lead turn affects this message.
+    pub fn goes_to_lead(&self) -> bool {
+        self.child_handle.is_none()
+            || self
+                .body
+                .as_message()
+                .and_then(|message| message.followup.as_ref())
+                .is_some_and(|followup| followup.through_lead)
+    }
+}
+
 impl QueueItemBody {
+    /// A native helper's message and its hand-back belong to the helper's own transcript,
+    /// even when its parent delivers the instruction.
+    pub fn transcript_run_id(&self, target: Option<RunId>) -> Option<RunId> {
+        self.as_message()
+            .and_then(|body| body.followup.as_ref())
+            .map(|followup| followup.child_run_id)
+            .or(target)
+    }
+
     /// The key the client sent into this session. An original plan message uses a plan id or a
     /// hand-off key from another session for deduplication alone.
     pub fn client_send_key(&self, key: Option<ClientUuid>) -> Option<ClientUuid> {
@@ -636,6 +663,7 @@ mod tests {
         QueueItemRecord {
             id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
             session_id,
+            device_id: None,
             state: RecordedQueueItemState::Queued,
             body,
             target_run_id: None,

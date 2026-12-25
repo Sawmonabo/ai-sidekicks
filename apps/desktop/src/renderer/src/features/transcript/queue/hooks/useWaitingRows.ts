@@ -5,7 +5,6 @@
 // says nothing, since the row catches up. A message the service hands back after taking it goes
 // back to the draft, its line said as it arrives.
 
-import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
@@ -13,15 +12,13 @@ import {
   type AgentQueueItemChangeRefusedReason,
 } from "@ai-sidekicks/contracts/run/queue";
 
-import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReorderDrag } from "#renderer/hooks/useReorderDrag.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { drawsWaitingRow, handBackOf, isHandOffSeed, waitingRowNounOf } from "../item-words.js";
+import { drawsWaitingRow, isHandOffSeed, waitingRowNounOf } from "../item-words.js";
 import { reorderedQueueItemIds, type QueueMoveAnchor } from "../order.js";
-import { handBackLabel, type WaitingRow } from "../placement.js";
+import type { WaitingRow } from "../placement.js";
 import type { QueueFeed } from "../reading.js";
 import type { WaitingRowAct, WaitingRowRefusal, WaitingRows } from "../waiting-rows.js";
 import { useAnnounceSendFailures } from "./useAnnounceSendFailures.js";
@@ -32,7 +29,7 @@ export interface WaitingRowsInput {
   readonly queue: QueueFeed;
   readonly waitingRowByKey: ReadonlyMap<string, WaitingRow>;
   readonly hasActiveTurn: boolean;
-  readonly queueProvider: string | undefined;
+  readonly handBackLabels: ReadonlyMap<string, string>;
   readonly isServiceUnreachable: boolean;
   readonly clock: Clock;
 }
@@ -63,6 +60,7 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       const movedItemId = moved?.queueItemId;
       const anchorItemId = waitingRowByKey.get(anchorKey)?.queueItemId;
       if (
+        isServiceUnreachable ||
         movedItem === undefined ||
         !drawsWaitingRow(movedItem) ||
         movedItemId === undefined ||
@@ -92,7 +90,7 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       });
       return true;
     },
-    [waitingRowByKey, items, reorderItems],
+    [waitingRowByKey, items, reorderItems, isServiceUnreachable],
   );
   const drag = useReorderDrag(
     "vertical",
@@ -139,15 +137,14 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
     },
     [],
   );
-  // Out of reach, a row reads `Queued` alone; a refusal from before is not said again after.
+  // Going offline retires a refused press, leaving any stored delivery reason on its row.
   useEffect(() => {
     if (isServiceUnreachable) {
       latestPress.current += 1;
       setRefusal(undefined);
     }
   }, [isServiceUnreachable]);
-  useHandedBackSendsReturned(sessionStore, queue, input.queueProvider);
-  useAnnounceSendFailures(sessionStore, queue);
+  useAnnounceSendFailures(sessionStore, queue, input.handBackLabels);
 
   return useMemo<WaitingRows>(
     () => ({
@@ -202,34 +199,4 @@ function refusedAct(
   return refusal.code === AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE && refusal.reason === ALREADY_TAKEN
     ? undefined
     : { rowKey, act, refusal };
-}
-
-// A too-long steer can be handed back before admission. The queue summary carries all of its
-// files even when the transcript has no message. A feed can have more than one mounted view.
-const RETURNED_MESSAGES = new HeldValueKey<Set<string>>();
-
-function useHandedBackSendsReturned(
-  sessionStore: SessionStore,
-  queue: QueueFeed,
-  provider: string | undefined,
-): void {
-  const announce = useAnnounce();
-  const { items } = queue;
-  useEffect(() => {
-    const seen = sessionStore.heldValues.valueOf(RETURNED_MESSAGES, () => new Set<string>());
-    for (const item of items) {
-      if (item.kind !== "message" || item.state !== "handedBack" || seen.has(item.id)) {
-        continue;
-      }
-      seen.add(item.id);
-      if (seen.size > TRANSCRIPT_READ_LIMIT_MAX) {
-        const oldest = seen.values().next().value;
-        if (oldest !== undefined) {
-          seen.delete(oldest);
-        }
-      }
-      announce(handBackLabel(item.handedBackReason, provider), "assertive");
-      void sessionStore.composerRequests.returnToDraft(handBackOf(item));
-    }
-  }, [items, sessionStore, provider, announce]);
 }

@@ -389,7 +389,7 @@ session_events! {
     AgentQueueItemNotDelivered(AgentQueueItemNotDeliveredPayload) = "agent.queueItem.notDelivered",
     /// Emitted when the provider refused a message, which goes back to the person as a failed send,
     /// with why.
-    AgentQueueItemHandedBack(AgentQueueItemHandedBackPayload) = "agent.queueItem.handedBack",
+    AgentQueueItemHandedBack(AgentQueueItemHandedBackPayload) = "agent.queueItem.handedBack" => optional,
     /// The mail account's sign-in ended on this machine.
     AttentionMailAccountSignInCompleted(AttentionMailAccountSignInCompletedPayload) =
         "attention.mailAccount.signIn.completed",

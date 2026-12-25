@@ -5,7 +5,6 @@ import type { SessionAttachmentSummary } from "@ai-sidekicks/contracts/session/d
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import { attachmentName } from "#renderer/lib/attachment-name.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import {
   CALL_REJECTED_FALLBACK,
@@ -15,6 +14,7 @@ import {
 import type { SentDraftExtras } from "#renderer/store/session/composer-requests.js";
 import {
   reportedMessages,
+  type DraftCaret,
   type FailedCopy,
   type SentFile,
   type UnansweredSend,
@@ -23,7 +23,6 @@ import { selectTranscript } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ComposerStaging, PendingCopy } from "../../attachments/staging.js";
 import type { CommandOutcome } from "../../types.js";
-import type { DraftCaret } from "../caret.js";
 import type { ComposerSendRouter } from "./router.js";
 import { DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "./refusals.js";
 import { SEND_ORDER, SendOrder } from "./send-order.js";
@@ -165,7 +164,11 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
                 undoEdit();
               }
               staging?.restore(failures.map((part) => part.retry));
-              void composerRequests.returnToDraft({ words: request.content, sent: restored });
+              void composerRequests.returnToDraft({
+                words: request.content,
+                sent: restored,
+                ...(caret === undefined ? {} : { caret }),
+              });
             },
           };
           sentMessages.showFiles(key, chips(false), failure);
@@ -179,6 +182,12 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
           sentMessages.showFiles(key, sentFiles(restored.files, []));
         }
         sending = { ...request, content, ...(attachments.length === 0 ? {} : { attachments }) };
+        if (request.to === undefined) {
+          sentMessages.rememberPress(sending.clientIdempotencyKey, {
+            caret,
+            callFormByPick: restored.callFormByPick,
+          });
+        }
         return await message.router.dispatch(sending);
       });
       if (result !== undefined) {
@@ -229,20 +238,20 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         ...(refusal.folder === undefined ? {} : { folder: refusal.folder }),
       };
       undoEdit?.();
-      const settleReturn = sentMessages.returnFailed(failure);
+      if (!unanswered) sentMessages.forgetPress(request.clientIdempotencyKey);
+      const saveFailureOwner = sentMessages.returnFailed(failure);
       if (sending === undefined) {
         staging?.restore(files.filter((file): file is PendingCopy => "source" in file));
       }
       const handBack = composerRequests.returnToDraft({
         words: request.content,
         sent: restored,
-        saveFailureOwner: "failed-send",
+        saveFailureOwner,
         ...(unanswered === undefined ? {} : { unanswered }),
         ...(caret === undefined ? {} : { caret }),
       });
       message.refused?.();
-      const saveRefusal = await handBack;
-      settleReturn(saveRefusal && refusedActWords("save draft", saveRefusal));
+      await handBack;
     }
   };
   await send(message.copies, message.command);

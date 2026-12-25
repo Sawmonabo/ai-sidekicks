@@ -1,7 +1,7 @@
 // A waiting or historical edit owns a temporary composer. The session's original draft keeps
 // receiving hand-backs, copies and service updates while the person edits another row.
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
@@ -35,9 +35,15 @@ export function useServeComposerRequests(
   const latestSendNow = useLatestRef(sendNow);
   const { composerRequests } = sessionStore;
   const current = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
+  const restoreCaret = useCallback(() => {
+    lineCaret?.place(() =>
+      composerRequests.editSnapshot() === undefined ? heldDraft.takeReturnedCaret() : undefined,
+    );
+  }, [composerRequests, heldDraft, lineCaret]);
   useEffect(() => {
-    const returned = heldDraft.takeReturnedCaret();
-    if (returned && !composerRequests.editSnapshot()) lineCaret?.place(returned);
+    if (!current) restoreCaret();
+  }, [current, restoreCaret]);
+  useEffect(() => {
     return composerRequests.serve({
       hasAttachment: (id) => heldDraft.hasAttachment(id),
       hasDraft: () => hasDraft(heldDraft, staging),
@@ -47,7 +53,7 @@ export function useServeComposerRequests(
         }
         const saved = heldDraft.restoreMessage(handBack);
         const owner = handBack.saveFailureOwner;
-        if (owner && owner !== "failed-send" && owner.signal.aborted) return await saved;
+        if (owner?.signal.aborted) return await saved;
         if (handBack.append && composerRequests.editSnapshot() === undefined) {
           const end = draftStore.read(draftKey)?.text.length ?? 0;
           lineCaret?.place({ selectionStart: end, selectionEnd: end, textLength: end }, true);
@@ -56,9 +62,7 @@ export function useServeComposerRequests(
           const caret = lineCaret?.read();
           if (caret) lineCaret?.place(caret);
         }
-        if (handBack.caret !== undefined && composerRequests.editSnapshot() === undefined) {
-          lineCaret?.place(handBack.caret);
-        }
+        if (handBack.caret !== undefined) restoreCaret();
         return await saved;
       },
       beginEdit: (edit) => {
@@ -99,7 +103,16 @@ export function useServeComposerRequests(
       },
       sendNow: (queueItemId) => latestSendNow.current(queueItemId),
     });
-  }, [composerRequests, draftStore, draftKey, heldDraft, latestSendNow, lineCaret, staging]);
+  }, [
+    composerRequests,
+    draftStore,
+    draftKey,
+    heldDraft,
+    latestSendNow,
+    lineCaret,
+    restoreCaret,
+    staging,
+  ]);
   return current === undefined
     ? undefined
     : editComposition(current.held, draftKey, current, staging);
@@ -124,7 +137,11 @@ function editComposition(
       ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
     };
     draftStore.write(draftKey, edit.content);
-    heldDraft.replaceExtras(extras, edit.attachments);
+    heldDraft.replaceExtras(
+      extras,
+      edit.attachments,
+      edit.queueItemId === undefined ? undefined : edit.callFormByPick,
+    );
     return { draftStore, heldDraft, staging: staging?.forEdit(heldDraft) };
   });
 }

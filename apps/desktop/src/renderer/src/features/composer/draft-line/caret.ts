@@ -7,12 +7,7 @@ import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
 import { isTextEntryTarget } from "#renderer/lib/editable-target.js";
 
-/** Where the caret sits, which decides whether an arrow recalls. */
-export interface DraftCaret {
-  readonly selectionStart: number;
-  readonly selectionEnd: number;
-  readonly textLength: number;
-}
+import type { DraftCaret } from "#renderer/store/session/sent-messages.js";
 
 /**
  * What the empty line says, by the session's shape; the same for every send, since Send has no

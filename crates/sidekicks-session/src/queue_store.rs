@@ -69,10 +69,10 @@ pub(crate) use self::lead_run::{
 pub const COLUMNS: &str = "id, session_id, state, not_delivered_reason, payload, \
     target_run_id, child_handle, position, client_idempotency_key, created_at, updated_at, \
     send_now_id, not_delivered_words, not_compacted, handed_back_reason, handed_back_length, \
-    not_delivered_cause";
+    not_delivered_cause, device_id";
 
 /// The columns `COLUMNS` names; a read's own column follows them.
-pub const COLUMN_COUNT: usize = 17;
+pub const COLUMN_COUNT: usize = 18;
 
 /// An item's order within its queue: by place, and an edit's superseded item after its
 /// replacement.
@@ -82,9 +82,18 @@ pub const QUEUE_ORDER: &str = "ORDER BY position, created_at DESC, id";
 const PUBLIC_ITEM_SQL: &str = "(queue_items.child_handle IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM runs WHERE run_id = queue_items.target_run_id AND parent_run_id IS NOT NULL))";
 
-/// The exact public queue a list, stream, edit or cancel addresses.
-pub static QUEUE_TARGET_SQL: LazyLock<String> =
+// Provider delivery and insertion order include instructions from another agent.
+static DELIVERY_TARGET_SQL: LazyLock<String> =
     LazyLock::new(|| format!("queue_items.child_handle IS @child_handle AND {PUBLIC_ITEM_SQL}"));
+
+/// A list, stream, edit or cancel addresses only a person's child messages. The lead also
+/// exposes reviews and compactions, which have no device.
+pub static QUEUE_TARGET_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND (@child_handle IS NULL OR queue_items.device_id IS NOT NULL)",
+        *DELIVERY_TARGET_SQL
+    )
+});
 
 // A repeated send key changes no row and refuses the whole write.
 static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -101,7 +110,7 @@ static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
     @client_idempotency_key, @now, @now)
   ON CONFLICT (session_id, client_idempotency_key) DO NOTHING",
         <&'static str>::from(QueueItemState::Queued),
-        *QUEUE_TARGET_SQL
+        *DELIVERY_TARGET_SQL
     )
 });
 
@@ -400,6 +409,8 @@ pub struct QueueItemRecord {
     pub id: QueueItemId,
     /// The session whose queue holds it.
     pub session_id: SessionId,
+    /// A person's messages name their device. A peer's instruction never does.
+    pub device_id: Option<DeviceId>,
     /// Where it stands.
     pub state: RecordedQueueItemState,
     /// What it carries.
@@ -419,18 +430,6 @@ pub struct QueueItemRecord {
     /// The id the answer of the person's `Send now` that marked it to go ahead of what its
     /// provider holds carries; absent on an item no `Send now` marked.
     pub sent_now_id: Option<InterventionId>,
-}
-
-impl QueueItemRecord {
-    /// Whether a lead hold or a change of lead turn affects this message.
-    pub fn goes_to_lead(&self) -> bool {
-        self.child_handle.is_none()
-            || self
-                .body
-                .as_message()
-                .and_then(|message| message.followup.as_ref())
-                .is_some_and(|followup| followup.through_lead)
-    }
 }
 
 /// An item to insert. It takes the place of `replaces_queue_item_id` when it is an edit, else
@@ -824,6 +823,7 @@ pub fn record_of(row: &Row<'_>) -> rusqlite::Result<QueueItemRecord> {
         created_at: text_column(row, 9, WireInstant::try_from)?,
         updated_at: text_column(row, 10, WireInstant::try_from)?,
         sent_now_id: optional_text_column(row, 11, |text| InterventionId::new(&text))?,
+        device_id: optional_text_column(row, 17, DeviceId::new)?,
     })
 }
 

@@ -1,11 +1,10 @@
 // The window's registry of live queue readings, and the hook a view reads one through. Views
 // on one bridge and session share one snapshot read and one tail, opened by the first watcher
-// and closed by the last. Calls come from the minting view through a forwarder that reads its
-// latest calls, so a new `QueueCalls` object each render is fine.
+// and closed by the last. The feed passes stable calls bound to its store. A view that leaves
+// while another still watches cannot redirect the original reading's tail or returned drafts.
 
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
-import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionReadTriggers.js";
 import { useWindowReadTriggers } from "#renderer/store/reads/hooks/useWindowReadTriggers.js";
 import { type ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
@@ -82,22 +81,21 @@ export function useQueueFeed(
   calls: QueueCalls,
 ): QueueFeed {
   const clock = useBridgeClock();
-  const forwardedCalls = useForwardedCalls(calls);
   // Both callbacks resolve through the registry rather than closing over this render's reading:
   // it can be retired before the subscription's setup, and watching it would revive it outside
   // the registry.
   const subscribe = useCallback(
     (onFeedChanged: () => void) =>
-      sessionQueueReadings.watch(bridge, clock, sessionId, forwardedCalls, onFeedChanged),
-    [bridge, clock, sessionId, forwardedCalls],
+      sessionQueueReadings.watch(bridge, clock, sessionId, calls, onFeedChanged),
+    [bridge, clock, sessionId, calls],
   );
   const readFeed = useCallback(
-    () => sessionQueueReadings.reading(bridge, clock, sessionId, forwardedCalls).snapshot(),
-    [bridge, clock, sessionId, forwardedCalls],
+    () => sessionQueueReadings.reading(bridge, clock, sessionId, calls).snapshot(),
+    [bridge, clock, sessionId, calls],
   );
   // Resolved at trigger time for the same reason, so the mount trigger fires once per pair
   // rather than once per render.
-  const readTrigger = useQueueReadTrigger(bridge, clock, sessionId, forwardedCalls);
+  const readTrigger = useQueueReadTrigger(bridge, clock, sessionId, calls);
   const feed = useSyncExternalStore(subscribe, readFeed, readFeed);
   // Wired after the subscription, and the order is load-bearing: the subscription opens the
   // reading and takes its first read, so an earlier wiring would ask an unopened reading for a
@@ -119,8 +117,7 @@ export function useQueueRepairRead(
 ): void {
   const { sessionId } = sessionStore;
   const clock = useBridgeClock();
-  const forwardedCalls = useForwardedCalls(calls);
-  const readTrigger = useQueueReadTrigger(bridge, clock, sessionId, forwardedCalls);
+  const readTrigger = useQueueReadTrigger(bridge, clock, sessionId, calls);
   useSessionReadTriggers(readTrigger, sessionStore);
 }
 
@@ -132,37 +129,17 @@ function useQueueReadTrigger(
   bridge: PlatformBridge,
   clock: Clock,
   sessionId: string,
-  forwardedCalls: QueueCalls,
+  calls: QueueCalls,
 ): ReadTriggerTarget {
   return useMemo<ReadTriggerTarget>(
     () => ({
       get triggeringEventKinds(): ReadonlySet<string> {
-        return sessionQueueReadings.reading(bridge, clock, sessionId, forwardedCalls)
-          .triggeringEventKinds;
+        return sessionQueueReadings.reading(bridge, clock, sessionId, calls).triggeringEventKinds;
       },
       requestRead: (reason: RefreshReason): void => {
-        sessionQueueReadings.reading(bridge, clock, sessionId, forwardedCalls).requestRead(reason);
+        sessionQueueReadings.reading(bridge, clock, sessionId, calls).requestRead(reason);
       },
     }),
-    [bridge, clock, sessionId, forwardedCalls],
-  );
-}
-
-/**
- * The calls a reading makes, forwarded to the latest committed `calls`. Stable for the life of
- * the view, so a new `calls` object each render neither re-subscribes nor is ignored.
- */
-function useForwardedCalls(calls: QueueCalls): QueueCalls {
-  const latest = useLatestRef(calls);
-  return useMemo<QueueCalls>(
-    () => ({
-      ...(calls.childHandle === undefined ? {} : { childHandle: calls.childHandle }),
-      list: (sessionId) => latest.current.list(sessionId),
-      tail: (sessionId, onFrame) => latest.current.tail(sessionId, onFrame),
-      cancel: (queueItemId) => latest.current.cancel(queueItemId),
-      retry: (request) => latest.current.retry(request),
-      reorder: (request) => latest.current.reorder(request),
-    }),
-    [latest, calls.childHandle],
+    [bridge, clock, sessionId, calls],
   );
 }

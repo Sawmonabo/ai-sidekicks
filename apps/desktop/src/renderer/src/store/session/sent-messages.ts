@@ -10,14 +10,23 @@
 // they were, and none is written anywhere.
 
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
+import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
 import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import type {
   AgentQueueItemCreateRequest,
   QueueItemSummary,
 } from "@ai-sidekicks/contracts/run/queue";
-import type { RefusalFolder } from "#renderer/lib/refusal/extensions.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import type { ExtendedRefusal, RefusalFolder } from "#renderer/lib/refusal/extensions.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+
+/** Where the person left the caret when a message went into the queue. */
+export interface DraftCaret {
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  readonly textLength: number;
+}
 
 /** A staged file or the local chip shown while it copies. */
 export interface SentFile {
@@ -90,14 +99,20 @@ export interface UnansweredSend {
 /** One session's sent messages and failed sends, published to the transcript that draws them. */
 export class SentMessages {
   readonly #changes = new Emitter<void>("sent messages");
-  #entries: readonly SentMessageEntry[] = [];
+  #transcript: SentTranscript = { entries: [], handBackFailures: new Map() };
   readonly #unanswered = new Map<string, UnansweredSend>();
   /** An outstanding draft save may outlive its view, but never a retry of this key. */
-  readonly #returning = new Map<string, { line: FailedSend }>();
+  readonly #returning = new Map<string, FailedSaveLine>();
+  readonly #handedBack = new Map<string, FailedSaveLine | undefined>();
+  readonly #presses = new Map<string, MessagePress>();
   #hasViewClosed = false;
+  #views = 0;
 
   /** The entries as they stand, one array between changes. */
-  public snapshot = (): readonly SentMessageEntry[] => this.#entries;
+  public snapshot = (): readonly SentMessageEntry[] => this.#transcript.entries;
+
+  /** One subscription keeps both the sent rows and their hand-back failures current. */
+  public transcript = (): SentTranscript => this.#transcript;
 
   /** Watch the entries. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
@@ -127,7 +142,7 @@ export class SentMessages {
   /** A late acknowledgment withdraws its failure and only that press's untouched hand-back. */
   public confirm(keys: ReadonlyMap<string, string>): void {
     for (const key of this.#returning.keys()) {
-      if (keys.has(key)) this.#returning.delete(key);
+      if (keys.has(key)) this.#retire(key);
     }
     for (const [key, send] of this.#unanswered) {
       if (keys.has(key)) {
@@ -136,21 +151,23 @@ export class SentMessages {
         send.onConfirmation?.();
       }
     }
-    const kept = this.#entries.filter((entry) => entry.kind !== "failed" || !keys.has(entry.key));
-    if (kept.length !== this.#entries.length) {
+    const kept = this.#transcript.entries.filter(
+      (entry) => entry.kind !== "failed" || !keys.has(entry.key),
+    );
+    if (kept.length !== this.#transcript.entries.length) {
       this.#publish(kept);
     }
   }
 
   /** A message left at the press: it is drawn under `message.key` from now on. */
   public press(message: Omit<SentMessage, "kind" | "queueItemId">): void {
-    this.#publish([...this.#entries, { kind: "sent", ...message }]);
+    this.#publish([...this.#transcript.entries, { kind: "sent", ...message }]);
   }
 
   /** Update files under the original key so a retry never appends another row. */
   public showFiles(key: string, files: readonly SentFile[], failedCopy?: FailedCopy): void {
     this.#publish(
-      this.#entries.map((entry) => {
+      this.#transcript.entries.map((entry) => {
         if (entry.kind !== "sent" || entry.key !== key) {
           return entry;
         }
@@ -162,16 +179,16 @@ export class SentMessages {
 
   /** Remove one failure whose cause the person fixed. */
   public dismiss(key: string): void {
-    this.#returning.delete(key);
-    this.#publish(this.#entries.filter((entry) => entry.kind !== "failed" || entry.key !== key));
+    this.#retire(key);
+    this.#publish(
+      this.#transcript.entries.filter((entry) => entry.kind !== "failed" || entry.key !== key),
+    );
   }
 
   /** A requested move can wait until a run ends, even after this row has scrolled away. */
   public waitForFolder(key: string, pendingFolder: string): void {
-    const returning = this.#returning.get(key);
-    if (returning) returning.line = { ...returning.line, pendingFolder };
     this.#publish(
-      this.#entries.map((entry) =>
+      this.#transcript.entries.map((entry) =>
         entry.kind === "failed" && entry.key === key ? { ...entry, pendingFolder } : entry,
       ),
     );
@@ -179,8 +196,9 @@ export class SentMessages {
 
   /** The service has the message pressed under `key`, as the queue item `queueItemId`. */
   public settle(key: string, queueItemId: string, requestKey?: string): void {
+    this.#identifyPress(requestKey ?? key, queueItemId);
     this.#publish(
-      this.#entries.map((entry) =>
+      this.#transcript.entries.map((entry) =>
         entry.kind === "sent" &&
         entry.key === key &&
         (requestKey === undefined || (entry.clientIdempotencyKey ?? entry.key) === requestKey)
@@ -202,7 +220,7 @@ export class SentMessages {
     editOf: string,
     clientIdempotencyKey?: string,
   ): () => void {
-    const restored = this.#entries.find((entry) => entry.key === key);
+    const restored = this.#transcript.entries.find((entry) => entry.key === key);
     const edited: SentMessage = {
       kind: "sent",
       key,
@@ -213,18 +231,18 @@ export class SentMessages {
     };
     this.#publish(
       restored === undefined
-        ? [...this.#entries, edited]
-        : this.#entries.map((entry) => (entry.key === key ? edited : entry)),
+        ? [...this.#transcript.entries, edited]
+        : this.#transcript.entries.map((entry) => (entry.key === key ? edited : entry)),
     );
     return () => {
-      const current = this.#entries.find((entry) => entry.key === key);
+      const current = this.#transcript.entries.find((entry) => entry.key === key);
       if (current?.kind !== "sent" || current.clientIdempotencyKey !== clientIdempotencyKey) {
         return;
       }
       this.#publish(
         restored === undefined
-          ? this.#entries.filter((entry) => entry.key !== key)
-          : this.#entries.map((entry) => (entry.key === key ? restored : entry)),
+          ? this.#transcript.entries.filter((entry) => entry.key !== key)
+          : this.#transcript.entries.map((entry) => (entry.key === key ? restored : entry)),
       );
     };
   }
@@ -232,8 +250,11 @@ export class SentMessages {
   /** The service has reported the messages under `keys`, by their item or their logged message. */
   public noteReported(keys: ReadonlyMap<string, string>): void {
     this.#publish(
-      this.#entries.map((entry) => {
+      this.#transcript.entries.map((entry) => {
         const queueItemId = keys.get(entry.key);
+        if (entry.kind === "sent" && queueItemId !== undefined) {
+          this.#identifyPress(entry.clientIdempotencyKey ?? entry.key, queueItemId);
+        }
         return entry.kind === "sent" && queueItemId !== undefined
           ? { ...entry, queueItemId, isReported: true }
           : entry;
@@ -243,7 +264,9 @@ export class SentMessages {
 
   /** Lets the sent messages under `keys` go: no row in the store's window reads them now. */
   public release(keys: ReadonlySet<string>): void {
-    this.#publish(this.#entries.filter((entry) => entry.kind === "failed" || !keys.has(entry.key)));
+    this.#publish(
+      this.#transcript.entries.filter((entry) => entry.kind === "failed" || !keys.has(entry.key)),
+    );
   }
 
   /**
@@ -251,58 +274,172 @@ export class SentMessages {
    * while the session's view is closed, its row leaves with no line.
    */
   public fail(failed: Omit<FailedSend, "kind">): void {
-    this.#returning.delete(failed.key);
+    this.#retire(failed.key);
     if (this.#hasViewClosed) {
-      this.#publish(this.#entries.filter((entry) => entry.key !== failed.key));
+      this.#publish(this.#transcript.entries.filter((entry) => entry.key !== failed.key));
       return;
     }
     const failure: FailedSend = { kind: "failed", ...failed };
     this.#publish(
-      this.#entries.some((entry) => entry.key === failed.key)
-        ? this.#entries.map((entry) => (entry.key === failed.key ? failure : entry))
-        : [...this.#entries, failure],
+      this.#transcript.entries.some((entry) => entry.key === failed.key)
+        ? this.#transcript.entries.map((entry) => (entry.key === failed.key ? failure : entry))
+        : [...this.#transcript.entries, failure],
     );
   }
 
   /**
-   * A refused save of the returned words belongs to this press's line even if its view closed.
-   * Dismissing or retrying the press retires that right before another row can take the key.
+   * A refusal of this draft save belongs on this press's line. Retiring the line hands any
+   * unsaved warning to the draft, without reviving an earlier send on reopen.
    */
-  public returnFailed(failed: Omit<FailedSend, "kind">): (saveFailure?: string) => void {
+  public returnFailed(failed: Omit<FailedSend, "kind">): FailedSaveLine {
     const { key } = failed;
     this.fail(failed);
-    const attempt: { line: FailedSend } = { line: { ...failed, kind: "failed" } };
-    this.#returning.set(key, attempt);
-    return (saveFailure) => {
-      if (this.#returning.get(key) !== attempt) return;
-      this.#returning.delete(key);
-      if (!saveFailure) return;
-      const relabeled = { ...attempt.line, label: `${failed.label} · ${saveFailure}` };
+    const line = new FailedSaveLine((saveFailure) => {
+      if (this.#returning.get(key) !== line) return;
+      const label = saveFailure ? `${failed.label} · ${saveFailure}` : failed.label;
       this.#publish(
-        this.#entries.some((entry) => entry.key === key)
-          ? this.#entries.map((entry) =>
-              entry.kind === "failed" && entry.key === key ? relabeled : entry,
-            )
-          : [...this.#entries, relabeled],
+        this.#transcript.entries.map((entry) =>
+          entry.kind === "failed" && entry.key === key ? { ...entry, label } : entry,
+        ),
       );
-    };
+    });
+    if (this.#hasViewClosed) line.retire();
+    else this.#returning.set(key, line);
+    return line;
+  }
+
+  /** Remember local details before dispatch, since the stream can beat its reply. */
+  public rememberPress(key: string, press: MessagePress): void {
+    this.#presses.delete(key);
+    if (press.caret === undefined && press.callFormByPick.size === 0) return;
+    this.#presses.set(key, press);
+    this.#trimPresses();
+  }
+
+  /** A definitive refusal never reaches the queue. Its editor has already reclaimed the picks. */
+  public forgetPress(key: string): void {
+    this.#presses.delete(key);
+  }
+
+  /** Every retry carries the previous item's id as its key, even if its stream beats the reply. */
+  public observeItem(item: QueueItemSummary): void {
+    const prior = this.#pressFor(item);
+    if (!prior) return;
+    const [key, press] = prior;
+    if (item.state === "canceled") {
+      this.#presses.delete(key);
+      return;
+    }
+    const waiting = item.state === "queued" || item.state === "notDelivered";
+    if (press.queueItemId === item.id && press.waiting === waiting) return;
+    this.#presses.delete(key);
+    this.#presses.set(key, { ...press, queueItemId: item.id, waiting });
+    this.#trimPresses();
+  }
+
+  /** Editing leaves the queued copy intact until a replacement is accepted. */
+  public pressFor(item: QueueItemSummary): MessagePress | undefined {
+    return this.#pressFor(item)?.[1];
+  }
+
+  /** The first hand-back consumes the local edit, including a retry keyed by the prior item. */
+  public takePress(item: QueueItemSummary): MessagePress | undefined {
+    const prior = this.#pressFor(item);
+    if (!prior) return undefined;
+    this.#presses.delete(prior[0]);
+    return prior[1];
+  }
+
+  /** Admit one draft return across views. Keep the terminal page the live queue can replay. */
+  public beginHandBack(id: string): FailedSaveLine | undefined {
+    if (this.#handedBack.has(id)) return undefined;
+    const line = new FailedSaveLine((failure) => {
+      if (this.#handedBack.get(id) !== line) return;
+      const failures = new Map(this.#transcript.handBackFailures);
+      if (failure) failures.set(id, failure);
+      else failures.delete(id);
+      this.#publish(this.#transcript.entries, failures);
+    });
+    if (this.#hasViewClosed) line.retire();
+    this.#handedBack.set(id, line);
+    if (this.#handedBack.size > TRANSCRIPT_READ_LIMIT_MAX) {
+      const oldest = this.#handedBack.keys().next().value;
+      if (oldest !== undefined) {
+        this.#handedBack.get(oldest)?.retire();
+        this.#handedBack.delete(oldest);
+        if (this.#transcript.handBackFailures.has(oldest)) {
+          const failures = new Map(this.#transcript.handBackFailures);
+          failures.delete(oldest);
+          this.#publish(this.#transcript.entries, failures);
+        }
+      }
+    }
+    return line;
+  }
+
+  /** The lead or child can be shown by more than one surface. */
+  public get hasOpenView(): boolean {
+    return this.#views > 0;
   }
 
   /** A view of the session opened: a send that fails from now on leaves its line. */
   public openView(): void {
+    this.#views += 1;
     this.#hasViewClosed = false;
   }
 
   /** The session's last view closed: every failed send's line goes, so a reopen shows none. */
   public closeView(): void {
+    this.#views -= 1;
+    if (this.#views > 0) return;
     this.#hasViewClosed = true;
-    if (this.#entries.some((entry) => entry.kind === "failed")) {
-      this.#publish(this.#entries.filter((entry) => entry.kind === "sent"));
+    for (const id of this.#returning.keys()) this.#retire(id);
+    // A reopened queue may replay the item. Keep its identity but retire the old view's reply.
+    for (const [id, line] of this.#handedBack) {
+      line?.retire();
+      this.#handedBack.set(id, undefined);
+    }
+    if (
+      this.#transcript.handBackFailures.size > 0 ||
+      this.#transcript.entries.some((entry) => entry.kind === "failed")
+    ) {
+      this.#publish(
+        this.#transcript.entries.filter((entry) => entry.kind === "sent"),
+        new Map(),
+      );
     }
   }
 
-  #publish(entries: readonly SentMessageEntry[]): void {
-    this.#entries = entries;
+  #retire(key: string): void {
+    this.#returning.get(key)?.retire();
+    this.#returning.delete(key);
+  }
+
+  #pressFor(item: QueueItemSummary): [string, MessagePress] | undefined {
+    for (const [key, press] of this.#presses) {
+      if (press.queueItemId === item.id || (press.queueItemId ?? key) === item.clientIdempotencyKey)
+        return [key, press];
+    }
+    return undefined;
+  }
+
+  // Keep editing details for the live queue plus one page of recently settled work.
+  #trimPresses(): void {
+    if (this.#presses.size <= TRANSCRIPT_READ_LIMIT_MAX) return;
+    const settled = [...this.#presses].filter(([, press]) => !press.waiting);
+    for (const [key] of settled.slice(0, -TRANSCRIPT_READ_LIMIT_MAX)) this.#presses.delete(key);
+  }
+
+  #identifyPress(key: string, queueItemId: string): void {
+    const press = this.#presses.get(key);
+    if (press && press.queueItemId === undefined) this.#presses.set(key, { ...press, queueItemId });
+  }
+
+  #publish(
+    entries: readonly SentMessageEntry[],
+    handBackFailures = this.#transcript.handBackFailures,
+  ): void {
+    this.#transcript = { entries, handBackFailures };
     this.#changes.emit();
   }
 }
@@ -338,4 +475,38 @@ export function reportedMessages(
     }
   }
   return byKey;
+}
+
+/** The queue restores durable contents. Only the originating draft knows these editing details. */
+interface MessagePress {
+  readonly caret: DraftCaret | undefined;
+  readonly callFormByPick: ReadonlyMap<string, string>;
+  readonly queueItemId?: string;
+  readonly waiting?: boolean;
+}
+
+/** A draft failure follows this exact returned press only while its line still exists. */
+class FailedSaveLine {
+  readonly #lifetime = new AbortController();
+  readonly #label: (failure: string | undefined) => void;
+  public readonly failedSend = true;
+  public readonly signal: AbortSignal = this.#lifetime.signal;
+
+  public publish = (refusal: ExtendedRefusal | undefined): void => {
+    if (!this.signal.aborted) this.#label(refusal && refusedActWords("save draft", refusal));
+  };
+
+  public constructor(label: (failure: string | undefined) => void) {
+    this.#label = label;
+  }
+
+  public retire(): void {
+    this.#lifetime.abort();
+  }
+}
+
+interface SentTranscript {
+  readonly entries: readonly SentMessageEntry[];
+  /** A provider's hand-back already has a log row. Its failed save belongs on that row. */
+  readonly handBackFailures: ReadonlyMap<string, string>;
 }

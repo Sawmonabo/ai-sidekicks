@@ -4,7 +4,10 @@
 // an agent's switch to another binding. The store keeps all three among its standing events,
 // whatever rows its window holds. Each payload is read as its event type's contract states it.
 
-import { AGENT_PROVIDER_BINDING_CHANGED_EVENT } from "@ai-sidekicks/contracts/agent/provider-binding";
+import {
+  AGENT_PROVIDER_BINDING_CHANGED_EVENT,
+  type AgentProviderBindingChangedPayload,
+} from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { AgentProviderBinding } from "@ai-sidekicks/contracts/agent/definition";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
@@ -32,7 +35,7 @@ export function readAgentDriverNames(
     }
     const switched = bindingSwitchIn(entry);
     if (switched !== undefined) {
-      switchedProviderByAgentId.set(switched.agentId, switched.providerName);
+      switchedProviderByAgentId.set(switched.agentId, switched.to.providerName);
     }
   }
   return new Map([...broughtInProviderByAgentId, ...switchedProviderByAgentId]);
@@ -62,6 +65,39 @@ export function readLeadProviderId(
     : readAgentDriverNames(standingEvents).get(leadAgentId);
 }
 
+/** An older refusal predates the standing switch. Only a contiguous switch or creation can
+ * identify its provider then. A missing stretch of history could contain another switch. */
+export function leadProviderAt(
+  standing: readonly ProjectedSessionEvent[],
+  events: readonly ProjectedSessionEvent[],
+  index: number,
+): ProviderId | undefined {
+  const lead = readLeadAgentId(standing);
+  const event = events[index];
+  if (!event || lead === undefined) return undefined;
+  const latest = standing.findLast((entry) => bindingSwitchIn(entry)?.agentId === lead);
+  if (!latest || latest.sequence <= event.sequence) return readLeadProviderId(standing);
+  for (const direction of [-1, 1]) {
+    for (let step = direction; ; step += direction) {
+      const entry = events[index + step];
+      if (
+        !entry ||
+        entry.sessionId !== event.sessionId ||
+        entry.sequence !== event.sequence + step
+      ) {
+        break;
+      }
+      const switched = bindingSwitchIn(entry);
+      if (switched?.agentId === lead) {
+        return direction < 0 ? switched.to.providerName : switched.from.providerName;
+      }
+      const joined = agentBroughtInBy(entry);
+      if (direction < 0 && joined?.agentId === lead) return joined.binding.providerName;
+    }
+  }
+  return undefined;
+}
+
 /** An agent a row brings in: its id and the binding it comes in with. */
 interface BroughtInAgent {
   readonly agentId: string;
@@ -85,9 +121,7 @@ function agentBroughtInBy(entry: ProjectedSessionEvent): BroughtInAgent | undefi
 /** The agent this row switched in its own session and the provider it moved to, or `undefined`. */
 function bindingSwitchIn(
   entry: ProjectedSessionEvent,
-): { readonly agentId: string; readonly providerName: ProviderId } | undefined {
+): AgentProviderBindingChangedPayload | undefined {
   const switched = payloadOf(entry, AGENT_PROVIDER_BINDING_CHANGED_EVENT);
-  return switched !== undefined && switched.sessionId === entry.sessionId
-    ? { agentId: switched.agentId, providerName: switched.to.providerName }
-    : undefined;
+  return switched !== undefined && switched.sessionId === entry.sessionId ? switched : undefined;
 }

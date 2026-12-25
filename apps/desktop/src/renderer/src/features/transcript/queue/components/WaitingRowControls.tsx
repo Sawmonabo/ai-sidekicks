@@ -16,7 +16,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
-import { refusalWords } from "#renderer/lib/code-words.js";
+import { refusedActCause } from "#renderer/lib/code-words.js";
 import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered-words.js";
 import { commandFailedLine } from "#renderer/registries/commands/refusal.js";
 import { GLYPH_SIZE_ROW, type GlyphName } from "#renderer/styles/glyphs.js";
@@ -44,9 +44,8 @@ export interface WaitingRowControlsProps {
 }
 
 /**
- * The lines under a waiting row's words: `Queued` alone while the service is out of reach, since
- * nothing can be sent until it answers; else `Not delivered · Retry · Edit` once its delivery
- * failed, with its reason on one line under it where it has one, and a refused act's line.
+ * A waiting row reads `Queued` offline. A known failure keeps its reason until resolved, even
+ * when the connection is lost.
  */
 export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Element | null {
   const { item, sent } = props.waitingRow;
@@ -77,6 +76,7 @@ export function WaitingRowGrip(props: WaitingRowControlsProps): React.JSX.Elemen
   useAnnounceWhenChanged(movedHere?.sentence, "polite", { attempt: movedHere });
   if (
     waitingRow.item?.state !== WAITING_STATE ||
+    waitingRows.isServiceUnreachable ||
     isHandOffSeed(waitingRow.item) ||
     waitingRows.editingRowKey === rowKey
   ) {
@@ -109,6 +109,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
   const { queue, composerRequests, runAct } = waitingRows;
   if (
     item?.state !== WAITING_STATE ||
+    waitingRows.isServiceUnreachable ||
     isHandOffSeed(item) ||
     waitingRows.editingRowKey === rowKey
   ) {
@@ -130,6 +131,8 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
                   rowKey,
                   queueItemId,
                   original: item,
+                  callFormByPick:
+                    waitingRows.sessionStore.sentMessages.pressFor(item)?.callFormByPick,
                   content: item.content,
                   attachments: item.attachments ?? [],
                 });
@@ -170,7 +173,8 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
   const { item } = props.waitingRow;
   const { queue, composerRequests, refusal, runAct } = props.waitingRows;
   const failed = props.waitingRow.sent?.failedCopy;
-  if (failed === undefined && props.waitingRows.isServiceUnreachable) {
+  const offline = props.waitingRows.isServiceUnreachable;
+  if (offline && failed === undefined && item?.state !== RETRYABLE_STATE) {
     return <p className="meridian-waiting-row__notice">Queued</p>;
   }
   const refusalLine =
@@ -205,9 +209,12 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
     (queued?.kind !== "message"
       ? undefined
       : () => {
+          const sent = props.waitingRows.sessionStore.sentMessages;
+          const handBack = handBackOf(queued, sent.pressFor(queued));
           runAct(rowKey, "Edit", "queue-cancel", () =>
             queue.cancelItem(queued.id, async () => {
-              await composerRequests.returnToDraft(handBackOf(queued));
+              sent.takePress(queued);
+              await composerRequests.returnToDraft(handBack);
             }),
           );
         });
@@ -215,14 +222,14 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
     <>
       <p className="meridian-waiting-row__notice">
         <span className="meridian-waiting-row__not-delivered">{NOT_DELIVERED_WORDS}</span> ·{" "}
-        <TryAgainButton word="Retry" disabled={isPending} onPress={retry} />
+        <TryAgainButton word="Retry" disabled={isPending || offline} onPress={retry} />
         {edit === undefined ? null : (
           <>
             {" · "}
             <button
               type="button"
               className="meridian-clickable-word"
-              disabled={isPending}
+              disabled={isPending || (offline && failed === undefined)}
               onClick={edit}
             >
               Edit
@@ -262,11 +269,7 @@ function WaitingRowAction(props: {
   );
 }
 
-// `Couldn't <act>`, then the refusal code's words where the code has any; never the service's own
-// sentence, which can name an id.
+// Show only the provider's own words or a known cause after the action.
 function refusedActLine(refused: WaitingRowRefusal): string {
-  return commandFailedLine(
-    { title: refused.act },
-    refusalWords(refused.refusal.code, refused.refusal.reason),
-  );
+  return commandFailedLine({ title: refused.act }, refusedActCause(refused.refusal));
 }
