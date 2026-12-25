@@ -15,6 +15,7 @@ import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { approvalCommandRows, type ApprovalCommandInput } from "../contributions/commands.js";
 import { isAcceptedAnswer, pendingRecord } from "../record.test-support.js";
 import { ApprovalCard } from "./ApprovalCard.js";
+import { approvalAnswersFor } from "../answers.js";
 import { renderCard } from "./ApprovalCard.test-support.js";
 
 /** The faces of the action row, by their words, in the order they stand. */
@@ -95,9 +96,11 @@ describe("Decline's why not line", () => {
   it("closes the line when the card moves on to the next ask, so its words never ride that one", () => {
     // The negative control is the second-press case above: on the same ask the line is kept.
     const requests: ApprovalResolveRequest[] = [];
+    const answers = approvalAnswersFor(undefined);
     const cardFor = (id: string): React.ReactElement =>
       createElement(ApprovalCard, {
         record: pendingRecord({ id }),
+        decline: answers.declineFor(id),
         isResolving: false,
         refusal: undefined,
         onResolve: (request: ApprovalResolveRequest) => requests.push(request),

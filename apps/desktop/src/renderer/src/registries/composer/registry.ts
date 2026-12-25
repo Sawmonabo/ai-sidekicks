@@ -68,6 +68,7 @@ export interface ComposerRenderers {
   /** Share approvals and questions across the session once its store opens. */
   readonly approvals: (props: {
     readonly bridge: PlatformBridge;
+    readonly frameStore: WindowStore;
     readonly sessionStore: SessionStore | undefined;
     readonly children: React.ReactNode;
   }) => React.JSX.Element;

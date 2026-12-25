@@ -3,22 +3,28 @@
 // the console already holds; whether the daemon accepts the decision reaches the card as a
 // typed refusal.
 
-import type {
-  ApprovalDecision,
-  ApprovalProjectionRow,
-  ApprovalResolveRequest,
-  RememberedScope,
+import {
+  APPROVAL_ALREADY_RESOLVED_CODE,
+  APPROVAL_NOT_FOUND_CODE,
+  APPROVAL_REQUEST_CANCELED_CODE,
+  APPROVAL_RULE_NOT_KEPT_CODE,
+  type ApprovalDecision,
+  type ApprovalProjectionRow,
+  type ApprovalResolveRequest,
+  type RememberedScope,
 } from "@ai-sidekicks/contracts/approval";
 
-import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
-import { type Refusal } from "#renderer/lib/refusal/contract.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 
-const SETTLED_ANSWERS: ReadonlySet<string> = new Set<RefusalCode>([
-  "agent.intervention.idempotencyConflict",
-  "agent.run.notFound",
-  "session.notFound",
-  "approval.alreadyResolved",
-]);
+/** A missing, canceled or previously answered ask is closed. A failed rule still took the answer. */
+export function isSettledAnswer({ code }: Refusal): boolean {
+  return (
+    code === APPROVAL_ALREADY_RESOLVED_CODE ||
+    code === APPROVAL_NOT_FOUND_CODE ||
+    code === APPROVAL_REQUEST_CANCELED_CODE ||
+    code === APPROVAL_RULE_NOT_KEPT_CODE
+  );
+}
 
 /** A settled answer withdraws the controls even before the next projection arrives. */
 export function isApprovalAnswerable(
@@ -28,7 +34,7 @@ export function isApprovalAnswerable(
   if (record.state !== "pending") {
     return false;
   }
-  return refusal === undefined || !SETTLED_ANSWERS.has(refusal.code);
+  return refusal === undefined || !isSettledAnswer(refusal);
 }
 
 /**

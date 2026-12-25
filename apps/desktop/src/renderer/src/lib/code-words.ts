@@ -12,6 +12,10 @@ import {
   AGENT_DEFINITION_RESOLUTION_REFUSED_CODE,
   type AgentDefinitionResolutionRefusedDetails,
 } from "@ai-sidekicks/contracts/agent/definition";
+import {
+  APPROVAL_RULE_NOT_KEPT_CODE,
+  type ApprovalRuleSaveFailure,
+} from "@ai-sidekicks/contracts/approval";
 import { refuse, type Refusal } from "./refusal/contract.js";
 import {
   CONNECTION_UNAVAILABLE_CODE,
@@ -19,6 +23,10 @@ import {
 } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
+import {
+  AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
+  type AgentQueueItemChangeRefusedReason,
+} from "@ai-sidekicks/contracts/run/queue";
 import {
   WORKFLOW_RUN_NOT_CANCELABLE_CODE,
   WORKFLOW_RUN_RESUME_NOT_PARKED_CODE,
@@ -41,6 +49,7 @@ import {
 } from "@ai-sidekicks/contracts/workflow/run/failures";
 
 import { readFrozenRecord } from "./frozen-record.js";
+import { NOT_DELIVERED_WORDS } from "./not-delivered-words.js";
 
 /** Each code root whose screen word differs from its wire spelling, cased as a line starts it. */
 const ROOT_WORDS: Readonly<Record<string, string>> = {
@@ -76,6 +85,7 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [CONNECTION_UNAVAILABLE_CODE]: "Connection lost",
   [PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE]: "Login expired",
   [PROJECT_CLONE_REFUSED_CODE]: "Repository clone refused",
+  "file.unavailable": "File unavailable",
   "mcp.registry.noNetwork": "No network",
   "provider.capability.unsupported": "Provider capability unsupported",
   "working-folder-missing": FOLDER_GONE,
@@ -97,12 +107,35 @@ const RESOLUTION_CAUSES: Readonly<
   providerUnsupported: "Provider unavailable",
 };
 
+// The provider took the answer in all four cases. Only the rule's fate differs.
+const RULE_FAILURES: Readonly<
+  Record<ApprovalRuleSaveFailure, { readonly act: string; readonly cause: string }>
+> = {
+  providerSaveFailed: { act: "confirm rule", cause: "Answer sent" },
+  recordingFailed: { act: "save rule", cause: "Answer sent" },
+  rollbackFailed: { act: "undo rule", cause: "Rule may still apply" },
+  updateFailed: { act: "update active rules", cause: "Rule saved" },
+};
+
+/** Name the step that failed after an approval answer reached the provider. */
+export function ruleFailureAct(reason: string | undefined): string {
+  const failure = reason === undefined ? undefined : readFrozenRecord(RULE_FAILURES, reason);
+  return failure?.act ?? "save rule";
+}
+
 /**
  * A cause with a plain label, for a short action failure that omits unfamiliar causes.
  */
 export function knownRefusalCause(code: string, reason?: string): string | undefined {
+  if (
+    code === AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE &&
+    reason === ("notDelivered" satisfies AgentQueueItemChangeRefusedReason)
+  )
+    return NOT_DELIVERED_WORDS;
   if (code === AGENT_DEFINITION_RESOLUTION_REFUSED_CODE && reason !== undefined)
     return readFrozenRecord(RESOLUTION_CAUSES, reason);
+  if (code === APPROVAL_RULE_NOT_KEPT_CODE && reason !== undefined)
+    return readFrozenRecord(RULE_FAILURES, reason)?.cause;
   return code === CONNECTION_UNAVAILABLE_CODE
     ? refusalCause(code, reason, "")
     : readFrozenRecord(CODE_LABELS, code);

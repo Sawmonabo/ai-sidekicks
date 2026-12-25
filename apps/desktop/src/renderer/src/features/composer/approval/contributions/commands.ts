@@ -27,6 +27,9 @@ export interface ApprovalCommandRow {
 
 /** What the rows act on, read at invoke time rather than captured. */
 export interface ApprovalCommandInput {
+  /** A scratch composer is mounted on a different route from the session it answers. */
+  readonly sessionId?: string | undefined;
+  readonly holdFailure?: (id: string, dismiss: () => void) => () => void;
   /** The records waiting on a decision, exactly as the pending list renders them. */
   readonly pending: readonly ApprovalProjectionRow[];
   /** Records with a resolve in flight. Their controls are disabled, so no row. */
@@ -36,7 +39,13 @@ export interface ApprovalCommandInput {
    * settled refusal takes the card's buttons off, so its rows go with them.
    */
   readonly resolveRefusalByApprovalId: ReadonlyMap<string, Refusal>;
-  readonly resolve: (request: ApprovalResolveRequest) => void;
+  readonly resolve: (request: ApprovalResolveRequest) => Promise<void> | void;
+  readonly declineReason?: (id: string) => string | undefined;
+}
+
+/** A stable id for one answer on one ask. */
+export function approvalCommandId(id: string, kind: ApprovalCommandRow["kind"]): string {
+  return `approvals.${kind}.${id}`;
 }
 
 /**
@@ -58,14 +67,24 @@ export function approvalCommandRows(input: ApprovalCommandInput): readonly Appro
  * Performs one contributed act. A record the read does not return as pending is not answered,
  * so a press that lands before the row leaves the palette does nothing.
  */
-export function performApprovalCommand(row: ApprovalCommandRow, input: ApprovalCommandInput): void {
+export function performApprovalCommand(
+  row: ApprovalCommandRow,
+  input: ApprovalCommandInput,
+): Promise<void> | void {
   const recordId = row.record.id;
   const live = input.pending.find((candidate) => candidate.id === recordId);
   // Re-read at invoke time: a settled refusal can land between contribution and the key press.
   if (live === undefined || !offersAnAnswer(live, input)) {
     return;
   }
-  input.resolve(approvalAnswer(live, row.kind === "approve" ? "approved" : "rejected", undefined));
+  return input.resolve(
+    approvalAnswer(
+      live,
+      row.kind === "approve" ? "approved" : "rejected",
+      undefined,
+      input.declineReason?.(live.id),
+    ),
+  );
 }
 
 function answerRow(

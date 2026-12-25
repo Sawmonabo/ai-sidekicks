@@ -163,13 +163,14 @@ export function useAppCommands(input: AppCommandsInput): void {
         return undefined;
       }
       const active = windowStore.lastOpenedSessionId;
-      return ({ id, when }, folder) => {
+      return ({ id, when, feedback }, folder) => {
         const sessionId =
-          when === WHEN_SESSION_ACTIVE
+          feedback?.sessionId ??
+          (when === WHEN_SESSION_ACTIVE
             ? active
             : when === "canInitializeGit"
               ? folder?.sessionId
-              : undefined;
+              : undefined);
         const key = `command:${id}`;
         // A second press can be a successful no-op while the command still owns its first call.
         // Only that call can clear a standing failure.
@@ -181,7 +182,28 @@ export function useAppCommands(input: AppCommandsInput): void {
           if (!windowStore.toasts.acceptsResult(sessionId, actions)) return;
           if (refusal) {
             actions.supersede(windowStore, key);
-            windowStore.showFailure(refusal.detail, sessionId, key);
+            const dismiss = windowStore.showFailure(refusal.detail, sessionId, key);
+            if (dismiss && feedback?.holdFailure) {
+              const stack = windowStore.toasts.readable;
+              const notice = stack
+                .getState()
+                .find(
+                  (item) =>
+                    "owner" in item &&
+                    item.owner === windowStore &&
+                    item.key === key &&
+                    item.sessionId === sessionId,
+                );
+              if (notice) {
+                const release = feedback.holdFailure(dismiss);
+                if (!stack.getState().includes(notice)) return release();
+                const stop = stack.subscribe((items) => {
+                  if (items.includes(notice)) return;
+                  stop();
+                  release();
+                });
+              }
+            }
           } else if (attempt?.isCurrent) {
             attempt.release();
             windowStore.toasts.resolve(windowStore, sessionId, key);

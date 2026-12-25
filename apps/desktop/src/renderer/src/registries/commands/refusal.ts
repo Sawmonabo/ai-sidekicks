@@ -75,7 +75,7 @@ export function captureCommandResult(): (
 }
 
 type CommandSink = (
-  command: Pick<CommandDefinition, "id" | "when">,
+  command: Pick<CommandDefinition, "id" | "when" | "feedback">,
   folder?: CommandFolder,
 ) => (refusal: Refusal | undefined) => void;
 type CaptureCommandSink = () => CommandSink | undefined;

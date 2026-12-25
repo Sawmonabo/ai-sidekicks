@@ -3,15 +3,15 @@
 // Which rows exist and what each sends are `contributions/commands.ts`'s; this
 // hook registers them and keeps what they read current.
 
-import { useMemo } from "react";
+import { useState } from "react";
 
 import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegisterCommands.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
-import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { APPROVAL_COMMAND_GROUP } from "#renderer/lib/approval-vocabulary.js";
 import {
   APPROVAL_COMMAND_OWNER,
+  approvalCommandId,
   approvalCommandRows,
   performApprovalCommand,
   type ApprovalCommandInput,
@@ -25,33 +25,43 @@ export function useApprovalCommands(input: ApprovalCommandInput): void {
   // would otherwise leave the on-screen row invoking what that pass saw.
   const inputRef = useLatestRef(input);
 
-  const signature = rows.map((row) => `${row.kind} ${row.record.id} ${row.title}`).join("|");
-  // Built from this render's rows, not through the ref, which is refreshed only after this memo
-  // runs. Keyed on the signature because keying on the array identity would re-register on
-  // every event.
-  const commands = useMemo(
-    () => rows.map((row) => buildApprovalCommand(row, inputRef)),
-    [signature, inputRef],
-  );
+  // A palette already open keeps the exact command it offered. Withdrawing one request must
+  // leave the other commands intact. A discarded render must not change their identity either.
+  const [commands, setCommands] = useState<readonly CommandDefinition[]>([]);
+  const kept = new Map(commands.map((command) => [command.id, command]));
+  const next = rows.map((row) => {
+    const id = approvalCommandId(row.record.id, row.kind);
+    const current = kept.get(id);
+    return current?.title === row.title && current.feedback?.sessionId === input.sessionId
+      ? current
+      : buildApprovalCommand(id, row, inputRef, input.sessionId, input.holdFailure);
+  });
+  if (next.length !== commands.length || next.some((command, i) => command !== commands[i])) {
+    setCommands(next);
+  }
 
   useRegisterCommands(APPROVAL_COMMAND_OWNER, commands);
 }
 
 /** One command, reading everything that moves through the ref at invoke time. */
 function buildApprovalCommand(
+  id: string,
   row: ApprovalCommandRow,
   inputRef: React.RefObject<ApprovalCommandInput>,
+  sessionId: string | undefined,
+  holdFailure: ApprovalCommandInput["holdFailure"],
 ): CommandDefinition {
   const recordId = row.record.id;
   return {
-    id: `approvals.${row.kind}.${recordId}`,
+    id,
     title: row.title,
     name: row.name,
     group: APPROVAL_COMMAND_GROUP,
-    when: WHEN_SESSION_ACTIVE,
-    keywords: [row.record.category, row.record.requestedBy, "approval"],
-    run: () => {
-      performApprovalCommand(row, inputRef.current);
+    feedback: {
+      sessionId,
+      ...(holdFailure && { holdFailure: (dismiss: () => void) => holdFailure(recordId, dismiss) }),
     },
+    keywords: [row.record.category, row.record.requestedBy, "approval"],
+    run: () => performApprovalCommand(row, inputRef.current),
   };
 }

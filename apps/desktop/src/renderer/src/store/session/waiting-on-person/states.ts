@@ -40,16 +40,24 @@ const INTERVENTION_CLOSED_BY: readonly SessionEventType[] = INTERVENTION_STATES.
   (state) => state !== "requested",
 ).map((state) => `agent.intervention.${state}` as const);
 
+const APPROVAL = {
+  openedBy: "approval.requested",
+  closedBy: ["approval.approved", "approval.rejected", "approval.canceled"],
+  correlationMember: "approvalRequestId",
+} as const satisfies RequestLifecycle;
+
+/** A list of current requests changes on either edge of the approval lifecycle. */
+export const APPROVAL_EVENT_KINDS: readonly SessionEventType[] = [
+  APPROVAL.openedBy,
+  ...APPROVAL.closedBy,
+];
+
 /**
  * The approval and intervention lifecycles. A provider's permission ask opens an approval, so it
  * has none of its own.
  */
 export const REQUEST_LIFECYCLES: readonly RequestLifecycle[] = [
-  {
-    openedBy: "approval.requested",
-    closedBy: ["approval.approved", "approval.rejected", "approval.canceled"],
-    correlationMember: "approvalRequestId",
-  },
+  APPROVAL,
   {
     openedBy: INTERVENTION_OPENED_BY,
     closedBy: INTERVENTION_CLOSED_BY,
@@ -76,7 +84,12 @@ export function identifiedRequestKeyOf(
   lifecycle: RequestLifecycle,
 ): string | undefined {
   const requestId = correlationIdOf(event, lifecycle.correlationMember);
-  return requestId === undefined ? undefined : structuralKey([lifecycle.openedBy, requestId]);
+  return requestId === undefined ? undefined : requestKey(lifecycle, requestId);
+}
+
+/** A pending approval list and its lifecycle events address the same request. */
+export function approvalRequestKey(id: string): string {
+  return requestKey(APPROVAL, id);
 }
 
 /**
@@ -87,6 +100,10 @@ export function lifecycleFor(kind: string): RequestLifecycle | undefined {
   return REQUEST_LIFECYCLES.find(
     (lifecycle) => lifecycle.openedBy === kind || lifecycle.closedBy.includes(kind),
   );
+}
+
+function requestKey(lifecycle: RequestLifecycle, requestId: string): string {
+  return structuralKey([lifecycle.openedBy, requestId]);
 }
 
 // A non-string id is `undefined`, not coerced, so two different asks cannot both key on

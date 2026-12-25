@@ -14,6 +14,7 @@ import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTri
 import { PushDrivenRead, type PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
 import {
   ApprovalProvider,
   PendingApprovals,
@@ -43,6 +44,7 @@ export function useHasWaitingQuestion(): boolean {
 /** Share a durable reading between transcript and composer, including cards older than the window. */
 export function QuestionProvider(props: {
   readonly bridge: PlatformBridge;
+  readonly frameStore: WindowStore;
   readonly sessionStore: SessionStore | undefined;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
@@ -83,7 +85,12 @@ export function QuestionProvider(props: {
     },
   );
   return (
-    <ApprovalProvider bridge={bridge} sessionStore={sessionStore} sessionId={sessionId}>
+    <ApprovalProvider
+      bridge={bridge}
+      frameStore={props.frameStore}
+      sessionStore={sessionStore}
+      sessionId={sessionId}
+    >
       <Questions
         value={
           read === undefined
@@ -109,7 +116,11 @@ export function QuestionProvider(props: {
 }
 
 /** Open session cards stay above the message box while a workflow or a sidekick waits. */
-export function SessionPrompts(): React.JSX.Element {
+export function SessionPrompts(
+  props: {
+    readonly mayFocusApproval?: () => boolean;
+  } = {},
+): React.JSX.Element {
   const reading = useContext(Questions);
   const hasApprovals = useHasPendingApprovals();
   const WorkflowSession = workflowSession.renderer();
@@ -121,7 +132,7 @@ export function SessionPrompts(): React.JSX.Element {
   const receipt = state?.kind === "loaded" ? state.value.receipt : undefined;
   return (
     <>
-      <PendingApprovals />
+      <PendingApprovals mayFocus={props.mayFocusApproval} />
       {state?.kind === "failed" ? (
         <InlineRefusal
           code={state.refusal.code}

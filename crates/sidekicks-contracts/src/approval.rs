@@ -15,6 +15,7 @@ use strum::{IntoStaticStr, VariantArray};
 
 use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::internal::branded::branded_uuid_id;
+use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::methods;
 use crate::provider::tool_call::ToolCallId;
 use crate::session::id::SessionId;
@@ -33,6 +34,14 @@ pub mod holder;
 ts_constants! {
     /// Every approval category, for the category each agent tool carries.
     APPROVAL_CATEGORIES = ApprovalCategory::VARIANTS;
+    /// The ask no longer exists.
+    APPROVAL_NOT_FOUND_CODE = RefusalCode::ApprovalNotFound;
+    /// Another answer has already settled this ask.
+    APPROVAL_ALREADY_RESOLVED_CODE = RefusalCode::ApprovalAlreadyResolved;
+    /// The ask was canceled before this answer reached it.
+    APPROVAL_REQUEST_CANCELED_CODE = RefusalCode::ApprovalRequestCanceled;
+    /// On an answer, the provider took the decision but could not keep its rule.
+    APPROVAL_RULE_NOT_KEPT_CODE = RefusalCode::ApprovalRuleNotKept;
 }
 
 /// An ask's target scope, free text such as a command or a path.
@@ -209,6 +218,20 @@ pub enum ApprovalResolutionInvalidReason {
     EditNotOffered,
     /// A correction and a rule together.
     EditWithRule,
+}
+
+/// Why a rule requested with an accepted answer could not be fully applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalRuleSaveFailure {
+    /// The provider did not confirm the rule was kept.
+    ProviderSaveFailed,
+    /// The local record failed and no new grant remains to be undone.
+    RecordingFailed,
+    /// The local record failed and a provider may still apply the rule.
+    RollbackFailed,
+    /// The new rule was recorded but a replacement or live update failed.
+    UpdateFailed,
 }
 
 /// Why `approval.requestCanceled` refused a create: the run ended or the session closed.
@@ -833,6 +856,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RememberedScopeKind>(),
         Definition::read::<RememberedRuleSense>(),
         Definition::read::<ApprovalResolutionInvalidReason>(),
+        Definition::read::<ApprovalRuleSaveFailure>(),
         Definition::read::<ApprovalLateCreateReason>(),
         Definition::read::<InvalidationTrigger>(),
         Definition::read::<RememberedScope>(),

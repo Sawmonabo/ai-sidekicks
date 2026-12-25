@@ -158,6 +158,13 @@ function ComposerBody({
   readonly leadRunControls: LeadRunControls;
 }): React.JSX.Element {
   const draftScrollerRef = useRef<HTMLDivElement | null>(null);
+  const composing = useRef<EventTarget | null>(null);
+  const mayFocusApproval = useCallback(() => {
+    const region = regionRef.current;
+    if (!region) return false;
+    const field = draftLineIn(region);
+    return !!field && field === region.ownerDocument.activeElement && composing.current !== field;
+  }, [regionRef]);
   useCarryComposerChromeHeight(regionRef, draftScrollerRef);
   // One holder per addressed composer, never shared across sessions (the enumeration is not
   // cached). It survives a bridge swap under the same session: the holder's key compares the
@@ -229,13 +236,22 @@ function ComposerBody({
           {working}
         </PlanCard>
       )}
-      <SessionPrompts />
+      <SessionPrompts mayFocusApproval={mayFocusApproval} />
       {editor === undefined && cloud.options === undefined ? <QueuedAnswer /> : null}
       <section
         className="meridian-composer"
         onPointerDown={focusFromPadding}
         aria-label="Message composer"
         ref={regionRef}
+        onCompositionStartCapture={(event) => {
+          composing.current = event.target;
+        }}
+        onCompositionEndCapture={() => {
+          composing.current = null;
+        }}
+        onBlurCapture={() => {
+          composing.current = null;
+        }}
         onKeyDownCapture={
           answer === undefined
             ? undefined

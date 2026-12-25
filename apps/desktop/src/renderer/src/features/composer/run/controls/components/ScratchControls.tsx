@@ -75,7 +75,7 @@ export function ScratchControls(
     };
   }, [interrupt, running, latest]);
   return (
-    <QuestionProvider bridge={bridge} sessionStore={sessionStore}>
+    <QuestionProvider bridge={bridge} frameStore={props.frameStore} sessionStore={sessionStore}>
       {!composing && props.prompt}
       <div className="meridian-agent-inline">
         {!composing && props.renderAction(running)}
@@ -100,8 +100,7 @@ export function ScratchControls(
       </div>
       {failure !== undefined && <CatalogFailure words={failure} />}
       {props.conversation}
-      <SessionPrompts />
-      {composing && props.children}
+      {composing ? props.children : <SessionPrompts />}
     </QuestionProvider>
   );
 }

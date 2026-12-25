@@ -8,6 +8,7 @@ import { render } from "@testing-library/react";
 
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { ApprovalCard } from "./ApprovalCard.js";
+import { DeclineLine } from "../answers.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 
 /** Mounts one card and returns the requests its real `onResolve` receives. */
@@ -20,6 +21,7 @@ export function renderCard(
   render(
     <ApprovalCard
       record={record}
+      decline={new DeclineLine()}
       isResolving={isResolving}
       refusal={refusal}
       onResolve={(request) => requests.push(request)}

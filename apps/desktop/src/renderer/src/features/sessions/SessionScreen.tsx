@@ -318,6 +318,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     <RunningCommands key={wireSessionId} bridge={props.bridge} sessionStore={sessionStore}>
       {createElement(composer.approvals, {
         bridge: props.bridge,
+        frameStore: props.frameStore,
         sessionStore,
         children: screen,
       })}

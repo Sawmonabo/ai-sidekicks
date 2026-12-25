@@ -62,6 +62,13 @@ export interface CommandDefinition {
     readonly id: string | undefined;
     readonly subscribe: (listener: () => void) => () => void;
   };
+  /** A captured command can keep a refusal with its session after the control disappears. */
+  readonly feedback?: {
+    /** An embedded conversation can own a command outside the route's session. */
+    readonly sessionId: string | undefined;
+    /** Keep a refusal only until its subject is settled or the notice leaves. */
+    readonly holdFailure?: (dismiss: () => void) => () => void;
+  };
   /**
    * `false` for a palette-only act no chord may claim: Settings › Keyboard lists no row for it.
    * Absent for every other command.

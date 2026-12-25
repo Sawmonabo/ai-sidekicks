@@ -16,7 +16,7 @@ import type {
   ApprovalResolveRequest,
   RememberedScope,
 } from "@ai-sidekicks/contracts/approval";
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -26,6 +26,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { approvalAnswer, isApprovalAnswerable } from "../offer.js";
+import type { DeclineLine } from "../answers.js";
 import { approvalSummaryLine, type ApprovalPlace } from "../summary.js";
 import {
   APPROVAL_ACTION_BLOCK_LABELS,
@@ -45,12 +46,15 @@ import "./ApprovalCard.css";
 /** One approval record, whether its answer is in flight, and how the last one was refused. */
 export interface ApprovalCardProps {
   readonly record: ApprovalProjectionRow;
+  readonly decline: DeclineLine;
   /** The position beside the heading when several approvals are waiting. */
   readonly position?: string | undefined;
   /** True while this record's own resolve call is in flight. */
   readonly isResolving: boolean;
   /** The refusal this record's last answer came back with, if any. */
   readonly refusal: Refusal | undefined;
+  /** The lead card already speaks refusals mirrored into a child view. */
+  readonly isMirror?: boolean;
   readonly onResolve: (request: ApprovalResolveRequest) => void;
   /** Where the ask acts; absent for a session with no worktree, which drops the place. */
   readonly place?: ApprovalPlace | undefined;
@@ -98,39 +102,31 @@ export function findApprovalCardAction(
 
 /** One approval request: what it asks for, its state, and the controls that answer it. */
 export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
-  const { record, onResolve } = props;
+  const { record, onResolve, decline } = props;
   const titleId = useId();
   const actionRowRef = useRef<HTMLDivElement>(null);
 
   // The offer reading shared with the palette rows: a refusal that settled this request takes
   // the actions off the card and the same two rows out of the palette.
   const answerable = isApprovalAnswerable(record, props.refusal);
+  const [standingRefusal] = useState(props.refusal);
 
-  // The `why not` line's text and the ask it was opened on; the line is closed for any other ask,
-  // so a card that moves on to the next ask never sends the last one's words.
-  const [openReason, setOpenReason] = useState<DeclineReasonLine | undefined>(undefined);
-  const declineReason = openReason?.approvalId === record.id ? openReason.text : undefined;
-  const setDeclineReason = (text: string): void => {
-    setOpenReason({ approvalId: record.id, text });
-  };
+  const declineReason = useSyncExternalStore(decline.subscribe, decline.read);
+  const requestedFocus = useRef(false);
 
   const answer = useCallback<ApprovalAnswerPress>(
     (decision, remembered) => {
-      onResolve(
-        approvalAnswer(
-          record,
-          decision,
-          remembered,
-          decision === "rejected" ? declineReason : undefined,
-        ),
-      );
+      onResolve(approvalAnswer(record, decision, remembered, decline.read()));
     },
-    [onResolve, record, declineReason],
+    [onResolve, record, decline],
   );
 
-  // Focused once, as the line opens, without scrolling the conversation.
+  // Only the view whose Decline button opened the shared line takes focus.
   const focusDeclineReason = useCallback((input: HTMLInputElement | null) => {
-    input?.focus({ preventScroll: true });
+    if (input && requestedFocus.current) {
+      requestedFocus.current = false;
+      input.focus({ preventScroll: true });
+    }
   }, []);
 
   const onActionKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -218,7 +214,8 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               isDisabled={props.isResolving}
               onPress={() => {
                 if (declineReason === undefined) {
-                  setDeclineReason("");
+                  requestedFocus.current = true;
+                  decline.edit("");
                   return;
                 }
                 answer("rejected", undefined);
@@ -258,10 +255,10 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               value={declineReason}
               disabled={props.isResolving}
               onChange={(event) => {
-                setDeclineReason(event.target.value);
+                decline.edit(event.target.value);
               }}
               onKeyDown={(event) => {
-                if (event.key !== "Enter") {
+                if (event.key !== "Enter" || event.nativeEvent.isComposing) {
                   return;
                 }
                 event.preventDefault();
@@ -272,12 +269,13 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
         </div>
       ) : null}
 
-      {props.refusal === undefined ? null : (
+      {!answerable || props.refusal === undefined ? null : (
         <div className="meridian-composer-approval-refusal">
           <InlineRefusal
             code="approval-answer-failed"
             detail={refusedActWords("answer request", props.refusal)}
             attempt={props.refusal}
+            isStanding={props.isMirror || props.refusal === standingRefusal}
           />
         </div>
       )}
@@ -331,12 +329,6 @@ function AskedAbout(props: {
   );
 }
 
-/** The open `why not` line: the ask it belongs to and what is typed in it. */
-interface DeclineReasonLine {
-  readonly approvalId: string;
-  readonly text: string;
-}
-
 /** One press of the card: a decision and the rule it makes, if any. */
 type ApprovalAnswerPress = (
   decision: ApprovalDecision,
@@ -366,7 +358,7 @@ function declineArrowFor(
   record: ApprovalProjectionRow,
   answer: ApprovalAnswerPress,
 ): ScopedAnswerArrow | undefined {
-  if (record.category !== "networkAccess") {
+  if (record.category !== "networkAccess" || !record.standingAllowOffered) {
     return undefined;
   }
   return {
