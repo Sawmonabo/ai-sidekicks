@@ -172,6 +172,12 @@ impl ClaudeSessionEstablishment {
                 }),
         });
         let runs = answer_fresh_process(&params.live_runs, continued_run_id);
+        let unreadable = |source| ClaudeEstablishmentError::ConversationUnreadable {
+            resume_handle: params.resume_handle.clone(),
+            source,
+        };
+        let read_home =
+            || read_claude_conversation_home(&params.runtime_metadata).map_err(unreadable);
         let claim = loop {
             match self.slots.claim_resume(session_id).await? {
                 ClaudeResumeSlot::Claimed(claim) => break claim,
@@ -184,7 +190,32 @@ impl ClaudeSessionEstablishment {
                     }
                     .into());
                 }
-                ClaudeResumeSlot::CameUp(live) if runs_as_asked(&live, &params) => {
+                ClaudeResumeSlot::CameUp(live) => {
+                    let legs = &live.spawn_bound_legs;
+                    if let Some(recorded) = read_home()? {
+                        let actual = legs.config_folder();
+                        if actual.as_deref().map(std::path::Path::as_os_str)
+                            != Some(recorded.as_os_str())
+                        {
+                            return Err(unreadable(std::io::ErrorKind::InvalidData.into()));
+                        }
+                        let checked = self
+                            .sources
+                            .check_conversation_home(&recorded, legs.guest.as_deref())
+                            .await;
+                        if self
+                            .slots
+                            .live_session(session_id)
+                            .is_none_or(|current| !Arc::ptr_eq(&current, &live))
+                        {
+                            continue;
+                        }
+                        checked.map_err(|error| unreadable(std::io::Error::other(error)))?;
+                    }
+                    if !runs_as_asked(&live, &params) {
+                        self.end_came_up(&live).await;
+                        continue;
+                    }
                     let binding_id = live.resumed_binding_id.clone().unwrap_or(binding_id);
                     let mut runs = answer_held_turns(&self.routes, session_id, &params.live_runs);
                     // A held lead the live process is told to continue runs again on it.
@@ -203,7 +234,6 @@ impl ClaudeSessionEstablishment {
                         live_turn_to_continue,
                     });
                 }
-                ClaudeResumeSlot::CameUp(live) => self.end_came_up(&live).await,
             }
         };
         if !is_process_owed(&params.live_runs) {
@@ -216,6 +246,7 @@ impl ClaudeSessionEstablishment {
                 live_turn_to_continue: None,
             });
         }
+        let conversation_home = read_home()?;
         let resume_handle = params.resume_handle.clone();
         let request = ClaudeSpawnRequest {
             session_id,
@@ -235,7 +266,7 @@ impl ClaudeSessionEstablishment {
             row_values: params.row_values,
             effort: params.effort,
             continued_turn,
-            conversation_home: read_claude_conversation_home(&params.runtime_metadata),
+            conversation_home,
             began_at,
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);

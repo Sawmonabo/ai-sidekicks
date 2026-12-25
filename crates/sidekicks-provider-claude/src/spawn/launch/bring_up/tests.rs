@@ -22,14 +22,13 @@ use sidekicks_provider::command::channel::records::LineCapture;
 use sidekicks_provider::command::channel::test_support::link_command_helpers;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
 use sidekicks_provider::command::waiting_checks::SystemInputWaitReader;
+use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerStatusEmission, McpServerStatusSink,
 };
 use sidekicks_provider::driver::ports::DriverPorts;
-use sidekicks_provider::driver::test_registry::new_session_id;
-use sidekicks_provider::driver::test_registry::registered_test_accounts;
-use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountFolders};
+use sidekicks_provider::driver::test_registry::{new_session_id, registered_test_accounts};
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -270,40 +269,23 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
             }},
         }),
     );
-    let account_folders = |name: &str| ProviderAccountFolders {
-        configuration_folder: root.join(name).join("home"),
-        credential_store_folder: root.join(name).join("store"),
-    };
     let writer = Arc::new(
         DatabaseWriter::open(fixture.database.opener(), DatabaseWriterOptions::default())
             .await
             .expect("the writer opens its database"),
     );
-    let connection = fixture.database.reader();
-    for name in ["own", "other"] {
-        let folders = account_folders(name);
+    let account =
+        |name: &str| ProviderAccountId::new(format!("account-{name}")).expect("an account id");
+    let [own, other] = ["own", "other"].map(|name| {
+        let folders = fixture.register_account(account(name), None);
         write_json(
             &folders.configuration_folder.join(".claude.json"),
             &json!({"projects": {&project_key: {
                 "disabledMcpServers": [format!("{name}-off")],
             }}}),
         );
-        let account = ProviderAccountId::new(format!("account-{name}")).expect("an account id");
-        connection
-            .execute(
-                "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
-                       billing_mode, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 'subscription', '2026-01-01T00:00:00.000Z',
-                       '2026-01-01T00:00:00.000Z')",
-                rusqlite::params![
-                    account.as_str(),
-                    DESCRIPTOR.id,
-                    folders.configuration_folder.to_string_lossy()
-                ],
-            )
-            .expect("the account is registered");
-        fixture.accounts.register(account, folders, None);
-    }
+        folders
+    });
     fixture
         .services
         .ports
@@ -319,7 +301,7 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
         )))
         .expect("the registry registers once");
     let spawn_environment = sources
-        .account_process_environment(&account_folders("own"), &[], &[])
+        .account_process_environment(&own, &[], &[])
         .expect("the own account's environment composes");
     let record = tempfile::tempdir().expect("a record folder");
     let program = record.path().join("claude-stand-in");
@@ -398,7 +380,7 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
                 config_sources: Some(sources.as_ref()),
             },
             provider_session_id: "conversation".to_owned(),
-            account: ClaudeProcessAccount::new(Some(test_provider_account_id())),
+            account: ClaudeProcessAccount::new(Some(account("own"))),
             conversation: ClaudeConversationStart::New {
                 provider_session_id: "conversation".to_owned(),
             },
@@ -441,19 +423,17 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
         };
         assert_eq!(read(&servers), json!({"mcpServers": project_servers}));
         let settings = read(Path::new(settings));
-        let switch_offs = |name: &str| {
-            read(
-                &account_folders(name)
-                    .configuration_folder
-                    .join(".claude.json"),
-            )["projects"][&project_key]["disabledMcpServers"]
-                .clone()
+        let switch_offs = |home: &Path| {
+            read(&home.join(".claude.json"))["projects"][&project_key]["disabledMcpServers"].clone()
         };
         assert_eq!(
-            switch_offs("own"),
+            switch_offs(&own.configuration_folder),
             json!(["person-off", "claude.ai Claude Docs"])
         );
-        assert_eq!(switch_offs("other"), json!(["other-off"]));
+        assert_eq!(
+            switch_offs(&other.configuration_folder),
+            json!(["other-off"])
+        );
         assert_eq!(
             settings["disabledMcpjsonServers"],
             json!(["person-legacy-json-off"])

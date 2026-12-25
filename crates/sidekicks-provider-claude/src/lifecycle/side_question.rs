@@ -147,7 +147,11 @@ async fn compose_resting_side_question_copy(
         &resume.row_values,
     )
     .await?
-    .in_conversation_home(read_claude_conversation_home(&resume.runtime_metadata).as_deref());
+    .in_conversation_home(
+        &sources,
+        read_claude_conversation_home(&resume.runtime_metadata)?.as_deref(),
+    )
+    .await?;
     let legs = build_claude_spawn_bound_legs(
         ClaudeSpawnLegsRequest {
             session_id: resume.session_id,

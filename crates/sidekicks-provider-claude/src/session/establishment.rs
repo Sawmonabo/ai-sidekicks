@@ -226,7 +226,9 @@ impl ClaudeSessionEstablishment {
             &request.row_values,
         )
         .await?
-        .in_conversation_home(request.conversation_home.as_deref());
+        .in_conversation_home(&self.sources, request.conversation_home.as_deref())
+        .await
+        .map_err(|error| context::ClaudeSpawnContextError::Place(Box::new(error)))?;
         let channels = &self.sources.command_channels;
         let opening = channels
             .open(

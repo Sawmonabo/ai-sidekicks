@@ -3,28 +3,36 @@
 //! that failed are returned together after. Claude Code's own delete removes each conversation's
 //! file; the daemon removes what Claude Code keeps beside it and what that delete leaves.
 
-use std::error::Error;
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::Spawner;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::PurgeSessionParams;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
 use crate::agent_sdk::call::{AgentSdkReady, AgentSdkReadyError, AgentSdkRunError};
 use crate::agent_sdk::delete::{ClaudeConversationDelete, delete_claude_conversations};
+use crate::lifecycle::internal;
 use crate::session::conversation_file::plans::{
     ClaudeConversationPlans, read_claude_conversation_plans,
 };
 use crate::session::conversation_file::{
     ClaudeConversationFolders, delete_claude_side_files, list_claude_conversation_files,
 };
-use crate::session::conversation_home::read_claude_conversation_home;
+use crate::session::conversation_home::{
+    check_local_home, claude_conversation_home_metadata, read_claude_conversation_home,
+};
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 
 /// What every home's purge runs with.
 pub(crate) struct ClaudePurgePlace<'a> {
+    /// Private storage on the disk holding the conversations.
+    pub(crate) data_folder: &'a Path,
     /// The providers' scratch folder, which holds each home's scratch folder.
     pub(crate) provider_scratch_folder: &'a Path,
     /// The thread Claude Code's delete is started from.
@@ -47,7 +55,7 @@ pub(crate) enum ClaudePurgeError {
         provider_account_id: ProviderAccountId,
         /// Why.
         #[source]
-        source: Box<dyn Error + Send + Sync>,
+        source: io::Error,
     },
     /// Claude Code's files of the home's conversations could not all be read or removed.
     #[error(
@@ -96,25 +104,94 @@ struct ClaudeHomeConversations<'a> {
     handles: Vec<&'a str>,
 }
 
+impl ClaudeSpawnSources {
+    /// Authorize each home on the host before dispatching a purge, even when the conversation
+    /// lives on another disk. A bad entry cannot prevent cleanup of the remaining homes.
+    pub(crate) async fn purge_homes(
+        &self,
+        mut params: PurgeSessionParams,
+    ) -> Result<(), DriverError> {
+        let guest = match sidekicks_workspace::wsl::distribution_place(params.place.as_ref()) {
+            Some(place) => Some(
+                sidekicks_provider::wsl::account_guest(
+                    &self.spawner,
+                    &self.command_search,
+                    &crate::DESCRIPTOR,
+                    place,
+                    None,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let mut outcomes = Vec::new();
+        let mut checked = HashSet::new();
+        for mut conversation in std::mem::take(&mut params.conversations) {
+            let account = &conversation.provider_account_id;
+            let result = async {
+                let recorded = read_claude_conversation_home(&conversation.runtime_metadata)
+                    .map_err(internal)?;
+                let home = match recorded {
+                    Some(home) => home,
+                    None => self.bound_home(account, guest.as_deref())?,
+                };
+                if !checked.contains(home.as_os_str()) {
+                    self.check_conversation_home(&home, guest.as_deref())
+                        .await?;
+                    checked.insert(home.as_os_str().to_owned());
+                }
+                // Bind even an implicit home to the exact disk checked above.
+                conversation
+                    .runtime_metadata
+                    .extend(claude_conversation_home_metadata(&home));
+                Ok::<_, DriverError>(())
+            }
+            .await;
+            match result {
+                Ok(()) => params.conversations.push(conversation),
+                Err(error) => outcomes.push(Err(error)),
+            }
+        }
+        if !params.conversations.is_empty() {
+            outcomes.push(self.delete_checked_homes(params, guest.as_deref()).await);
+        }
+        settle_all(outcomes, "deleting the session's Claude Code conversations")
+            .map(drop)
+            .map_err(internal)
+    }
+
+    async fn delete_checked_homes(
+        &self,
+        params: PurgeSessionParams,
+        guest: Option<&GuestHome>,
+    ) -> Result<(), DriverError> {
+        if let Some(guest) = guest {
+            return crate::session::distribution::Request::Purge(params)
+                .send(&self.spawner, guest)
+                .await;
+        }
+        let environment = self.environment_without_home(&[], &[])?;
+        let place = ClaudePurgePlace {
+            data_folder: &self.data_folder,
+            provider_scratch_folder: &self.provider_scratch_folder,
+            spawner: &self.spawner,
+            environment: &environment,
+        };
+        purge_claude_conversations(&params, &place, || self.agent_sdk.ready_for_delete())
+            .await
+            .map_err(internal)
+    }
+}
+
 /// Deletes every file Claude Code keeps for each of the session's conversations from the home that
-/// holds it: the home its binding's recovery data names, which a switch left apart from the
-/// account's, else the configuration home of the account it ran on, `resolve_account_home`. bun
-/// and the Agent SDK, `ready_sdk`, are waited for once, when a home holds a conversation's file.
-/// Every home is tried; fails after with each home that failed.
-pub(crate) async fn purge_claude_conversations<
-    ResolveHome,
-    HomeResolution,
-    ReadySdk,
-    SdkReadiness,
->(
+/// holds it, as authorized by the daemon. The service on this disk checks the folder again
+/// before deletion. Every home is tried and every failure returned.
+pub(crate) async fn purge_claude_conversations<ReadySdk, SdkReadiness>(
     params: &PurgeSessionParams,
     place: &ClaudePurgePlace<'_>,
-    resolve_account_home: ResolveHome,
     ready_sdk: ReadySdk,
 ) -> Result<(), SettleFailures<ClaudePurgeError>>
 where
-    ResolveHome: Fn(ProviderAccountId) -> HomeResolution,
-    HomeResolution: Future<Output = Result<PathBuf, Box<dyn Error + Send + Sync>>>,
     ReadySdk: Fn() -> SdkReadiness,
     SdkReadiness: Future<Output = Result<AgentSdkReady, AgentSdkReadyError>>,
 {
@@ -122,49 +199,43 @@ where
     // met, so a fork still goes before the conversation it was forked from.
     let mut homes: Vec<ClaudeHomeConversations<'_>> = Vec::new();
     let mut outcomes = Vec::new();
-    let mut account_homes: Vec<(ProviderAccountId, Option<PathBuf>)> = Vec::new();
     for conversation in &params.conversations {
         let account = &conversation.provider_account_id;
-        let home = if let Some(home) = read_claude_conversation_home(&conversation.runtime_metadata)
-            .filter(|path| path.is_absolute())
+        let home = match read_claude_conversation_home(&conversation.runtime_metadata)
+            .and_then(|home| home.ok_or_else(|| io::ErrorKind::InvalidData.into()))
         {
-            home
-        } else {
-            let known = account_homes
-                .iter()
-                .find(|(resolved, _)| resolved == account)
-                .map(|(_, home)| home.clone());
-            // Each account is resolved once; its failure is reported once.
-            let resolved = if let Some(home) = known {
-                home
-            } else {
-                let home = match resolve_account_home(account.clone()).await {
-                    Ok(home) => Some(home),
-                    Err(source) => {
-                        outcomes.push(Err(ClaudePurgeError::HomeUnresolved {
-                            provider_account_id: account.clone(),
-                            source,
-                        }));
-                        None
-                    }
-                };
-                account_homes.push((account.clone(), home.clone()));
-                home
-            };
-            let Some(home) = resolved else {
+            Ok(home) => home,
+            Err(source) => {
+                outcomes.push(Err(ClaudePurgeError::HomeUnresolved {
+                    provider_account_id: account.clone(),
+                    source,
+                }));
                 continue;
-            };
-            home
+            }
         };
         let handle = conversation.resume_handle.as_str();
-        match homes.iter_mut().find(|kept| kept.home == home) {
-            Some(kept) => kept.handles.push(handle),
-            None => homes.push(ClaudeHomeConversations {
-                home,
-                provider_account_id: account.clone(),
-                handles: vec![handle],
-            }),
+        // Compare the exact stored spelling. Path equality folds dots and separators, which
+        // cannot be allowed to inherit a different entry's successful location check.
+        if let Some(kept) = homes
+            .iter_mut()
+            .find(|kept| kept.home.as_os_str() == home.as_os_str())
+        {
+            kept.handles.push(handle);
+            continue;
         }
+        // A missing home can still have a recorded plan or a scratch directory to clear.
+        if let Err(source) = check_local_home(place.data_folder, &home).await {
+            outcomes.push(Err(ClaudePurgeError::HomeUnresolved {
+                provider_account_id: account.clone(),
+                source,
+            }));
+            continue;
+        }
+        homes.push(ClaudeHomeConversations {
+            home,
+            provider_account_id: account.clone(),
+            handles: vec![handle],
+        });
     }
     let mut ready = None;
     for home in homes {
@@ -257,6 +328,7 @@ mod tests {
     use sidekicks_platforms::{
         Spawner, StandInAnswer, StandInProgram, read_recorded_arguments, write_stand_in_program,
     };
+    use sidekicks_provider::account::credential_home::home_path;
     use sidekicks_provider::driver::session_control::{PurgeSessionParams, SessionConversation};
     use sidekicks_std::settle_all::SettleFailures;
 
@@ -303,7 +375,8 @@ mod tests {
     #[tokio::test]
     async fn a_purge_asks_claude_codes_delete_once_per_transcript_and_removes_the_rest_itself() {
         let folder = tempfile::tempdir().expect("a scratch folder");
-        let home = folder.path().join("a").join("home");
+        let account = ProviderAccountId::new("account-a".to_owned()).expect("an account id");
+        let home = home_path(folder.path(), &account);
         let work = folder.path().join("work");
         let elsewhere = folder.path().join("elsewhere");
         let scratch = folder.path().join("scratch");
@@ -398,6 +471,7 @@ mod tests {
             std::env::var("PATH").expect("the test runs with a search path"),
         )];
         let place = ClaudePurgePlace {
+            data_folder: folder.path(),
             provider_scratch_folder: &scratch,
             spawner: &spawner,
             environment: &environment,
@@ -421,20 +495,13 @@ mod tests {
             let place = &place;
             let (bun, module) = (bun.clone(), module.clone());
             async move {
-                purge_claude_conversations(
-                    &params,
-                    place,
-                    |_account| async {
-                        Err::<PathBuf, _>("a binding that names its home resolves none".into())
-                    },
-                    || {
-                        let ready = AgentSdkReady {
-                            bun: bun.clone(),
-                            module: AgentSdkModule::at(module.clone()),
-                        };
-                        async move { Ok(ready) }
-                    },
-                )
+                purge_claude_conversations(&params, place, || {
+                    let ready = AgentSdkReady {
+                        bun: bun.clone(),
+                        module: AgentSdkModule::at(module.clone()),
+                    };
+                    async move { Ok(ready) }
+                })
                 .await
             }
         };

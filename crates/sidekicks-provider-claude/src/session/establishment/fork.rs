@@ -49,7 +49,7 @@ impl ClaudeSessionEstablishment {
         params: ForkSessionParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
         let source = params.source;
-        let home = read_claude_conversation_home(&source.runtime_metadata);
+        let home = read_claude_conversation_home(&source.runtime_metadata).map_err(internal)?;
         let stored = stored_claude_conversation(
             &self.sources,
             source.session_id,

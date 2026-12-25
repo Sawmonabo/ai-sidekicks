@@ -13,7 +13,6 @@ use std::time::Duration;
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{HeldCallsSettle, SettleHeldToolCallsParams};
 use sidekicks_provider::port::held_tool_calls::HeldToolCall;
@@ -21,7 +20,7 @@ use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::ClaudeDriver;
+use super::{ClaudeDriver, internal};
 use crate::delivery::commands::ClaudeTaskFrame;
 use crate::delivery::mcp_tasks::restore::{
     ClaudeHeldCallSettle, ClaudeKeptCall, ClaudeKeptCalls, ClaudeKeptCallsSource,
@@ -120,7 +119,9 @@ impl ClaudeDriver {
             session_id,
             provider_account_id,
             conversation,
-            read_claude_conversation_home(&runtime_metadata).as_deref(),
+            read_claude_conversation_home(&runtime_metadata)
+                .map_err(internal)?
+                .as_deref(),
         )
         .await?;
         self.settle_held_calls_at_rest(
@@ -336,17 +337,21 @@ impl ClaudeDriver {
         };
         let spawn_config = leg.spawn_config;
         let account = spawn_config.provider_account_id;
-        let mut legs = match compose_resting_legs(
-            &self.sources,
-            session_id,
-            account.clone(),
-            None,
-            read_claude_conversation_home(&leg.runtime_metadata).as_deref(),
-            spawn_config.tool_servers,
-            spawn_config.execution_posture,
-        )
-        .await
-        {
+        let composed = async {
+            let home = read_claude_conversation_home(&leg.runtime_metadata).map_err(internal)?;
+            compose_resting_legs(
+                &self.sources,
+                session_id,
+                account.clone(),
+                None,
+                home.as_deref(),
+                spawn_config.tool_servers,
+                spawn_config.execution_posture,
+            )
+            .await
+        }
+        .await;
+        let mut legs = match composed {
             Ok(legs) => legs,
             Err(error) => {
                 tracing::warn!(
@@ -429,7 +434,7 @@ impl ClaudeDriver {
                     session_rules: &[],
                     step_bound: None,
                     in_process_servers: servers.as_ref(),
-                    path_rules: PathRules::NATIVE,
+                    path_rules: legs.path_rules(),
                     // A surviving task on one of the person's servers is restored only where the
                     // server is loaded.
                     config_sources: Some(self.sources.as_ref()),

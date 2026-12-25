@@ -243,7 +243,7 @@ pub(super) fn has_folder(path: &Path) -> io::Result<bool> {
 
 /// Checks the stored path against the account's generated location and rejects redirected
 /// account or credential folders, including on the distribution's mounted disk.
-pub(super) fn check_managed_home(
+pub fn check_managed_home(
     data: &Path,
     id: &ProviderAccountId,
     home: &Path,
@@ -446,7 +446,7 @@ pub fn prepare_setup_home(
     home: &Path,
 ) -> io::Result<bool> {
     let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
-    let account = setup_account(home)?;
+    let account = home_account(home)?;
     if !check_managed_home(data, &account, home, Some(descriptor))? {
         return Ok(false);
     }
@@ -457,7 +457,8 @@ pub fn prepare_setup_home(
     Ok(true)
 }
 
-fn setup_account(home: &Path) -> io::Result<ProviderAccountId> {
+/// Parses only the leaf of a home. The path and owner still require a managed home check.
+pub fn home_account(home: &Path) -> io::Result<ProviderAccountId> {
     home.file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| ProviderAccountId::new(name.to_owned()))
@@ -670,7 +671,7 @@ pub async fn ensure_agent_memory_link(
     let home = home.to_owned();
     run_on_blocking_thread(move || {
         let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
-        let account = setup_account(&home)?;
+        let account = home_account(&home)?;
         if !check_managed_home(&data_folder, &account, &home, Some(descriptor))? {
             return Err(io::ErrorKind::NotADirectory.into());
         }

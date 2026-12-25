@@ -22,6 +22,8 @@ use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::account::credential_home::{CredentialHome, home_path};
+use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::command::channel::test_support::link_command_helpers;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
@@ -72,18 +74,12 @@ use crate::lifecycle::ClaudeDriver;
 /// The statements the driver's read pool caches.
 const POOL_STATEMENT_CAPACITY: usize = 16;
 
-/// The accounts a test registers, each with its own folders and how it signs in; every other
-/// account runs on the fixture's folders and reports no sign-in mode.
-#[derive(Default)]
-pub(crate) struct ScriptedAccounts {
-    accounts: Mutex<HashMap<ProviderAccountId, (ProviderAccountFolders, Option<ProviderAuthMode>)>>,
-}
+// Each scripted account has the same generated home on the spawn port and in the registry.
+type ScriptedAccounts =
+    Mutex<HashMap<ProviderAccountId, (ProviderAccountFolders, Option<ProviderAuthMode>)>>;
 
-// Every session runs in one folder, and every account on its registered folders, else on the
-// folders given, and is the current one.
 struct FolderContexts {
     work: PathBuf,
-    account_folders: ProviderAccountFolders,
     accounts: Arc<ScriptedAccounts>,
 }
 
@@ -124,7 +120,7 @@ pub(crate) struct ScriptedDriver {
     /// The relaunches it reported.
     pub(crate) relaunches: Arc<RecordedRelaunches>,
     /// The accounts its sessions run on.
-    pub(crate) accounts: Arc<ScriptedAccounts>,
+    accounts: Arc<ScriptedAccounts>,
     /// The binding writes the driver made.
     pub(crate) bindings: Arc<TakenBindingWrites>,
     /// The shared services it was built over.
@@ -140,18 +136,6 @@ pub(crate) struct ScriptedDriver {
     pub(crate) folder: TempDir,
     /// The daemon's database.
     pub(crate) database: TestDatabase,
-}
-
-impl ScriptedAccounts {
-    /// Registers `provider_account_id` on `folders`, signing in as `auth_mode` reports.
-    pub(crate) fn register(
-        &self,
-        provider_account_id: ProviderAccountId,
-        folders: ProviderAccountFolders,
-        auth_mode: Option<ProviderAuthMode>,
-    ) {
-        lock(&self.accounts).insert(provider_account_id, (folders, auth_mode));
-    }
 }
 
 impl SessionSpawnContextResolver for FolderContexts {
@@ -177,15 +161,14 @@ impl SessionSpawnContextResolver for FolderContexts {
         git_common_folder: Option<PathBuf>,
         _workspace: Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
-        let account_folders = self.folders_of(&provider_account_id);
         async move {
             Ok(SessionSpawnContext {
+                account_folders: self.resolve_account_folders(provider_account_id).await?,
                 guest: None,
                 working_directory,
                 git_common_folder,
                 every_project_rows: Vec::new(),
                 project_rows: Vec::new(),
-                account_folders,
                 step_bound: None,
                 advisor_model: None,
                 auto_memory: None,
@@ -209,8 +192,13 @@ impl ProviderAccountReader for FolderContexts {
         &self,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<ProviderAccountFolders, AccountFoldersError>> {
-        let account_folders = self.folders_of(&provider_account_id);
-        async move { Ok(account_folders) }.boxed()
+        async move {
+            lock(&self.accounts)
+                .get(&provider_account_id)
+                .map(|(folders, _)| folders.clone())
+                .ok_or(AccountFoldersError::NotFound)
+        }
+        .boxed()
     }
 
     fn current_account(
@@ -234,7 +222,7 @@ impl ProviderAccountReader for FolderContexts {
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<Option<ProviderAuthMode>, Box<dyn std::error::Error + Send + Sync>>>
     {
-        let auth_mode = lock(&self.accounts.accounts)
+        let auth_mode = lock(&self.accounts)
             .get(&provider_account_id)
             .and_then(|(_, auth_mode)| *auth_mode);
         async move { Ok(auth_mode) }.boxed()
@@ -245,17 +233,6 @@ impl ProviderAccountReader for FolderContexts {
         _provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<Option<SecretString>, Box<dyn std::error::Error + Send + Sync>>> {
         async { Ok(None) }.boxed()
-    }
-}
-
-impl FolderContexts {
-    fn folders_of(&self, provider_account_id: &ProviderAccountId) -> ProviderAccountFolders {
-        lock(&self.accounts.accounts)
-            .get(provider_account_id)
-            .map_or_else(
-                || self.account_folders.clone(),
-                |(folders, _)| folders.clone(),
-            )
     }
 }
 
@@ -353,7 +330,39 @@ impl ScriptedDriver {
             .expect("the running commands register once");
     }
 
-    /// A driver whose account folders live inside the fixture's home.
+    /// Registers the account in the scripted reader and on disk under the driver's data folder.
+    pub(crate) fn register_account(
+        &self,
+        account: ProviderAccountId,
+        auth_mode: Option<ProviderAuthMode>,
+    ) -> ProviderAccountFolders {
+        let home = CredentialHome::at(home_path(&self.services.data_folder, &account));
+        let folders = credential_home_folders(Some(&DESCRIPTOR), &home);
+        std::fs::create_dir_all(&folders.credential_store_folder).expect("the account is made");
+        self.database
+            .reader()
+            .execute(
+                "INSERT INTO provider_accounts (account_id, provider, credential_home_path,
+                       billing_mode, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'subscription', '2026-01-01T00:00:00.000Z',
+                       '2026-01-01T00:00:00.000Z')",
+                rusqlite::params![
+                    account.as_str(),
+                    DESCRIPTOR.id,
+                    home.path().to_string_lossy()
+                ],
+            )
+            .expect("the account is registered");
+        lock(&self.accounts).insert(account, (folders.clone(), auth_mode));
+        folders
+    }
+
+    /// The registered folders of the default account.
+    pub(crate) fn default_folders(&self) -> ProviderAccountFolders {
+        lock(&self.accounts)[&test_provider_account_id()].0.clone()
+    }
+
+    /// A driver whose account folders live inside the fixture's data folder.
     pub(crate) fn new() -> Self {
         let folder = tempfile::tempdir().expect("the test makes a temporary folder");
         let database = TestDatabase::new(schema_parts());
@@ -397,13 +406,8 @@ impl ScriptedDriver {
             ..claude_test_driver_services()
         };
         let ports = &base.ports;
-        let default_folder = home.join(".claude");
         let contexts = Arc::new(FolderContexts {
             work: work.clone(),
-            account_folders: ProviderAccountFolders {
-                configuration_folder: default_folder.clone(),
-                credential_store_folder: default_folder,
-            },
             accounts: Arc::clone(&accounts),
         });
         ports
@@ -451,7 +455,7 @@ impl ScriptedDriver {
             &dispatch,
         )
         .expect("the session pieces compose");
-        Self {
+        let fixture = Self {
             driver: Arc::new(driver),
             starts,
             engine,
@@ -467,7 +471,9 @@ impl ScriptedDriver {
             work,
             folder,
             database,
-        }
+        };
+        fixture.register_account(test_provider_account_id(), None);
+        fixture
     }
 
     /// Waits until `channel` holds the hooks listing its process's start sends.

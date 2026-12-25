@@ -12,12 +12,15 @@ use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::ProviderDeclarationId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::{SessionSpawnContext, SessionSpawnContextResolver};
+use sidekicks_provider::driver::{
+    AccountFoldersError, SessionSpawnContext, SessionSpawnContextResolver,
+};
 use sidekicks_provider::port::session_advisor_store::SessionAdvisorStore;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
 use super::spawn_sources::ClaudeSpawnSources;
+use crate::session::conversation_home::guest_config_folder;
 use crate::spawn::environment::ClaudeAccountFolders;
 use crate::spawn::legs::ClaudeSpawnContext;
 use crate::spawn::settings::ClaudeSessionAdvisor;
@@ -64,6 +67,13 @@ pub(crate) async fn resolve_claude_spawn_context(
     provider_account_id: ProviderAccountId,
     row_values: &ProviderRowValues,
 ) -> Result<ClaudeSpawnContext, ClaudeSpawnContextError> {
+    let unavailable =
+        || ClaudeSpawnContextError::Place(Box::new(AccountFoldersError::CredentialHomeUnavailable));
+    let registered = sources
+        .registered_folders(&provider_account_id)
+        .await
+        .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?
+        .ok_or_else(|| ClaudeSpawnContextError::Place(Box::new(AccountFoldersError::NotFound)))?;
     let spawn_contexts = &sources.ports.spawn_contexts;
     // A hook already knows the agent's working folder. The parent session may have no folder.
     let folder = working_folder.map(|folder| (folder, None)).or_else(|| {
@@ -80,7 +90,7 @@ pub(crate) async fn resolve_claude_spawn_context(
             .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?
             .resolve_agent_spawn_context(
                 session_id,
-                provider_account_id,
+                provider_account_id.clone(),
                 working_folder,
                 git_common_folder,
                 sources
@@ -91,7 +101,8 @@ pub(crate) async fn resolve_claude_spawn_context(
             .await
             .map_err(ClaudeSpawnContextError::Place)?,
         None => {
-            resolve_session_spawn_context(spawn_contexts, session_id, provider_account_id).await?
+            resolve_session_spawn_context(spawn_contexts, session_id, provider_account_id.clone())
+                .await?
         }
     };
     let output_style = sources
@@ -102,11 +113,28 @@ pub(crate) async fn resolve_claude_spawn_context(
         .await?;
     // A relaunch may keep the conversation in its first home. Its sign-in always comes
     // from the selected account, in the spelling of the place running this process.
+    let folders = &context.account_folders;
+    if folders.configuration_folder.as_os_str() != registered.configuration_folder.as_os_str()
+        || folders.credential_store_folder.as_os_str()
+            != registered.credential_store_folder.as_os_str()
+    {
+        return Err(unavailable());
+    }
     let account_folders = match &context.guest {
-        Some(guest) => ClaudeAccountFolders::from(guest.account.as_ref().ok_or_else(|| {
-            ClaudeSpawnContextError::Place("the distribution returned no account home".into())
-        })?),
-        None => ClaudeAccountFolders::from(&context.account_folders),
+        Some(guest) => {
+            let account = guest.account.as_ref().ok_or_else(unavailable)?;
+            let expected = guest_config_folder(&guest.data, &provider_account_id);
+            let store = guest
+                .mounted_path(&sources.data_folder, &registered.credential_store_folder)
+                .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?;
+            if account.local.as_os_str() != expected.as_os_str()
+                || account.store.as_os_str() != store.as_os_str()
+            {
+                return Err(unavailable());
+            }
+            ClaudeAccountFolders::from(account)
+        }
+        None => ClaudeAccountFolders::from(&registered),
     };
     Ok(ClaudeSpawnContext {
         guest: context.guest,

@@ -8,9 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use crate::ClaudeDriver;
-use crate::session::context_reading::read_claude_draft_context;
-use crate::session::transport::readings::ClaudeCatalogRead;
 use sidekicks_contracts::agent::definition::ToolName;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
@@ -28,9 +25,9 @@ use sidekicks_provider::driver::contract::generation::{
 };
 use sidekicks_provider::driver::contract::hook_command::{HookModelRequest, hook_decision_schema};
 use sidekicks_provider::driver::ports::DriverPorts;
-use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::driver::session_control::{
-    NameSessionParams, NamingFirstMessage, SessionToolServer, SubagentPolicy, run_naming_pass_until,
+    NameSessionParams, NamingFirstMessage, RequestedEffort, SessionToolServer, SubagentPolicy,
+    run_naming_pass_until,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
@@ -38,7 +35,9 @@ use sidekicks_provider::run::posture::compose_folderless_posture;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::ClaudeDriver;
 use crate::pricing::ClaudeOneTurnCharge;
+use crate::session::context_reading::read_claude_draft_context;
 use crate::session::controls::ClaudeSessionControls;
 use crate::session::conversation_file::conversation_file_of;
 use crate::session::conversation_file::title::read_claude_title;
@@ -50,6 +49,7 @@ use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudePermissionMode, ClaudeSessionTitleReply, ClaudeTitleSource,
 };
+use crate::session::transport::readings::ClaudeCatalogRead;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::ClaudeLaunchError;
@@ -577,7 +577,8 @@ pub(crate) async fn compose_resting_legs(
     )
     .await
     .map_err(|error| DriverError::Internal(Box::new(error)))?
-    .in_conversation_home(conversation_home);
+    .in_conversation_home(sources, conversation_home)
+    .await?;
     build_claude_spawn_bound_legs(
         ClaudeSpawnLegsRequest {
             session_id,

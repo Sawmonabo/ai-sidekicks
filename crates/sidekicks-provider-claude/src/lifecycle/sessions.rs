@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, run_until};
@@ -43,7 +42,6 @@ use crate::session::naming::{
     has_claude_title, name_claude_session, stored_claude_conversation,
     tell_live_claude_session_name,
 };
-use crate::session::purge::{ClaudePurgePlace, purge_claude_conversations};
 use crate::session::restart::ClaudeSessionStanding;
 use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conversation_of};
 use crate::session::slots::{ClaudeCloseStart, ClaudeRestSlot, ClaudeSlotClose};
@@ -65,11 +63,9 @@ impl ClaudeDriver {
                 format!("no Claude Code conversation of session {session_id} is known").into(),
             )
         };
-        let (folder, handle) = if let Some(known) = self.last_conversation(session_id) {
-            (
-                known.host_config_folder().ok_or_else(missing)?,
-                known.provider_session_id,
-            )
+        let (home, guest, handle) = if let Some(known) = self.last_conversation(session_id) {
+            let home = known.config_folder().ok_or_else(missing)?;
+            (home, known.guest, known.provider_session_id)
         } else {
             // After a daemon restart a file read needs neither sign-in nor a surviving worktree.
             let leg = self
@@ -78,20 +74,18 @@ impl ClaudeDriver {
                 .ok_or_else(missing)?;
             let handle = leg.resume_handle.ok_or_else(missing)?;
             let guest = self.sources.session_files_guest(session_id).await?;
-            let recorded = read_claude_conversation_home(&leg.runtime_metadata);
-            let folder = match (guest, recorded) {
-                (Some(guest), Some(path)) => guest.host_path(&path),
-                (None, Some(path)) if path.is_absolute() => path,
-                (guest, _) => {
-                    let data = guest.as_ref().map_or_else(
-                        || self.sources.data_folder.clone(),
-                        |guest| guest.host_path(&guest.data),
-                    );
-                    home_path(&data, &leg.spawn_config.provider_account_id)
-                }
-            };
-            (folder, handle)
+            let account = &leg.spawn_config.provider_account_id;
+            let home =
+                match read_claude_conversation_home(&leg.runtime_metadata).map_err(internal)? {
+                    Some(home) => home,
+                    None => self.sources.bound_home(account, guest.as_deref())?,
+                };
+            (home, guest, handle)
         };
+        self.sources
+            .check_conversation_home(&home, guest.as_deref())
+            .await?;
+        let folder = sidekicks_platforms::wsl::host_path(guest.as_ref().map(|g| &g.place), &home);
         find_claude_conversation_file(&folder, &handle)
             .await
             .map_err(internal)?
@@ -684,7 +678,9 @@ impl ClaudeDriver {
             session_id,
             leg.spawn_config.provider_account_id,
             handle,
-            read_claude_conversation_home(&leg.runtime_metadata).as_deref(),
+            read_claude_conversation_home(&leg.runtime_metadata)
+                .map_err(internal)?
+                .as_deref(),
         )
         .await
         .map(Some)
@@ -745,36 +741,9 @@ impl ClaudeDriver {
             },
             None => None,
         };
-        // Purging must work after account removal or loss of the working folder.
-        if let Some(place) = sidekicks_workspace::wsl::distribution_place(params.place.as_ref()) {
-            let guest = sidekicks_provider::wsl::account_guest(
-                &sources.spawner,
-                &sources.command_search,
-                &crate::DESCRIPTOR,
-                place,
-                None,
-            )
-            .await?;
-            return crate::session::distribution::Request::Purge(params)
-                .send(&sources.spawner, &guest)
-                .await;
-        }
-        // Claude Code's delete reads no account's settings, and its script names the home itself.
-        let environment = sources.environment_without_home(&[], &[])?;
-        let place = ClaudePurgePlace {
-            provider_scratch_folder: &sources.provider_scratch_folder,
-            spawner: &sources.spawner,
-            environment: &environment,
-        };
-        let purged = purge_claude_conversations(
-            &params,
-            &place,
-            |account| async move { Ok(home_path(&sources.data_folder, &account)) },
-            || self.agent_sdk.ready_for_delete(),
-        )
-        .await;
+        let purged = sources.purge_homes(params).await;
         drop(hold);
-        purged.map_err(internal)
+        purged
     }
 
     /// The lead's stored Claude Code conversation, if it has run here.

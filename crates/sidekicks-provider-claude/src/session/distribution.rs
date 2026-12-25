@@ -263,19 +263,15 @@ impl Request {
             Self::Purge(params) => {
                 let sdk = guest_sdk(&services).await?;
                 let place = ClaudePurgePlace {
+                    data_folder: data,
                     spawner,
                     environment: &environment()?,
                     provider_scratch_folder: &scratch,
                 };
-                purge_claude_conversations(
-                    &params,
-                    &place,
-                    |account| async move { Ok(home_path(data, &account)) },
-                    || async {
-                        note_build(sdk, spawner, command.clone()).await;
-                        sdk.ready_for_delete().await
-                    },
-                )
+                purge_claude_conversations(&params, &place, || async {
+                    note_build(sdk, spawner, command.clone()).await;
+                    sdk.ready_for_delete().await
+                })
                 .await
                 .map_err(described)?;
                 Ok(Value::Null)

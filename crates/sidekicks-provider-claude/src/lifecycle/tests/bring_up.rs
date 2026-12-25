@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::command::channel::command_channel_root;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
@@ -113,16 +112,11 @@ async fn two_sessions_on_two_accounts_brought_up_at_once_each_sign_in_to_their_o
         .into_iter()
         .map(|name| {
             let account = ProviderAccountId::new(name.to_owned()).expect("an account id fits");
-            let root = fixture.folder.path().join(name);
-            let folders = ProviderAccountFolders {
-                configuration_folder: root.join("home"),
-                credential_store_folder: root.join("store"),
-            };
+            let folders = fixture.register_account(account.clone(), None);
             let store = folders
                 .credential_store_folder
                 .to_string_lossy()
                 .into_owned();
-            fixture.accounts.register(account.clone(), folders, None);
             (account, store)
         })
         .collect();

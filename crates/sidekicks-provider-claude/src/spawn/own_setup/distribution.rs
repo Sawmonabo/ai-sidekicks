@@ -2,7 +2,7 @@
 //! cross the channel. After a switch the sign-in may differ from the configuration's owner.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -16,6 +16,7 @@ use sidekicks_provider::wsl::GuestHome;
 use super::SetupCopies;
 use crate::DESCRIPTOR;
 use crate::lifecycle::internal;
+use crate::session::conversation_home::guest_config_account;
 use crate::session::distribution::Request;
 use crate::session::rules::FileRequest;
 use crate::spawn::environment::claude_config_folder;
@@ -36,7 +37,7 @@ pub(crate) async fn hand_over(
     else {
         return Ok(None);
     };
-    let account = owner(&guest.data, &folder).map_err(internal)?;
+    let account = guest_config_account(&guest.data, &folder).map_err(internal)?;
     RuleFileRequest::send::<()>(
         spawner,
         guest,
@@ -90,15 +91,4 @@ pub(crate) async fn forget(account: &ProviderAccountId) {
     if let Some(copies) = COPIES.get() {
         copies.forget(account).await;
     }
-}
-
-// Decode only the exact location assigned to a local account. Recheck on the guest, whose
-// path rules and view of links and bind mounts are authoritative.
-fn owner(data: &Path, folder: &Path) -> io::Result<ProviderAccountId> {
-    folder
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| ProviderAccountId::new(name.to_owned()))
-        .filter(|id| PathRules::NATIVE.posix_form(&home_path(data, id)) == folder.to_string_lossy())
-        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }

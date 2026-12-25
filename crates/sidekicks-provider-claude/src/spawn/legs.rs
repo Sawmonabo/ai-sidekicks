@@ -176,17 +176,18 @@ impl ClaudeSpawnContext {
     /// The context with its configuration home moved to `conversation_home` where one is given:
     /// the home that holds the conversation a resume continues, which a switch left apart from the
     /// account's own, while the credential store stays the account's.
-    pub(crate) fn in_conversation_home(mut self, conversation_home: Option<&Path>) -> Self {
-        let rules = self
-            .guest
-            .as_ref()
-            .map_or(PathRules::NATIVE, |_| PathRules::Posix);
-        if let Some(home) = conversation_home
-            && rules.names_complete_location(&home.to_string_lossy())
-        {
+    pub(crate) async fn in_conversation_home(
+        mut self,
+        sources: &ClaudeSpawnSources,
+        conversation_home: Option<&Path>,
+    ) -> Result<Self, sidekicks_provider::driver::contract::error::DriverError> {
+        if let Some(home) = conversation_home {
+            sources
+                .check_conversation_home(home, self.guest.as_deref())
+                .await?;
             self.account_folders.config_folder = home.to_string_lossy().into_owned();
         }
-        self
+        Ok(self)
     }
 }
 
@@ -531,12 +532,12 @@ mod tests {
 
     use rstest::rstest;
     use sidekicks_platforms::PathRules;
+    use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
     use sidekicks_provider::driver::test_registry::new_session_id;
 
     use super::ClaudeSpawnBoundLegs;
     use crate::session::scripted::channel::ScriptedChannel;
     use crate::session::scripted::scripted_live_session;
-    use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
 
     // Each row of the switch's table through the one step every start's legs take: a switch never
     // set passes whatever variable the process inherits and leaves the legs' switch unset, and a

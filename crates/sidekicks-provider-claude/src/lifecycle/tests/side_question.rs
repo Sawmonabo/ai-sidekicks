@@ -10,6 +10,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::json;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::SideQuestionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -122,8 +123,10 @@ async fn a_session_asks_copy_is_locked_down_and_the_persons_holds_no_tool_server
     fixture
         .starts
         .script_one_turn(one_turn_outcome(one_turn_reply("for the session"), None));
-    let conversation_home = fixture.folder.path().join("conversation-home");
-    std::fs::create_dir_all(&conversation_home).expect("the home is made");
+    let original = ProviderAccountId::new("original".to_owned()).expect("an account id");
+    let conversation_home = fixture
+        .register_account(original, None)
+        .configuration_folder;
     // The person's own settings, which the account's home holds only a copy of.
     let person_folder = fixture.folder.path().join("home").join(".claude");
     std::fs::create_dir_all(&person_folder).expect("the person's folder is made");

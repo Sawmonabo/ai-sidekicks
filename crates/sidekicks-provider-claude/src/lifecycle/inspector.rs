@@ -7,20 +7,18 @@ use sidekicks_contracts::session::inspector::{
     SessionAutoMemoryAppliesAt, SessionAutoMemoryUpdateResponse, SessionHookListResponse,
     SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope, SessionMemoryReadResponse,
 };
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
 use sidekicks_std::mutex_lock::lock;
 
-use crate::session::transport::control::{ClaudeControlRequest, ClaudeFlagSettings};
-
 use super::{ClaudeDriver, internal};
 use crate::DESCRIPTOR;
-use crate::session::establishment::spawn_sources::claude_account_config_folder;
+use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::inspector_reads::ClaudeKeptHookListing;
 use crate::session::memory::read_claude_auto_memory;
+use crate::session::transport::control::{ClaudeControlRequest, ClaudeFlagSettings};
 
 impl ClaudeDriver {
     /// The session's Memory section: the memory files its last context read named and the store
@@ -33,6 +31,36 @@ impl ClaudeDriver {
         session: &InspectedSession,
     ) -> Result<SessionMemoryReadResponse, DriverError> {
         let session_id = session.session_id;
+        let recorded = session
+            .runtime_metadata
+            .as_ref()
+            .map(read_claude_conversation_home)
+            .transpose()
+            .map_err(internal)?
+            .flatten();
+        let (folder, guest) = if let Some(known) = self.last_conversation(session_id) {
+            let folder = known
+                .config_folder()
+                .ok_or_else(|| internal(std::io::Error::from(std::io::ErrorKind::InvalidData)))?;
+            if recorded.is_some_and(|home| home.as_os_str() != folder.as_os_str()) {
+                return Err(internal(std::io::Error::from(
+                    std::io::ErrorKind::InvalidData,
+                )));
+            }
+            (folder, known.guest)
+        } else {
+            let guest = self.sources.session_files_guest(session_id).await?;
+            let folder = match recorded {
+                Some(home) => home,
+                None => self
+                    .sources
+                    .bound_home(&session.provider_account_id, guest.as_deref())?,
+            };
+            (folder, guest)
+        };
+        self.sources
+            .check_conversation_home(&folder, guest.as_deref())
+            .await?;
         let parts = self.composed_parts();
         if let Some(parts) = parts
             && let Some(live) = parts.slots().live_session(session_id)
@@ -55,37 +83,6 @@ impl ClaudeDriver {
                     .await
             }
             None => None,
-        };
-        let recorded = session
-            .runtime_metadata
-            .as_ref()
-            .and_then(crate::session::conversation_home::read_claude_conversation_home);
-        let folder = if let Some(conversation) = self.last_conversation(session_id) {
-            let rules = conversation
-                .guest
-                .as_ref()
-                .map_or(PathRules::NATIVE, |_| PathRules::Posix);
-            crate::spawn::environment::claude_config_folder(&conversation.spawn_environment, rules)
-                .expect("every Claude Code home names its config folder")
-        } else if let Some(recorded) = recorded {
-            recorded
-        } else if let Some(guest) = self
-            .sources
-            .read_guest(Some(session_id), Some(&session.provider_account_id))
-            .await?
-        {
-            guest
-                .account
-                .as_ref()
-                .expect("the session has an account")
-                .local
-                .clone()
-        } else {
-            let environment = self
-                .sources
-                .account_environment(&session.provider_account_id)
-                .await?;
-            claude_account_config_folder(&environment)
         };
         let auto_memory = read_claude_auto_memory(kept.as_ref(), session.auto_memory);
         let home = FilesystemPath::new(folder.to_string_lossy().into_owned()).map_err(internal)?;

@@ -22,6 +22,7 @@ use sidekicks_platforms::{
     create_file_atomically, flush_folder, has_file_mode, is_link_refusal, make_file_link,
     make_folder_link, real_path, remove_link, remove_regular_file, replace_regular_file,
 };
+use sidekicks_provider::account::credential_home::home_account;
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
@@ -124,11 +125,7 @@ impl ClaudeOwnSetup {
 
     /// Hand over to an account's own home on registration, startup or a plugin change.
     pub(crate) async fn hand_over(&self, folder: &Path) -> Result<(), ClaudeOwnSetupError> {
-        let owner = folder
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| ProviderAccountId::new(name.to_owned()))
-            .ok_or_else(|| failure_at(folder)(io::ErrorKind::InvalidData.into()))?;
+        let owner = home_account(folder).map_err(failure_at(folder))?;
         if let Some(login) = self.login.clone() {
             self.copies.hand_over(login, folder, Some(owner)).await?;
         }

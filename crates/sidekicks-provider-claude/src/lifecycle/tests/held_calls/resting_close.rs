@@ -48,7 +48,7 @@ fn resting_session_holding_call_a(fixture: &ScriptedDriver) -> (SessionId, Provi
         ))
         .expect("the read registers once");
     write_kept_files(
-        &fixture.home.join(".claude"),
+        &fixture.default_folders().configuration_folder,
         STORED_CONVERSATION,
         &[("mcp-task-task-A.meta.json", record("call-A"))],
     );
@@ -78,7 +78,7 @@ async fn stop_task_a_in_the_resumed_process(
         .take_frame(ClaudeStreamFrame { text, observation });
     poll_until(|| stopped_tasks(channel), |stopped| *stopped == ["task-A"]).await;
     write_kept_files(
-        &fixture.home.join(".claude"),
+        &fixture.default_folders().configuration_folder,
         STORED_CONVERSATION,
         &[(
             "mcp-task-task-A.outcome.json",

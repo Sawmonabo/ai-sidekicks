@@ -1,7 +1,6 @@
 //! A session's move onto another account through the switch leg: a relaunch between turns onto a
 //! store or a token account, and the hand-back after a login refusal.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -9,7 +8,6 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, ProviderSwitchLegs, SessionAccountMove, SessionToMove,
 };
@@ -47,14 +45,7 @@ impl SwitchFixture {
     async fn new(to_mode: Option<ProviderAuthMode>) -> Self {
         let fixture = ScriptedDriver::new();
         let to = ProviderAccountId::new("account-to".to_owned()).expect("an account id fits");
-        fixture.accounts.register(
-            test_provider_account_id(),
-            folders(fixture.folder.path(), "from"),
-            None,
-        );
-        fixture
-            .accounts
-            .register(to.clone(), folders(fixture.folder.path(), "to"), to_mode);
+        fixture.register_account(to.clone(), to_mode);
         let store = open_store(&fixture.database).await;
         for name in ["resting", "lead"] {
             store
@@ -83,13 +74,6 @@ impl SwitchFixture {
             legs,
             to,
         }
-    }
-
-    fn store(&self, name: &str) -> String {
-        folders(self.fixture.folder.path(), name)
-            .credential_store_folder
-            .to_string_lossy()
-            .into_owned()
     }
 
     async fn start_turn(&self) {
@@ -149,13 +133,6 @@ impl SwitchFixture {
 // The person whose switch the tests make; a Claude Code move names every session it moves.
 fn switching_person() -> DeviceId {
     DeviceId::new(mint_uuid_v7().to_string()).expect("a minted UUID is a device id")
-}
-
-fn folders(root: &Path, name: &str) -> ProviderAccountFolders {
-    ProviderAccountFolders {
-        configuration_folder: root.join(name).join("home"),
-        credential_store_folder: root.join(name).join("store"),
-    }
 }
 
 // Recovery data a writer other than the switch kept on a binding.
@@ -230,7 +207,11 @@ async fn a_login_refusal_after_the_move_hands_the_previous_account_back() {
     );
     assert_eq!(
         environment_value(&handed_back.environment, SECURE_STORAGE_FOLDER_VARIABLE),
-        Some(switch.store("from").as_str())
+        switch
+            .fixture
+            .default_folders()
+            .credential_store_folder
+            .to_str()
     );
     assert!(
         [&switch.channel, &moved_channel]
