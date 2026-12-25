@@ -8,6 +8,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{SessionCommandAnswer, SessionMode};
 use sidekicks_provider::driver::context_window::CompactionSetting;
+use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, SessionToolServer, UpdatePermissionLevelParams,
@@ -59,10 +60,8 @@ pub(crate) enum CodexLifecycleCall {
     },
     /// Starts a native reconnect for a server on the specified live binding.
     ReconnectServer {
-        /// The leg carrying the connection.
-        binding_id: sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId,
-        /// The declaration whose server should be reconnected.
-        binding: sidekicks_contracts::mcp::server::McpServerBindingRef,
+        /// The requested registration and the exact table and account authorized.
+        target: Box<(McpLegRequest, McpLiveLeg)>,
         /// Acknowledges the request once the fork is owed.
         reply: oneshot::Sender<Result<(), CodexError>>,
     },

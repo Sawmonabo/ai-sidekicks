@@ -67,6 +67,11 @@ impl CodexConfigForks {
         {
             return;
         }
+        // Apply a session switch only after its running turns finish. A slow or failed
+        // fork must not leave the old grant usable from this point on.
+        if let Some(proxy) = record.mcp_proxy() {
+            proxy.withdraw_disabled(&record.thread_settings.tool_servers);
+        }
         let fork = self.fork(record.session_id, &record.inbound);
         self.tasks.spawn(fork);
     }

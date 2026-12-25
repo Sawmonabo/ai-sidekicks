@@ -18,6 +18,33 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
 use crate::driver::mcp_server::status::{McpListedTool, McpServerReading};
 
+/// An exact server on one status registration. Its id need not identify a stored run.
+pub struct McpLegRequest {
+    /// The lead and its independent agents can share a session.
+    pub session: sidekicks_contracts::session::id::SessionId,
+    /// The status producer on which the server was reported.
+    pub registration: sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId,
+    /// The reported provider declaration.
+    pub binding: McpServerBindingRef,
+    /// Personal selection to verify on the exact provider service at reconnect.
+    pub selection: Option<McpPluginLaunch>,
+}
+
+/// A live registration's authority, including a fork that has no stored run yet.
+#[derive(Clone, PartialEq)]
+pub struct McpLiveLeg {
+    /// The exact connection table, replaced even when a fork keeps its status producer.
+    pub generation: super::status::McpBindingLifetime,
+    /// The executing account.
+    pub account: ProviderAccountId,
+    /// Project governance stays attached to the main checkout.
+    pub project: Option<PlacedPath>,
+    /// Where the conversation actually runs, including independent worktrees.
+    pub folder: PlacedPath,
+    /// Whether the current session table still enables this binding.
+    pub enabled: bool,
+}
+
 /// What the daemon asks a driver to read about its provider's MCP servers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpServersReadRequest {
@@ -32,10 +59,25 @@ pub struct McpServersReadRequest {
     /// that declares a server, which may start a provider process; a driver whose provider has
     /// no such list ignores it.
     pub asks_plugin_verdicts: bool,
+    /// Recheck these selections before a call or reconnect. Never start the server here.
+    pub plugin_checks: Vec<McpPluginCheck>,
     /// The bindings the driver starts in a process of its own and reads once.
     pub probe: McpProbeScope,
     /// Private project bindings the driver reads from the daemon's store.
     pub emulated_local_bindings: Vec<McpServerBindingRef>,
+}
+
+/// A plugin chosen on one account in a particular working folder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpPluginCheck {
+    /// The installed plugin and server, including their provider.
+    pub binding: McpServerBindingRef,
+    /// The project or execution folder, or the provider's home for a chat.
+    pub root: Option<PlacedPath>,
+    /// The account opening this connection. None uses the personal configuration.
+    pub account: Option<ProviderAccountId>,
+    /// Only a daemon launch needs a fresh account read if no provider process is running.
+    pub for_execution: bool,
 }
 
 /// Which of its bindings a driver's read probes; the driver builds each probe's start from its own
@@ -78,7 +120,61 @@ pub struct McpSessionConfig {
     /// The project's root and distribution, absent for a chat.
     pub root: Option<PlacedPath>,
     /// Each declaration and the provider's effective switch at this root.
-    pub servers: Vec<crate::driver::session_control::SessionToolServer>,
+    pub servers: Vec<McpConfiguredServer>,
+}
+
+/// One folder's candidate for a name, before the daemon applies saved switches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpConfiguredServer {
+    /// The exact declaration at this position in the provider's precedence order.
+    pub binding: McpServerBindingRef,
+    /// A disabled candidate can still shadow a lower-priority declaration.
+    pub is_enabled: bool,
+    /// The selected non-plugin entry, including the tool limits at this folder.
+    pub declared: Option<McpDeclaredLaunch>,
+    /// Present only for a plugin selected by the provider at this folder.
+    pub plugin: Option<McpPluginLaunch>,
+}
+
+/// A single provider-owned declaration. Keep the private comparison out of diagnostics.
+#[derive(Clone, PartialEq)]
+pub struct McpDeclaredLaunch {
+    /// In-memory identity of the whole entry, including values omitted by the display view.
+    pub revision: blake3::Hash,
+    /// The same declaration without tool filters, for comparing a linked checkout.
+    pub transport: blake3::Hash,
+    /// The effective tool filters, retaining trusted approval modes.
+    pub tool_defaults: McpServerToolDefaults,
+}
+
+impl fmt::Debug for McpDeclaredLaunch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpDeclaredLaunch")
+            .finish_non_exhaustive()
+    }
+}
+
+/// A provider's selection for this folder. A workflow must see the same selection
+/// again before it opens the server or uses an approved call.
+#[derive(Clone, PartialEq)]
+pub struct McpPluginLaunch {
+    /// Results of requested live checks. A missing answer cannot authorize a launch.
+    pub checks: Vec<(Option<ProviderAccountId>, bool)>,
+    /// The package and trusted account defaults, with the folder's effective tool filters.
+    pub tool_defaults: McpServerToolDefaults,
+    /// The same catalog selection across account-specific installation paths.
+    pub receipt: blake3::Hash,
+    /// An in-memory comparison of the installation and complete launch declaration.
+    pub revision: blake3::Hash,
+}
+
+impl fmt::Debug for McpPluginLaunch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpPluginLaunch")
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a driver read about its provider's MCP servers.
@@ -260,8 +356,9 @@ pub enum McpServerPolicyEntry {
 pub struct McpAccountServers {
     /// The account.
     pub provider_account_id: ProviderAccountId,
-    /// Its connectors and its organization's servers, each read-only.
-    pub declarations: Vec<McpServerDeclaration>,
+    /// Its read-only declarations. An unavailable connector catalog leaves account
+    /// policy intact. A read that positively found no servers supplies an empty list.
+    pub declarations: Option<Vec<McpServerDeclaration>>,
 }
 
 /// What the probe read for one binding it started.
@@ -304,6 +401,9 @@ impl McpServersReadRequest {
                 continue;
             }
             let mut group = self.clone();
+            group.plugin_checks.retain(|check| {
+                check.root.as_ref().and_then(|root| root.place.as_ref()) == Some(place)
+            });
             group.provider_account_ids.clear();
             group.attached_roots.clear();
             group
@@ -316,6 +416,12 @@ impl McpServersReadRequest {
             group.attached_roots.push(root);
             groups.push((place, group));
         }
+        self.plugin_checks.retain(|check| {
+            check
+                .root
+                .as_ref()
+                .is_none_or(|root| root.place.as_ref() == preferred)
+        });
         self.emulated_local_bindings
             .retain(|binding| binding_distribution(binding) == preferred);
         if let McpProbeScope::Bindings(bindings) = &mut self.probe {
@@ -425,6 +531,27 @@ impl McpProbeScope {
 }
 
 impl McpServerToolDefaults {
+    /// Whether the execution folder limits access at least as much as this project.
+    /// A stored switch can enable a currently disabled tool. Its trusted approval
+    /// mode must therefore agree even before the switch is applied.
+    pub fn permits_selection(&self, selected: &Self) -> bool {
+        if self.approval_mode != selected.approval_mode
+            || self
+                .tool_approval_modes
+                .keys()
+                .chain(selected.tool_approval_modes.keys())
+                .any(|name| self.tool_approval_mode(name) != selected.tool_approval_mode(name))
+        {
+            return false;
+        }
+        let permits =
+            |name: &McpToolName| !selected.is_tool_enabled(name) || self.is_tool_enabled(name);
+        match &selected.enabled_tools {
+            Some(names) => names.iter().all(permits),
+            None => self.enabled_tools.is_none() && self.disabled_tools.iter().all(permits),
+        }
+    }
+
     /// Defaults that give every tool `approval_mode` and switch none off.
     pub fn with_approval_mode(approval_mode: McpApprovalMode) -> Self {
         Self {

@@ -10,6 +10,7 @@ use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
+use sidekicks_provider::driver::mcp_server::read::McpPluginLaunch;
 use sidekicks_provider::driver::mcp_server::status::McpToolSettings;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -86,26 +87,49 @@ impl McpSessionToolServers {
             .map_err(McpSessionToolServersError::RootPath)?;
         self.ensure_filled(provider, Some((account, root.as_ref())))
             .await?;
-        let declarations = self
-            .table
-            .session_declarations(provider, account, root.as_ref());
+        let mut servers = self.current(provider, account, project, root, None).await?;
+        Self::apply_saved_switches(&mut servers, saved);
+        Ok(servers)
+    }
+
+    /// Checks a front against the current personal selection and persisted switches.
+    /// Never start another provider service to fill an unavailable inventory during a call.
+    pub async fn permits_plugin(
+        &self,
+        account: &ProviderAccountId,
+        project: Option<&AttachedProjectRoot>,
+        binding: &McpServerBindingRef,
+        selection: &McpPluginLaunch,
+    ) -> Result<bool, McpSessionToolServersError> {
+        let root = project
+            .map(attached_root_path)
+            .transpose()
+            .map_err(McpSessionToolServersError::RootPath)?;
+        let servers = self
+            .current(binding.provider(), account, project, root, Some(selection))
+            .await?;
+        Ok(servers
+            .iter()
+            .any(|row| &row.binding == binding && row.is_enabled))
+    }
+
+    async fn current(
+        &self,
+        provider: &ProviderId,
+        account: &ProviderAccountId,
+        project: Option<&AttachedProjectRoot>,
+        root: Option<PlacedPath>,
+        selected: Option<&McpPluginLaunch>,
+    ) -> Result<Vec<SessionToolServer>, McpSessionToolServersError> {
         let stored = self.store.read_provider_bindings(provider).await?;
+        let declarations =
+            self.table
+                .session_declarations(provider, account, root.as_ref(), selected);
         let mut names = HashSet::new();
         let mut servers = Vec::new();
         for (row, native_enabled) in declarations {
             let binding = &row.binding;
-            if binding.provider() != provider
-                || crate::binding::declared_root(binding)
-                    .is_some_and(|path| Some(&path) != root.as_ref())
-                || crate::binding::check_policy(
-                    binding,
-                    &row.kept_out_by,
-                    root.as_ref(),
-                    Some(account),
-                )
-                .is_err()
-                || !names.insert(binding.server_name().clone())
-            {
+            if !names.insert(binding.server_name().clone()) {
                 continue;
             }
             let key = McpBindingKey::of(binding);
@@ -135,7 +159,6 @@ impl McpSessionToolServers {
                 is_enabled,
             });
         }
-        Self::apply_saved_switches(&mut servers, saved);
         Ok(servers)
     }
 

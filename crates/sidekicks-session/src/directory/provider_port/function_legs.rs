@@ -212,6 +212,23 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
         .boxed()
     }
 
+    fn permits_plugin(
+        &self,
+        account: sidekicks_contracts::provider::account::record::ProviderAccountId,
+        binding: McpServerBindingRef,
+        selection: sidekicks_provider::driver::mcp_server::read::McpPluginLaunch,
+    ) -> BoxFuture<'static, Result<bool, String>> {
+        let tool_servers = Arc::clone(&self.tool_servers);
+        let root = self.root.clone();
+        async move {
+            tool_servers
+                .permits_plugin(&account, root.as_ref(), &binding, &selection)
+                .await
+                .map_err(|_| "The plugin's project settings could not be read.".to_owned())
+        }
+        .boxed()
+    }
+
     fn read_tool_overrides(
         &self,
         bindings: HashMap<McpServerName, McpServerBindingRef>,

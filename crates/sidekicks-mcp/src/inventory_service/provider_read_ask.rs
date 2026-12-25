@@ -1,6 +1,6 @@
 //! What one inventory read asks a provider's driver for, in the four shapes its callers ask.
 
-use sidekicks_provider::driver::mcp_server::read::McpProbeScope;
+use sidekicks_provider::driver::mcp_server::read::{McpPluginCheck, McpProbeScope};
 
 use crate::binding::store::McpBindingLanding;
 
@@ -16,6 +16,8 @@ pub(super) struct McpProviderReadAsk<'landing> {
     pub(super) landing: Option<McpBindingLanding<'landing>>,
     /// Whether the driver reads its provider's own verdict on each plugin.
     pub(super) asks_plugin_verdicts: bool,
+    /// Selected plugin bindings that need a current decision before use.
+    pub(super) plugin_checks: Vec<McpPluginCheck>,
 }
 
 impl<'landing> McpProviderReadAsk<'landing> {
@@ -26,6 +28,7 @@ impl<'landing> McpProviderReadAsk<'landing> {
             probe: McpProbeScope::None,
             landing: None,
             asks_plugin_verdicts: true,
+            plugin_checks: Vec::new(),
         }
     }
 

@@ -126,7 +126,7 @@ impl ServerPromptPort for McpClient {
             let read = futures::future::join_all(
                 connections
                     .iter()
-                    .map(|connection| connection.requests.list_all_prompts()),
+                    .map(|connection| connection.list_all_prompts()),
             )
             .await;
             let mut entries = Vec::new();

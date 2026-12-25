@@ -281,9 +281,13 @@ async fn a_task_is_stored_on_its_receipt_before_its_first_poll_and_completes_inl
     let uncanceled = CancellationToken::new();
 
     let (dispatched, at_first_poll) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             server
                 .wait_until(|server| server.requests("tasks/get").len() == 1)
@@ -329,7 +333,9 @@ async fn a_call_dropped_unanswered_leaves_its_receipt_claimed_without_a_task() {
     let uncanceled = CancellationToken::new();
 
     tokio::select! {
-        _ = fixture.dispatch.call(&standing, track_call(), &contact, &uncanceled) => {
+        _ = fixture.dispatch.call(
+            &standing, standing.current(), track_call(), &contact, &uncanceled,
+        ) => {
             panic!("an unanswered call does not end");
         }
         () = server.wait_until(|server| server.requests("tools/call").len() == 1) => {}
@@ -421,9 +427,13 @@ async fn a_canceled_task_is_asked_to_cancel_and_followed_to_the_end_it_reaches(
     let cancellation = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &cancellation),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &cancellation
+        ),
         async {
             server
                 .wait_until(|server| server.requests("tasks/get").len() == 1)
@@ -456,9 +466,13 @@ async fn plain_calls_settle_unknown_when_canceled_or_the_session_closes() {
     let contact = contact();
     let cancellation = CancellationToken::new();
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &cancellation),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &cancellation
+        ),
         async {
             server
                 .wait_until(|server| server.requests("tools/call").len() == 1)
@@ -475,9 +489,13 @@ async fn plain_calls_settle_unknown_when_canceled_or_the_session_closes() {
     next_call.dispatch.command_id = "command-2".to_owned();
     let uncanceled = CancellationToken::new();
     let (dispatched, closed_after) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, next_call, &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            next_call,
+            &contact,
+            &uncanceled
+        ),
         async {
             server
                 .wait_until(|server| server.requests("tools/call").len() == 2)
@@ -541,9 +559,13 @@ async fn closing_a_session_settles_its_task_before_disconnect(
     let uncanceled = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             server
                 .wait_until(|server| !server.requests("tasks/get").is_empty())
@@ -598,9 +620,13 @@ async fn a_closing_sessions_task_whose_cancel_was_refused_is_not_asked_again() {
     let cancellation = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &cancellation),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &cancellation
+        ),
         async {
             server
                 .wait_until(|server| !server.requests("tasks/get").is_empty())
@@ -640,9 +666,13 @@ async fn a_call_whose_session_closes_during_its_tools_read_sends_no_call() {
     let uncanceled = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             server
                 .wait_until(|server| server.requests("tools/list").len() == 2)
@@ -657,7 +687,13 @@ async fn a_call_whose_session_closes_during_its_tools_read_sends_no_call() {
     ));
     let next = fixture
         .dispatch
-        .call(&standing, track_call(), &contact, &uncanceled)
+        .call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled,
+        )
         .await;
     assert!(matches!(next, Err(McpToolDispatchError::SessionClosed)));
     assert_eq!(server.requests("tools/list").len(), 2);
@@ -682,9 +718,13 @@ async fn a_call_canceled_during_its_tools_read_leaves_the_tools_to_read_again() 
     let cancellation = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &cancellation),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &cancellation
+        ),
         async {
             server
                 .wait_until(|server| server.requests("tools/list").len() == 2)
@@ -720,9 +760,13 @@ async fn a_task_cut_by_the_clients_stop_leaves_its_receipt_in_flight() {
     let uncanceled = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             server
                 .wait_until(|server| !server.requests("tasks/get").is_empty())

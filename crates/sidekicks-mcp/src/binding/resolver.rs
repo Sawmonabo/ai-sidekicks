@@ -16,7 +16,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpAccountServers, McpServerDeclaration, McpSessionConfig, ProviderMcpServersReading,
+    McpAccountServers, McpConfiguredServer, McpPluginLaunch, McpServerDeclaration,
+    McpSessionConfig, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_std::mutex_lock::lock;
@@ -24,6 +25,7 @@ use sidekicks_workspace::project::records::{AttachedProjectRoot, DetachedProject
 use tokio::sync::Notify;
 
 use crate::binding::store::{McpBindingKey, McpStoredBinding, McpStoredBindings};
+use crate::errors::McpRefusal;
 
 /// The scopes a session in no project root loads its servers from, in the order a name two of them
 /// declare resolves: an administrator's first, as both providers rank it above the person's.
@@ -142,7 +144,7 @@ pub(crate) fn resolve_binding_rows(
         reading
             .account_servers
             .iter()
-            .flat_map(|account| &account.declarations),
+            .flat_map(|account| account.declarations.as_deref().unwrap_or_default()),
     );
     resolve_declared_rows(declarations.collect(), stored)
 }
@@ -168,6 +170,19 @@ pub(crate) fn resolve_declared_rows(
             stored: stored_binding(&declaration.binding),
         })
         .collect()
+}
+
+// Apply account and project policy before reserving a name, including on reconnect.
+fn eligible(
+    row: &McpServerDeclaration,
+    provider: &ProviderId,
+    root: Option<&PlacedPath>,
+    account: Option<&ProviderAccountId>,
+) -> bool {
+    let binding = &row.binding;
+    binding.provider() == provider
+        && crate::binding::declared_root(binding).is_none_or(|path| Some(&path) == root)
+        && crate::binding::check_policy(binding, &row.kept_out_by, root, account).is_ok()
 }
 
 /// An attached project's root as a driver's read takes it: its path, and the WSL 2 distribution
@@ -209,6 +224,13 @@ impl McpAttributionTable {
     /// The stamp of a read about to start, later than every stamp handed out before it.
     pub(crate) fn stamp_read(&self) -> u64 {
         self.next_read_stamp.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// A newer folder or account report invalidates an older pending call's evidence.
+    pub(crate) fn is_current_read(&self, provider: &ProviderId, stamp: u64) -> bool {
+        let roots = lock(&self.roots);
+        roots.applied_stamps.get(provider) == Some(&stamp)
+            && roots.applied_account_stamps.get(provider) == Some(&stamp)
     }
 
     /// Holds `leg` until the table's next replacement, which hands it the new bindings; a leg
@@ -287,7 +309,22 @@ impl McpAttributionTable {
                 .flatten()
                 .map(|declaration| &declaration.binding)
                 .collect();
-            let root_free = find_root_free(&declared);
+            let mut root_free = find_root_free(&declared);
+            if let Some(configs) = roots.session_configs.get(provider)
+                && !configs.is_empty()
+            {
+                root_free
+                    .retain(|_, binding| !matches!(binding, McpServerBindingRef::Plugin { .. }));
+                if let Some(chat) = configs.iter().find(|config| config.root.is_none()) {
+                    for server in &chat.servers {
+                        if server.plugin.is_some() && server.is_enabled {
+                            root_free
+                                .entry(server.binding.server_name().clone())
+                                .or_insert_with(|| server.binding.clone());
+                        }
+                    }
+                }
+            }
             roots.root_free.insert(provider.clone(), root_free);
             is_newest
         };
@@ -353,14 +390,52 @@ impl McpAttributionTable {
             .account_declared
             .get(provider)
             .is_some_and(|accounts| {
-                accounts
-                    .iter()
-                    .any(|entry| &entry.provider_account_id == account)
+                accounts.iter().any(|entry| {
+                    &entry.provider_account_id == account && entry.declarations.is_some()
+                })
             })
             && roots
                 .session_configs
                 .get(provider)
                 .is_some_and(|configs| configs.iter().any(|config| config.root.as_ref() == root))
+    }
+
+    /// The launch selected by the same account and project policy as a session.
+    /// The first eligible declaration owns the name even if it is switched off.
+    pub(crate) fn selected(
+        &self,
+        binding: &McpServerBindingRef,
+        root: Option<&PlacedPath>,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<McpConfiguredServer, McpRefusal> {
+        let roots = lock(&self.roots);
+        let provider = binding.provider();
+        let missing = || McpRefusal::ServerConfigUnreadable {
+            binding: Box::new(binding.clone()),
+        };
+        let config = roots
+            .session_configs
+            .get(provider)
+            .and_then(|configs| configs.iter().find(|config| config.root.as_ref() == root))
+            .ok_or_else(missing)?;
+        let declarations = roots
+            .config_declarations
+            .get(provider)
+            .ok_or_else(missing)?;
+        config
+            .servers
+            .iter()
+            .filter(|candidate| candidate.binding.server_name() == binding.server_name())
+            .find(|candidate| {
+                declarations.iter().any(|row| {
+                    row.binding == candidate.binding && eligible(row, provider, root, account)
+                })
+            })
+            .filter(|candidate| candidate.is_enabled && &candidate.binding == binding)
+            .cloned()
+            .ok_or_else(|| McpRefusal::ServerNotRunning {
+                binding: Box::new(binding.clone()),
+            })
     }
 
     /// The ordered candidates for one opening. Read the config, switches and account
@@ -370,6 +445,7 @@ impl McpAttributionTable {
         provider: &ProviderId,
         account: &ProviderAccountId,
         root: Option<&PlacedPath>,
+        selected: Option<&McpPluginLaunch>,
     ) -> Vec<(McpServerDeclaration, bool)> {
         let roots = lock(&self.roots);
         let Some(servers) = roots
@@ -400,13 +476,33 @@ impl McpAttributionTable {
                 .collect();
             for server in &config.servers {
                 if let Some(row) = by_key.get(&McpBindingKey::of(&server.binding)) {
-                    declarations.push(((*row).clone(), server.is_enabled));
+                    let admitted = selected.is_none_or(|current| {
+                        server.plugin.as_ref().is_some_and(|plugin| {
+                            plugin.receipt == current.receipt
+                                && plugin
+                                    .tool_defaults
+                                    .permits_selection(&current.tool_defaults)
+                        })
+                    });
+                    declarations.push(((*row).clone(), server.is_enabled && admitted));
                 }
             }
         }
-        declarations.extend(servers.declarations.iter().filter(|row| {
-            !matches!(&row.binding, McpServerBindingRef::Connector { scope_ref, .. } if scope_ref != account)
-        }).cloned().map(|row| (row, true)));
+        if let Some(entries) = &servers.declarations {
+            declarations.extend(
+                entries
+                    .iter()
+                    .filter(|row| {
+                        !matches!(
+                            &row.binding,
+                            McpServerBindingRef::Connector { scope_ref, .. } if scope_ref != account
+                        )
+                    })
+                    .cloned()
+                    .map(|row| (row, true)),
+            );
+        }
+        declarations.retain(|(row, _)| eligible(row, provider, root, Some(account)));
         declarations
     }
 
@@ -469,19 +565,6 @@ impl McpAttributionTable {
         server_name: &McpServerName,
     ) -> Option<McpServerBindingRef> {
         let roots = lock(&self.roots);
-        if let Some(config) = roots
-            .session_configs
-            .get(provider)
-            .into_iter()
-            .flatten()
-            .find(|config| config.root.as_ref() == root)
-            && let Some(server) = config
-                .servers
-                .iter()
-                .find(|server| server.binding.server_name() == server_name)
-        {
-            return Some(server.binding.clone());
-        }
         match root {
             Some(root) => roots
                 .provider_loaded
@@ -686,7 +769,7 @@ mod tests {
         let listing = |connector_name: &str| ProviderMcpServersReading {
             account_servers: vec![McpAccountServers {
                 provider_account_id: test_provider_account_id(),
-                declarations: vec![declaration(connector(connector_name))],
+                declarations: Some(vec![declaration(connector(connector_name))]),
             }],
             ..reading(&provider, std::slice::from_ref(&root_a), Vec::new())
         };
@@ -714,7 +797,7 @@ mod tests {
 
         let account_bindings = || {
             table
-                .session_declarations(&provider, &test_provider_account_id(), None)
+                .session_declarations(&provider, &test_provider_account_id(), None, None)
                 .into_iter()
                 .map(|(declaration, _)| declaration.binding)
                 .collect::<Vec<_>>()

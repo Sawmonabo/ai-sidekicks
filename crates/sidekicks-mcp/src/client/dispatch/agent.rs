@@ -509,11 +509,13 @@ impl AgentDispatch {
         send: oneshot::Sender<AgentCallResult>,
     ) {
         let contact = watch::Sender::new(McpTaskContact::Reached);
+        // A replacement during the call owns its own status.
+        let connection = self.standing.current();
         let response = async {
             match execution {
                 Execution::Call(call) => {
                     self.dispatch
-                        .call(&self.standing, call, &contact, &cancel)
+                        .call(&self.standing, connection.clone(), call, &contact, &cancel)
                         .await
                 }
                 Execution::Resume(stored) => {
@@ -530,19 +532,18 @@ impl AgentDispatch {
                 unreachable!("the dispatch holds the sender")
             }
         };
-        if let Some(server) = &self.server {
-            match &dispatched {
+        if let (Some(server), Some(connection)) = (&self.server, connection) {
+            let failure = match &dispatched {
                 Ok(call) => match &call.end {
-                    Err(error) => server.report_failure(error.poll_failure()),
-                    Ok(McpToolCallEnd::ConnectionClosed) => {
-                        server.report_failure(PollFailure::ConnectionClosed);
-                    }
-                    Ok(_) => {}
+                    Err(error) => Some(error.poll_failure()),
+                    Ok(McpToolCallEnd::ConnectionClosed) => Some(PollFailure::ConnectionClosed),
+                    Ok(_) => None,
                 },
-                Err(McpToolDispatchError::ToolsRead(error)) => {
-                    server.report_failure(error.poll_failure());
-                }
-                Err(_) => {}
+                Err(McpToolDispatchError::ToolsRead(error)) => Some(error.poll_failure()),
+                Err(_) => None,
+            };
+            if let Some(failure) = failure {
+                server.report_call_failure(&connection, failure).await;
             }
         }
         self.status.report(None);

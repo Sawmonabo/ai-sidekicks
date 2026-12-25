@@ -80,11 +80,14 @@ pub(super) async fn read_agent_format_servers(
     home: &Path,
     plugin_root: &Path,
     plugin_key: &str,
+    receipt: &mut blake3::Hasher,
 ) -> Result<PackageServers, PluginFileReadError> {
     let mcp_file = Path::new(MCP_FILE);
     let Some(file) = read_json_file(plugin_root, mcp_file).await? else {
         return Ok(PackageServers::default());
     };
+    // Compare the source declarations across account homes before path expansion.
+    serde_json::to_writer(&mut *receipt, &file).expect("a decoded JSON file can be serialized");
     let file = AgentFormatMcpFile::deserialize(&file)
         .ok()
         .filter(|file| file.schema == MCP_SCHEMA)
@@ -136,7 +139,9 @@ pub(super) async fn read_agent_format_servers(
         }
     }
     if let Some(overlay) = read_json_file(plugin_root, Path::new(CODEX_OVERLAY)).await? {
-        for (name, server) in legacy_servers(plugin_root, CODEX_OVERLAY, &overlay).await? {
+        let entries = legacy_servers(plugin_root, CODEX_OVERLAY, &overlay).await?;
+        serde_json::to_writer(receipt, &entries).expect("a decoded JSON overlay can be serialized");
+        for (name, server) in entries {
             if let Some(Value::Object(entry)) = servers.get_mut(&name)
                 && entry.contains_key(COMMAND_MEMBER)
                 && let Value::Object(overlay) = server

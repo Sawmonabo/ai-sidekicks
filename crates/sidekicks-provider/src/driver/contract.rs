@@ -19,10 +19,10 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
-use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
-use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
+use sidekicks_contracts::session::controls::methods::{
+    SessionCommandAnswer, TerminalProviderSession,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
     SessionAutoMemoryUpdateResponse, SessionHookListResponse, SessionMemoryReadResponse,
@@ -52,7 +52,9 @@ use crate::driver::contract::sign_in::{
 use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
 use crate::driver::mcp_server::project_servers::ProjectMcpServers;
-use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
+use crate::driver::mcp_server::read::{
+    McpLegRequest, McpLiveLeg, McpServersReadRequest, ProviderMcpServersReading,
+};
 use crate::driver::mcp_server::resources::{
     McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
 };
@@ -242,10 +244,8 @@ pub trait ProviderDriver:
         params: RespondToRequestParams,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Answers the person's verdict on a plan: a request the provider holds open for it is
-    /// answered with the verdict, `NotHeld` once it was answered or withdrawn; a plan holding no
-    /// request moves the session to Build for a build and answers its follow-up message. Fails as
-    /// the answer's write or the mode move fails.
+    /// Answers a pending plan, returning `NotHeld` if answered or withdrawn. Without a held
+    /// request, a build moves to Build and sends the follow-up. Fails on a write or mode error.
     fn answer_plan(
         &self,
         params: AnswerPlanParams,
@@ -495,13 +495,18 @@ pub trait ProviderDriver:
         Box::pin(async {})
     }
 
+    /// Reads a live session server registration. Drivers whose status ids are stored
+    /// runtime bindings can leave the lookup to the caller.
+    fn mcp_live_leg(&self, _leg: McpLegRequest) -> Option<McpLiveLeg> {
+        None
+    }
+
     /// Reopens one provider-owned server on the named live leg and publishes its status.
     /// Refuses a retired leg or a server the provider no longer admits there.
     fn reconnect_mcp_server(
         &self,
-        session_id: SessionId,
-        binding_id: RuntimeBindingId,
-        binding: McpServerBindingRef,
+        leg: McpLegRequest,
+        observed: Option<McpLiveLeg>,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// How to write tool settings in a declaration, absent for daemon-enforced settings.
@@ -510,13 +515,9 @@ pub trait ProviderDriver:
     }
 
     /// The account's own sign-in for this binding, if the provider keeps its credentials.
-    #[expect(
-        unused_variables,
-        reason = "only drivers with native sign-in read the binding"
-    )]
     fn native_mcp_sign_in(
         self: Arc<Self>,
-        binding: &McpServerBindingRef,
+        _binding: &McpServerBindingRef,
     ) -> Option<Arc<dyn McpNativeSignIn>> {
         None
     }
@@ -831,9 +832,8 @@ pub trait ProviderDriver:
         Ok(Vec::new())
     }
 
-    /// The sessions a person typed in a terminal that run inside the provider's shared service;
-    /// empty for a provider that keeps none, or while its switch is off. Fails when the service is
-    /// on but the list cannot be read.
+    /// Lists terminal sessions on the shared service, empty when off or unsupported.
+    /// Fails if an enabled service cannot provide its list.
     fn list_terminal_sessions(
         &self,
     ) -> BoxFuture<'_, Result<Vec<TerminalProviderSession>, DriverError>> {
@@ -862,8 +862,7 @@ pub trait ProviderDriver:
         Vec::new()
     }
 
-    /// Removes the settings files a stopped daemon's provider processes left. Fails as a removal
-    /// fails.
+    /// Removes a stopped daemon’s provider settings files. Fails on a removal error.
     fn remove_left_settings_files(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         // A driver whose processes write no settings file leaves none.
         Box::pin(async { Ok(()) })

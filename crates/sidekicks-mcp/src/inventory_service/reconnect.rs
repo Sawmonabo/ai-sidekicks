@@ -9,20 +9,38 @@ use sidekicks_contracts::mcp::server::requests::{
 };
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
 use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg, McpPluginLaunch};
+use sidekicks_provider::port::tool_server_route::FrontedConnection;
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
-use super::McpInventoryService;
-use crate::binding::resolver::{McpBindingRow, placed_root_path};
+use super::{McpBindingRead, McpInventoryService, collect_plugin_checks};
+use crate::binding::resolver::placed_root_path;
 use crate::binding::store::McpBindingKey;
-use crate::binding::{binding_fields, check_policy, declared_root};
+use crate::binding::{binding_fields, declared_root};
 use crate::client::McpClient;
 use crate::errors::McpRefusal;
+
+#[derive(PartialEq)]
+struct SessionRoots {
+    project: Option<PlacedPath>,
+    working: Option<PlacedPath>,
+}
+
+#[derive(PartialEq)]
+struct LegScope {
+    roots: SessionRoots,
+    account: ProviderAccountId,
+    disabled: bool,
+    live: Option<McpLiveLeg>,
+}
 
 impl McpInventoryService {
     /// Reopens each matching leg through its current owner. Refuses an unlisted server,
@@ -47,9 +65,6 @@ impl McpInventoryService {
                     .into(),
                 )
             })?;
-        let row = self
-            .resolve_binding(&binding, driver.as_ref(), true)
-            .await?;
         let key = McpBindingKey::of(&binding);
         let targets: Vec<_> = self
             .sources
@@ -64,31 +79,134 @@ impl McpInventoryService {
             .collect();
         if targets.is_empty() {
             if let Some(session) = session_id {
-                self.session_root(*session).await?;
+                self.session_roots(*session).await?;
             }
             return Err(not_running(&binding));
         }
+        let selected = matches!(&binding, McpServerBindingRef::Plugin { .. })
+            && driver.session_mcp_servers().is_some();
+        let fronts = targets
+            .iter()
+            .map(|leg| {
+                client
+                    .registered_front(leg.session_id, &leg.binding_id, &binding)
+                    .map_err(|_| not_running(&binding))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut context = self.read_context().await?;
+        let mut scopes = Vec::new();
+        let mut checks = Vec::new();
         for leg in &targets {
-            self.check_leg(leg, &row).await?;
+            let scope = self.leg_scope(leg, &binding, driver.as_ref()).await?;
+            if scope.live.is_some()
+                && let Some(working) = &scope.roots.working
+            {
+                if scope
+                    .roots
+                    .project
+                    .as_ref()
+                    .is_some_and(|root| root.place != working.place)
+                {
+                    return Err(not_running(&binding));
+                }
+                context.include(working);
+            }
+            if selected {
+                collect_plugin_checks(
+                    &mut checks,
+                    &binding,
+                    None,
+                    scope.roots.project.as_ref(),
+                    scope.roots.working.as_ref(),
+                    false,
+                );
+            }
+            scopes.push(scope);
+        }
+        let result = self
+            .resolve_binding(&binding, driver.as_ref(), context, true, &checks)
+            .await;
+        for ((leg, scope), front) in targets.iter().zip(&scopes).zip(&fronts) {
+            if &self.leg_scope(leg, &binding, driver.as_ref()).await? != scope
+                || front
+                    .as_ref()
+                    .is_some_and(|server| !server.is_registered(&leg.binding_id))
+            {
+                return Err(not_running(&binding));
+            }
+        }
+        let read = result?;
+        if !self
+            .sources
+            .attribution
+            .is_current_read(binding.provider(), read.stamp)
+        {
+            return Err(not_running(&binding));
+        }
+        // Check all current selections before changing the first connection. An unavailable
+        // catalog must not permanently retire a server whose grant may still be valid.
+        let mut prepared = Vec::new();
+        for ((leg, scope), front) in targets.iter().zip(&scopes).zip(&fronts) {
+            let selection = self
+                .check_leg(scope, &read, driver.as_ref())
+                .map_err(|reason| HandlerError::Refused(reason.into()))?;
+            let replace = match front {
+                Some(server) => !server
+                    .matches_revision()
+                    .await
+                    .map_err(|_| {
+                        HandlerError::Refused(
+                            McpRefusal::ServerConfigUnreadable {
+                                binding: Box::new(binding.clone()),
+                            }
+                            .into(),
+                        )
+                    })?
+                    .ok_or_else(|| not_running(&binding))?,
+                None => false,
+            };
+            if &self.leg_scope(leg, &binding, driver.as_ref()).await? != scope
+                || front
+                    .as_ref()
+                    .is_some_and(|server| !server.is_registered(&leg.binding_id))
+            {
+                return Err(not_running(&binding));
+            }
+            prepared.push((selection, replace));
         }
 
         let single = targets.len() == 1;
         let mut legs = Vec::with_capacity(targets.len());
-        for mut target in targets {
-            let failed = match client
-                .reconnect(target.session_id, &target.binding_id, &binding)
-                .await
-            {
-                Some(Ok(())) => false,
-                Some(Err(_)) => true,
-                None => match driver
-                    .reconnect_mcp_server(
-                        target.session_id,
-                        target.binding_id.clone(),
-                        binding.clone(),
-                    )
-                    .await
-                {
+        for (((mut target, scope), front), (selection, replace)) in
+            targets.into_iter().zip(scopes).zip(fronts).zip(prepared)
+        {
+            let current = self.leg_scope(&target, &binding, driver.as_ref()).await;
+            let held = current.as_ref().ok() == Some(&scope)
+                && self
+                    .sources
+                    .attribution
+                    .is_current_read(binding.provider(), read.stamp)
+                && front
+                    .as_ref()
+                    .is_none_or(|server| server.is_registered(&target.binding_id));
+            let failed = if !held {
+                if legs.is_empty() {
+                    return Err(not_running(&binding));
+                }
+                true
+            } else if let Some(server) = front.as_ref().filter(|_| !replace) {
+                server.reconnect(&target.binding_id).await.is_err()
+            } else {
+                if let Some(server) = front {
+                    server.retire();
+                }
+                let leg = McpLegRequest {
+                    session: target.session_id,
+                    registration: target.binding_id.clone(),
+                    binding: binding.clone(),
+                    selection,
+                };
+                match driver.reconnect_mcp_server(leg, scope.live).await {
                     Ok(()) => false,
                     Err(error) if single => return Err(error.into()),
                     Err(error) => {
@@ -98,7 +216,7 @@ impl McpInventoryService {
                         );
                         true
                     }
-                },
+                }
             };
             let current = self
                 .sources
@@ -110,7 +228,11 @@ impl McpInventoryService {
                     leg.binding_id == target.binding_id && leg.session_id == target.session_id
                 });
             if let Some(current) = current
-                && (!failed || current.status == McpServerStatus::Failed)
+                && (!failed
+                    || matches!(
+                        current.status,
+                        McpServerStatus::Failed | McpServerStatus::NeedsAuth
+                    ))
             {
                 legs.push(current);
             } else {
@@ -123,7 +245,7 @@ impl McpInventoryService {
         Ok(McpServerReconnectResponse { legs })
     }
 
-    async fn session_root(&self, session: SessionId) -> Result<Option<PlacedPath>, HandlerError> {
+    async fn session_roots(&self, session: SessionId) -> Result<SessionRoots, HandlerError> {
         let folder = self
             .sources
             .reads
@@ -138,24 +260,50 @@ impl McpInventoryService {
                     HandlerError::Internal(Box::new(source))
                 }
             })?;
-        if folder.shape != SessionShape::Project {
-            return Ok(None);
-        }
-        folder
-            .repository
-            .map(|repository| placed_root_path(&repository.repository_root, folder.place.as_ref()))
-            .transpose()
-            .map_err(|error| HandlerError::Internal(Box::new(error)))
+        let placed = |path: &std::path::Path| {
+            placed_root_path(path, folder.place.as_ref())
+                .map_err(|error| HandlerError::Internal(Box::new(error)))
+        };
+        let project = if folder.shape == SessionShape::Project {
+            folder
+                .repository
+                .as_ref()
+                .map(|repo| placed(&repo.repository_root))
+                .transpose()?
+        } else {
+            None
+        };
+        let working = folder.working_folder.as_deref().map(placed).transpose()?;
+        Ok(SessionRoots { project, working })
     }
 
-    async fn check_leg(
+    async fn leg_scope(
         &self,
         leg: &McpServerLegStatus,
-        row: &McpBindingRow,
-    ) -> Result<(), HandlerError> {
-        let declaration = &row.declaration;
-        let binding = &declaration.binding;
-        let root = self.session_root(leg.session_id).await?;
+        binding: &McpServerBindingRef,
+        driver: &dyn ProviderDriver,
+    ) -> Result<LegScope, HandlerError> {
+        let mut roots = self.session_roots(leg.session_id).await?;
+        if driver.session_mcp_servers().is_some() {
+            let live = driver
+                .mcp_live_leg(McpLegRequest {
+                    session: leg.session_id,
+                    registration: leg.binding_id.clone(),
+                    binding: binding.clone(),
+                    selection: None,
+                })
+                .ok_or_else(|| not_running(binding))?;
+            if live.project != roots.project {
+                return Err(not_running(binding));
+            }
+            roots.working = Some(live.folder.clone());
+            return Ok(LegScope {
+                roots,
+                account: live.account.clone(),
+                disabled: !live.enabled,
+                live: Some(live),
+            });
+        }
         let binding_id = leg.binding_id.clone();
         let runtime = self
             .sources
@@ -167,65 +315,110 @@ impl McpInventoryService {
             .map_err(|error| HandlerError::Internal(Box::new(error)))?
             .map_err(|error| HandlerError::Internal(Box::new(error)))?
             .ok_or_else(|| not_running(binding))?;
-        let account = &runtime.spawn_config.provider_account_id;
-        check_policy(
-            binding,
-            &declaration.kept_out_by,
-            root.as_ref(),
-            Some(account),
-        )
-        .map_err(|reason| HandlerError::Refused(reason.into()))?;
-        let stored = row.stored.as_ref().ok_or_else(|| {
-            HandlerError::Refused(
-                McpRefusal::BindingStoreUnavailable {
-                    cause: None,
-                    source: None,
-                }
-                .into(),
-            )
-        })?;
-        let disabled = declaration.disabled_in.iter().any(|origin| match origin {
-            McpOverrideOrigin::Placed(path) => Some(path) == root.as_ref(),
+        if runtime.provider_name != *binding.provider() {
+            return Err(not_running(binding));
+        }
+        let disabled = runtime
+            .spawn_config
+            .tool_servers
+            .as_ref()
+            .is_some_and(|servers| {
+                servers
+                    .iter()
+                    .any(|server| server.binding == *binding && !server.is_enabled)
+            });
+        Ok(LegScope {
+            roots,
+            account: runtime.spawn_config.provider_account_id,
+            disabled,
+            live: None,
+        })
+    }
+
+    fn check_leg(
+        &self,
+        scope: &LegScope,
+        read: &McpBindingRead,
+        driver: &dyn ProviderDriver,
+    ) -> Result<Option<McpPluginLaunch>, McpRefusal> {
+        let row = &read.row;
+        let declaration = &row.declaration;
+        let binding = &declaration.binding;
+        let account = &scope.account;
+        let root = scope.roots.project.as_ref();
+        let selected = self.selected_server(read, driver, root, Some(account), false)?;
+        let working = scope
+            .roots
+            .working
+            .as_ref()
+            .filter(|_| selected.is_some())
+            .or(root);
+        let current = if let Some((principal, path)) = selected.as_ref().zip(working)
+            && working != root
+        {
+            self.checkout_selection(read, driver, principal, path, Some(account), false)?
+        } else {
+            None
+        };
+        let plugin = selected.as_ref().and_then(|server| server.plugin.as_ref());
+        let active = current
+            .as_ref()
+            .or(selected.as_ref())
+            .and_then(|server| server.plugin.as_ref());
+        let stored = row
+            .stored
+            .as_ref()
+            .ok_or(McpRefusal::BindingStoreUnavailable {
+                cause: None,
+                source: None,
+            })?;
+        let applies = |origin: &McpOverrideOrigin| match origin {
+            McpOverrideOrigin::Placed(path) => Some(path) == root || Some(path) == working,
             McpOverrideOrigin::ManagedLayer(layer) => layer
                 .provider_account_id
                 .as_ref()
                 .is_none_or(|id| id == account),
-        });
-        if row.own_switch() != Some(true)
-            || disabled
-            || self
-                .sources
-                .attribution
-                .is_disabled_at(binding, root.as_ref())
-            || runtime.provider_name != *binding.provider()
-            || declared_root(binding).is_some_and(|project| Some(&project) != root.as_ref())
-            || matches!(binding,McpServerBindingRef::Connector{scope_ref,..} if scope_ref!=account)
+        };
+        if scope.disabled
+            || row.own_switch() != Some(true)
+            || declaration.disabled_in.iter().any(applies)
+            || declared_root(binding).is_some_and(|project| Some(&project) != root)
+            || matches!(
+                binding,
+                McpServerBindingRef::Connector { scope_ref, .. } if scope_ref != account
+            )
             || declaration.plugin_verdict.is_some()
-            || root.as_ref().is_some_and(|project| {
-                declaration
-                    .superseded_in
-                    .contains(&McpOverrideOrigin::Placed(project.clone()))
-            })
-            || runtime
-                .spawn_config
-                .tool_servers
+            || (selected.is_none() && declaration.superseded_in.iter().any(applies))
+            || read
+                .context
+                .attached_projects
+                .iter()
+                .any(|(id, path)| Some(path) == root && stored.switched_off_in.contains(id))
+        {
+            return Err(McpRefusal::ServerNotRunning {
+                binding: Box::new(binding.clone()),
+            });
+        }
+        if let (Some(root), Some(folder)) = (
+            selected
                 .as_ref()
-                .is_some_and(|servers| {
-                    servers
-                        .iter()
-                        .any(|server| server.binding == *binding && !server.is_enabled)
-                })
+                .and_then(|server| server.declared.as_ref()),
+            current.as_ref().and_then(|server| server.declared.as_ref()),
+        ) && !root.tool_defaults.permits_selection(&folder.tool_defaults)
         {
-            return Err(not_running(binding));
+            return Err(McpRefusal::ServerNotRunning {
+                binding: Box::new(binding.clone()),
+            });
         }
-        if !stored.switched_off_in.is_empty()
-            && let Some(root) = root
-            && let Some(project) = self.attached_project_at(&root).await?
-            && stored.switched_off_in.contains(&project)
+        if let (Some(root), Some(active)) = (plugin, active)
+            && (root.receipt != active.receipt
+                || !root.tool_defaults.permits_selection(&active.tool_defaults))
         {
-            return Err(not_running(binding));
+            return Err(McpRefusal::ServerNotRunning {
+                binding: Box::new(binding.clone()),
+            });
         }
-        Ok(())
+        Ok(active.cloned())
     }
 }
 

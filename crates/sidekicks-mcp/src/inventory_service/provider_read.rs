@@ -61,6 +61,7 @@ impl McpInventoryService {
             probe,
             landing,
             asks_plugin_verdicts,
+            plugin_checks,
         } = ask;
         let provider_account_ids = provider_account_ids(provider, context)?;
         let attached_roots = context.attached_roots();
@@ -98,6 +99,7 @@ impl McpInventoryService {
             provider_account_ids,
             is_refresh,
             asks_plugin_verdicts,
+            plugin_checks,
             probe,
             emulated_local_bindings: private.unwrap_or_default(),
         };
@@ -171,7 +173,20 @@ impl McpInventoryService {
         if stored.is_some() {
             self.keep_probe_readings(probes);
         }
+        let connectors: Vec<_> = reading
+            .account_servers
+            .iter()
+            .filter(|entry| {
+                entry.declarations.is_none()
+                    && !reading
+                        .failed_accounts
+                        .iter()
+                        .any(|failed| failed.provider_account_id == entry.provider_account_id)
+            })
+            .map(|entry| entry.provider_account_id.clone())
+            .collect();
         if is_newest
+            && connectors.is_empty()
             && reading.failed_roots.is_empty()
             && reading.failed_accounts.is_empty()
             && reading.refused_config_files.is_empty()
@@ -182,8 +197,10 @@ impl McpInventoryService {
         Ok((
             rows,
             McpUnreadConfig {
+                stamp: stored.is_some().then_some(stamp),
                 roots: reading.failed_roots,
                 accounts: reading.failed_accounts,
+                connectors,
                 config_files: reading.refused_config_files,
             },
             reading.server_policy.provider_policies,

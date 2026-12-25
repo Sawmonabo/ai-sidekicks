@@ -174,10 +174,10 @@ async fn a_failing_store_leaves_its_rows_out_of_the_list_and_an_unknown_binding_
             account_servers: vec![McpAccountServers {
                 provider_account_id: ProviderAccountId::new("account-1".to_owned())
                     .expect("an account id"),
-                declarations: vec![McpServerDeclaration {
+                declarations: Some(vec![McpServerDeclaration {
                     is_read_only: true,
                     ..declaration_of(connector, &driver_switched_off_at)
-                }],
+                }]),
             }],
             probe_readings: Vec::new(),
             failed_roots: Vec::new(),

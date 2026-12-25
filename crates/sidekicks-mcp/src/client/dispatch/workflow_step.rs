@@ -28,7 +28,6 @@ use sidekicks_workflow::secrets::redaction::RunRedaction;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::watch;
 
-use crate::binding::declared_root;
 use crate::binding::store::McpBindingKey;
 use crate::client::connection::McpServerConnection;
 use crate::client::connection::standing::McpStandingConnection;
@@ -40,7 +39,7 @@ use crate::client::tasks::{McpTaskContact, McpTaskDispatchIdentity, McpToolCall,
 use crate::client::{ConnectionOwner, McpClient, StandingKey};
 use crate::command_receipts::read_step_receipt;
 use crate::inventory_service::McpInventoryService;
-use crate::inventory_service::tool::WorkflowServer;
+use crate::inventory_service::tool::{WorkflowGrant, WorkflowToolApproval};
 use crate::sign_in::service::SignInService;
 
 /// Calls the tools workflow steps call: each over its session's standing connection to the
@@ -83,7 +82,13 @@ impl McpStepToolCaller {
         let contact = watch::Sender::new(McpTaskContact::Reached);
         let answer = self
             .dispatch
-            .call(standing, take_call(&mut call), &contact, &call.cancel)
+            .call(
+                standing,
+                standing.current(),
+                take_call(&mut call),
+                &contact,
+                &call.cancel,
+            )
             .await;
         finish(answer, &call.command_id, None).await
     }
@@ -179,16 +184,25 @@ impl WorkflowTools {
         key: StandingKey,
         standing: &McpStandingConnection,
         target: StepToolTarget<'_>,
-        server: Arc<WorkflowServer>,
+        approval: &mut WorkflowToolApproval,
     ) -> Result<Arc<McpServerConnection>, PortError> {
         let _hold = self.openings.acquire(key.clone()).await;
+        let services = &self.services;
+        services
+            .inventory
+            .check_workflow_selection(target, approval)
+            .await?;
+        let server = Arc::clone(&approval.server);
         if let Some(connection) = standing.current()
             && !connection.service.is_closed()
-            && connection.scope.workflow.as_ref() == Some(&server)
+            && connection
+                .scope
+                .workflow
+                .as_ref()
+                .is_some_and(|grant| grant.renew(approval))
         {
             return Ok(connection);
         }
-        let services = &self.services;
         let binding = target.binding;
         let providers = &services.inventory.sources.providers;
         let driver = providers.lookup(binding.provider())?;
@@ -241,11 +255,16 @@ impl WorkflowTools {
             .read_mcp_server_reach(McpServerLaunch {
                 sandboxed: target.permission_level == PermissionLevel::Sandboxed,
                 binding: binding.clone(),
-                root_folder: declared_root(binding).map(|root| root.path.as_str().into()),
+                root_folder: server.root_folder.clone(),
+                entry_revision: server.entry_revision,
                 guest: guest.clone(),
                 working_folder: target.working_folder.to_owned(),
                 environment,
             })
+            .await?;
+        services
+            .inventory
+            .check_workflow_selection(target, approval)
             .await?;
         let client = &self.caller.client;
         let mut scope = client.connection_scope(key.0, binding.server_name().clone());
@@ -265,11 +284,46 @@ impl WorkflowTools {
         if !server.lifetime.is_current() {
             return Err("The MCP server was removed.".into());
         }
-        scope.workflow = Some(server);
+        let grant = Arc::new(WorkflowGrant::new(&services.inventory, approval));
+        scope.workflow = Some(Arc::clone(&grant));
         let connection =
             McpServerConnection::reach(scope, reach, &services.spawner, Some(&services.sign_ins))
                 .await?;
-        Ok(client.publish_connection(key, connection).await)
+        // Initialization can outlast a project, account or tool setting change. Check
+        // fresh provider evidence before publishing, then check any wait on the old peer.
+        let authorized = services
+            .inventory
+            .hold_workflow_tool(target, approval)
+            .await;
+        match authorized {
+            Ok(Some(hold)) if grant.renew(approval) => drop(hold),
+            Ok(hold) => {
+                drop(hold);
+                connection.close().await;
+                return Err("The tool’s settings changed during startup.".into());
+            }
+            Err(error) => {
+                connection.close().await;
+                return Err(error);
+            }
+        }
+        let opened = client.publish_connection(key.clone(), connection).await;
+        if let Err(error) = services
+            .inventory
+            .check_workflow_selection(target, approval)
+            .await
+        {
+            client.withdraw(&key, &opened);
+            return Err(error);
+        }
+        if !grant.renew(approval)
+            || !standing
+                .current()
+                .is_some_and(|live| Arc::ptr_eq(&live, &opened))
+        {
+            return Err("The workflow’s tool connection changed during startup.".into());
+        }
+        Ok(opened)
     }
 
     // Before a claim, a cancellation can drop the entire read, including a partial tool listing.
@@ -302,11 +356,12 @@ impl StepToolCaller for WorkflowTools {
             let inventory = &self.services.inventory;
             let selection = self
                 .before_dispatch(&standing, call, async {
-                    let approval = inventory.workflow_tool_approval(target, &call.tool).await?;
-                    let connection = self
-                        .open(key, &standing, target, Arc::clone(&approval.server))
-                        .await?;
+                    let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
+                    let connection = self.open(key, &standing, target, &mut approval).await?;
                     let (metadata, revision) = connection.tool(call.tool.as_str()).await?;
+                    inventory
+                        .check_workflow_selection(target, &mut approval)
+                        .await?;
                     let tool = DispatchTool {
                         connection,
                         is_task_tool: metadata.is_task_tool,
@@ -315,7 +370,7 @@ impl StepToolCaller for WorkflowTools {
                     Ok((approval, metadata.annotations, tool))
                 })
                 .await?;
-            let (approval, annotations, tool) = match selection {
+            let (mut approval, annotations, tool) = match selection {
                 Break(end) => return Ok(StepToolPreparation::Ended(end)),
                 Continue(selected) => selected,
             };
@@ -328,7 +383,7 @@ impl StepToolCaller for WorkflowTools {
             };
             let dispatch = async move {
                 let _tracked = standing.track();
-                let check = inventory.hold_workflow_tool(target, &call.tool, &approval);
+                let check = inventory.hold_workflow_tool(target, &mut approval);
                 let hold = match self.before_dispatch(&standing, call, check).await? {
                     Break(end) => return Ok(Some(end)),
                     Continue(Some(hold)) if tool.is_current(&standing) => hold,
@@ -390,8 +445,8 @@ impl StepToolCaller for WorkflowTools {
                 let feed = client.standing_for(key.clone());
                 let _tracked = feed.track();
                 let open = async {
-                    let approval = inventory.workflow_tool_approval(target, &call.tool).await?;
-                    self.open(key, &feed, target, approval.server).await
+                    let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
+                    self.open(key, &feed, target, &mut approval).await
                 };
                 match self.before_dispatch(&feed, call, open).await? {
                     Break(end) => return Ok(Some(end)),

@@ -250,6 +250,10 @@ async fn read_scripted(
                 }}),
             );
         }
+        let request = script.next_sent().await;
+        assert_eq!(request["method"], "config/read");
+        assert!(request["params"]["cwd"].is_null());
+        script.answer(&request, &home);
     };
     let (reading, ()) = tokio::join!(
         read_codex_mcp_config(&connection, Path::new(HOME), plugin_home, roots),

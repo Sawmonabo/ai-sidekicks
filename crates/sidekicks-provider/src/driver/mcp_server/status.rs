@@ -115,6 +115,15 @@ pub enum SessionSwitchOffs {
     Unread,
 }
 
+/// The current owner of a verified plugin. Only a daemon route can reuse a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum McpPluginRoute {
+    /// The provider must open this transport with its own authority.
+    Native,
+    /// The daemon can open the specified revision of the selected program.
+    Fronted(blake3::Hash),
+}
+
 /// The status sink the daemon hands a driver, bound to the leg at spawn. Neither reporting method
 /// returns anything or is awaited, so a slow reader cannot hold back the provider's status stream.
 pub trait McpServerStatusSink: Send + Sync {
@@ -144,6 +153,30 @@ pub trait McpServerStatusSink: Send + Sync {
     ) -> BoxFuture<'static, Result<Vec<crate::driver::session_control::SessionToolServer>, String>>
     {
         ready(Ok(saved)).boxed()
+    }
+
+    /// A provider whose grants can change during a call checks its current table here.
+    fn permits_binding(&self, _binding: &McpServerBindingRef) -> bool {
+        true
+    }
+
+    /// Read the active selection. A withdrawn selection has no owner. An unreadable
+    /// selection prevents reuse without retiring a previously admitted route.
+    fn plugin_route(
+        &self,
+        _binding: McpServerBindingRef,
+    ) -> BoxFuture<'static, Result<Option<McpPluginRoute>, String>> {
+        ready(Ok(None)).boxed()
+    }
+
+    /// Check an execution folder's selection against the project's current permissions.
+    fn permits_plugin(
+        &self,
+        _account: sidekicks_contracts::provider::account::record::ProviderAccountId,
+        _binding: McpServerBindingRef,
+        _selection: super::read::McpPluginLaunch,
+    ) -> BoxFuture<'static, Result<bool, String>> {
+        ready(Ok(false)).boxed()
     }
 
     /// Reads this leg's tool settings for exactly the effective bindings the provider named.

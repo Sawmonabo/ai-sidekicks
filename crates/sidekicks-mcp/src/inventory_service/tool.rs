@@ -1,6 +1,8 @@
 //! Tool settings for the inventory and a live call share the declaration and its stored overrides.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::mcp::server::inventory::{
     McpOverrideOrigin, McpServerIdempotencyClass, McpToolOverride, McpToolReading, McpToolSetting,
@@ -13,26 +15,85 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::tool_call::StepToolTarget;
 
-use super::{McpBindingKey, McpInventoryService, McpProviderReadAsk};
+use super::{AUTHORIZATION_ATTEMPTS, McpBindingKey, McpInventoryService, collect_plugin_checks};
 use crate::binding::declared_root;
+use crate::binding::resolver::placed_root_path;
 
 /// The authority a step must still have when its approved call is dispatched.
-#[derive(PartialEq, Eq)]
 pub(crate) struct WorkflowToolApproval {
     /// The setting in force for this binding and tool.
     pub(crate) mode: McpApprovalMode,
     /// The declaration that authorized opening the connection.
     pub(crate) server: Arc<WorkflowServer>,
+    stamp: u64,
+    config_revision: u64,
+    name: McpToolName,
 }
 
 /// A change here requires opening a fresh connection. This view has no credential values.
 #[derive(PartialEq, Eq)]
 pub(crate) struct WorkflowServer {
     launch_digest: blake3::Hash,
+    /// The folder where the provider must resolve this binding again.
+    pub(crate) root_folder: Option<PathBuf>,
+    /// The version of the complete declaration that authorized this launch.
+    pub(crate) entry_revision: Option<blake3::Hash>,
     /// Removal invalidates a pending approval even if the same name is added again.
     pub(crate) lifetime: McpBindingLifetime,
     /// A change of the active account requires checking the new account's policy.
     account: Option<ProviderAccountId>,
+}
+
+/// A connection's permission to continue a listing. Pages never trigger a provider
+/// inventory read. The owner rechecks the complete selection after opening and at claim.
+pub(crate) struct WorkflowGrant {
+    /// The exact selection that opened this transport.
+    pub(crate) server: Arc<WorkflowServer>,
+    inventory: Weak<McpInventoryService>,
+    config_revision: AtomicU64,
+}
+
+impl WorkflowGrant {
+    /// Bind startup and subsequent pages to the approved server and current settings.
+    pub(crate) fn new(
+        inventory: &Arc<McpInventoryService>,
+        approval: &WorkflowToolApproval,
+    ) -> Self {
+        Self {
+            server: Arc::clone(&approval.server),
+            inventory: Arc::downgrade(inventory),
+            config_revision: AtomicU64::new(approval.config_revision),
+        }
+    }
+
+    /// An edit can concern a different server. Keep this connection only on fresh proof
+    /// of the same launch, never rolling back a newer concurrent check.
+    pub(crate) fn renew(&self, approval: &WorkflowToolApproval) -> bool {
+        if self.server != approval.server {
+            return false;
+        }
+        self.config_revision
+            .fetch_max(approval.config_revision, Ordering::Release);
+        true
+    }
+
+    /// Require the same active account and no intervening governance edit.
+    pub(crate) async fn permits_listing(&self, binding: &McpServerBindingRef) -> bool {
+        let Some(inventory) = self.inventory.upgrade() else {
+            return false;
+        };
+        if !matches!(binding, McpServerBindingRef::Connector { .. })
+            && !inventory
+                .current_account(binding.provider())
+                .await
+                .is_ok_and(|account| account == self.server.account)
+        {
+            return false;
+        }
+        self.server.lifetime.is_current()
+            && inventory.sources.tracker.notice_board().config_revision()
+                == self.config_revision.load(Ordering::Acquire)
+    }
 }
 
 impl McpInventoryService {
@@ -43,66 +104,100 @@ impl McpInventoryService {
         target: StepToolTarget<'_>,
         name: &McpToolName,
     ) -> Result<WorkflowToolApproval, PortError> {
+        let config_revision = self.sources.tracker.notice_board().config_revision();
         let binding = target.binding;
         let lifetime = self.sources.attribution.binding_lifetime(binding);
         let provider = binding.provider();
         let driver = self.sources.providers.lookup(provider)?;
-        let context = self.read_context().await?;
-        let root = target
+        let account = if let McpServerBindingRef::Connector { scope_ref, .. } = binding {
+            Some(scope_ref.clone())
+        } else {
+            self.current_account(provider).await?
+        };
+        let mut context = self.read_context().await?;
+        let project = target
             .project
             .map(|project| {
                 context
                     .attached_projects
                     .iter()
                     .find(|(id, _)| *id == project)
-                    .map(|(_, root)| root)
+                    .map(|(_, root)| root.clone())
                     .ok_or("The workflow’s project is detached.")
             })
             .transpose()?;
+        let root = project.as_ref();
+        let is_plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
+        let execution = (driver.session_mcp_servers().is_some()
+            && !matches!(binding, McpServerBindingRef::Connector { .. }))
+        .then(|| placed_root_path(target.working_folder, target.place))
+        .transpose()?;
+        if let Some(working) = &execution {
+            if root.is_some_and(|root| root.place != working.place) {
+                return Err("The selected server belongs to another environment.".into());
+            }
+            context.include(working);
+        }
+        let mut checks = Vec::new();
+        if let Some(working) = execution.as_ref().filter(|_| is_plugin) {
+            collect_plugin_checks(
+                &mut checks,
+                binding,
+                account.as_ref(),
+                root,
+                Some(working),
+                true,
+            );
+        }
+        let read = self
+            .resolve_binding(binding, driver.as_ref(), context, is_plugin, &checks)
+            .await?;
+        if !matches!(binding, McpServerBindingRef::Connector { .. })
+            && self.current_account(provider).await? != account
+        {
+            return Err("The provider account changed while checking this tool.".into());
+        }
         if declared_root(binding).is_some_and(|declared| root != Some(&declared)) {
             return Err("This MCP server belongs to another project.".into());
         }
-        let (rows, unread, _) = self
-            .read_resolved_rows(
-                provider,
-                driver.as_ref(),
-                &context,
-                if matches!(binding, McpServerBindingRef::Plugin { .. }) {
-                    McpProviderReadAsk::page()
-                } else {
-                    McpProviderReadAsk::declarations()
-                },
-            )
-            .await?;
-        let account = if let McpServerBindingRef::Connector { scope_ref, .. } = binding {
-            Some(scope_ref.clone())
-        } else {
-            self.current_account(provider).await?
-        };
-        unread.check_binding(binding, account.as_ref())?;
-        if unread.roots.iter().any(|failed| Some(&failed.root) == root) {
-            return Err("The project’s MCP configuration could not be read.".into());
-        }
-        let key = McpBindingKey::of(binding);
-        let (_, row) = rows
-            .into_iter()
-            .find(|(candidate, _)| *candidate == key)
-            .ok_or_else(|| unread.refuse_unlisted(binding))?;
+        let selected =
+            self.selected_server(&read, driver.as_ref(), root, account.as_ref(), true)?;
+        let row = &read.row;
         let stored = row
             .stored
             .as_ref()
             .ok_or("The binding store is unavailable.")?;
         let declaration = &row.declaration;
-        crate::binding::check_policy(binding, &declaration.kept_out_by, root, account.as_ref())?;
+        let working = if let Some((principal, path)) = selected.as_ref().zip(execution.as_ref())
+            && root != Some(path)
+        {
+            self.checkout_selection(
+                &read,
+                driver.as_ref(),
+                principal,
+                path,
+                account.as_ref(),
+                true,
+            )?
+        } else {
+            None
+        };
+        let active = working.as_ref().or(selected.as_ref());
+        let plugin = selected.as_ref().and_then(|server| server.plugin.as_ref());
+        let active_plugin = active.and_then(|server| server.plugin.as_ref());
+        if plugin.map(|entry| entry.receipt) != active_plugin.map(|entry| entry.receipt) {
+            return Err("The selected plugin is different in the working folder.".into());
+        }
         let applies = |origin: &McpOverrideOrigin| match origin {
-            McpOverrideOrigin::Placed(path) => Some(path) == root,
+            McpOverrideOrigin::Placed(path) => {
+                Some(path) == root || Some(path) == execution.as_ref()
+            }
             McpOverrideOrigin::ManagedLayer(layer) => layer
                 .provider_account_id
                 .as_ref()
                 .is_none_or(|id| Some(id) == account.as_ref()),
         };
         if row.own_switch() != Some(true)
-            || self.sources.attribution.is_disabled_at(binding, root)
             || target
                 .project
                 .is_some_and(|project| stored.switched_off_in.contains(&project))
@@ -111,41 +206,118 @@ impl McpInventoryService {
             return Err("The MCP server is disabled.".into());
         }
         if declaration.plugin_verdict.is_some()
-            || declaration.superseded_in.iter().any(applies)
-            || self
-                .sources
-                .attribution
-                .resolve(provider, root, binding.server_name())
-                .is_some_and(|resolved| resolved != *binding)
+            || (selected.is_none() && declaration.superseded_in.iter().any(applies))
         {
             return Err("This project does not load the selected MCP server.".into());
         }
-        let tool = tool_reading(
-            name,
-            None,
-            stored
+        let defaults = match plugin {
+            Some(launch) => &launch.tool_defaults,
+            None => stored
                 .native_tool_baseline
                 .as_ref()
                 .map_or(&declaration.tool_defaults, |baseline| &baseline.defaults),
-            &stored.tool_overrides,
-        );
+        };
+        let tool = tool_reading(name, None, defaults, &stored.tool_overrides);
         if !effective(tool.enabled) {
             return Err("The MCP tool is disabled.".into());
+        }
+        let mode = effective(tool.approval_mode);
+        for server in selected.iter().chain(&working) {
+            let defaults = if let Some(entry) = &server.declared {
+                &entry.tool_defaults
+            } else if let Some(launch) = &server.plugin {
+                &launch.tool_defaults
+            } else {
+                return Err("The server’s settings are unavailable.".into());
+            };
+            let current = tool_reading(name, None, defaults, &stored.tool_overrides);
+            if !effective(current.enabled) || effective(current.approval_mode) != mode {
+                return Err("The tool’s permissions differ in this working folder.".into());
+            }
         }
         if !lifetime.is_current() {
             return Err("The MCP server was removed.".into());
         }
         // The launch can include private arguments. Compare changes without keeping the values.
         let mut digest = blake3::Hasher::new();
-        serde_json::to_writer(&mut digest, &(&declaration.config, target.environment_rows))?;
+        serde_json::to_writer(
+            &mut digest,
+            &(
+                &declaration.config,
+                target.environment_rows,
+                target.permission_level,
+                target.place,
+            ),
+        )?;
+        digest.update(target.working_folder.as_os_str().as_encoded_bytes());
+        let entry_revision = active_plugin.map(|launch| launch.revision).or_else(|| {
+            active.and_then(|server| server.declared.as_ref().map(|entry| entry.revision))
+        });
+        let root_folder = if let Some(plugin) = plugin {
+            digest.update(plugin.revision.as_bytes());
+            Some(target.working_folder.to_owned())
+        } else {
+            declared_root(binding).map(|root| PathBuf::from(root.path.as_str()))
+        };
         Ok(WorkflowToolApproval {
-            mode: effective(tool.approval_mode),
+            mode,
+            stamp: read.stamp,
+            config_revision,
+            name: name.clone(),
             server: Arc::new(WorkflowServer {
                 launch_digest: digest.finalize(),
+                root_folder,
+                entry_revision,
                 lifetime,
                 account,
             }),
         })
+    }
+
+    async fn selection_is_current(
+        &self,
+        target: StepToolTarget<'_>,
+        approval: &WorkflowToolApproval,
+    ) -> Result<bool, PortError> {
+        let provider = target.binding.provider();
+        if !matches!(target.binding, McpServerBindingRef::Connector { .. })
+            && self.current_account(provider).await? != approval.server.account
+        {
+            return Err("The provider account changed while checking this tool.".into());
+        }
+        if !approval.server.lifetime.is_current() {
+            return Err("The MCP server was removed.".into());
+        }
+        Ok(
+            self.sources.tracker.notice_board().config_revision() == approval.config_revision
+                && self
+                    .sources
+                    .attribution
+                    .is_current_read(provider, approval.stamp),
+        )
+    }
+
+    /// A newer inventory might cover an unrelated binding. Check that this specific
+    /// launch and its approval still match before using even a standing connection.
+    pub(crate) async fn check_workflow_selection(
+        &self,
+        target: StepToolTarget<'_>,
+        approval: &mut WorkflowToolApproval,
+    ) -> Result<(), PortError> {
+        if self.selection_is_current(target, approval).await? {
+            return Ok(());
+        }
+        for _ in 0..AUTHORIZATION_ATTEMPTS {
+            let current = self.workflow_tool_approval(target, &approval.name).await?;
+            if self.selection_is_current(target, &current).await? {
+                if current.server == approval.server && current.mode == approval.mode {
+                    *approval = current;
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        Err("The tool’s configuration changed. Check the current settings.".into())
     }
 
     /// Checks the approval again and orders its receipt against edits. Returns `None` when
@@ -153,22 +325,24 @@ impl McpInventoryService {
     pub(crate) async fn hold_workflow_tool(
         &self,
         target: StepToolTarget<'_>,
-        name: &McpToolName,
-        approval: &WorkflowToolApproval,
+        approval: &mut WorkflowToolApproval,
     ) -> Result<Option<KeyHold<'_, McpBindingKey>>, PortError> {
-        let board = self.sources.tracker.notice_board();
-        loop {
-            let revision = board.config_revision();
-            let current = self.workflow_tool_approval(target, name).await?;
+        for _ in 0..AUTHORIZATION_ATTEMPTS {
+            let current = self.workflow_tool_approval(target, &approval.name).await?;
             // Never block edits on a driver read. If an edit landed during it, read again.
             let hold = self
                 .binding_locks
                 .acquire(McpBindingKey::of(target.binding))
                 .await;
-            if revision == board.config_revision() {
-                return Ok((current == *approval).then_some(hold));
+            if self.selection_is_current(target, &current).await? {
+                if current.server != approval.server || current.mode != approval.mode {
+                    return Ok(None);
+                }
+                *approval = current;
+                return Ok(Some(hold));
             }
         }
+        Err("The tool’s configuration changed. Check the current settings.".into())
     }
 }
 

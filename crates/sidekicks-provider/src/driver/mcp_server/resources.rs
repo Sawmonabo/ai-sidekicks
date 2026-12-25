@@ -90,8 +90,10 @@ pub struct McpServerLaunch {
     pub guest: Option<std::sync::Arc<crate::wsl::GuestHome>>,
     /// The exact provider, scope and name selected for this call.
     pub binding: McpServerBindingRef,
-    /// Where the binding is declared, for a server declared in a project.
+    /// The declaration's root, or the project whose config selected the plugin.
     pub root_folder: Option<PathBuf>,
+    /// The complete provider entry or installed plugin selected for a workflow.
+    pub entry_revision: Option<blake3::Hash>,
     /// The directory where this conversation runs.
     pub working_folder: PathBuf,
     /// The conversation command environment with the driver's withheld variables removed.

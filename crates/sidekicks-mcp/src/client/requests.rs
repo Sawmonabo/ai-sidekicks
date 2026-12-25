@@ -19,7 +19,9 @@ use rmcp::model::{
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
 use serde_json::{Map, Value};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 
+use crate::client::connection::McpServerConnection;
 use crate::client::idle_window::ToolCallActivity;
 use crate::client::raw_copy::RawReplyCopy;
 
@@ -289,12 +291,32 @@ impl ServerRequests {
         read_task_ack(&self.send_request(request, RequestWait::Ordinary).await?)
     }
 
+    /// The contents the server answers `resources/read` for `uri` with, in its order. Fails as the
+    /// request fails, and with [`ServiceError::UnexpectedResponse`] for an answer of another kind.
+    pub(super) async fn read_resource(
+        &self,
+        uri: &str,
+    ) -> Result<Vec<ResourceContents>, ServiceError> {
+        let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
+            ReadResourceRequestParams::new(uri),
+        ));
+        let ServerResult::ReadResourceResult(read) =
+            self.send_request(request, RequestWait::Ordinary).await?
+        else {
+            return Err(ServiceError::UnexpectedResponse);
+        };
+        Ok(read.contents)
+    }
+}
+
+impl McpServerConnection {
     /// Every prompt the server lists, page by page, as [`PageCursors`] bounds the pages. Fails as a
     /// page's request fails.
     pub(super) async fn list_all_prompts(&self) -> Result<Vec<Prompt>, ServiceError> {
         let (prompts, _is_complete) = self
             .list_every_page(
                 "prompts/list",
+                self.listing_registration()?.as_ref(),
                 |params| ClientRequest::ListPromptsRequest(ListPromptsRequest::with_param(params)),
                 |result| {
                     let ServerResult::ListPromptsResult(page) = result else {
@@ -312,6 +334,7 @@ impl ServerRequests {
     pub(super) async fn list_all_resources(&self) -> Result<(Vec<Resource>, bool), ServiceError> {
         self.list_every_page(
             "resources/list",
+            self.listing_registration()?.as_ref(),
             |params| ClientRequest::ListResourcesRequest(ListResourcesRequest::with_param(params)),
             |result| {
                 let ServerResult::ListResourcesResult(page) = result else {
@@ -323,23 +346,6 @@ impl ServerRequests {
         .await
     }
 
-    /// The contents the server answers `resources/read` for `uri` with, in its order. Fails as the
-    /// request fails, and with [`ServiceError::UnexpectedResponse`] for an answer of another kind.
-    pub(super) async fn read_resource(
-        &self,
-        uri: &str,
-    ) -> Result<Vec<ResourceContents>, ServiceError> {
-        let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
-            ReadResourceRequestParams::new(uri),
-        ));
-        let ServerResult::ReadResourceResult(read) =
-            self.send_request(request, RequestWait::Ordinary).await?
-        else {
-            return Err(ServiceError::UnexpectedResponse);
-        };
-        Ok(read.contents)
-    }
-
     /// Every item of the paged list `method` names, each page's request made by `request` and
     /// its items and next cursor read by `read`, with whether the list was read to its end. Fails
     /// as a page's request fails, and with [`ServiceError::UnexpectedResponse`] for a page `read`
@@ -347,6 +353,7 @@ impl ServerRequests {
     pub(super) async fn list_every_page<Item>(
         &self,
         method: &str,
+        registration: Option<&RuntimeBindingId>,
         request: impl Fn(PaginatedRequestParams) -> ClientRequest,
         read: impl Fn(ServerResult) -> Option<(Vec<Item>, Option<String>)>,
     ) -> Result<(Vec<Item>, bool), ServiceError> {
@@ -354,14 +361,17 @@ impl ServerRequests {
         let mut cursors = PageCursors::default();
         let mut cursor = None;
         loop {
+            self.check_listing(registration).await?;
             let params = PaginatedRequestParams::default().with_cursor(cursor);
             let answer = self
+                .requests
                 .send_request(request(params), RequestWait::Ordinary)
                 .await?;
             let (page, next_cursor) = read(answer).ok_or(ServiceError::UnexpectedResponse)?;
             items.extend(page);
             cursor = cursors.follow(method, next_cursor);
             if cursor.is_none() {
+                self.check_listing(registration).await?;
                 return Ok((items, cursors.is_complete()));
             }
         }
@@ -494,13 +504,10 @@ mod tests {
         )
         .await;
 
-        let prompts = timeout(
-            Duration::from_secs(60),
-            connection.requests.list_all_prompts(),
-        )
-        .await
-        .expect("the prompts list ends")
-        .expect("the prompts read");
+        let prompts = timeout(Duration::from_secs(60), connection.list_all_prompts())
+            .await
+            .expect("the prompts list ends")
+            .expect("the prompts read");
 
         assert_eq!(server.requests("tools/list").len(), expected_pages);
         assert_eq!(server.requests("prompts/list").len(), expected_pages);

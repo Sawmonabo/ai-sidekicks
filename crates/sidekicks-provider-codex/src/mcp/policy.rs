@@ -25,9 +25,11 @@ use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use tokio::time::Instant;
 
+use super::config::plugins::CodexPluginServer;
 use super::config::server_entry::CodexServerTransport;
 use super::config::{CodexMcpConfigReading, PolicyLocation, server_name_at};
 use super::inspection::{ListedServer, Listing, identity, supplemental, unreported_identity};
+use super::resources::{PluginOwner, confirm_plugin};
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
@@ -57,6 +59,7 @@ pub(super) async fn read_reports(
     service: &CodexService,
     reading: &mut CodexMcpConfigReading,
     request: &McpServersReadRequest,
+    plugins: &[CodexPluginServer],
 ) -> Result<(), CodexError> {
     if reading.declarations.is_empty() && !request.asks_plugin_verdicts {
         return Ok(());
@@ -97,6 +100,7 @@ pub(super) async fn read_reports(
         refreshed_since,
     )
     .await?;
+    check_plugins(service, reading, request, plugins, &locations, None).await;
     for account in ids {
         let result = async {
             let guest = registry
@@ -104,7 +108,7 @@ pub(super) async fn read_reports(
                 .await
                 .map_err(CodexError::Driver)?;
             let account_service = registry
-                .conversation_service(&account, CodexConversationHome::Account, guest)
+                .conversation_service(&account, CodexConversationHome::Account, guest.clone())
                 .await
                 .map_err(CodexError::Driver)?;
             report_home(
@@ -116,7 +120,44 @@ pub(super) async fn read_reports(
                 selected.as_ref() == Some(&account),
                 refreshed_since,
             )
-            .await
+            .await?;
+            if request
+                .plugin_checks
+                .iter()
+                .any(|check| check.for_execution && check.account.as_ref() == Some(&account))
+            {
+                // A standalone workflow needs this account's own home. The registry
+                // pins that home through the read and reuses its exact serving process.
+                let account_id = &account;
+                let locations = &locations;
+                let config = &mut *reading;
+                let home = account_service.home();
+                registry
+                    .read_on_account_home(account_id, guest.as_ref(), |current| async move {
+                        let current_home =
+                            || current.home() == home && current.serves_account(account_id);
+                        let changed = || CodexError::Transport {
+                            detail: "The plugin's account changed while reading its settings."
+                                .to_owned(),
+                            cause: None,
+                        };
+                        if !current_home() {
+                            return Err(changed());
+                        }
+                        check_plugins(
+                            &current,
+                            config,
+                            request,
+                            plugins,
+                            locations,
+                            Some(account_id),
+                        )
+                        .await;
+                        current_home().then_some(()).ok_or_else(changed)
+                    })
+                    .await?;
+            }
+            Ok::<_, CodexError>(())
         }
         .await;
         if let Err(error) = result {
@@ -130,6 +171,85 @@ pub(super) async fn read_reports(
         }
     }
     Ok(())
+}
+
+// A policy listing can be cached, or describe a supplemental declaration at the same
+// address. Only a fresh, exact selection may authorize a new launch or reconnect.
+async fn check_plugins(
+    service: &CodexService,
+    reading: &mut CodexMcpConfigReading,
+    request: &McpServersReadRequest,
+    plugins: &[CodexPluginServer],
+    locations: &[PolicyLocation],
+    account: Option<&ProviderAccountId>,
+) {
+    for check in request
+        .plugin_checks
+        .iter()
+        .filter(|item| item.account.as_ref() == account)
+    {
+        let name = check.binding.server_name();
+        let Some(launch) = reading
+            .session_configs
+            .iter_mut()
+            .find(|config| config.root == check.root)
+            .and_then(|config| {
+                config
+                    .servers
+                    .iter_mut()
+                    .find(|row| row.binding == check.binding)
+            })
+            .filter(|row| row.is_enabled)
+            .and_then(|row| row.plugin.as_mut())
+        else {
+            continue;
+        };
+        let Some(location) = locations.iter().find(|place| place.root == check.root) else {
+            continue;
+        };
+        let allowed = if account.is_some() {
+            confirm_plugin(
+                service,
+                &location.folder,
+                None,
+                &check.binding,
+                PluginOwner::Daemon,
+            )
+            .await
+            .map(|selection| {
+                selection.is_some_and(|active| {
+                    active.launch.receipt == launch.receipt
+                        && active
+                            .launch
+                            .tool_defaults
+                            .permits_selection(&launch.tool_defaults)
+                })
+            })
+        } else {
+            let Some(server) = plugins
+                .iter()
+                .find(|row| row.declaration.binding == check.binding)
+            else {
+                continue;
+            };
+            let owner = if check.for_execution {
+                PluginOwner::Daemon
+            } else {
+                PluginOwner::Codex
+            };
+            ListedServer::get(service, &location.folder, name)
+                .await
+                .map(|listed| {
+                    owner.permits(&listed, server) && listed.matches_filters(&launch.tool_defaults)
+                })
+        };
+        // Missing evidence is reported as unreadable to this caller. Do not withdraw
+        // unrelated bindings on the same account or report this as a denied grant.
+        match allowed {
+            Ok(allowed) => launch.checks.push((account.cloned(), allowed)),
+            Err(_) => tracing::warn!("Codex could not verify the selected plugin server"),
+        }
+    }
 }
 
 async fn report_home(
@@ -181,7 +301,8 @@ async fn report_home(
         match result {
             Ok(report) => apply(reading, &report, root, account, selected),
             Err(error) => {
-                let Some(root) = root else {
+                // A failed account read cannot withdraw every other account's project.
+                let (Some(root), None) = (root, account) else {
                     return Err(error);
                 };
                 tracing::warn!(

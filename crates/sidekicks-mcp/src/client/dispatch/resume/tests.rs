@@ -33,9 +33,13 @@ async fn a_task_whose_connection_a_reconnect_replaces_is_followed_on_the_new_one
     let uncanceled = CancellationToken::new();
 
     let (dispatched, new) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             old.wait_until(|old| !old.requests("tasks/get").is_empty())
                 .await;
@@ -85,9 +89,13 @@ async fn a_question_answered_while_its_servers_address_changed_fails_at_once_and
     let uncanceled = CancellationToken::new();
 
     let (dispatched, (other, answered)) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             fixture.card.wait_until_taken(1).await;
             let (opened, other) = fixture
@@ -150,9 +158,13 @@ async fn a_backgrounded_plain_call_cut_by_the_clients_stop_stays_in_flight() {
     let uncanceled = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             server
                 .wait_until(|server| server.requests("tools/call").len() == 1)
@@ -187,9 +199,13 @@ async fn a_backgrounded_task_canceled_while_waiting_for_its_replacement_keeps_it
     let cancellation = CancellationToken::new();
 
     let (dispatched, ()) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &cancellation),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &cancellation
+        ),
         async {
             server
                 .wait_until(|server| !server.requests("tasks/get").is_empty())

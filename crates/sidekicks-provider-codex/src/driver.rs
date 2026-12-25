@@ -55,7 +55,7 @@ use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
 use sidekicks_provider::driver::mcp_server::read::{
-    McpServersReadRequest, ProviderMcpServersReading,
+    McpLegRequest, McpLiveLeg, McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
@@ -238,14 +238,12 @@ impl ProviderDriver for CodexDriver {
         async move { Ok(self.parts()?.rewind.read_target(&params).await?) }.boxed()
     }
 
-    // The ask reads the driver's record and Codex's listing and cuts nothing, so a retried undo
-    // learns before anything stops whether its cut was made or went past its point.
+    // The read-only check lets a retried undo detect a completed cut before stopping work.
     fn rewind_target_ask(&self) -> RewindTargetAsk {
         RewindTargetAsk::BeforeCut
     }
 
-    // The driver reads a message cut away only from its own record, which the cut Codex applied,
-    // or the refused cut that showed it made, already brought to the cut, so nothing is left.
+    // Codex already updated the record when it applied or confirmed the cut.
     fn adopt_conversation_rewind(
         &self,
         _params: RewindConversationParams,
@@ -479,7 +477,6 @@ impl ProviderDriver for CodexDriver {
         self.list_models(params).boxed()
     }
 
-    // Codex declares no session options.
     fn check_lead_binding(&self, params: LeadBindingCheckParams) -> Result<(), DriverError> {
         ProviderAxisInvalid::check_options(
             params.agent_id,
@@ -507,15 +504,16 @@ impl ProviderDriver for CodexDriver {
         self.read_mcp_servers(request).boxed()
     }
 
+    fn mcp_live_leg(&self, leg: McpLegRequest) -> Option<McpLiveLeg> {
+        self.read_server_leg(leg)
+    }
+
     fn reconnect_mcp_server(
         &self,
-        session_id: SessionId,
-        binding_id: sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId,
-        binding: McpServerBindingRef,
+        leg: McpLegRequest,
+        observed: Option<McpLiveLeg>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.session_servers
-            .reconnect(session_id, binding_id, binding)
-            .boxed()
+        self.reconnect_server(leg, observed).boxed()
     }
 
     fn native_mcp_sign_in(

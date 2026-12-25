@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -19,10 +19,13 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::params_and_results::{
     ObservedBinding, ProviderReportedLevel,
 };
+use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
+use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink;
 use sidekicks_provider::driver::ports::BindingReports;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::commands::CodexCommandSource;
+use crate::mcp::proxy::CodexProxy;
 use crate::service::supervisor::CodexService;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::CodexThreadPaths;
@@ -30,6 +33,7 @@ use crate::thread::view::CodexThreadPaths;
 /// One live session's view.
 struct CodexSessionView {
     service: Arc<CodexService>,
+    proxy: Option<Weak<CodexProxy>>,
     thread_id: String,
     provider_account_id: ProviderAccountId,
     working_directory: PathBuf,
@@ -76,6 +80,7 @@ impl CodexSessionView {
     fn of(record: &CodexSessionRecord) -> Self {
         Self {
             service: Arc::clone(&record.service),
+            proxy: record.mcp_proxy().map(Arc::downgrade),
             thread_id: record.thread_id.clone(),
             provider_account_id: record.provider_account_id.clone(),
             working_directory: record.thread_settings.working_directory.clone(),
@@ -95,7 +100,13 @@ impl CodexSessionView {
     }
 
     fn shows(&self, record: &CodexSessionRecord) -> bool {
-        Arc::ptr_eq(&self.service, &record.service)
+        let same_proxy = match (&self.proxy, record.mcp_proxy()) {
+            (None, None) => true,
+            (Some(old), Some(current)) => old.as_ptr() == Arc::as_ptr(current),
+            _ => false,
+        };
+        same_proxy
+            && Arc::ptr_eq(&self.service, &record.service)
             && self.thread_id == record.thread_id
             && self.provider_account_id == record.provider_account_id
             && self.working_directory == record.thread_settings.working_directory
@@ -175,6 +186,36 @@ impl CodexSessionViews {
             working_directory: Some(view.working_directory.to_string_lossy().into_owned()),
             daybreak: Some((view.model.clone(), view.daybreak_enabled)),
             run_id: view.run_id,
+        })
+    }
+
+    /// Resolve the producing registration without assuming its id belongs to a run.
+    pub(crate) fn server_leg(&self, leg: &McpLegRequest) -> Option<McpLiveLeg> {
+        let views = self.lock();
+        let view = views.get(&leg.session)?;
+        let proxy = view.proxy.as_ref()?.upgrade()?;
+        if proxy.binding_id().as_ref() != Some(&leg.registration)
+            || !view.service.serves_account(&view.provider_account_id)
+        {
+            return None;
+        }
+        Some(McpLiveLeg {
+            generation: proxy.generation(),
+            project: proxy.project_root(),
+            account: view.provider_account_id.clone(),
+            folder: sidekicks_contracts::place::PlacedPath {
+                path: sidekicks_contracts::free_form_string::FilesystemPath::new(
+                    view.working_directory.to_str()?.to_owned(),
+                )
+                .ok()?,
+                place: view
+                    .service
+                    .dependencies()
+                    .guest
+                    .as_ref()
+                    .map(|guest| guest.place.clone()),
+            },
+            enabled: proxy.admits(&leg.binding),
         })
     }
 

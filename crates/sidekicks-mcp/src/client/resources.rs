@@ -75,7 +75,7 @@ impl McpClient {
             .open_resource_connection(session_id, binding, reach, spawner)
             .await
             .map_err(McpResourceListError::Reach)?;
-        let listed = opened.connection.requests.list_all_resources().await;
+        let listed = opened.connection.list_all_resources().await;
         if !opened.shared {
             opened.connection.close().await;
         }

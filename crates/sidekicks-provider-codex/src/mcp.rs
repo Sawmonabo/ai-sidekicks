@@ -230,9 +230,11 @@ async fn read_at_home(
                         } else { 0 };
                         config.servers.insert(
                             index,
-                            sidekicks_provider::driver::session_control::SessionToolServer {
+                            sidekicks_provider::driver::mcp_server::read::McpConfiguredServer {
                                 binding: binding.clone(),
                                 is_enabled: !config::server_entry::is_switched_off(&value),
+                                declared: config::declared_launch(binding, &entry, None),
+                                plugin: None,
                             },
                         );
                     }
@@ -257,7 +259,14 @@ async fn read_at_home(
                 });
                 private.push((binding.clone(), entry));
             }
-            Box::pin(policy::read_reports(registry, &service, &mut reading, request)).await?;
+            Box::pin(policy::read_reports(
+                registry,
+                &service,
+                &mut reading,
+                request,
+                &plugin_servers,
+            ))
+            .await?;
             let mut probe_targets = codex_probe_targets(&reading.declarations, request);
             if guest.is_some() {
                 probe_targets.retain(|target| {

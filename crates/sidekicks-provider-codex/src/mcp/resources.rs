@@ -4,27 +4,34 @@
 //! resource's content, as Codex reads it on that conversation with `mcpServer/resource/read`.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::read::McpPluginLaunch;
 use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
     not_a_session_server, read_listed_mcp_resource, read_mcp_resource_content,
 };
 
+use super::config::plugins::{CodexPluginServer, prepare_plugin_data};
 use super::config::server_entry::{
-    ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER, COMMAND_MEMBER, CWD_MEMBER,
-    ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER,
-    STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER, URL_MEMBER, read_stdio_variable_names,
-    startup_timeout_seconds,
+    ARGS_MEMBER, AUTH_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER, COMMAND_MEMBER,
+    CWD_MEMBER, ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER,
+    HTTP_HEADERS_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER, URL_MEMBER,
+    read_stdio_variable_names, startup_timeout_seconds,
 };
+use super::config::{CodexMcpRoot, read_codex_mcp_config};
+use super::inspection::ListedServer;
 use super::sandbox_wrap::server_variable_names;
 use super::sign_in::CodexServerEntryReader;
 use crate::app_server_protocol::{
@@ -33,6 +40,9 @@ use crate::app_server_protocol::{
 };
 use crate::lifecycle::CodexDriver;
 use crate::mcp::status_list::list_codex_mcp_server_status_pages;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use crate::service::supervisor::CodexService;
+use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
 use crate::transport::connection::{read_codex_object, unreadable_reply};
 
@@ -64,15 +74,35 @@ impl CodexDriver {
             guest,
             binding,
             root_folder,
+            entry_revision,
             working_folder,
             environment,
         } = launch;
         let unavailable = || DriverError::from(not_a_session_server(binding.server_name()));
-        let entry = CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)
-            .for_session(guest.clone())
-            .read(&binding, root_folder.as_deref())
-            .await?
-            .ok_or_else(unavailable)?;
+        let entry = if matches!(&binding, McpServerBindingRef::Plugin { .. }) {
+            let revision = entry_revision.ok_or_else(unavailable)?;
+            let home = guest
+                .as_ref()
+                .map_or(self.project_rules.home_folder.as_path(), |guest| {
+                    guest.user_home.as_path()
+                });
+            let folder = root_folder.as_deref().unwrap_or(home);
+            self.registry
+                .read_on_personal_folder(guest.as_ref(), PersonalFolderRead::Config, |service| {
+                    selected_plugin(service, folder, &binding, revision)
+                })
+                .await?
+        } else {
+            let revision = entry_revision.ok_or_else(unavailable)?;
+            CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)
+                .for_session(guest.clone())
+                .read(&binding, root_folder.as_deref())
+                .await?
+                .filter(|entry| {
+                    super::config::entry_revision(Value::Object(entry.clone())) == revision
+                })
+        }
+        .ok_or_else(unavailable)?;
         let mut reach = effective_reach(
             &entry,
             &binding,
@@ -222,16 +252,174 @@ impl CodexDriver {
     }
 }
 
+// Re-read the selected folder alone. The plugin must still own the name with the
+// approved declaration, and Codex must confirm that exact transport before any launch.
+async fn selected_plugin(
+    service: Arc<CodexService>,
+    folder: &Path,
+    binding: &McpServerBindingRef,
+    revision: blake3::Hash,
+) -> Result<Option<Map<String, Value>>, CodexError> {
+    let Some(selected) =
+        confirm_plugin(&service, folder, None, binding, PluginOwner::Daemon).await?
+    else {
+        return Ok(None);
+    };
+    if selected.launch.revision != revision {
+        return Ok(None);
+    }
+    prepare_plugin_data(selected.data_folder.as_deref()).await?;
+    Ok(Some(selected.entry))
+}
+
+/// A verified package and its unwrapped transport, kept private to this provider.
+pub(super) struct Selection {
+    /// The selected installation and effective permissions.
+    pub(super) launch: McpPluginLaunch,
+    entry: Map<String, Value>,
+    data_folder: Option<PathBuf>,
+}
+
+impl Selection {
+    /// Only a local program can be moved to a daemon route. A change to a provider
+    /// transport needs a native fork even if the server keeps its name.
+    pub(super) fn can_front(&self) -> bool {
+        self.entry.contains_key(COMMAND_MEMBER) && !needs_provider(&self.entry)
+    }
+}
+
+/// Credential helpers and account-authenticated transports can stay native. They
+/// must not transfer to a daemon connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PluginOwner {
+    /// Opened by the current Codex process.
+    Codex,
+    /// Opened on a front or by a workflow.
+    Daemon,
+}
+
+impl PluginOwner {
+    /// Only the provider may use an entry with its own credentials or redacted helper.
+    pub(super) fn permits(self, listed: &ListedServer, server: &CodexPluginServer) -> bool {
+        let name = server.declaration.binding.server_name().as_str();
+        let entry = server.compose_codex_entry();
+        if self == Self::Daemon || entry.contains_key(COMMAND_MEMBER) {
+            !needs_provider(&entry) && listed.permits(name, &entry)
+        } else {
+            listed.name == name
+                && listed.enabled
+                && server
+                    .read_transport()
+                    .is_some_and(|transport| listed.at(&transport))
+        }
+    }
+}
+
+/// Recheck a launch on its own service, without opening a service or starting an MCP
+/// server. An independent worktree must satisfy both its own and its project's policy.
+pub(super) async fn confirm_plugin(
+    service: &CodexService,
+    folder: &Path,
+    project: Option<PlacedPath>,
+    binding: &McpServerBindingRef,
+    owner: PluginOwner,
+) -> Result<Option<Selection>, CodexError> {
+    let connection = service.connection()?;
+    let project = project
+        .filter(|path| Path::new(path.path.as_str()) != folder)
+        .map(|root| CodexMcpRoot {
+            folder: PathBuf::from(root.path.as_str()),
+            root,
+        });
+    let (reading, servers) = read_codex_mcp_config(
+        &connection,
+        folder,
+        &service.home().codex_home,
+        project.as_slice(),
+    )
+    .await?;
+    let name = binding.server_name();
+    if !reading.failed_roots.is_empty() {
+        return Err(CodexError::Transport {
+            detail: "The plugin's project configuration could not be read.".to_owned(),
+            cause: None,
+        });
+    }
+    let Some(server) = servers
+        .iter()
+        .find(|server| &server.declaration.binding == binding)
+    else {
+        return Ok(None);
+    };
+    if service.dependencies().guest.is_some() && server.declaration.names_windows_program() {
+        return Ok(None);
+    }
+    let mut selected: Option<McpPluginLaunch> = None;
+    for (root, path) in std::iter::once((None, folder)).chain(
+        project
+            .iter()
+            .map(|root| (Some(&root.root), root.folder.as_path())),
+    ) {
+        let Some(plugin) = reading
+            .session_configs
+            .iter()
+            .find(|config| config.root.as_ref() == root)
+            .and_then(|config| {
+                config
+                    .servers
+                    .iter()
+                    .find(|row| row.binding.server_name() == name)
+            })
+            .filter(|row| row.is_enabled && &row.binding == binding)
+            .and_then(|row| row.plugin.as_ref())
+        else {
+            return Ok(None);
+        };
+        let listed = ListedServer::get(service, path, name).await?;
+        if !owner.permits(&listed, server)
+            || !listed.matches_filters(&plugin.tool_defaults)
+            || selected.as_ref().is_some_and(|working| {
+                plugin.receipt != working.receipt
+                    || !plugin
+                        .tool_defaults
+                        .permits_selection(&working.tool_defaults)
+            })
+        {
+            return Ok(None);
+        }
+        selected.get_or_insert_with(|| plugin.clone());
+    }
+    Ok(selected.map(|launch| Selection {
+        launch,
+        entry: server.compose_codex_entry(),
+        data_folder: server.data_folder.clone(),
+    }))
+}
+
+/// Only Codex can choose its account's credentials, run a header helper or dispatch to
+/// a remote environment. The daemon must never substitute one of its own connections.
+pub(super) fn needs_provider(entry: &Map<String, Value>) -> bool {
+    entry
+        .get("environment_id")
+        .is_some_and(|id| !id.is_null() && id != "local")
+        || [HTTP_HEADERS_HELPER_MEMBER, AUTH_MEMBER]
+            .iter()
+            .any(|key| entry.get(*key).is_some_and(|value| !value.is_null()))
+}
+
 /// Resolves the final entry, including a sandbox wrapper, using only this conversation's
 /// environment. A malformed entry or an unavailable credential leaves no usable route.
 pub(super) fn effective_reach(
     entry: &Map<String, Value>,
-    binding: &sidekicks_contracts::mcp::server::McpServerBindingRef,
-    working_folder: &std::path::Path,
+    binding: &McpServerBindingRef,
+    working_folder: &Path,
     environment: &[(String, String)],
     guest: Option<&sidekicks_provider::wsl::GuestHome>,
 ) -> Result<McpServerReach, DriverError> {
     let unavailable = || DriverError::from(not_a_session_server(binding.server_name()));
+    if needs_provider(entry) {
+        return Err(unavailable());
+    }
     let values = |key: &str| -> Result<BTreeMap<String, String>, DriverError> {
         Ok(entry
             .get(key)
@@ -290,12 +478,6 @@ pub(super) fn effective_reach(
             process_environment: inherited,
             server_environment: values(ENV_MEMBER)?.into_iter().collect(),
         });
-    }
-    if entry
-        .get(HTTP_HEADERS_HELPER_MEMBER)
-        .is_some_and(|helper| !helper.is_null())
-    {
-        return Err(unavailable());
     }
     let address = entry
         .get(URL_MEMBER)

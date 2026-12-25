@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
+use sidekicks_provider::driver::mcp_server::read::{McpPluginLaunch, McpServerDeclaration};
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::plugin::inventory::{child, read_bytes};
 use sidekicks_provider::inbound_json::decode_inbound_json;
@@ -58,10 +58,14 @@ pub(crate) struct CodexPluginServer {
     pub(crate) declaration: McpServerDeclaration,
     /// The key Codex's config names the plugin by: `<plugin>@<marketplace>`.
     pub(crate) plugin_key: String,
+    /// The selected package, independent of its home and expanded transport.
+    receipt: blake3::Hash,
     /// The entry as the plugin's file writes it.
     entry: Map<String, Value>,
     /// The folder of the plugin's version Codex runs, which a relative working folder names.
     plugin_root: PathBuf,
+    /// A local package can change versions in place without renaming its command.
+    installation_revision: blake3::Hash,
     /// The private data directory, created only when the program is actually selected.
     pub(crate) data_folder: Option<PathBuf>,
 }
@@ -125,6 +129,23 @@ pub(crate) fn allows_plugin(plugins: &Map<String, Value>, id: &str) -> bool {
 }
 
 impl CodexPluginServer {
+    /// Bind the approved policy to the installation folder and the effective declaration.
+    /// Only this comparison and the tool settings leave the driver.
+    pub(crate) fn launch_policy(&self, entry: Map<String, Value>) -> Option<McpPluginLaunch> {
+        let mut entry = Value::Object(entry);
+        let selected = read_codex_server_entry(&entry, &self.declaration.binding)?;
+        entry.sort_all_objects();
+        let mut digest = blake3::Hasher::new();
+        digest.update(self.installation_revision.as_bytes());
+        serde_json::to_writer(&mut digest, &entry).ok()?;
+        Some(McpPluginLaunch {
+            checks: Vec::new(),
+            receipt: self.receipt,
+            tool_defaults: selected.tool_defaults,
+            revision: digest.finalize(),
+        })
+    }
+
     /// The server switch from the current folder overrides the package default.
     pub(crate) fn is_enabled(&self, plugins: &Map<String, Value>) -> bool {
         if !allows_plugin(plugins, &self.plugin_key) {
@@ -183,10 +204,10 @@ impl CodexPluginServer {
 pub(crate) async fn read_plugin_server_entries(
     connection: &CodexAppServerConnection,
     home: &Path,
-    folders: &[&Path],
+    folder: &Path,
 ) -> Result<Vec<CodexPluginServer>, CodexError> {
     let plugins = crate::plugins::InstalledCatalog::new(connection)
-        .servers(folders)
+        .servers(&[folder])
         .await?;
     Ok(server_entries(home, &plugins).await.declarations)
 }
@@ -208,7 +229,7 @@ pub(crate) async fn server_entries(home: &Path, plugins: &[InstalledServers]) ->
         let package = plugin.installation.clone();
         let folder = home.to_owned();
         let lookup = tokio::task::spawn_blocking(move || package.resolve(&folder)).await;
-        let package = match lookup
+        let mut package = match lookup
             .map_err(io::Error::other)
             .and_then(std::convert::identity)
         {
@@ -223,7 +244,21 @@ pub(crate) async fn server_entries(home: &Path, plugins: &[InstalledServers]) ->
                 continue;
             }
         };
-        let read = read_plugin_server_map(home, &package, &plugin_key).await;
+        package.manifest.sort_all_objects();
+        let mut digest = blake3::Hasher::new();
+        let version = package
+            .folder
+            .file_name()
+            .unwrap_or_default()
+            .as_encoded_bytes();
+        digest.update(&(version.len() as u64).to_le_bytes());
+        digest.update(version);
+        serde_json::to_writer(
+            &mut digest,
+            &(&plugin.scope, package.file, &package.manifest),
+        )
+        .expect("a manifest decoded from JSON can be serialized");
+        let read = read_plugin_server_map(home, &package, &plugin_key, &mut digest).await;
         let PackageServers {
             entries,
             data_folder,
@@ -238,6 +273,9 @@ pub(crate) async fn server_entries(home: &Path, plugins: &[InstalledServers]) ->
                 continue;
             }
         };
+        let receipt = digest.finalize();
+        digest.update(package.folder.as_os_str().as_encoded_bytes());
+        let installation_revision = digest.finalize();
         let mut names = plugin.servers.clone();
         names.extend(entries.keys().cloned());
         servers.installed.insert(plugin_key.clone(), names);
@@ -289,6 +327,8 @@ pub(crate) async fn server_entries(home: &Path, plugins: &[InstalledServers]) ->
                     .clone()
                     .filter(|_| entry.contains_key(COMMAND_MEMBER)),
                 plugin_key: plugin_key.clone(),
+                receipt,
+                installation_revision,
                 entry,
                 plugin_root: package.folder.clone(),
             });
@@ -308,13 +348,16 @@ async fn read_plugin_server_map(
     home: &Path,
     package: &Package,
     plugin_key: &str,
+    digest: &mut blake3::Hasher,
 ) -> Result<PackageServers, PluginFileReadError> {
     let plugin_root = &package.folder;
     if package.file == AGENT_MANIFEST {
-        return read_agent_format_servers(home, plugin_root, plugin_key).await;
+        return read_agent_format_servers(home, plugin_root, plugin_key, digest).await;
     }
+    let entries = legacy_servers(plugin_root, package.file, &package.manifest).await?;
+    serde_json::to_writer(digest, &entries).expect("a decoded JSON server map can be serialized");
     Ok(PackageServers {
-        entries: legacy_servers(plugin_root, package.file, &package.manifest).await?,
+        entries,
         data_folder: None,
     })
 }

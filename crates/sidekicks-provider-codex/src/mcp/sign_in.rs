@@ -428,18 +428,24 @@ impl<'sources> CodexServerEntryReader<'sources> {
                 }));
             }
             McpServerBindingRef::Plugin { .. } => {
+                // Plugin sign-in identifies a binding without a project. Keep its
+                // catalog on the same home as the provider's callback settings.
                 if self.plugins.is_none() {
+                    let guest = self.home_guest().await?;
+                    let home = guest
+                        .as_ref()
+                        .map_or(self.home_folder, |guest| guest.user_home.as_path());
                     self.plugins = Some(
                         self.registry
                             .read_on_personal_folder(
-                                self.home_guest().await?.as_ref(),
+                                guest.as_ref(),
                                 PersonalFolderRead::Config,
                                 |service| async move {
                                     let connection = service.connection()?;
                                     read_plugin_server_entries(
                                         &connection,
                                         &service.home().codex_home,
-                                        &[],
+                                        home,
                                     )
                                     .await
                                 },

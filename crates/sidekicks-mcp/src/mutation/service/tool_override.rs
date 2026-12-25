@@ -157,7 +157,7 @@ impl McpMutationService {
         let row = self
             .parts
             .inventory
-            .resolve_binding(binding, driver, false)
+            .resolve_for_change(binding, driver)
             .await
             .map_err(|error| match error {
                 McpInventoryError::Refused(reason) => reason,

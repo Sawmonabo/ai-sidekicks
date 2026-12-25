@@ -3,7 +3,8 @@
 //! This keeps the route secret out of the original entry and the server credentials off the route.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::future::BoxFuture;
 use serde::Deserialize;
@@ -11,10 +12,10 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
+use sidekicks_provider::driver::mcp_server::read::{McpPluginLaunch, McpServerToolDefaults};
 use sidekicks_provider::driver::mcp_server::status::{
-    McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolAnnotations,
-    McpToolOverrides, McpToolSettings, SessionSwitchOffs,
+    McpBindingLifetime, McpPluginRoute, McpServerStatusEmission, McpServerStatusProducer,
+    McpServerStatusSink, McpToolAnnotations, McpToolOverrides, McpToolSettings, SessionSwitchOffs,
 };
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::session_control::SessionToolServer;
@@ -24,13 +25,13 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 
 use super::config::server_entry::{
-    AUTH_MEMBER, CODEX_TOOL_APPROVAL_MODE, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
-    DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER,
-    OMIT_TOOLS_FROM_MEMBER, REQUIRED_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER,
+    CODEX_TOOL_APPROVAL_MODE, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
+    DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER,
+    REQUIRED_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER,
     TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
 };
 use super::inspection::{ListedServer, Listing};
-use super::resources::effective_reach;
+use super::resources::{PluginOwner, confirm_plugin, effective_reach};
 use super::session_table::{CodexLoadedServers, is_kept_by_codex, switched_on_here};
 use crate::permission_level::codex_repository_root;
 use crate::service::supervisor::CodexService;
@@ -49,11 +50,21 @@ fn wire_name(names: &HashMap<String, McpServerName>, declared: &McpServerName) -
         .unwrap_or_else(|| declared.as_str().to_owned())
 }
 
+// The exact installation and working directory under which this route was granted.
+#[derive(Clone)]
+struct RouteSource {
+    service: Weak<CodexService>,
+    account: ProviderAccountId,
+    folder: PathBuf,
+}
+
 /// Names are local to one spawn, even when a fork and its source are live together.
 #[derive(Default)]
 pub(crate) struct CodexProxy {
     names: Mutex<HashMap<String, McpServerName>>,
     status: Mutex<Option<McpServerStatusProducer>>,
+    source: OnceLock<RouteSource>,
+    generation: Arc<()>,
     /// Tool annotations for approval requests on this conversation.
     pub(super) listed: Mutex<ToolHintsByServer>,
     /// Enabled declarations keyed by their original name.
@@ -73,6 +84,54 @@ impl CodexProxy {
             status: Mutex::new(status),
             ..Self::default()
         }
+    }
+
+    /// Capture the executing service before exposing its routes. A helper reopening
+    /// an existing route must not substitute another account, service or working folder.
+    pub(crate) fn bind_source(
+        &self,
+        service: &Arc<CodexService>,
+        account: &ProviderAccountId,
+        folder: &Path,
+    ) -> Result<(), CodexError> {
+        let source = self.source.get_or_init(|| RouteSource {
+            service: Arc::downgrade(service),
+            account: account.clone(),
+            folder: folder.to_owned(),
+        });
+        if source.service.as_ptr() != Arc::as_ptr(service)
+            || &source.account != account
+            || source.folder != folder
+        {
+            return Err(changed_route());
+        }
+        Ok(())
+    }
+
+    /// A new table replaces this grant even when a fork reuses the status producer.
+    pub(crate) fn generation(&self) -> McpBindingLifetime {
+        McpBindingLifetime::new(&self.generation)
+    }
+
+    /// The switch takes effect once the current turn settles, before a replacement starts.
+    pub(crate) fn withdraw_disabled(&self, servers: &[SessionToolServer]) {
+        let mut bindings = lock(&self.bindings);
+        bindings.retain(|_, binding| {
+            servers
+                .iter()
+                .any(|server| server.is_enabled && server.binding == *binding)
+        });
+    }
+
+    /// Only an active declaration in this conversation can authorize another call.
+    pub(crate) fn admits(&self, binding: &McpServerBindingRef) -> bool {
+        lock(&self.bindings).get(binding.server_name()) == Some(binding)
+            && self.source.get().is_none_or(|source| {
+                source
+                    .service
+                    .upgrade()
+                    .is_some_and(|service| service.serves_account(&source.account))
+            })
     }
 
     /// A fork can acquire a new binding only once Codex has answered its start.
@@ -100,10 +159,10 @@ impl CodexProxy {
         }
     }
 
-    /// Discard app names and tool grants from the account the conversation just left.
+    /// Discard the entire previous account's grant, including expanded commands.
     pub(crate) fn leave_account(&self) {
         let mut bindings = lock(&self.bindings);
-        bindings.retain(|_, binding| !matches!(binding, McpServerBindingRef::Connector { .. }));
+        bindings.clear();
         self.retain_tool_settings(&bindings);
         lock(&self.listed).clear();
         *lock(&self.identities) = Default::default();
@@ -190,6 +249,50 @@ impl McpServerStatusSink for CodexProxy {
         lock(&self.status).as_ref()?.project_root()
     }
 
+    fn permits_binding(&self, binding: &McpServerBindingRef) -> bool {
+        self.admits(binding)
+    }
+
+    fn plugin_route(
+        &self,
+        binding: McpServerBindingRef,
+    ) -> BoxFuture<'static, Result<Option<McpPluginRoute>, String>> {
+        let source = self.source.get().cloned();
+        let sink = lock(&self.status).clone();
+        Box::pin(async move {
+            let Some((source, sink)) = source.zip(sink) else {
+                return Ok(None);
+            };
+            let Some(service) = source.service.upgrade() else {
+                return Ok(None);
+            };
+            if !service.serves_account(&source.account) {
+                return Ok(None);
+            }
+            let Some(selected) = confirm_plugin(
+                &service,
+                &source.folder,
+                sink.project_root(),
+                &binding,
+                PluginOwner::Codex,
+            )
+            .await
+            .map_err(|_| "The plugin's current configuration could not be read.".to_owned())?
+            else {
+                return Ok(None);
+            };
+            let route = if selected.can_front() {
+                McpPluginRoute::Fronted(selected.launch.revision)
+            } else {
+                McpPluginRoute::Native
+            };
+            let allowed = sink
+                .permits_plugin(source.account.clone(), binding, selected.launch)
+                .await?;
+            Ok((allowed && service.serves_account(&source.account)).then_some(route))
+        })
+    }
+
     fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
         match lock(&self.status).as_ref() {
             Some(sink) => sink.read_switch_offs(),
@@ -241,6 +344,7 @@ pub(crate) struct RoutingPolicy {
     /// Whether a stdio plugin declaration can be installed on the route.
     pub(super) front_plugins: bool,
     front_config: bool,
+    principal: Option<McpServerStatusProducer>,
     // Private, single-attempt evidence for a program leaving Codex's native plugin route.
     listed: Vec<ListedServer>,
     refused: HashSet<String>,
@@ -297,8 +401,9 @@ impl RoutingPolicy {
         )
         .map(|binding| (binding.server_name().clone(), binding.clone()))
         .collect();
-        let sink = opened.and_then(|opened| lock(&opened.callback_tools.proxy.status).clone());
-        let tools = if let Some(sink) = sink
+        self.principal =
+            opened.and_then(|opened| lock(&opened.callback_tools.proxy.status).clone());
+        let tools = if let Some(sink) = &self.principal
             && !bindings.is_empty()
         {
             sink.read_tool_overrides(bindings.clone())
@@ -318,6 +423,56 @@ impl RoutingPolicy {
     /// The changes for precisely this attempt's bindings.
     pub(crate) fn overrides(&self) -> &McpToolOverrides {
         &self.tools.overrides
+    }
+
+    /// Recheck the principal and project whenever a table is built. A deferred fork
+    /// can encounter a different account package or a less restrictive worktree.
+    pub(super) async fn permits_selection(
+        &self,
+        service: &CodexService,
+        account: &ProviderAccountId,
+        folder: &Path,
+        server: &super::config::plugins::CodexPluginServer,
+        launch: &McpPluginLaunch,
+    ) -> Result<bool, CodexError> {
+        let Some(principal) = &self.principal else {
+            return Ok(false);
+        };
+        let binding = &server.declaration.binding;
+        let current = || service.serves_account(account);
+        if !current() || self.selected.get(binding.server_name()) != Some(binding) {
+            return Ok(false);
+        }
+        let project = principal.project_root();
+        if project
+            .as_ref()
+            .is_some_and(|root| Path::new(root.path.as_str()) != folder)
+        {
+            let Some(active) =
+                confirm_plugin(service, folder, project, binding, PluginOwner::Codex).await?
+            else {
+                return Ok(false);
+            };
+            if active.launch.revision != launch.revision || active.launch.receipt != launch.receipt
+            {
+                return Ok(false);
+            }
+        } else {
+            let listed = ListedServer::get(service, folder, binding.server_name()).await?;
+            if !PluginOwner::Codex.permits(&listed, server)
+                || !listed.matches_filters(&launch.tool_defaults)
+            {
+                return Ok(false);
+            }
+        }
+        let permitted = principal
+            .permits_plugin(account.clone(), binding.clone(), launch.clone())
+            .await
+            .map_err(|detail| CodexError::Transport {
+                detail,
+                cause: None,
+            })?;
+        Ok(permitted && current())
     }
 
     /// A sandbox wrap must never turn a refused plugin server into an allowed command.
@@ -390,17 +545,6 @@ impl RoutingPolicy {
                 .map(|entry| entry.members().clone())
                 .unwrap_or_default();
             entry.extend(overlay.clone());
-            // Codex owns its header helpers and provider-specific authentication modes.
-            if entry
-                .get("environment_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id != "local")
-                || [HTTP_HEADERS_HELPER_MEMBER, AUTH_MEMBER]
-                    .iter()
-                    .any(|key| entry.get(*key).is_some_and(|value| !value.is_null()))
-            {
-                continue;
-            }
             let reach = match effective_reach(
                 &entry,
                 binding,
@@ -425,6 +569,7 @@ impl RoutingPolicy {
             candidates.push(FrontedServer {
                 provider_name: binding.server_name().clone(),
                 binding: binding.clone(),
+                plugin_revision: loaded.plugin_revisions.get(binding.server_name()).copied(),
                 lifetime: self.tools.lifetimes.get(binding.server_name()).cloned(),
                 live_overrides: (plugin || matches!(binding, McpServerBindingRef::Managed { .. }))
                     .then(|| {

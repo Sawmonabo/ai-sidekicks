@@ -1,11 +1,9 @@
 //! Codex merges package settings by full plugin id. A disabled or missing registration can
 //! still shadow a plugin with the same server name. Keep the choice explicit on each request.
 
-use std::path::Path;
-
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_provider::driver::mcp_server::status::McpToolOverrides;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::session_pack::SkillPack;
 
@@ -16,13 +14,14 @@ use crate::mcp::config::plugins::{
     prepare_plugin_data, server_entries,
 };
 use crate::mcp::config::server_entry::{
-    AUTH_MEMBER, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, DISABLED_TOOLS_MEMBER,
-    ENABLED_TOOLS_MEMBER, TOOL_APPROVAL_MODE_MEMBER, TOOLS_MEMBER, is_switched_off,
-    read_approval_members,
+    CODEX_TOOL_APPROVAL_MODE, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
+    DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, TOOL_APPROVAL_MODE_MEMBER, TOOLS_MEMBER,
+    is_switched_off,
 };
 use crate::mcp::proxy::RoutingPolicy;
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::plugins::InstalledServers;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::settings::{CodexThreadSettings, MCP_SERVERS_KEY};
 
@@ -82,13 +81,22 @@ impl CodexLoadedServers {
                 // An id absent from the effective read cannot become active on this request.
                 json!({ENTRY_SWITCH_MEMBER:false})
             });
-            let mut servers = policy[MCP_SERVERS_KEY]
-                .as_object_mut()
-                .map(std::mem::take)
-                .unwrap_or_default();
-            read_approval_members(&mut servers, &plugin[MCP_SERVERS_KEY], is_home);
-            if !servers.is_empty() {
-                policy[MCP_SERVERS_KEY] = Value::Object(servers);
+            // A project supplies keys to neutralize, never approval values. Delay
+            // filling them until we know the package's own default and tool settings.
+            let mode = |value: &Value| if is_home { value.clone() } else { Value::Null };
+            for (name, server) in plugin[MCP_SERVERS_KEY].as_object().into_iter().flatten() {
+                let default = &server[DEFAULT_TOOLS_APPROVAL_MODE_MEMBER];
+                if !default.is_null() {
+                    policy[MCP_SERVERS_KEY][name][DEFAULT_TOOLS_APPROVAL_MODE_MEMBER] =
+                        mode(default);
+                }
+                for (tool, settings) in server[TOOLS_MEMBER].as_object().into_iter().flatten() {
+                    let approval = &settings[TOOL_APPROVAL_MODE_MEMBER];
+                    if !approval.is_null() {
+                        policy[MCP_SERVERS_KEY][name][TOOLS_MEMBER][tool]
+                            [TOOL_APPROVAL_MODE_MEMBER] = mode(approval);
+                    }
+                }
             }
         }
     }
@@ -101,6 +109,7 @@ impl CodexLoadedServers {
     /// The provider gives explicit switches priority over the default. Cover both undisclosed
     /// remote installs and explicit ids absent from an incomplete marketplace listing.
     fn begin_plugin_selection(&mut self) {
+        self.plugin_revisions.clear();
         self.plugin_switches = self
             .plugin_policy
             .keys()
@@ -127,6 +136,22 @@ impl CodexLoadedServers {
         }
     }
 
+    /// Establish native registration order using only packages enabled in this folder.
+    pub(crate) fn select_plugins(
+        &mut self,
+        installed: &PluginServers,
+        included: impl Fn(&str) -> bool,
+        pack: Option<&SkillPack>,
+    ) {
+        self.begin_plugin_selection();
+        if let Some(pack) = pack {
+            self.admit_pack(pack);
+        }
+        for id in installed.installed.keys().filter(|id| included(id)) {
+            self.admit_package(id, installed);
+        }
+    }
+
     fn admit_pack(&mut self, pack: &SkillPack) {
         for name in pack.plugins.keys() {
             let id = format!("{name}@{}", pack.name);
@@ -147,7 +172,11 @@ impl CodexLoadedServers {
             })
     }
 
-    fn selected_plugin_entry(&self, server: &CodexPluginServer) -> Option<Map<String, Value>> {
+    /// The exact installation, filters and trusted defaults applied to this server.
+    pub(crate) fn selected_plugin_entry(
+        &self,
+        server: &CodexPluginServer,
+    ) -> Option<Map<String, Value>> {
         let id = &server.plugin_key;
         let name = server.declaration.binding.server_name().as_str();
         self.plugin_switches
@@ -160,24 +189,42 @@ impl CodexLoadedServers {
         let mut entry = server.compose_codex_entry();
         if let Some(plugin) = self.plugin_policy.get(id) {
             let policy = &plugin[MCP_SERVERS_KEY][name];
-            for key in [
-                ENABLED_TOOLS_MEMBER,
-                DISABLED_TOOLS_MEMBER,
-                DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
-            ] {
+            for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
                 if let Some(value) = policy.get(key) {
                     entry.insert(key.to_owned(), value.clone());
                 }
             }
+            let default = policy
+                .get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER)
+                .filter(|mode| !mode.is_null())
+                .or_else(|| entry.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER))
+                .filter(|mode| !mode.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!(CODEX_TOOL_APPROVAL_MODE));
+            if policy.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER).is_some() {
+                entry.insert(
+                    DEFAULT_TOOLS_APPROVAL_MODE_MEMBER.to_owned(),
+                    default.clone(),
+                );
+            }
             for (tool, settings) in policy[TOOLS_MEMBER].as_object().into_iter().flatten() {
                 if let Some(mode) = settings.get(TOOL_APPROVAL_MODE_MEMBER) {
                     let tools = entry.entry(TOOLS_MEMBER).or_insert_with(|| json!({}));
-                    tools
+                    let settings = tools
                         .as_object_mut()?
                         .entry(tool.clone())
                         .or_insert_with(|| json!({}))
-                        .as_object_mut()?
-                        .insert(TOOL_APPROVAL_MODE_MEMBER.to_owned(), mode.clone());
+                        .as_object_mut()?;
+                    if mode.is_null() {
+                        if settings
+                            .get(TOOL_APPROVAL_MODE_MEMBER)
+                            .is_none_or(Value::is_null)
+                        {
+                            settings.insert(TOOL_APPROVAL_MODE_MEMBER.to_owned(), default.clone());
+                        }
+                    } else {
+                        settings.insert(TOOL_APPROVAL_MODE_MEMBER.to_owned(), mode.clone());
+                    }
                 }
             }
         }
@@ -191,8 +238,7 @@ impl CodexLoadedServers {
         server: &CodexPluginServer,
         installed: &PluginServers,
     ) -> bool {
-        self.begin_plugin_selection();
-        self.admit_package(&server.plugin_key, installed);
+        self.select_plugins(installed, |id| id == server.plugin_key.as_str(), None);
         if self.selected_plugin_entry(server).is_none() {
             return false;
         }
@@ -209,19 +255,16 @@ impl CodexLoadedServers {
     /// Fails if Codex cannot represent the selected tool permissions.
     pub(crate) async fn switch_plugins(
         &mut self,
-        home: &Path,
+        service: &CodexService,
+        account: &ProviderAccountId,
         settings: &CodexThreadSettings,
         wrap: Option<&CodexSandboxWrap>,
         policy: &RoutingPolicy,
-        overrides: &McpToolOverrides,
         servers: &mut Map<String, Value>,
     ) -> Result<(), CodexError> {
+        let home = &service.home().codex_home;
         let installed = server_entries(home, &self.plugins).await;
-        self.begin_plugin_selection();
-        self.admit_pack(&settings.skill_pack);
-        for id in installed.installed.keys() {
-            self.admit_package(id, &installed);
-        }
+        self.select_plugins(&installed, |_| true, Some(&settings.skill_pack));
         for selected in &settings.tool_servers {
             let McpServerBindingRef::Plugin { server_name, .. } = &selected.binding else {
                 continue;
@@ -246,14 +289,36 @@ impl CodexLoadedServers {
             let Some(mut entry) = self.selected_plugin_entry(server) else {
                 continue;
             };
+            let Some(launch) = server.launch_policy(entry.clone()) else {
+                continue;
+            };
+            match policy
+                .permits_selection(
+                    service,
+                    account,
+                    &settings.working_directory,
+                    server,
+                    &launch,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    tracing::warn!("Codex could not verify a plugin's current permissions");
+                    continue;
+                }
+            }
             if entry.contains_key(COMMAND_MEMBER) && (wrap.is_some() || policy.front_plugins) {
                 if !policy.allows_plugin(server, &entry)
-                    || entry.contains_key(AUTH_MEMBER)
+                    || crate::mcp::resources::needs_provider(&entry)
                     || (sidekicks_platforms::distribution_of(home).is_some()
                         && server.declaration.names_windows_program())
                 {
                     continue;
                 }
+                self.plugin_revisions
+                    .insert(server_name.clone(), launch.revision);
                 prepare_plugin_data(server.data_folder.as_deref()).await?;
                 if let Some(wrap) = wrap {
                     entry = wrap_codex_stdio_server(wrap, &entry);
@@ -261,7 +326,7 @@ impl CodexLoadedServers {
                 servers.insert(name.to_owned(), Value::Object(entry));
                 continue;
             }
-            if let Some(changes) = overrides.get(server_name) {
+            if let Some(changes) = policy.overrides().get(server_name) {
                 crate::mcp::config::tools::apply_session_overrides(&mut entry, None, changes)?;
             }
             let Some(plugin) = self.plugin_switches.get_mut(&server.plugin_key) else {

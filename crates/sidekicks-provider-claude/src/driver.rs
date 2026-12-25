@@ -53,7 +53,7 @@ use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
 use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpServersReadRequest, ProviderMcpServersReading,
+    McpLegRequest, McpLiveLeg, McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
@@ -553,11 +553,11 @@ impl ProviderDriver for ClaudeDriver {
 
     fn reconnect_mcp_server(
         &self,
-        session_id: SessionId,
-        binding_id: sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId,
-        binding: McpServerBindingRef,
+        leg: McpLegRequest,
+        _observed: Option<McpLiveLeg>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        async move { self.reconnect_server(session_id, binding_id, binding).await }.boxed()
+        self.reconnect_server(leg.session, leg.registration, leg.binding)
+            .boxed()
     }
 
     fn observe_mcp_server(

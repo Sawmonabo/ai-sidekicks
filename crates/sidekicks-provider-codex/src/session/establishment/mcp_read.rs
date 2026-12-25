@@ -9,10 +9,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::mcp::proxy::RoutingPolicy;
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
-use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -20,6 +18,7 @@ use sidekicks_provider::driver::mcp_server::write::{McpServerEntry, McpServerObs
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
 use crate::config_read::read_codex_config;
+use crate::mcp::proxy::RoutingPolicy;
 use crate::mcp::sandbox_wrap::compose_codex_sandbox_wrap;
 use crate::mcp::session_table::{
     CodexLoadedServers, CodexSessionTableInput, codex_unloaded_bindings,
@@ -28,10 +27,12 @@ use crate::mcp::session_table::{
 use crate::mcp::{codex_binding_folder, observe_in_codex_layers, read_codex_config_layers};
 use crate::permission_level::codex_repository_root;
 use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::service::trust::ThreadHooks;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
+use crate::thread::settings::tool_servers::{CodexDaemonToolServers, changed_route};
 use crate::transport::connection::CodexAppServerConnection;
 
 /// How Codex's refusal of a call whose configuration it could not load begins.
@@ -225,11 +226,11 @@ pub(crate) async fn compose_codex_call_table(
     let overrides = policy.overrides();
     loaded
         .switch_plugins(
-            &service.home().codex_home,
+            service,
+            account,
             settings,
             sandbox_wrap.as_ref(),
             &policy,
-            overrides,
             &mut servers,
         )
         .await?;
@@ -297,6 +298,20 @@ pub(crate) async fn compose_codex_call_table(
                 }
             }
         }
+    }
+    if can_front
+        && !settings.tool_servers.is_empty()
+        && let Some(opened) = opened
+    {
+        let serving = services
+            .account_services(account)
+            .into_iter()
+            .find(|candidate| std::ptr::eq(candidate.as_ref(), service))
+            .ok_or_else(changed_route)?;
+        opened
+            .callback_tools
+            .proxy
+            .bind_source(&serving, account, worktree)?;
     }
     let rows = policy.front(opened, service, settings, loaded, &mut servers, retained)?;
     let verify_empty = opened.is_some() || settings.agent_hooks.is_some();

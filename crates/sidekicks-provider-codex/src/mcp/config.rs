@@ -13,19 +13,17 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpFailedAccount, McpFailedRoot, McpRootReading, McpServerDeclaration, McpServerPolicy,
-    McpSessionConfig,
+    McpConfiguredServer, McpDeclaredLaunch, McpFailedAccount, McpFailedRoot, McpRootReading,
+    McpServerDeclaration, McpServerPolicy, McpSessionConfig,
 };
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
-use sidekicks_provider::driver::mcp_server::write::McpServerEntry;
-use sidekicks_provider::driver::session_control::SessionToolServer;
+use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 
 use crate::config_read::{CodexConfigRead, read_codex_config};
-use crate::mcp::config::attribution::{
-    PLUGINS_KEY, attribute_codex_mcp_servers, plugin_switch_origin,
-};
+use crate::mcp::config::attribution::{attribute_codex_mcp_servers, plugin_switch_origin};
 use crate::mcp::config::plugins::{CodexPluginServer, server_entries};
 use crate::mcp::config::server_entry::CodexServerTransport;
+use crate::mcp::session_table::CodexLoadedServers;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -214,9 +212,17 @@ pub(crate) async fn read_codex_mcp_config(
         if !features.is_some_and(|value| value["plugins"] == false) {
             let plugins = match catalog.servers(&[folder]).await {
                 Ok(plugins) => plugins,
-                Err(error) if read.root.is_none() => return Err(error),
-                Err(_) => {
-                    tracing::warn!("Codex could not list this project’s plugins");
+                Err(error) => {
+                    let Some(root) = read.root.clone() else {
+                        return Err(error);
+                    };
+                    reading
+                        .failed_roots
+                        .push(McpFailedRoot { root, cause: None });
+                    tracing::warn!(
+                        error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                        "Codex could not list this project's plugins"
+                    );
                     Vec::new()
                 }
             };
@@ -235,30 +241,29 @@ pub(crate) async fn read_codex_mcp_config(
         by_place.push(ids);
     }
     let installed: Vec<_> = installed.into_values().flatten().collect();
-    let servers = server_entries(plugin_home, &installed).await.declarations;
-    let empty = Map::new();
-    for server in &servers {
-        let binding = &server.declaration.binding;
-        for ((read, config), ids) in reads
+    // Reading without a folder keeps a project's own approvals out of the trusted defaults.
+    let trusted = if installed.is_empty() {
+        Value::Null
+    } else {
+        read_codex_config::<Value>(connection, None, false)
+            .await?
+            .config
+    };
+    let packages = server_entries(plugin_home, &installed).await;
+    let mut personal = None;
+    for ((read, config), ids) in reads
+        .into_iter()
+        .zip(&mut reading.session_configs)
+        .zip(&by_place)
+    {
+        let candidates = packages
+            .declarations
             .iter()
-            .zip(&mut reading.session_configs)
-            .zip(&by_place)
-        {
-            if !ids.contains(&server.plugin_key) {
-                continue;
-            }
-            let policy = read
-                .read
-                .config
-                .get(PLUGINS_KEY)
-                .and_then(Value::as_object)
-                .unwrap_or(&empty);
-            config.servers.push(SessionToolServer {
-                binding: binding.clone(),
-                is_enabled: server.is_enabled(policy),
-            });
+            .filter(|server| ids.contains(&server.plugin_key));
+        for server in candidates.clone() {
+            let binding = &server.declaration.binding;
             if let Some(origin) =
-                plugin_switch_origin(read, &server.plugin_key, binding.server_name().as_str())
+                plugin_switch_origin(&read, &server.plugin_key, binding.server_name().as_str())
             {
                 reading.plugin_switch_origins.push(PluginSwitchOrigin {
                     binding: binding.clone(),
@@ -267,6 +272,44 @@ pub(crate) async fn read_codex_mcp_config(
                 });
             }
         }
+        let mut loaded = CodexLoadedServers::of_read(CodexConfigRead {
+            config: Value::Object(read.read.config),
+            origins: read.read.origins,
+            layers: read.read.layers,
+        })
+        .with_home_approvals(&trusted);
+        for server in &mut config.servers {
+            let binding = &server.binding;
+            // A project may narrow the person's tool set. It cannot replace the
+            // person's arguments, headers, environment or trusted approval modes.
+            let owner = match binding {
+                McpServerBindingRef::User { .. } | McpServerBindingRef::Managed { .. } => {
+                    personal.as_ref().unwrap_or(&loaded)
+                }
+                _ => &loaded,
+            };
+            if let Some(entry) = owner.selected_entry(binding) {
+                server.declared = declared_launch(binding, entry, loaded.selected_entry(binding));
+            }
+        }
+        loaded.select_plugins(&packages, |id| ids.contains(id), None);
+        for server in candidates {
+            let plugin = loaded
+                .selected_plugin_entry(server)
+                .and_then(|entry| server.launch_policy(entry));
+            config.servers.push(McpConfiguredServer {
+                binding: server.declaration.binding.clone(),
+                is_enabled: plugin.is_some(),
+                declared: None,
+                plugin,
+            });
+        }
+        if config.root.is_none() {
+            personal = Some(loaded);
+        }
+    }
+    let servers = packages.declarations;
+    for server in &servers {
         if let Some(transport) = server.read_transport() {
             reading
                 .transports
@@ -275,6 +318,47 @@ pub(crate) async fn read_codex_mcp_config(
         reading.declarations.push(server.declaration.clone());
     }
     Ok((reading, servers))
+}
+
+/// The selected entry with only its folder-specific tool limits applied.
+/// Returns none if either the declaration or those limits could not be read.
+pub(super) fn declared_launch(
+    binding: &McpServerBindingRef,
+    owner: &McpServerEntry,
+    effective: Option<&McpServerEntry>,
+) -> Option<McpDeclaredLaunch> {
+    let mut entry = Value::Object(owner.members().clone());
+    let mut defaults = server_entry::read_codex_server_entry(&entry, binding)?.tool_defaults;
+    if let Some(local) = effective.filter(|local| local.members() != owner.members()) {
+        let local = Value::Object(local.members().clone());
+        let limits = server_entry::read_codex_server_entry(&local, binding)?.tool_defaults;
+        defaults.enabled_tools = limits.enabled_tools;
+        defaults.disabled_tools = limits.disabled_tools;
+    }
+    entry.as_object_mut()?.remove(ENTRY_SWITCH_MEMBER);
+    let transport = if matches!(binding, McpServerBindingRef::Project { .. }) {
+        let mut transport = entry.clone();
+        let members = transport.as_object_mut()?;
+        members.remove(server_entry::ENABLED_TOOLS_MEMBER);
+        members.remove(server_entry::DISABLED_TOOLS_MEMBER);
+        Some(entry_revision(transport))
+    } else {
+        None
+    };
+    let revision = entry_revision(entry);
+    Some(McpDeclaredLaunch {
+        revision,
+        transport: transport.unwrap_or(revision),
+        tool_defaults: defaults,
+    })
+}
+
+/// Compare complete entries without retaining any credential values in inventory.
+pub(super) fn entry_revision(mut entry: Value) -> blake3::Hash {
+    entry.sort_all_objects();
+    let mut digest = blake3::Hasher::new();
+    serde_json::to_writer(&mut digest, &entry).expect("a JSON entry serializes");
+    digest.finalize()
 }
 
 /// Codex changes a layer's version on edits. A trust change can also exclude an unchanged layer.

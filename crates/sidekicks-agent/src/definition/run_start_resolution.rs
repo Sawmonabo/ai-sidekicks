@@ -346,6 +346,7 @@ pub async fn check_agent_tools(
                 provider_account_ids: vec![opening.provider_account_id.clone()],
                 is_refresh: false,
                 asks_plugin_verdicts: false,
+                plugin_checks: Vec::new(),
                 probe: McpProbeScope::None,
                 emulated_local_bindings: Vec::new(),
             })
@@ -354,7 +355,7 @@ pub async fn check_agent_tools(
             reading
                 .account_servers
                 .iter()
-                .flat_map(|account| &account.declarations),
+                .flat_map(|account| account.declarations.as_deref().unwrap_or_default()),
         ) {
             let name = server.binding.server_name();
             if !servers.contains(name) {

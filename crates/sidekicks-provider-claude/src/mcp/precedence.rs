@@ -259,7 +259,7 @@ pub(crate) fn rank_claude_mcp_servers(
                 .collect();
             McpAccountServers {
                 provider_account_id: account.provider_account_id.clone(),
-                declarations,
+                declarations: Some(declarations),
             }
         })
         .collect();

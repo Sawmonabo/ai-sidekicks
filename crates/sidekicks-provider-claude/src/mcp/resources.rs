@@ -82,6 +82,7 @@ impl ClaudeDriver {
             guest: live.spawn_bound_legs.guest.clone(),
             binding: binding.clone(),
             root_folder: None,
+            entry_revision: None,
             working_folder: live.spawn_bound_legs.working_directory.clone(),
             environment: live.spawn_bound_legs.spawn_environment.clone(),
         };

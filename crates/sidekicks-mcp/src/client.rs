@@ -184,6 +184,22 @@ impl McpClient {
         connection
     }
 
+    // A delayed policy check can fail after this opening replaced a previous feed.
+    // A later opener owns any newer connection, even if its standing key is identical.
+    fn withdraw(&self, key: &StandingKey, connection: &Arc<McpServerConnection>) {
+        let removed = lock(&self.standing)
+            .connections
+            .get(key)
+            .filter(|(_, feed)| {
+                feed.current()
+                    .is_some_and(|live| Arc::ptr_eq(&live, connection))
+            })
+            .and_then(|(_, feed)| feed.publish(None));
+        if let Some(removed) = removed {
+            self.closings.spawn(async move { removed.close().await });
+        }
+    }
+
     /// Publishes a test server into the session's default feed.
     #[cfg(test)]
     pub(crate) async fn add_connection(
@@ -262,6 +278,7 @@ impl McpClient {
             distribution: None,
             changed: None,
             route: None,
+            opening_registration: None,
             http: self.http.clone(),
             prompt_watchers: Arc::clone(&self.prompt_watchers),
             task_watches: Arc::clone(&self.task_watches),

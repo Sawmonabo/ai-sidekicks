@@ -56,6 +56,8 @@ pub(crate) struct CodexLoadedServers {
     plugins: Vec<InstalledServers>,
     plugin_policy: Map<String, Value>,
     plugin_switches: Map<String, Value>,
+    /// The verified declarations promoted to this session's local tool route.
+    pub(super) plugin_revisions: BTreeMap<McpServerName, blake3::Hash>,
     // Whether one of the read's layers sets the memories feature's legacy name.
     is_legacy_memories_key_set: bool,
 }

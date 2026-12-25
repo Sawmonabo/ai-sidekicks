@@ -172,7 +172,7 @@ impl DispatchTool {
                         .scope
                         .workflow
                         .as_ref()
-                        .is_some_and(|server| server.lifetime.is_current())
+                        .is_some_and(|grant| grant.server.lifetime.is_current())
             })
     }
 }
@@ -187,7 +187,7 @@ impl McpToolDispatch {
         }
     }
 
-    /// Calls `call`'s tool over `standing`'s live connection: whether the tool takes a task is
+    /// Calls `call`'s tool on the connection selected from `standing`. Whether it takes a task is
     /// read, the receipt recorded and claimed, then the call made, `contact` saying whether a
     /// task's server still answers. The session's close ends the call at once, writing its end;
     /// `cancellation` drops a call the server has not accepted as a task, its end `Canceled`
@@ -203,6 +203,7 @@ impl McpToolDispatch {
     pub(crate) async fn call(
         &self,
         standing: &McpStandingConnection,
+        connection: Option<Arc<McpServerConnection>>,
         call: McpToolCall,
         contact: &watch::Sender<McpTaskContact>,
         cancellation: &CancellationToken,
@@ -210,9 +211,7 @@ impl McpToolDispatch {
         // Taken before the marks are read, so a close that marks after the read waits for it.
         let _tracked = standing.track();
         read_marks(standing, cancellation)?;
-        let connection = standing
-            .current()
-            .ok_or(McpToolDispatchError::NotConnected)?;
+        let connection = connection.ok_or(McpToolDispatchError::NotConnected)?;
         let is_task_tool = tokio::select! {
             biased;
             () = standing.closed() => return Err(closed_error(standing)),
@@ -259,7 +258,7 @@ impl McpToolDispatch {
                 tokio::select! {
                     biased;
                     () = standing.closed() => Ok(()),
-                    () = cancellation.cancelled(), if call.claimed.is_none() => Ok(()),
+                    () = cancellation.cancelled() => Ok(()),
                     result = route.check(&scope.server_name, binding, Some(&call.dispatch.tool_name)) => result,
                 }
             } else {
@@ -272,7 +271,7 @@ impl McpToolDispatch {
                     Ok(McpToolCallEnd::Canceled),
                     CommandOutcome::Unknown,
                 ))
-            } else if cancellation.is_cancelled() && call.claimed.is_none() {
+            } else if cancellation.is_cancelled() {
                 Some(CallRace::Canceled)
             } else if !tool.is_current(standing) {
                 Some(CallRace::Ended(Ok(McpToolCallEnd::ConnectionClosed)))

@@ -2,19 +2,19 @@
 //! session switches. All calls continue through the provider's own app service.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpAccountServers, McpFailedAccount, McpProbeReading, McpServerDeclaration,
-    McpServerToolDefaults, McpServersReadRequest, ProviderMcpServersReading,
+    McpAccountServers, McpProbeReading, McpServerDeclaration, McpServerToolDefaults,
+    McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::status::{
-    FAILURE_TEXT_MAX_CODE_POINTS, McpListedTool, McpServerReading, McpToolOverrides,
+    McpListedTool, McpServerReading, McpToolOverrides,
 };
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use tokio::time::Instant;
@@ -50,12 +50,14 @@ struct InstalledApp {
 }
 
 /// An account's installed apps and their last observed tools.
+#[derive(Default)]
 pub(super) struct AppsReading {
     declarations: Vec<McpServerDeclaration>,
     reports: Vec<McpProbeReading>,
 }
 
-/// Reads at most one account at a time, leaving a failed account out of the successful set.
+/// Read only live accounts. A dormant account has no current app report, while its
+/// separate policy reading can still authorize the person's configured servers.
 pub(super) async fn read_accounts(
     registry: &CodexServiceRegistry,
     request: &McpServersReadRequest,
@@ -70,58 +72,72 @@ pub(super) async fn read_accounts(
         {
             continue;
         }
-        let result = async {
-            let guest = registry
-                .preferred_guest(Some(account))
-                .await
-                .map_err(CodexError::Driver)?;
-            let home = registry.resolve_home(account, guest.as_ref()).await?;
-            if matches!(home.kind, CodexHomeKind::ApiKeyAccount(_)) {
-                return Ok(None);
-            }
-            let response = registry
-                .read_on_account_home(account, guest.as_ref(), |service| async move {
-                    let connection = service.connection()?;
-                    let config = read_codex_config::<Value>(&connection, None, true).await?;
-                    registry
-                        .mcp_observations
-                        .apps
-                        .read(
-                            service.home(),
-                            None,
-                            config_version(&config),
-                            refreshed_since,
-                            account_apps(&connection, account, request.is_refresh, &config.config),
-                        )
-                        .await
-                })
-                .await?;
-            Ok::<_, CodexError>(Some(response))
-        }
-        .await;
-        match result {
+        let result = read_live_apps(registry, account, refreshed_since).await;
+        let declarations = match result {
             Ok(Some(result)) => {
-                reading.account_servers.push(McpAccountServers {
-                    provider_account_id: account.clone(),
-                    declarations: result.declarations.clone(),
-                });
                 reading.probe_readings.extend_from_slice(&result.reports);
+                Some(result.declarations.clone())
             }
-            Ok(None) => reading.account_servers.push(McpAccountServers {
-                provider_account_id: account.clone(),
-                declarations: Vec::new(),
-            }),
-            Err(error) => {
-                tracing::warn!(
-                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
-                    "Codex could not read this account's apps"
-                );
-                reading.failed_accounts.push(McpFailedAccount {
-                    provider_account_id: account.clone(),
-                });
+            Ok(None) => None,
+            Err(_) => {
+                tracing::warn!("Codex could not read the active account's apps");
+                None
             }
-        }
+        };
+        reading.account_servers.push(McpAccountServers {
+            provider_account_id: account.clone(),
+            declarations,
+        });
     }
+}
+
+async fn read_live_apps(
+    registry: &CodexServiceRegistry,
+    account: &ProviderAccountId,
+    refreshed_since: Option<Instant>,
+) -> Result<Option<Arc<AppsReading>>, CodexError> {
+    let home = registry.resolve_home(account, None).await?;
+    if matches!(home.kind, CodexHomeKind::ApiKeyAccount(_)) {
+        return Ok(Some(Arc::default()));
+    }
+    let live = || registry.live_account_service(account);
+    let Some(service) = live().await.map_err(CodexError::Driver)? else {
+        return Ok(None);
+    };
+    // A switching service may carry another account with identical configuration.
+    // Hold this one through the read and keep its cached response account-specific.
+    let _lease = service.lease_turn();
+    if !service.serves_account(account) {
+        return Ok(None);
+    }
+    let connection = service.connection()?;
+    let config = read_codex_config::<Value>(&connection, None, true).await?;
+    let mut key = blake3::Hasher::new();
+    key.update(config_version(&config).as_bytes());
+    key.update(account.as_str().as_bytes());
+    let result = registry
+        .mcp_observations
+        .apps
+        .read(
+            service.home(),
+            None,
+            key.finalize(),
+            refreshed_since,
+            account_apps(
+                &connection,
+                account,
+                refreshed_since.is_some(),
+                &config.config,
+            ),
+        )
+        .await?;
+    let registered = live().await.map_err(CodexError::Driver)?;
+    if !registered.is_some_and(|current| Arc::ptr_eq(&service, &current))
+        || !Arc::ptr_eq(&connection, &service.connection()?)
+    {
+        return Ok(None);
+    }
+    Ok(Some(result))
 }
 
 async fn installed_apps(
@@ -235,7 +251,9 @@ pub(super) fn collect_app_tools(
         .into_iter()
         .flat_map(serde_json::Map::values)
     {
-        if let Some(id) = tool["_meta"]["connector_id"].as_str()
+        if let Some(id) = tool["_meta"]["connector_id"]
+            .as_str()
+            .or_else(|| tool["_meta"]["connectorId"].as_str())
             && let Some(listed) = crate::tools::listed_tool(tool)
         {
             tools.entry(id.to_owned()).or_default().push(listed);

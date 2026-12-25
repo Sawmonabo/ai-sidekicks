@@ -23,7 +23,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
+    McpBindingLifetime, McpListedTool, McpPluginRoute, McpServerReading, McpServerStatusEmission,
     McpServerStatusSink, McpToolAnnotations, SessionSwitchOffs,
 };
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
@@ -74,6 +74,7 @@ pub(crate) struct ConfiguredServer {
 pub(super) struct RouteLifetime {
     retired: AtomicBool,
     declaration: Option<McpBindingLifetime>,
+    plugin_revision: Option<blake3::Hash>,
     overrides: Option<Arc<[McpToolOverride]>>,
     status: Option<Weak<dyn McpServerStatusSink>>,
 }
@@ -88,6 +89,29 @@ impl RouteLifetime {
                 .is_none_or(McpBindingLifetime::is_current)
     }
 
+    /// Capture the producer before waiting for an open, policy or a reply. The
+    /// producer can change while the declaration remains live. Refuse a retired route.
+    pub(super) fn registration(
+        &self,
+        binding: &McpServerBindingRef,
+    ) -> Result<Option<RuntimeBindingId>, ErrorData> {
+        if !self.is_current() {
+            return Err(closed());
+        }
+        let Some(status) = &self.status else {
+            return self
+                .plugin_revision
+                .is_none()
+                .then_some(None)
+                .ok_or_else(closed);
+        };
+        let sink = status.upgrade().ok_or_else(closed)?;
+        let id = sink.binding_id();
+        sink.permits_binding(binding)
+            .then_some(id)
+            .ok_or_else(closed)
+    }
+
     /// A queued call can lose a grant while waiting for a listing or receipt. Recheck
     /// withdrawals only, never expanding the original conversation's tool filters.
     pub(super) async fn check(
@@ -96,13 +120,20 @@ impl RouteLifetime {
         binding: &McpServerBindingRef,
         tool: Option<&str>,
     ) -> Result<(), ErrorData> {
-        if !self.is_current() {
-            return Err(closed());
-        }
+        let registration = self.registration(binding)?;
         let Some(status) = &self.status else {
             return Ok(());
         };
         let sink = status.upgrade().ok_or_else(closed)?;
+        if let Some(revision) = self.plugin_revision {
+            let current = sink
+                .plugin_route(binding.clone())
+                .await
+                .map_err(|error| ErrorData::internal_error(error, None))?;
+            if current != Some(McpPluginRoute::Fronted(revision)) {
+                return Err(closed());
+            }
+        }
         if sink
             .read_servers_off_for_runs()
             .await
@@ -150,7 +181,7 @@ impl RouteLifetime {
                 ));
             }
         }
-        if !self.is_current() {
+        if self.registration(binding)? != registration {
             return Err(closed());
         }
         Ok(())
@@ -161,6 +192,7 @@ impl RouteLifetime {
 // exactly as for prompt and resource discovery.
 #[derive(Default)]
 struct ToolPages {
+    registration: Option<RuntimeBindingId>,
     cursors: PageCursors,
     next: Option<String>,
     tools: Vec<McpListedTool>,
@@ -208,20 +240,31 @@ impl ProxyServices {
 impl ToolServerProxy for McpProxy {
     fn signed_in<'a>(&'a self, server: &'a FrontedServer) -> BoxFuture<'a, bool> {
         async move {
-            let McpServerReach::Address {address, headers, ..} = &server.reach else {
+            let McpServerReach::Address {
+                address, headers, ..
+            } = &server.reach
+            else {
                 return false;
             };
-            if headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("authorization")) {
+            if headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+            {
                 return false;
             }
             match self.0.sign_ins.holds_sign_in(address).await {
                 Ok(held) => held,
                 Err(error) => {
-                    tracing::warn!(server = server.provider_name.as_str(), %error, "could not read the tool server's sign-in");
+                    tracing::warn!(
+                        server = server.provider_name.as_str(),
+                        error = &*error as &(dyn std::error::Error + 'static),
+                        "could not read the tool server's sign-in"
+                    );
                     false
                 }
             }
-        }.boxed()
+        }
+        .boxed()
     }
 
     fn bind(
@@ -269,6 +312,7 @@ impl ToolServerProxy for McpProxy {
             route: Arc::new(RouteLifetime {
                 retired: AtomicBool::new(false),
                 declaration: server.lifetime.clone(),
+                plugin_revision: server.plugin_revision,
                 overrides: server.live_overrides.clone(),
                 status: server.status.as_ref().map(Arc::downgrade),
             }),
@@ -286,26 +330,23 @@ impl ToolServerProxy for McpProxy {
 }
 
 impl McpClient {
-    /// Reopens the selected live leg's configured transport. A provider-owned connection
-    /// returns `None` so its driver can use its native reconnect operation.
-    pub async fn reconnect(
+    /// Capture the exact registration before awaiting policy. Multiple registrations
+    /// with the same identity cannot be reconnected safely.
+    pub(crate) fn registered_front(
         &self,
         session_id: SessionId,
         binding_id: &RuntimeBindingId,
         binding: &McpServerBindingRef,
-    ) -> Option<Result<(), String>> {
-        let server = self.fronts(session_id).into_iter().find(|front| {
-            front.route.is_current()
-                && front.server.binding == *binding
-                && front
-                    .server
-                    .status
-                    .as_ref()
-                    .and_then(|sink| sink.binding_id())
-                    .as_ref()
-                    == Some(binding_id)
-        })?;
-        Some(server.reconnect().await)
+    ) -> Result<Option<Arc<ConfiguredServer>>, ErrorData> {
+        let mut matches = self
+            .fronts(session_id)
+            .into_iter()
+            .filter(|front| front.server.binding == *binding && front.is_registered(binding_id));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(closed());
+        }
+        Ok(first)
     }
 
     fn fronts(&self, session_id: SessionId) -> Vec<Arc<ConfiguredServer>> {
@@ -353,7 +394,7 @@ impl McpClient {
                 && &front.server.reach == reach
         });
         match front {
-            Some(front) => front.open(false, None).await.map(Some),
+            Some(front) => front.open(None, None).await.map(Some),
             None => Ok(None),
         }
     }
@@ -389,6 +430,85 @@ impl Drop for ConfiguredServer {
 }
 
 impl ConfiguredServer {
+    /// Check the captured leg again after any wait on a policy read.
+    pub(crate) fn is_registered(&self, binding_id: &RuntimeBindingId) -> bool {
+        self.route
+            .registration(&self.server.binding)
+            .is_ok_and(|id| id.as_ref() == Some(binding_id))
+    }
+
+    /// An unavailable catalog blocks reuse without retiring an existing connection.
+    pub(crate) async fn matches_revision(&self) -> Result<Option<bool>, String> {
+        let Some(original) = self.server.plugin_revision else {
+            return Ok(Some(true));
+        };
+        let Some(sink) = &self.server.status else {
+            return Ok(None);
+        };
+        let current = sink.plugin_route(self.server.binding.clone()).await?;
+        Ok(current.map(|route| route == McpPluginRoute::Fronted(original)))
+    }
+
+    // A late page or failure must not update a replacement's listing or status.
+    fn check_reply(
+        &self,
+        connection: &Arc<McpServerConnection>,
+        registration: Option<&RuntimeBindingId>,
+    ) -> Result<(), ErrorData> {
+        if self.route.registration(&self.server.binding)?.as_ref() == registration
+            && self
+                .standing
+                .current()
+                .is_some_and(|live| Arc::ptr_eq(&live, connection))
+        {
+            Ok(())
+        } else {
+            Err(closed())
+        }
+    }
+
+    /// Reopens this particular registration without repeating any tool call.
+    pub(crate) async fn reconnect(&self, binding_id: &RuntimeBindingId) -> Result<(), String> {
+        let connection = self
+            .open(Some(binding_id), None)
+            .await
+            .map_err(|error| error.message.to_string())?;
+        if connection
+            .service
+            .peer()
+            .peer_info()
+            .is_some_and(|info| info.capabilities.tools.is_some())
+        {
+            self.check_reply(&connection, Some(binding_id))
+                .map_err(|error| error.message.to_string())?;
+            let result = connection
+                .list_every_page(
+                    "tools/list",
+                    Some(binding_id),
+                    |params| ClientRequest::ListToolsRequest(ListToolsRequest::with_param(params)),
+                    |response| {
+                        let ServerResult::ListToolsResult(page) = response else {
+                            return None;
+                        };
+                        Some((page.tools, page.next_cursor))
+                    },
+                )
+                .await;
+            let _opening = self.opening.lock().await;
+            self.route
+                .check(&self.server.provider_name, &self.server.binding, None)
+                .await
+                .map_err(|error| error.message.to_string())?;
+            self.check_reply(&connection, Some(binding_id))
+                .map_err(|error| error.message.to_string())?;
+            let (tools, _) =
+                result.map_err(|error| self.request_error(error).message.to_string())?;
+            self.report(McpServerStatus::Connected, None, Some(self.tools(&tools)));
+        }
+        (self.changed)();
+        Ok(())
+    }
+
     fn allows(&self, name: &str) -> bool {
         self.server
             .enabled_tools
@@ -410,7 +530,7 @@ impl ConfiguredServer {
             reading.tools = tools;
             reading.clone()
         };
-        if self.route.is_current()
+        if self.route.registration(&self.server.binding).is_ok()
             && let Some(sink) = &self.server.status
         {
             sink.report_status(current);
@@ -424,45 +544,78 @@ impl ConfiguredServer {
                 None,
             ));
         }
-        self.open(false, Some(name)).await?;
-        if !self.route.is_current() {
-            return Err(closed());
-        }
+        self.open(None, Some(name)).await?;
         Ok(())
     }
 
     async fn open(
         &self,
-        reconnect: bool,
+        reconnect: Option<&RuntimeBindingId>,
         tool: Option<&str>,
     ) -> Result<Arc<McpServerConnection>, ErrorData> {
+        let binding = &self.server.binding;
+        let registration = self.route.registration(binding)?;
+        if reconnect.is_some() && reconnect != registration.as_ref() {
+            return Err(closed());
+        }
+        let still_registered = || {
+            !self.standing.is_stopping()
+                && !self.standing.is_closed()
+                && self
+                    .route
+                    .registration(binding)
+                    .is_ok_and(|id| id == registration)
+        };
         let _opening = self.opening.lock().await;
-        if !self.route.is_current() || self.standing.is_stopping() || self.standing.is_closed() {
+        if !still_registered() {
             return Err(closed());
         }
         let client = &self.services.client;
         let name = self.server.provider_name.clone();
         self.route.check(&name, &self.server.binding, tool).await?;
-        if !reconnect && let Some(live) = self.standing.current() {
+        if !still_registered() {
+            return Err(closed());
+        }
+        if reconnect.is_none()
+            && let Some(live) = self.standing.current()
+        {
             if live.service.is_closed() {
                 return Err(self.request_error(ServiceError::TransportClosed));
             }
             return Ok(live);
         }
         self.report(McpServerStatus::Starting, None, None);
-        if reconnect && matches!(self.server.reach, McpServerReach::Stdio { .. }) {
+        let verify = || async {
+            let result = self
+                .route
+                .check(&self.server.provider_name, binding, tool)
+                .await;
+            if result.is_err() && still_registered() {
+                self.report(McpServerStatus::Failed, None, None);
+            }
+            result
+        };
+        if reconnect.is_some() && matches!(self.server.reach, McpServerReach::Stdio { .. }) {
             let previous = lock(&client.standing)
                 .connections
                 .get(&self.key)
                 .and_then(|(_, feed)| feed.publish(None));
             if let Some(previous) = previous {
                 previous.close().await;
+                if !still_registered() {
+                    return Err(closed());
+                }
+                verify().await?;
             }
+        }
+        if !still_registered() {
+            return Err(closed());
         }
         let mut scope = client.connection_scope(self.key.0, name);
         scope.binding = Some(self.server.binding.clone());
         scope.changed = Some(Arc::clone(&self.changed));
         scope.route = Some(Arc::clone(&self.route));
+        scope.opening_registration = registration.clone();
         let opening = McpServerConnection::reach(
             scope,
             self.server.reach.clone(),
@@ -475,8 +628,16 @@ impl ConfiguredServer {
             () = self.standing.closed() => return Err(closed()),
             result = opening => result,
         };
+        // A switch or the plugin installation may have changed during initialization.
+        if let Err(error) = verify().await {
+            if let Ok(connection) = opened {
+                connection.close().await;
+            }
+            return Err(error);
+        }
         let connection = match opened {
             Ok(connection) => Arc::new(connection),
+            Err(_) if !still_registered() => return Err(closed()),
             Err(error) => {
                 let needs_auth =
                     matches!(classify_failure(error.as_ref()), PollFailure::SignInRefused);
@@ -498,15 +659,25 @@ impl ConfiguredServer {
         let published = lock(&client.standing)
             .connections
             .get(&self.key)
-            .filter(|_| self.route.is_current())
+            .filter(|_| still_registered())
             .map(|(_, feed)| feed.publish(Some(Arc::clone(&connection))));
         match published {
             None => {
                 connection.close().await;
                 return Err(closed());
             }
-            Some(Some(previous)) => previous.close().await,
+            Some(Some(previous)) => {
+                previous.close().await;
+                if let Err(error) = verify().await {
+                    client.withdraw(&self.key, &connection);
+                    return Err(error);
+                }
+            }
             Some(None) => {}
+        }
+        if !still_registered() {
+            client.withdraw(&self.key, &connection);
+            return Err(closed());
         }
         *lock(&self.listing) = ToolPages::default();
         self.report(McpServerStatus::Connected, None, None);
@@ -514,8 +685,24 @@ impl ConfiguredServer {
         Ok(connection)
     }
 
-    /// A refusal to sign in or a closed transport changes the connection's own status.
-    pub(super) fn report_failure(&self, failure: PollFailure) {
+    /// Let a concurrent open settle before attributing a completed agent call's
+    /// failure. Only the transport used for that call can report the failure.
+    pub(super) async fn report_call_failure(
+        &self,
+        connection: &Arc<McpServerConnection>,
+        failure: PollFailure,
+    ) {
+        let _opening = self.opening.lock().await;
+        if self
+            .standing
+            .current()
+            .is_some_and(|live| Arc::ptr_eq(&live, connection))
+        {
+            self.report_failure(failure);
+        }
+    }
+
+    fn report_failure(&self, failure: PollFailure) {
         let status = match failure {
             PollFailure::SignInRefused => McpServerStatus::NeedsAuth,
             PollFailure::ConnectionClosed => McpServerStatus::Failed,
@@ -561,6 +748,7 @@ impl FrontedConnection for ConfiguredServer {
     fn matches(&self, server: &FrontedServer) -> bool {
         self.route.is_current()
             && self.server.binding == server.binding
+            && self.server.plugin_revision == server.plugin_revision
             && self.server.lifetime == server.lifetime
             && self.server.live_overrides == server.live_overrides
             && self.server.provider_name == server.provider_name
@@ -578,45 +766,9 @@ impl FrontedConnection for ConfiguredServer {
         lock(&self.status).clone()
     }
 
-    fn reconnect(&self) -> BoxFuture<'_, Result<(), String>> {
-        async move {
-            let connection = self
-                .open(true, None)
-                .await
-                .map_err(|error| error.message.to_string())?;
-            if connection
-                .service
-                .peer()
-                .peer_info()
-                .is_some_and(|info| info.capabilities.tools.is_some())
-            {
-                let (tools, _) = connection
-                    .requests
-                    .list_every_page(
-                        "tools/list",
-                        |params| {
-                            ClientRequest::ListToolsRequest(ListToolsRequest::with_param(params))
-                        },
-                        |response| {
-                            let ServerResult::ListToolsResult(page) = response else {
-                                return None;
-                            };
-                            Some((page.tools, page.next_cursor))
-                        },
-                    )
-                    .await
-                    .map_err(|error| self.request_error(error).message.to_string())?;
-                self.report(McpServerStatus::Connected, None, Some(self.tools(&tools)));
-            }
-            (self.changed)();
-            Ok(())
-        }
-        .boxed()
-    }
-
     fn initialize(&self) -> BoxFuture<'_, Result<InitializeResult, ErrorData>> {
         async move {
-            let connection = self.open(false, None).await?;
+            let connection = self.open(None, None).await?;
             let mut info = connection
                 .service
                 .peer()
@@ -651,7 +803,9 @@ impl FrontedConnection for ConfiguredServer {
 
     fn read(&self, request: ClientRequest) -> BoxFuture<'_, Result<ServerResult, ErrorData>> {
         async move {
-            let connection = self.open(false, None).await?;
+            let registration = self.route.registration(&self.server.binding)?;
+            let connection = self.open(None, None).await?;
+            self.check_reply(&connection, registration.as_ref())?;
             let cursor = if let ClientRequest::ListToolsRequest(page) = &request {
                 page.params
                     .as_ref()
@@ -659,28 +813,42 @@ impl FrontedConnection for ConfiguredServer {
             } else {
                 None
             };
-            let mut result = connection
+            if cursor.is_some() {
+                let listing = lock(&self.listing);
+                if listing.registration != registration || listing.next != cursor {
+                    return Err(closed());
+                }
+            }
+            let result = connection
                 .requests
                 .send_request(request, RequestWait::Ordinary)
-                .await
-                .map_err(|error| self.request_error(error))?;
+                .await;
+            let _opening = self.opening.lock().await;
+            self.route
+                .check(&self.server.provider_name, &self.server.binding, None)
+                .await?;
+            self.check_reply(&connection, registration.as_ref())?;
+            let mut result = result.map_err(|error| self.request_error(error))?;
             if let ServerResult::ListToolsResult(page) = &mut result {
                 page.tools.retain(|tool| self.allows(&tool.name));
                 let mut listing = lock(&self.listing);
                 if cursor.is_none() {
-                    *listing = ToolPages::default();
+                    *listing = ToolPages {
+                        registration,
+                        ..ToolPages::default()
+                    };
+                } else if cursor != listing.next || registration != listing.registration {
+                    return Err(closed());
                 }
-                if cursor == listing.next {
-                    listing.tools.extend(self.tools(&page.tools));
-                    page.next_cursor = listing
-                        .cursors
-                        .follow("tools/list", page.next_cursor.take());
-                    listing.next.clone_from(&page.next_cursor);
-                    if listing.next.is_none() {
-                        let tools = std::mem::take(&mut listing.tools);
-                        drop(listing);
-                        self.report(McpServerStatus::Connected, None, Some(tools));
-                    }
+                listing.tools.extend(self.tools(&page.tools));
+                page.next_cursor = listing
+                    .cursors
+                    .follow("tools/list", page.next_cursor.take());
+                listing.next.clone_from(&page.next_cursor);
+                if listing.next.is_none() {
+                    let tools = std::mem::take(&mut listing.tools);
+                    drop(listing);
+                    self.report(McpServerStatus::Connected, None, Some(tools));
                 }
             }
             Ok(result)

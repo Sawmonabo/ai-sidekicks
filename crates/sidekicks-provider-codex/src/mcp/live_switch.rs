@@ -8,17 +8,21 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::session_switch::{McpSessionSwitch, SessionMcpServers};
 use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
-use sidekicks_provider::driver::mcp_server::status::{McpServerReading, McpServerStatusEmission};
+use sidekicks_provider::driver::mcp_server::status::{
+    McpServerReading, McpServerStatusEmission, McpServerStatusSink,
+};
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 
+use super::resources::{PluginOwner, confirm_plugin};
+use crate::lifecycle::CodexDriver;
 use crate::mcp::session_table::is_run_by_codex_table;
 use crate::permission_level::codex_repository_root;
 use crate::session::errors::CodexError;
@@ -38,26 +42,75 @@ pub(crate) struct CodexSessionServerSwitch {
     pub(crate) config_forks: Arc<CodexConfigForks>,
 }
 
-impl CodexSessionServerSwitch {
-    /// Requests a fresh native connection on this exact leg. A turn in flight finishes
-    /// before Codex can take the new table. The status producer carries the eventual result.
-    pub(crate) async fn reconnect(
+impl CodexDriver {
+    /// A fork may report on a new registration without a corresponding runtime binding.
+    pub(crate) fn read_server_leg(&self, leg: McpLegRequest) -> Option<McpLiveLeg> {
+        self.sessions
+            .views
+            .server_leg(&leg)
+            .or_else(|| self.agents.find_map(|parts| parts.views.server_leg(&leg)))
+    }
+
+    /// Resolve the leg again just before delivery. The record also checks its producer.
+    pub(crate) async fn reconnect_server(
         &self,
-        session_id: SessionId,
-        binding_id: RuntimeBindingId,
-        binding: McpServerBindingRef,
+        mut leg: McpLegRequest,
+        observed: Option<McpLiveLeg>,
     ) -> Result<(), DriverError> {
-        self.config_forks.join(session_id).await;
-        let (inbound, _turn) = self.slots.require_live_settled(session_id).await?;
+        let session = leg.session;
+        let observed = observed.ok_or_else(retired_registration)?;
+        let agent = self
+            .agents
+            .find(|parts| parts.views.server_leg(&leg).is_some());
+        let (slots, forks, views) = match &agent {
+            Some(parts) => (&parts.slots, &parts.config_forks, &parts.views),
+            None => (
+                &self.session_servers.slots,
+                &self.session_servers.config_forks,
+                &self.sessions.views,
+            ),
+        };
+        forks.join(session).await;
+        let (inbound, _turn) = slots.require_live_settled(session).await?;
+        if views.server_leg(&leg).as_ref() != Some(&observed) {
+            return Err(retired_registration().into());
+        }
+        if matches!(leg.binding, McpServerBindingRef::Plugin { .. }) {
+            let selection = leg.selection.take().ok_or_else(retired_registration)?;
+            let service = views.service(session).ok_or_else(retired_registration)?;
+            if !service.serves_account(&observed.account) {
+                return Err(retired_registration().into());
+            }
+            let Some(active) = confirm_plugin(
+                &service,
+                std::path::Path::new(observed.folder.path.as_str()),
+                observed.project.clone(),
+                &leg.binding,
+                PluginOwner::Codex,
+            )
+            .await?
+            else {
+                return Err(retired_registration().into());
+            };
+            if !service.serves_account(&observed.account)
+                || active.launch.receipt != selection.receipt
+                || !selection
+                    .tool_defaults
+                    .permits_selection(&active.launch.tool_defaults)
+            {
+                return Err(retired_registration().into());
+            }
+        }
         call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::ReconnectServer {
-            binding_id,
-            binding,
+            target: Box::new((leg, observed)),
             reply,
         })
         .await?
         .map_err(DriverError::from)
     }
+}
 
+impl CodexSessionServerSwitch {
     // Switches the session's tool servers to `tool_servers`: the set is written to run `run_id`'s
     // stored leg first, then put on the live record, which owes a fork onto it. Answers
     // `AtNextStart` with no live record or once the session closed before the fork, `Applied` once
@@ -133,6 +186,11 @@ pub(crate) fn switch_codex_session_servers(
 ) -> McpSessionSwitch {
     record.thread_settings.tool_servers = tool_servers;
     if record.service.is_coming_back() {
+        if !record.is_turn_in_flight(None)
+            && let Some(proxy) = record.mcp_proxy()
+        {
+            proxy.withdraw_disabled(&record.thread_settings.tool_servers);
+        }
         record.is_config_fork_owed = true;
         return McpSessionSwitch::AtNextTurn;
     }
@@ -176,25 +234,36 @@ pub(crate) fn report_codex_servers_switched_off(record: &CodexSessionRecord) {
     }
 }
 
+fn retired_registration() -> CodexError {
+    CodexError::Transport {
+        detail: "The session no longer uses this tool server.".to_owned(),
+        cause: None,
+    }
+}
+
 /// Start reconnecting a server only if the card still names this conversation's live binding.
 pub(crate) fn reconnect(
     record: &mut CodexSessionRecord,
     config_forks: &Arc<CodexConfigForks>,
-    binding_id: &RuntimeBindingId,
-    binding: &McpServerBindingRef,
+    leg: &McpLegRequest,
+    observed: &McpLiveLeg,
 ) -> Result<(), CodexError> {
+    let binding = &leg.binding;
     let Some((proxy, producer)) = record
         .mcp_proxy()
         .zip(record.on_mcp_server_status.as_ref())
         .filter(|(proxy, producer)| {
-            producer.binding_id().as_ref() == Some(binding_id)
-                && lock(&proxy.bindings).get(binding.server_name()) == Some(binding)
+            producer.binding_id().as_ref() == Some(&leg.registration)
+                && proxy.generation() == observed.generation
+                && proxy.project_root() == observed.project
+                && record.provider_account_id == observed.account
+                && record.service.serves_account(&observed.account)
+                && record.thread_settings.working_directory
+                    == std::path::Path::new(observed.folder.path.as_str())
+                && proxy.admits(binding)
         })
     else {
-        return Err(CodexError::Transport {
-            detail: "The session no longer uses this tool server.".to_owned(),
-            cause: None,
-        });
+        return Err(retired_registration());
     };
     let server_name = binding.server_name().clone();
     lock(&proxy.reconnecting).insert(server_name.clone());
@@ -205,6 +274,11 @@ pub(crate) fn reconnect(
         tools: None,
     });
     if record.service.is_coming_back() {
+        if !record.is_turn_in_flight(None)
+            && let Some(proxy) = record.mcp_proxy()
+        {
+            proxy.withdraw_disabled(&record.thread_settings.tool_servers);
+        }
         record.is_config_fork_owed = true;
     } else {
         config_forks.owe(record);

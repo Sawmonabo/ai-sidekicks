@@ -36,6 +36,9 @@ pub struct FrontedServer {
     pub provider_name: McpServerName,
     /// The declaration selected for this session.
     pub binding: McpServerBindingRef,
+    /// The effective plugin entry before applying this session's overrides and sandbox.
+    /// A reconnect must re-establish the grant if the provider reports a different entry.
+    pub plugin_revision: Option<blake3::Hash>,
     /// The declaration's lifetime at the time the driver read its grants.
     pub lifetime: Option<McpBindingLifetime>,
     /// The settings enforced by the daemon on this route. Native settings keep their
@@ -61,9 +64,6 @@ pub trait FrontedConnection: Send + Sync {
 
     /// The most recent observation of the real connection.
     fn status(&self) -> crate::driver::mcp_server::status::McpServerStatusEmission;
-
-    /// Reopens this transport without repeating a tool call.
-    fn reconnect(&self) -> BoxFuture<'_, Result<(), String>>;
 
     /// Opens the server on demand and reads its capabilities and instructions.
     fn initialize(&self) -> BoxFuture<'_, Result<InitializeResult, ErrorData>>;

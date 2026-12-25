@@ -25,12 +25,13 @@ use rmcp::model::{
 };
 use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, MaybeSendFuture, NotificationContext,
-    RequestContext, RunningService, serve_client_with_lifecycle,
+    RequestContext, RunningService, ServiceError, serve_client_with_lifecycle,
 };
 use rmcp::{ClientHandler, RoleClient};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
@@ -57,7 +58,7 @@ use crate::client::requests::{McpRequestError, PageCursors, RequestWait, ServerR
 use crate::client::stdio::{McpServerSandbox, StdioProcess};
 use crate::client::tasks::watches::{QuestionOutcome, TaskWatches};
 use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
-use crate::inventory_service::tool::WorkflowServer;
+use crate::inventory_service::tool::WorkflowGrant;
 use crate::sign_in::address_digest::ServerAddressDigest;
 
 mod reach;
@@ -122,7 +123,7 @@ pub(crate) struct McpConnectionScope {
     /// The exact binding of a standing connection, so a same-named entry cannot take its calls.
     pub(crate) binding: Option<sidekicks_contracts::mcp::server::McpServerBindingRef>,
     /// A workflow must still be using the declaration under which it opened this connection.
-    pub(super) workflow: Option<Arc<WorkflowServer>>,
+    pub(super) workflow: Option<Arc<WorkflowGrant>>,
     /// The provider's protection for a workflow server launched at Sandboxed.
     pub(super) sandbox: Option<McpServerSandbox>,
     /// A guest connection stays in the distribution in which the session opened it.
@@ -134,6 +135,8 @@ pub(crate) struct McpConnectionScope {
     pub(crate) changed: Option<Arc<dyn Fn() + Send + Sync>>,
     /// A withdrawn route can finish its calls but no longer lists prompts for the session.
     pub(super) route: Option<Arc<RouteLifetime>>,
+    /// The producer that authorized the handshake and any startup listing.
+    pub(super) opening_registration: Option<RuntimeBindingId>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
     /// The listeners of each session's prompts.
@@ -203,6 +206,7 @@ pub(super) struct ToolMetadata {
 
 #[derive(Default)]
 struct ToolListing {
+    registration: Option<RuntimeBindingId>,
     revision: u64,
     tools: HashMap<String, ToolMetadata>,
 }
@@ -393,9 +397,10 @@ impl McpServerConnection {
             process: None,
             closing,
         };
+        let registration = connection.scope.opening_registration.take();
         if task_generation == Some(McpTaskGeneration::V1)
             && let Err(error) = start
-                .wait_for(connection.list_tools(RequestWait::Startup))
+                .wait_for(connection.list_tools(RequestWait::Startup, registration))
                 .await
                 .and_then(|result| result.map_err(McpConnectionError::Tools))
         {
@@ -428,7 +433,10 @@ impl McpServerConnection {
     /// The latest tool hints and task support on this connection. A missing tool makes no
     /// promises. A failed listing propagates its request error and leaves the refresh due.
     pub(super) async fn tool(&self, name: &str) -> Result<(ToolMetadata, u64), McpRequestError> {
-        let listing = self.list_tools(RequestWait::Ordinary).await?;
+        let registration = self
+            .listing_registration()
+            .map_err(McpRequestError::Service)?;
+        let listing = self.list_tools(RequestWait::Ordinary, registration).await?;
         Ok((
             listing.tools.get(name).copied().unwrap_or_default(),
             listing.revision,
@@ -444,18 +452,30 @@ impl McpServerConnection {
     async fn list_tools(
         &self,
         wait: RequestWait,
+        registration: Option<RuntimeBindingId>,
     ) -> Result<tokio::sync::MutexGuard<'_, ToolListing>, McpRequestError> {
         let mut listing = self.tools.lock().await;
         let mut revision = self.tool_revision.load(Ordering::Acquire);
-        if listing.revision == revision {
+        if listing.revision == revision && listing.registration == registration {
+            self.require_registration(registration.as_ref())
+                .map_err(McpRequestError::Service)?;
             return Ok(listing);
         }
         let mut cursors = PageCursors::default();
         loop {
-            let tools = self.read_tools(&mut cursors, revision, wait).await?;
+            let tools = self
+                .read_tools(&mut cursors, revision, wait, registration.as_ref())
+                .await?;
+            self.check_listing(registration.as_ref())
+                .await
+                .map_err(McpRequestError::Service)?;
             let current = self.tool_revision.load(Ordering::Acquire);
             if current == revision {
-                *listing = ToolListing { revision, tools };
+                *listing = ToolListing {
+                    registration,
+                    revision,
+                    tools,
+                };
                 return Ok(listing);
             }
             // A notification between pages invalidates the whole read.
@@ -464,16 +484,76 @@ impl McpServerConnection {
         }
     }
 
+    /// Capture one producer across every page, including waits for a previous listing.
+    pub(super) fn listing_registration(&self) -> Result<Option<RuntimeBindingId>, ServiceError> {
+        if self.closing.is_cancelled() {
+            return Err(ServiceError::TransportClosed);
+        }
+        let Some(route) = &self.scope.route else {
+            return Ok(None);
+        };
+        let binding = self
+            .scope
+            .binding
+            .as_ref()
+            .ok_or(ServiceError::TransportClosed)?;
+        route.registration(binding).map_err(ServiceError::McpError)
+    }
+
+    fn require_registration(
+        &self,
+        expected: Option<&RuntimeBindingId>,
+    ) -> Result<(), ServiceError> {
+        if self.listing_registration()?.as_ref() != expected {
+            return Err(ServiceError::TransportClosed);
+        }
+        Ok(())
+    }
+
+    /// No page may continue a previous registration's discovery. The connection's
+    /// workflow guard reads only local account and withdrawal state, never a tool list.
+    pub(super) async fn check_listing(
+        &self,
+        expected: Option<&RuntimeBindingId>,
+    ) -> Result<(), ServiceError> {
+        self.require_registration(expected)?;
+        if let Some(route) = &self.scope.route {
+            let binding = self
+                .scope
+                .binding
+                .as_ref()
+                .ok_or(ServiceError::TransportClosed)?;
+            route
+                .check(&self.scope.server_name, binding, None)
+                .await
+                .map_err(ServiceError::McpError)?;
+        } else if let Some(grant) = &self.scope.workflow {
+            let binding = self
+                .scope
+                .binding
+                .as_ref()
+                .ok_or(ServiceError::TransportClosed)?;
+            if !grant.permits_listing(binding).await {
+                return Err(ServiceError::TransportClosed);
+            }
+        }
+        self.require_registration(expected)
+    }
+
     async fn read_tools(
         &self,
         cursors: &mut PageCursors,
         revision: u64,
         wait: RequestWait,
+        registration: Option<&RuntimeBindingId>,
     ) -> Result<HashMap<String, ToolMetadata>, McpRequestError> {
         let mut readings = HashMap::new();
         let mut cursor: Option<String> = None;
         loop {
             let params = cursor.map(|cursor| json!({ "cursor": cursor }));
+            self.check_listing(registration)
+                .await
+                .map_err(McpRequestError::Service)?;
             let page = self.requests.send_raw("tools/list", params, wait).await?;
             let tools = page.get("tools").and_then(Value::as_array).ok_or_else(|| {
                 McpRequestError::Malformed {

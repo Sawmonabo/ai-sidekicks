@@ -158,9 +158,11 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                     .or_else(|| read_switch(view_entry))
                     .unwrap_or(true);
                 candidates.push(
-                    sidekicks_provider::driver::session_control::SessionToolServer {
+                    sidekicks_provider::driver::mcp_server::read::McpConfiguredServer {
                         binding: binding.clone(),
                         is_enabled: enabled,
+                        declared: None,
+                        plugin: None,
                     },
                 );
                 // Layers rank highest first, so the first that declares the name is what loads.

@@ -3,14 +3,18 @@
 
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::requests::McpConfigFile;
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
-use sidekicks_provider::driver::mcp_server::read::{McpFailedAccount, McpFailedRoot};
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::mcp_server::read::{
+    McpConfiguredServer, McpFailedAccount, McpFailedRoot,
+};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use super::McpInventoryService;
+use super::{McpBindingRead, McpInventoryService};
 use crate::binding::declared_root;
 use crate::errors::McpRefusal;
 
@@ -18,12 +22,45 @@ use crate::errors::McpRefusal;
 /// accounts whose servers did not read and the provider-wide config files refused.
 #[derive(Debug, Default)]
 pub(crate) struct McpUnreadConfig {
+    /// Identifies this read even when the requested binding was absent.
+    pub(crate) stamp: Option<u64>,
     /// The roots read in part, each with why where the driver knows it.
     pub(crate) roots: Vec<McpFailedRoot>,
-    /// The accounts whose servers did not read.
+    /// The accounts whose policy did not read.
     pub(crate) accounts: Vec<McpFailedAccount>,
+    /// The accounts with known policy but unavailable connectors.
+    pub(crate) connectors: Vec<ProviderAccountId>,
     /// The provider-wide config files the system refused access to.
     pub(crate) config_files: Vec<McpConfigFile>,
+}
+
+impl McpBindingRead {
+    /// A call requires the policy for its actual account and project, even when the
+    /// declaration itself belongs to the user or a plugin. Refuse a missing report.
+    fn check_call(
+        &self,
+        root: Option<&PlacedPath>,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<(), McpRefusal> {
+        let binding = &self.row.declaration.binding;
+        self.unread.check_binding(binding, account)?;
+        if self
+            .unread
+            .roots
+            .iter()
+            .any(|failed| Some(&failed.root) == root)
+            || account.is_some_and(|id| {
+                !self.context.accounts.iter().any(|home| {
+                    home.provider == binding.provider().as_str() && home.account_id == id.as_str()
+                })
+            })
+        {
+            return Err(McpRefusal::ServerConfigUnreadable {
+                binding: Box::new(binding.clone()),
+            });
+        }
+        crate::binding::check_policy(binding, &self.row.declaration.kept_out_by, root, account)
+    }
 }
 
 impl McpUnreadConfig {
@@ -34,6 +71,11 @@ impl McpUnreadConfig {
         account: Option<&ProviderAccountId>,
     ) -> Result<(), McpRefusal> {
         let account = if let McpServerBindingRef::Connector { scope_ref, .. } = binding {
+            if self.connectors.contains(scope_ref) {
+                return Err(McpRefusal::ServerConfigUnreadable {
+                    binding: Box::new(binding.clone()),
+                });
+            }
             Some(scope_ref)
         } else {
             account
@@ -76,7 +118,8 @@ impl McpUnreadConfig {
             }
             McpServerBindingRef::User { .. } => is_refused(McpConfigFile::PersonConfig),
             McpServerBindingRef::Connector { scope_ref, .. } => {
-                unread_servers.any(|failed| failed.provider_account_id == *scope_ref)
+                self.connectors.contains(scope_ref)
+                    || unread_servers.any(|failed| failed.provider_account_id == *scope_ref)
             }
             McpServerBindingRef::Managed { .. } => {
                 is_refused(McpConfigFile::AdministratorServers) || unread_servers.next().is_some()
@@ -102,6 +145,128 @@ impl McpUnreadConfig {
 }
 
 impl McpInventoryService {
+    /// Check this exact project's winner, including the account's policy. A provider
+    /// that loads its own server list reports its bindings separately.
+    pub(super) fn selected_server(
+        &self,
+        read: &McpBindingRead,
+        driver: &dyn ProviderDriver,
+        root: Option<&PlacedPath>,
+        account: Option<&ProviderAccountId>,
+        for_execution: bool,
+    ) -> Result<Option<McpConfiguredServer>, McpRefusal> {
+        read.check_call(root, account)?;
+        let binding = &read.row.declaration.binding;
+        let refused = || McpRefusal::ServerNotRunning {
+            binding: Box::new(binding.clone()),
+        };
+        let provider = binding.provider();
+        let table = &self.sources.attribution;
+        if driver.session_mcp_servers().is_none()
+            || matches!(binding, McpServerBindingRef::Connector { .. })
+        {
+            if table
+                .resolve(provider, root, binding.server_name())
+                .is_some_and(|winner| &winner != binding)
+            {
+                return Err(refused());
+            }
+            return Ok(None);
+        }
+        let selected = table.selected(binding, root, account)?;
+        if matches!(binding, McpServerBindingRef::Plugin { .. }) {
+            let launch = selected.plugin.as_ref().ok_or_else(refused)?;
+            // A workflow opens its own account. A live leg verifies the provider's
+            // currently serving process separately, including a switching home.
+            let homes = std::iter::once(None).chain(account.filter(|_| for_execution).map(Some));
+            for home in homes {
+                match launch.checks.iter().find(|(id, _)| id.as_ref() == home) {
+                    Some((_, true)) => {}
+                    Some((_, false)) => return Err(refused()),
+                    None => {
+                        return Err(McpRefusal::ServerConfigUnreadable {
+                            binding: Box::new(binding.clone()),
+                        });
+                    }
+                }
+            }
+        } else if selected.declared.is_none() {
+            return Err(refused());
+        }
+        if !table.is_current_read(provider, read.stamp) {
+            return Err(McpRefusal::ServerConfigUnreadable {
+                binding: Box::new(binding.clone()),
+            });
+        }
+        Ok(Some(selected))
+    }
+
+    /// A linked checkout can narrow a project's grant. Its declaration must never
+    /// replace the canonical binding or provide a different program or credentials.
+    pub(super) fn checkout_selection(
+        &self,
+        read: &McpBindingRead,
+        driver: &dyn ProviderDriver,
+        principal: &McpConfiguredServer,
+        working: &PlacedPath,
+        account: Option<&ProviderAccountId>,
+        for_execution: bool,
+    ) -> Result<Option<McpConfiguredServer>, McpRefusal> {
+        let binding = &principal.binding;
+        let Some(root) = declared_root(binding) else {
+            return self.selected_server(read, driver, Some(working), account, for_execution);
+        };
+        let refused = || McpRefusal::ServerNotRunning {
+            binding: Box::new(binding.clone()),
+        };
+        if root.place != working.place {
+            return Err(refused());
+        }
+        read.check_call(Some(working), account)?;
+        // Private entries exist only at the project's canonical root. A checkout's
+        // same-named shared server has no authority over the private one.
+        let McpServerBindingRef::Project {
+            provider,
+            server_name,
+            ..
+        } = binding
+        else {
+            return Ok(None);
+        };
+        let table = &self.sources.attribution;
+        let source = McpServerBindingRef::Project {
+            provider: provider.clone(),
+            server_name: server_name.clone(),
+            scope_ref: working.path.clone(),
+            place: working.place.clone(),
+        };
+        let checkout = table
+            .selected(&source, Some(working), account)
+            .map_err(|error| {
+                if matches!(error, McpRefusal::ServerConfigUnreadable { .. }) {
+                    McpRefusal::ServerConfigUnreadable {
+                        binding: Box::new(binding.clone()),
+                    }
+                } else {
+                    refused()
+                }
+            })?;
+        if !table.is_current_read(provider, read.stamp) {
+            return Err(McpRefusal::ServerConfigUnreadable {
+                binding: Box::new(binding.clone()),
+            });
+        }
+        let limits = checkout.declared.ok_or_else(refused)?;
+        let mut constrained = principal.clone();
+        let grant = constrained.declared.as_mut().ok_or_else(refused)?;
+        if grant.transport != limits.transport {
+            return Err(refused());
+        }
+        grant.tool_defaults.enabled_tools = limits.tool_defaults.enabled_tools;
+        grant.tool_defaults.disabled_tools = limits.tool_defaults.disabled_tools;
+        Ok(Some(constrained))
+    }
+
     /// Checks a change against the affected account even if another account listed the server.
     pub(crate) async fn check_binding(
         &self,

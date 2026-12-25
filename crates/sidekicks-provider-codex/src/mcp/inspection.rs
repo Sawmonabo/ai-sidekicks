@@ -10,6 +10,7 @@ use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{LeftoverSweep, create_private_folder, replace_file_atomically};
 use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
 use sidekicks_provider::driver::mcp_server::write::provider_words_without_values;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
@@ -47,6 +48,12 @@ pub(super) struct ListedServer {
     /// Codex's account-local credential state.
     pub(super) auth_status: Option<String>,
     transport: Option<Transport>,
+    // Only `mcp get` reports tool filters. Preserve a missing report separately
+    // from a reported null (unrestricted) or an empty allowlist (none allowed).
+    #[serde(default, deserialize_with = "sidekicks_contracts::wire::present")]
+    enabled_tools: Option<Value>,
+    #[serde(default, deserialize_with = "sidekicks_contracts::wire::present")]
+    disabled_tools: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +76,15 @@ enum Transport {
 }
 
 impl ListedServer {
+    /// A direct workflow launch needs the current folder's exact effective filters.
+    pub(super) fn matches_filters(&self, selected: &McpServerToolDefaults) -> bool {
+        self.enabled_tools.as_ref() == Some(&json!(selected.enabled_tools))
+            && self.disabled_tools.as_ref().is_some_and(|value| {
+                (value.is_null() && selected.disabled_tools.is_empty())
+                    || *value == json!(selected.disabled_tools)
+            })
+    }
+
     /// A switch by itself has no requirement source. Keep the full provider wording.
     pub(super) fn requirement(&self) -> Option<&str> {
         self.disabled_reason
@@ -223,7 +239,13 @@ async fn run(
     arguments: &[&str],
 ) -> Result<String, CodexError> {
     let dependencies = service.dependencies();
-    let home = resolve_command_home(service, service.provider_account_id().as_ref()).await?;
+    // Configuration belongs to the exact home that runs the conversation. Only logout
+    // needs the persisted credentials of an account held in memory on another home.
+    let home = if arguments.first() == Some(&"logout") {
+        resolve_command_home(service, service.provider_account_id().as_ref()).await?
+    } else {
+        std::borrow::Cow::Borrowed(service.home())
+    };
     let executable = dependencies
         .program
         .resolve(&home)

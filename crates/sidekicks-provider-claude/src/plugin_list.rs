@@ -447,6 +447,7 @@ mod tests {
                 provider_account_ids: Vec::new(),
                 is_refresh: false,
                 asks_plugin_verdicts: true,
+                plugin_checks: Vec::new(),
                 probe: McpProbeScope::EveryBinding,
                 emulated_local_bindings: Vec::new(),
             },

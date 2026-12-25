@@ -30,7 +30,7 @@ use sidekicks_provider::account::homes::{AccountHome, AccountHomesReadError, rea
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpProbeReading, McpProbeScope, McpServerDeclaration, McpServersReadRequest,
+    McpPluginCheck, McpProbeReading, McpProbeScope, McpServerDeclaration, McpServersReadRequest,
 };
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -154,6 +154,42 @@ struct McpInventoryContext {
     accounts: Vec<AccountHome>,
 }
 
+// Keep the policy failures and requested accounts with the declaration. A reconnect
+// can target legs on several accounts, independently of the currently selected one.
+struct McpBindingRead {
+    row: McpBindingRow,
+    unread: McpUnreadConfig,
+    context: McpInventoryContext,
+    stamp: u64,
+}
+
+// Another inventory can finish during a policy read. Retry a superseded read only.
+const AUTHORIZATION_ATTEMPTS: usize = 3;
+
+// Include the personal configuration and each account that will actually use it.
+fn collect_plugin_checks(
+    checks: &mut Vec<McpPluginCheck>,
+    binding: &McpServerBindingRef,
+    account: Option<&ProviderAccountId>,
+    project: Option<&PlacedPath>,
+    working: Option<&PlacedPath>,
+    for_execution: bool,
+) {
+    for root in [project, working.or(project)] {
+        for home in [None, account] {
+            let check = McpPluginCheck {
+                binding: binding.clone(),
+                account: home.cloned(),
+                root: root.cloned(),
+                for_execution,
+            };
+            if !checks.contains(&check) {
+                checks.push(check);
+            }
+        }
+    }
+}
+
 impl McpInventoryService {
     /// An inventory over `sources`.
     pub fn new(sources: McpInventorySources) -> Self {
@@ -216,10 +252,15 @@ impl McpInventoryService {
                             cause: failed.cause,
                         }
                     }));
-                    failed_accounts.extend(unread.accounts.into_iter().map(|failed| {
+                    let accounts = unread
+                        .accounts
+                        .into_iter()
+                        .map(|failed| failed.provider_account_id)
+                        .chain(unread.connectors);
+                    failed_accounts.extend(accounts.map(|provider_account_id| {
                         McpAccountReadFailure {
                             provider: listed_provider.clone(),
-                            provider_account_id: failed.provider_account_id,
+                            provider_account_id,
                         }
                     }));
                     failed_config_files.extend(unread.config_files.into_iter().map(|file| {
@@ -312,31 +353,79 @@ impl McpInventoryService {
             .ok_or_else(|| unread.refuse_unlisted(binding).into())
     }
 
-    /// Resolves a binding with its governance row for a tool change or a reconnect.
-    /// Refuses an unknown binding and exposes a failed read separately from an empty result.
-    pub(crate) async fn resolve_binding(
+    /// Resolves a tool change against the current account. Refuses missing declarations
+    /// and incomplete policy reads without starting a plugin or a probe.
+    pub(crate) async fn resolve_for_change(
         &self,
         binding: &McpServerBindingRef,
         driver: &dyn ProviderDriver,
-        asks_plugin_verdicts: bool,
     ) -> Result<McpBindingRow, McpInventoryError> {
-        let context = self.read_context().await?;
-        let (rows, unread, _) = self
-            .read_resolved_rows(
-                binding.provider(),
-                driver,
-                &context,
-                McpProviderReadAsk {
-                    asks_plugin_verdicts,
-                    ..McpProviderReadAsk::declarations()
-                },
-            )
+        let read = self
+            .resolve_binding(binding, driver, self.read_context().await?, false, &[])
             .await?;
-        self.check_binding(binding, &unread).await?;
-        rows.into_iter()
-            .find(|(_, row)| row.declaration.binding == *binding)
-            .map(|(_, row)| row)
-            .ok_or_else(|| unread.refuse_unlisted(binding).into())
+        self.check_binding(binding, &read.unread).await?;
+        Ok(read.row)
+    }
+
+    async fn resolve_binding(
+        &self,
+        binding: &McpServerBindingRef,
+        driver: &dyn ProviderDriver,
+        context: McpInventoryContext,
+        asks_plugin_verdicts: bool,
+        checks: &[McpPluginCheck],
+    ) -> Result<McpBindingRead, McpInventoryError> {
+        for _ in 0..AUTHORIZATION_ATTEMPTS {
+            let ask = McpProviderReadAsk {
+                asks_plugin_verdicts,
+                plugin_checks: checks.to_vec(),
+                ..McpProviderReadAsk::declarations()
+            };
+            let (rows, unread, _) = self
+                .read_resolved_rows(binding.provider(), driver, &context, ask)
+                .await?;
+            let Some(stamp) = unread.stamp else {
+                return Err(McpRefusal::BindingStoreUnavailable {
+                    cause: None,
+                    source: None,
+                }
+                .into());
+            };
+            if !self
+                .sources
+                .attribution
+                .is_current_read(binding.provider(), stamp)
+            {
+                continue;
+            }
+            let (_, row) = rows
+                .into_iter()
+                .find(|(_, row)| row.declaration.binding == *binding)
+                .ok_or_else(|| {
+                    if checks.iter().any(|check| {
+                        unread
+                            .roots
+                            .iter()
+                            .any(|failure| check.root.as_ref() == Some(&failure.root))
+                    }) {
+                        McpRefusal::ServerConfigUnreadable {
+                            binding: Box::new(binding.clone()),
+                        }
+                    } else {
+                        unread.refuse_unlisted(binding)
+                    }
+                })?;
+            return Ok(McpBindingRead {
+                row,
+                unread,
+                context,
+                stamp,
+            });
+        }
+        Err(McpRefusal::ServerConfigUnreadable {
+            binding: Box::new(binding.clone()),
+        }
+        .into())
     }
 
     /// Every declaration `provider` holds across the attached roots and its accounts, read as a
@@ -467,6 +556,7 @@ impl McpInventoryService {
                     provider_account_ids,
                     is_refresh: false,
                     asks_plugin_verdicts: false,
+                    plugin_checks: Vec::new(),
                     probe: McpProbeScope::None,
                     emulated_local_bindings,
                 };
@@ -646,6 +736,17 @@ impl From<McpInventoryError> for HandlerError {
 }
 
 impl McpInventoryContext {
+    fn include(&mut self, root: &PlacedPath) {
+        if !self
+            .attached_projects
+            .iter()
+            .any(|(_, place)| place == root)
+            && !self.extra_roots.contains(root)
+        {
+            self.extra_roots.push(root.clone());
+        }
+    }
+
     // Every root the drivers read: the attached projects', then the ones the read adds.
     fn attached_roots(&self) -> Vec<PlacedPath> {
         self.attached_projects

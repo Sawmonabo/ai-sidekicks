@@ -58,16 +58,13 @@ impl CodexSessionIntake {
                     Err(error) => reply.send(Err(error)),
                 };
             }
-            CodexLifecycleCall::ReconnectServer {
-                binding_id,
-                binding,
-                reply,
-            } => {
+            CodexLifecycleCall::ReconnectServer { target, reply } => {
+                let (leg, observed) = *target;
                 let _unheard = reply.send(crate::mcp::live_switch::reconnect(
                     record,
                     &parts.config_forks,
-                    &binding_id,
-                    &binding,
+                    &leg,
+                    &observed,
                 ));
             }
             CodexLifecycleCall::SwitchToolServers {

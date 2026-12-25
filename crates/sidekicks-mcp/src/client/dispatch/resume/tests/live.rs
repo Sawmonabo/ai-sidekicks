@@ -47,9 +47,13 @@ async fn a_kept_question_stays_open_across_a_reconnect_and_its_answer_goes_to_th
     let is_done = Arc::new(AtomicBool::new(false));
 
     let (dispatched, new) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             fixture.card.wait_until_taken(1).await;
             close_unreplaced(&feed, &connection, &contact).await;
@@ -130,9 +134,13 @@ async fn a_kept_question_not_asked_again_in_300_s_answered_is_withdrawn_and_its_
 
     let dispatched_at = Instant::now();
     let (dispatched, (new, kept)) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             fixture.card.wait_until_taken(1).await;
             close_unreplaced(&feed, &connection, &contact).await;
@@ -186,9 +194,13 @@ async fn a_bound_whose_cancel_is_refused_follows_on_until_the_sessions_close() {
     let uncanceled = CancellationToken::new();
 
     let (dispatched, new) = tokio::join!(
-        fixture
-            .dispatch
-            .call(&standing, track_call(), &contact, &uncanceled),
+        fixture.dispatch.call(
+            &standing,
+            standing.current(),
+            track_call(),
+            &contact,
+            &uncanceled
+        ),
         async {
             fixture.card.wait_until_taken(1).await;
             close_unreplaced(&feed, &connection, &contact).await;
