@@ -1,16 +1,32 @@
 //! The questions one Codex ask puts to the person, in its order, for the questions card: an agent's
 //! `item/tool/requestUserInput` questions, or a tool server's elicitation form.
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::{QuestionKind, QuestionOption, QuestionPrompt};
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
 use sidekicks_provider::mcp::elicitation_form::read_elicitation_questions;
+use sidekicks_provider::port::question::{
+    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionTurnError,
+    take_question_in_turn,
+};
 use sidekicks_provider::record_readers::read_non_empty_string;
-use tokio_util::sync::CancellationToken;
+use sidekicks_std::mutex_lock::lock;
 
+use super::attribution::HeldCard;
+use super::{CodexAskHandOff, refuse, report_owner_failure};
 use crate::hooks::agents::AgentHookTarget;
-use crate::server_requests::{CodexInboundServerRequest, CodexRoutedMethod};
+use crate::server_requests::{
+    CodexAnswerSent, CodexInboundServerRequest, CodexRoutedMethod, CodexServerRequestAnswer,
+    CodexServerRequestDecision,
+};
+use crate::session::state::CodexSessionRecord;
+use crate::transport::diagnostics::CodexDeliveryPort;
 
 /// One `item/tool/requestUserInput` question the card shows, with the id its answer goes under.
 pub(crate) struct CodexUserInputQuestion<'params> {
@@ -117,57 +133,179 @@ fn read_text(members: &Map<String, Value>, key: &str) -> Option<NonEmptyText> {
         .map(|text| NonEmptyText::new(text.to_owned()).expect("the text holds a character"))
 }
 
-/// A card's hold and the handler to tell once Codex has its answer.
-pub(super) struct PendingQuestion {
-    pub(super) pending_on_turn: Option<String>,
-    pub(super) let_go: CancellationToken,
-    pub(super) elicitation: Option<ElicitationHook>,
-}
-
-/// The tool server and agent that asked, retained only while the card is held.
-pub(super) struct ElicitationHook {
-    target: AgentHookTarget,
-    server: Option<String>,
-}
-
-impl ElicitationHook {
-    /// Only tool server forms and approval requests can have an elicitation result.
-    pub(super) fn of(
-        target: Option<&AgentHookTarget>,
-        request: &CodexInboundServerRequest,
-        params: &Map<String, Value>,
-    ) -> Option<Self> {
-        if request.method != CodexRoutedMethod::ElicitationRequest {
-            return None;
-        }
-        Some(Self {
-            target: target?.clone(),
-            server: read_non_empty_string(params, "serverName").map(str::to_owned),
-        })
+/// A tool server form or approval keeps the original agent target through transport retries.
+/// Observe only the final wire result, including a substituted decline.
+pub(super) fn observe_answer(
+    target: Option<&AgentHookTarget>,
+    request: &CodexInboundServerRequest,
+    params: &Map<String, Value>,
+) -> Option<CodexAnswerSent> {
+    if request.method != CodexRoutedMethod::ElicitationRequest {
+        return None;
     }
-
-    /// Sends the answer exactly as Codex received it, including a decline or cancellation.
-    pub(super) fn answered(self, mut result: Value) {
-        if let Some(server) = self.server {
+    let target = target?.clone();
+    let server = read_non_empty_string(params, "serverName").map(str::to_owned);
+    Some(Box::new(move |mut result| {
+        if let Some(server) = server {
             result["mcp_server_name"] = Value::from(server);
         }
-        self.target.notify("ElicitationResult", result);
-    }
+        target.notify("ElicitationResult", result);
+    }))
 }
 
 impl super::CodexAskState {
-    /// Removes the hold and cancels its card. An answerer uses the returned handler once.
-    pub(super) fn forget_question(
-        &mut self,
-        session_id: SessionId,
-        request_id: &str,
-    ) -> Option<ElicitationHook> {
-        let pending = self.pending_questions.get_mut(&session_id)?;
-        let question = pending.remove(request_id)?;
-        question.let_go.cancel();
+    /// Removes the hold and cancels its card.
+    pub(super) fn forget_question(&mut self, session_id: SessionId, request_id: &str) {
+        let Some(pending) = self.pending_questions.get_mut(&session_id) else {
+            return;
+        };
+        if let Some(question) = pending.remove(request_id) {
+            question.let_go.cancel();
+        }
         if pending.is_empty() {
             self.pending_questions.remove(&session_id);
         }
-        question.elicitation
+    }
+}
+
+impl CodexAskHandOff {
+    // Holds a question for the questions card, taken in its run's turn until Codex lets go of it,
+    // which its take reads as its asker leaving: its own take withdraws it once its record is
+    // written, and its card is withdrawn where it is let go, for a take that already ended; a take
+    // that failed while Codex still holds it is answered refused. Codex keeps one user-input
+    // question pending per turn, so a second there lets the first go.
+    pub(super) fn hand_question(
+        &self,
+        record: &CodexSessionRecord,
+        run_id: RunId,
+        request: &CodexInboundServerRequest,
+        params: &Map<String, Value>,
+        on_sent: Option<CodexAnswerSent>,
+    ) -> CodexServerRequestDecision {
+        let session_id = record.session_id;
+        let provider_account_id = record.provider_account_id.clone();
+        let pending_on_turn = (request.method == CodexRoutedMethod::UserInputRequest)
+            .then(|| read_non_empty_string(params, "turnId").map(str::to_owned))
+            .flatten();
+        let Some(question) = HeldCard::hold(record, request, run_id, pending_on_turn) else {
+            return refuse("Codex withdrew this question.".to_owned());
+        };
+        let let_go = question.let_go.clone();
+        let replaced = {
+            let mut state = lock(&self.state);
+            let pending = state.pending_questions.entry(session_id).or_default();
+            let replaced = question.details.as_deref().and_then(|turn_id| {
+                let replaced_id = pending
+                    .iter()
+                    .find(|(_, question)| question.details.as_deref() == Some(turn_id))
+                    .map(|(request_id, _)| request_id.clone())?;
+                pending
+                    .remove(&replaced_id)
+                    .map(|question| (replaced_id, question))
+            });
+            pending.insert(request.request_id.clone(), question);
+            replaced
+        };
+        if let Some((replaced_id, replaced)) = replaced {
+            replaced.let_go.cancel();
+            self.withdraw_question_card(session_id, provider_account_id.clone(), replaced_id);
+        }
+        let Some(port) = self.dependencies.owners.questions.port().cloned() else {
+            return CodexServerRequestDecision::Held {
+                on_held: None,
+                on_sent,
+            };
+        };
+        let question = ProviderQuestion {
+            session_id,
+            run_id,
+            request_id: request.request_id.clone(),
+            questions: read_codex_question_prompts(request.method, &Value::Object(params.clone())),
+            is_agent_waiting: true,
+            is_tool_server_form: request.method == CodexRoutedMethod::ElicitationRequest,
+        };
+        let request_id = question.request_id.clone();
+        let (state, service) = (Arc::clone(&self.state), Arc::clone(&record.service));
+        let tasks = self.dependencies.tasks.clone();
+        // Asked while the run waits on something else, the question waits on the card for the
+        // run; let go meanwhile, it is withdrawn.
+        let take_question = move || {
+            // Its place in its run's line is taken before its task runs.
+            let place = QuestionLinePlace::line_up(question.run_id);
+            tasks.spawn(async move {
+                let taken = take_question_in_turn(
+                    port.as_ref(),
+                    question,
+                    None,
+                    place,
+                    let_go.clone().cancelled_owned(),
+                )
+                .await;
+                let Err(error) = taken else {
+                    return;
+                };
+                // One Codex let go of meanwhile is no longer held to answer.
+                let is_still_held =
+                    matches!(error, QuestionTurnError::Take { .. }) && !let_go.is_cancelled();
+                report_owner_failure(
+                    Some(provider_account_id.clone()),
+                    CodexDeliveryPort::Question,
+                    session_id,
+                    Box::new(error),
+                );
+                // Withdrawn from the card by its take, so the agent is answered refused rather
+                // than left waiting on a request no card holds.
+                if is_still_held {
+                    let refusal = CodexServerRequestAnswer::Refuse {
+                        reason: QUESTION_UNSHOWN_REASON.to_owned(),
+                    };
+                    let refused = match service.connection() {
+                        Ok(connection) => {
+                            connection.answer_held_request(&request_id, &refusal).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = refused {
+                        report_owner_failure(
+                            Some(provider_account_id),
+                            CodexDeliveryPort::Question,
+                            session_id,
+                            Box::new(error),
+                        );
+                    } else {
+                        lock(&state).forget_question(session_id, &request_id);
+                    }
+                }
+            });
+        };
+        CodexServerRequestDecision::Held {
+            on_sent,
+            on_held: Some(Box::new(take_question)),
+        }
+    }
+
+    pub(super) fn withdraw_question_card(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        request_id: String,
+    ) {
+        let Some(port) = self.dependencies.owners.questions.port().cloned() else {
+            return;
+        };
+        self.dependencies.tasks.spawn(async move {
+            let withdrawal = ProviderQuestionWithdrawal {
+                session_id,
+                request_id,
+            };
+            if let Err(error) = port.withdraw_question(withdrawal).await {
+                report_owner_failure(
+                    Some(provider_account_id),
+                    CodexDeliveryPort::Question,
+                    session_id,
+                    error,
+                );
+            }
+        });
     }
 }

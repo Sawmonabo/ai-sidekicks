@@ -5,11 +5,13 @@
 //! ask. An attributed approval or question is held for its card; a dynamic tool's call is refused,
 //! since the daemon declares no tool for Codex to call.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::delivery::asks::{CodexAskHandOff, refuse};
 use crate::run::routes::CodexRunRoutes;
@@ -20,7 +22,61 @@ use crate::server_requests::{
 };
 use crate::service::supervisor::routing::read_codex_ask_thread_id;
 use crate::session::state::CodexSessionRecord;
+use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
+
+/// A card can answer only the delivery that opened it. Releasing the card also releases
+/// the connection's observer, including when a session leaves a shared service.
+pub(super) struct HeldCard<T> {
+    /// What the admitted request asked.
+    pub(super) details: T,
+    /// The account to report a failed withdrawal against after the record is gone.
+    pub(super) account: ProviderAccountId,
+    /// Cancels a card that has not finished opening.
+    pub(super) let_go: CancellationToken,
+    connection: Weak<CodexAppServerConnection>,
+    run_id: RunId,
+    key: String,
+}
+
+impl<T> HeldCard<T> {
+    /// Binds this card to its exact delivery, unless the provider withdrew it during intake.
+    pub(super) fn hold(
+        record: &CodexSessionRecord,
+        request: &CodexInboundServerRequest,
+        run_id: RunId,
+        details: T,
+    ) -> Option<Self> {
+        let connection = record.service.connection().ok()?;
+        connection.holds_request(&request.request_id).then(|| Self {
+            details,
+            account: record.provider_account_id.clone(),
+            let_go: CancellationToken::new(),
+            connection: Arc::downgrade(&connection),
+            run_id,
+            key: request.request_id.clone(),
+        })
+    }
+
+    /// Whether this is still the admitted run on its original connection.
+    pub(super) fn accepts(
+        &self,
+        run_id: RunId,
+        connection: &Arc<CodexAppServerConnection>,
+    ) -> bool {
+        self.run_id == run_id
+            && !self.let_go.is_cancelled()
+            && self.connection.ptr_eq(&Arc::downgrade(connection))
+    }
+}
+
+impl<T> Drop for HeldCard<T> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.upgrade() {
+            connection.forget_held_request(&self.key);
+        }
+    }
+}
 
 /// Where a decided ask's decision goes; a dropped sender refuses the ask.
 pub(crate) type CodexAskDecisionSender =

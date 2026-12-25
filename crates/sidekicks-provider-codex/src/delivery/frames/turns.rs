@@ -430,38 +430,6 @@ impl CodexFrameDelivery {
             .forget_turn_asks(record.session_id, turn_id);
     }
 
-    // Codex resolved an ask. One still held, which Codex settled itself (such as at a turn's
-    // interrupt), is let go of with no answer sent and its card withdrawn. One the daemon answered
-    // is let go of by its answer's guard once the answer is sent, normally before this
-    // notification arrives, so nothing changes for it here.
-    pub(super) fn forget_resolved_request(
-        &self,
-        record: &CodexSessionRecord,
-        members: &Map<String, Value>,
-    ) {
-        let Some(request_id) = members.get("requestId") else {
-            return;
-        };
-        let request_id = match request_id {
-            Value::String(request_id) => request_id.clone(),
-            Value::Number(request_id) => request_id.to_string(),
-            Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => return,
-        };
-        let ask_kind = record
-            .service
-            .connection()
-            .ok()
-            .and_then(|connection| connection.forget_held_request(&request_id));
-        if let Some(ask_kind) = ask_kind {
-            self.dependencies.effects.withdraw_ask(
-                record.session_id,
-                &record.provider_account_id,
-                &request_id,
-                ask_kind,
-            );
-        }
-    }
-
     /// An `error` frame: one Codex retries files the retried request's row on the turn's run; one
     /// it will not retry is kept as the turn's final error.
     pub(super) async fn deliver_turn_error(

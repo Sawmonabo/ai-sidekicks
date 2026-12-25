@@ -28,6 +28,7 @@ use tokio::time::Instant;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
+    SERVER_REQUEST_RESOLVED_METHOD,
 };
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
 use crate::server_requests::{
@@ -58,7 +59,7 @@ pub(crate) type CodexAnswerHook = Box<dyn FnOnce(Option<&RawValue>) + Send>;
 /// A held ask the connection let go of, so its card is withdrawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexForgottenRequest {
-    /// The service's request id, as its JSON.
+    /// The private key for this delivery on this connection.
     pub(crate) request_id: String,
     /// Who the ask was for.
     pub(crate) ask_kind: CodexAskKind,
@@ -116,7 +117,7 @@ struct ConnectionState {
     next_request_id: u64,
     /// Each request waiting for its answer, by its id.
     pending: HashMap<u64, PendingRequest>,
-    /// Each ask the responder held for the person, by its request id as its JSON.
+    /// Every routed ask, reserved before intake under an opaque per-delivery key.
     held: HashMap<String, HeldServerRequest>,
     /// Held asks whose answer is being sent, so a second answer cannot send another.
     answering: HashSet<String>,
@@ -182,8 +183,8 @@ struct PendingRequestSlot<'connection> {
     request_id: u64,
 }
 
-/// Where one connection hands what the service sends it that is no answer to the daemon's own
-/// requests. The connection routes nothing by conversation: every frame goes up.
+/// The connection reports typed request withdrawals itself and forwards other notifications
+/// to the service for conversation routing.
 pub(crate) trait CodexConnectionEvents: Send + Sync {
     /// A notification, with its params as sent (`null` when it sent none). Called on the
     /// connection's reader, in arrival order.
@@ -193,9 +194,8 @@ pub(crate) trait CodexConnectionEvents: Send + Sync {
     /// ended. `reason` says how, in words.
     fn dropped(&self, reason: &str);
 
-    /// The connection closed holding asks for the person. Nothing can answer them on it now; Codex
-    /// keeps each and sends it again, under the same id, on the connection that next resumes its
-    /// conversation.
+    /// Retire the exact deliveries lost on close, resolved by Codex, replaced under the same
+    /// wire id or answered with a refusal because the intended answer exceeded the limit.
     fn held_requests_dropped(&self, dropped: Vec<CodexForgottenRequest>);
 
     /// The service answered a request that it drains toward its exit, in `message`, its own words:
@@ -400,7 +400,7 @@ impl CodexAppServerConnection {
         // answer's wait; a write cut at the deadline may have reached it in part or whole, and is
         // noted as an unanswered request sent when its write began, so the silence watch counts
         // the stall and restarts a service that stalled.
-        tokio::time::timeout_at(deadline, self.shared.send_text(method, text))
+        tokio::time::timeout_at(deadline, self.shared.send_text(method, text, None))
             .await
             .map_err(|_elapsed| {
                 slot.note_sent(write_began);
@@ -462,7 +462,7 @@ impl CodexAppServerConnection {
         });
         if let Err(error) = self
             .shared
-            .send_text(INITIALIZED_METHOD, text.to_string())
+            .send_text(INITIALIZED_METHOD, text.to_string(), None)
             .await
         {
             CodexTransportDiagnostic::NotificationWriteFailed {
@@ -592,8 +592,19 @@ impl ConnectionShared {
         })
     }
 
-    async fn send_text(&self, method: &str, text: String) -> Result<(), CodexError> {
+    async fn send_text(
+        &self,
+        method: &str,
+        text: String,
+        ask: Option<&str>,
+    ) -> Result<(), CodexError> {
         let mut writer = self.writer.lock().await;
+        if ask.is_some_and(|key| !self.lock_state().held.contains_key(key)) {
+            return Err(CodexError::Transport {
+                detail: "Codex withdrew the request before the answer was sent.".to_owned(),
+                cause: None,
+            });
+        }
         let Some(writer) = writer.as_mut() else {
             return Err(CodexError::Transport {
                 detail: format!(
@@ -689,15 +700,16 @@ impl ConnectionShared {
         };
         let params = frame.params.unwrap_or_else(|| RawValue::NULL.to_owned());
         let Some(id) = frame.id else {
-            self.events.notification(&method, params);
+            if method == SERVER_REQUEST_RESOLVED_METHOD {
+                self.resolve_ask(&params);
+            } else {
+                self.events.notification(&method, params);
+            }
             return;
         };
         match CodexRoutedMethod::from_method(&method) {
             Some(routed) => {
-                // Handed to the responder here, on the reader, so the ask reaches its session in
-                // its place among the frames around it; only the wait for its answer is spawned.
-                let decision = self.decide_routed_request(&id, routed, &params);
-                tokio::spawn(Arc::clone(self).answer_routed_request(id, routed, params, decision));
+                tokio::spawn(self.route_ask(id, routed, params));
             }
             None => match &self.token_refresher {
                 // Codex sends a token refresh to every initialized connection of a service running

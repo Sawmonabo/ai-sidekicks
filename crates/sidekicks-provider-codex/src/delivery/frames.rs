@@ -53,9 +53,9 @@ use crate::app_server_protocol::{
     ITEM_COMMAND_EXECUTION_OUTPUT_DELTA_METHOD, ITEM_COMMAND_EXECUTION_TERMINAL_INTERACTION_METHOD,
     ITEM_COMPLETED_METHOD, ITEM_PLAN_DELTA_METHOD, ITEM_REASONING_SUMMARY_PART_ADDED_METHOD,
     ITEM_REASONING_SUMMARY_TEXT_DELTA_METHOD, ITEM_REASONING_TEXT_DELTA_METHOD,
-    ITEM_STARTED_METHOD, MODEL_SAFETY_BUFFERING_UPDATED_METHOD, SERVER_REQUEST_RESOLVED_METHOD,
-    THREAD_GOAL_CLEARED_METHOD, THREAD_GOAL_UPDATED_METHOD, TURN_COMPLETED_METHOD,
-    TURN_PLAN_UPDATED_METHOD, TURN_STARTED_METHOD,
+    ITEM_STARTED_METHOD, MODEL_SAFETY_BUFFERING_UPDATED_METHOD, THREAD_GOAL_CLEARED_METHOD,
+    THREAD_GOAL_UPDATED_METHOD, TURN_COMPLETED_METHOD, TURN_PLAN_UPDATED_METHOD,
+    TURN_STARTED_METHOD,
 };
 use crate::delivery::file_tool_writes::CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET;
 use crate::delivery::rows::{CodexRowDelivery, CodexRowRun};
@@ -350,7 +350,6 @@ impl CodexFrameDelivery {
                 self.deliver_reviewer_frame(record, method, &members).await;
             }
             HOOK_COMPLETED_METHOD => turns::read_prompt_hook_run(&members, &mut dispatch),
-            SERVER_REQUEST_RESOLVED_METHOD => self.forget_resolved_request(record, &members),
             TURN_PLAN_UPDATED_METHOD => deliver_codex_plan_update(record, &members, &mut dispatch),
             MODEL_SAFETY_BUFFERING_UPDATED_METHOD => {
                 self.deliver_safety_buffering(record, &members).await;

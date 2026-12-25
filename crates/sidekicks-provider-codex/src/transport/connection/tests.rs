@@ -146,6 +146,28 @@ async fn a_dropped_socket_fails_every_pending_request_and_withdraws_the_held_ask
         "params": { "threadId": "thread-1", "turnId": "turn-1" },
     }));
     held.notified().await;
+    let first_delivery = connection
+        .shared
+        .lock_state()
+        .held
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let late = connection.shared.route_ask(
+        RawValue::from_string("8".to_owned()).expect("the id is JSON"),
+        CodexRoutedMethod::CommandExecutionApproval,
+        RawValue::from_string(r#"{"threadId":"thread-2","turnId":"turn-2"}"#.to_owned())
+            .expect("the params are JSON"),
+    );
+    let second_delivery = connection
+        .shared
+        .lock_state()
+        .held
+        .keys()
+        .find(|key| **key != first_delivery)
+        .unwrap()
+        .clone();
 
     let params = json!({});
     let first = connection.request("thread/read", &params);
@@ -181,35 +203,25 @@ async fn a_dropped_socket_fails_every_pending_request_and_withdraws_the_held_ask
     );
 
     // A responder decision can finish after the connection's reader reports the close.
-    let late_held = Arc::clone(&held);
-    let decision = CodexServerRequestDecision::Held {
-        on_held: Some(Box::new(move || late_held.notify_one())),
-    };
-    Arc::clone(&connection.shared)
-        .answer_routed_request(
-            RawValue::from_string("8".to_owned()).expect("the id is JSON"),
-            CodexRoutedMethod::CommandExecutionApproval,
-            RawValue::from_string(r#"{"threadId":"thread-2","turnId":"turn-2"}"#.to_owned())
-                .expect("the params are JSON"),
-            Some(Box::pin(std::future::ready(Ok(decision)))),
-        )
-        .await;
+    late.await;
     let announced = held.notified();
     tokio::pin!(announced);
     assert!(poll!(announced.as_mut()).is_pending());
+    let mut dropped = events
+        .held_requests_dropped
+        .lock()
+        .expect("no test thread panicked");
+    dropped.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
     assert_eq!(
-        *events
-            .held_requests_dropped
-            .lock()
-            .expect("no test thread panicked"),
+        *dropped,
         [
             CodexForgottenRequest {
-                request_id: "7".to_owned(),
+                request_id: first_delivery,
                 ask_kind: CodexAskKind::Approval,
                 thread_id: Some("thread-1".to_owned()),
             },
             CodexForgottenRequest {
-                request_id: "8".to_owned(),
+                request_id: second_delivery,
                 ask_kind: CodexAskKind::Approval,
                 thread_id: Some("thread-2".to_owned()),
             },
@@ -290,9 +302,17 @@ async fn a_closed_tool_server_form_is_answered_with_its_action_alone(
     }));
     held.notified().await;
 
+    let key = connection
+        .shared
+        .lock_state()
+        .held
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
     let reply = QuestionReply::Close(close);
     connection
-        .answer_held_request("7", &CodexServerRequestAnswer::Replied { reply })
+        .answer_held_request(&key, &CodexServerRequestAnswer::Replied { reply })
         .await
         .expect("the close is sent");
 
@@ -309,7 +329,8 @@ async fn an_answer_past_the_limit_is_refused_and_a_refusal_past_it_sends_nothing
     let (_connection, mut service, _events) = connect(300, Some(Arc::new(responder)));
     let method = "mcpServer/elicitation/request";
 
-    service.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }));
+    let params = json!({"_meta":{"codex_approval_kind":"mcp_tool_call"}});
+    service.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }));
     assert_eq!(
         service.next_sent().await,
         json!({
@@ -321,7 +342,7 @@ async fn an_answer_past_the_limit_is_refused_and_a_refusal_past_it_sends_nothing
     );
 
     let long_id = "i".repeat(300);
-    service.send(&json!({ "jsonrpc": "2.0", "id": long_id, "method": method }));
+    service.send(&json!({ "jsonrpc": "2.0", "id": long_id, "method": method, "params": params }));
     service.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "currentTime/read" }));
     assert_eq!(service.next_sent().await["id"], json!(2));
     assert!(service.sent.try_recv().is_err(), "nothing else was sent");
@@ -361,17 +382,19 @@ impl CodexServerRequestResponder for TestResponder {
                 let held = Arc::clone(held);
                 Ok(CodexServerRequestDecision::Held {
                     on_held: Some(Box::new(move || held.notify_one())),
+                    on_sent: None,
                 })
             }
             Self::AcceptElicitation(text) => {
                 let payload: Map<String, Value> = serde_json::from_value(json!({ "answer": text }))
                     .expect("the payload is an object");
-                Ok(CodexServerRequestDecision::Answer(
-                    CodexServerRequestAnswer::Allow {
+                Ok(CodexServerRequestDecision::Answer {
+                    answer: CodexServerRequestAnswer::Allow {
                         is_for_session: false,
                         payload: Some(payload),
                     },
-                ))
+                    on_sent: None,
+                })
             }
             Self::Fail => Err(DriverError::Internal("the responder failed".into())),
         };

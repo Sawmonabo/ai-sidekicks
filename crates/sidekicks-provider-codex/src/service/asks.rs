@@ -1,6 +1,5 @@
-//! The asks a Codex service's connection receives for the person: each queued to the session its
-//! conversation belongs to, in its place among that session's frames, and the asks a closed
-//! connection let go of withdrawn from that session's cards.
+//! Route each ask in order among its session's frames and withdraw the matching card when
+//! the request closes, is settled, is replaced or receives a size-limit refusal.
 
 use std::collections::HashMap;
 use std::sync::Weak;
@@ -21,7 +20,7 @@ use crate::session::inbound::CodexSessionInbound;
 use crate::transport::connection::CodexForgottenRequest;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
-/// Routes one service's asks to their sessions and withdraws those a closed connection let go.
+/// Routes one service's asks and delivery-specific withdrawals to their sessions.
 pub(super) struct CodexServiceAsks {
     service: Weak<CodexService>,
 }
@@ -106,14 +105,15 @@ impl CodexServerRequestResponder for CodexServiceAsks {
         }
         async move {
             decided.await.unwrap_or_else(|_closed| {
-                Ok(CodexServerRequestDecision::Answer(
-                    CodexServerRequestAnswer::Refuse {
+                Ok(CodexServerRequestDecision::Answer {
+                    answer: CodexServerRequestAnswer::Refuse {
                         reason: format!(
                             "The session closed before it answered the provider's \"{method}\" \
-                         request."
+                             request."
                         ),
                     },
-                ))
+                    on_sent: None,
+                })
             })
         }
         .boxed()
@@ -128,8 +128,9 @@ fn no_session_reason(method: &str) -> String {
 }
 
 fn refuse(reason: String) -> BoxFuture<'static, Result<CodexServerRequestDecision, DriverError>> {
-    std::future::ready(Ok(CodexServerRequestDecision::Answer(
-        CodexServerRequestAnswer::Refuse { reason },
-    )))
+    std::future::ready(Ok(CodexServerRequestDecision::Answer {
+        answer: CodexServerRequestAnswer::Refuse { reason },
+        on_sent: None,
+    }))
     .boxed()
 }

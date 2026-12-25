@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_std::error_description::describe_error;
@@ -18,7 +19,7 @@ use sidekicks_std::error_description::describe_error;
 use crate::account::token_refresh::CodexTokenRefreshAnswer;
 use crate::app_server_protocol::ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD;
 use crate::server_requests::{
-    CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON, CodexAskKind, CodexInboundServerRequest,
+    CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON, CodexAnswerSent, CodexInboundServerRequest,
     CodexRoutedMethod, CodexServerRequestAnswer, CodexServerRequestDecision, CodexTokenRefresher,
     CodexUnadjudicatedAsk, compose_token_refresh_refusal, compose_unrouted_request_error,
     is_codex_server_request_method,
@@ -37,14 +38,18 @@ static RESPONDER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL
             .expect("the fallback is non-blank and within the cap")
     });
 
-/// An ask the responder held, answered later by its request id.
+/// A routed ask reserved before handing it to the session.
 pub(super) struct HeldServerRequest {
     /// The service's id, echoed as sent.
-    id: Box<RawValue>,
+    id: Arc<RawValue>,
     /// The routed method.
     method: CodexRoutedMethod,
     /// The ask's params as sent.
     params: Box<RawValue>,
+    /// True only after intake has attributed the ask to its run.
+    ready: bool,
+    /// Present until a write succeeds or the ask is withdrawn.
+    on_sent: Option<CodexAnswerSent>,
 }
 
 // The members of a held ask's params that name its conversation and turn.
@@ -74,7 +79,7 @@ struct OutboundError<'message> {
 struct AnsweringHeldRequest<'connection> {
     shared: &'connection ConnectionShared,
     request_id: &'connection str,
-    is_sent: bool,
+    on_sent: Option<CodexAnswerSent>,
 }
 
 impl CodexAppServerConnection {
@@ -82,19 +87,19 @@ impl CodexAppServerConnection {
     /// with `CodexError::Transport` when no ask is held under `request_id` or another answer to it
     /// is being sent, or when `answer` does not fit the ask (the ask stays held for one that
     /// does), and as a send fails otherwise, the ask staying held for another answer.
-    /// `request_id` is the request id's JSON text, as `CodexInboundServerRequest::request_id`
-    /// carries it.
+    /// A substituted refusal closes the card and reports the undelivered answer.
     pub(crate) async fn answer_held_request(
         &self,
         request_id: &str,
         answer: &CodexServerRequestAnswer,
-    ) -> Result<Value, CodexError> {
-        let (id, method, result) = {
+    ) -> Result<(), CodexError> {
+        let (id, method, result, on_sent) = {
             let mut state = self.shared.lock_state();
+            let answering = state.answering.contains(request_id);
             let held = state
                 .held
-                .get(request_id)
-                .filter(|_| !state.answering.contains(request_id))
+                .get_mut(request_id)
+                .filter(|held| held.ready && !answering)
                 .ok_or_else(|| CodexError::Transport {
                     detail: format!("No Codex request {request_id} is waiting for an answer."),
                     cause: None,
@@ -108,28 +113,52 @@ impl CodexAppServerConnection {
                     ),
                     cause: None,
                 })?;
-            let held = (held.id.clone(), held.method, result);
+            let held = (
+                Arc::clone(&held.id),
+                held.method,
+                result,
+                held.on_sent.take(),
+            );
             state.answering.insert(request_id.to_owned());
             held
         };
         let mut answering = AnsweringHeldRequest {
             shared: &self.shared,
             request_id,
-            is_sent: false,
+            on_sent,
         };
-        self.shared.send_answer(&id, method, &result).await?;
-        answering.is_sent = true;
-        Ok(result)
+        let (sent, delivered) = self
+            .shared
+            .send_answer(request_id, &id, method, result)
+            .await?;
+        let held = self.shared.lock_state().held.remove(request_id);
+        if !delivered && let Some(held) = held {
+            self.shared
+                .events
+                .held_requests_dropped(vec![read_dropped_request(request_id.to_owned(), &held)]);
+        }
+        if let Some(on_sent) = answering.on_sent.take() {
+            on_sent(sent);
+        }
+        if !delivered {
+            return Err(CodexError::Transport {
+                detail: CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON.to_owned(),
+                cause: None,
+            });
+        }
+        Ok(())
     }
 
-    /// Lets go of a held ask Codex settled itself, so no answer is sent for it later. Answers who
-    /// the ask was for, or `None` when none was held under `request_id`. `request_id` is the
-    /// request id's JSON text, as `CodexInboundServerRequest::request_id` carries it.
-    pub(crate) fn forget_held_request(&self, request_id: &str) -> Option<CodexAskKind> {
+    /// Whether the connection still holds this delivery, including during intake.
+    pub(crate) fn holds_request(&self, key: &str) -> bool {
+        self.shared.lock_state().held.contains_key(key)
+    }
+
+    /// Retires only this delivery, independent of any later use of the provider id.
+    pub(crate) fn forget_held_request(&self, key: &str) {
         let mut state = self.shared.lock_state();
-        state.answering.remove(request_id);
-        let held = state.held.remove(request_id)?;
-        Some(held.method.classify_ask(&held.params))
+        state.answering.remove(key);
+        state.held.remove(key);
     }
 
     /// Lets go of every held ask the turn `turn_id` of conversation `thread_id` made, since
@@ -139,8 +168,8 @@ impl CodexAppServerConnection {
         thread_id: &str,
         turn_id: &str,
     ) -> Vec<CodexForgottenRequest> {
-        self.shared
-            .lock_state()
+        let mut state = self.shared.lock_state();
+        let forgotten: Vec<_> = state
             .held
             .extract_if(|_, held| {
                 read_codex_object::<AskConversation>(held.params.get()).is_some_and(|names| {
@@ -154,7 +183,11 @@ impl CodexAppServerConnection {
                 ask_kind: held.method.classify_ask(&held.params),
                 thread_id: Some(thread_id.to_owned()),
             })
-            .collect()
+            .collect();
+        for request in &forgotten {
+            state.answering.remove(&request.request_id);
+        }
+        forgotten
     }
 }
 
@@ -177,7 +210,7 @@ impl ConnectionShared {
             id: &id,
             error: &unrouted_error,
         }) {
-            Ok(text) => self.send_text(&method, text).await,
+            Ok(text) => self.send_text(&method, text, None).await,
             Err(error) => Err(encoding_failure(error)),
         };
         if let Err(error) = sent {
@@ -207,7 +240,7 @@ impl ConnectionShared {
         };
         let sent = match encoded {
             Ok(text) => {
-                self.send_text(ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, text)
+                self.send_text(ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, text, None)
                     .await
             }
             Err(error) => Err(encoding_failure(error)),
@@ -217,35 +250,107 @@ impl ConnectionShared {
         }
     }
 
-    // Hands one routed ask to the responder, synchronously on the reader, and answers the wait
-    // for its decision; `None` when no responder is bound.
-    pub(super) fn decide_routed_request(
-        &self,
-        id: &RawValue,
-        method: CodexRoutedMethod,
-        params: &RawValue,
-    ) -> Option<BoxFuture<'static, Result<CodexServerRequestDecision, DriverError>>> {
-        let responder = self.responder.as_ref()?;
-        Some(responder.answer(CodexInboundServerRequest {
-            // Keyed by its JSON, so a string id and a number with the same digits stay apart.
-            request_id: id.get().to_owned(),
-            method,
-            ask_kind: method.classify_ask(params),
-            params: params.to_owned(),
-        }))
-    }
-
-    // Answers one routed ask with its responder's decision, or holds it for the person. An ask
-    // with no responder, a failing one, or an answer that does not fit it answers the method's
-    // own refusal, never `-32601` and never an allow.
-    pub(super) async fn answer_routed_request(
-        self: Arc<Self>,
+    // Reserve the delivery before routing. A following withdrawal or turn end can now
+    // find it even if the session is still attributing the request.
+    pub(super) fn route_ask(
+        self: &Arc<Self>,
         id: Box<RawValue>,
         method: CodexRoutedMethod,
         params: Box<RawValue>,
+    ) -> BoxFuture<'static, ()> {
+        let key = mint_uuid_v7().to_string();
+        let request = CodexInboundServerRequest {
+            request_id: key.clone(),
+            method,
+            ask_kind: method.classify_ask(&params),
+            params: params.clone(),
+        };
+        let id: Arc<RawValue> = Arc::from(id);
+        let replaced = {
+            let mut state = self.lock_state();
+            if state.close_reason.is_some() {
+                return Box::pin(std::future::ready(()));
+            }
+            // A resume can replay the exact same pending ask on this socket. Its existing
+            // card owns the answer. A different ask reusing the id retires that delivery.
+            let previous = state.held.iter().find(|(_, held)| same_json(&held.id, &id));
+            let replaced = if let Some((prior, held)) = previous {
+                if held.method == method && same_json(&held.params, &params) {
+                    return Box::pin(std::future::ready(()));
+                }
+                let prior = prior.clone();
+                state.answering.remove(&prior);
+                state
+                    .held
+                    .remove(&prior)
+                    .map(|held| read_dropped_request(prior, &held))
+            } else {
+                None
+            };
+            state.held.insert(
+                key.clone(),
+                HeldServerRequest {
+                    id: Arc::clone(&id),
+                    method,
+                    params,
+                    ready: false,
+                    on_sent: None,
+                },
+            );
+            replaced
+        };
+        if let Some(replaced) = replaced {
+            self.events.held_requests_dropped(vec![replaced]);
+        }
+        let decision = self
+            .responder
+            .as_ref()
+            .map(|responder| responder.answer(request));
+        Box::pin(Arc::clone(self).answer_routed_request(key, id, method, decision))
+    }
+
+    // A resolution belongs only to this connection and conversation. Compare JSON values
+    // so the string "7" cannot withdraw numeric 7, even with alternate string escapes.
+    pub(super) fn resolve_ask(&self, params: &RawValue) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Resolution {
+            thread_id: String,
+            request_id: Value,
+        }
+        let Some(resolved) = read_codex_object::<Resolution>(params.get()) else {
+            return;
+        };
+        let mut state = self.lock_state();
+        let dropped: Vec<_> = state
+            .held
+            .extract_if(|_, held| {
+                read_member::<Value>(Some(&held.id)).as_ref() == Some(&resolved.request_id)
+                    && read_codex_object::<AskConversation>(held.params.get())
+                        .and_then(|ask| read_member::<String>(ask.thread_id.as_deref()))
+                        .as_ref()
+                        == Some(&resolved.thread_id)
+            })
+            .map(|(key, held)| read_dropped_request(key, &held))
+            .collect();
+        for ask in &dropped {
+            state.answering.remove(&ask.request_id);
+        }
+        drop(state);
+        if !dropped.is_empty() {
+            self.events.held_requests_dropped(dropped);
+        }
+    }
+
+    // A delayed decision cannot revive a question Codex has already resolved.
+    async fn answer_routed_request(
+        self: Arc<Self>,
+        key: String,
+        id: Arc<RawValue>,
+        method: CodexRoutedMethod,
         decision: Option<BoxFuture<'static, Result<CodexServerRequestDecision, DriverError>>>,
     ) {
-        let request_id = id.get().to_owned();
+        let mut observer = None;
         let result = match decision {
             None => {
                 CodexTransportDiagnostic::UnroutedServerRequestRefused {
@@ -255,44 +360,48 @@ impl ConnectionShared {
                 method.compose_unadjudicated_result(CodexUnadjudicatedAsk::NoResponder)
             }
             Some(decision) => match decision.await {
-                Ok(CodexServerRequestDecision::Held { on_held }) => {
-                    if self.hold_request(request_id, HeldServerRequest { id, method, params })
-                        && let Some(on_held) = on_held
-                    {
+                Ok(CodexServerRequestDecision::Held { on_held, on_sent }) => {
+                    let mut state = self.lock_state();
+                    let Some(held) = state.held.get_mut(&key) else {
+                        return;
+                    };
+                    held.on_sent = on_sent;
+                    held.ready = true;
+                    drop(state);
+                    if let Some(on_held) = on_held {
                         on_held();
                     }
                     return;
                 }
-                Ok(CodexServerRequestDecision::Answer(answer)) => {
-                    match method.compose_answer_result(&params, &answer) {
-                        Some(result) => result,
-                        None => refuse_undecided(
+                Ok(CodexServerRequestDecision::Answer { answer, on_sent }) => {
+                    observer = on_sent;
+                    let result = {
+                        let state = self.lock_state();
+                        let Some(held) = state.held.get(&key) else {
+                            return;
+                        };
+                        method.compose_answer_result(&held.params, &answer)
+                    };
+                    result.unwrap_or_else(|| {
+                        refuse_undecided(
                             method,
                             "The daemon's answer does not fit this request.".into(),
-                        ),
-                    }
+                        )
+                    })
                 }
                 Err(error) => refuse_undecided(method, Box::new(error)),
             },
         };
-        if let Err(error) = self.send_answer(&id, method, &result).await {
-            // A failed answer leaves the service waiting on the ask.
-            report_answer_write_failure(method.method(), error);
+        let written = self.send_answer(&key, &id, method, result).await;
+        self.lock_state().held.remove(&key);
+        match written {
+            Ok((sent, _)) => {
+                if let Some(on_sent) = observer {
+                    on_sent(sent);
+                }
+            }
+            Err(error) => report_answer_write_failure(method.method(), error),
         }
-    }
-
-    // Holds an ask for the person and answers whether the connection accepted it. A connection
-    // that already closed reports the ask let go of at once, so its card is withdrawn.
-    fn hold_request(&self, request_id: String, held: HeldServerRequest) -> bool {
-        let mut state = self.lock_state();
-        if state.close_reason.is_none() {
-            state.held.insert(request_id, held);
-            return true;
-        }
-        drop(state);
-        self.events
-            .held_requests_dropped(vec![read_dropped_request(request_id, &held)]);
-        false
     }
 
     // Sends one answer within the largest message the service takes, measured on its encoded
@@ -300,26 +409,29 @@ impl ConnectionShared {
     // past it too sends nothing.
     async fn send_answer(
         &self,
+        key: &str,
         id: &RawValue,
         method: CodexRoutedMethod,
-        result: &Value,
-    ) -> Result<(), CodexError> {
-        let text = encode_answer(id, result)?;
+        result: Value,
+    ) -> Result<(Value, bool), CodexError> {
+        let text = encode_answer(id, &result)?;
         let limit = self.sent_message_byte_limit;
         if text.len() <= limit {
-            return self.send_text(method.method(), text).await;
+            self.send_text(method.method(), text, Some(key)).await?;
+            return Ok((result, true));
         }
         report_oversized_answer(method, text.len(), limit);
-        let refusal = encode_answer(
-            id,
-            &method.compose_refused_result(CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON),
-        )?;
-        if refusal.len() <= limit {
-            return self.send_text(method.method(), refusal).await;
+        let refusal = method.compose_refused_result(CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON);
+        let text = encode_answer(id, &refusal)?;
+        if text.len() > limit {
+            report_oversized_answer(method, text.len(), limit);
+            return Err(CodexError::Transport {
+                detail: "Even a refusal would exceed the connection's message limit.".to_owned(),
+                cause: None,
+            });
         }
-        // Reachable only when the service's own request id is past the limit.
-        report_oversized_answer(method, refusal.len(), limit);
-        Ok(())
+        self.send_text(method.method(), text, Some(key)).await?;
+        Ok((refusal, false))
     }
 }
 
@@ -340,11 +452,19 @@ pub(super) fn read_dropped_request(
 impl Drop for AnsweringHeldRequest<'_> {
     fn drop(&mut self) {
         let mut state = self.shared.lock_state();
-        state.answering.remove(self.request_id);
-        if self.is_sent {
-            state.held.remove(self.request_id);
+        if state.answering.remove(self.request_id)
+            && let Some(held) = state.held.get_mut(self.request_id)
+        {
+            held.on_sent = self.on_sent.take();
         }
     }
+}
+
+// Most replays use identical bytes. Compare parsed JSON only for alternate spellings.
+fn same_json(left: &RawValue, right: &RawValue) -> bool {
+    left.get() == right.get()
+        || read_member::<Value>(Some(left))
+            .is_some_and(|value| read_member::<Value>(Some(right)).as_ref() == Some(&value))
 }
 
 // The method's refusal for an ask its responder did not decide, the failure reported and its

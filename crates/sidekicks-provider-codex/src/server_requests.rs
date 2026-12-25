@@ -117,24 +117,33 @@ pub(crate) enum CodexServerRequestAnswer {
     },
 }
 
+/// Runs once after a successful write with the exact result sent on that connection.
+pub(crate) type CodexAnswerSent = Box<dyn FnOnce(Value) + Send>;
+
 /// What a responder did with one ask: answered it now, or held it for the person, who answers it
 /// later by its request id; a held ask stays pending at the service until then.
 pub(crate) enum CodexServerRequestDecision {
     /// Answered now.
-    Answer(CodexServerRequestAnswer),
+    Answer {
+        /// The intended answer, before the transport checks its size.
+        answer: CodexServerRequestAnswer,
+        /// The observer of the result actually sent.
+        on_sent: Option<CodexAnswerSent>,
+    },
     /// Held for the person.
     Held {
         /// Runs once the connection holds the ask, so an answer the daemon reaches at once finds
         /// it held; a connection that closed first runs none.
         on_held: Option<Box<dyn FnOnce() + Send>>,
+        /// Remains attached to this ask through failed writes.
+        on_sent: Option<CodexAnswerSent>,
     },
 }
 
 /// One routed ask as the daemon's responder sees it.
 #[derive(Debug)]
 pub(crate) struct CodexInboundServerRequest {
-    /// The service's own request id, as its JSON, unique on one connection; a held ask is
-    /// answered under it.
+    /// An opaque key for this delivery. Only the original connection maps it to a wire id.
     pub(crate) request_id: String,
     /// The routed method.
     pub(crate) method: CodexRoutedMethod,
@@ -303,7 +312,12 @@ impl CodexRoutedMethod {
             CodexServerRequestAnswer::Allow {
                 is_for_session,
                 payload,
-            } => self.compose_allowed_result(payload.as_ref(), *is_for_session),
+            } => {
+                if self.classify_ask(params) == CodexAskKind::Question {
+                    return None;
+                }
+                self.compose_allowed_result(payload.as_ref(), *is_for_session)
+            }
             CodexServerRequestAnswer::Refuse { reason } => {
                 Some(self.compose_refused_result(reason))
             }

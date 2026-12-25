@@ -508,6 +508,9 @@ impl CodexSessionIntake {
         let Some(mut record) = self.record.take() else {
             return;
         };
+        // A card may have finished admission after close began. No later ask can attach
+        // to this record once the queue has reached its retirement.
+        self.parts.hand_off.release_cards(self.session_id);
         // No change of a session let go ends, so each one still open settles unread.
         self.parts
             .delivery
@@ -621,6 +624,13 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
             let Some(record) = self.record.as_mut() else {
                 return;
             };
+            if let CodexSessionCall::ResumeInPlace { resume, .. } = &call
+                && resume.released.is_some()
+            {
+                // A move has already detached these threads from the old service. Its
+                // later withdrawal can no longer find this session, even for live helpers.
+                self.parts.hand_off.release_cards(self.session_id);
+            }
             let parts = Arc::clone(&self.parts);
             let routed = Box::pin(run_codex_session_call(
                 call,

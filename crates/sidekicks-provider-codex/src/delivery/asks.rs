@@ -31,7 +31,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderRequestAnswer, RespondToRequestParams,
 };
-use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::mcp::elicitation_form::is_supported_elicitation;
 use sidekicks_provider::port::permission_ask::{
@@ -39,35 +38,31 @@ use sidekicks_provider::port::permission_ask::{
     ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
     ProviderRuleNotKeptError,
 };
-use sidekicks_provider::port::question::{
-    ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionPort, QuestionReply,
-    QuestionTurnError, take_question_in_turn,
-};
+use sidekicks_provider::port::question::{QuestionPort, QuestionReply};
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::DeliveryOperation;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use self::attribution::HeldCard;
 use self::decision::{codex_approval_tool, compose_codex_answer, compose_correction_key};
 use crate::attachments::compose_codex_text_input;
 use crate::delivery::ask_action::read_codex_ask_action;
-use crate::delivery::asks::questions::{
-    ElicitationHook, PendingQuestion, read_codex_question_prompts,
-};
+use crate::delivery::asks::questions::observe_answer;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::hooks::agents::AgentHookTarget;
 use crate::rules::file_holds::{CodexRuleFileHold, hold_codex_project_rule_files};
 use crate::rules::{CodexProjectRuleWrite, CodexRulesError};
 use crate::run::steer::steer_codex_run;
 use crate::server_requests::{
-    CodexAskKind, CodexAskOwner, CodexInboundServerRequest, CodexRoutedMethod,
+    CodexAnswerSent, CodexAskKind, CodexAskOwner, CodexInboundServerRequest, CodexRoutedMethod,
     CodexServerRequestAnswer, CodexServerRequestDecision,
 };
 use crate::service::supervisor::CodexService;
+use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::state::{CodexSessionRecord, CodexSteerContent};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
@@ -159,7 +154,6 @@ pub(crate) struct CodexAskHandOffDependencies {
 
 /// An approval held for its card: the turn it holds, the run it is on, and what it would do.
 struct CodexHeldApproval {
-    elicitation: Option<ElicitationHook>,
     mcp_tool: Option<McpToolAsk>,
     turn_id: Option<String>,
     run_id: RunId,
@@ -172,14 +166,14 @@ struct CodexHeldApproval {
 /// What the hand-off remembers per session, never held across an await.
 #[derive(Default)]
 struct CodexAskState {
-    /// The approvals held for their card, by session then Codex's request id.
-    held_approvals: HashMap<SessionId, HashMap<String, CodexHeldApproval>>,
+    /// The approvals held for their card, by session then delivery key.
+    held_approvals: HashMap<SessionId, HashMap<String, HeldCard<CodexHeldApproval>>>,
     /// The corrected commands and paths approved, by session then turn, each with the card it was
     /// approved on, taken by Codex's next ask for it in the same turn and dropped when the turn
     /// ends.
     corrections: HashMap<SessionId, HashMap<String, HashMap<String, ApprovalRequestId>>>,
-    /// The questions held for their card, by session then Codex's request id.
-    pending_questions: HashMap<SessionId, HashMap<String, PendingQuestion>>,
+    /// The questions held for their card, by session then delivery key.
+    pending_questions: HashMap<SessionId, HashMap<String, HeldCard<Option<String>>>>,
 }
 
 /// Hands Codex's approvals and questions to the run engine, then to their owner, and carries the
@@ -228,23 +222,23 @@ impl CodexAskHandOff {
         }
         let target =
             AgentHookTarget::for_ask(record, read_non_empty_string(&params, "threadId"), &owner);
-        let mut elicitation = ElicitationHook::of(target.as_ref(), request, &params);
+        let on_sent = observe_answer(target.as_ref(), request, &params);
         // An unsupported server request raises no card and is declined.
         if request.ask_kind == CodexAskKind::Question
             && request.method == CodexRoutedMethod::ElicitationRequest
             && !is_supported_elicitation(&Value::Object(params.clone()))
         {
-            if let Some(hook) = elicitation {
-                hook.answered(serde_json::json!({"action":"decline"}));
-            }
-            return CodexServerRequestDecision::Answer(CodexServerRequestAnswer::Replied {
-                reply: QuestionReply::Close(QuestionClose::Declined),
-            });
+            return CodexServerRequestDecision::Answer {
+                answer: CodexServerRequestAnswer::Replied {
+                    reply: QuestionReply::Close(QuestionClose::Declined),
+                },
+                on_sent,
+            };
         }
         let approval = match request.ask_kind {
             CodexAskKind::Approval => {
                 match self
-                    .read_approval(record, owner.run_id, request, &params, elicitation.take())
+                    .read_approval(record, owner.run_id, request, &params)
                     .await
                 {
                     Ok(approval) => Some(approval),
@@ -274,8 +268,10 @@ impl CodexAskHandOff {
             ));
         }
         match approval {
-            Some(approval) => self.hand_approval(record, request, params, approval, target),
-            None => self.hand_question(record, owner.run_id, request, &params, elicitation),
+            Some(approval) => {
+                self.hand_approval(record, request, params, approval, target, on_sent)
+            }
+            None => self.hand_question(record, owner.run_id, request, &params, on_sent),
         }
     }
 
@@ -293,34 +289,49 @@ impl CodexAskHandOff {
         params: RespondToRequestParams,
     ) -> Result<(), DriverError> {
         let connection = service.connection()?;
+        let admitted = {
+            let state = lock(&self.state);
+            match &params.response {
+                ProviderRequestAnswer::Permission(_) => state
+                    .held_approvals
+                    .get(&session_id)
+                    .and_then(|held| held.get(&params.request_id))
+                    .is_some_and(|held| held.accepts(params.run_id, &connection)),
+                ProviderRequestAnswer::Question(_) => state
+                    .pending_questions
+                    .get(&session_id)
+                    .and_then(|held| held.get(&params.request_id))
+                    .is_some_and(|held| held.accepts(params.run_id, &connection)),
+            }
+        };
+        if !admitted {
+            return Err(CodexError::Transport {
+                detail: "This run no longer holds the Codex request.".to_owned(),
+                cause: None,
+            }
+            .into());
+        }
         let answer = match params.response {
             ProviderRequestAnswer::Question(reply) => {
-                let elicitation = lock(&self.state).forget_question(session_id, &params.request_id);
-                let result = connection
+                connection
                     .answer_held_request(
                         &params.request_id,
                         &CodexServerRequestAnswer::Replied { reply },
                     )
                     .await?;
-                if let Some(hook) = elicitation {
-                    hook.answered(result);
-                }
+                lock(&self.state).forget_question(session_id, &params.request_id);
                 return Ok(());
             }
             ProviderRequestAnswer::Permission(answer) => answer,
         };
-        let mut held = self.take_held(session_id, &params.request_id);
-        let result = connection
+        connection
             .answer_held_request(&params.request_id, &compose_codex_answer(&answer))
             .await?;
-        if let Some(hook) = held.as_mut().and_then(|held| held.elicitation.take()) {
-            hook.answered(result);
-        }
-        if let Some(held) = held
-            && let Some(turn_id) = held.turn_id.clone()
-            && let Some(steer) = self.compose_steer_after(session_id, &held, &answer)
+        if let Some(held) = self.take_held(session_id, &params.request_id)
+            && let Some(turn_id) = held.details.turn_id.clone()
+            && let Some(steer) = self.compose_steer_after(session_id, &held.details, &answer)
         {
-            steer_after_answer(inbound, session_id, held.run_id, turn_id, steer).await?;
+            steer_after_answer(inbound, session_id, held.details.run_id, turn_id, steer).await?;
         }
         let made_rule = match &answer {
             ProviderPermissionAnswer::Allow { made_rule, .. }
@@ -366,11 +377,13 @@ impl CodexAskHandOff {
     ) {
         match ask_kind {
             CodexAskKind::Approval => {
-                self.take_held(session_id, request_id);
+                if let Some(held) = self.take_held(session_id, request_id) {
+                    held.let_go.cancel();
+                }
                 self.withdraw_approval_card(session_id, provider_account_id, request_id.to_owned());
             }
             CodexAskKind::Question => {
-                let _withdrawn = lock(&self.state).forget_question(session_id, request_id);
+                lock(&self.state).forget_question(session_id, request_id);
                 self.withdraw_question_card(session_id, provider_account_id, request_id.to_owned());
             }
             CodexAskKind::CallbackTool => {}
@@ -380,16 +393,27 @@ impl CodexAskHandOff {
     /// Forgets the approvals a closed session held, the corrections it waited on and its pending
     /// questions, each one's take told it was let go.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
-        let mut state = lock(&self.state);
-        state.held_approvals.remove(&session_id);
-        state.corrections.remove(&session_id);
-        for question in state
-            .pending_questions
-            .remove(&session_id)
-            .into_iter()
-            .flat_map(HashMap::into_values)
-        {
+        lock(&self.state).corrections.remove(&session_id);
+        self.release_cards(session_id);
+    }
+
+    /// Retire deliveries on a closing or replaced connection. The provider can redeliver
+    /// a pending question on resume under a fresh key.
+    pub(crate) fn release_cards(&self, session_id: SessionId) {
+        let (approvals, questions) = {
+            let mut state = lock(&self.state);
+            (
+                state.held_approvals.remove(&session_id),
+                state.pending_questions.remove(&session_id),
+            )
+        };
+        for (key, approval) in approvals.into_iter().flatten() {
+            approval.let_go.cancel();
+            self.withdraw_approval_card(session_id, approval.account.clone(), key);
+        }
+        for (key, question) in questions.into_iter().flatten() {
             question.let_go.cancel();
+            self.withdraw_question_card(session_id, question.account.clone(), key);
         }
     }
 
@@ -402,7 +426,7 @@ impl CodexAskHandOff {
             return;
         };
         pending.retain(|_, question| {
-            let is_of_turn = question.pending_on_turn.as_deref() == Some(turn_id);
+            let is_of_turn = question.details.as_deref() == Some(turn_id);
             if is_of_turn {
                 question.let_go.cancel();
             }
@@ -421,7 +445,6 @@ impl CodexAskHandOff {
         run_id: RunId,
         request: &CodexInboundServerRequest,
         params: &Map<String, Value>,
-        elicitation: Option<ElicitationHook>,
     ) -> Result<CodexHeldApproval, CodexServerRequestDecision> {
         let changed_paths = read_non_empty_string(params, "itemId")
             .and_then(|item_id| record.delivery.changed_paths_by_item_id.get(item_id))
@@ -461,7 +484,6 @@ impl CodexAskHandOff {
         }
         Ok(CodexHeldApproval {
             mcp_tool,
-            elicitation,
             turn_id: read_non_empty_string(params, "turnId").map(str::to_owned),
             run_id,
             action: reading.action,
@@ -479,6 +501,7 @@ impl CodexAskHandOff {
         params: Map<String, Value>,
         mut approval: CodexHeldApproval,
         target: Option<AgentHookTarget>,
+        on_sent: Option<CodexAnswerSent>,
     ) -> CodexServerRequestDecision {
         let session_id = record.session_id;
         let correction_key = compose_correction_key(&approval.action);
@@ -492,9 +515,6 @@ impl CodexAskHandOff {
                 .as_deref()
                 .zip(corrections)
                 .and_then(|(key, corrections)| corrections.remove(key))
-        };
-        let Some(port) = self.dependencies.owners.permission_asks.port().cloned() else {
-            return CodexServerRequestDecision::Held { on_held: None };
         };
         let mcp_tool = approval.mcp_tool.take();
         if let ProviderAskAction::Tool { tool_name } = &mut approval.action
@@ -510,11 +530,21 @@ impl CodexAskHandOff {
         let rule_scopes = std::mem::take(&mut approval.rule_scopes);
         let command_rule = approval.command_rule.take();
         let run_id = approval.run_id;
+        let Some(held) = HeldCard::hold(record, request, run_id, approval) else {
+            return refuse("Codex withdrew this approval.".to_owned());
+        };
+        let let_go = held.let_go.clone();
         lock(&self.state)
             .held_approvals
             .entry(session_id)
             .or_default()
-            .insert(request.request_id.clone(), approval);
+            .insert(request.request_id.clone(), held);
+        let Some(port) = self.dependencies.owners.permission_asks.port().cloned() else {
+            return CodexServerRequestDecision::Held {
+                on_held: None,
+                on_sent,
+            };
+        };
         let tool_name = codex_approval_tool(request.method)
             .map(str::to_owned)
             .or_else(|| match &action {
@@ -552,10 +582,37 @@ impl CodexAskHandOff {
         // must find it held.
         let take_ask = move || {
             tasks.spawn(async move {
-                if let Some(hook)=target {
-                    hook.notify("Notification",serde_json::json!({"notification_type":"permission_prompt","message":ask.prompt,"tool_name":ask.tool_name}));
+                if let_go.is_cancelled() {
+                    return;
                 }
+                if let Some(hook) = target {
+                    hook.notify(
+                        "Notification",
+                        serde_json::json!({
+                            "notification_type": "permission_prompt",
+                            "message": ask.prompt,
+                            "tool_name": ask.tool_name,
+                        }),
+                    );
+                }
+                let request_id = ask.request_id.clone();
                 if let Err(error) = port.take_ask(ask).await {
+                    report_owner_failure(
+                        Some(provider_account_id.clone()),
+                        CodexDeliveryPort::PermissionAsk,
+                        session_id,
+                        error,
+                    );
+                }
+                // Withdrawal can win while the approval owner waits for rules or recovery.
+                if let_go.is_cancelled()
+                    && let Err(error) = port
+                        .withdraw_ask(ProviderPermissionAskWithdrawal {
+                            session_id,
+                            request_id,
+                        })
+                        .await
+                {
                     report_owner_failure(
                         Some(provider_account_id),
                         CodexDeliveryPort::PermissionAsk,
@@ -566,125 +623,8 @@ impl CodexAskHandOff {
             });
         };
         CodexServerRequestDecision::Held {
+            on_sent,
             on_held: Some(Box::new(take_ask)),
-        }
-    }
-
-    // Holds a question for the questions card, taken in its run's turn until Codex lets go of it,
-    // which its take reads as its asker leaving: its own take withdraws it once its record is
-    // written, and its card is withdrawn where it is let go, for a take that already ended; a take
-    // that failed while Codex still holds it is answered refused. Codex keeps one user-input
-    // question pending per turn, so a second there lets the first go.
-    fn hand_question(
-        &self,
-        record: &CodexSessionRecord,
-        run_id: RunId,
-        request: &CodexInboundServerRequest,
-        params: &Map<String, Value>,
-        elicitation: Option<ElicitationHook>,
-    ) -> CodexServerRequestDecision {
-        let session_id = record.session_id;
-        let provider_account_id = record.provider_account_id.clone();
-        let let_go = CancellationToken::new();
-        let pending_on_turn = (request.method == CodexRoutedMethod::UserInputRequest)
-            .then(|| read_non_empty_string(params, "turnId").map(str::to_owned))
-            .flatten();
-        let replaced = {
-            let mut state = lock(&self.state);
-            let pending = state.pending_questions.entry(session_id).or_default();
-            let replaced = pending_on_turn.as_deref().and_then(|turn_id| {
-                let replaced_id = pending
-                    .iter()
-                    .find(|(_, question)| question.pending_on_turn.as_deref() == Some(turn_id))
-                    .map(|(request_id, _)| request_id.clone())?;
-                pending
-                    .remove(&replaced_id)
-                    .map(|question| (replaced_id, question))
-            });
-            let question = PendingQuestion {
-                elicitation,
-                pending_on_turn,
-                let_go: let_go.clone(),
-            };
-            pending.insert(request.request_id.clone(), question);
-            replaced
-        };
-        if let Some((replaced_id, replaced)) = replaced {
-            replaced.let_go.cancel();
-            if let Ok(connection) = record.service.connection() {
-                connection.forget_held_request(&replaced_id);
-            }
-            self.withdraw_question_card(session_id, provider_account_id.clone(), replaced_id);
-        }
-        let Some(port) = self.dependencies.owners.questions.port().cloned() else {
-            return CodexServerRequestDecision::Held { on_held: None };
-        };
-        let question = ProviderQuestion {
-            session_id,
-            run_id,
-            request_id: request.request_id.clone(),
-            questions: read_codex_question_prompts(request.method, &Value::Object(params.clone())),
-            is_agent_waiting: true,
-            is_tool_server_form: request.method == CodexRoutedMethod::ElicitationRequest,
-        };
-        let request_id = question.request_id.clone();
-        let (state, service) = (Arc::clone(&self.state), Arc::clone(&record.service));
-        let tasks = self.dependencies.tasks.clone();
-        // Asked while the run waits on something else, the question waits on the card for the
-        // run; let go meanwhile, it is withdrawn.
-        let take_question = move || {
-            // Its place in its run's line is taken before its task runs.
-            let place = QuestionLinePlace::line_up(question.run_id);
-            tasks.spawn(async move {
-                let taken = take_question_in_turn(
-                    port.as_ref(),
-                    question,
-                    None,
-                    place,
-                    let_go.clone().cancelled_owned(),
-                )
-                .await;
-                let Err(error) = taken else {
-                    return;
-                };
-                // One Codex let go of meanwhile is no longer held to answer.
-                let is_still_held =
-                    matches!(error, QuestionTurnError::Take { .. }) && !let_go.is_cancelled();
-                report_owner_failure(
-                    Some(provider_account_id.clone()),
-                    CodexDeliveryPort::Question,
-                    session_id,
-                    Box::new(error),
-                );
-                // Withdrawn from the card by its take, so the agent is answered refused rather
-                // than left waiting on a request no card holds.
-                if is_still_held {
-                    let elicitation = lock(&state).forget_question(session_id, &request_id);
-                    let refusal = CodexServerRequestAnswer::Refuse {
-                        reason: QUESTION_UNSHOWN_REASON.to_owned(),
-                    };
-                    let refused = match service.connection() {
-                        Ok(connection) => {
-                            connection.answer_held_request(&request_id, &refusal).await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    if let (Ok(result), Some(hook)) = (&refused, elicitation) {
-                        hook.answered(result.clone());
-                    }
-                    if let Err(error) = refused {
-                        report_owner_failure(
-                            Some(provider_account_id),
-                            CodexDeliveryPort::Question,
-                            session_id,
-                            Box::new(error),
-                        );
-                    }
-                }
-            });
-        };
-        CodexServerRequestDecision::Held {
-            on_held: Some(Box::new(take_question)),
         }
     }
 
@@ -736,7 +676,11 @@ impl CodexAskHandOff {
         })
     }
 
-    fn take_held(&self, session_id: SessionId, request_id: &str) -> Option<CodexHeldApproval> {
+    fn take_held(
+        &self,
+        session_id: SessionId,
+        request_id: &str,
+    ) -> Option<HeldCard<CodexHeldApproval>> {
         let mut state = lock(&self.state);
         let held = state.held_approvals.get_mut(&session_id)?;
         let approval = held.remove(request_id);
@@ -764,31 +708,6 @@ impl CodexAskHandOff {
                 report_owner_failure(
                     Some(provider_account_id),
                     CodexDeliveryPort::PermissionAsk,
-                    session_id,
-                    error,
-                );
-            }
-        });
-    }
-
-    fn withdraw_question_card(
-        &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-        request_id: String,
-    ) {
-        let Some(port) = self.dependencies.owners.questions.port().cloned() else {
-            return;
-        };
-        self.dependencies.tasks.spawn(async move {
-            let withdrawal = ProviderQuestionWithdrawal {
-                session_id,
-                request_id,
-            };
-            if let Err(error) = port.withdraw_question(withdrawal).await {
-                report_owner_failure(
-                    Some(provider_account_id),
-                    CodexDeliveryPort::Question,
                     session_id,
                     error,
                 );
@@ -849,7 +768,10 @@ fn report_owner_failure(
 }
 
 fn refuse(reason: String) -> CodexServerRequestDecision {
-    CodexServerRequestDecision::Answer(CodexServerRequestAnswer::Refuse { reason })
+    CodexServerRequestDecision::Answer {
+        answer: CodexServerRequestAnswer::Refuse { reason },
+        on_sent: None,
+    }
 }
 
 // The ask's params as an object; params that do not read as one refuse the ask with why.
