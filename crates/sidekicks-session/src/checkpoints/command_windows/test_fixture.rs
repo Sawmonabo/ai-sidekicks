@@ -27,6 +27,7 @@ use sidekicks_workspace::git::process::{GitRunner, test_git_runner};
 use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
 use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureService;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutIdentity;
 use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
 use tempfile::TempDir;
 
@@ -97,7 +98,17 @@ impl Fixture {
         let run_key = run_id.to_string();
         let session_key = fixture.session_id.to_string();
         let git_common_dir = repository.join(".git");
+        let identity = CheckoutIdentity::sample(
+            fixture.packing.git(),
+            None,
+            &repository,
+            &repository,
+            Some(&git_common_dir),
+        )
+        .await
+        .expect("the checkout is observed");
         RunContextRow {
+            checkout_identity: &identity.text(),
             run_id: &run_key,
             session_id: &session_key,
             execution_root: utf8(&repository),

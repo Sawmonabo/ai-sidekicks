@@ -2,7 +2,7 @@
 //! A workflow can outlive a change of its session's working folder.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -13,11 +13,14 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, text_binding,
 };
+use sidekicks_store::database::stored_column::text_column;
 
 use super::{MovedTree, MovedTreeReadError};
 use crate::folder::moved_path::rebased_path;
 use crate::git::process::GitRunner;
+use crate::git::turn_snapshot::source::CheckoutIdentity;
 use crate::git::worktree::occupancy::repository_mounts_of;
+use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, TreeRegistration};
 use crate::service::checkout::verify_checkout_path;
 use crate::trust_envelope::same_location;
 
@@ -31,7 +34,7 @@ static LIVE_IN_REPOSITORY: LazyLock<String> = LazyLock::new(|| {
 
 static SELECT_RUNS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT run_id, execution_root, checkout_root
+        "SELECT run_id, execution_root, checkout_root, checkout_identity
            FROM run_execution_contexts WHERE {}
             AND coalesce(worktree_id, bound_worktree_id) = @tree",
         LIVE_IN_REPOSITORY.as_str()
@@ -41,9 +44,12 @@ static SELECT_RUNS: LazyLock<String> = LazyLock::new(|| {
 static MOVE_RUNS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE run_execution_contexts
-            SET execution_root = json_extract(change.value, '$.next'), checkout_root = @new_root
+            SET execution_root = json_extract(change.value, '$.next'), checkout_root = @new_root,
+                checkout_identity = json_set(checkout_identity, '$.root.linked', json(@after))
            FROM json_each(@moves) AS change WHERE {}
             AND coalesce(worktree_id, bound_worktree_id) = @tree
+            AND json_extract(checkout_identity, '$.root.linked') = @before
+            AND checkout_identity = json_extract(change.value, '$.observed')
             AND run_id = json_extract(change.value, '$.run')
             AND execution_root = json_extract(change.value, '$.root')
             AND checkout_root = json_extract(change.value, '$.checkout')
@@ -70,6 +76,7 @@ struct RunMove {
     root: String,
     checkout: String,
     next: String,
+    observed: String,
 }
 
 /// A run's names must stay paired with its exact checkout even if its
@@ -79,8 +86,10 @@ pub(super) async fn checked_moves(
     git: &GitRunner,
     reads: &DatabaseReadPool,
     moved: &MovedTree,
-    common: &Path,
+    owner: &RegisteredWorktree,
+    next_owner: &TreeRegistration,
 ) -> io::Result<[WriteStatement; 2]> {
+    let common = owner.common.as_path();
     let mount = moved.repo_mount_id;
     let tree = moved.worktree_id;
     let common_text = common.to_string_lossy().into_owned();
@@ -98,6 +107,7 @@ pub(super) async fn checked_moves(
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        text_column(row, 3, CheckoutIdentity::parse)?,
                     ))
                 },
             )?;
@@ -106,20 +116,40 @@ pub(super) async fn checked_moves(
         .await
         .map_err(io::Error::other)?;
     let place = moved.place.as_ref();
-    let mut checked = HashSet::new();
+    let mut checked = HashMap::new();
     let mut moves = Vec::new();
     let mut names = vec![moved.old_root.clone()];
-    for (run, root, checkout) in runs {
+    for (run, root, checkout, identity) in runs {
         let old = Path::new(&checkout);
         if !same_location(place, old, &moved.old_root) {
             return Err(io::Error::other("a run no longer names the moved checkout"));
         }
         let next = rebased_path(place, Path::new(&root), old, &moved.new_root)
             .ok_or_else(|| io::Error::other("a run is outside its recorded checkout"))?;
-        if checked.insert(next.clone()) {
-            verify_checkout_path(git, place, Path::new(&next), &moved.new_root, Some(common))
-                .await
-                .map_err(io::Error::other)?;
+        let current = match checked.entry(next.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                verify_checkout_path(git, place, Path::new(&next), &moved.new_root, Some(common))
+                    .await
+                    .map_err(io::Error::other)?;
+                let current = CheckoutIdentity::sample(
+                    git,
+                    place,
+                    Path::new(&next),
+                    &moved.new_root,
+                    Some(common),
+                )
+                .await?;
+                entry.insert(current)
+            }
+        };
+        if identity.linked() != Some(&owner.registration)
+            || current.linked() != Some(next_owner)
+            || !identity.same_execution_folder(current)
+        {
+            return Err(io::Error::other(
+                "a run's working folder changed during the move",
+            ));
         }
         names.push(PathBuf::from(&checkout));
         moves.push(RunMove {
@@ -127,6 +157,7 @@ pub(super) async fn checked_moves(
             root,
             checkout,
             next,
+            observed: identity.text(),
         });
     }
     let mount = text_binding("@repo_mount_id", mount.text().as_str());
@@ -138,6 +169,8 @@ pub(super) async fn checked_moves(
             bindings: StatementBindings::Named(vec![
                 mount.clone(),
                 common.clone(),
+                text_binding("@before", &owner.registration.text()),
+                text_binding("@after", &next_owner.text()),
                 text_binding("@tree", tree.text().as_str()),
                 new_root.clone(),
                 json_list_binding("@moves", &moves),

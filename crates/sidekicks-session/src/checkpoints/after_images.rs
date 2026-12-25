@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -21,6 +21,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::capture::LARGE_FILE_BYTES;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::wsl::distribution_place;
 
 /// Small files are checked by contents and mode. Large files keep the same bounded
@@ -88,6 +89,22 @@ pub(super) fn read_images(
         .collect()
 }
 
+/// Read the edit batch on the machine that can verify its original checkout.
+pub(super) async fn checked_images(
+    git: &GitRunner,
+    source: CheckoutSource,
+    paths: Vec<FilesystemPath>,
+) -> io::Result<HashMap<FilesystemPath, AfterImage>> {
+    let root = source.execution_root.clone();
+    source
+        .read_checked(git, async {
+            tokio::task::spawn_blocking(move || read_images(&root, paths))
+                .await
+                .map_err(io::Error::other)
+        })
+        .await
+}
+
 /// Saves the last observed state without changing which before-image the checkpoint restores.
 /// A repeated tool edit clears the state until its turn finishes.
 pub(super) fn record(
@@ -114,7 +131,7 @@ pub(super) fn record(
 pub async fn capture_writes(
     git: &GitRunner,
     place: Option<&Place>,
-    root: PathBuf,
+    source: CheckoutSource,
     writes: Vec<(SnapshotId, FilesystemPath)>,
 ) -> Vec<WriteStatement> {
     if writes.is_empty() {
@@ -122,11 +139,9 @@ pub async fn capture_writes(
     }
     let paths: Vec<_> = writes.iter().map(|(_, path)| path.clone()).collect();
     let images = if let Some(distribution) = distribution_place(place) {
-        super::distribution::after_images(git, distribution, root, paths).await
+        super::distribution::after_images(git, distribution, source, paths).await
     } else {
-        tokio::task::spawn_blocking(move || read_images(&root, paths))
-            .await
-            .map_err(io::Error::other)
+        checked_images(git, source, paths).await
     }
     .unwrap_or_else(|error| {
         // A failed check after a successful patch must not invite a second application.

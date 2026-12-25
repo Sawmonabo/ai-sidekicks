@@ -78,6 +78,7 @@ use crate::execution_root::{
     ExecutionRootError, ExecutionRootService, SessionStartCapture, WorkspacePreparationHold,
 };
 use crate::git::process::GitRunner;
+use crate::git::turn_snapshot::source::{CheckoutIdentity, SessionStart};
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::moved_tree::MovedTreeFollower;
 use crate::git::worktree::naming::{derive_run_tail, suggest_tail_for};
@@ -134,7 +135,7 @@ static SELECT_RUN_ROOT_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
 // A helper's parent run's live context in the workspace, whose root the helper binds at.
 const SELECT_PARENT_CONTEXT_SQL: &str = "SELECT execution_mode, execution_root, checkout_root,
         git_common_dir, worktree_id, branch_context_id, bound_worktree_id,
-        (SELECT git_registration FROM worktrees WHERE id = run_execution_contexts.worktree_id)
+        checkout_identity
    FROM run_execution_contexts
   WHERE run_id = @parent_run_id AND session_id = @session_id AND workspace_id = @workspace_id
     AND released_at IS NULL";
@@ -243,6 +244,7 @@ struct RunToBind<'a> {
 /// What a context row records of its root: read from the root itself, or copied from a helper's
 /// parent's live context.
 struct RootFacts {
+    parent_identity: Option<Box<CheckoutIdentity>>,
     parent_run_id: Option<RunId>,
     execution_mode: ExecutionMode,
     execution_root: PathBuf,
@@ -369,8 +371,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 .capture_session_start(
                     run.session_id,
                     workspace.repo_mount_id,
-                    &binding.execution_root,
-                    &binding.checkout_root,
+                    SessionStart::Run(binding.capture_source()),
                 )
                 .await
                 .map_err(failed)?;
@@ -500,6 +501,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             workspace,
             RootFacts {
                 parent_run_id: None,
+                parent_identity: None,
                 bound_tree: workspace.bound_tree(),
                 execution_mode: workspace.execution_mode,
                 execution_root: execution_root.clone(),
@@ -579,11 +581,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                                     bound_tree: optional_text_column(row, 6, |text| {
                                         WorktreeId::new(&text)
                                     })?,
-                                    registration: optional_text_column(
+                                    registration: None,
+                                    parent_identity: Some(Box::new(text_column(
                                         row,
                                         7,
-                                        TreeRegistration::parse,
-                                    )?,
+                                        CheckoutIdentity::parse,
+                                    )?)),
                                     branch_context_id: text_column(row, 5, |text| {
                                         BranchContextId::new(&text)
                                     })?,

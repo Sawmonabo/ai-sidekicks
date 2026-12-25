@@ -216,7 +216,7 @@ impl CommandCaptureService {
                     ))
                 });
             let (mut capture, changes) = response?;
-            if input.is_plain {
+            if input.source.is_plain() {
                 // Windows groups plain-folder windows with their owner's local capture store.
                 capture.common_folder = plain_capture_folder(&input.owner_folder, input.lineage_id);
             }
@@ -228,8 +228,7 @@ impl CommandCaptureService {
             &self.checkout_lock,
             &self.packing,
             &self.floor_reports,
-            input.roots(),
-            input.lineage_id,
+            input,
         )
         .await;
         let held = match started {
@@ -248,8 +247,12 @@ impl CommandCaptureService {
             COMMAND_CAPTURE_SUBJECT,
         )
         .await;
-        drop(held.hold);
         let captured = captured.map_err(|(step, failure)| report_failure(phase, step, failure))?;
+
+        held.recheck(&self.git, place, input)
+            .await
+            .map_err(|failure| report_failure(phase, CaptureStep::VerifyCheckoutRoot, failure))?;
+        drop(held.hold);
 
         let changes = match before_tree {
             Some(before_tree) if *before_tree != captured.tree => read_tree_changes(

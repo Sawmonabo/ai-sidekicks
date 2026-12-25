@@ -4,7 +4,7 @@
 //! preparation records.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
@@ -27,6 +27,7 @@ use super::rebuild::{RebuildAdoption, RebuiltWorktree};
 use super::{ExecutionRootError, ExecutionRootService};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
 use crate::git::turn_snapshot::capture::CheckoutCaptureInput;
+use crate::git::turn_snapshot::source::{CheckoutIdentity, CheckoutSource, SessionStart};
 use crate::git::worktree::carry::CarriedStash;
 use crate::git::worktree::creation::{CreateWorktreeInput, NameCollision, WorktreeNameRequest};
 use crate::git::worktree::reads::read_current_branch;
@@ -177,8 +178,7 @@ pub trait SessionStartCapture: Send + Sync {
         &'a self,
         session_id: SessionId,
         repo_mount_id: RepoMountId,
-        execution_root: &'a Path,
-        checkout_root: &'a Path,
+        start: SessionStart,
     ) -> BoxFuture<'a, std::io::Result<()>>;
 }
 
@@ -187,8 +187,7 @@ impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W
         &'a self,
         session_id: SessionId,
         repo_mount_id: RepoMountId,
-        execution_root: &'a Path,
-        checkout_root: &'a Path,
+        start: SessionStart,
     ) -> BoxFuture<'a, std::io::Result<()>> {
         Box::pin(async move {
             let mount = self
@@ -196,20 +195,47 @@ impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W
                 .require_attached_mount(repo_mount_id)
                 .await
                 .map_err(std::io::Error::other)?;
+            let source = match start {
+                SessionStart::Run(source) => source,
+                SessionStart::Conversion(folder) => {
+                    let owner = self
+                        .workspaces
+                        .bound_checkout(repo_mount_id, mount.place.as_ref(), &folder, None)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    let mut identity = CheckoutIdentity::sample(
+                        self.git(),
+                        mount.place.as_ref(),
+                        &folder,
+                        &folder,
+                        mount.common_folder_anchor.as_deref(),
+                    )
+                    .await?;
+                    if let Some(tree) = owner.as_ref() {
+                        identity.bind(&tree.registration)?;
+                    }
+                    CheckoutSource::admitted(
+                        folder.clone(),
+                        folder,
+                        mount.common_folder_anchor.clone(),
+                        owner.map(|tree| tree.id),
+                        Box::new(identity),
+                    )
+                }
+            };
+            if source.common() != mount.common_folder_anchor.as_deref()
+                || source.is_plain() != (mount.vcs_type == VcsType::None)
+            {
+                return Err(std::io::Error::other("The session's repository changed."));
+            }
             let checkout = CheckoutCaptureInput {
                 owner_folder: session_storage_folder(&self.data_folder, &session_id),
-                execution_root: execution_root.to_owned(),
-                checkout_root: checkout_root.to_owned(),
+                source,
                 lineage_id: mount.lineage_id,
                 captured_at: jiff::Timestamp::now(),
-                is_plain: mount.vcs_type == VcsType::None,
             };
             self.snapshots
-                .capture_session_start(
-                    mount.place.as_ref(),
-                    &checkout,
-                    mount.common_folder_anchor.as_deref(),
-                )
+                .capture_session_start(mount.place.as_ref(), &checkout)
                 .await
         })
     }

@@ -23,7 +23,7 @@ use super::test_support::{
 use super::{CheckoutTreeOutcome, TurnSnapshotCaptureInput, TurnSnapshotCaptureOutcome};
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
-use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
+use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::{
     CaptureFolder, OBJECTS_SEGMENT, git_folder_argument,
 };
@@ -31,6 +31,7 @@ use crate::git::turn_snapshot::diagnostics::{CaptureStep, TurnSnapshotRetentionS
 use crate::git::turn_snapshot::refs::{RunSnapshotPoint, build_run_snapshot_ref_prefix};
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::retention::RunContextKey;
+use crate::git::turn_snapshot::source::CheckoutIdentity;
 use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
 use crate::test_rows::workspace_mount_id;
@@ -301,7 +302,12 @@ async fn a_run_prune_deletes_every_ref_under_its_prefix_in_the_capture_folder_an
     let rows = database.reader();
     insert_worktree_rows(&rows);
     let run_id = run_key.to_string();
+    let identity =
+        CheckoutIdentity::sample(&git, None, &repository, &repository, Some(&git_common_dir))
+            .await
+            .expect("the checkout is observed");
     RunContextRow {
+        checkout_identity: &identity.text(),
         run_id: &run_id,
         execution_root: utf8(&repository),
         checkout_root: Some(utf8(&repository)),
@@ -442,10 +448,8 @@ async fn a_capture_the_live_tree_disagrees_with_fails_naming_its_cause_and_write
     let database = TestDatabase::new(schema_parts());
     let service = service_over(&git, &database, Arc::new(KeyedLock::new()));
     let owner = root.path().join("owner");
-    let checkout = CheckoutCaptureInput {
-        checkout_root: subfolder,
-        ..checkout_of(&repository, &owner)
-    };
+    let mut checkout = checkout_of(&repository, &owner);
+    checkout.source.checkout_root = subfolder;
 
     let (failed_step, cause) = match captured {
         FailedCapture::WorkflowRunStart => {

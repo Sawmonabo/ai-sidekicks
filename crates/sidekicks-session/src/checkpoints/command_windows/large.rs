@@ -15,6 +15,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::wsl::distribution_place;
 
 use super::versions::checkout_path;
@@ -27,7 +28,7 @@ use crate::checkpoints::store::shadows::{
 /// The listed paths to take afresh. An opening can reuse an unchanged current shadow.
 #[derive(Serialize, Deserialize)]
 pub(in crate::checkpoints) struct ShadowUpdate {
-    pub(super) checkout: PathBuf,
+    pub(in crate::checkpoints) source: CheckoutSource,
     pub(super) listed: Vec<PathBuf>,
     pub(super) current: HashMap<FilesystemPath, Shadow>,
     pub(super) taken_at: Timestamp,
@@ -63,7 +64,7 @@ impl ShadowUpdate {
     pub(in crate::checkpoints) fn take(self, places: &mut ShadowPlaces) -> UpdatedShadows {
         let mut shadows = UpdatedShadows::default();
         for relative in self.listed {
-            let Some(path) = checkout_path(&self.checkout, &relative) else {
+            let Some(path) = checkout_path(&self.source.checkout_root, &relative) else {
                 shadows.unnamable += 1;
                 continue;
             };
@@ -77,7 +78,7 @@ impl ShadowUpdate {
                 }
                 shadows.retire.push(path.clone());
             }
-            match places.take_shadow(&self.checkout, &relative, path, self.taken_at) {
+            match places.take_shadow(&self.source.checkout_root, &relative, path, self.taken_at) {
                 ShadowTaken::Gone => {
                     shadows.absent_before.insert(relative);
                 }
@@ -126,11 +127,17 @@ impl WindowRecorder {
             .map_err(WindowFailure::ShadowPlaces);
         }
         let places = self.shadow_places(hold).await?;
-        Ok(self
-            .packing
-            .folder_work()
-            .run_blocking(move || update.take(&mut lock(&places)))
-            .await?)
+        let source = update.source.clone();
+        source
+            .read_checked(self.packing.git(), async {
+                Ok(self
+                    .packing
+                    .folder_work()
+                    .run_blocking(move || update.take(&mut lock(&places)))
+                    .await?)
+            })
+            .await
+            .map_err(WindowFailure::ShadowPlaces)
     }
 }
 

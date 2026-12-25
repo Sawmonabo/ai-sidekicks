@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -18,10 +18,11 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
-use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureAfter;
 use sidekicks_workspace::git::turn_snapshot::command_capture::before_images::BeforeImage;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturedCommit;
+
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 
 use super::inspection::{Inspection, Report};
 use super::large::ShadowUpdate;
@@ -84,55 +85,52 @@ pub(super) fn kept_content(
 
 impl WindowRecorder {
     // Closes `window_id` as `end` says: unrun with no after-capture, covered; with no before- or
-    // after-capture, uncovered; otherwise with its versions. A close whose write fails stays open
-    // in its row, which the next start settles uncovered.
+    // after-capture, uncovered; otherwise with its versions. If even the uncovered write
+    // fails, a waiter sees the unowned row and startup retries it.
     pub(super) async fn close(self: Arc<Self>, window_id: CommandWindowId, end: CommandWindowEnd) {
-        let Some(mut window) = lock(&self.open_windows).remove(&window_id) else {
+        let Some(mut window) = lock(&self.open_windows)
+            .get_mut(&window_id)
+            .and_then(Option::take)
+        else {
             tracing::warn!(
                 window_id = window_id.text().as_str(),
                 "a command window closed that this daemon run never opened"
             );
             return;
         };
+        let closing = super::WindowTransition {
+            recorder: &self,
+            window_id,
+        };
         let session_id = window.session_id;
         let notices = match window.observed.take() {
             Some(observed) => self.operations.close(session_id, observed, end).await,
             None => Vec::new(),
         };
-        self.finish_window(window_id, end, window).await;
+        self.finish_window(closing, end, window).await;
         self.operations.post(session_id, notices).await;
     }
 
     async fn finish_window(
         &self,
-        window_id: CommandWindowId,
+        closing: super::WindowTransition<'_>,
         end: CommandWindowEnd,
         window: OpenWindow,
     ) {
         let session_id = window.session_id;
+        let window_id = closing.window_id;
         let before = match (end, &window.before) {
             // The command never ran, so there is nothing to lose.
             (CommandWindowEnd::Unrun, _) => {
                 window.writes.unrun();
-                return self
-                    .close_without_capture(window_id, session_id, true)
-                    .await;
+                return self.close_without_capture(closing, session_id, true).await;
             }
             (_, None) => {
-                return self
-                    .close_without_capture(window_id, session_id, false)
-                    .await;
+                return self.close_without_capture(closing, session_id, false).await;
             }
             (CommandWindowEnd::Exited { .. } | CommandWindowEnd::Untold, Some(before)) => before,
         };
-        let input = CheckoutCaptureInput {
-            owner_folder: session_storage_folder(&self.data_folder, &session_id),
-            is_plain: window.checkout.is_plain,
-            execution_root: window.checkout.execution_root.clone(),
-            checkout_root: window.checkout.checkout_root.clone(),
-            lineage_id: window.checkout.lineage_id,
-            captured_at: Timestamp::now(),
-        };
+        let input = self.capture_input(session_id, &window.checkout);
         let place = window.checkout.place.as_ref();
         // The service logs a failed capture with its step.
         let Ok(mut after) = self
@@ -140,9 +138,7 @@ impl WindowRecorder {
             .capture_after(place, &input, &before.tree)
             .await
         else {
-            return self
-                .close_without_capture(window_id, session_id, false)
-                .await;
+            return self.close_without_capture(closing, session_id, false).await;
         };
         if let Err(error) = window
             .writes
@@ -154,26 +150,37 @@ impl WindowRecorder {
         let recorded = self
             .record_close(window_id, &window, before, &mut after, input.captured_at)
             .await;
-        // The capture's objects sit in its folder whether or not its rows were written.
-        self.packing.pack(place, &after.capture.objects).await;
         match recorded {
             Ok(()) => {
+                drop(closing);
                 self.reclaim_unused_shadows(session_id).await;
             }
-            Err(failure) => log_unwritten_close(window_id, &failure),
+            Err(failure) => {
+                tracing::warn!(
+                    window_id = window_id.text().as_str(),
+                    error = &failure as &(dyn Error + 'static),
+                    "the command capture failed, closing uncovered"
+                );
+                self.close_without_capture(closing, session_id, false).await;
+            }
         }
+        // These objects are ready for packing even when the capture could not be written.
+        self.packing.pack(place, &after.capture.objects).await;
     }
 
     // Closes `window_id` with no after-capture and unlinks its shadows, then reclaims the shadows
     // nothing uses any more.
     async fn close_without_capture(
         &self,
-        window_id: CommandWindowId,
+        closing: super::WindowTransition<'_>,
         session_id: SessionId,
         is_covered: bool,
     ) {
+        let window_id = closing.window_id;
         let statements = uncovered_close_statements(window_id, is_covered).into();
-        match self.writer.write(statements).await {
+        let written = self.writer.write(statements).await;
+        drop(closing);
+        match written {
             Ok(_) => {
                 self.reclaim_unused_shadows(session_id).await;
             }
@@ -224,6 +231,14 @@ impl WindowRecorder {
             )
             .collect();
         let checkout = &window.checkout;
+        let expected = checkout.source.checkout_root.as_os_str();
+        if before.checkout_real_path.as_os_str() != expected
+            || after.capture.checkout_real_path.as_os_str() != expected
+        {
+            return Err(WindowFailure::Path(std::io::Error::other(
+                "The command's checkout changed.",
+            )));
+        }
         let Report {
             reading,
             counts,
@@ -232,9 +247,7 @@ impl WindowRecorder {
             .inspect(
                 checkout.place.as_ref(),
                 Inspection {
-                    checkout: before.checkout_real_path.clone(),
-                    execution_root: (checkout.execution_root != checkout.checkout_root)
-                        .then(|| checkout.execution_root.clone()),
+                    source: checkout.source.clone(),
                     linked,
                     absent_before: window.absent_before.clone(),
                     changes: std::mem::take(&mut after.changes),
@@ -295,7 +308,7 @@ impl WindowRecorder {
         let written = match self
             .close_shadows(
                 &hold,
-                &before.checkout_real_path,
+                &checkout.source,
                 window.checkout.place.as_ref(),
                 reading,
                 captured_at,
@@ -327,7 +340,7 @@ impl WindowRecorder {
     async fn close_shadows(
         &self,
         hold: &KeyHold<'_, SessionId>,
-        checkout_real_path: &Path,
+        source: &CheckoutSource,
         place: Option<&Place>,
         reading: WindowReading,
         taken_at: Timestamp,
@@ -350,7 +363,7 @@ impl WindowRecorder {
                     hold,
                     place,
                     ShadowUpdate {
-                        checkout: checkout_real_path.to_owned(),
+                        source: source.clone(),
                         current,
                         listed: reading.fresh_shadows,
                         taken_at,

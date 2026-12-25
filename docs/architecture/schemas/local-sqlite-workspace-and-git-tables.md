@@ -274,6 +274,14 @@ CREATE TABLE run_execution_contexts (
   bound_worktree_id  TEXT REFERENCES worktrees(id) ON DELETE SET NULL
                      CHECK (bound_worktree_id IS NULL OR
                             (worktree_id IS NULL AND git_common_dir IS NOT NULL)),
+  -- Directory identities observed at admission for every execution folder,
+  -- checkout and repository. A linked pair carries the full registration.
+  -- Only a verified move renews that pair for live runs. Released runs retain
+  -- their evidence. Reading a personal checkout never grants ownership.
+  checkout_identity  TEXT NOT NULL CHECK (json_valid(checkout_identity))
+                     CHECK (coalesce(worktree_id, bound_worktree_id) IS NULL OR
+                            (git_common_dir IS NOT NULL AND
+                             json_type(checkout_identity, '$.root.linked') IS 'object')),
   branch_context_id  TEXT REFERENCES branch_contexts(id),
   created_at         TEXT NOT NULL,
   released_at        TEXT,

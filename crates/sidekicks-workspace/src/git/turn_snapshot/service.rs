@@ -234,25 +234,14 @@ impl TurnSnapshotService {
         &self,
         place: Option<&Place>,
         checkout: &CheckoutCaptureInput,
-        common_folder: Option<&Path>,
     ) -> std::io::Result<()> {
         if let Some(distribution) = distribution_place(place) {
             return self
                 .recorder
-                .request_capture(
-                    distribution,
-                    checkout,
-                    Capture::Start(
-                        common_folder
-                            .filter(|_| !checkout.is_plain)
-                            .map(Path::to_path_buf),
-                    ),
-                )
+                .request_capture(distribution, checkout, Capture::Start)
                 .await;
         }
-        self.recorder
-            .capture_session_start(place, checkout, common_folder)
-            .await
+        self.recorder.capture_session_start(place, checkout).await
     }
 
     /// Records the checkout's project state (tracked plus non-ignored untracked files, a file over
@@ -331,18 +320,17 @@ impl CommandCaptureService {
         &self,
         place: Option<&Place>,
         checkout: &CheckoutCaptureInput,
-        common_folder: Option<&Path>,
     ) -> std::io::Result<()> {
         let snapshot_ref = build_session_start_ref();
         let owner = &checkout.owner_folder;
         let lineage = checkout.lineage_id;
-        let repository = match common_folder {
+        let repository = match checkout.source.common() {
             Some(folder) => folder.to_path_buf(),
-            None if checkout.is_plain => plain_capture_folder(owner, lineage),
+            None if checkout.source.is_plain() => plain_capture_folder(owner, lineage),
             None => crate::git::process::read_git_common_folder(
                 &self.git,
                 place,
-                &checkout.execution_root,
+                &checkout.source.execution_root,
                 None,
             )
             .await
@@ -527,8 +515,7 @@ impl CommandCaptureService {
             &self.checkout_lock,
             &self.packing,
             &self.floor_reports,
-            checkout.roots(),
-            checkout.lineage_id,
+            checkout,
         )
         .await
         {
@@ -544,7 +531,19 @@ impl CommandCaptureService {
             .commit_checkout(&held, place, run_key, subject, checkout.captured_at)
             .await
         {
-            Ok(committed) => Ok((held, committed)),
+            Ok(committed) => {
+                held.recheck(&self.git, place, checkout)
+                    .await
+                    .map_err(|failure| {
+                        fail_capture(
+                            run_key,
+                            snapshot_ref,
+                            CaptureStep::VerifyCheckoutRoot,
+                            failure,
+                        )
+                    })?;
+                Ok((held, committed))
+            }
             Err((failed_step, failure)) => {
                 Err(fail_capture(run_key, snapshot_ref, failed_step, failure))
             }

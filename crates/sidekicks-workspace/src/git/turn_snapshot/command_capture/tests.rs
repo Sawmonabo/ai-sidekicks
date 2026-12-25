@@ -22,6 +22,7 @@ use crate::git::turn_snapshot::service::test_support::{
     answer_in_git_folder, answer_with_captures, made_capture_folder, minted_run_id,
     service_reading, turn_of, utf8,
 };
+use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::git::worktree::schema::schema_parts;
 use crate::test_rows::workspace_mount_id;
 
@@ -357,9 +358,7 @@ fn a_diff_tree_record_that_does_not_read_is_refused(
 pub(super) fn command_in(repository: &Path, owner: &Path) -> CheckoutCaptureInput {
     CheckoutCaptureInput {
         owner_folder: owner.to_path_buf(),
-        is_plain: false,
-        execution_root: repository.to_path_buf(),
-        checkout_root: repository.to_path_buf(),
+        source: CheckoutSource::unbound_git(repository),
         lineage_id: workspace_mount_id(),
         captured_at: Timestamp::from_second(CAPTURED_SECOND).expect("the instant is in range"),
     }

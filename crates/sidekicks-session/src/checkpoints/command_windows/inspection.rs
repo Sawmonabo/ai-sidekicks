@@ -10,6 +10,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, file_facts};
 use sidekicks_std::missing_entry::is_gone;
 use sidekicks_workspace::git::turn_snapshot::command_capture::TreeChange;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::wsl::distribution_place;
 
 use super::WindowRecorder;
@@ -23,10 +24,9 @@ use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId};
 const SHADOW_EVIDENCE_BYTES: usize = 64 * 1024;
 
 /// The evidence read from the window's two trees and the session's earlier edits.
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize)]
 pub(in crate::checkpoints) struct Inspection {
-    pub(super) checkout: PathBuf,
-    pub(super) execution_root: Option<PathBuf>,
+    pub(in crate::checkpoints) source: CheckoutSource,
     pub(super) linked: Vec<Shadow>,
     pub(super) absent_before: HashSet<PathBuf>,
     pub(super) changes: Vec<TreeChange>,
@@ -56,17 +56,22 @@ impl WindowRecorder {
             )
             .await;
         }
-        self.packing
-            .folder_work()
-            .run_blocking(move || inspection.read())
-            .await?
+        let source = inspection.source.clone();
+        source
+            .read_checked(self.packing.git(), async {
+                self.packing
+                    .folder_work()
+                    .run_blocking(move || inspection.read())
+                    .await?
+            })
+            .await
     }
 }
 
 impl Inspection {
     /// Use the checkout's own path rules even for names that resemble separators elsewhere.
     pub(in crate::checkpoints) fn read(self) -> io::Result<Report> {
-        let checkout = self.checkout;
+        let checkout = self.source.checkout_root;
         let mut remaining_bytes = SHADOW_EVIDENCE_BYTES;
         let linked = self
             .linked
@@ -113,8 +118,8 @@ impl Inspection {
             changes: &self.changes,
             after_left_out: &self.after_left_out,
         });
-        if let Some(execution_root) = self.execution_root {
-            let root = sidekicks_platforms::real_path(&execution_root)?;
+        let root = self.source.execution_root;
+        if root != checkout {
             reading
                 .versions
                 .retain(|version| Path::new(version.path.as_str()).starts_with(&root));

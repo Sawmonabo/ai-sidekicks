@@ -631,8 +631,8 @@ fn bind_run_in_new_workspace(database: &TestDatabase, run_id: RunId) -> Workspac
         .execute(
             "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
              execution_mode, execution_root, checkout_root, git_common_dir, branch_context_id, \
-             created_at) VALUES (?1, ?2, ?3, 'boundRoot', '/checkout', '/checkout', \
-             '/checkout/.git', ?3, ?4)",
+             created_at, checkout_identity) VALUES (?1, ?2, ?3, 'boundRoot', '/checkout', \
+             '/checkout', '/checkout/.git', ?3, ?4, json_object())",
             params![
                 run_id.text().as_str(),
                 test_session_id().text().as_str(),

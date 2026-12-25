@@ -23,6 +23,7 @@ use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
 use crate::git::turn_snapshot::refs::RunSnapshotPoint;
 use crate::git::turn_snapshot::repack::CapturePacking;
+use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::test_rows::workspace_mount_id;
 
 /// The second every test capture is taken at.
@@ -163,9 +164,7 @@ pub(crate) fn service_reading(
 pub(crate) fn checkout_of(repository: &Path, owner: &Path) -> CheckoutCaptureInput {
     CheckoutCaptureInput {
         owner_folder: owner.to_path_buf(),
-        is_plain: false,
-        execution_root: repository.to_path_buf(),
-        checkout_root: repository.to_path_buf(),
+        source: CheckoutSource::unbound_git(repository),
         lineage_id: workspace_mount_id(),
         captured_at: Timestamp::from_second(CAPTURED_SECOND).expect("the instant is in range"),
     }

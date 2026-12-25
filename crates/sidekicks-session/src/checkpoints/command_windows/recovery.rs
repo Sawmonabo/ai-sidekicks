@@ -4,16 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use jiff::Timestamp;
 use rusqlite::Connection;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreAlsoChanged;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::refs::RunSnapshotPoint;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::service::{
@@ -62,7 +59,9 @@ impl CommandWindows {
             after_images: HashMap::new(),
             shadows: HashMap::new(),
             volumes: Vec::new(),
-            is_git: checkout.as_ref().is_some_and(|checkout| !checkout.is_plain),
+            is_git: checkout
+                .as_ref()
+                .is_some_and(|checkout| !checkout.source.is_plain()),
             head_moves: Vec::new(),
             unmerged: HashSet::new(),
             branch_moved: HashSet::new(),
@@ -77,18 +76,14 @@ impl CommandWindows {
             }
             return Err(PutBackError::NoCheckout);
         };
-        if plan.checkout.as_ref() != Some(&checkout.execution_root) {
+        if plan.place != checkout.place
+            || plan.checkout.as_deref().map(Path::as_os_str)
+                != Some(checkout.source.execution_root.as_os_str())
+        {
             return Err(PutBackError::NoCheckout);
         }
         let input = TurnSnapshotCaptureInput {
-            checkout: CheckoutCaptureInput {
-                owner_folder: session_storage_folder(&recorder.data_folder, &session_id),
-                is_plain: checkout.is_plain,
-                execution_root: checkout.execution_root.clone(),
-                checkout_root: checkout.checkout_root,
-                lineage_id: checkout.lineage_id,
-                captured_at: Timestamp::now(),
-            },
+            checkout: recorder.capture_input(session_id, &checkout),
             point: RunSnapshotPoint::Turn {
                 run_id,
                 epoch: point.turn.epoch.0.get(),
@@ -99,14 +94,19 @@ impl CommandWindows {
         let compared = snapshots
             .read_turn_changes(place, &input, point.boundary == CheckpointBoundary::Start)
             .await?;
+        if compared.root.as_os_str() != checkout.source.checkout_root.as_os_str() {
+            return Err(PutBackError::NoCheckout);
+        }
         let report = recorder
             .inspect(
                 place,
                 Inspection {
-                    checkout: compared.root.clone(),
-                    execution_root: Some(checkout.execution_root),
+                    source: checkout.source,
+                    linked: Vec::new(),
+                    absent_before: HashSet::new(),
                     changes: compared.changes,
-                    ..Inspection::default()
+                    after_left_out: Vec::new(),
+                    recorded: HashSet::new(),
                 },
             )
             .await?;

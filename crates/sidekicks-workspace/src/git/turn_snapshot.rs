@@ -18,4 +18,5 @@ pub mod refs;
 pub mod repack;
 pub mod retention;
 pub mod service;
+pub mod source;
 pub(crate) mod uncommitted_work;

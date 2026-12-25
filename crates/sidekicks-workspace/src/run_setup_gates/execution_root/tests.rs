@@ -18,7 +18,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::writer::test_file::test_run_id;
 
-use super::ExecutionRootSetupGate;
+use super::{CheckoutIdentity, ExecutionRootSetupGate};
 use crate::execution_root::test_fixture::{
     ExecutionRootFixture, MOUNT_ID, SESSION_ID, StandInMoves,
 };
@@ -36,7 +36,6 @@ const OTHER_WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ea0";
 const OTHER_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ea2";
 const OTHER_BRANCH_CONTEXT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ea3";
 
-// Far past any git call these tests make, so only a binding waiting on its own hold reaches it.
 const DEADLOCK_BOUND: Duration = Duration::from_secs(60);
 
 // When another of the session's runs bound itself after a helper's parent.
@@ -159,10 +158,8 @@ impl GateFixture {
         WorkspaceId::new(OTHER_WORKSPACE_ID).expect("the id is a UUID")
     }
 
-    // Writes a live context of a new run of the session at `root` of `repository` in
-    // `workspace_id`, bound at `bound_at` with the stored workspace's branch context, and answers
-    // the run.
-    fn bind_parent_run(
+    // Records a parent at the checkout its child receives.
+    async fn bind_parent_run(
         &self,
         workspace_id: WorkspaceId,
         repository: &Path,
@@ -170,21 +167,26 @@ impl GateFixture {
         bound_at: &str,
     ) -> RunId {
         let run_id = test_run_id();
+        let common = repository.join(".git");
+        let identity = CheckoutIdentity::sample(&self.roots.git, None, root, root, Some(&common))
+            .await
+            .expect("the checkout is observed");
         self.roots
             .rows
             .execute(
                 "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
                  execution_mode, execution_root, checkout_root, git_common_dir, \
-                 branch_context_id, created_at) VALUES (?1, ?2, ?3, 'boundRoot', ?4, ?4, ?5, \
-                 ?6, ?7)",
+                 branch_context_id, created_at, checkout_identity) \
+                 VALUES (?1, ?2, ?3, 'boundRoot', ?4, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     run_id.text().as_str(),
                     SESSION_ID,
                     workspace_id.text().as_str(),
                     root.to_string_lossy(),
-                    repository.join(".git").to_string_lossy(),
+                    common.to_string_lossy(),
                     OTHER_BRANCH_CONTEXT_ID,
-                    bound_at
+                    bound_at,
+                    identity.text()
                 ],
             )
             .expect("the parent's context is written");
@@ -297,8 +299,12 @@ async fn a_run_naming_an_older_workspace_is_placed_there_not_in_the_newest(
     let mut context = run_context(run_id, None);
     match naming {
         WorkspaceNaming::StartedIn => {
-            let parent = fixture.bind_parent_run(older, &second, &parent_folder, PARENT_ROWS_AT);
-            fixture.bind_parent_run(older, &second, &sibling_folder, SIBLING_BOUND_AT);
+            let parent = fixture
+                .bind_parent_run(older, &second, &parent_folder, PARENT_ROWS_AT)
+                .await;
+            fixture
+                .bind_parent_run(older, &second, &sibling_folder, SIBLING_BOUND_AT)
+                .await;
             context.parent_run = Some(ParentRun {
                 workflow_run_id: None,
                 run_id: parent,

@@ -575,7 +575,11 @@ impl Review {
             .patches
             .into_iter()
             .map(|file| {
-                let path = wsl::join(checkout.place.as_ref(), &checkout.checkout_root, &file.path);
+                let path = wsl::join(
+                    checkout.place.as_ref(),
+                    &checkout.source.checkout_root,
+                    &file.path,
+                );
                 let step = steps.remove(&path);
                 file.into_file(None, step)
             })

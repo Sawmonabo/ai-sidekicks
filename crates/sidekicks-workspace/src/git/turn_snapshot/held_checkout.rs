@@ -5,36 +5,19 @@
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::{path_from_program_output, real_path};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::version::GitFeature;
-use crate::git::process::{
-    GitCall, GitError, GitRunner, in_folder, read_git_common_folder, strip_line_end,
-};
-use crate::git::turn_snapshot::capture::GitFloorReports;
+use crate::git::process::{GitCall, GitError, GitRunner, in_folder, strip_line_end};
+use crate::git::turn_snapshot::capture::{CheckoutCaptureInput, GitFloorReports};
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, plain_capture_folder};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, detect_sparse_root, joined,
 };
 use crate::git::turn_snapshot::diagnostics::CaptureStep;
 use crate::git::turn_snapshot::repack::CapturePacking;
-
-/// The folders a capture names, each resolved by its caller.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CaptureRoots<'roots> {
-    /// The folder of the capture's owner, whose capture folders hold its captures.
-    pub(crate) owner_folder: &'roots Path,
-    /// A plain folder uses the capture store as its only repository.
-    pub(crate) is_plain: bool,
-    /// Where the run works: the worktree, or the bound folder of a bound root.
-    pub(crate) execution_root: &'roots Path,
-    /// The top level of the working tree holding `execution_root`, as its caller records it; a
-    /// value the live tree disagrees with fails the start.
-    pub(crate) checkout_root: &'roots Path,
-}
 
 /// A checkout held for one capture: its verified top level, its repository's common git folder,
 /// its capture folder, whether it is sparse, and the hold on its lock, which releases the checkout
@@ -53,6 +36,21 @@ pub(crate) struct HeldCheckout<'lock> {
 }
 
 impl HeldCheckout<'_> {
+    /// Reject the completed read before publishing it if the binding changed.
+    pub(super) async fn recheck(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        input: &CheckoutCaptureInput,
+    ) -> Result<(), CaptureStepError> {
+        if let Some(common) = input.source.verify(git, place).await?
+            && common != self.common_folder
+        {
+            return Err(CaptureStepError::CheckoutMismatch);
+        }
+        Ok(())
+    }
+
     /// Where the capture's git calls run: `git` for the project at `place`, in this checkout.
     pub(crate) fn checkout<'checkout>(
         &'checkout self,
@@ -79,7 +77,7 @@ pub(crate) enum CaptureStartFailure {
 
 /// Checks the git for the project at `place` against the features the capture needs, checks the
 /// supplied checkout against the live tree, finds whether it is sparse, takes its lock in
-/// `checkout_lock` and opens, or makes, its capture folder of the mount lineage `lineage_id`
+/// `checkout_lock` and opens, or makes, its capture folder for the mount lineage
 /// through `packing`, in that order, so nothing is written before every check passes; a folder it
 /// makes is recorded in `packing` as made. Fails with `BelowFloor` when the git lacks a feature,
 /// reporting it once per place and feature through `floor_reports`, and with the failed step
@@ -90,16 +88,18 @@ pub(crate) async fn hold_checkout<'lock>(
     checkout_lock: &'lock KeyedLock<PathBuf>,
     packing: &CapturePacking,
     floor_reports: &GitFloorReports,
-    roots: CaptureRoots<'_>,
-    lineage_id: RepoMountId,
+    input: &CheckoutCaptureInput,
 ) -> Result<HeldCheckout<'lock>, CaptureStartFailure> {
     use CaptureStep as Step;
 
     check_git_feature(git, place, floor_reports, GitFeature::CoreFsync).await?;
-    let (root, git_common_folder) = verify_checkout_root(git, place, roots, lineage_id)
+    let root = input.source.checkout_root.clone();
+    let common = input
+        .source
+        .verify(git, place)
         .await
         .map_err(|failure| CaptureStartFailure::Failed(Step::VerifyCheckoutRoot, failure))?;
-    let is_sparse_root = !roots.is_plain
+    let is_sparse_root = !input.source.is_plain()
         && detect_sparse_root(git, place, &root)
             .await
             .map_err(|failure| CaptureStartFailure::Failed(Step::DetectSparseRoot, failure))?;
@@ -119,22 +119,26 @@ pub(crate) async fn hold_checkout<'lock>(
         )
     })?;
     let hold = checkout_lock.acquire(checkout_key).await;
-    let current = verify_checkout_root(git, place, roots, lineage_id)
+    let current = input
+        .source
+        .verify(git, place)
         .await
         .map_err(|failure| CaptureStartFailure::Failed(Step::VerifyCheckoutRoot, failure))?;
-    if current.0 != root || current.1 != git_common_folder {
+    if current != common {
         return Err(CaptureStartFailure::Failed(
             Step::VerifyCheckoutRoot,
             CaptureStepError::CheckoutMismatch,
         ));
     }
+    let git_common_folder =
+        common.unwrap_or_else(|| plain_capture_folder(&input.owner_folder, input.lineage_id));
     let capture_folder = CaptureFolder::open_or_create(
         git,
         place,
         packing,
-        roots.owner_folder,
+        &input.owner_folder,
         &git_common_folder,
-        lineage_id,
+        input.lineage_id,
     )
     .await
     .map_err(|failure| CaptureStartFailure::Failed(Step::OpenCaptureFolder, failure.into()))?;
@@ -171,37 +175,6 @@ async fn check_git_feature(
     }
 }
 
-// The supplied checkout, symlinks resolved, once git names it as the top level of the working tree
-// holding the execution root, and the repository's common git folder.
-async fn verify_checkout_root(
-    git: &GitRunner,
-    place: Option<&Place>,
-    roots: CaptureRoots<'_>,
-    lineage_id: RepoMountId,
-) -> Result<(PathBuf, PathBuf), CaptureStepError> {
-    if roots.is_plain {
-        let root = resolve_symlinks(roots.checkout_root.to_path_buf()).await?;
-        if root != roots.execution_root || root != roots.checkout_root {
-            return Err(CaptureStepError::CheckoutMismatch);
-        }
-        return Ok((root, plain_capture_folder(roots.owner_folder, lineage_id)));
-    }
-    let (working, supplied, live, git_common_folder) = tokio::try_join!(
-        resolve_symlinks(roots.execution_root.to_path_buf()),
-        resolve_symlinks(roots.checkout_root.to_path_buf()),
-        read_live_top_level(git, place, roots.execution_root),
-        async {
-            read_git_common_folder(git, place, roots.execution_root, None)
-                .await
-                .map_err(CaptureStepError::from)
-        }
-    )?;
-    if working != roots.execution_root || supplied != roots.checkout_root || supplied != live {
-        return Err(CaptureStepError::CheckoutMismatch);
-    }
-    Ok((supplied, git_common_folder))
-}
-
 /// The top level holding `execution_root`, symlinks resolved. Fails if Git or resolution fails.
 pub(crate) async fn read_live_top_level(
     git: &GitRunner,
@@ -215,8 +188,8 @@ pub(crate) async fn read_live_top_level(
     resolve_symlinks(top_level).await
 }
 
-// `path` with every symlink resolved, on the blocking pool.
-async fn resolve_symlinks(path: PathBuf) -> Result<PathBuf, CaptureStepError> {
+/// Resolves all symlinks on the blocking pool or reports an unreadable checkout.
+pub(super) async fn resolve_symlinks(path: PathBuf) -> Result<PathBuf, CaptureStepError> {
     joined(tokio::task::spawn_blocking(move || real_path(&path)).await)
         .map_err(CaptureStepError::CheckoutUnresolved)
 }

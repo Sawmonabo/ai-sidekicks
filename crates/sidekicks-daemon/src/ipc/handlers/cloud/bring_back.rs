@@ -37,6 +37,7 @@ use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_workspace::git::apply::CheckedPatch;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::git::worktree::creation::{
     CreateWorktreeInput, NameCollision, WorktreeCreator, WorktreeNameRequest,
 };
@@ -164,7 +165,7 @@ impl CloudMethods {
         let transactional_prelude = sidekicks_session::checkpoints::after_images::capture_writes(
             &self.bring_back.git,
             folder.place.as_ref(),
-            patch.root().to_path_buf(),
+            CheckoutSource::unbound_git(patch.root()),
             writes,
         )
         .await;

@@ -101,6 +101,9 @@ pub enum CommandWindowSettleError {
     /// SQLite refused the read, or a stored column does not read as its type.
     #[error("the open command windows could not be read")]
     Read(#[from] rusqlite::Error),
+    /// An earlier close failed to persist even the uncovered result.
+    #[error("a stopped command's capture could not be closed")]
+    Unsettled,
     /// The write that closes them was not kept.
     #[error("the open command windows could not be closed")]
     Write(#[from] WriteError),
@@ -126,8 +129,9 @@ struct WindowRecorder {
     /// Each session's shadow places, opened at its first use and kept for the daemon run; touched
     /// only under the session's shadow lock.
     shadow_places: Mutex<HashMap<SessionId, Arc<Mutex<ShadowPlaces>>>>,
-    /// The windows open in this daemon run.
-    open_windows: Mutex<HashMap<CommandWindowId, OpenWindow>>,
+    /// Reserved before the opening write and released after the closing write.
+    /// A command has a window here only between these two transitions.
+    open_windows: Mutex<HashMap<CommandWindowId, Option<OpenWindow>>>,
     /// Wakes an undo waiting for the capture of a stopped command.
     closed: Notify,
     /// The sessions whose last capture could not even record its command uncovered.
@@ -136,6 +140,23 @@ struct WindowRecorder {
     tasks: TaskTracker,
     /// Ends every call's work where it stands, once a stop's wait is dropped before it ended.
     cut: CancellationToken,
+}
+
+// Keep waiters informed even when the worker stops in the middle of a transition.
+struct WindowTransition<'a> {
+    recorder: &'a WindowRecorder,
+    window_id: CommandWindowId,
+}
+
+impl Drop for WindowTransition<'_> {
+    fn drop(&mut self) {
+        let mut windows = lock(&self.recorder.open_windows);
+        if windows.get(&self.window_id).is_some_and(Option::is_none) {
+            windows.remove(&self.window_id);
+            drop(windows);
+            self.recorder.closed.notify_waiters();
+        }
+    }
 }
 
 /// One open window, as its close reads it.
@@ -167,7 +188,7 @@ enum WindowPlace {
         main_checkout: Option<operations::CheckoutPaths>,
         run_id: RunId,
         checkpoint_id: SnapshotId,
-        checkout: RunCheckout,
+        checkout: Box<RunCheckout>,
     },
     Refused(CommandWindowRefusal),
 }
@@ -230,6 +251,7 @@ impl CommandWindows {
         &self,
         point: &super::store::Checkpoint,
     ) -> Result<(), CommandWindowSettleError> {
+        let mut unowned = None;
         loop {
             let closed = self.recorder.closed.notified();
             let point = point.clone();
@@ -237,15 +259,29 @@ impl CommandWindows {
                 .recorder
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    Ok::<_, CommandWindowSettleError>(super::store::files::has_open_windows(
+                    Ok::<_, CommandWindowSettleError>(super::store::files::first_open_window(
                         reader, &point,
                     )?)
                 })
                 .await?;
-            if !pending {
+            let Some(id) = pending else {
                 return Ok(());
+            };
+            if lock(&self.recorder.open_windows).contains_key(&id) {
+                unowned = None;
+                tokio::select! {
+                    () = closed => {}
+                    () = self.recorder.cut.cancelled() => {
+                        return Err(CommandWindowSettleError::Unsettled);
+                    }
+                }
+            } else if unowned == Some(id) {
+                return Err(CommandWindowSettleError::Unsettled);
+            } else {
+                // A committed close may have released its reservation between
+                // the database read and this check. Confirm on a fresh read.
+                unowned = Some(id);
             }
-            closed.await;
         }
     }
 
@@ -294,6 +330,8 @@ impl CommandWindows {
         let cut_on_drop = self.recorder.cut.clone().drop_guard();
         self.recorder.tasks.close();
         self.recorder.tasks.wait().await;
+        lock(&self.recorder.open_windows).clear();
+        self.recorder.closed.notify_waiters();
         drop(cut_on_drop.disarm());
     }
 }
@@ -338,7 +376,7 @@ impl CommandCapture for CommandWindows {
     /// Made by each leg once it let the command go after the open: keeps whether it began covered.
     fn command_began(&self, window: &PortWindowId, is_covered: bool) -> BoxFuture<'_, ()> {
         if let Some(window_id) = store_window_id(window)
-            && let Some(open) = lock(&self.recorder.open_windows).get_mut(&window_id)
+            && let Some(Some(open)) = lock(&self.recorder.open_windows).get_mut(&window_id)
         {
             open.began = Some(is_covered);
         }
@@ -358,11 +396,7 @@ impl CommandCapture for CommandWindows {
                     "a command window closed past the stop; the next start settles it uncovered"
                 );
             } else {
-                let closing = Arc::clone(recorder);
-                recorder.spawn_until_cut(async move {
-                    Arc::clone(&closing).close(window_id, end).await;
-                    closing.closed.notify_waiters();
-                });
+                recorder.spawn_until_cut(Arc::clone(recorder).close(window_id, end));
             }
         }
         async {}.boxed()
@@ -387,14 +421,10 @@ impl CommandCapture for CommandWindows {
 
 impl WindowRecorder {
     fn capture_input(&self, session_id: SessionId, checkout: &RunCheckout) -> CheckoutCaptureInput {
-        CheckoutCaptureInput {
-            owner_folder: session_storage_folder(&self.data_folder, &session_id),
-            is_plain: checkout.is_plain,
-            execution_root: checkout.execution_root.clone(),
-            checkout_root: checkout.checkout_root.clone(),
-            lineage_id: checkout.lineage_id,
-            captured_at: Timestamp::now(),
-        }
+        checkout.capture(
+            session_storage_folder(&self.data_folder, &session_id),
+            Timestamp::now(),
+        )
     }
 
     // Opens a window for `start`: refused with no row where the session has no checkpoint or the
@@ -418,7 +448,7 @@ impl WindowRecorder {
                 checkpoint_id,
                 checkout,
                 run_id,
-            }) => (checkpoint_id, checkout, run_id, main_checkout),
+            }) => (checkpoint_id, *checkout, run_id, main_checkout),
             Ok(WindowPlace::Refused(refusal)) => {
                 return Err(CommandWindowOpenError::Refused(refusal));
             }
@@ -437,6 +467,11 @@ impl WindowRecorder {
             .capture_before(checkout.place.as_ref(), &input)
             .await
             .ok();
+        lock(&self.open_windows).insert(window_id, None);
+        let _opening = WindowTransition {
+            recorder: &self,
+            window_id,
+        };
         let written = match &captured {
             Some(capture) => {
                 self.write_covered_open(session_id, &opening, &checkout, capture, input.captured_at)
@@ -478,18 +513,18 @@ impl WindowRecorder {
             .await;
         lock(&self.open_windows).insert(
             window_id,
-            OpenWindow {
+            Some(OpenWindow {
                 observed,
                 writes: self
                     .file_writes
-                    .agent_command(run_id, checkout.checkout_root.clone()),
+                    .agent_command(run_id, checkout.source.checkout_root.clone()),
                 session_id,
                 checkpoint_id,
                 checkout,
                 before,
                 absent_before,
                 began: None,
-            },
+            }),
         );
         Ok(window_id)
     }
@@ -606,7 +641,7 @@ impl WindowRecorder {
                 &hold,
                 checkout.place.as_ref(),
                 ShadowUpdate {
-                    checkout: checkout_real_path.to_owned(),
+                    source: checkout.source.clone(),
                     listed,
                     current: self.current_shadows(session_id).await?,
                     taken_at: captured_at,
@@ -717,7 +752,7 @@ fn read_window_place(
                 main_checkout: operations::main_checkout(reader, session_id, &checkout),
                 run_id,
                 checkpoint_id: checkpoint.checkpoint_id,
-                checkout,
+                checkout: Box::new(checkout),
             },
             None => WindowPlace::Refused(CommandWindowRefusal::NoCheckout),
         },

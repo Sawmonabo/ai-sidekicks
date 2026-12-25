@@ -164,9 +164,10 @@ fn insert_running_run(rows: &Connection) {
          updated_at) VALUES ('branch-context', '{WORKSPACE_ID}', 'main', 'main', \
          '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
          INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, execution_mode, \
-         execution_root, checkout_root, git_common_dir, branch_context_id, created_at) VALUES \
+         execution_root, checkout_root, git_common_dir, branch_context_id, created_at, \
+         checkout_identity) VALUES \
          ('{RUN_ID}', '{SESSION_ID}', '{WORKSPACE_ID}', 'boundRoot', '/repos/app', '/repos/app', \
-         '/repos/app/.git', 'branch-context', '{PARENT_ROWS_AT}')"
+         '/repos/app/.git', 'branch-context', '{PARENT_ROWS_AT}', json_object())"
     ))
     .expect("the running run's rows are admitted");
 }

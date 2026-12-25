@@ -15,8 +15,9 @@ use sidekicks_platforms::{Spawner, real_path};
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 
-use super::after_images::{AfterImage, read_images};
+use super::after_images::{AfterImage, checked_images};
 use super::command_windows::inspection::{Inspection, Report};
 use super::command_windows::large::{ShadowUpdate, UpdatedShadows};
 use super::copies::{CopyStore, FileCopyOutcome};
@@ -52,7 +53,7 @@ enum Work {
         is_fork: bool,
     },
     Inspect,
-    AfterImages(PathBuf),
+    AfterImages,
     ReadVolume(VolumeFolder),
     ListClones(SessionId, KeptNames, SystemTime),
     RemoveClones(SessionId, KeptNames, Vec<OrphanCandidate>),
@@ -222,11 +223,11 @@ pub(super) async fn reclaim(
 pub(super) async fn after_images(
     git: &GitRunner,
     place: &WslPlace,
-    checkout: PathBuf,
+    source: CheckoutSource,
     paths: Vec<FilesystemPath>,
 ) -> io::Result<HashMap<FilesystemPath, AfterImage>> {
-    let mut stream = wsl::open(git.spawner(), place, &Request(Work::AfterImages(checkout))).await?;
-    stream.reply(&paths).await?;
+    let mut stream = wsl::open(git.spawner(), place, &Request(Work::AfterImages)).await?;
+    stream.reply(&(source, paths)).await?;
     stream.read_reply().await
 }
 
@@ -336,25 +337,34 @@ pub async fn serve(
                 tokio::task::spawn_blocking(move || remove_volume_folder(&folder)).await??;
             stream.reply(&removal).await
         }
-        Work::AfterImages(root) => {
-            absolute(&root)?;
-            let paths: Vec<FilesystemPath> = stream.read_reply().await?;
-            let images = tokio::task::spawn_blocking(move || read_images(&root, paths)).await?;
+        Work::AfterImages => {
+            let (source, paths) = stream.read_reply().await?;
+            let images = checked_images(git, source, paths).await?;
             stream.reply(&images).await
         }
         Work::Inspect => {
             let input: Inspection = stream.read_reply().await?;
-            let report = tokio::task::spawn_blocking(move || input.read()).await??;
+            let source = input.source.clone();
+            let report = source
+                .read_checked(git, async {
+                    tokio::task::spawn_blocking(move || input.read()).await?
+                })
+                .await?;
             stream.reply(&report).await
         }
         Work::Take(session) => {
             let (folders, update): (Vec<VolumeFolder>, ShadowUpdate) = stream.read_reply().await?;
-            let rows = tokio::task::spawn_blocking(move || {
-                let mut places =
-                    ShadowPlaces::open(&session_storage_folder(&data, &session), session, folders)?;
-                Ok::<_, io::Error>(update.take(&mut places))
-            })
-            .await??;
+            let source = update.source.clone();
+            let rows = source
+                .read_checked(git, async {
+                    tokio::task::spawn_blocking(move || {
+                        let folder = session_storage_folder(&data, &session);
+                        let mut places = ShadowPlaces::open(&folder, session, folders)?;
+                        Ok::<_, io::Error>(update.take(&mut places))
+                    })
+                    .await?
+                })
+                .await?;
             stream.reply(&rows).await
         }
         Work::Reclaim {

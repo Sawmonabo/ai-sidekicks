@@ -56,6 +56,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventLinkage,
 };
 use sidekicks_workspace::execution_root::SessionStartCapture;
+use sidekicks_workspace::git::turn_snapshot::source::SessionStart;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceError};
 use sidekicks_workspace::repo::mount::service::{RepoMountService, RepoMountServiceError};
 use sidekicks_workspace::service::{WorkspaceService, WorkspaceServiceError};
@@ -477,8 +478,7 @@ impl SessionConversion {
             .capture_session_start(
                 session_id,
                 repo_mount_id,
-                &folders.working_tree,
-                &folders.working_tree,
+                SessionStart::Conversion(folders.working_tree.clone()),
             )
             .await
             .map_err(SessionConversionError::Capture)?;

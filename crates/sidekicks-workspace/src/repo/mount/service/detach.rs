@@ -35,17 +35,18 @@ const RUNNING_RUN_STATEMENT: usize = 0;
 const ARCHIVABLE_DEPENDENTS_STATEMENT: usize = 1;
 const DETACH_MOUNT_STATEMENT: usize = 3;
 
-// True while a run, an agent's or a workflow's, is live anywhere in the project `@repo_mount_id`
-// serves: a run whose execution root is unreleased, in a workspace on any of the project's mounts.
-// A predicate over the `run_context` alias of `run_execution_contexts`.
+// A live agent or workflow can use the project through any of its mounts,
+// or own its exact checkout through a bound folder on another project.
 const RUN_IN_PROJECT_PREDICATE: &str = "run_context.released_at IS NULL
-   AND run_context.workspace_id IN (
+   AND (run_context.workspace_id IN (
      SELECT project_workspace.id
        FROM workspaces AS project_workspace
        JOIN repo_mounts AS project_mount ON project_mount.id = project_workspace.repo_mount_id
       WHERE project_mount.id = @repo_mount_id
          OR project_mount.project_id = (
-              SELECT project_id FROM repo_mounts WHERE id = @repo_mount_id))";
+              SELECT project_id FROM repo_mounts WHERE id = @repo_mount_id))
+     OR run_context.bound_worktree_id IN (
+       SELECT id FROM worktrees WHERE repo_mount_id = @repo_mount_id))";
 
 // Detach names the oldest session. A move names the newest run, including a sidekick that
 // started in the same tick as its waiting lead.
@@ -168,7 +169,8 @@ impl RepoMountService {
     /// running `following_statements` (the project writer's forgetting of the record) in the same
     /// write after the flip. Refuses `repoMount.managed` for a chat's managed mount,
     /// `repoMount.detachConflict` naming the running session while a run, an agent's or a
-    /// workflow's, is live anywhere in its project, and `repoMount.notFound`. A run that ends
+    /// workflow's, is live in its project or bound to one of its registered worktrees, and
+    /// `repoMount.notFound`. A run that ends
     /// between the running check and the read of its session is no conflict, so the detach is
     /// tried once more, and a second such race fails with the write's refusal. Fails with
     /// [`RepoMountServiceError::DetachNotificationIncomplete`] when it committed but an event

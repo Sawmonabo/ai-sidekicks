@@ -41,11 +41,11 @@ pub(super) fn main_checkout(
     session_id: SessionId,
     checkout: &RunCheckout,
 ) -> Option<CheckoutPaths> {
-    let common = checkout.git_common_dir.as_ref()?;
+    let common = checkout.source.common()?;
     let distribution = distribution_place(checkout.place.as_ref());
     match read_session_permission_level(reader, &session_id) {
         Ok(PermissionLevel::Sandboxed) => Some(CheckoutPaths {
-            root: host_path(distribution, &checkout.checkout_root),
+            root: host_path(distribution, &checkout.source.checkout_root),
             common: host_path(distribution, common),
         }),
         Ok(_) => None,

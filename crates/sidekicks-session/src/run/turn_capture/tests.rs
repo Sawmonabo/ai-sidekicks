@@ -28,6 +28,7 @@ use sidekicks_workspace::git::turn_snapshot::diagnostics::CaptureStep;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::prune::TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutIdentity;
 use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
 use sidekicks_workspace::repo::mount::reattach::moved_captures::ProjectMove;
 use sidekicks_workspace::test_rows::workspace_mount_id;
@@ -308,7 +309,17 @@ impl Fixture {
         let run_key = run_id.to_string();
         let execution_root = repository.join("pkg");
         let git_common_dir = repository.join(".git");
+        let identity = CheckoutIdentity::sample(
+            &git,
+            None,
+            &execution_root,
+            &repository,
+            Some(&git_common_dir),
+        )
+        .await
+        .expect("the checkout is observed");
         RunContextRow {
+            checkout_identity: &identity.text(),
             run_id: &run_key,
             execution_root: utf8(&execution_root),
             checkout_root: Some(utf8(&repository)),

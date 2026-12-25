@@ -304,11 +304,13 @@ async fn a_run_that_starts_after_the_checks_refuses_the_write_naming_its_agent()
              '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
              INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
              execution_mode, execution_root, checkout_root, git_common_dir, branch_context_id, \
-             created_at) VALUES ('{LEAD_RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', \
+             created_at, checkout_identity) VALUES \
+             ('{LEAD_RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', \
              '/repos/app', '/repos/app', '/repos/app/.git', 'branch-context', \
-             '{PARENT_ROWS_AT}'), ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', \
+             '{PARENT_ROWS_AT}', json_object()), \
+             ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', \
              '/repos/app', '/repos/app', '/repos/app/.git', 'branch-context', \
-             '{PARENT_ROWS_AT}')"
+             '{PARENT_ROWS_AT}', json_object())"
         ))
         .expect("the run starts");
     paused

@@ -22,6 +22,7 @@ use crate::git::turn_snapshot::command_capture::before_images::BeforeImage;
 use crate::git::turn_snapshot::command_capture::{CommandCaptureService, TreeChange};
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::service::test_support::{checkout_of, utf8};
+use crate::git::turn_snapshot::source::{CheckoutIdentity, CheckoutSource};
 use crate::git::worktree::schema::schema_parts;
 use crate::repo::mount::service::RepoMountService;
 use crate::repo::root_resolver::RepoRootResolver;
@@ -179,7 +180,16 @@ async fn plain_folder_capture_and_undo() {
         Arc::default(),
     );
     let mut input = checkout_of(&folder, &owner);
-    input.is_plain = mount.vcs_type == VcsType::None;
+    let identity = CheckoutIdentity::sample(packing.git(), None, &folder, &folder, None)
+        .await
+        .expect("the folder is observed");
+    input.source = CheckoutSource::admitted(
+        folder.clone(),
+        folder.clone(),
+        None,
+        None,
+        Box::new(identity),
+    );
     input.lineage_id = mount.repo_mount_id;
     let before = captures
         .capture_before(None, &input)

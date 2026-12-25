@@ -72,14 +72,10 @@ impl WorkflowRunSnapshotPoints {
             })
             .await?;
         Ok(checkout.map(|checkout| {
-            let input = CheckoutCaptureInput {
-                owner_folder: workflow_run_folder(&self.data_folder, &definition_id, &run_id),
-                is_plain: checkout.is_plain,
-                execution_root: checkout.execution_root,
-                checkout_root: checkout.checkout_root,
-                lineage_id: checkout.lineage_id,
-                captured_at: Timestamp::now(),
-            };
+            let input = checkout.capture(
+                workflow_run_folder(&self.data_folder, &definition_id, &run_id),
+                Timestamp::now(),
+            );
             (checkout.place, input)
         }))
     }
@@ -181,14 +177,10 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                 });
                 return Ok(finish);
             };
-            let mut input = CheckoutCaptureInput {
-                owner_folder: session_storage_folder(&self.data_folder, &session_id),
-                is_plain: checkout.is_plain,
-                execution_root: checkout.execution_root,
-                checkout_root: checkout.checkout_root,
-                lineage_id: checkout.lineage_id,
-                captured_at: Timestamp::now(),
-            };
+            let mut input = checkout.capture(
+                session_storage_folder(&self.data_folder, &session_id),
+                Timestamp::now(),
+            );
             let place = checkout.place;
             let before = self
                 .captures

@@ -77,6 +77,8 @@ pub struct RunContextRow<'a> {
     pub checkout_root: Option<&'a str>,
     /// The repository's common git folder.
     pub git_common_dir: Option<&'a str>,
+    /// Observation for an actual checkout. Rows naming synthetic paths lack readable evidence.
+    pub checkout_identity: &'a str,
     /// The worktree the run executes in.
     pub worktree_id: Option<&'a str>,
     /// When the run let its context go.
@@ -92,6 +94,7 @@ impl RunContextRow<'_> {
         execution_root: "/repos/app",
         checkout_root: Some("/repos/app"),
         git_common_dir: Some("/repos/app/.git"),
+        checkout_identity: "{}",
         worktree_id: None,
         released_at: None,
     };
@@ -102,9 +105,10 @@ impl RunContextRow<'_> {
             .execute(
                 "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
                  execution_mode, execution_root, checkout_root, git_common_dir, worktree_id, \
-                 branch_context_id, created_at, released_at) VALUES (:run_id, :session_id, \
+                 checkout_identity, branch_context_id, created_at, released_at) \
+                 VALUES (:run_id, :session_id, \
                  'workspace', :execution_mode, :execution_root, :checkout_root, :git_common_dir, \
-                 :worktree_id, 'branch-context', :created_at, :released_at)",
+                 :worktree_id, :identity, 'branch-context', :created_at, :released_at)",
                 named_params! {
                     ":run_id": self.run_id,
                     ":session_id": self.session_id,
@@ -112,6 +116,7 @@ impl RunContextRow<'_> {
                     ":execution_root": self.execution_root,
                     ":checkout_root": self.checkout_root,
                     ":git_common_dir": self.git_common_dir,
+                    ":identity": self.checkout_identity,
                     ":worktree_id": self.worktree_id,
                     ":created_at": PARENT_ROWS_AT,
                     ":released_at": self.released_at,
@@ -160,7 +165,8 @@ pub(crate) fn store_run_inside(
         .execute(
             "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
              execution_mode, execution_root, checkout_root, git_common_dir, \
-             branch_context_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             checkout_identity, branch_context_id, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, json_object(), ?8, ?9)",
             params![
                 run_id,
                 mint_uuid_v7().to_string(),

@@ -503,8 +503,9 @@ pub(crate) fn insert_live_execution_context(
         .execute(
             "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
              execution_mode, execution_root, checkout_root, git_common_dir, \
-             branch_context_id, created_at) VALUES (?1, ?2, 'workspace', 'boundRoot', \
-             '/repos/app', '/repos/app', '/repos/app/.git', 'branch', ?3)",
+             branch_context_id, created_at, checkout_identity) \
+             VALUES (?1, ?2, 'workspace', 'boundRoot', '/repos/app', '/repos/app', \
+             '/repos/app/.git', 'branch', ?3, json_object())",
             params![run_id, session_id, CREATED_AT],
         )
         .expect("the test stores the run's execution context");

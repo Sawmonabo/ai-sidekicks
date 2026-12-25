@@ -20,6 +20,7 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureServ
 use sidekicks_workspace::git::turn_snapshot::repack::{
     CaptureFolderSweep, CapturePacking, PackingError,
 };
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
 use sidekicks_workspace::test_rows::workspace_mount_id;
 use tokio::runtime::Handle;
@@ -153,9 +154,7 @@ impl LiveGitFolders for SweepDuringCopy {
             runtime.block_on(async {
                 let input = CheckoutCaptureInput {
                     owner_folder: self.owner.clone(),
-                    is_plain: false,
-                    execution_root: self.repository.clone(),
-                    checkout_root: self.repository.clone(),
+                    source: CheckoutSource::unbound_git(&self.repository),
                     lineage_id: workspace_mount_id(),
                     captured_at: jiff::Timestamp::now(),
                 };
@@ -223,9 +222,7 @@ async fn a_capture_folders_copy_holds_its_lock_and_every_object_its_copied_refs_
     ));
     let input = CheckoutCaptureInput {
         owner_folder: owner.clone(),
-        is_plain: false,
-        execution_root: repository.clone(),
-        checkout_root: repository.clone(),
+        source: CheckoutSource::unbound_git(&repository),
         lineage_id: workspace_mount_id(),
         captured_at: jiff::Timestamp::now(),
     };

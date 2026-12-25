@@ -49,7 +49,6 @@ use sidekicks_store::events::session::followers::{
     CommittedEvent, FollowerAttachment, SessionEventFollowers,
 };
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
-use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::diagnostics::CaptureStep;
 use sidekicks_workspace::git::turn_snapshot::refs::RunSnapshotPoint;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
@@ -476,7 +475,7 @@ impl TurnCapture {
             let writes = crate::checkpoints::after_images::capture_writes(
                 self.snapshots.packing().git(),
                 checkout.checkout.place.as_ref(),
-                checkout.checkout.execution_root.clone(),
+                checkout.checkout.source.clone(),
                 checkout.edits,
             )
             .await;
@@ -485,14 +484,10 @@ impl TurnCapture {
             }
         }
         let input = TurnSnapshotCaptureInput {
-            checkout: CheckoutCaptureInput {
-                owner_folder: session_storage_folder(&self.data_folder, &ending.session_id),
-                is_plain: checkout.checkout.is_plain,
-                execution_root: checkout.checkout.execution_root,
-                checkout_root: checkout.checkout.checkout_root,
-                lineage_id: checkout.checkout.lineage_id,
-                captured_at: ending.ended_at,
-            },
+            checkout: checkout.checkout.capture(
+                session_storage_folder(&self.data_folder, &ending.session_id),
+                ending.ended_at,
+            ),
             point: turn_point(ending, checkout.turn),
         };
         let WrittenTurnSnapshot { outcome, pack } = self

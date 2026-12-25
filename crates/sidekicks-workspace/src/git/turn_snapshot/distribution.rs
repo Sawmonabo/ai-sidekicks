@@ -30,7 +30,7 @@ use crate::wsl::{Request, Work, distribution_place, require_absolute};
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Capture {
     /// Capture when a session first sees this lineage.
-    Start(Option<PathBuf>),
+    Start,
     /// Commit the files at the end of a turn.
     Write(RunSnapshotPoint),
     /// Capture and pack the current tree without making a ref.
@@ -88,6 +88,12 @@ fn mounted(data: &Path, owner: &Path) -> io::Result<PathBuf> {
 /// Work sent to the private snapshot service.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
+    /// Admission evidence collected on the checkout's own filesystem.
+    Identify {
+        execution: PathBuf,
+        checkout: PathBuf,
+        common: Option<PathBuf>,
+    },
     /// One capture of the supplied checkout.
     Capture(Box<CheckoutCaptureInput>, Capture),
     /// A pack runs after the caller has recorded the snapshot.
@@ -135,7 +141,7 @@ impl CommandCaptureService {
         let mut checkout = input.clone();
         checkout.owner_folder = wsl::data_relative(self.git.spawner(), &checkout.owner_folder)?;
         let place = Place::Wsl(distribution.clone());
-        let key = folder_key(&self.git, Some(&place), &checkout.checkout_root).await?;
+        let key = folder_key(&self.git, Some(&place), &checkout.source.checkout_root).await?;
         let _hold = self.checkout_lock.acquire(key).await;
         request(
             &self.git,
@@ -218,16 +224,36 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
     });
     let data = &wsl::guest_folders(git.spawner())?.mounted_data;
     match task {
+        Task::Identify {
+            execution,
+            checkout,
+            common,
+        } => {
+            require_absolute(&execution)?;
+            require_absolute(&checkout)?;
+            if let Some(common) = &common {
+                require_absolute(common)?;
+            }
+            let identity = super::source::CheckoutIdentity::sample_here(
+                git,
+                &execution,
+                &checkout,
+                common.as_deref(),
+            )
+            .await?;
+            stream.reply(&identity).await
+        }
         Task::Capture(input, operation) => {
             let mut checkout = *input;
             checkout.owner_folder = mounted(data, &checkout.owner_folder)?;
-            require_absolute(&checkout.execution_root)?;
-            require_absolute(&checkout.checkout_root)?;
+            require_absolute(&checkout.source.execution_root)?;
+            require_absolute(&checkout.source.checkout_root)?;
+            if let Some(common) = checkout.source.common() {
+                require_absolute(common)?;
+            }
             match operation {
-                Capture::Start(common) => {
-                    recorder
-                        .capture_session_start(None, &checkout, common.as_deref())
-                        .await?;
+                Capture::Start => {
+                    recorder.capture_session_start(None, &checkout).await?;
                     stream.reply(&()).await
                 }
                 Capture::Write(point) => {

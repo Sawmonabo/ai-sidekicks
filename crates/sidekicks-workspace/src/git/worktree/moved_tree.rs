@@ -499,7 +499,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         let Some((next, issued)) = self.repair_move(moved, owner).await else {
             return false;
         };
-        let live = match runs::checked_moves(&self.git, &self.reads, moved, &owner.common).await {
+        let live = match runs::checked_moves(&self.git, &self.reads, moved, owner, &next).await {
             Ok(live) => live,
             Err(error) => {
                 tracing::warn!(

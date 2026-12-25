@@ -156,6 +156,8 @@ impl Publication<'_> {
         owner: &TreeRegistration,
         pending: Option<&PendingRebuild>,
     ) -> io::Result<()> {
+        let previous = self.registration.text();
+        let next = owner.text();
         let statement = WriteStatement {
             sql: format!(
                 "UPDATE worktrees
@@ -187,8 +189,8 @@ impl Publication<'_> {
                 ),
                 text_binding("@folder", &self.folder.to_string_lossy()),
                 text_binding("@repo_mount_id", self.mount.text().as_str()),
-                text_binding("@owner", &self.registration.text()),
-                text_binding("@after", &owner.text()),
+                text_binding("@owner", &previous),
+                text_binding("@after", &next),
                 nullable_text_binding(
                     "@next_pending",
                     pending.map(PendingRebuild::text).as_deref(),
@@ -204,8 +206,28 @@ impl Publication<'_> {
             ]),
             expected_row_count: Some(1),
         };
+        let mut statements = vec![statement];
+        if stage.is_none() && self.checkout_move.is_some() && previous != next {
+            // Returning after an interrupted move can renew just the .git
+            // pointer. Only live runs holding the exact prior proof follow.
+            statements.push(WriteStatement {
+                sql: "UPDATE run_execution_contexts
+                         SET checkout_identity =
+                             json_set(checkout_identity, '$.root.linked', json(@after))
+                       WHERE coalesce(worktree_id, bound_worktree_id) = @id
+                         AND released_at IS NULL
+                         AND json_extract(checkout_identity, '$.root.linked') = @before"
+                    .into(),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@id", self.id.text().as_str()),
+                    text_binding("@before", &previous),
+                    text_binding("@after", &next),
+                ]),
+                expected_row_count: None,
+            });
+        }
         self.writer
-            .write(vec![statement])
+            .write(statements)
             .await
             .map_err(io::Error::other)?;
         *self.prior = stage;

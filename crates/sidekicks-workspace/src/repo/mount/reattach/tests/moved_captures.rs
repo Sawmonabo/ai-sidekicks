@@ -19,6 +19,7 @@ use crate::git::turn_snapshot::capture_folder::carry::CaptureMove;
 use crate::git::turn_snapshot::capture_folder::{
     CAPTURES_SEGMENT, CaptureFolder, capture_folder_name, git_folder_argument, plain_capture_folder,
 };
+use crate::git::turn_snapshot::source::CheckoutIdentity;
 use crate::repo::mount::reattach::moved_captures::UncarriedCaptures;
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
@@ -299,6 +300,10 @@ async fn capture_before_a_move(fixture: &ReattachFixture) -> CapturedBeforeMove 
     let head = git_in(git, &repository, &["rev-parse", "HEAD"]).await;
     let root_commit = git_in(git, &repository, &["rev-list", "--max-parents=0", "HEAD"]).await;
     let old_common = repository.join(".git");
+    let identity = CheckoutIdentity::sample(git, None, &repository, &repository, Some(&old_common))
+        .await
+        .expect("the checkout is observed")
+        .text();
     fixture
         .roots
         .rows
@@ -310,9 +315,10 @@ async fn capture_before_a_move(fixture: &ReattachFixture) -> CapturedBeforeMove 
              '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
              INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
              execution_mode, execution_root, checkout_root, git_common_dir, branch_context_id, \
-             created_at, released_at) VALUES ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', \
-             'boundRoot', '{root}', '{root}', '{common}', 'branch-context', '{PARENT_ROWS_AT}', \
-             '{PARENT_ROWS_AT}')",
+             created_at, released_at, checkout_identity) \
+             VALUES ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', '{root}', \
+             '{root}', '{common}', 'branch-context', '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}', \
+             '{identity}')",
             root = repository.to_string_lossy(),
             common = old_common.to_string_lossy(),
         ))
@@ -364,6 +370,9 @@ async fn capture_in_another_project(
     let name = repository.file_name().expect("the repository has a name");
     make_test_repository(git, parent, &name.to_string_lossy()).await;
     let common = repository.join(".git");
+    let identity = CheckoutIdentity::sample(git, None, repository, repository, Some(&common))
+        .await
+        .expect("the other checkout is observed");
     for row in project_and_mount_rows(ANOTHER_MOUNT_ID, None) {
         fixture
             .roots
@@ -400,15 +409,16 @@ async fn capture_in_another_project(
         .execute(
             "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
              execution_mode, execution_root, checkout_root, git_common_dir, \
-             branch_context_id, created_at, released_at) \
+             branch_context_id, created_at, released_at, checkout_identity) \
              SELECT ?1, session_id, ?2, execution_mode, ?3, ?3, ?4, branch_context_id, \
-             created_at, released_at FROM run_execution_contexts WHERE run_id = ?5",
+             created_at, released_at, ?6 FROM run_execution_contexts WHERE run_id = ?5",
             params![
                 ANOTHER_RUN_ID,
                 ANOTHER_WORKSPACE_ID,
                 repository.to_string_lossy(),
                 common.to_string_lossy(),
                 RUN_ID,
+                identity.text(),
             ],
         )
         .expect("a run of the session there names the old folder");

@@ -157,19 +157,25 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) uncovered: Vec<SessionRestoreUncoveredWork>,
 }
 
-/// Whether any capture an undo needs has yet to commit its close.
-pub(in crate::checkpoints) fn has_open_windows(
+/// The oldest capture this undo still needs to see closed, if any.
+pub(in crate::checkpoints) fn first_open_window(
     reader: &Connection,
     point: &Checkpoint,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<super::CommandWindowId>> {
     let later = point.later_runs(reader)?;
     let bindings = ReachedBindings::new(point.session_id, point, &later);
     let mut statement = reader.prepare_cached(concat!(
-        "SELECT EXISTS (SELECT 1 FROM checkpoint_commands AS commands
+        "SELECT commands.window_id FROM checkpoint_commands AS commands
          JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
-         WHERE commands.ended_at IS NULL AND ",reached_checkpoints!(),")"
+         WHERE commands.ended_at IS NULL AND ",
+        reached_checkpoints!(),
+        " ORDER BY commands.rowid LIMIT 1"
     ))?;
-    statement.query_row(bindings.params().as_slice(), |row| row.get(0))
+    statement
+        .query_row(bindings.params().as_slice(), |row| {
+            text_column(row, 0, |text| super::CommandWindowId::parse(&text))
+        })
+        .optional()
 }
 
 /// Reads the same reach as the conversation, with coverage details only for a preview.
