@@ -39,6 +39,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::outbound::{OutboundCalls, OutboundResult};
 use super::page_host::is_page_host_claim;
@@ -158,26 +159,24 @@ pub(crate) async fn serve_connection<S>(
 {
     let (read_half, write_half) = tokio::io::split(stream);
     let close = Arc::new(ConnectionClose::new(transport, Arc::clone(&services.hooks)));
-    let mut writing = tokio::spawn(write_pieces(
+    let mut writing = AbortOnDropHandle::new(tokio::spawn(write_pieces(
         Arc::clone(&outbox),
         FramedWrite::new(write_half, FrameCodec),
         Arc::clone(&close),
-    ));
-    let calls = CancellationToken::new();
-    let outbound = Arc::new(OutboundCalls::new(Arc::clone(&outbox)));
+    )));
     let reader = ConnectionReader {
         transport,
         caller_process,
         is_signed_build,
-        services: Arc::clone(&services),
-        outbox: Arc::clone(&outbox),
-        close: Arc::clone(&close),
-        calls: calls.clone(),
+        services,
+        outbound: Arc::new(OutboundCalls::new(Arc::clone(&outbox))),
+        outbox,
+        close,
+        calls: CancellationToken::new(),
         call_slots: Arc::new(Semaphore::new(MAX_CALLS_IN_FLIGHT)),
         slotless_replies: Arc::new(Semaphore::new(SLOTLESS_REPLIES_MAX)),
         slotless_running: Arc::new(Semaphore::new(MAX_CALLS_IN_FLIGHT)),
         cancel_table: Arc::new(CancelTable::default()),
-        outbound: Arc::clone(&outbound),
         incoming: IncomingLanes::default(),
         next_call: 0,
     };
@@ -185,16 +184,6 @@ pub(crate) async fn serve_connection<S>(
         .read(FramedRead::new(read_half, FrameCodec), &stop)
         .await;
 
-    // Before its calls and subscriptions end, so what the connection bound is released as its end
-    // rather than as each subscription's.
-    close.disconnect();
-    services.page_host.release(transport);
-    outbound.fail_all();
-    calls.cancel();
-    services.subscriptions.cleanup_transport(transport);
-    services.negotiator.cleanup_transport(transport);
-    services.presence.cleanup_transport(transport);
-    outbox.close();
     match tokio::time::timeout(CONNECTION_CLOSE_WAIT, &mut writing).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::error!(
@@ -202,6 +191,22 @@ pub(crate) async fn serve_connection<S>(
             "A connection's writer ended without finishing"
         ),
         Err(_elapsed) => writing.abort(),
+    }
+}
+
+impl Drop for ConnectionReader {
+    fn drop(&mut self) {
+        // A canceled task can end while the reader is awaiting a frame.
+        self.close.disconnect();
+        self.services.page_host.release(self.transport);
+        self.outbound.fail_all();
+        self.calls.cancel();
+        self.services
+            .subscriptions
+            .cleanup_transport(self.transport);
+        self.services.negotiator.cleanup_transport(self.transport);
+        self.services.presence.cleanup_transport(self.transport);
+        self.outbox.close();
     }
 }
 
@@ -562,21 +567,19 @@ impl ConnectionReader {
             self.reply(refused(refusal), id, reserve.place.take());
             return;
         };
-        // The role is taken before the handler runs, so a second connection never reaches it; a
-        // signed build gives it only to the desktop's client its signature admitted. The role goes
-        // back once every claim of the connection has failed.
+        // Reserve the role before dispatch. Release it if every claim on this connection fails.
         let claims_page_host = is_page_host_claim(&request.method);
         if claims_page_host {
-            let is_page_host_caller = !self.is_signed_build
-                || self
-                    .services
-                    .negotiator
-                    .is_admitted_by_signature(self.transport);
-            if let Err(refusal) =
-                self.services
-                    .page_host
-                    .claim(self.transport, &self.outbound, is_page_host_caller)
-            {
+            let claim = self
+                .services
+                .negotiator
+                .check_page_host(self.transport, self.is_signed_build)
+                .and_then(|()| {
+                    self.services
+                        .page_host
+                        .claim(self.transport, &self.outbound)
+                });
+            if let Err(refusal) = claim {
                 let place = permit.or_else(|| reserve.place.take());
                 self.reply(refused(refusal), id, place);
                 return;

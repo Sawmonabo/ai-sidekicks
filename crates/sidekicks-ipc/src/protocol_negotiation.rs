@@ -234,6 +234,24 @@ impl FirstHandshake {
     }
 }
 
+// The handshake gate is also checked before a method can take a connection role.
+fn require_admission(
+    connection: Option<&ConnectionNegotiation>,
+) -> Result<(&LatchedHandshake, &Admission), DomainError> {
+    match connection {
+        Some(ConnectionNegotiation::Latched(handshake, admission)) => Ok((handshake, admission)),
+        Some(ConnectionNegotiation::Refused(refusal)) => Err(refusal.error()),
+        None | Some(ConnectionNegotiation::ReadingCaller(..)) => Err(DomainError::new(
+            HANDSHAKE_REQUIRED_MESSAGE,
+            RefusalCode::ConnectionHandshakeRequired,
+        )),
+    }
+}
+
+fn hook_only() -> DomainError {
+    DomainError::new(PROVIDER_HOOK_ONLY_MESSAGE, RefusalCode::AuthCallerRefused)
+}
+
 impl ConnectionRefusal {
     fn error(self) -> DomainError {
         match self {
@@ -305,10 +323,21 @@ impl ProtocolNegotiator {
         }
     }
 
-    /// Whether `transport`'s handshake latched admitted by its caller's signature, as the
-    /// desktop's signed client; `false` before its handshake latches.
-    pub fn is_admitted_by_signature(&self, transport: TransportId) -> bool {
-        matches!(self.latched(transport), Some((_, Admission::Signature)))
+    /// Page ownership requires a compatible handshake. Only an unsigned build
+    /// accepts token admission. Fails with the connection's refusal, or a refusal
+    /// to hold this role when the connection can only make ordinary reads.
+    pub fn check_page_host(&self, transport: TransportId, signed: bool) -> Result<(), DomainError> {
+        let connections = self.connections();
+        let (handshake, admission) = require_admission(connections.get(&transport))?;
+        match (handshake, admission) {
+            (_, Admission::ProviderHook(_)) => Err(hook_only()),
+            (LatchedHandshake::Compatible { .. }, Admission::Signature) => Ok(()),
+            (LatchedHandshake::Compatible { .. }, Admission::Token) if !signed => Ok(()),
+            _ => Err(DomainError::new(
+                "This connection cannot host pages",
+                RefusalCode::AuthCallerRefused,
+            )),
+        }
     }
 
     /// Drops the closed connection's state, so a caller read that ends after the close latches
@@ -326,39 +355,36 @@ impl ProtocolNegotiator {
         context: &mut HandlerContext,
         registry: &MethodRegistry,
     ) -> Option<DomainError> {
-        match self.connections().get(&context.transport_id) {
-            Some(ConnectionNegotiation::Refused(refusal)) => Some(refusal.error()),
-            None | Some(ConnectionNegotiation::ReadingCaller(..)) => {
-                (method != CONNECTION_INITIALIZE_METHOD).then(|| {
-                    DomainError::new(
-                        HANDSHAKE_REQUIRED_MESSAGE,
-                        RefusalCode::ConnectionHandshakeRequired,
-                    )
-                })
+        let connections = self.connections();
+        let connection = connections.get(&context.transport_id);
+        if method == CONNECTION_INITIALIZE_METHOD
+            && matches!(
+                connection,
+                None | Some(ConnectionNegotiation::ReadingCaller(..))
+            )
+        {
+            return None;
+        }
+        let (handshake, admission) = match require_admission(connection) {
+            Ok(admitted) => admitted,
+            Err(refusal) => return Some(refusal),
+        };
+        if let Admission::ProviderHook(provider) = admission {
+            if method == ProviderHookCall::DESCRIPTOR.method {
+                context.hook_provider = Some(*provider);
+                return None;
             }
-            Some(ConnectionNegotiation::Latched(_, Admission::ProviderHook(provider)))
-                if method == ProviderHookCall::DESCRIPTOR.method =>
-            {
-                context.hook_provider = Some(provider);
-                None
+            if method != DaemonPing::DESCRIPTOR.method {
+                return Some(hook_only());
             }
-            Some(ConnectionNegotiation::Latched(_, Admission::ProviderHook(_)))
-                if method != DaemonPing::DESCRIPTOR.method =>
-            {
-                Some(DomainError::new(
-                    PROVIDER_HOOK_ONLY_MESSAGE,
-                    RefusalCode::AuthCallerRefused,
-                ))
-            }
-            // An unregistered method passes, so the registry answers that it is not served.
-            Some(ConnectionNegotiation::Latched(
-                LatchedHandshake::Incompatible { reason, .. },
-                _,
-            )) => registry
+        }
+        // An unregistered method passes, so the registry answers that it is not served.
+        match handshake {
+            LatchedHandshake::Incompatible { reason, .. } => registry
                 .descriptor(method)
                 .is_some_and(|descriptor| descriptor.is_mutating)
                 .then(|| version_mismatch(*reason)),
-            Some(ConnectionNegotiation::Latched(LatchedHandshake::Compatible { .. }, _)) => None,
+            LatchedHandshake::Compatible { .. } => None,
         }
     }
 
@@ -399,10 +425,7 @@ impl ProtocolNegotiator {
         request: &ConnectionInitializeRequest,
         context: &HandlerContext,
     ) -> Result<HandshakeTurn, HandlerError> {
-        let turn = match self.latched(context.transport_id) {
-            Some((handshake, admission)) => HandshakeTurn::Repeat(handshake, admission),
-            None => self.latch_handshake(request, context).await?,
-        };
+        let turn = self.latch_handshake(request, context).await?;
         if let HandshakeTurn::Repeat(_, admission) = turn {
             let is_tokenless_signature =
                 request.session_token.is_none() && admission == Admission::Signature;
@@ -425,11 +448,6 @@ impl ProtocolNegotiator {
         context: &HandlerContext,
     ) -> Result<HandshakeTurn, HandlerError> {
         let transport = context.transport_id;
-        let Some(caller_process) = context.caller_process.clone() else {
-            return Err(self
-                .refuse(transport, ConnectionRefusal::CallerRefused)
-                .into());
-        };
         let (caller_read, first, is_first) = {
             let mut connections = self.connections();
             match connections.get(&transport) {
@@ -443,6 +461,14 @@ impl ProtocolNegotiator {
                     (caller_read.clone(), first.clone(), false)
                 }
                 None => {
+                    if context.cancellation.is_cancelled() {
+                        return Err(HandlerError::Canceled);
+                    }
+                    let Some(caller_process) = context.caller_process.clone() else {
+                        let refusal = ConnectionRefusal::CallerRefused;
+                        connections.insert(transport, ConnectionNegotiation::Refused(refusal));
+                        return Err(refusal.error().into());
+                    };
                     let first = FirstHandshake {
                         handshake: negotiate(request),
                         has_session_token: self.is_session_token(request.session_token.as_ref()),
@@ -501,23 +527,6 @@ impl ProtocolNegotiator {
                     }
                 }
             }
-        }
-    }
-
-    /// Latches `transport` refused and answers the refusal.
-    fn refuse(&self, transport: TransportId, refusal: ConnectionRefusal) -> DomainError {
-        self.connections()
-            .insert(transport, ConnectionNegotiation::Refused(refusal));
-        refusal.error()
-    }
-
-    fn latched(&self, transport: TransportId) -> Option<(LatchedHandshake, Admission)> {
-        match self.connections().get(&transport) {
-            Some(ConnectionNegotiation::Latched(handshake, admission)) => {
-                Some((handshake.clone(), *admission))
-            }
-            Some(ConnectionNegotiation::ReadingCaller(..) | ConnectionNegotiation::Refused(_))
-            | None => None,
         }
     }
 

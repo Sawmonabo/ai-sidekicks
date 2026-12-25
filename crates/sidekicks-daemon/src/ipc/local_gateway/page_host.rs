@@ -21,8 +21,8 @@ use super::outbound::{OutboundCallError, OutboundCalls};
 
 /// Which connection holds the page-host role, if any, and the calls the daemon sends it.
 ///
-/// On a signed build only a connection admitted by the desktop client's signature takes it; on an
-/// unsigned build any process of the same user that can dial the socket can ask for it first.
+/// A signed build admits the desktop by signature. An unsigned build also accepts a
+/// negotiated session token. A provider hook cannot take this role.
 #[derive(Default)]
 pub(crate) struct PageHostRole {
     holder: Mutex<Option<PageHostHolder>>,
@@ -46,22 +46,14 @@ impl Drop for PageHostHolder {
 }
 
 impl PageHostRole {
-    /// Gives the role to `transport` unless another connection holds it; the holder asking again
-    /// keeps it. Each claim is settled with [`Self::settle_claim`] once its call answers. Fails
-    /// with `auth.callerRefused` when `is_page_host_caller` is false, and with
-    /// `preview.pageHost.alreadyHeld` while another connection holds it.
+    /// Gives the role to an admitted `transport`. The holder asking again keeps it.
+    /// Each claim is settled with [`Self::settle_claim`] once its call answers.
+    /// Fails with `preview.pageHost.alreadyHeld` while another connection holds it.
     pub(crate) fn claim(
         &self,
         transport: TransportId,
         calls: &Arc<OutboundCalls>,
-        is_page_host_caller: bool,
     ) -> Result<(), DomainError> {
-        if !is_page_host_caller {
-            return Err(DomainError::new(
-                "Only the desktop's signed client holds the page host",
-                RefusalCode::AuthCallerRefused,
-            ));
-        }
         let mut holder = lock(&self.holder);
         match holder.as_mut() {
             Some(held) if held.transport != transport => Err(DomainError::new(

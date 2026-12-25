@@ -8,7 +8,8 @@ use sidekicks_browser::page_link::{PageLink as _, PageLinkError};
 use sidekicks_client::transport::json_rpc::{HandshakeAnswer, JsonRpcClient, RawRequest};
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::jsonrpc::negotiation::{
-    CURRENT_PROTOCOL_VERSION, ConnectionInitializeRequest, NegotiationText, ProtocolVersion,
+    CONNECTION_INITIALIZE_METHOD, CURRENT_PROTOCOL_VERSION, ConnectionInitializeRequest,
+    NegotiationText, ProtocolVersion,
 };
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::preview::page_host::{
@@ -34,16 +35,7 @@ async fn a_stand_in_main_on_the_client_answers_a_daemon_request_and_the_daemon_r
             Ok(received())
         },
     );
-    let initialize = ConnectionInitializeRequest {
-        protocol_version: ProtocolVersion::new(CURRENT_PROTOCOL_VERSION.to_owned())
-            .expect("this build's version is a date"),
-        supported_protocols: None,
-        client_id: None,
-        session_token: Some(
-            NegotiationText::new(SESSION_TOKEN.to_owned()).expect("the test's token is a token"),
-        ),
-        capabilities: None,
-    };
+    let initialize = initialize_request();
     let (answer, _link) = within(main.open_link(client_side, &initialize))
         .await
         .expect("the handshake is answered");
@@ -75,6 +67,7 @@ async fn a_stand_in_main_on_the_client_answers_a_daemon_request_and_the_daemon_r
 async fn a_close_fails_every_daemon_call_still_waiting_with_one_error() {
     let harness = harness();
     let mut connection = harness.connect(1 << 20);
+    initialize(&mut connection).await;
     take_page_host(&mut connection).await;
     let waiting: Vec<_> = (0..3)
         .map(|_| {
@@ -109,6 +102,7 @@ async fn a_close_fails_every_daemon_call_still_waiting_with_one_error() {
 async fn a_reply_naming_no_daemon_call_is_refused_under_its_id() {
     let harness = harness();
     let mut connection = harness.connect(1 << 20);
+    initialize(&mut connection).await;
     take_page_host(&mut connection).await;
 
     connection
@@ -124,6 +118,7 @@ async fn a_reply_naming_no_daemon_call_is_refused_under_its_id() {
 async fn a_second_page_host_is_refused_while_the_first_holds_the_role_and_taken_once_it_closes() {
     let harness = harness();
     let mut first = harness.connect(1 << 20);
+    initialize(&mut first).await;
     take_page_host(&mut first).await;
     let lifetime = harness
         .services
@@ -132,6 +127,7 @@ async fn a_second_page_host_is_refused_while_the_first_holds_the_role_and_taken_
         .expect("the first connection holds the page host");
     assert!(!lifetime.is_cancelled());
     let mut second = harness.connect(1 << 20);
+    initialize(&mut second).await;
 
     second
         .client
@@ -184,6 +180,32 @@ async fn a_burst_of_debugger_reports_takes_no_call_slot() {
             assert!(answer.get("error").is_none(), "{answer}");
         }
     }
+}
+
+fn initialize_request() -> ConnectionInitializeRequest {
+    ConnectionInitializeRequest {
+        protocol_version: ProtocolVersion::new(CURRENT_PROTOCOL_VERSION.to_owned())
+            .expect("this build's version is a date"),
+        supported_protocols: None,
+        client_id: None,
+        session_token: Some(
+            NegotiationText::new(SESSION_TOKEN.to_owned()).expect("the test's token is a token"),
+        ),
+        capabilities: None,
+    }
+}
+
+async fn initialize(connection: &mut Connection) {
+    connection
+        .client
+        .send(&call(
+            2,
+            CONNECTION_INITIALIZE_METHOD,
+            &json!(initialize_request()),
+        ))
+        .await;
+    let answer = connection.client.answer().await;
+    assert_eq!(answer["result"]["compatible"], json!(true), "{answer}");
 }
 
 /// Makes `connection` the page host with a page-target report, which is answered.
