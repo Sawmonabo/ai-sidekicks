@@ -28,6 +28,7 @@ import { useInterruptKeybinding } from "../../run/controls/hooks/useInterruptKey
 import { useRunControlDispatch } from "../../run/controls/hooks/useRunControlDispatch.js";
 import { useRunControlFeedback } from "../../run/controls/hooks/useRunControlFeedback.js";
 import { settleRunControl } from "../../run/controls/contributions/commands.js";
+import { checkPauseOutcome } from "../../run/controls/services/dispatch.js";
 import { SteerBox } from "./SteerBox.js";
 
 /** The child's working line. A helper is addressed through its parent, a separate run directly. */
@@ -62,7 +63,6 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     async (act: PaletteRunControl, deliverFirst?: string): Promise<void> => {
       const runId = child.kind === "run" ? child.childRunId : child.runId;
       const expectedRunVersion = dispatcher.comparandFor(runId, child.runVersion);
-      let holdLost = false;
       const admitted = dispatch({ runId: child.childRunId }, act, async (current) => {
         if (child.kind === "run") {
           const target = { runId, expectedRunVersion };
@@ -100,17 +100,13 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
               paused: act === "pause",
             }),
           );
-          holdLost = result.holdLost === true;
-          if (!holdLost && result.paused !== (act === "pause")) {
-            throw new Error("The child did not take the requested pause setting");
-          }
+          checkPauseOutcome(act, result.paused, result.holdLost === true);
         }
         return undefined;
       });
       const report = admitted.admitted && deliverFirst === undefined ? beginFeedback() : undefined;
       try {
         await settleRunControl(admitted, act, deliverFirst);
-        if (holdLost) report?.("Couldn't resume · The pause was lost");
       } catch (error) {
         if (!report) throw error;
         report(refusedActWords(act, coerceToRefusal(error, "child-control")));

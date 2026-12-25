@@ -301,7 +301,6 @@ impl ChildRunControls {
                     expected_run_version,
                 })
                 .await
-                .map(|_| false)
         } else {
             self.pauses
                 .resume(
@@ -312,10 +311,13 @@ impl ChildRunControls {
                     self.continued.as_ref(),
                 )
                 .await
-                .map(|resumed| resumed.is_hold_lost)
         };
         match set {
-            Ok(is_hold_lost) => Ok(paused_answer(child_handle, paused, is_hold_lost)),
+            Ok(answer) => Ok(paused_answer(
+                child_handle,
+                matches!(answer.new_state, RunState::Paused | RunState::Pausing),
+                answer.hold_lost.is_some(),
+            )),
             Err(RunPauseError::Driver(_)) => Err(ChildRunControlError::Refused {
                 reason: AgentChildRunControlRefusedReason::ProviderRefused,
             }),

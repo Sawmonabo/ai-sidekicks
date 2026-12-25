@@ -266,6 +266,7 @@ impl RunQueue {
             run_id,
             new_state: run.state,
             run_version: safe_run_version(run.version),
+            hold_lost: None,
         }))
     }
 

@@ -720,6 +720,9 @@ interface AgentRunControlResponse {
   runId: RunId;
   newState: RunState;
   runVersion: number;
+  // Resume only. The provider withdrew the call before resume could release it.
+  // A deferred resume still in paused or pausing omits this flag.
+  holdLost?: true;
 }
 
 // Subscription request shapes. Both subscriptions are session-scoped: the canonical event stream is

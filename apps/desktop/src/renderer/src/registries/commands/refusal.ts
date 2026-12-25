@@ -3,7 +3,7 @@
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { RealClock } from "#renderer/lib/clock.js";
-import { refusedActCause } from "#renderer/lib/code-words.js";
+import { failedActWords, refusedActWords } from "#renderer/lib/code-words.js";
 import {
   diagnosticStampAt,
   windowDiagnosticCapture,
@@ -24,9 +24,7 @@ export function commandFailedLine(
   command: Pick<CommandDefinition, "title" | "name">,
   cause: string | undefined,
 ): string {
-  const name = command.name ?? command.title;
-  const head = `Couldn't ${name.charAt(0).toLowerCase()}${name.slice(1)}`;
-  return cause === undefined ? head : `${head} · ${cause}`;
+  return failedActWords(commandAct(command), cause);
 }
 
 /** A single command failure line, ready to draw as written. */
@@ -51,7 +49,7 @@ export function commandFailure(
     return commandFailedRefusal(origin, command, undefined);
   }
   if (refusal.code === COMMAND_FAILED && refusal.origin === origin) return refusal;
-  return commandFailedRefusal(origin, command, refusedActCause(refusal));
+  return refuse(origin, COMMAND_FAILED, refusedActWords(commandAct(command), refusal));
 }
 
 /** Capture before invoking, since even a synchronous command can switch windows or sessions. */
@@ -72,6 +70,11 @@ export function captureCommandResult(): (
       },
     );
   };
+}
+
+function commandAct(command: Pick<CommandDefinition, "title" | "name">): string {
+  const name = command.name ?? command.title;
+  return name.charAt(0).toLowerCase() + name.slice(1);
 }
 
 type CommandSink = (

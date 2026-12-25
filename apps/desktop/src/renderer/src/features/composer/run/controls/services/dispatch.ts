@@ -26,7 +26,7 @@ import type {
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { AgentQueueItemCreateResponse, QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 
-import { knownRefusalCause } from "#renderer/lib/code-words.js";
+import { codeWords, knownRefusalCause, PAUSE_LOST_WORDS } from "#renderer/lib/code-words.js";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import { heldIdAsWireId, readRunId } from "#renderer/services/daemon/wire/identifiers.js";
 import { AnsweredRunVersions } from "../answered-versions.js";
@@ -216,8 +216,37 @@ export function isMissingRun(error: unknown): boolean {
   );
 }
 
-/** A served intervention carries its own outcome. The dispatcher has already kept its version. */
+/** Both native helpers and independent runs can answer with the pause still in place. */
+export function checkPauseOutcome(
+  control: "pause" | "resume",
+  paused: boolean,
+  holdLost: boolean,
+): void {
+  if (holdLost) {
+    throw new RefusalError(refuse("run-controls", "pause-lost", PAUSE_LOST_WORDS));
+  }
+  if (paused !== (control === "pause")) {
+    throw new RefusalError(
+      paused
+        ? refuse("run-controls", "pause-held", codeWords("pause-held"))
+        : refuse("run-controls", "pause-refused", "The run did not pause."),
+    );
+  }
+}
+
+/** The dispatcher has already kept the version, including when the action did not take. */
 export function checkControlOutcome(outcome: RunControlOutcome | void): void {
+  if (
+    outcome?.kind === "acknowledged" &&
+    (outcome.control === "pause" || outcome.control === "resume")
+  ) {
+    const { newState, holdLost } = outcome.ack;
+    checkPauseOutcome(
+      outcome.control,
+      newState === "paused" || newState === "pausing",
+      holdLost === true,
+    );
+  }
   if (!outcome || outcome.kind !== "settled") return;
   const { response } = outcome;
   switch (response.state) {

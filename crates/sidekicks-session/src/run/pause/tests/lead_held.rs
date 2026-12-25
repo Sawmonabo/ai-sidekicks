@@ -41,10 +41,10 @@ async fn a_resume_while_the_lead_is_held_answers_the_runs_state_and_calls_no_dri
         .await
         .expect("a held resume answers");
 
-    assert_eq!(resumed.response.run_id, fixture.run_id);
-    assert_eq!(resumed.response.new_state, state);
-    assert_eq!(resumed.response.run_version, safe(1));
-    assert!(!resumed.is_hold_lost);
+    assert_eq!(resumed.run_id, fixture.run_id);
+    assert_eq!(resumed.new_state, state);
+    assert_eq!(resumed.run_version, safe(1));
+    assert!(resumed.hold_lost.is_none());
     assert_eq!(fixture.run(), (stored_state.to_owned(), 1));
     assert_eq!(messages.waiting.lock().expect("the messages read").len(), 1);
     assert_eq!(messages.kept_messages(), []);

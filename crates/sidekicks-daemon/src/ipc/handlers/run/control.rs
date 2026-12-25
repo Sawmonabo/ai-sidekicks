@@ -87,7 +87,7 @@ pub(crate) fn register_run_control(
             if let Some(response) = queue.continue_step_limited_run(&request, device_id).await? {
                 return Ok(response);
             }
-            Ok(pauses.resume(&request, continued.as_ref()).await?.response)
+            Ok(pauses.resume(&request, continued.as_ref()).await?)
         }
         .boxed()
     })?;

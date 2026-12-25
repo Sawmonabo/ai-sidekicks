@@ -1,6 +1,4 @@
-//! Run control: pause and resume, the recovery question after a restart, the run state stream
-//! and the run-control method table, which also serves the queue, interventions, a child's own
-//! controls and the provider's choices a run waits on.
+//! Run controls, recovery, state stream and the method table for runs, children and queues.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -68,12 +66,9 @@ pub enum RunFailureCategory {
 ts_constants! {
     /// The control's run is gone.
     AGENT_RUN_NOT_FOUND_CODE = RefusalCode::AgentRunNotFound;
-    /// The code of a move the run's current state does not allow, such as a second or late answer
-    /// to a choice the run already settled.
+    /// A move the run's current state disallows, such as answering a settled choice.
     AGENT_RUN_INVALID_TRANSITION_CODE = RefusalCode::AgentRunInvalidTransition;
-    /// The code of an `agent.run.pause` or `agent.run.resume` whose `expectedRunVersion` is not
-    /// the run's current version, older or newer; nothing is written and the run is left as it
-    /// was.
+    /// A pause or resume with a mismatched run version leaves the run unchanged.
     AGENT_RUN_VERSION_STALE_CODE = RefusalCode::AgentRunVersionStale;
 }
 
@@ -521,6 +516,14 @@ pub struct AgentRunControlResponse {
     pub new_state: RunState,
     /// Its run version now.
     pub run_version: SafeInt<0>,
+    /// Only on resume, when the provider withdrew the held call before it could be released.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub hold_lost: Option<True>,
 }
 
 /// What the service found when it compared the resumed conversation with the session's record.

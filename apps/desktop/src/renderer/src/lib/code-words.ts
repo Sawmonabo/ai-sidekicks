@@ -91,6 +91,7 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [PROVIDER_TIMEOUT_CODE]: "Provider timed out",
   [PROVIDER_UNAVAILABLE_CODE]: "Provider unavailable",
   "intervention-unconfirmed": "No confirmation",
+  "pause-held": "Pause unchanged",
   [PROJECT_CLONE_REFUSED_CODE]: "Repository clone refused",
   "file.unavailable": "File unavailable",
   "mcp.registry.noNetwork": "No network",
@@ -193,12 +194,20 @@ export function refusedActCause(refusal: {
   return words.length > 0 ? words : knownRefusalCause(code, reason);
 }
 
+/** A lost hold is already running. Retrying Resume would act on another pause. */
+export const PAUSE_LOST_WORDS = "Pause lost · Already running";
+
 /** A refused act names only the provider's own words or a known plain cause after the act. */
 export function refusedActWords(
   act: string,
   refusal: Parameters<typeof refusedActCause>[0],
 ): string {
-  const cause = refusedActCause(refusal);
+  if (refusal.code === "pause-lost") return PAUSE_LOST_WORDS;
+  return failedActWords(act, refusedActCause(refusal));
+}
+
+/** Join the action and an already formatted cause, including actions with no wire refusal. */
+export function failedActWords(act: string, cause: string | undefined): string {
   return cause === undefined ? `Couldn't ${act}` : `Couldn't ${act} · ${cause}`;
 }
 

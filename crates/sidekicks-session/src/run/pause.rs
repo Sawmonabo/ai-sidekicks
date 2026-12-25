@@ -22,6 +22,7 @@ use sidekicks_contracts::run::events::{RunStateChangeState, TurnEndCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -229,16 +230,6 @@ impl From<RunPauseError> for ResumeHalt {
     }
 }
 
-/// A resume the driver took: the run's answer, and whether the driver reported the pause's hold
-/// lost, a call it held withdrawn while it held, rather than released by this resume.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunResumed {
-    /// The run as it now stands.
-    pub response: AgentRunControlResponse,
-    /// Whether the pause's hold was lost.
-    pub is_hold_lost: bool,
-}
-
 /// Pauses and resumes runs. Calls on one run take turns, so a resume never reaches the driver
 /// before the pause it follows.
 pub struct RunPauseControl {
@@ -365,7 +356,7 @@ impl RunPauseControl {
         &self,
         request: &AgentRunResumeRequest,
         continued: &dyn ContinuedMessages,
-    ) -> Result<RunResumed, RunPauseError> {
+    ) -> Result<AgentRunControlResponse, RunPauseError> {
         let run_id = request.target_run_id;
         let expected_run_version = request.expected_run_version;
         let _run_hold = self.run_lock.acquire(run_id).await;
@@ -472,10 +463,7 @@ impl RunPauseControl {
             Err(RunResumeError::Unstarted(refused)) => return Err(refused.into()),
             Err(RunResumeError::Driver(ResumeHalt::Failed(failure))) => return Err(failure),
             Err(RunResumeError::Driver(ResumeHalt::LeadHeld(run))) => {
-                return Ok(RunResumed {
-                    response: run_control_response(run_id, &run),
-                    is_hold_lost: false,
-                });
+                return Ok(run_control_response(run_id, &run));
             }
             Err(RunResumeError::Change(change)) => {
                 tracing::warn!(
@@ -507,11 +495,12 @@ impl RunPauseControl {
         let resumed_messages = self.resume_messages(running.session_id).await;
         admitted.map_err(RunPauseError::MessagesNotAdmitted)?;
         resumed_messages?;
-        Ok(RunResumed {
-            response: run_control_response(run_id, &running),
-            is_hold_lost: *is_hold_lost
+        Ok(AgentRunControlResponse {
+            hold_lost: is_hold_lost
                 .get()
-                .expect("the driver took the resume the run moved on"),
+                .expect("the driver took the resume the run moved on")
+                .then_some(True::default()),
+            ..run_control_response(run_id, &running)
         })
     }
 
@@ -821,6 +810,7 @@ pub(crate) fn run_control_response(run_id: RunId, run: &RunRead) -> AgentRunCont
         run_id,
         new_state: run.state,
         run_version: safe_run_version(run.version),
+        hold_lost: None,
     }
 }
 
