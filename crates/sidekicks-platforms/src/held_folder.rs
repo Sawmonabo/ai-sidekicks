@@ -60,6 +60,21 @@ impl HeldFolder {
         })
     }
 
+    /// Identify the open folder even if its path no longer names it.
+    pub(crate) fn identity(&self) -> io::Result<crate::EntryIdentity> {
+        crate::open_file_identity(&self.folder)
+    }
+
+    /// Require the name to still identify this open folder, without following a final
+    /// link. A replacement, even at the same path, returns `NotFound`.
+    pub fn require_named_entry(&self, path: &Path) -> io::Result<()> {
+        let entry = crate::entry_identity(path)?;
+        if !entry.is_folder || entry.identity != self.identity()? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
+    }
+
     /// Where the held folder is now: a read of its handle's path and, where it stands, of whether
     /// that path lies in the system's trash. Blocks on the file system, so it runs off the async
     /// workers.

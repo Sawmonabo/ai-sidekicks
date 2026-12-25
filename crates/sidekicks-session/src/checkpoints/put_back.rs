@@ -18,8 +18,8 @@ use sidekicks_contracts::session::restore::{
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{
-    RegularFileOpen, ReplacementMode, file_facts_of, file_mode_of, open_regular_file, real_path,
-    remove_regular_file, replace_regular_file,
+    RegularFileChange, RegularFileOpen, ReplacementMode, file_facts_of, file_mode_of,
+    open_regular_file, real_path, remove_regular_file, replace_regular_file_while,
 };
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -448,12 +448,11 @@ impl FilePlan {
                 if facts.link_count > 1 {
                     return Ok(PathResult::Skipped(SessionRestoreSkipReason::HardLink));
                 }
-                (AfterImage::of(&file)?, Some(facts))
+                (AfterImage::of(&file)?, Some((file, facts)))
             }
         };
-        if source == target
-            && (current == AfterImage::Unverified
-                || self.after_images.get(&version.path) != Some(&current))
+        if current == AfterImage::Unverified
+            || (source == target && self.after_images.get(&version.path) != Some(&current))
         {
             return Ok(PathResult::Skipped(
                 SessionRestoreSkipReason::ChangedSinceCapture,
@@ -461,27 +460,28 @@ impl FilePlan {
         }
         // Opening and copying a saved image can take time. Check the target again
         // before removing it or committing the replacement.
-        let check_current = || {
-            let unchanged = match open_regular_file(target, relative)? {
-                RegularFileOpen::Gone => original.is_none(),
-                RegularFileOpen::Opened(file) => {
-                    Some(file_facts_of(&file)?) == original
-                        && (!sidekicks_platforms::FILE_CHANGE_TIMES_MAY_MISS_WRITES
-                            || AfterImage::of(&file)? == current)
+        let was_present = current != AfterImage::Gone;
+        let check_current = move || -> io::Result<RegularFileChange> {
+            match (open_regular_file(target, relative)?, original) {
+                (RegularFileOpen::Gone, None) => Ok(RegularFileChange::Create),
+                (RegularFileOpen::Opened(file), Some((held, facts)))
+                    if file_facts_of(&file)? == facts
+                        && AfterImage::of(&file)? == current
+                        && file_facts_of(&held)? == facts =>
+                {
+                    Ok(RegularFileChange::Replace)
                 }
-                RegularFileOpen::Link | RegularFileOpen::SpecialFile => false,
-            };
-            if unchanged {
-                Ok(())
-            } else {
-                Err(io::Error::other("The file changed during restore"))
+                _ => Ok(RegularFileChange::Skip),
             }
         };
+        let changed = PathResult::Skipped(SessionRestoreSkipReason::ChangedSinceCapture);
         let owner = session_storage_folder(data_folder, &self.session_id);
         let lines = match &version.content {
             CheckpointVersionContent::Created => {
-                if current != AfterImage::Gone {
-                    check_current()?;
+                if check_current()? == RegularFileChange::Skip {
+                    return Ok(changed);
+                }
+                if was_present {
                     remove_regular_file(target, relative)?;
                 }
                 0
@@ -500,7 +500,7 @@ impl FilePlan {
                     CopyMode::Executable(true) => 0o755,
                     CopyMode::Executable(false) => 0o644,
                 };
-                replace_regular_file(
+                if !replace_regular_file_while(
                     target,
                     relative,
                     ReplacementMode::Exact(permissions),
@@ -512,9 +512,12 @@ impl FilePlan {
                                 "The saved file is damaged",
                             ));
                         }
-                        check_current()
+                        Ok(())
                     },
-                )?;
+                    check_current,
+                )? {
+                    return Ok(changed);
+                }
                 *line_count
             }
             CheckpointVersionContent::Shadow {
@@ -523,7 +526,7 @@ impl FilePlan {
             } => {
                 let mut image = self.open_clone(data_folder, &owner, *shadow_id)?;
                 let mut lines = *line_count;
-                replace_regular_file(
+                if !replace_regular_file_while(
                     target,
                     relative,
                     ReplacementMode::Exact(file_mode_of(&image)?),
@@ -533,9 +536,12 @@ impl FilePlan {
                         } else {
                             lines = Some(copy_counting_lines(&mut image, file)?);
                         }
-                        check_current()
+                        Ok(())
                     },
-                )?;
+                    check_current,
+                )? {
+                    return Ok(changed);
+                }
                 lines.expect("the image was copied and counted")
             }
         };

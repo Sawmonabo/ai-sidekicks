@@ -1,18 +1,19 @@
 //! One approved path and one atomic replacement per item. The opened parent directory
 //! stays pinned during the copy, including when it takes several reads of a large artifact.
 
-use crate::wsl::{self, Request};
-use sidekicks_platforms::wsl::WslStream;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncWriteExt as _;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::workflow::definition::item::{WorkflowBinaryRef, WorkflowItem};
 use sidekicks_contracts::workflow::kind::WorkflowNodeSideEffects;
-use sidekicks_platforms::{ReplacementMode, real_path, replace_regular_file};
+use sidekicks_platforms::wsl::WslStream;
+use sidekicks_platforms::{
+    RegularFileChange, ReplacementMode, real_path, replace_regular_file_while,
+};
 use sidekicks_std::file::real_location::{resolve_real_location, resolve_real_path};
+use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -21,6 +22,7 @@ use super::{
 };
 use crate::engine::ports::artifacts::ArtifactStream;
 use crate::runs::step_action::StepAction;
+use crate::wsl::{self, Request};
 
 /// A write of the evaluated body or a binary item field, subject to the run's level.
 pub(super) fn kind() -> NodeKind {
@@ -89,9 +91,17 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
     let target = destination.target.clone();
     if let Some(mut stream) = guest.take() {
         tokio::select! {
-            ()=context.cancel.cancelled()=>return Err(failed("The write was canceled.")),
-            result=send(&mut stream,contents)=>result.map_err(failed)?,
+            () = context.cancel.cancelled() => return Err(failed("The write was canceled.")),
+            result = send(&mut stream, contents) => result.map_err(failed)?,
         }
+        check_running(context)?;
+        // EOF commits this transfer. Once sent, report what the guest actually did.
+        stream.shutdown().await.map_err(failed)?;
+        stream
+            .read_reply::<Result<(), String>>()
+            .await
+            .map_err(failed)?
+            .map_err(failed)?;
     } else {
         destination
             .write(contents, context.cancel.clone())
@@ -143,6 +153,10 @@ impl Destination {
     }
 
     async fn write(self, contents: Contents, cancel: CancellationToken) -> io::Result<()> {
+        // The blocking copy may outlive the task awaiting it, including on a guest
+        // stream reset. Cancel only this copy when that task goes away.
+        let cancel = cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
             replace(&self.checkout, &self.target, contents, &cancel)
         })
@@ -164,12 +178,7 @@ async fn send(stream: &mut WslStream, contents: Contents) -> io::Result<()> {
             }
         }
     }
-    // EOF follows a successful integrity check. Dropping this request sooner aborts the copy.
-    stream.shutdown().await?;
-    stream
-        .read_reply::<Result<(), String>>()
-        .await?
-        .map_err(io::Error::other)
+    Ok(())
 }
 
 /// Resolves the canonical paths here, and pins the approved destination during the copy.
@@ -204,13 +213,18 @@ fn replace(
         .last()
         .ok_or(io::ErrorKind::InvalidInput)?;
     let relative = target.strip_prefix(root).map_err(io::Error::other)?;
-    let check = || {
+    let check_cancellation = || {
         if cancel.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "The write was canceled.",
             ));
         }
+        Ok(())
+    };
+    check_cancellation()?;
+    let check = || {
+        check_cancellation()?;
         let actual = real_path(parent)?;
         if actual != parent || (inside && !actual.starts_with(checkout)) {
             return Err(io::Error::new(
@@ -220,14 +234,24 @@ fn replace(
         }
         Ok(())
     };
-    replace_regular_file(root, relative, ReplacementMode::Create(0o644), |file| {
-        check()?;
-        match contents {
-            Contents::Text(text) => file.write_all(text.as_bytes())?,
-            Contents::Attachment(stream) => {
-                io::copy(&mut read_source(stream, cancel.clone()), file)?;
+    replace_regular_file_while(
+        root,
+        relative,
+        ReplacementMode::Create(0o644),
+        |file| {
+            check()?;
+            match contents {
+                Contents::Text(text) => file.write_all(text.as_bytes())?,
+                Contents::Attachment(stream) => {
+                    io::copy(&mut read_source(stream, cancel.clone()), file)?;
+                }
             }
-        }
-        check()
-    })
+            Ok(())
+        },
+        || {
+            check()?;
+            Ok(RegularFileChange::Replace)
+        },
+    )
+    .map(drop)
 }

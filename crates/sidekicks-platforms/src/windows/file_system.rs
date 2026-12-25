@@ -8,18 +8,31 @@ use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use walkdir::WalkDir;
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, MOVE_FILE_FLAGS,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FileDispositionInfo,
+    FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx, MOVE_FILE_FLAGS,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
+use crate::regular_write::{finish_regular_write, staging_name, verify_parent};
 use crate::windows::error_codes::win32_code;
 use crate::windows::real_path::verbatim_path;
+use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
 /// Whether a rename of a folder replaces an empty folder already at its destination: never, since
 /// the system refuses any folder there.
@@ -137,29 +150,186 @@ pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Re
     Ok(held)
 }
 
-/// Replaces a checked regular file beneath a real folder, creating absent parents through no
-/// reparse points. The write and its read-only attribute reach disk before the name changes.
-pub fn replace_regular_file(
+/// Keep the checked parents in place and bind both the final move and cleanup to the
+/// temporary file that received the contents.
+pub(crate) fn write_regular_file(
     root: &Path,
     relative: &Path,
     mode: ReplacementMode,
+    selected: Option<&HeldFolder>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
-    let _parents = hold_parents(root, relative, true)?;
-    let target = root.join(relative);
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(target.parent().expect("a file has a parent"))?;
-    let file = temporary.as_file_mut();
-    write(file)?;
-    let (ReplacementMode::Exact(bits) | ReplacementMode::Create(bits)) = mode;
-    if bits & 0o222 == 0 {
-        let mut permissions = file.metadata()?.permissions();
-        permissions.set_readonly(true);
+    check: impl FnOnce() -> io::Result<RegularFileChange>,
+) -> Result<bool, AtomicWriteError> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let parents = hold_parents(root, relative, selected.is_none())?;
+    let opened = parents.last().expect("the open includes the root folder");
+    let destination = root.join(relative);
+    let parent = destination.parent().expect("a file has a parent");
+    verify_parent(selected, parent, opened)?;
+    // Keep DELETE access exclusively until the temporary file takes its final name or
+    // is disposed of. Neither operation reopens the temporary by name.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .access_mode(DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_WRITE_THROUGH)
+        .open(parent.join(staging_name()?))?;
+    let mut original_permissions = None;
+    let written = (|| -> io::Result<bool> {
+        original_permissions = Some(file.metadata()?.permissions());
+        write(&mut file)?;
+        let (ReplacementMode::Exact(bits) | ReplacementMode::Create(bits)) = mode;
+        if bits & 0o222 == 0 {
+            let mut permissions = file.metadata()?.permissions();
+            permissions.set_readonly(true);
+            file.set_permissions(permissions)?;
+        }
+        crate::flush_open_file(&file)?;
+        let ready = crate::file_facts_of(&file)?;
+        let readonly = file.metadata()?.permissions().readonly();
+        let change = check()?;
+        if change == RegularFileChange::Skip {
+            return Ok(false);
+        }
+        verify_parent(selected, parent, opened)?;
+        if ready.link_count != 1
+            || crate::file_facts_of(&file)? != ready
+            || file.metadata()?.permissions().readonly() != readonly
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let replace = change == RegularFileChange::Replace;
+        match rename_open_file(&file, &destination, replace) {
+            Err(error) if !replace && error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            other => other.map(|()| true),
+        }
+    })();
+    finish_regular_write(written, || discard_open_file(&file, original_permissions))
+}
+
+fn unsupported_class(error: &io::Error) -> bool {
+    matches!(
+        win32_code(error),
+        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+    )
+}
+
+// The handle holds DELETE access. An unused read-only file can be removed without
+// changing its attributes or reopening a path that could now name something else.
+fn discard_open_file(file: &File, original: Option<fs::Permissions>) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()).expect("a flags word");
+    // SAFETY: the open file and the disposition of the given size live through the call.
+    let discarded = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            size,
+        )
+    };
+    if discarded != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !unsupported_class(&error) {
+        return Err(error);
+    }
+    // FAT and some remote volumes only support the original disposition class.
+    // Restore writable state only on our still-private, exclusively held temporary.
+    if let Some(permissions) = original
+        && file.metadata()?.permissions().readonly()
+        && crate::file_facts_of(file)?.link_count == 1
+    {
         file.set_permissions(permissions)?;
     }
-    crate::flush_open_file(file)?;
-    let path = temporary.into_temp_path();
-    rename_replacing(&path, &target)
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).expect("a boolean");
+    // SAFETY: this live disposition matches the original class and size. The same
+    // handle remains open with DELETE access.
+    let discarded = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size,
+        )
+    };
+    if discarded == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// FileRenameInfoEx takes a header followed by a variable-length UTF-16 name. Allocate
+// whole records for their alignment, leaving room for the complete name after the header.
+fn rename_open_file(file: &File, to: &Path, replace: bool) -> io::Result<()> {
+    let name = verbatim_path(to)?;
+    let bytes = size_of_val(name.as_slice());
+    let record_size = size_of::<FILE_RENAME_INFO>();
+    let size = record_size
+        .checked_add(bytes)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let length =
+        u32::try_from(size).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut records = vec![FILE_RENAME_INFO::default(); size.div_ceil(record_size)];
+    records[0].FileNameLength = u32::try_from(bytes).expect("the name fits in the record");
+    if replace {
+        records[0].Anonymous.Flags = FILE_RENAME_REPLACE_IF_EXISTS
+            | FILE_RENAME_POSIX_SEMANTICS
+            | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+    }
+    // SAFETY: the name and allocation are disjoint. The field starts within the first
+    // record and the allocation includes at least another `bytes` bytes. The call reads
+    // no more than `length` bytes through a properly aligned pointer while both the
+    // buffer and the file handle remain live.
+    let moved = unsafe {
+        let buffer = records.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr().cast::<u8>(),
+            buffer.add(std::mem::offset_of!(FILE_RENAME_INFO, FileName)),
+            bytes,
+        );
+        // The header includes one u16 in FileName. Keep its two spare bytes for the
+        // terminator outside the FileNameLength count.
+        buffer
+            .add(std::mem::offset_of!(FILE_RENAME_INFO, FileName) + bytes)
+            .write_bytes(0, size_of::<u16>());
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfoEx,
+            buffer.cast(),
+            length,
+        )
+    };
+    if moved != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !unsupported_class(&error) {
+        return Err(error);
+    }
+    // The original class supports the same name, but has no flag to ignore a
+    // read-only destination. Keep that refusal and never relax the destination.
+    records[0].Anonymous.Flags = u32::from(replace);
+    // SAFETY: the original class takes the same live record and length. The first
+    // byte of its flags word now holds ReplaceIfExists.
+    let moved = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            records.as_ptr().cast(),
+            length,
+        )
+    };
+    if moved == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Removes a checked regular file beneath a real folder while holding its parents in place.
@@ -181,24 +351,20 @@ pub fn file_mode(path: &Path) -> io::Result<u32> {
 }
 
 /// Renames `from` to `to` in one step, written through to disk before it returns: a file at `to` is
-/// replaced, a read-only one too, as macOS and Linux replace it, and a folder at `to` is refused,
-/// empty or not. Fails with `InvalidInput` when a path holds a NUL, or with the system's error, a
-/// move across volumes among them; a read-only file whose move still fails is left writable.
+/// replaced, including a read-only file where the volume supports the extended rename
+/// flags. A folder at `to` is refused, empty or not. Fails with `InvalidInput` when a path
+/// holds a NUL, or with the system's error, a move across volumes among them. A read-only
+/// destination keeps its attributes on all other names and on failure.
 pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
     match move_entry(from, to, MOVEFILE_REPLACE_EXISTING) {
-        // The system refuses to replace a read-only file; its attribute is cleared and the move
-        // made once more.
         Err(refusal)
             if win32_code(&refusal) == Some(ERROR_ACCESS_DENIED) && is_read_only_file(to) =>
         {
-            let mut permissions = fs::symlink_metadata(to)?.permissions();
-            #[expect(
-                clippy::permissions_set_readonly_false,
-                reason = "Windows clears only the read-only attribute"
-            )]
-            permissions.set_readonly(false);
-            fs::set_permissions(to, permissions)?;
-            move_entry(from, to, MOVEFILE_REPLACE_EXISTING)
+            let source = OpenOptions::new()
+                .access_mode(DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+                .open(from)?;
+            rename_open_file(&source, to, true)
         }
         moved => moved,
     }

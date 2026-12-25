@@ -5,17 +5,20 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use nix::errno::Errno;
-use nix::fcntl::{OFlag, openat, renameat};
-use nix::sys::stat::{Mode, mkdirat};
+use nix::fcntl::{AtFlags, OFlag, openat, renameat};
+use nix::sys::stat::{Mode, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use crate::posix::c_string::c_string;
+use crate::posix::private_folder::verify_private_parent;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
+use crate::regular_write::{finish_regular_write, staging_name, verify_parent};
+use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
 /// Whether a rename of a folder replaces an empty folder already at its destination: yes, as
 /// `rename(2)` does.
@@ -118,44 +121,121 @@ fn open_parent<'path>(
     Ok((folder, Path::new(name)))
 }
 
-/// Replaces a checked regular file beneath a real folder, creating absent parents through no
-/// links. The full write and its permissions reach disk before the name changes.
-pub fn replace_regular_file(
+// Keep the staged file behind a private directory descriptor. A writer to the destination
+// directory can change the directory's name but cannot redirect our source or cleanup.
+struct StagingFolder<'a> {
+    parent: &'a File,
+    name: String,
+    folder: File,
+}
+
+impl<'a> StagingFolder<'a> {
+    fn create(parent: &'a File) -> io::Result<Self> {
+        let name = staging_name()?;
+        mkdirat(parent, name.as_str(), Mode::S_IRWXU)?;
+        let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+        let folder = File::from(openat(parent, name.as_str(), flags, Mode::empty())?);
+        verify_private_parent(&folder)?;
+        require_entry(parent, &name, &folder)?;
+        Ok(Self {
+            parent,
+            name,
+            folder,
+        })
+    }
+}
+
+impl Drop for StagingFolder<'_> {
+    fn drop(&mut self) {
+        // The file's publication is already decided. Never turn a successful rename
+        // into a repeatable failure because removal of the empty directory failed.
+        let remove = || -> io::Result<()> {
+            require_entry(self.parent, &self.name, &self.folder)?;
+            unlinkat(self.parent, self.name.as_str(), UnlinkatFlags::RemoveDir)?;
+            Ok(())
+        };
+        if let Err(error) = remove() {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "could not remove a temporary write directory"
+            );
+        }
+    }
+}
+
+fn require_entry(parent: &File, name: &str, file: &File) -> io::Result<()> {
+    let identity = fstat(file)?;
+    let named = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if named.st_dev != identity.st_dev || named.st_ino != identity.st_ino {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+/// Keep the destination and private staging directories open through publication or cleanup.
+pub(crate) fn write_regular_file(
     root: &Path,
     relative: &Path,
     mode: ReplacementMode,
+    selected: Option<&HeldFolder>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
-    let (folder, name) = open_parent(root, relative, true)?;
-    let random = getrandom::u64().map_err(io::Error::other)?;
-    let temporary = format!(".{random:016x}.tmp");
+    check: impl FnOnce() -> io::Result<RegularFileChange>,
+) -> Result<bool, AtomicWriteError> {
+    let (folder, name) = open_parent(root, relative, selected.is_none())?;
+    let destination = root.join(relative);
+    let parent = destination.parent().expect("a file has a parent");
+    verify_parent(selected, parent, &folder)?;
+    let staging = StagingFolder::create(&folder)?;
+    let temporary = "contents";
     let flags = OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_WRONLY;
-    let mut file = File::from(openat(
-        &folder,
-        temporary.as_str(),
-        flags,
-        match mode {
-            ReplacementMode::Exact(_) => Mode::S_IRUSR | Mode::S_IWUSR,
-            ReplacementMode::Create(bits) => Mode::from_bits_truncate(bits),
-        },
-    )?);
-    let replaced = (|| -> io::Result<()> {
+    let initial_mode = match mode {
+        ReplacementMode::Exact(_) => Mode::S_IRUSR | Mode::S_IWUSR,
+        ReplacementMode::Create(bits) => Mode::from_bits_truncate(bits),
+    };
+    let descriptor =
+        openat(&staging.folder, temporary, flags, initial_mode).map_err(io::Error::from)?;
+    let mut file = File::from(descriptor);
+    let written = (|| -> io::Result<bool> {
         write(&mut file)?;
         if let ReplacementMode::Exact(bits) = mode {
             file.set_permissions(fs::Permissions::from_mode(bits))?;
         }
+        let ready = crate::file_facts_of(&file)?;
         crate::flush_open_file(&file)?;
-        renameat(&folder, temporary.as_str(), &folder, name)?;
-        Ok(())
+        let change = check()?;
+        if change == RegularFileChange::Skip {
+            return Ok(false);
+        }
+        let (current, _) = open_parent(root, relative, false)?;
+        if crate::open_file_identity(&current)? != crate::open_file_identity(&folder)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        verify_parent(selected, parent, &folder)?;
+        if ready.link_count != 1 || crate::file_facts_of(&file)? != ready {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        verify_private_parent(&staging.folder)?;
+        require_entry(&staging.folder, temporary, &file)?;
+        if change == RegularFileChange::Create {
+            match rename_exclusive(
+                staging.folder.as_raw_fd(),
+                Path::new(temporary),
+                folder.as_raw_fd(),
+                name,
+            ) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                other => other?,
+            }
+        } else {
+            renameat(&staging.folder, temporary, &folder, name)?;
+        }
+        Ok(true)
     })();
-    if let Err(failure) = &replaced
-        && let Err(removal) = unlinkat(&folder, temporary.as_str(), UnlinkatFlags::NoRemoveDir)
-    {
-        return Err(io::Error::other(format!(
-            "{failure}, temporary file removal failed ({removal})"
-        )));
-    }
-    replaced
+    finish_regular_write(written, || {
+        require_entry(&staging.folder, temporary, &file)?;
+        unlinkat(&staging.folder, temporary, UnlinkatFlags::NoRemoveDir)?;
+        Ok(())
+    })
 }
 
 /// Removes a checked regular file beneath a real folder, following no links in its parents.
@@ -188,24 +268,36 @@ pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
 /// with the system error for an occupied name, an unsupported volume or a failed rename.
 /// Never falls back to a separate existence check and replacing rename.
 pub fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    rename_exclusive(libc::AT_FDCWD, from, libc::AT_FDCWD, to)
+}
+
+fn rename_exclusive(source: RawFd, from: &Path, target: RawFd, to: &Path) -> io::Result<()> {
     let from = c_string(from.as_os_str())?;
     let to = c_string(to.as_os_str())?;
     #[cfg(target_os = "linux")]
-    // SAFETY: renameat2 reads two NUL-terminated strings held through this call. Both
-    // directory arguments are AT_FDCWD. The syscall is available across Linux libc variants.
+    // SAFETY: both strings and the caller's directory descriptors (or AT_FDCWD) remain
+    // valid for the duration of the system call.
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            source,
             from.as_ptr(),
-            libc::AT_FDCWD,
+            target,
             to.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     };
     #[cfg(target_os = "macos")]
-    // SAFETY: both NUL-terminated strings stay live while renamex_np reads their paths.
-    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    // SAFETY: both strings and the caller's directory descriptors remain live throughout.
+    let result = unsafe {
+        libc::renameatx_np(
+            source,
+            from.as_ptr(),
+            target,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
     if result == 0 {
         Ok(())
     } else {

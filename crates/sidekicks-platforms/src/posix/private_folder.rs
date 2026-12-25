@@ -68,7 +68,8 @@ pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result
     verify_lock_file(file)
 }
 
-fn verify_private_parent(parent: &File) -> io::Result<()> {
+/// Check the open directory's owner, access mode and any grants to other users.
+pub(super) fn verify_private_parent(parent: &File) -> io::Result<()> {
     const OTHER_ACCESS: u32 = 0o077;
     let user = getuid().as_raw();
     let directory = parent.metadata()?;

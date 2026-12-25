@@ -217,7 +217,8 @@ fn account_homes_folder(data_folder: &Path) -> PathBuf {
 // The same opaque id is a single name on both the native disk and a mounted copy.
 fn account_name(account_id: &ProviderAccountId) -> io::Result<&str> {
     let name = account_id.as_str();
-    if name.contains(['/', '\\', ':', '\0'])
+    if sidekicks_platforms::is_regular_write_stage(name)
+        || name.contains(['/', '\\', ':', '\0'])
         || name.ends_with(['.', ' '])
         || Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
     {

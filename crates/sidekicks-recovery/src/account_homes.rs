@@ -1,11 +1,10 @@
 //! The start's sweep of the homes minted for new accounts that a stop left with no row: each such
 //! home is signed out through its provider and removed, then its mark; an account a row names only
-//! loses its mark, and the home of an account removed from the list, which carries a removed mark
-//! this sweep never reads, stays as it is. The marks are read before any sign-in can mint an
-//! account, so a sign-in under way never has its home swept; the sign-outs then run in the
-//! background, all at once.
+//! loses its minted mark. A removal in progress or a retained home with a removed mark
+//! gets the same protection. Read the marks before another sign-in can mint an account.
+//! The sign-outs then run in the background, all at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_provider::account::credential_home::marks::{
-    MarkedHome, clear_minted_mark, read_minted_homes,
+    MarkedHome, clear_minted_mark, has_removed_mark, read_minted_homes,
 };
 use sidekicks_provider::account::credential_home::remove_unadmitted_home;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
@@ -51,21 +50,50 @@ impl LeftoverMintedHomes {
                 homes: Vec::new(),
             };
         }
-        let homes = match registry.list(None).await {
-            Ok(admitted) => minted
+        let accounts = match registry.read_account_ids_by_removal_intent().await {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the accounts were not read; the next start sweeps the homes of new accounts"
+                );
+                return Self {
+                    data_folder,
+                    homes: Vec::new(),
+                };
+            }
+        };
+        // A removal publishes its mark before deleting the row. Check the rows first
+        // so a removal completing during this read cannot slip between both checks.
+        let protected: HashSet<_> = accounts
+            .registered
+            .into_iter()
+            .chain(accounts.marked)
+            .collect();
+        let folder = data_folder.clone();
+        let homes = run_on_blocking_thread(move || {
+            minted
                 .into_iter()
                 .map(|home| {
-                    let is_admitted = admitted
-                        .iter()
-                        .any(|account| account.account_id == home.account_id);
+                    let retained = protected.contains(&home.account_id)
+                        || has_removed_mark(&folder, &home.account_id)?;
+                    Ok((home, retained))
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await;
+        let homes = match homes {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|(home, retained)| {
                     let descriptor = registry.provider_descriptor(&home.provider);
-                    (home, descriptor, is_admitted)
+                    (home, descriptor, retained)
                 })
                 .collect(),
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
-                    "the accounts were not read; the next start sweeps the homes of new accounts"
+                    "the next start will retry the check for retained account homes"
                 );
                 Vec::new()
             }
@@ -73,7 +101,7 @@ impl LeftoverMintedHomes {
         Self { data_folder, homes }
     }
 
-    /// Signs out and removes every home minted for an account no row names, all at once and each
+    /// Signs out and removes every unadmitted, unretained home, all at once and each
     /// sign-out within `bound` in the folders its provider's descriptor names, then clears its
     /// mark; a home whose sign-out fails stays marked for the next start, and an account a row
     /// names loses its mark. Logs each failure and never fails, as a later start sweeps again.
@@ -86,8 +114,8 @@ impl LeftoverMintedHomes {
         let sweeps = self
             .homes
             .into_iter()
-            .map(|(home, descriptor, is_admitted)| async move {
-                if is_admitted
+            .map(|(home, descriptor, retained)| async move {
+                if retained
                     || remove_unadmitted_home(
                         &home.account_id,
                         &home.provider,
