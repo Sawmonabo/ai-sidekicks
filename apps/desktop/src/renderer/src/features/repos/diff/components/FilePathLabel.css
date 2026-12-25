@@ -1,0 +1,26 @@
+.meridian-file-path {
+  display: inline-flex;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-family: var(--meridian-font-mono);
+}
+
+/* Clip on the left. Each text run keeps its own direction inside the bdi. */
+.meridian-file-path__folder,
+.meridian-file-path__name {
+  min-inline-size: 0;
+  overflow: hidden;
+  direction: rtl;
+  text-overflow: ellipsis;
+}
+
+.meridian-file-path__folder {
+  color: var(--meridian-text-muted);
+}
+
+.meridian-file-path__name {
+  flex-shrink: 0;
+  max-inline-size: 100%;
+}

@@ -129,26 +129,59 @@ interface GitDiffReadResponse {
   }>;
 }
 
-// A checked working file can open outside a patch. Gap reads additionally name the blob
-// and side together. The daemon returns stale when the working side no longer matches.
+// A standalone file starts at byte zero. Keep checkout and revision for subsequent
+// ranges and send the range's digest when revisiting it. Only the first range can
+// offer an editor action. Decode text across range boundaries, preserving endings.
+// Where timestamps can miss writes, verify multi-range indexes before display. Send
+// the indexed digests in groups bounded by PROJECT_FILE_VERIFY_WINDOWS. The owning
+// disk rechecks them without resending bytes. These checks cannot give an atomic
+// snapshot of a file still being rewritten during verification.
 type ProjectFileReadRequest = {
   sessionId: SessionId;
   checkout?: ReviewCheckout;
   path: string;
-  lines?: { from: number; count: number }; // one-based first line and positive count
-} & ({ blobId?: never; side?: never } | { blobId: string; side: "workingTree" | "committed" });
+} & (
+  | {
+      blobId?: never;
+      side?: never;
+      lines?: never;
+      window?:
+        | { kind: "read"; revision: Sha256Hex; offset: number; digest?: Sha256Hex }
+        | {
+            kind: "verify";
+            revision: Sha256Hex;
+            ranges: Array<{ offset: number; digest: Sha256Hex }>; // at least one
+          };
+    }
+  | {
+      blobId: string;
+      side: "workingTree" | "committed";
+      lines?: { from: number; count: number };
+      window?: never;
+    }
+);
 type ProjectFileReadResponse =
+  | {
+      outcome: "window";
+      checkout: ReviewCheckout;
+      revision: Sha256Hex;
+      size: number;
+      offset: number;
+      digest: Sha256Hex;
+      verify: boolean;
+      bytes: Uint8Array; // one bounded attachment, up to 512 KiB or the end of the file
+      openFile?: ReviewFileOffer;
+    }
+  | { outcome: "verified" }
   | {
       outcome: "lines";
       path: string;
       lines: string[];
       firstLine: number;
       totalLines: number;
-      openFile?: ReviewFileOffer; // a working file only, supplied together with checkout
-      checkout?: ReviewCheckout;
     }
-  | { outcome: "binary"; openFile?: ReviewFileOffer; checkout?: ReviewCheckout }
-  | { outcome: "stale" }
+  | { outcome: "binary" }
+  | { outcome: "stale" } // reload after a change to the working source
   | { outcome: "unreadable"; reason: "permissionDenied" | "notRegularFile" };
 
 // The four ship acts. The preview and the act are built by the same daemon code, so the

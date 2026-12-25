@@ -53,6 +53,7 @@ pub(crate) enum Work {
     ReviewFiles(PathBuf, Vec<FilesystemPath>),
     Document(
         PathBuf,
+        sidekicks_contracts::repo::git_reads::ReviewCheckout,
         sidekicks_contracts::repo::git_reads::ProjectFileReadRequest,
     ),
     ReplyPaths(
@@ -120,9 +121,9 @@ pub async fn serve(
             crate::git::apply::serve(git, &path, stream).await
         }
         Work::Git(command) => transport::serve(git, command, stream).await,
-        Work::Document(root, request) => {
+        Work::Document(root, checkout, request) => {
             require_absolute(&root)?;
-            crate::git::diff::document::serve(git, &root, request, stream).await
+            crate::git::diff::document::serve(git, &root, checkout, request, stream).await
         }
         Work::ReplyPaths(root, folder, is_managed, request) => {
             require_absolute(&root)?;

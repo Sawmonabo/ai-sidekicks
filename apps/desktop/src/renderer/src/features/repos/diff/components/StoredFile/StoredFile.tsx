@@ -3,9 +3,8 @@ import "./StoredFile.css";
 import { useCallback, useState } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { FileReadFailure } from "#renderer/components/Nothing/FileReadFailure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
@@ -19,6 +18,7 @@ import { useSavedFilePresence } from "../../hooks/useSavedFilePresence.js";
 import { FileLines } from "./FileLines.js";
 import { readVersion, VersionComparison, type FileVersion } from "./version-reader.js";
 import { FileActions } from "../FileActions.js";
+import { FilePathLabel } from "../FilePathLabel.js";
 
 /** A session's saved file, always comparing with its own predecessor, independent of Git. */
 export function StoredFile({
@@ -55,7 +55,7 @@ export function StoredFile({
   return (
     <div className="meridian-stored-file">
       <div className="meridian-stored-file__path">
-        {title && <WireFigure value={title} truncate />}
+        {title && <FilePathLabel path={title} />}
         {file?.path &&
           (session ? (
             <SavedPathActions
@@ -110,13 +110,7 @@ export function StoredFile({
         </div>
       )}
       {reply?.status === "refused" ? (
-        <Nothing
-          kind="error"
-          placement="block"
-          title="Couldn't load file"
-          action={<TryAgainButton onPress={retry} />}
-          attempt={reply.refusal}
-        />
+        <FileReadFailure failure={reply.refusal} retry={retry} />
       ) : file === undefined ? (
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
       ) : file.pages === undefined ? (
@@ -193,16 +187,7 @@ function CompareVersions({
   );
   const { reply, retry } = useDaemonRead(read);
   if (!reply) return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
-  if (reply.status === "refused")
-    return (
-      <Nothing
-        kind="error"
-        placement="block"
-        title="Couldn't load file"
-        action={<TryAgainButton onPress={retry} />}
-        attempt={reply.refusal}
-      />
-    );
+  if (reply.status === "refused") return <FileReadFailure failure={reply.refusal} retry={retry} />;
   return reply.value === undefined || file.pages === undefined ? (
     <p>{NO_PREVIEW_LINE}</p>
   ) : (

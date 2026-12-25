@@ -83,6 +83,29 @@ impl WslStream {
         self.receiver.read_reply().await
     }
 
+    /// Sends one bounded binary reply. Returns an error for an oversized or stalled transfer.
+    pub async fn reply_bytes(mut self, bytes: &[u8]) -> io::Result<()> {
+        check_size(bytes.len())?;
+        tokio::time::timeout(super::CALL_DEADLINE, async {
+            self.reply(&bytes.len()).await?;
+            self.write_all(bytes).await
+        })
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
+    }
+
+    /// Reads one bounded binary reply. A timeout, failed frame or short read ends this stream.
+    pub async fn read_bytes_reply(mut self) -> io::Result<Bytes> {
+        tokio::time::timeout(super::CALL_DEADLINE, async {
+            let length = check_size(self.read_reply().await?)?;
+            let mut bytes = vec![0; length];
+            self.read_exact(&mut bytes).await?;
+            Ok(bytes.into())
+        })
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
+    }
+
     // Held until the guest operation returns so an early failure can still reach the caller.
     pub(super) fn completion(&self) -> WslSender {
         WslSender {
@@ -177,7 +200,10 @@ pub async fn read_frame<T: DeserializeOwned>(
 }
 
 fn frame_size(length: u32) -> io::Result<usize> {
-    let size = (length & !FAILURE) as usize;
+    check_size((length & !FAILURE) as usize)
+}
+
+fn check_size(size: usize) -> io::Result<usize> {
     if size > MAX_FRAME_BYTES {
         return Err(invalid_data("the message exceeds its size limit"));
     }

@@ -86,23 +86,8 @@
   color: var(--meridian-text);
 }
 
-/* The path is what a reader scans: it takes the measure and truncates from the start, since a
-   change set's files differ in their tails. */
-.meridian-diff-files__path {
-  display: inline-flex;
+.meridian-diff-files__all {
   flex: 1 1 auto;
-  min-inline-size: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  font-family: var(--meridian-font-mono);
-}
-
-.meridian-diff-files__folder {
-  min-inline-size: 0;
-  overflow: hidden;
-  direction: rtl;
-  color: var(--meridian-text-muted);
-  text-overflow: ellipsis;
 }
 
 /* What the extended headers said, where a change is in no hunk. Sans so it reads as the

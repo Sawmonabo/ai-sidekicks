@@ -81,7 +81,7 @@ export function useCheckoutDiff(
       return {
         comparison,
         revision: (previous?.revision ?? 0) + (changed ? 1 : 0),
-        ...(target === undefined ? {} : { target }),
+        ...(target && { target: { ...target } }),
       };
     });
   }
@@ -112,8 +112,10 @@ export function useCheckoutDiff(
         return {
           state: { kind: "loaded", value: model },
           filePath,
-          fileTarget: file && selection?.target,
-          fileVisit: filePath ? file?.visit : undefined,
+          shownTarget: selection?.target,
+          // A refresh may drop a removed patch while the reader has chosen another file.
+          // Keep the same visit without opening a missing patch as a standalone file.
+          fileVisit: file?.visit,
           comparison: selection?.comparison,
           revision: selection?.revision,
           change,
@@ -127,6 +129,7 @@ export function useCheckoutDiff(
     const anchor = selection?.target?.comparison;
     if (
       !selection ||
+      selection.refresh ||
       value.revision !== selection.revision ||
       !anchor ||
       !("headCommitId" in anchor) ||
@@ -150,12 +153,19 @@ export function useCheckoutDiff(
     );
   }, [selection, value]);
   const isCurrent = value.state.kind === "loaded" && value.revision === selection?.revision;
+  // A note or thread can open against an already loaded comparison. Retain the actual
+  // displayed anchor through a reload, even when the original read predated that press.
+  const target = isCurrent
+    ? selection?.target
+    : selection?.refresh
+      ? selection.refresh.shownTarget
+      : value.shownTarget;
   return {
     ...value,
     comparison: value.comparison ?? selection?.comparison,
     isCurrent,
     filePath: value.filePath,
-    target: isCurrent ? selection?.target : value.fileTarget,
+    target,
     showNotes,
     select,
     openNotes: () => {
@@ -173,9 +183,12 @@ export function useCheckoutDiff(
                 ? selectAllCommits(previous.comparison)
                 : { scope: "changeRequest", sessionId, changeRequestNumber: requestNumber },
             revision: previous.revision + 1,
-            ...(requestNumber === undefined && previous.file
-              ? { file: previous.file, ...(previous.target && { target: previous.target }) }
-              : {}),
+            refresh: { shownTarget: target },
+            ...(requestNumber === undefined &&
+              selectedCommit(previous.comparison) === undefined && {
+                ...(previous.file && { file: previous.file }),
+                ...(previous.target && { target: previous.target }),
+              }),
           },
       );
     },
@@ -197,13 +210,14 @@ interface Selection {
   readonly file?: ReviewFile & { readonly visit: number };
   readonly supplied?: DaemonReply<GitDiffReadResponse>;
   readonly target?: ReviewLine;
+  readonly refresh?: { readonly shownTarget: ReviewLine | undefined };
   readonly revision: number;
 }
 
 interface Reading {
   readonly state: PushDrivenReadState<DiffModel>;
   readonly filePath?: string | undefined;
-  readonly fileTarget?: ReviewLine | undefined;
+  readonly shownTarget?: ReviewLine | undefined;
   readonly fileVisit?: number | undefined;
   readonly comparison?: CheckoutComparison | undefined;
   readonly revision?: number | undefined;

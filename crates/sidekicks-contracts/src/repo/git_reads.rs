@@ -1,21 +1,30 @@
-//! The git reads the panes make: the branch list both base pickers use, reading a file's lines by
+//! The git reads the panes make: the branch list both base pickers use, reading file content by
 //! path or by blob, and the signal that a session's working folder changed.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::git::local::DiffFileUnreadableReason;
 use crate::git::shared::GitRefName;
+use crate::jsonrpc::framing::MAX_ATTACHMENT_BYTES;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::{RepoMountId, WorkspaceId};
 use crate::session::id::SessionId;
-use crate::typescript::{Definition, TypeScriptModule};
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
+use crate::wire::attachment::Bytes;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
+use crate::wire::list::BoundedVec;
 use crate::wire::text::{FreeFormText, pattern_text};
 use crate::worktree::lifecycle::WorktreeId;
+
+ts_constants! {
+    /// Bound the disk work of one verification to the normal attachment budget.
+    pub const PROJECT_FILE_VERIFY_WINDOWS: usize = MAX_ATTACHMENT_BYTES / ARTIFACT_CHUNK_MAX_BYTES;
+}
 
 pattern_text! {
     /// A git object name as git prints it: 40 lower-case hex digits for SHA-1, 64 for SHA-256.
@@ -209,8 +218,45 @@ pub struct ProjectFileLineRange {
     pub count: SafeInt<1>,
 }
 
-/// Declares one form of a `project.file.read` request: the members both forms share, then the
-/// form's own.
+/// A digest of a previously indexed range, starting at a byte offset in the source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectFileRangeDigest {
+    /// First byte of this range, counted from zero.
+    pub offset: SafeInt<0>,
+    /// SHA-256 of the entire range returned by that read.
+    pub digest: Sha256Hex,
+}
+
+/// A subsequent working file read or a disk-side check of an indexed group of ranges.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ProjectFileWindow {
+    /// Read from a selected revision. Reopening a range checks its exact bytes.
+    Read {
+        /// The version selected at open, bound to the checkout, path and file facts.
+        revision: Sha256Hex,
+        /// The first byte to return, counted from zero.
+        offset: SafeInt<0>,
+        /// The digest of that range when the reader has already seen it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Sha256Hex")]
+        digest: Option<Sha256Hex>,
+    },
+    /// Compare the ranges locally without transferring the source again.
+    Verify {
+        /// The version selected at open.
+        revision: Sha256Hex,
+        /// Ranges from that revision, bounded by the disk work of one call.
+        ranges: BoundedVec<ProjectFileRangeDigest, 1, PROJECT_FILE_VERIFY_WINDOWS>,
+    },
+}
+
+/// The common address of a file read, followed by the selector for each source.
 macro_rules! file_read_request {
     ($(#[doc = $doc:literal])+ pub struct $name:ident { $($own:tt)* }) => {
         $(#[doc = $doc])+
@@ -231,14 +277,6 @@ macro_rules! file_read_request {
             /// The file, inside the working folder.
             pub path: FilesystemPath,
             $($own)*
-            /// The lines to read; absent reads the whole file.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "ProjectFileLineRange")]
-            pub lines: Option<ProjectFileLineRange>,
         }
     };
 }
@@ -251,6 +289,22 @@ file_read_request! {
         pub blob_id: GitObjectId,
         /// The side.
         pub side: ProjectFileSide,
+        /// The lines to read from the comparison.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ProjectFileLineRange")]
+        pub lines: Option<ProjectFileLineRange>,
+        /// Only a standalone working file selects a byte range.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub window: Option<Never>,
     }
 }
 
@@ -273,6 +327,22 @@ file_read_request! {
         )]
         #[schemars(with = "Never")]
         pub side: Option<Never>,
+        /// Only a gap read selects a line range.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub lines: Option<Never>,
+        /// Omit on opening. Later reads must name the original revision.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ProjectFileWindow")]
+        pub window: Option<ProjectFileWindow>,
     }
 }
 
@@ -288,9 +358,8 @@ pub enum ProjectFileReadRequest {
     WorkingFile(ProjectWorkingFileReadRequest),
 }
 
-/// The `project.file.read` result: the lines read; `stale` when the working-tree side no longer
-/// holds the blob the diff was read at, so the pane shows its reload mark; `binary` when the file
-/// is not text.
+/// A working file travels as byte ranges, so a line can cross any number of replies.
+/// A comparison reads its lines at the requested blob.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     tag = "outcome",
@@ -310,7 +379,24 @@ pub enum ProjectFileReadResponse {
         first_line: SafeInt<1>,
         /// How many lines the file has.
         total_lines: SafeInt<0>,
-        /// A checked editor target, only for a regular working file.
+    },
+    /// One exact range of a working file. Only the initial read grants an editor action.
+    Window {
+        /// The checkout checked before and after the read.
+        checkout: ReviewCheckout,
+        /// The version every range of this file must name.
+        revision: Sha256Hex,
+        /// Size of the file in bytes.
+        size: SafeInt<0>,
+        /// The first byte in this range.
+        offset: SafeInt<0>,
+        /// The range's SHA-256 digest.
+        digest: Sha256Hex,
+        /// Exact bytes including any line endings, up to one file window.
+        bytes: Bytes<0, ARTIFACT_CHUNK_MAX_BYTES>,
+        /// Whether the reader needs a disk-side check before displaying this scan.
+        verify: bool,
+        /// A checked editor target for the selected working file.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -318,36 +404,13 @@ pub enum ProjectFileReadResponse {
         )]
         #[schemars(with = "ReviewFileOffer")]
         open_file: Option<ReviewFileOffer>,
-        /// The checkout that offered the working file, absent for a gap.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "ReviewCheckout")]
-        checkout: Option<ReviewCheckout>,
     },
-    /// The working-tree side no longer holds the blob.
+    /// The selected group still matches the bytes that were indexed.
+    Verified {},
+    /// The file no longer matches the displayed source.
     Stale {},
-    /// The file is not text.
-    Binary {
-        /// A checked editor target, only for a regular working file.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "ReviewFileOffer")]
-        open_file: Option<ReviewFileOffer>,
-        /// The checkout that offered the working file, absent for a gap.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "ReviewCheckout")]
-        checkout: Option<ReviewCheckout>,
-    },
+    /// A line read found non-text content.
+    Binary {},
     /// The path was inaccessible or did not name a file this checkout can show.
     Unreadable {
         /// Why no lines were returned.
@@ -392,8 +455,8 @@ pub struct WorkingTreeChange {
 /// The TypeScript module of the git reads the panes make.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "repo/git-reads",
-    doc: "The git reads the panes make: the branch list, reading a file's lines by path or by \
-          blob, and the signal that a session's working folder changed.",
+    doc: "The git reads the panes make: the branch list, working file byte ranges, gap lines \
+          from a comparison, and the signal that a session's working folder changed.",
     definitions: &[
         Definition::read::<GitObjectId>(),
         Definition::read::<ProjectBranchCheckRequest>(),
@@ -409,12 +472,14 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ReviewFileOrigin>(),
         Definition::read::<ProjectFileSide>(),
         Definition::read::<ProjectFileLineRange>(),
+        Definition::read::<ProjectFileRangeDigest>(),
+        Definition::read::<ProjectFileWindow>(),
         Definition::read::<ProjectFileReadRequest>(),
         Definition::read::<ProjectFileReadResponse>(),
         Definition::read::<SessionWorkingFolderSubscribeRequest>(),
         Definition::read::<WorkingTreeChangeMode>(),
         Definition::read::<WorkingTreeChange>(),
     ],
-    constants: &[],
+    constants: TS_CONSTANTS,
     method_tables: &[],
 };

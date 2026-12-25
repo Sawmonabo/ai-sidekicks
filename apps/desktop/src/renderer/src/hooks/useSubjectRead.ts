@@ -31,14 +31,14 @@ export interface SubjectReadProjection<TValue, TState> {
  * starts the read over, so the call a caller passes must be stable across renders.
  * `readRevision` asks the same question again when the answer went stale under a
  * subject that did not move; the previous answer stays on screen until the new one
- * lands.
+ * lands. Use a stable version object when a new source snapshot is the refresh signal.
  */
 export function useSubjectRead<TValue, TState>(
   subject: object,
   key: SubjectKey,
   read: (key: SubjectKey, signal: AbortSignal) => Promise<TValue> | undefined,
   project: SubjectReadProjection<TValue, TState>,
-  readRevision = 0,
+  readRevision: number | object = 0,
 ): {
   readonly value: TState;
   readonly publish: SubjectScopedPublish<TState>;

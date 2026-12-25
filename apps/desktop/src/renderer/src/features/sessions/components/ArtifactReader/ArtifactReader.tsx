@@ -7,9 +7,8 @@ import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 import { PicturePreview } from "#renderer/components/PicturePreview/PicturePreview.js";
 import { FileReaderDialog } from "#renderer/components/FileReaderDialog/FileReaderDialog.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { FileReadFailure } from "#renderer/components/Nothing/FileReadFailure.js";
 import { PlanDocument } from "#renderer/components/PlanDocument/PlanDocument.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { usePlanDocument } from "#renderer/registries/screens/hooks/usePlanDocument.js";
 import {
   readArtifactPage,
@@ -110,13 +109,7 @@ function ReaderDialog({ request, session, bridge, close }: DialogProps): React.J
       {reply === undefined ? (
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
       ) : reply.status === "refused" ? (
-        <Nothing
-          kind="error"
-          placement="block"
-          title="Couldn't load file"
-          action={<TryAgainButton onPress={retry} />}
-          attempt={reply.refusal}
-        />
+        <FileReadFailure failure={reply.refusal} retry={retry} />
       ) : reply.value.kind === "plan" ? (
         <ReadPlan
           session={session}

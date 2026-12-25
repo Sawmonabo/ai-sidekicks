@@ -126,6 +126,8 @@ export interface DiffFile {
 
 /** A whole diff, as the pane and the inline card render it. */
 export interface DiffModel {
+  /** The checkout that supplied this comparison, also required when opening a working file. */
+  readonly checkout?: GitDiffReadResponse["checkout"];
   /** The reviewed tip and address stay with the patch through host updates. */
   readonly headCommitId?: GitDiffReadResponse["headCommitId"];
   readonly requestUrl?: GitDiffReadResponse["requestUrl"];

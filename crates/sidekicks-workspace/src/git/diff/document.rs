@@ -2,19 +2,20 @@
 //! path, even when the session started in a subdirectory. Resolve both on the owning disk.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read as _};
+use std::io::{self, BufRead, Read as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
+use sidekicks_contracts::jsonrpc::framing::MessageBody;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{
     ProjectFileLineRange, ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide,
-    ReviewCheckout, ReviewFileOffer, ReviewFileOrigin,
+    ReviewCheckout, ReviewFileOrigin,
 };
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
@@ -22,12 +23,12 @@ use sidekicks_contracts::transcript::path::{
     SavedPathAction, SavedPathPresence, TRANSCRIPT_PATH_BATCH, TranscriptFile, TranscriptPath,
     TranscriptPathResolveRequest,
 };
+use sidekicks_contracts::wire::attachment;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{PathRules, entry_identity, real_path};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use unicode_normalization::UnicodeNormalization as _;
 
 use super::DiffError;
@@ -39,6 +40,8 @@ use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
 use crate::managed::ManagedFile;
 use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
 use crate::wsl::{Request, Work, distribution_place};
+
+mod working;
 
 /// Resolves candidate links on the session's own disk, or rechecks just the checkout for a
 /// subsequent read. A checkout that disappeared or changed during the check returns `None` so
@@ -494,112 +497,97 @@ pub async fn read_document(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
+    checkout: ReviewCheckout,
     request: ProjectFileReadRequest,
 ) -> Result<ProjectFileReadResponse, DiffError> {
     if let Some(distribution) = distribution_place(place) {
-        let work = Request(Work::Document(root.to_owned(), request));
-        let mut stream = wsl::open(git.spawner(), distribution, &work).await?;
-        let length: usize = stream.read_reply().await?;
-        let mut bytes = Vec::new();
-        if stream.take(length as u64).read_to_end(&mut bytes).await? != length {
-            return Err(DiffError::Incomplete);
-        }
-        return serde_json::from_slice(&bytes).map_err(|error| io::Error::other(error).into());
+        let work = Request(Work::Document(root.to_owned(), checkout, request));
+        let stream = wsl::open(git.spawner(), distribution, &work).await?;
+        let bytes = stream.read_bytes_reply().await?;
+        let body = MessageBody::decode(bytes).map_err(io::Error::other)?;
+        return attachment::parse_received(&body.json, body.attachments)
+            .map_err(|error| io::Error::other(error).into());
     }
-    read_local(git, root, request).await
+    read_local(git, root, checkout, request).await
 }
 
-/// Streams the whole reply so a file need not fit a distribution control message.
+/// Send a bounded reply using the same attachment framing as the outer read.
+/// A local read or transport error closes this operation.
 pub(crate) async fn serve(
     git: &GitRunner,
     root: &Path,
+    checkout: ReviewCheckout,
     request: ProjectFileReadRequest,
-    mut stream: WslStream,
+    stream: WslStream,
 ) -> io::Result<()> {
-    let reply = read_local(git, root, request)
+    let reply = read_local(git, root, checkout, request)
         .await
         .map_err(io::Error::other)?;
-    let bytes = serde_json::to_vec(&reply)?;
-    stream.reply(&bytes.len()).await?;
-    stream.write_all(&bytes).await
+    let (json, attachments) = attachment::write(&reply)?;
+    let bytes = MessageBody {
+        json: json.into(),
+        attachments,
+    }
+    .encode()
+    .map_err(io::Error::other)?;
+    stream.reply_bytes(&bytes).await
 }
 
 async fn read_local(
     git: &GitRunner,
     root: &Path,
+    checkout: ReviewCheckout,
     request: ProjectFileReadRequest,
 ) -> Result<ProjectFileReadResponse, DiffError> {
-    let (path, lines, gap) = match request {
-        ProjectFileReadRequest::WorkingFile(file) => (file.path, file.lines, None),
-        ProjectFileReadRequest::Gap(file) => {
-            (file.path, file.lines, Some((file.blob_id, file.side)))
+    let gap = match request {
+        ProjectFileReadRequest::WorkingFile(file) => {
+            return Ok(working::read(root, checkout, file).await?);
         }
+        ProjectFileReadRequest::Gap(file) => file,
     };
+    let (path, lines, blob) = (gap.path, gap.lines, gap.blob_id);
     let relative = Path::new(path.as_str());
     if !is_checkout_path(relative) {
         return Ok(unreadable(DiffFileUnreadableReason::NotRegularFile));
     }
     let absolute = root.join(relative);
     let command = |args: &[&str]| GitCall::read(background_read(root, args));
-    if let Some((blob, ProjectFileSide::Committed)) = &gap {
+    if gap.side == ProjectFileSide::Committed {
         if !read_within_ceiling(root, |root| Ok(real_path(root)? == root)).await? {
             return Ok(unreadable(DiffFileUnreadableReason::NotRegularFile));
         }
         let result = git
             .run(None, command(&["cat-file", "blob", blob.as_str()]))
             .await?;
-        return Ok(extract_lines(path, None, result.stdout.as_slice(), lines)?);
+        return Ok(extract_lines(path, result.stdout.as_slice(), lines)?);
     }
 
-    let is_gap = gap.is_some();
     let read = read_within_ceiling(root, move |root| {
         if real_path(root)? != root {
-            return Ok((unreadable(DiffFileUnreadableReason::NotRegularFile), None));
+            return Ok(None);
         }
         let Some(mut file) = open_checkout_file(root, &absolute)? else {
-            return Ok((
-                if gap.is_some() {
-                    ProjectFileReadResponse::Stale {}
-                } else {
-                    unreadable(DiffFileUnreadableReason::NotRegularFile)
-                },
-                None,
-            ));
+            return Ok(None);
         };
-        if let Some((blob, _)) = gap {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            let reply = extract_lines(path, None, bytes.as_slice(), lines)?;
-            return Ok((reply, Some((blob, bytes))));
-        }
-        let open_file = absolute
-            .to_str()
-            .and_then(|path| FilesystemPath::new(path.to_owned()).ok())
-            .map(|name| file_offer(name, &file))
-            .transpose()?;
-        // Keep only the requested lines. A whole file never needs a second copy of its bytes.
-        Ok((
-            extract_lines(path, open_file, BufReader::new(file), lines)?,
-            None,
-        ))
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let reply = extract_lines(path, bytes.as_slice(), lines)?;
+        Ok(Some((bytes, reply)))
     })
     .await;
-    let (reply, working_gap) = match read {
-        Ok(answer) => answer,
-        Err(error) if is_gap && is_missing_entry(&error) => {
-            return Ok(ProjectFileReadResponse::Stale {});
-        }
+    let (bytes, reply) = match read {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Ok(ProjectFileReadResponse::Stale {}),
+        Err(error) if is_missing_entry(&error) => return Ok(ProjectFileReadResponse::Stale {}),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             return Ok(unreadable(DiffFileUnreadableReason::PermissionDenied));
         }
         Err(error) => return Err(error.into()),
     };
-    if let Some((blob, bytes)) = working_gap {
-        let call = command(&["hash-object", "--stdin"]).with_input(bytes);
-        let result = git.run(None, call).await?;
-        if strip_line_end(result.stdout) != blob.as_str().as_bytes() {
-            return Ok(ProjectFileReadResponse::Stale {});
-        }
+    let call = command(&["hash-object", "--stdin"]).with_input(bytes);
+    let result = git.run(None, call).await?;
+    if strip_line_end(result.stdout) != blob.as_str().as_bytes() {
+        return Ok(ProjectFileReadResponse::Stale {});
     }
     Ok(reply)
 }
@@ -610,7 +598,6 @@ fn unreadable(reason: DiffFileUnreadableReason) -> ProjectFileReadResponse {
 
 fn extract_lines(
     path: FilesystemPath,
-    open_file: Option<ReviewFileOffer>,
     reader: impl BufRead,
     range: Option<ProjectFileLineRange>,
 ) -> io::Result<ProjectFileReadResponse> {
@@ -623,12 +610,7 @@ fn extract_lines(
         let line = match line {
             Ok(line) if !line.contains('\0') => line,
             Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
-            _ => {
-                return Ok(ProjectFileReadResponse::Binary {
-                    open_file,
-                    checkout: None,
-                });
-            }
+            _ => return Ok(ProjectFileReadResponse::Binary {}),
         };
         if total >= start && total - start < count {
             lines.push(line);
@@ -637,8 +619,6 @@ fn extract_lines(
     }
     Ok(ProjectFileReadResponse::Lines {
         path,
-        open_file,
-        checkout: None,
         first_line,
         lines,
         total_lines: SafeInt::new(total).expect("line count fits memory"),

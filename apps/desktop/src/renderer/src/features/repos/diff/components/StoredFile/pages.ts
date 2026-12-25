@@ -1,20 +1,32 @@
-// A saved version is immutable. The index retains one seek point per byte window, not a
-// string or offset per line. Only the pages currently being read need line offsets.
+// The same byte index serves immutable saved versions and revision-checked working files.
+// Only the pages currently being read need per-line offsets.
 
 import { ARTIFACT_CHUNK_MAX_BYTES } from "@ai-sidekicks/contracts/artifacts/ingest";
 import { decodeArtifactPayloadText } from "@ai-sidekicks/contracts/artifacts/payload-decoding";
+import {
+  PROJECT_FILE_VERIFY_WINDOWS,
+  type ProjectFileRangeDigest,
+  type ProjectFileWindow,
+} from "@ai-sidekicks/contracts/repo/git-reads";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { wideHashOf } from "#renderer/lib/text/hash.js";
 import { artifactTextBoundary } from "#renderer/services/artifacts/payload-read.js";
 import { abandonedReadRefusal } from "#renderer/services/daemon/reply.js";
 
-/** Ranges refer to the exact manifest selected by the first reply. */
+/** A range of an immutable artifact or of a working file whose bytes must be rechecked. */
+export interface FileRange {
+  readonly bytes: Uint8Array;
+  readonly digest?: string;
+}
+
+/** Ranges refer to the exact source selected by the first reply. */
 export type ReadBytes = (
   offset: number,
   length: number,
   signal: AbortSignal,
-) => Promise<Uint8Array>;
+  digest?: string,
+) => Promise<FileRange>;
 
 /** A source row. Only lines longer than one display page have continuation rows. */
 export interface FileRow {
@@ -24,6 +36,20 @@ export interface FileRow {
   /** The original line ending participates in comparison, even though the view omits it. */
   readonly raw: string;
 }
+
+function rowCount(text: string): number {
+  let count = 0;
+  for (let index = 0; index < text.length; ) {
+    count++;
+    const end = text.indexOf("\n", index);
+    if (end === -1) break;
+    index = end + 1;
+  }
+  return count;
+}
+
+// Bound a wrapped row's measured height even when an entire version occupies one line.
+const DISPLAY_PAGE_BYTES = 4_096;
 
 /** Seek by displayed row or logical line, keeping at most two decoded pages across the seam. */
 export class FilePages {
@@ -45,7 +71,7 @@ export class FilePages {
 
   /** Verify UTF-8 and count rows without retaining the scan. A binary version has no pages. */
   public static async open(
-    first: Uint8Array,
+    first: FileRange,
     size: number,
     read: ReadBytes,
     signal: AbortSignal,
@@ -57,7 +83,12 @@ export class FilePages {
     let split: Page | undefined;
     while (offset < size) {
       const windowStart = offset;
-      const bytes = offset === 0 ? first : await read(offset, ARTIFACT_CHUNK_MAX_BYTES, signal);
+      const { bytes, digest } =
+        offset === 0 ? first : await read(offset, ARTIFACT_CHUNK_MAX_BYTES, signal);
+      if (isReadAbandoned(signal)) throw new RefusalError(abandonedReadRefusal());
+      if (bytes.length !== Math.min(ARTIFACT_CHUNK_MAX_BYTES, size - offset)) {
+        throw new Error("The file range was incomplete.");
+      }
       const final = offset + bytes.length === size;
       // Omit the initial encoding marker before choosing boundaries. A first long line
       // keeps the same split points after a line is inserted ahead of it.
@@ -78,6 +109,7 @@ export class FilePages {
           const continues = offset + length < size && !text.endsWith("\n");
           const page: Page = {
             windowStart,
+            digest,
             offset,
             length,
             firstRow,
@@ -102,7 +134,7 @@ export class FilePages {
         start += length;
       }
     }
-    return new FilePages(pages, read, first);
+    return new FilePages(pages, read, first.bytes);
   }
 
   /** The first fragment of a one-based logical line, or the end sentinel. */
@@ -110,6 +142,43 @@ export class FilePages {
     if (line > this.lineCount) return this.rowCount;
     const page = this.#find(line, true);
     return page.firstRow + line - page.firstLine;
+  }
+
+  /** Restore the logical line and continuation nearest a working file's previous top row. */
+  public correspondingRow(before: FilePages, row: number): number {
+    if (this.lineCount === 0 || before.lineCount === 0) return 0;
+    const at = Math.min(row, before.rowCount - 1);
+    const page = before.#find(at, false);
+    const line = page.firstLine + at - page.firstRow;
+    const fragment = at - before.rowOf(line);
+    const target = Math.min(line, this.lineCount);
+    return Math.min(this.rowOf(target) + fragment, this.rowOf(target + 1) - 1);
+  }
+
+  /** Keep a working view mounted when its scan verified every indexed range unchanged. */
+  public matchesRanges(before: FilePages): boolean {
+    if (this.#pages.length !== before.#pages.length) return false;
+    return this.#pages.every((page, index) => {
+      const previous = before.#pages[index];
+      return page.digest !== undefined && previous?.digest === page.digest;
+    });
+  }
+
+  /** Reuse the retained digests one bounded group at a time, once per transport window. */
+  public *verificationGroups(): Generator<VerificationGroup> {
+    let group: ProjectFileRangeDigest[] = [];
+    let previous: number | undefined;
+    for (const { windowStart, digest } of this.#pages) {
+      if (windowStart === previous) continue;
+      if (digest === undefined) throw new Error("The file range has no digest.");
+      group.push({ offset: windowStart, digest });
+      if (group.length === PROJECT_FILE_VERIFY_WINDOWS && isVerificationGroup(group)) {
+        yield group;
+        group = [];
+      }
+      previous = windowStart;
+    }
+    if (isVerificationGroup(group)) yield group;
   }
 
   /** Preserve a common tail even when an insertion spans many comparison windows. */
@@ -213,7 +282,8 @@ export class FilePages {
       const { windowStart } = page;
       const bytes =
         this.#windows.get(windowStart) ??
-        (await this.#read(windowStart, ARTIFACT_CHUNK_MAX_BYTES, signal));
+        (await this.#read(windowStart, ARTIFACT_CHUNK_MAX_BYTES, signal, page.digest)).bytes;
+      if (isReadAbandoned(signal)) throw new RefusalError(abandonedReadRefusal());
       retain(this.#windows, windowStart, bytes);
       const start = page.offset - windowStart;
       const text = decode(bytes.subarray(start, start + page.length), page.offset);
@@ -225,12 +295,16 @@ export class FilePages {
   }
 }
 
-// Bound a wrapped row's measured height even when an entire version occupies one line.
-const DISPLAY_PAGE_BYTES = 4_096;
+type VerificationGroup = Extract<ProjectFileWindow, { kind: "verify" }>["ranges"];
+
+function isVerificationGroup(group: ProjectFileRangeDigest[]): group is VerificationGroup {
+  return group.length > 0 && group.length <= PROJECT_FILE_VERIFY_WINDOWS;
+}
 
 interface Page {
   candidate?: string;
   readonly windowStart: number;
+  readonly digest: string | undefined;
   readonly offset: number;
   readonly length: number;
   readonly firstRow: number;
@@ -290,15 +364,4 @@ function decode(bytes: Uint8Array, offset: number): string | undefined {
   if (bytes.includes(0)) return undefined;
   const content = decodeArtifactPayloadText(bytes, offset);
   return content.status === "text" ? content.text : undefined;
-}
-
-function rowCount(text: string): number {
-  let count = 0;
-  for (let index = 0; index < text.length; ) {
-    count++;
-    const end = text.indexOf("\n", index);
-    if (end === -1) break;
-    index = end + 1;
-  }
-  return count;
 }

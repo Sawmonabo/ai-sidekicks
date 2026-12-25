@@ -134,27 +134,25 @@ pub(crate) fn register_git_diff(
                         (file.session_id, file.checkout.as_ref())
                     }
                 };
+                let selected = tokio::sync::OnceCell::new();
                 read(context, "Couldn't load file", || async {
                     let (project, origin) = files.project(session_id, checkout).await?;
-                    let mut document = read_document(
+                    if selected.get_or_init(|| async { origin.clone() }).await != &origin {
+                        return Err(ReviewError::Unavailable);
+                    }
+                    let document = read_document(
                         &files.git,
                         project.place.as_ref(),
                         &project.root,
+                        origin.clone(),
                         request.clone(),
                     )
                     .await?;
                     files.require_checkout(session_id, &origin).await?;
-                    if let ProjectFileReadResponse::Lines {
-                        open_file: Some(_),
-                        checkout,
-                        ..
-                    }
-                    | ProjectFileReadResponse::Binary {
-                        open_file: Some(_),
-                        checkout,
-                    } = &mut document
+                    if let ProjectFileReadResponse::Window { checkout, .. } = &document
+                        && *checkout != origin
                     {
-                        *checkout = Some(origin);
+                        return Err(ReviewError::Unavailable);
                     }
                     Ok(document)
                 })

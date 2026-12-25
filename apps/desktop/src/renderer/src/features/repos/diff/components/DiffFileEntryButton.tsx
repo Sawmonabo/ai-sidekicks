@@ -4,6 +4,7 @@ import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { type WindowedRowTargetProps } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { type DiffFileListEntry } from "../file-entries.js";
+import { FilePathLabel } from "./FilePathLabel.js";
 import { DiffStepMark } from "./DiffStepMark.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 
@@ -49,20 +50,14 @@ export function DiffFileEntryButton({
 
 /** A row's words and figures: the reset's file count, or one file's path, notes and counts. */
 function renderEntryFace(entry: DiffFileListEntry): React.JSX.Element {
-  const split = entry.kind === "file" ? entry.path.lastIndexOf("/") + 1 : 0;
   return entry.kind === "all-files" ? (
     <>
-      <span className="meridian-diff-files__path">All files</span>
+      <span className="meridian-diff-files__all">All files</span>
       <DerivedFigure text={formatCount(entry.fileCount)} />
     </>
   ) : (
     <>
-      <span className="meridian-diff-files__path" data-hover-label-overflow="">
-        <bdi className="meridian-diff-files__folder" data-hover-label-overflow="">
-          {entry.path.slice(0, split)}
-        </bdi>
-        <bdi>{entry.path.slice(split)}</bdi>
-      </span>
+      <FilePathLabel path={entry.path} rowHasLabel />
       {entry.newestTurn === undefined ? null : <span>turn {formatCount(entry.newestTurn)}</span>}
       {entry.stepName === undefined ? null : <DiffStepMark stepName={entry.stepName} />}
       {entry.changeNotes.length === 0 ? null : (

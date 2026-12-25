@@ -5,8 +5,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { HighlightedRange } from "#renderer/components/Markdown/highlight/HighlightedSource.js";
 import { useCodeSpans } from "#renderer/components/Markdown/highlight/hooks/useCodeSpans.js";
 import { useSyntaxSelection } from "#renderer/components/Markdown/highlight/hooks/useSyntaxSelection.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { useCodeSpanReader } from "#renderer/services/highlight/hooks/useCodeSpanReader.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useFileWindow, type FileSource } from "../../hooks/useFileWindow.js";
@@ -14,6 +13,7 @@ import { diffGutterDigitCount } from "../../rows/gutter.js";
 import { DIFF_LINE_KIND_LABELS, DIFF_NO_NEWLINE_AT_END_LABEL } from "../../rows/row-text.js";
 import { fileLanguage, syntaxSource, syntaxWindowEnd, SYNTAX_WINDOW_LINES } from "../../syntax.js";
 import type { ComparedRow } from "./version-reader.js";
+import { FileWindowFailure } from "./FileWindowFailure.js";
 
 /** A working file or one immutable version, optionally compared with its predecessor. */
 export function FileLines(props: FileProps): React.JSX.Element {
@@ -21,7 +21,9 @@ export function FileLines(props: FileProps): React.JSX.Element {
   const clock = useClock();
   const whenUnselected = useSyntaxSelection(scroller);
   const view = useFileWindow(props, scroller);
-  const { items, start, virtualizer, held, failure, retry, jump, loading, widestNumber } = view;
+  const { items, start, virtualizer, held, jump, loading, widestNumber } = view;
+  const failure = props.reloadFailure ?? view.failure;
+  const retry = props.reloadFailure && props.reload ? props.reload : view.retry;
   const blocks = useMemo(() => (held ? splitForSyntax(held) : []), [held]);
   const first = start + (items[0]?.index ?? 0);
   const last = start + (items.at(-1)?.index ?? -1);
@@ -33,13 +35,7 @@ export function FileLines(props: FileProps): React.JSX.Element {
   return (
     <>
       {failure ? (
-        <Nothing
-          kind="error"
-          placement="block"
-          title="Couldn't load file"
-          action={<TryAgainButton onPress={retry} />}
-          attempt={failure}
-        />
+        <FileWindowFailure failure={failure} retry={retry} reload={props.reload} />
       ) : loading ? (
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
       ) : null}
@@ -51,6 +47,7 @@ export function FileLines(props: FileProps): React.JSX.Element {
         aria-label="File contents"
         onCopy={copySelectedLines}
         onKeyDown={jump}
+        onScroll={view.remember}
       >
         <div style={style}>
           {blocks.map((block) =>
@@ -70,7 +67,10 @@ export function FileLines(props: FileProps): React.JSX.Element {
   );
 }
 
-type FileProps = FileSource & { readonly name?: string | undefined };
+type FileProps = FileSource & {
+  readonly name?: string | undefined;
+  readonly reloadFailure?: Refusal | undefined;
+};
 type View = ReturnType<typeof useFileWindow>;
 type Block = NonNullable<View["held"]>;
 

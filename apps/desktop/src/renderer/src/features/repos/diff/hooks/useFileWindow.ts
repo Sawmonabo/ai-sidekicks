@@ -13,11 +13,14 @@ import { DIFF_WINDOW_OVERSCAN_ROWS, DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../
 import { SYNTAX_WINDOW_LINES } from "../syntax.js";
 import { useDiffRowHeightPx } from "./useDiffRowHeightPx.js";
 
-/** A working file already read as lines, or one of the stored version's indexed sources. */
+/** Both working and saved files provide indexed rows. */
 export interface FileSource {
-  readonly current: readonly string[] | FilePages;
+  readonly current: FilePages;
   readonly comparison?: VersionComparison;
   readonly line?: number | undefined;
+  readonly reload?: () => void;
+  /** Each successful refresh can recover a failed viewport, even with unchanged bytes. */
+  readonly refreshed?: object;
 }
 
 /** Only the rows beside the viewport own decoded text. Scroll and line numbers are absolute. */
@@ -26,13 +29,12 @@ export function useFileWindow(
   scroller: React.RefObject<HTMLDivElement | null>,
 ) {
   const { current, comparison, line } = source;
-  const pages = current instanceof FilePages ? current : undefined;
-  const total =
-    comparison?.rowCount ?? (current instanceof FilePages ? current.rowCount : current.length);
+  const indexed = comparison ?? current;
+  const total = indexed.rowCount;
   const requested =
-    comparison?.openingRow ??
-    (line && line <= (pages?.lineCount ?? total) ? (pages?.rowOf(line) ?? line - 1) : 0);
+    comparison?.openingRow ?? (line && line <= current.lineCount ? current.rowOf(line) : 0);
   const [band, setBand] = useState(() => ({
+    current,
     base: centered(requested, total),
     measured: new Map<number, number>(),
   }));
@@ -51,13 +53,43 @@ export function useFileWindow(
     initialOffsetPx: Math.max(0, requested - start) * height,
     rowKey,
   });
+  // After a band shift even a previously measured height starts as an estimate.
+  // Compensate rows wholly above the fold. The reader keeps their offset inside
+  // the top line, clamped to its new height once the replacement text is drawn.
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
+    item.end <= (instance.scrollElement?.scrollTop ?? instance.scrollOffset ?? 0);
   const landing = useRef<Landing | undefined>(undefined);
+  const remeasure = useRef<(Landing & { offset: number }) | undefined>(undefined);
+  const position = useRef<Position | undefined>(undefined);
 
-  function move(destination: Landing): void {
+  function remember(): void {
+    if (!source.reload || landing.current) return;
+    const offset = scroller.current?.scrollTop;
+    if (offset === undefined) return;
+    const first = virtualizer.getVirtualItemForOffset(offset);
+    if (!first) return;
+    position.current = {
+      file: current,
+      row: start + first.index,
+      within: Math.max(0, offset - first.start),
+      size: first.size,
+    };
+  }
+
+  function move(destination: Landing, restoredSize?: number): void {
+    remeasure.current = undefined;
     const base = centered(destination.row, total);
     if (base === start) {
-      if (destination.end) virtualizer.scrollToIndex(count - 1, { align: "end" });
-      else revealRow(destination.row - start, "start");
+      if (restoredSize !== undefined) {
+        // Mounted rows whose height stays unchanged keep their measurements. Only
+        // an actual resize will notify the observer again.
+        landing.current = destination;
+        setBand((previous) => ({ ...previous, current, base }));
+      } else if (destination.end) {
+        virtualizer.scrollToIndex(count - 1, { align: "end" });
+      } else {
+        revealRow(destination.row - start, "start");
+      }
       return;
     }
     // Preserve the visible heights while discarding old measurements. Otherwise the
@@ -67,30 +99,49 @@ export function useFileWindow(
       const row = start + item.index;
       if (row >= base && row < base + count) measured.set(row, item.size);
     }
+    // Reserve the top row's old height before remeasuring an offscreen replacement.
+    if (restoredSize !== undefined && !measured.has(destination.row)) {
+      measured.set(destination.row, restoredSize);
+    }
     landing.current = destination;
     virtualizer.measure();
-    setBand({ base, measured });
+    setBand({ current, base, measured });
   }
 
   useLayoutEffect(() => {
-    if (requested > 0 || start > 0) move({ row: requested, within: 0 });
+    const before = position.current;
+    if (source.reload && before && before.file !== current) {
+      const row = current.correspondingRow(before.file, before.row);
+      position.current = undefined;
+      move({ row, within: before.within, restoring: true }, before.size);
+    } else if (requested > 0 || start > 0) {
+      move({ row: requested, within: 0 });
+    }
     // A band shift is a continuation of this visit, never another opening.
   }, [current, comparison, requested, total]);
 
   useLayoutEffect(() => {
-    if (total <= count) return;
     const pending = landing.current;
     if (pending) {
-      if (start !== centered(pending.row, total)) return;
+      if (band.current !== current || start !== centered(pending.row, total)) return;
       landing.current = undefined;
+      if (!total) return;
       if (pending.end) {
         virtualizer.scrollToIndex(count - 1, { align: "end" });
       } else {
         const location = virtualizer.getOffsetForIndex(pending.row - start, "start");
-        if (location) virtualizer.scrollToOffset(location[0] + pending.within);
+        if (location) {
+          virtualizer.scrollToOffset(location[0] + pending.within);
+          if (pending.restoring && pending.within > 0 && scroller.current) {
+            remeasure.current = { ...pending, offset: scroller.current.scrollTop };
+          }
+        }
       }
+      remember();
       return;
     }
+    remember();
+    if (total <= count) return;
     // A commanded scroll has already moved the element when a fast read settles before
     // its scroll event. The virtualizer's last notified offset can still be in the old band.
     const offset = scroller.current?.scrollTop;
@@ -120,31 +171,50 @@ export function useFileWindow(
   const from = first - (first % READ_ROWS);
   const until = Math.min(total, Math.ceil(end / READ_ROWS) * READ_ROWS);
   const [attempt, setAttempt] = useState(0);
-  const indexed = comparison ?? pages;
-  const { value: read } = useSubjectRead<Reading, Reading | undefined>(
-    indexed ?? current,
-    String(attempt),
-    (_key, signal) => indexed && readRows(indexed, from, until, signal),
-    { unsettled: () => undefined, settled: (result) => result },
-    from * (BAND_ROWS + READ_ROWS * 2) + until - from,
+  const revision = useMemo(
+    () => ({ indexed, from, until, refreshed: source.refreshed }),
+    [indexed, from, until, source.refreshed],
   );
-  const held = useMemo((): Band | undefined => {
-    if (!(current instanceof FilePages)) {
-      return {
-        first: from,
-        rows: current.slice(from, until).map((text, index) => ({
-          number: from + index + 1,
-          raw: from + index + 1 === total ? text : text + "\n",
-          continuation: false,
-          continues: false,
-          change: "kept",
-        })),
-      };
+  const { value: read } = useSubjectRead<Reading, Reading | undefined>(
+    source.reload ? scroller : indexed,
+    String(attempt),
+    (_key, signal): Promise<Reading> | undefined => {
+      if (
+        read?.source === indexed &&
+        read.first === from &&
+        read.end === until &&
+        read.reply.status === "served"
+      ) {
+        return undefined;
+      }
+      return readRows(indexed, from, until, signal);
+    },
+    { unsettled: () => undefined, settled: (result) => result },
+    revision,
+  );
+  const held =
+    read?.reply.status === "served" && (total === 0 || (end > read.first && first < read.end))
+      ? read.reply.value
+      : undefined;
+  useLayoutEffect(() => {
+    const pending = remeasure.current;
+    if (!pending) return;
+    if (scroller.current?.scrollTop !== pending.offset) {
+      remeasure.current = undefined;
+      return;
     }
-    if (!read || read.reply.status !== "served") return undefined;
-    if (total > 0 && (end <= read.first || first >= read.end)) return undefined;
-    return read.reply.value;
-  }, [current, from, until, read, total, first, end]);
+    if (!held || read?.source !== current) return;
+    const element = virtualizer.elementsCache.get(pending.row);
+    if (!element?.isConnected) return;
+    // The old line can still be drawn until the new page lands. Clamp once against
+    // the replacement's actual height before the resize observer runs.
+    remeasure.current = undefined;
+    const size = element.getBoundingClientRect().height;
+    if (size <= 0 || pending.within < size) return;
+    const location = virtualizer.getOffsetForIndex(pending.row - start, "start");
+    if (location) virtualizer.scrollToOffset(location[0] + Math.max(0, size - height));
+    remember();
+  });
   const visible = virtualizer.range;
   // The old band may still cover the overscan. It must not suppress the delayed loading
   // notice when the reader has already scrolled beyond the rows it contains.
@@ -157,14 +227,18 @@ export function useFileWindow(
   return {
     items,
     loading,
-    widestNumber: comparison?.widestNumber ?? pages?.lineCount ?? total,
+    widestNumber: comparison?.widestNumber ?? current.lineCount,
     start,
     virtualizer,
     height,
     held,
     jump,
+    remember,
     failure:
-      read?.first === from && read.end === until && read.reply.status === "refused"
+      read?.source === indexed &&
+      read.first === from &&
+      read.end === until &&
+      read.reply.status === "refused"
         ? read.reply.refusal
         : undefined,
     retry: () => setAttempt((n) => n + 1),
@@ -181,9 +255,16 @@ interface Landing {
   readonly row: number;
   readonly within: number;
   readonly end?: boolean;
+  readonly restoring?: boolean;
+}
+
+interface Position extends Landing {
+  readonly file: FilePages;
+  readonly size: number;
 }
 
 interface Reading {
+  readonly source: FilePages | VersionComparison;
   readonly first: number;
   readonly end: number;
   readonly reply: DaemonReply<Band>;
@@ -212,9 +293,10 @@ async function readRows(
             change: "kept" as const,
           }))
         : await source.rows(first, end, signal);
-    return { first, end, reply: { status: "served", value: { first, rows } } };
+    return { source, first, end, reply: { status: "served", value: { first, rows } } };
   } catch (error) {
     return {
+      source,
       first,
       end,
       reply: { status: "refused", refusal: coerceToRefusal(error, "artifacts") },

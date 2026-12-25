@@ -1,18 +1,19 @@
 import "./StoredFile.css";
 
-import { useCallback } from "react";
+import { useMemo, useState } from "react";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
-import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { unreadableFileReason, type DiffModel } from "../../model.js";
+import type { DiffModel } from "../../model.js";
 import type { CheckoutComparison, ReviewSession } from "../../review.js";
 import { FileActions } from "../FileActions.js";
+import { FilePathLabel } from "../FilePathLabel.js";
 import { FileLines } from "./FileLines.js";
+import { FileWindowFailure } from "./FileWindowFailure.js";
+import { readWorkingFile, type WorkingFile } from "./working-reader.js";
 
 /** Show the working file when the requested path or line has no patch to reveal. */
 export function ProjectFile({
@@ -32,49 +33,70 @@ export function ProjectFile({
 }): React.JSX.Element {
   const clock = useClock();
   const { bridge, sessionId } = session;
-  const checkout = source.scope === "changes" ? source.checkout : undefined;
-  const read = useCallback(
-    (signal: AbortSignal) =>
-      callDaemon(
-        bridge,
-        "project.file.read",
-        { sessionId, path, ...(checkout && { checkout }) },
-        { signal },
-      ),
-    [bridge, sessionId, path, checkout, comparison],
+  const checkout =
+    comparison.checkout ?? (source.scope === "changes" ? source.checkout : undefined);
+  const [attempt, setAttempt] = useState(0);
+  const revision = useMemo(() => ({ comparison, attempt }), [comparison, attempt]);
+  const { value } = useSubjectRead<DaemonReply<WorkingFile>, Reading>(
+    bridge,
+    JSON.stringify([sessionId, path, line, checkout?.workspaceId, checkout?.version]),
+    (_key, signal) =>
+      readWorkingFile(bridge, { sessionId, path, ...(checkout && { checkout }) }, signal),
+    {
+      unsettled: () => ({ attempt }),
+      settled: (reply): Reading => {
+        if (reply.status === "refused") return { ...value, failure: reply.refusal };
+        const prior = value.file;
+        const next = reply.value;
+        if (
+          value.attempt === attempt &&
+          prior?.revision === next.revision &&
+          prior.fileRef === next.fileRef &&
+          prior.pages &&
+          next.pages?.matchesRanges(prior.pages)
+        ) {
+          return { file: { ...next, pages: prior.pages }, attempt };
+        }
+        return { file: next, attempt };
+      },
+    },
+    revision,
   );
-  const { reply, retry } = useDaemonRead(read);
-  const result = reply?.status === "served" ? reply.value : undefined;
-  const absolute = result && "openFile" in result ? result.openFile?.path : undefined;
-  const fileRef = absolute && reply?.status === "served" ? reply.fileRefs?.[absolute] : undefined;
+  const retry = (): void => setAttempt((number) => number + 1);
+  const { file, failure } = value;
   return (
     <div className="meridian-stored-file">
       <div className="meridian-review__line meridian-stored-file__path">
-        <WireFigure value={path} truncate />
+        <FilePathLabel path={path} />
         {showChanges && (
           <button type="button" className="meridian-clickable-word" onClick={showChanges}>
             Show changes
           </button>
         )}
-        <FileActions path={path} fileRef={fileRef} line={line} reload={retry} />
+        <FileActions path={path} fileRef={file?.fileRef} line={line} reload={retry} />
       </div>
-      {reply?.status === "refused" ? (
-        <Nothing
-          kind="error"
-          placement="block"
-          title="Couldn't load file"
-          action={<TryAgainButton onPress={retry} />}
-          attempt={reply.refusal}
+      {file?.pages ? (
+        <FileLines
+          current={file.pages}
+          refreshed={file}
+          name={path}
+          line={line}
+          reload={retry}
+          reloadFailure={failure}
         />
-      ) : !result ? (
+      ) : failure ? (
+        <FileWindowFailure failure={failure} retry={retry} />
+      ) : file === undefined ? (
         <LoadingNotice clock={clock} placement="block" title="Loading…" />
-      ) : result.outcome === "lines" ? (
-        <FileLines current={result.lines} name={path} line={line} />
       ) : (
-        <p>
-          {result.outcome === "unreadable" ? unreadableFileReason(result.reason) : NO_PREVIEW_LINE}
-        </p>
+        <p>{NO_PREVIEW_LINE}</p>
       )}
     </div>
   );
+}
+
+interface Reading {
+  readonly attempt: number;
+  readonly file?: WorkingFile;
+  readonly failure?: Refusal;
 }

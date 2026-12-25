@@ -2,6 +2,8 @@
 // the file, the comparison worker and the rows the reader returns to after scrolling.
 
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
+import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
+import { REQUEST_UNSENDABLE_CODE } from "#shared/daemon/forwarding.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
@@ -319,7 +321,7 @@ export async function readVersion(
 ): Promise<DaemonReply<FileVersion>> {
   const first = await readArtifactWindow(rangeRead(bridge, clock, signal), artifactId, version, 0);
   if (first.status === "refused") return first;
-  const { reply, bytes } = first.value;
+  const { reply } = first.value;
   const { manifest, versionNumber } = reply;
   const read: ReadBytes = async (offset, length, rangeSignal) => {
     const result = await readArtifactWindow(
@@ -331,13 +333,13 @@ export async function readVersion(
       { manifest, versionNumber },
     );
     if (result.status === "refused") throw new RefusalError(result.refusal);
-    return result.value.bytes;
+    return result.value;
   };
   try {
     const pages =
       isSavedFolder(manifest) || reply.naturalSize || reply.pdfPreview
         ? undefined
-        : await FilePages.open(bytes, manifest.size, read, signal);
+        : await FilePages.open(first.value, manifest.size, read, signal);
     const fileName = manifest.metadata["fileName"];
     return {
       status: "served",
@@ -513,14 +515,24 @@ class Alignment {
   }
 }
 
-// A failed page read retries that same immutable range, never the whole scan. A superseding
-// scroll or version switch cancels the timer as well as an outstanding call.
+const ARTIFACT_NOT_FOUND = "artifact.notFound" satisfies RefusalCode;
+
+// A transient failure retries the same immutable range. Invalid requests and missing
+// versions are definitive.
+// A superseding scroll or version switch cancels the timer as well as an outstanding call.
 function rangeRead(bridge: PlatformBridge, clock: Clock, signal: AbortSignal): ArtifactReadCall {
   return async (request) => {
     const retries = new ReadRetries(clock);
     while (!isReadAbandoned(signal)) {
       const result = await callDaemon(bridge, "artifact.read", request, { signal });
-      if (result.status === "served" || isReadAbandoned(signal)) return result;
+      if (
+        result.status === "served" ||
+        result.refusal.code === ARTIFACT_NOT_FOUND ||
+        result.refusal.code === REQUEST_UNSENDABLE_CODE ||
+        isReadAbandoned(signal)
+      ) {
+        return result;
+      }
       const retry = await new Promise<boolean>((resolve) => {
         const stop = (): void => {
           retries.cancel();

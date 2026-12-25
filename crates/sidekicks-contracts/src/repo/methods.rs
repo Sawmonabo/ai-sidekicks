@@ -286,7 +286,7 @@ methods! {
             result: ProjectBranchListResponse,
             refusals: [RepoMountNotFound],
         },
-        /// A file's lines, or a diff gap's.
+        /// The working file's byte ranges or a comparison gap's lines.
         ProjectFileRead = query "project.file.read" {
             mutating: false,
             params: ProjectFileReadRequest,

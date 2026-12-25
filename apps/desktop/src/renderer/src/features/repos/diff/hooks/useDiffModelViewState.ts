@@ -1,24 +1,17 @@
-// View state owned by one diff and dropped when the diff changes: the selected file path (a
-// path the new diff lacks would show "nothing to review" over real changes) and the gap
-// expansion (keyed by file and hunk index, so it would unfold another diff's gaps). The
-// model reference is the subject: `DiffModel` has no id, and refs can repeat across content.
+// A file choice belongs to a comparison visit. Gap positions belong to the particular
+// model whose file and hunk ordinals they address.
 
-import { useCallback } from "react";
+import { useCallback, useLayoutEffect } from "react";
 
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-
 import type { DiffModel } from "../model.js";
+import type { ReviewAnnotations } from "../review.js";
 import { expandGap, type DiffGapExpansion } from "../rows/model.js";
 
-/**
- * The subject for a pane holding no diff. A module constant so every diff-less pass is one
- * subject and the seed does not re-run; a `DiffModel` is never equal to it.
- */
-const NO_DIFF_SUBJECT: object = {};
-
-/** The two pieces of view state one diff owns, and the two ways they move. */
+/** The selected file and the context that is visible around each change. */
 export interface DiffModelViewState {
-  /** The path whose rows are shown, or `undefined` for the whole change set. */
+  /** A manual choice replaces any prior request to jump to a particular line or file. */
+  readonly review: ReviewAnnotations | undefined;
   readonly selectedFilePath: string | undefined;
   readonly expansion: DiffGapExpansion;
   /** Narrow the rows to one file, or to the whole change set with `undefined`. */
@@ -27,56 +20,40 @@ export interface DiffModelViewState {
   expandGapAt(fileIndex: number, hunkIndex: number): void;
 }
 
-/**
- * Hold one diff's view state, and drop it when the diff changes. The indices `expandGapAt`
- * receives address `diff.files`, which stays correct beside a renderer that narrows rather
- * than filters.
- */
-export function useDiffModelViewState(diff: DiffModel | undefined): DiffModelViewState {
-  const { value, publish } = useSubjectScopedState<HeldDiffViewState>(
-    diff ?? NO_DIFF_SUBJECT,
+/** Select the linked file on the first render. A refresh retains an explicit list choice. */
+export function useDiffModelViewState(
+  diff: DiffModel,
+  opening: ReviewAnnotations | undefined,
+): DiffModelViewState {
+  const { value: choice, publish: choose } = useSubjectScopedState<
+    { readonly path: string | undefined } | undefined
+  >(
+    opening?.target ?? opening?.session.session ?? diff,
+    opening && JSON.stringify([opening.comparison, opening.fileVisit, diff.checkout]),
+    () => undefined,
+  );
+  const review =
+    choice && opening ? { ...opening, filePath: undefined, target: undefined } : opening;
+  const path = choice ? choice.path : (review?.target?.path ?? review?.filePath);
+  const selectedFilePath = path && diff.files.some((file) => file.path === path) ? path : undefined;
+  const selectFilePath = useCallback((path: string | undefined) => choose({ path }), [choose]);
+  useLayoutEffect(() => {
+    // If the chosen change disappeared, stay on All files even if the name returns.
+    if (choice?.path && !selectedFilePath) selectFilePath(undefined);
+  }, [choice, selectedFilePath, selectFilePath]);
+
+  const { value: expansion, publish: reveal } = useSubjectScopedState<DiffGapExpansion>(
+    diff,
     undefined,
-    unnarrowedDiffViewState,
+    () => new Map(),
   );
-
-  const selectFilePath = useCallback(
-    (path: string | undefined) => {
-      publish((previous) => ({ ...previous, selectedFilePath: path }));
-    },
-    [publish],
-  );
-
   const expandGapAt = useCallback(
     (fileIndex: number, hunkIndex: number) => {
-      const available = diff?.files[fileIndex]?.hunks[hunkIndex]?.precedingContext.length ?? 0;
-      // Update against the held value, not an expansion read from this closure: two presses
-      // settling in one tick would otherwise both grow the rendered map and lose the first.
-      publish((previous) => ({
-        ...previous,
-        expansion: expandGap(previous.expansion, fileIndex, hunkIndex, available),
-      }));
+      const available = diff.files[fileIndex]?.hunks[hunkIndex]?.precedingContext.length ?? 0;
+      reveal((previous) => expandGap(previous, fileIndex, hunkIndex, available));
     },
-    [diff, publish],
+    [diff, reveal],
   );
 
-  return {
-    selectedFilePath: value.selectedFilePath,
-    expansion: value.expansion,
-    selectFilePath,
-    expandGapAt,
-  };
-}
-
-/** The two pieces of view state one diff owns, held as one value. */
-interface HeldDiffViewState {
-  readonly selectedFilePath: string | undefined;
-  readonly expansion: DiffGapExpansion;
-}
-
-/**
- * What a diff opens on: the whole change set with nothing unfolded, and what the pane
- * degrades to when the model moves.
- */
-function unnarrowedDiffViewState(): HeldDiffViewState {
-  return { selectedFilePath: undefined, expansion: new Map() };
+  return { review, selectedFilePath, expansion, selectFilePath, expandGapAt };
 }
