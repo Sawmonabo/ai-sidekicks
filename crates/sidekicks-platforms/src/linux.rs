@@ -34,6 +34,7 @@ pub(crate) mod address_opening;
 pub(crate) mod caller_process;
 pub(crate) mod descriptor_path;
 pub(crate) mod desktop_banners;
+pub(crate) mod directory_handle;
 pub(crate) mod input_wait;
 pub(crate) mod listening_sockets;
 pub(crate) mod loopback_listener;

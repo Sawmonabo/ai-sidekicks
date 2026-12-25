@@ -22,7 +22,8 @@
               the user-namespace check's and the scratch volume's `unshare` and map writes, the \
               scratch volume's `mount`, the boot id's `sysctl`, the \
               Windows host-name, free-room, volume-root (`GetVolumePathNameW`, `GetDriveTypeW`) \
-              and file-information calls, non-replacing renames on Linux (`renameat2`) and \
+              and file-information calls, Linux directory handles (`name_to_handle_at`), \
+              non-replacing renames on Linux (`renameat2`) and \
               macOS (`renameatx_np`), file moves and removal on Windows (`MoveFileExW`, \
               `SetFileInformationByHandle`), the opening \
               of an address (macOS's \
@@ -213,7 +214,7 @@ pub use credential_store::{
     CredentialStore, CredentialStoreError, KEYCHAIN_CALL_TIMEOUT, SecretStoreOffer, StoreAccount,
     StoreOpener, secret_store_offer,
 };
-pub use entry_identity::{EntryIdentity, IdentifiedEntry, NotAnEntryIdentity};
+pub use entry_identity::{DirectoryIdentity, EntryIdentity, IdentifiedEntry, NotAnEntryIdentity};
 pub use environment_value_limits::EnvironmentValueLimits;
 pub use executable_search::{find_executables, is_path_command, user_programs_folder};
 pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts};

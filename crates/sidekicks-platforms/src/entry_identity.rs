@@ -7,6 +7,7 @@ use std::io;
 use std::num::ParseIntError;
 use std::path::Path;
 use std::str::FromStr;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::open_file_identity;
 #[cfg(unix)]
@@ -37,6 +38,23 @@ pub struct IdentifiedEntry {
     pub metadata: std::fs::Metadata,
 }
 
+/// A directory's identity and the available evidence that distinguishes a reused
+/// entry number. Keep the owning disk's creation time precision through a relay.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryIdentity {
+    /// The volume and file number of the directory itself.
+    pub identity: EntryIdentity,
+    created: Option<CreationTime>,
+    handle: Option<[u8; 32]>,
+}
+
+// Serialize the magnitude separately so pre-epoch times keep their sign and precision.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+enum CreationTime {
+    BeforeEpoch(Duration),
+    SinceEpoch(Duration),
+}
+
 /// Text that is not an [`EntryIdentity`]'s `<volume>:<file>` form.
 #[derive(Debug, thiserror::Error)]
 pub enum NotAnEntryIdentity {
@@ -46,6 +64,55 @@ pub enum NotAnEntryIdentity {
     /// The volume or the file is not a decimal number in its range.
     #[error("an entry identity's volume or file is not a number in its range")]
     Number(#[source] ParseIntError),
+}
+
+impl IdentifiedEntry {
+    /// Use this entry's original metadata to identify the directory at `path`.
+    /// Returns `NotADirectory` for other entries. On disks with no creation time,
+    /// obtaining a persistent handle can block and return a file-system error.
+    pub fn directory_identity(&self, path: &Path) -> io::Result<DirectoryIdentity> {
+        if !self.is_folder {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let created = match self.metadata.created() {
+            Ok(time) => Some(match time.duration_since(UNIX_EPOCH) {
+                Ok(duration) => CreationTime::SinceEpoch(duration),
+                Err(earlier) => CreationTime::BeforeEpoch(earlier.duration()),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
+            Err(error) => return Err(error),
+        };
+        #[cfg(target_os = "linux")]
+        let handle = if created.is_none() {
+            crate::linux::directory_handle::directory_handle(path, self.identity)?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let handle = {
+            let _ = path;
+            None
+        };
+        Ok(DirectoryIdentity {
+            identity: self.identity,
+            created,
+            handle,
+        })
+    }
+}
+
+impl DirectoryIdentity {
+    /// Identify a directory without following a link at its name. Blocks on disk.
+    /// Returns `NotADirectory` for other entries or the system error on a failed read.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        crate::entry_identity(path)?.directory_identity(path)
+    }
+
+    /// Whether a bare match might be a reused directory number. In that case
+    /// require a continuous hold or an independent record of ownership.
+    pub fn is_ambiguous(self) -> bool {
+        self.created.is_none() && self.handle.is_none()
+    }
 }
 
 /// Answers whether `path` names the open `file` itself, failing with `NotFound` when it does not:

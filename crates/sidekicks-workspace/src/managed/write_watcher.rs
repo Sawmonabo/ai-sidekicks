@@ -4,8 +4,9 @@
 //!
 //! - The feed names a path and not what happened to it, and a removal reads like a write, so each
 //!   change is read on disk, off the system's thread: a path that names nothing was removed.
-//! - Repeated folder notices are coalesced by identity. A file can change without a new
-//!   timestamp or size, so only the version store compares its content.
+//! - Coalesce repeated folder notices only when creation time or a persistent handle
+//!   distinguishes a reused directory number. A file can change without a new timestamp
+//!   or size, so only the version store compares its content.
 //! - A workspace's own `.git` folder and the workspace folder itself are the daemon's, not the
 //!   chat's, so neither is reported.
 //! - A watch started again once ready walks for what landed before it was armed, from the instant
@@ -33,7 +34,7 @@ use lru::LruCache;
 use notify::{RecommendedWatcher, Watcher};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{EntryIdentity, entry_identity};
+use sidekicks_platforms::{DirectoryIdentity, entry_identity};
 use sidekicks_std::file::bounded_read::run_on_own_thread;
 use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_std::mutex_lock::lock;
@@ -292,18 +293,12 @@ enum EntryReading {
     Missing,
     Neither,
     File,
-    Folder(FolderSignature),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct FolderSignature {
-    identity: EntryIdentity,
-    created: Option<SystemTime>,
+    Folder(DirectoryIdentity),
 }
 
 struct WriteReporter {
     root: PathBuf,
-    recent: LruCache<PathBuf, FolderSignature>,
+    recent: LruCache<PathBuf, DirectoryIdentity>,
 }
 
 enum Batch {
@@ -340,10 +335,14 @@ impl WriteReporter {
         for (candidate, reading) in candidates.iter().zip(readings) {
             let kind = match reading {
                 Ok(EntryReading::Folder(signature)) => {
-                    if self.recent.get(&candidate.path) == Some(&signature) {
+                    if signature.is_ambiguous() {
+                        // A reused directory number can be a new folder at the same name.
+                        self.recent.pop(&candidate.path);
+                    } else if self.recent.get(&candidate.path) == Some(&signature) {
                         continue;
+                    } else {
+                        self.recent.put(candidate.path.clone(), signature);
                     }
-                    self.recent.put(candidate.path.clone(), signature);
                     ManagedWorkspaceWriteKind::Folder
                 }
                 Ok(EntryReading::File) => {
@@ -457,27 +456,19 @@ async fn read_entries(
 // The leaf determines the type of report. The version store rechecks the whole path
 // without following links before accepting a folder or copying a file.
 fn read_entry(path: &Path) -> io::Result<EntryReading> {
-    let entry = match entry_identity(path) {
-        Ok(entry) => entry,
-        Err(error) if is_missing_entry(&error) => return Ok(EntryReading::Missing),
-        Err(error) => return Err(error),
-    };
-    if entry.is_folder {
-        // Some file systems keep no creation time; such a folder signs by its identity alone.
-        let created = match entry.metadata.created() {
-            Ok(created) => Some(created),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
-            Err(error) => return Err(error),
-        };
-        return Ok(EntryReading::Folder(FolderSignature {
-            identity: entry.identity,
-            created,
-        }));
+    let reading = entry_identity(path).and_then(|entry| {
+        if entry.is_folder {
+            entry.directory_identity(path).map(EntryReading::Folder)
+        } else if entry.metadata.is_file() {
+            Ok(EntryReading::File)
+        } else {
+            Ok(EntryReading::Neither)
+        }
+    });
+    match reading {
+        Err(error) if is_missing_entry(&error) => Ok(EntryReading::Missing),
+        result => result,
     }
-    if !entry.metadata.is_file() {
-        return Ok(EntryReading::Neither);
-    }
-    Ok(EntryReading::File)
 }
 
 #[cfg(test)]
