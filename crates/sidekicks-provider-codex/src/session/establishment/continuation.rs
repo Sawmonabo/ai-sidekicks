@@ -19,6 +19,7 @@
 use std::error::Error;
 
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::events::TurnEndCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -35,6 +36,7 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::run::turn_end::TurnOutcome;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::CodexSessionEstablishment;
@@ -76,6 +78,12 @@ pub(crate) struct CodexHeldLeadContinue {
     pub(crate) live_runs: Vec<LiveRunResume>,
     /// The lead's agent.
     pub(crate) agent_id: AgentId,
+    /// The conversation and payer this restart was asked to recover.
+    pub(crate) thread: String,
+    /// Original payer, before waiting for the service.
+    pub(crate) account: ProviderAccountId,
+    /// A restart abandoned by its caller cannot supply a later request.
+    pub(crate) cancel: CancellationToken,
 }
 
 // A continuation turn to start: the first turn of the chain it continues, as Codex names it, and

@@ -41,6 +41,9 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
     let run_id = new_run_id();
     let card = ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
     let held_lead_continue = CodexHeldLeadContinue {
+        thread: TEST_THREAD.to_owned(),
+        account: session.task.record.provider_account_id.clone(),
+        cancel: tokio_util::sync::CancellationToken::new(),
         held_run_continue: HeldRunContinue {
             lead_run_id: run_id,
             entries: vec![ContinueEntry {

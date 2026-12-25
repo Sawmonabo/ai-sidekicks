@@ -46,7 +46,7 @@ use crate::session::lifecycle_call::{
     CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
 };
 use crate::session::purge::purge_codex_conversations;
-use crate::session::slots::{CODEX_LET_GO_TIMEOUT, no_live_session_refusal};
+use crate::session::slots::{CODEX_LET_GO_TIMEOUT, CodexSessionClaim, no_live_session_refusal};
 
 /// The members of a tool call's `_meta` that name the conversation that made it and the call.
 #[derive(Deserialize)]
@@ -123,6 +123,16 @@ impl CodexDriver {
             let_go_codex_session_record(&inbound, CodexRecordExit::SessionContinues).await;
             claim.vacate();
         }
+        self.resume_claimed(parts, claim, params).await
+    }
+
+    async fn resume_claimed(
+        &self,
+        parts: &Arc<CodexDriverParts>,
+        claim: CodexSessionClaim<'_>,
+        params: ResumeSessionParams,
+    ) -> Result<DriverResumeResult, DriverError> {
+        let session_id = params.session_id;
         let resumed = parts.establishment.resume_by_handle(&params).await;
         let Some(mut established) = resumed.established else {
             return Ok(resumed.result);
@@ -186,6 +196,9 @@ impl CodexDriver {
                 .clone()
                 .map(|held_run_continue| CodexHeldLeadContinue {
                     held_run_continue,
+                    thread: params.resume_handle.clone(),
+                    account: params.provider_account_id.clone(),
+                    cancel: tokio_util::sync::CancellationToken::new(),
                     live_runs: params.live_runs.clone(),
                     agent_id: params.agent_id,
                 });
@@ -195,7 +208,14 @@ impl CodexDriver {
             .await?
         {
             Some(result) => Ok(result),
-            None => Box::pin(self.resume_session(params)).await,
+            None => {
+                // A restart that lost its original receiver cannot replace a new owner.
+                let claim = parts.slots.claim_establishing(params.session_id).await?;
+                if claim.live().is_some() {
+                    return Err(no_live_session_refusal(params.session_id).into());
+                }
+                Box::pin(self.resume_claimed(parts, claim, params)).await
+            }
         }
     }
 

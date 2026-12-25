@@ -548,6 +548,11 @@ impl CodexSessionInboundSender {
         }
         Ok(())
     }
+
+    /// An open conversation owns its queue. Its session id alone survives replacement.
+    pub(crate) fn same_receiver(&self, other: &Self) -> bool {
+        self.session_id == other.session_id && self.sender.same_channel(&other.sender)
+    }
 }
 
 // Waits until `deadline`, or forever when there is none.

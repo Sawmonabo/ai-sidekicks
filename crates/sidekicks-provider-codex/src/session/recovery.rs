@@ -30,7 +30,7 @@ use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
 use self::build_move::ServiceRestart;
@@ -57,6 +57,7 @@ use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic}
 pub(crate) mod build_move;
 pub(crate) mod dropped_turns;
 pub(crate) mod in_place_resume;
+mod restart;
 
 /// Answers whether the runtime that still wrote a conversation let it go, so a refused resume is
 /// tried again; `false` ends the tries.
@@ -106,9 +107,7 @@ struct RecoveryState {
     // waits for so it reads every session that exit marked.
     turn_ends: HashMap<CodexServiceId, watch::Sender<bool>>,
     // The sessions whose restart waits for the resume the restart's recovery makes.
-    restart_waits: HashMap<CodexServiceId, Vec<(SessionId, oneshot::Sender<DriverResumeResult>)>>,
-    // The answers each restart carries to its session's held lead, until its resume.
-    restart_continues: HashMap<SessionId, CodexHeldLeadContinue>,
+    restart_waits: HashMap<CodexServiceId, Vec<restart::RestartWait>>,
     // The services a build move left, from the wait for their held conversations to be let go
     // until they retired.
     retiring: HashSet<CodexServiceId>,
@@ -217,6 +216,20 @@ impl CodexServiceRecovery {
         let mut state = self.lock();
         state.last_generation += 1;
         let generation = CodexRecoveryGeneration(state.last_generation);
+        // Close registration before the first await. A caller that arrives
+        // later takes its own session claim and its own receipt.
+        if let Some(sessions) = state.held_by_crash_loop.remove(&service.id()) {
+            state
+                .owed_restart_notices
+                .entry(service.id())
+                .or_default()
+                .extend(sessions);
+            if let Some(waits) = state.restart_waits.get_mut(&service.id()) {
+                for wait in waits {
+                    wait.generation.get_or_insert(generation);
+                }
+            }
+        }
         for session_id in &owed {
             self.dependencies.slots.owe_resume(*session_id, generation);
         }
@@ -336,24 +349,13 @@ impl CodexServiceRecovery {
         }
     }
 
-    /// Tells every session on a service that stays down after its crash window filled, naming how
-    /// its process last ended, the newest end recovery read, else, for a loop of failed restarts
-    /// after an end the daemon could not read, `start_failure`, the failure of the restart that
-    /// filled the window, else that its last end was unread. The queue hears each session's
-    /// process gone first, so its next run opens it again.
+    /// Publish the sessions and exit captured in the service's event order.
     pub(crate) async fn crash_loop(
         &self,
         service: &Arc<CodexService>,
+        (sessions, exit): (HashSet<SessionId>, Option<ProcessExit>),
         start_failure: Option<&CodexError>,
     ) {
-        let sessions = self.report_sessions_gone(service);
-        let exit = {
-            let mut state = self.lock();
-            state
-                .held_by_crash_loop
-                .insert(service.id(), sessions.clone());
-            state.last_exit.get(&service.id()).cloned()
-        };
         let (exit_code, signal, silent_seconds, start_failure) = match (exit, start_failure) {
             (Some(ProcessExit::Code(ended)), _) => (Some(ended.exit_code), None, None, None),
             (Some(ProcessExit::Signal(ended)), _) => (None, Some(ended.signal), None, None),
@@ -385,79 +387,31 @@ impl CodexServiceRecovery {
         }
     }
 
-    /// Tells the queue each session on a service that stays down, its start having failed, that
-    /// its process is gone, so its next run opens it again.
-    pub(crate) fn start_failed(&self, service: &CodexService) {
-        self.report_sessions_gone(service);
-    }
-
-    /// The restart of `session_id`'s service by the person or a send: one its crash loop left down
-    /// starts again and its recovery resumes every conversation on it, this session's among them,
-    /// whose result it answers; on a service that runs, the session's conversation is resumed in
-    /// place. Either resume carries `held_lead_continue` to the session's held lead. `None` when
-    /// the session holds no live record on the service. Fails as the start fails.
-    pub(crate) async fn restart_for_person(
+    /// Settle the pending starts and publish loss of the service in event order.
+    /// A crash loop holds these sessions until the service recovers.
+    pub(crate) fn report_sessions_gone(
         &self,
-        service: &Arc<CodexService>,
-        session_id: SessionId,
-        held_lead_continue: Option<CodexHeldLeadContinue>,
-    ) -> Result<Option<DriverResumeResult>, CodexError> {
-        let (answer, answered) = oneshot::channel();
-        let is_crash_looped = {
-            let mut state = self.lock();
-            if let Some(held) = held_lead_continue {
-                state.restart_continues.insert(session_id, held);
-            }
-            let is_crash_looped = state.held_by_crash_loop.contains_key(&service.id());
-            if is_crash_looped {
-                state
-                    .restart_waits
-                    .entry(service.id())
-                    .or_default()
-                    .push((session_id, answer));
-            }
-            is_crash_looped
-        };
-        if let Err(error) = service
-            .restart_after_crash_loop(service.dependencies().startup_timeout)
-            .await
-        {
-            let mut state = self.lock();
-            state.restart_continues.remove(&session_id);
-            if let Some(waits) = state.restart_waits.get_mut(&service.id()) {
-                waits.retain(|(waiting, _)| *waiting != session_id);
-            }
-            return Err(error);
-        }
-        if is_crash_looped {
-            // Dropped unanswered when the recovery found no record of the session.
-            let answered = answered.await.ok();
-            self.lock().restart_continues.remove(&session_id);
-            return Ok(answered);
-        }
-        let Some(inbound) = service
-            .attached_sessions()
-            .into_iter()
-            .find(|inbound| inbound.session_id() == session_id)
-        else {
-            self.lock().restart_continues.remove(&session_id);
-            return Ok(None);
-        };
-        Ok(self
-            .resume_session(service, &inbound, never_left(), None)
-            .await)
-    }
-
-    // Tells the queue the process of every session on `service`, which stays down, is gone, and
-    // answers those sessions. Every resume the service's recoveries owed them is let go first, so
-    // each reads down by the notice and the queue forgets it.
-    fn report_sessions_gone(&self, service: &CodexService) -> HashSet<SessionId> {
+        service: &CodexService,
+        crash_loop: bool,
+    ) -> (HashSet<SessionId>, Option<ProcessExit>) {
         let sessions: HashSet<SessionId> = service
             .attached_sessions()
             .iter()
             .map(CodexSessionInboundSender::session_id)
             .collect();
-        let owed = self.lock().owed_resumes.remove(&service.id());
+        let (owed, exit) = {
+            let mut state = self.lock();
+            state.restart_waits.remove(&service.id());
+            if crash_loop {
+                state
+                    .held_by_crash_loop
+                    .insert(service.id(), sessions.clone());
+            }
+            (
+                state.owed_resumes.remove(&service.id()),
+                state.last_exit.get(&service.id()).cloned(),
+            )
+        };
         for (generation, session_id) in owed
             .into_iter()
             .flatten()
@@ -472,7 +426,7 @@ impl CodexServiceRecovery {
                 listener.process_gone(*session_id);
             }
         }
-        sessions
+        (sessions, exit)
     }
 
     /// Resumes every conversation the service holds, each inside its session's slot, reports each
@@ -486,25 +440,16 @@ impl CodexServiceRecovery {
         let mut resumed = Vec::new();
         for inbound in service.attached_sessions() {
             let session_id = inbound.session_id();
+            let mut wait = self.take_restart_wait(service, generation, &inbound);
+            let held = wait.as_mut().and_then(|wait| wait.held.take());
             let Some(result) = self
-                .resume_session(service, &inbound, never_left(), Some(generation))
+                .resume_session(service, &inbound, never_left(), Some(generation), held)
                 .await
             else {
                 continue;
             };
-            let waits = self
-                .lock()
-                .restart_waits
-                .get_mut(&service.id())
-                .map_or_default(|waits| {
-                    let (answered, waiting) = waits
-                        .drain(..)
-                        .partition(|(waiting, _)| *waiting == session_id);
-                    *waits = waiting;
-                    answered
-                });
-            for (_, answer) in waits {
-                let _unheard = answer.send(result.clone());
+            if let Some(wait) = wait {
+                let _unheard = wait.answer.send(result.clone());
             }
             let thread_id = match &result {
                 DriverResumeResult::Resumed { resume_handle, .. } => {
@@ -516,11 +461,16 @@ impl CodexServiceRecovery {
             };
             resumed.push((session_id, thread_id, result));
         }
-        // A restart waiting on a session with no record here answers `None`, and a
-        // session owed a resume that moved off the service meanwhile owes it no longer.
+        // Release this generation's unmatched waiters. A displaced session
+        // must not receive the result of another service's resume.
         let owed = {
             let mut state = self.lock();
-            state.restart_waits.remove(&service.id());
+            if let Some(waits) = state.restart_waits.get_mut(&service.id()) {
+                waits.retain(|wait| wait.generation != Some(generation));
+                if waits.is_empty() {
+                    state.restart_waits.remove(&service.id());
+                }
+            }
             let owed_by_service = state.owed_resumes.get_mut(&service.id());
             let owed = owed_by_service.and_then(|owed| owed.remove(&generation));
             if state
@@ -553,6 +503,7 @@ impl CodexServiceRecovery {
         inbound: &CodexSessionInboundSender,
         writer_left: CodexWriterLeft,
         generation: Option<CodexRecoveryGeneration>,
+        held: Option<CodexHeldLeadContinue>,
     ) -> Option<DriverResumeResult> {
         let session_id = inbound.session_id();
         let claimed = self.dependencies.slots.claim_establishing(session_id).await;
@@ -563,9 +514,22 @@ impl CodexServiceRecovery {
                 .settle_resume(session_id, generation);
         }
         let claim = claimed.ok()?;
-        let held_lead_continue = self.lock().restart_continues.remove(&session_id);
+        if !claim.live().is_some_and(|live| live.same_receiver(inbound)) {
+            return None;
+        }
+        // A build move can keep the same receiver while changing services.
+        // The slot excludes another move through relaunch and settlement.
+        let reading = call_codex_session(inbound, |reply| CodexSessionCall::ReadSession {
+            thread_id: None,
+            reply,
+        })
+        .await
+        .ok()?;
+        if !Arc::ptr_eq(&reading.service, service) {
+            return None;
+        }
         let outcome = self
-            .resume_claimed(service, inbound, writer_left, held_lead_continue, None)
+            .resume_claimed(service, inbound, writer_left, held, None)
             .await?;
         Some(self.settle_resumed(service, inbound, claim, outcome).await)
     }
@@ -758,9 +722,7 @@ impl CodexServiceRecovery {
         // that brings it back.
         let owed: HashSet<SessionId> = {
             let mut state = self.lock();
-            let held = state.held_by_crash_loop.remove(&service.id());
             let marks = state.owed_restart_notices.entry(service.id()).or_default();
-            marks.extend(held.into_iter().flatten());
             resumed
                 .iter()
                 .filter(|(_, _, result)| matches!(result, DriverResumeResult::Resumed { .. }))

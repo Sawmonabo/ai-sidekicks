@@ -133,6 +133,13 @@ pub(crate) async fn resume_codex_session_in_place(
         answer_steers,
         released,
     } = resume;
+    let held_lead_continue = held_lead_continue.filter(|held| {
+        !held.cancel.is_cancelled()
+            && held.thread == task.record.thread_id
+            && held.agent_id == task.record.lead_agent_id
+            && held.account == task.record.provider_account_id
+            && Arc::ptr_eq(&task.record.service, &service)
+    });
     let mut resumed = establishment
         .resume_in_place(
             task,

@@ -3,9 +3,8 @@
 //! stays down, a failed start tells the queue their processes are gone, a rate-limit push is filed
 //! and a terminal service's planned restart moves them, as an account service's restart in place,
 //! after its executor ended or a sign-in beside it finished, resumes them, and a retired service's
-//! kept state is dropped. Each event runs off the service's runner, on the driver's tasks, but a
-//! planned restart and a restart in place, which the service's command relay or a sign-in
-//! reports: both hand their restart to the recovery, which runs it on those tasks.
+//! kept state is dropped. The service marks holds and releases in event order. The driver's
+//! tasks post notices and recover the conversations.
 
 use std::sync::Arc;
 
@@ -83,18 +82,29 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
     }
 
     fn crash_loop(&self, service: &Arc<CodexService>, start_failure: Option<Arc<CodexError>>) {
-        self.spawn(service, "crash loop", |parts, service| async move {
+        let Some(parts) = self.link.parts() else {
+            log_event_before_any_session(service, "crash loop");
+            return;
+        };
+        // Set the hold in the same event order as recovered. Only posting
+        // the notices can wait for a task to run.
+        let notice = parts.recovery.report_sessions_gone(service, true);
+        let tasks = parts.tasks.clone();
+        let service = Arc::clone(service);
+        tasks.spawn(async move {
             parts
                 .recovery
-                .crash_loop(&service, start_failure.as_deref())
+                .crash_loop(&service, notice, start_failure.as_deref())
                 .await;
         });
     }
 
     fn start_failed(&self, service: &Arc<CodexService>) {
-        self.spawn(service, "start failed", |parts, service| async move {
-            parts.recovery.start_failed(&service);
-        });
+        if let Some(parts) = self.link.parts() {
+            parts.recovery.report_sessions_gone(service, false);
+        } else {
+            log_event_before_any_session(service, "start failed");
+        }
     }
 
     fn rate_limits_observed(&self, service: &Arc<CodexService>) {
