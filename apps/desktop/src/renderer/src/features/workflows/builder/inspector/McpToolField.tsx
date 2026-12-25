@@ -9,7 +9,7 @@ import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { bindingOf, mcpBindingKeyOf } from "#renderer/lib/mcp/binding.js";
 import { originName, placedOrigins, serverPolicy } from "#renderer/lib/mcp/override-origins.js";
 import { isProjectRoot } from "#renderer/lib/mcp/project-roots.js";
-import { MCP_SCOPE_WORDS } from "#renderer/lib/mcp/scope-words.js";
+import { MCP_SCOPE_WORDS, pluginScopeWords } from "#renderer/lib/mcp/scope-words.js";
 import {
   MCP_PROBE_FAILURE,
   MCP_PROBE_NOTICE,
@@ -104,7 +104,7 @@ export function McpToolField(props: {
               : undefined;
           const scope =
             server.scope === "plugin"
-              ? `From plugin ${server.scopeRef}`
+              ? pluginScopeWords(server.pluginLabel)
               : server.scope === "connector"
                 ? [
                     section.mcp.connectorPlaceName ?? MCP_SCOPE_WORDS.connector,

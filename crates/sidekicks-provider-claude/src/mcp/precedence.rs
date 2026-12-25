@@ -12,6 +12,7 @@ use sidekicks_contracts::mcp::server::policy::{
 };
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountServers, McpPluginVerdict, McpProbeReading, McpRootReading, McpServerDeclaration,
@@ -65,6 +66,33 @@ pub(crate) struct ClaudeMcpRanking {
     pub(crate) account_servers: Vec<McpAccountServers>,
 }
 
+// A scoped package name can itself begin with @. Only the final component names a market.
+fn plugin_label(server: &ClaudeMcpServer) -> Option<String> {
+    let McpServerBindingRef::Plugin { scope_ref, .. } = &server.binding else {
+        return None;
+    };
+    let name = scope_ref.as_str();
+    if name.trim().is_empty() || name.contains(char::is_control) {
+        return None;
+    }
+    let market = server
+        .plugin_id
+        .as_deref()
+        .and_then(|id| id.rsplit_once('@'))
+        .filter(|(package, market)| {
+            !package.trim().is_empty()
+                && !market.is_empty()
+                && market
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        })
+        .and_then(|(_, market)| PluginToken::new(market.to_owned()).ok());
+    Some(match market {
+        Some(market) => format!("{name} · {}", market.as_str()),
+        None => name.to_owned(),
+    })
+}
+
 /// Joins the declared names with the outcomes that the provider reported for each folder.
 pub(crate) fn rank_claude_mcp_servers(
     reading: &ClaudeMcpConfigReading,
@@ -95,6 +123,7 @@ pub(crate) fn rank_claude_mcp_servers(
         native_signed_in: None,
         description: server.description.clone(),
         display_name: None,
+        plugin_label: plugin_label(server),
         is_read_only: !is_writable(&server.binding)
             || matches!(server.config, McpServerConfigView::Unknown { .. }),
         sign_in_settings: server.sign_in_settings.clone(),

@@ -143,6 +143,8 @@ pub struct McpServerDeclaration {
     pub description: Option<String>,
     /// A human-readable label where the server name is an opaque provider identifier.
     pub display_name: Option<String>,
+    /// The plugin's name with its marketplace when known. Never includes a private remote id.
+    pub plugin_label: Option<String>,
     /// The binding it declares.
     pub binding: McpServerBindingRef,
     /// The declaration with every credential-bearing value reduced to its name.

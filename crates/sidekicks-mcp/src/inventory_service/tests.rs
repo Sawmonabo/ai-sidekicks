@@ -280,6 +280,7 @@ fn reading_of(provider: &ProviderId, request: &McpServersReadRequest) -> Provide
             native_signed_in: None,
             unreported_text: None,
             display_name: None,
+            plugin_label: None,
             description: None,
             disabled_in: Vec::new(),
             is_read_only: false,

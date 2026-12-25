@@ -247,6 +247,7 @@ interface McpProviderPolicy {
 // All mutations fail closed while degraded.
 type McpServerInventoryEntry = McpServerBindingRef & {
   serverBindingId: McpServerBindingId; // the id every status notice about this binding carries
+  pluginLabel?: string; // plugin name with marketplace when available. Keep scopeRef opaque, even when this label is absent.
   config: McpServerConfigView; // the redacted normalized declaration (see above)
   status: McpServerStatus; // deterministic aggregate over legs[]: most severe current live-leg status (failed > needsAuth > unknown > starting > connected — a live leg whose observation source is lost reports "unknown": lost observability outranks known-healthy states, never a concrete failure), else newest machine-probe observation, else "unknown" — never fabricated; on a plugin's server, the provider's own verdict on its plugin, read during this read, decides it over all of these: "failed" where the plugin did not load, "unknown" where the plugin list did not say whether it loaded (it could not be read, or left the plugin out)
   legs?: McpServerLegStatus[]; // per-leg session-feed observations; absent when no live leg exists. Legs are LIVE-session observations with a bounded lifecycle: when a leg's backing runtime binding closes (session end / driver exit), the daemon retires it and recomputes the aggregate — a terminated session's last status never pins `status`

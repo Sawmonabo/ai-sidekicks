@@ -12,7 +12,7 @@ import {
 } from "#renderer/lib/mcp/override-origins.js";
 import { placedPath } from "#renderer/lib/place.js";
 import { isSwitchedOffIn } from "#renderer/lib/mcp/project-roots.js";
-import { MCP_SCOPE_WORDS } from "#renderer/lib/mcp/scope-words.js";
+import { MCP_SCOPE_WORDS, pluginScopeWords } from "#renderer/lib/mcp/scope-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 
@@ -53,15 +53,11 @@ export function ServerListEntry(props: {
         </span>
         <span className="meridian-mcp__entry-place meridian-settings-page__aside">
           {providerName} ·{" "}
-          {entry.scope === "plugin" ? (
-            <>
-              From plugin <WireFigure value={entry.scopeRef} />
-            </>
-          ) : entry.scope === "connector" ? (
-            (props.connectorPlaceName ?? MCP_SCOPE_WORDS.connector)
-          ) : (
-            MCP_SCOPE_WORDS[entry.scope]
-          )}
+          {entry.scope === "plugin"
+            ? pluginScopeWords(entry.pluginLabel)
+            : entry.scope === "connector"
+              ? (props.connectorPlaceName ?? MCP_SCOPE_WORDS.connector)
+              : MCP_SCOPE_WORDS[entry.scope]}
         </span>
         {(entry.scope === "local" || entry.scope === "project") && (
           <span className="meridian-settings-page__aside">

@@ -399,6 +399,14 @@ macro_rules! inventory_entry {
                 #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
                 #[schemars(with = "String")]
                 display_name: Option<String>,
+                /// The owning plugin's readable name and marketplace, separate from its binding.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "String")]
+                plugin_label: Option<String>,
                 /// Whether write-only arguments were withheld from the declaration.
                 has_secret_args: bool,
                 /// Whether this server accepts a sign-in through the app.

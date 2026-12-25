@@ -74,6 +74,11 @@ impl Package {
 }
 
 impl Installation {
+    /// The human-readable source of a plugin server. Its remote id stays in the binding.
+    pub(crate) fn label(&self) -> String {
+        format!("{} · {}", self.name, self.marketplace)
+    }
+
     /// Each field identifies one directory within the provider's cache.
     pub(super) fn new(
         marketplace: &str,
@@ -81,13 +86,29 @@ impl Installation {
         version: Option<&str>,
         remote_id: Option<&str>,
     ) -> Option<Self> {
-        if remote_id.is_some_and(|id| id.trim().is_empty() || version.is_none()) {
+        // Codex's PluginId accepts dots only between nonempty plugin name components.
+        // An embedded @ would make a local scope indistinguishable from a remote one.
+        let component = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        };
+        if !component(marketplace)
+            || !name.split('.').all(component)
+            || remote_id.is_some_and(|id| {
+                id.trim().is_empty()
+                    || id.contains('@')
+                    || id.contains(char::is_control)
+                    || version.is_none()
+            })
+        {
             return None;
         }
-        for segment in [marketplace, name].into_iter().chain(version) {
-            if Path::new(segment).file_name()? != segment {
-                return None;
-            }
+        if let Some(segment) = version
+            && Path::new(segment).file_name()? != segment
+        {
+            return None;
         }
         Some(Self {
             marketplace: marketplace.to_owned(),

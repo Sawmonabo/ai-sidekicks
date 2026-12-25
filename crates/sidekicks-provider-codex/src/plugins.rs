@@ -436,12 +436,9 @@ impl<'service> InstalledCatalog<'service> {
                 continue;
             };
             let plugin = &selection.plugin;
-            let scope = match (&selection.marketplace.path, &plugin.remote_plugin_id) {
-                (Some(_), None) => plugin.id.clone(),
-                (None, Some(id)) if !id.is_empty() && !id.contains('@') => {
-                    format!("{}@{id}", plugin.id)
-                }
-                _ => continue,
+            let scope = match &plugin.remote_plugin_id {
+                None => plugin.id.clone(),
+                Some(id) => format!("{}@{id}", plugin.id),
             };
             let Ok(scope) = PluginToken::new(scope) else {
                 continue;

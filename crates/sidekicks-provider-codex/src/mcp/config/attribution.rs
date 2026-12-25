@@ -203,6 +203,7 @@ pub(crate) fn attribute_codex_mcp_servers(reads: &[CodexRootConfigRead]) -> Code
                             kept_out_by: Vec::new(),
                             native_signed_in: None,
                             display_name: None,
+                            plugin_label: None,
                             unreported_text: None,
                             description: None,
                             organization_managed: None,

@@ -192,6 +192,7 @@ async fn account_apps(
         let settings = &config[APPS_KEY][app.id.as_str()];
         result.declarations.push(McpServerDeclaration {
             display_name,
+            plugin_label: None,
             description,
             binding: binding.clone(),
             config: McpServerConfigView::Unknown {

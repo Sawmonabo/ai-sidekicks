@@ -49,6 +49,7 @@ impl McpInventoryService {
         let proof_of_possession_required = sign_in_by_provider && held_sign_in == Some(true);
         let description = declaration.description;
         let display_name = declaration.display_name;
+        let plugin_label = declaration.plugin_label;
         let can_sign_in =
             matches!(
                 config,
@@ -112,6 +113,7 @@ impl McpInventoryService {
                     has_secret_args,
                     description,
                     display_name,
+                    plugin_label,
                     proof_of_possession_required,
                     binding_store_unavailable,
                     enabled,
@@ -162,6 +164,7 @@ impl McpInventoryService {
                 has_secret_args,
                 description,
                 display_name,
+                plugin_label,
                 proof_of_possession_required,
                 binding_store_unavailable,
                 enabled,

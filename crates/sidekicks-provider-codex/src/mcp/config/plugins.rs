@@ -279,6 +279,7 @@ pub(crate) async fn server_entries(home: &Path, plugins: &[InstalledServers]) ->
                     kept_out_by: Vec::new(),
                     native_signed_in: None,
                     display_name: None,
+                    plugin_label: Some(plugin.installation.label()),
                     unreported_text: None,
                     description: None,
                     organization_managed: None,
