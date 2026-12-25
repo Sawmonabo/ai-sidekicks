@@ -78,7 +78,9 @@ static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const SELECT_ROW_AT_FOLDER_SQL: &str = "SELECT 1 FROM worktrees AS tree JOIN repo_mounts AS mount ON mount.id=tree.repo_mount_id WHERE tree.fs_root = ? AND mount.place IS ? LIMIT 1";
+const SELECT_ROW_AT_FOLDER_SQL: &str = "SELECT 1
+  FROM worktrees AS tree JOIN repo_mounts AS mount ON mount.id = tree.repo_mount_id
+ WHERE tree.fs_root = ? AND mount.place IS ? LIMIT 1";
 
 const SELECT_WORKTREE_STATE_SQL: &str = "SELECT state FROM worktrees WHERE id = ?";
 
@@ -505,31 +507,6 @@ impl WorktreeService {
             ])
             .await?;
         Ok(())
-    }
-
-    /// Removes one tree's record from the repository's git folder, as
-    /// [`read_linked_tree_record`](crate::git::worktree::reads::read_linked_tree_record) named
-    /// it, so no other tree's record is touched; `None`, a tree with no record left, removes
-    /// nothing. Fails with the removal's failure.
-    pub(crate) async fn remove_worktree_record(
-        &self,
-        place: Option<&Place>,
-        record_folder: Option<&Path>,
-    ) -> io::Result<()> {
-        match record_folder {
-            Some(record_folder) => match crate::wsl::distribution_place(place) {
-                Some(distribution) => {
-                    super::copies::request(
-                        &self.deps.git,
-                        distribution,
-                        super::copies::Task::RemoveRecord(record_folder.into()),
-                    )
-                    .await
-                }
-                None => sidekicks_std::file::remove_tree_awaited(record_folder).await,
-            },
-            None => Ok(()),
-        }
     }
 
     /// Which of `worktree_ids` have their retirement recorded. Fails with the read's failure.

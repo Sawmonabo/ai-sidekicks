@@ -28,9 +28,10 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
-use sidekicks_platforms::rename_without_replacing;
+use sidekicks_platforms::{entry_identity, rename_without_replacing};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyPolicy, copy_tree};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use tokio::task::JoinError;
 
@@ -58,7 +59,7 @@ use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 
 pub mod folder_move;
 pub(crate) mod held_work;
-mod identity;
+pub(super) mod identity;
 pub(crate) use identity::KeptDeletion;
 pub(crate) mod original;
 pub(crate) mod pins;
@@ -79,6 +80,9 @@ pub(crate) const KEPT_LFS_ENTRY: &str = "lfs-objects";
 /// apart from its git folder.
 pub(crate) const KEPT_REF_STORE_ENTRY: &str = "ref-store";
 
+/// Git's temporary cookie folder, which can remain empty after file watching stops.
+pub(super) const FILE_WATCH_FOLDER: &str = "fsmonitor--daemon";
+
 // What a record holds that a kept copy leaves out: the files naming where its tree lives, which a
 // put-back writes afresh, and git's file-watch socket and cookie folder, which a copy cannot take
 // and a running watch churns. A `locked` file is kept, so a locked tree comes back locked.
@@ -86,8 +90,25 @@ const RECORD_ENTRIES_LEFT_OUT: [&str; 4] = [
     RECORD_GITDIR_FILE_NAME,
     RECORD_COMMONDIR_FILE_NAME,
     "fsmonitor--daemon.ipc",
-    "fsmonitor--daemon",
+    FILE_WATCH_FOLDER,
 ];
+
+/// The link or file-watch entry Git itself addresses by this name. Blocks and fails
+/// on a lookup error. A case variant is omitted only if it resolves to that same entry.
+pub(super) fn omitted_record_name(folder: &Path, name: &OsStr) -> io::Result<Option<&'static str>> {
+    for excluded in RECORD_ENTRIES_LEFT_OUT {
+        if name == excluded {
+            return Ok(Some(excluded));
+        }
+        if name.eq_ignore_ascii_case(OsStr::new(excluded))
+            && let Some(named) = entry_identity(&folder.join(excluded)).none_if_missing()?
+            && named.identity == entry_identity(&folder.join(name))?.identity
+        {
+            return Ok(Some(excluded));
+        }
+    }
+    Ok(None)
+}
 
 const KEEPING_THE_WORKTREE: &str = "keeping the worktree";
 
@@ -153,9 +174,6 @@ pub(crate) struct KeptWorktreeState {
 pub(crate) struct MovedAsideWorktree {
     /// What the kept copy records.
     pub(crate) state: KeptWorktreeState,
-    /// The tree's refs folder in the repository's refs payload, which goes with the record; `None`
-    /// for refs kept in the git folder.
-    pub(crate) ref_store_folder: Option<PathBuf>,
     /// The original folder to claim again on undo.
     pub(crate) tree_folder: PathBuf,
     /// The folder holding the saved tree and record.
@@ -336,7 +354,6 @@ pub(crate) async fn move_worktree_aside(
             } else {
                 return Ok(MovedAsideWorktree {
                     state: kept.state,
-                    ref_store_folder: kept.ref_store_folder,
                     tree_folder: aside.tree_folder.to_path_buf(),
                     kept_folder: aside.kept_folder.to_path_buf(),
                     common_folder: kept.common_folder,
@@ -601,7 +618,6 @@ struct KeptSavedState {
     identity: CopyIdentity,
     // The live HEAD may be detached while the row names the branch being rebased.
     head: HeadRefs,
-    ref_store_folder: Option<PathBuf>,
     common_folder: PathBuf,
 }
 
@@ -686,15 +702,30 @@ async fn keep_saved_state(
             None => Ok::<_, KeepStepError>(None),
         }
     };
-    let (head_before_copy, ref_store_folder) = settle_all(
+    let (head_before_copy, ref_store) = settle_all(
         tokio::join!(record_copied, ref_store_kept),
         KEEPING_THE_WORKTREE,
     )?;
     let copied = kept_folder.to_path_buf();
-    tokio::task::spawn_blocking(move || check_record_copy(&copied))
-        .await
-        .map_err(|failure| SettleFailures::One(KeepStepError::Interrupted(failure)))?
-        .map_err(SettleFailures::One)?;
+    let identity = tokio::task::spawn_blocking(move || {
+        check_record_copy(&copied)?;
+        let mut captured = identity;
+        if let Some((path, refs)) = ref_store {
+            if identity::RefStoreIdentity::read(&path).map_err(KeepStepError::RecordListing)?
+                != refs
+            {
+                return Err(KeepStepError::InvalidRecord);
+            }
+            captured.refs = Some(refs);
+            captured
+                .update(&copied, &identity)
+                .map_err(KeepStepError::KeptFolder)?;
+        }
+        Ok(captured)
+    })
+    .await
+    .map_err(|failure| SettleFailures::One(KeepStepError::Interrupted(failure)))?
+    .map_err(SettleFailures::One)?;
 
     // HEAD and the state files are read from the copy, so the pins and the row match what is kept.
     let head_commit =
@@ -765,7 +796,6 @@ async fn keep_saved_state(
             branch,
             record_folder,
         },
-        ref_store_folder,
         common_folder,
     })
 }
@@ -801,9 +831,9 @@ async fn copy_record(
             if is_writer_lock(&name) {
                 return Err(KeepStepError::RecordLocked);
             }
-            if RECORD_ENTRIES_LEFT_OUT
-                .iter()
-                .any(|left_out| name.eq_ignore_ascii_case(OsStr::new(left_out)))
+            if omitted_record_name(&record_folder, &name)
+                .map_err(KeepStepError::RecordListing)?
+                .is_some()
             {
                 continue;
             }

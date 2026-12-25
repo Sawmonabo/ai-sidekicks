@@ -1,33 +1,45 @@
-//! Git's record of a kept tree, which a crash or a failed removal can leave behind in the
-//! repository. It is found again by the folder git named at the discard, and removed only while it
-//! is still the kept copy's own. It is renamed aside first and judged again, so a record a put-back
-//! or a live tree took under that name since goes back, never away, and a removal a crash cut short
-//! is finished at the record's next look. A record goes back under its name only while that name is
-//! free. When another record has taken it for the same tree, the one aside is a duplicate git would
-//! still list, holding its branch, so it is removed; one for another tree stays there, and the
-//! service log says so.
+//! Retiring a captured Git record and its separate refs, under the repository's records hold.
+//! Only the kept row's own folders can go. Check the live claims and the contents again
+//! after an exclusive rename. A later pass recognizes an interrupted removal by identity,
+//! including when some entries already went, and leaves a new occupant untouched.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ignore::WalkBuilder;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
+use sidekicks_platforms::{EntryIdentity, entry_identity};
+use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::missing_entry::MissingEntry as _;
 
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::GitRunner;
+use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::claims::{KeptCopyClaims, KeptCopyClaimsReadError};
 use crate::git::worktree::folder_names::read_folder_names;
-use crate::git::worktree::kept_copy::KEPT_REF_STORE_ENTRY;
-use crate::git::worktree::kept_copy::folder_move::{rename_folder, take_folder_name};
+use crate::git::worktree::kept_copy::folder_move::take_folder_name;
+use crate::git::worktree::kept_copy::identity::{CopyIdentity, folder_identity};
+use crate::git::worktree::kept_copy::original::{RecordLinks, VerifiedEntry, compare_entry};
 use crate::git::worktree::kept_copy::saved_state::{RepositoryStoreSettings, SavedStateError};
+use crate::git::worktree::kept_copy::{
+    FILE_WATCH_FOLDER, KEPT_RECORD_ENTRY, KEPT_REF_STORE_ENTRY, KEPT_TREE_ENTRY,
+    omitted_record_name,
+};
 use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name, leftover_name};
 use crate::git::worktree::path_holds::PathHolds;
+use crate::git::worktree::put_back::unmarked_names::remove_unmarked_names;
 use crate::git::worktree::reads::{
-    RECORD_GITDIR_FILE_NAME, common_folder_of_record, read_record_git_file, read_record_named_by,
+    LINKED_RECORDS_FOLDER_NAME, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
+    common_folder_of_record, read_record_git_file, read_record_named_by,
 };
+use crate::git::worktree::removed_store::kept_folder_for_tree;
+use crate::git::worktree::removed_store::rows::RemovedWorktreeRow;
 
 /// What a stale record's removal reads before it removes anything: what live trees and put-backs
 /// hold, and the names in use.
@@ -71,201 +83,436 @@ pub(crate) fn at(path: &Path) -> impl FnOnce(io::Error) -> StaleRecordError {
     move |source| StaleRecordError::File { path, source }
 }
 
-/// Removes `record_folder`, git's record of the kept tree as named at the discard, only while it
-/// is the copy's own: it names `<original_path>/.git`, where no live row or `.git` claims it, and
-/// no put-back is making it, so another tree's record is never reached. First finishes this
-/// record's removals a crash cut short. Answers whether it is gone. Fails as a read, a rename or a
-/// removal does, a claim's read among them.
-pub(crate) async fn remove_stale_tree_record(
-    tools: StaleRecordTools<'_>,
-    record_folder: &Path,
-    original_path: &Path,
-) -> Result<bool, StaleRecordError> {
-    finish_record_removals_cut_short(tools, record_folder).await?;
-    let Some(judged_git_file) =
-        read_own_stale_record_git_file(tools, record_folder, original_path).await?
-    else {
-        return Ok(false);
-    };
-    let removing_folder = leftover_name(record_folder, LeftoverKind::Removing)
-        .map_err(StaleRecordError::LeftoverName)?;
-    let _removing_name = tools.names_in_use.hold(&removing_folder);
-    match rename_folder(record_folder, &removing_folder).await {
-        Ok(()) => {}
-        // Another removal of the same record took it first.
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(failure) => return Err(at(record_folder)(failure)),
-    }
-    // Judged again once renamed: a record a put-back or a live tree took since goes back.
-    let is_claimed_since = read_named_git_file(&removing_folder).await?.as_ref()
-        != Some(&judged_git_file)
-        || tools.claims.is_live_tree_at(original_path).await?
-        || is_record_being_restored(tools, record_folder).await?;
-    if is_claimed_since {
-        put_record_back(&removing_folder, record_folder).await?;
-        return Ok(false);
-    }
-    sidekicks_std::file::remove_tree_awaited(&removing_folder)
-        .await
-        .map_err(at(&removing_folder))?;
-    Ok(true)
+/// The persisted paths for one completed discard.
+#[derive(Clone, Copy)]
+pub(crate) struct KeptRecord<'a> {
+    /// The kept row's key.
+    pub(crate) id: RemovedWorktreeId,
+    /// Its claimed directory.
+    pub(crate) kept: &'a Path,
+    /// The record named by Git during capture.
+    pub(crate) record: &'a Path,
+    /// The checkout slot named by that record.
+    pub(crate) original: &'a Path,
 }
 
-/// Removes the kept copy's stale record as [`remove_stale_tree_record`] does, then, once this call
-/// removed it or no record of its name stands, as after a crash between the two removals, and the
-/// copy in `kept_folder` kept refs from a refs payload, the tree's refs folder there, so no later
-/// record of that name finds them. Runs under the repository's records hold, `_records_hold`, so a
-/// put-back's record of that name either stands at the check or is made after the removal.
-/// Answers whether this call removed the record. Fails as the record's removal, the payload's read
-/// or the folder's removal does.
+impl<'a> From<&'a RemovedWorktreeRow> for KeptRecord<'a> {
+    fn from(row: &'a RemovedWorktreeRow) -> Self {
+        Self {
+            id: row.removed_worktree_id,
+            kept: Path::new(row.kept_path.as_str()),
+            record: Path::new(row.record_folder.as_str()),
+            original: Path::new(row.original_path.as_str()),
+        }
+    }
+}
+
+fn changed() -> io::Error {
+    io::Error::other("the captured Git record or its refs changed")
+}
+
+/// Checks a completed discard and removes the record and payload only while they still
+/// belong to it. Returns whether the record was removed. Fails on a read, a changed
+/// capture or a failed removal. The caller holds this row and its repository throughout.
 pub(crate) async fn remove_stale_record_and_refs(
     tools: StaleRecordTools<'_>,
     git: &GitRunner,
     place: Option<&Place>,
-    kept_folder: &Path,
-    record_folder: &Path,
-    original_path: &Path,
-    _records_hold: &KeyHold<'static, PathBuf>,
+    target: KeptRecord<'_>,
+    records_hold: &KeyHold<'static, PathBuf>,
+    clear_names: bool,
 ) -> Result<bool, StaleRecordError> {
-    let is_removed = remove_stale_tree_record(tools, record_folder, original_path).await?;
-    // A name a put-back holds is one it is taking, the refs folder included.
-    let is_name_free = is_removed
-        || (!tools.names_in_use.is_held(record_folder)
-            && !tokio::fs::try_exists(record_folder)
-                .await
-                .map_err(at(record_folder))?);
-    let kept_ref_store = kept_folder.join(KEPT_REF_STORE_ENTRY);
-    let has_kept_refs = tokio::fs::try_exists(&kept_ref_store)
-        .await
-        .map_err(at(&kept_ref_store))?;
-    let (true, true, Some(common_folder), Some(record_name)) = (
-        is_name_free,
-        has_kept_refs,
-        common_folder_of_record(record_folder),
-        record_folder.file_name().and_then(OsStr::to_str),
+    let KeptRecord {
+        id,
+        kept,
+        record,
+        original,
+    } = target;
+    let (Some(common), Some(records), Some(name)) = (
+        common_folder_of_record(record),
+        record.parent(),
+        record.file_name().and_then(OsStr::to_str),
     ) else {
-        return Ok(is_removed);
+        return Err(at(record)(changed()));
     };
-    let settings = RepositoryStoreSettings::read(git, place, common_folder)
-        .await
-        .map_err(StaleRecordError::RefStore)?;
-    if let Some(payload) = settings.ref_store_payload(common_folder) {
-        let refs_folder = payload.tree_refs_folder(record_name);
-        sidekicks_std::file::remove_tree_awaited(&refs_folder)
-            .await
-            .map_err(at(&refs_folder))?;
-    }
-    Ok(is_removed)
-}
-
-// The `.git` the record names when the record is the kept copy's own and stale, as
-// `remove_stale_tree_record` describes; `None` otherwise.
-async fn read_own_stale_record_git_file(
-    tools: StaleRecordTools<'_>,
-    record_folder: &Path,
-    original_path: &Path,
-) -> Result<Option<PathBuf>, StaleRecordError> {
-    let Some(git_file) = read_named_git_file(record_folder).await? else {
-        return Ok(None);
-    };
-    let is_named_git_file = git_file
-        .file_name()
-        .is_some_and(|name| name == GIT_ENTRY_NAME);
-    if !is_named_git_file || tools.claims.is_live_tree_at(original_path).await? {
-        return Ok(None);
-    }
-    let named_tree = git_file.parent().unwrap_or(&git_file);
-    // Both sides resolved, since git writes `gitdir` from the real path while a row may keep
-    // another spelling of the same folder.
-    let is_own_tree = canonical(named_tree).await? == canonical(original_path).await?;
-    if !is_own_tree
-        || is_record_being_restored(tools, record_folder).await?
-        || is_record_named_by(&git_file, record_folder).await?
+    if !record.is_absolute()
+        || &resolve_real_location(common).await.map_err(at(common))? != records_hold.key()
+        || records.file_name() != Some(OsStr::new(LINKED_RECORDS_FOLDER_NAME))
+        || !original.is_absolute()
+        || original.file_name().is_none()
+        || kept != kept_folder_for_tree(original, place, &id)
     {
-        return Ok(None);
+        return Err(at(record)(changed()));
     }
-    Ok(Some(git_file))
+    let Some(copy) = CopyIdentity::recover(kept, id).await.map_err(at(kept))? else {
+        // Deletion can have finished on disk before its row was cleared.
+        return Ok(false);
+    };
+    let removed = if copy.retired || !exists(&kept.join(KEPT_TREE_ENTRY)).await? {
+        false
+    } else {
+        retire_record(tools, git, place, target, &copy, common, name).await?
+    };
+    if clear_names {
+        remove_unmarked_names(tools, target, records_hold).await?;
+    }
+    Ok(removed)
 }
 
-// Whether a put-back's mark names the record, which that put-back is making.
-async fn is_record_being_restored(
+async fn retire_record(
     tools: StaleRecordTools<'_>,
-    record_folder: &Path,
+    git: &GitRunner,
+    place: Option<&Place>,
+    target: KeptRecord<'_>,
+    copy: &CopyIdentity,
+    common: &Path,
+    name: &str,
 ) -> Result<bool, StaleRecordError> {
-    let record_key = canonical(record_folder).await?;
-    for restoring in tools.claims.restoring_records().await? {
-        if canonical(&restoring).await? == record_key {
+    let KeptRecord {
+        kept,
+        record,
+        original,
+        ..
+    } = target;
+    let copy = *copy;
+    let guard = Claims {
+        tools,
+        record,
+        original,
+    };
+    let captured = CapturedFolder {
+        name: record.to_path_buf(),
+        saved: kept.join(KEPT_RECORD_ENTRY),
+        copy,
+        identity: copy.record,
+        links: Some(copy.links),
+    };
+    let fresh = captured.owns(record).await?;
+    if fresh {
+        if !captured.can_remove(guard, record).await? {
+            return Ok(false);
+        }
+        copy.check_move(kept, original, record)
+            .await
+            .map_err(at(record))?;
+    } else {
+        let folder = kept.to_path_buf();
+        joined(tokio::task::spawn_blocking(move || copy.require_captured_tree(&folder)).await)
+            .map_err(at(kept))?;
+    }
+    // Locate and check the captured payload before the record can disappear. A new
+    // repository setting must never silently turn a changed payload into a missing one.
+    let refs = if let Some(identity) = copy.refs {
+        let settings = RepositoryStoreSettings::read(git, place, common)
+            .await
+            .map_err(StaleRecordError::RefStore)?;
+        let payload = settings
+            .ref_store_payload(common)
+            .ok_or_else(|| at(record)(changed()))?;
+        let refs = CapturedFolder {
+            name: payload.tree_refs_folder(name),
+            saved: kept.join(KEPT_REF_STORE_ENTRY),
+            copy,
+            identity: identity.folder,
+            links: None,
+        };
+        let parent = refs
+            .name
+            .parent()
+            .ok_or_else(|| at(record)(changed()))?
+            .to_path_buf();
+        let current = joined(tokio::task::spawn_blocking(move || folder_identity(&parent)).await)
+            .map_err(at(&refs.name))?;
+        if current != identity.parent {
+            return Err(at(&refs.name)(changed()));
+        }
+        let present = refs.owns(&refs.name).await?;
+        if present {
+            refs.compare(&refs.name, true).await?;
+        } else if fresh || exists(&refs.name).await? {
+            return Ok(false);
+        }
+        Some((refs, present))
+    } else {
+        None
+    };
+    let removed = captured.remove(guard, fresh).await?;
+    if exists(record).await? || guard.is_claimed(record).await? {
+        return Ok(false);
+    }
+    if let Some((refs, present)) = refs {
+        let path = refs.name.clone();
+        refs.remove(guard, present).await?;
+        if exists(&path).await? || exists(record).await? {
+            return Ok(false);
+        }
+    }
+    copy.finish_retirement(kept).await.map_err(at(kept))?;
+    Ok(removed)
+}
+
+async fn exists(path: &Path) -> Result<bool, StaleRecordError> {
+    Ok(tokio::fs::symlink_metadata(path)
+        .await
+        .none_if_missing()
+        .map_err(at(path))?
+        .is_some())
+}
+
+#[derive(Clone, Copy)]
+struct Claims<'a> {
+    tools: StaleRecordTools<'a>,
+    record: &'a Path,
+    original: &'a Path,
+}
+
+impl Claims<'_> {
+    async fn is_claimed(self, actual: &Path) -> Result<bool, StaleRecordError> {
+        let pointer = self.original.join(GIT_ENTRY_NAME);
+        Ok(self.tools.names_in_use.is_held(self.record)
+            || self.tools.claims.is_live_tree_at(self.original).await?
+            || self
+                .tools
+                .claims
+                .is_record_being_restored(self.record, None)
+                .await?
+            || is_record_named_by(&pointer, self.record).await?
+            || (actual != self.record && is_record_named_by(&pointer, actual).await?))
+    }
+}
+
+// Both a record and its optional external refs are captured directories. Only a record
+// has the two linking files that do not go into the saved contents.
+#[derive(Clone)]
+struct CapturedFolder {
+    name: PathBuf,
+    saved: PathBuf,
+    copy: CopyIdentity,
+    identity: EntryIdentity,
+    links: Option<RecordLinks>,
+}
+
+struct Compared {
+    saved: EntryIdentity,
+    entries: Vec<VerifiedEntry>,
+    watch_folder: Option<EntryIdentity>,
+}
+
+impl CapturedFolder {
+    async fn owns(&self, path: &Path) -> Result<bool, StaleRecordError> {
+        let name = path.to_path_buf();
+        let expected = self.identity;
+        joined(
+            tokio::task::spawn_blocking(move || {
+                Ok(entry_identity(&name)
+                    .none_if_missing()?
+                    .is_some_and(|entry| entry.is_folder && entry.identity == expected))
+            })
+            .await,
+        )
+        .map_err(at(path))
+    }
+
+    // A suffix is only a candidate. The captured identity selects the interrupted removal.
+    async fn interrupted(&self) -> Result<Option<PathBuf>, StaleRecordError> {
+        let (Some(parent), Some(name)) = (
+            self.name.parent(),
+            self.name.file_name().and_then(OsStr::to_str),
+        ) else {
+            return Err(at(&self.name)(changed()));
+        };
+        for item in read_folder_names(parent).await.map_err(at(parent))? {
+            if is_leftover_name(&item, Some(name), LeftoverKind::Removing) {
+                let path = parent.join(item);
+                if self.owns(&path).await? {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn can_remove(&self, guard: Claims<'_>, path: &Path) -> Result<bool, StaleRecordError> {
+        if !self.owns(path).await?
+            || guard.is_claimed(path).await?
+            || (path != guard.record && exists(guard.record).await?)
+            || (path != self.name && exists(&self.name).await?)
+        {
+            return Ok(false);
+        }
+        if self.links.is_none() {
             return Ok(true);
         }
-    }
-    Ok(false)
-}
-
-// Finishes each removal of the record at `record_folder` a crash cut short, left under the record's
-// name with `.removing-<suffix>` added: one whose tree's `.git` names the record goes back under
-// the record's name, since that tree lives on it, and any other is removed.
-async fn finish_record_removals_cut_short(
-    tools: StaleRecordTools<'_>,
-    record_folder: &Path,
-) -> Result<(), StaleRecordError> {
-    let (Some(records_folder), Some(record_name)) = (
-        record_folder.parent(),
-        record_folder.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return Ok(());
-    };
-    let leftovers: Vec<PathBuf> = read_folder_names(records_folder)
-        .await
-        .map_err(at(records_folder))?
-        .into_iter()
-        .filter(|name| is_leftover_name(name, Some(record_name), LeftoverKind::Removing))
-        .map(|name| records_folder.join(name))
-        .filter(|leftover| !tools.names_in_use.is_held(leftover))
-        .collect();
-    for leftover in leftovers {
-        let is_tree_live = match read_named_git_file(&leftover).await? {
-            Some(git_file) => is_record_named_by(&git_file, record_folder).await?,
-            None => false,
+        let Some(pointer) = read_named_git_file(path).await? else {
+            // The backlink goes last. Only a previous removal can leave it absent.
+            return Ok(path != self.name && !exists(&path.join(RECORD_GITDIR_FILE_NAME)).await?);
         };
-        if is_tree_live {
-            put_record_back(&leftover, record_folder).await?;
-        } else {
-            sidekicks_std::file::remove_tree_awaited(&leftover)
-                .await
-                .map_err(at(&leftover))?;
-        }
+        let expected = guard.original.join(GIT_ENTRY_NAME);
+        is_same_git_file(Some(&pointer), Some(&expected)).await
     }
-    Ok(())
-}
 
-// Puts a record set aside back under its name while the name is free. A name another record has
-// taken is left to it, since the live tree reads that one: the record aside is removed when the
-// taken one names the same `.git`, and otherwise stays where it is.
-async fn put_record_back(
-    aside_folder: &Path,
-    record_folder: &Path,
-) -> Result<(), StaleRecordError> {
-    if take_folder_name(aside_folder, record_folder)
-        .await
-        .map_err(at(aside_folder))?
-    {
-        return Ok(());
+    async fn remove(self, guard: Claims<'_>, fresh: bool) -> Result<bool, StaleRecordError> {
+        let names = guard.tools.names_in_use;
+        let aside = if fresh {
+            if !self.can_remove(guard, &self.name).await? {
+                return Ok(false);
+            }
+            leftover_name(&self.name, LeftoverKind::Removing)
+                .map_err(StaleRecordError::LeftoverName)?
+        } else if let Some(path) = self.interrupted().await? {
+            path
+        } else {
+            return Ok(false);
+        };
+        if names.is_held(&aside) {
+            return Err(at(&aside)(changed()));
+        }
+        let hold = names.hold(&aside);
+        let current = if fresh { &self.name } else { &aside };
+        let compared = self.compare(current, fresh).await?;
+        if fresh {
+            if !self.can_remove(guard, &self.name).await? {
+                return Ok(false);
+            }
+            take_folder_name(&self.name, &aside, self.identity)
+                .await
+                .map_err(at(&self.name))?;
+        }
+        if !self.can_remove(guard, &aside).await? {
+            // Never restore a partially removed record or replace another writer's claim.
+            if !fresh {
+                self.compare(&aside, true).await?;
+            }
+            if !self.owns(&aside).await?
+                || is_record_named_by(&guard.original.join(GIT_ENTRY_NAME), &aside).await?
+            {
+                return Err(at(&aside)(changed()));
+            }
+            take_folder_name(&aside, &self.name, self.identity)
+                .await
+                .map_err(at(&aside))?;
+            return Ok(false);
+        }
+        let path = aside.clone();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let _hold = hold;
+                self.remove_matching(&path, compared, fresh)
+            })
+            .await,
+        )
+        .map_err(at(&aside))?;
+        Ok(true)
     }
-    let aside_git_file = read_named_git_file(aside_folder).await?;
-    let taken_git_file = read_named_git_file(record_folder).await?;
-    if is_same_git_file(aside_git_file.as_deref(), taken_git_file.as_deref()).await? {
-        sidekicks_std::file::remove_tree_awaited(aside_folder)
-            .await
-            .map_err(at(aside_folder))?;
-        return Ok(());
+
+    fn require_folders(&self, path: &Path, saved: EntryIdentity) -> io::Result<()> {
+        let kept = self.saved.parent().ok_or_else(changed)?;
+        if self.links.is_none()
+            && let Some(refs) = self.copy.refs
+            && folder_identity(path.parent().ok_or_else(changed)?)? != refs.parent
+        {
+            return Err(changed());
+        }
+        if folder_identity(path)? != self.identity
+            || folder_identity(kept)? != self.copy.folder
+            || folder_identity(&self.saved)? != saved
+        {
+            return Err(changed());
+        }
+        Ok(())
     }
-    tracing::warn!(
-        record = %record_folder.display(),
-        aside = %aside_folder.display(),
-        "Git's record of a kept worktree was taken again while an earlier copy of it was set \
-         aside, so that copy is left where it is"
-    );
-    Ok(())
+
+    // Recheck the private name after the rename. Never sweep an addition recursively.
+    fn remove_matching(&self, path: &Path, compared: Compared, fresh: bool) -> io::Result<()> {
+        let kept = self.saved.parent().ok_or_else(changed)?;
+        self.copy.require_captured_tree(kept)?;
+        self.require_folders(path, compared.saved)?;
+        if let Some(links) = self.links {
+            links.check(path, fresh)?;
+        }
+        if let Some(expected) = compared.watch_folder {
+            let watch = path.join(FILE_WATCH_FOLDER);
+            if folder_identity(&watch)? != expected {
+                return Err(changed());
+            }
+            fs::remove_dir(watch)?;
+        }
+        for entry in compared.entries.into_iter().rev() {
+            self.require_folders(path, compared.saved)?;
+            entry.remove(path, &self.saved)?;
+        }
+        self.require_folders(path, compared.saved)?;
+        if let Some(links) = self.links {
+            links.remove(path)?;
+        }
+        self.require_folders(path, compared.saved)?;
+        fs::remove_dir(path)
+    }
+
+    async fn compare(&self, path: &Path, fresh: bool) -> Result<Compared, StaleRecordError> {
+        let captured = self.clone();
+        let root = path.to_path_buf();
+        joined(tokio::task::spawn_blocking(move || captured.compare_contents(&root, fresh)).await)
+            .map_err(at(path))
+    }
+
+    // A crash can leave a strict subset of the captured entries. Compare every survivor
+    // before removing any of them. A fresh record must still match the complete copy.
+    fn compare_contents(&self, path: &Path, fresh: bool) -> io::Result<Compared> {
+        let kept = self.saved.parent().ok_or_else(changed)?;
+        self.copy.require_captured_tree(kept)?;
+        let saved = folder_identity(&self.saved)?;
+        self.require_folders(path, saved)?;
+        if let Some(links) = self.links {
+            links.check(path, fresh)?;
+        }
+        let walk = |root: &Path| {
+            WalkBuilder::new(root)
+                .standard_filters(false)
+                .follow_links(false)
+                .build()
+                .filter(|entry| !matches!(entry, Ok(item) if item.depth() == 0))
+        };
+        let mut watch_folder = None;
+        let mut entries = Vec::new();
+        for entry in walk(path) {
+            let file = entry.map_err(io::Error::other)?;
+            let relative = file.path().strip_prefix(path).map_err(io::Error::other)?;
+            if self.links.is_some()
+                && file.depth() == 1
+                && let Some(name) = omitted_record_name(path, file.file_name())?
+            {
+                match name {
+                    RECORD_GITDIR_FILE_NAME | RECORD_COMMONDIR_FILE_NAME => {}
+                    FILE_WATCH_FOLDER => watch_folder = Some(folder_identity(file.path())?),
+                    _ => return Err(changed()),
+                }
+                continue;
+            }
+            if !file
+                .file_type()
+                .is_some_and(|kind| kind.is_dir() || kind.is_file())
+            {
+                return Err(changed());
+            }
+            entries.push(compare_entry(path, &self.saved, relative)?);
+        }
+        if fresh {
+            let mut expected = 0;
+            for entry in walk(&self.saved) {
+                entry.map_err(io::Error::other)?;
+                expected += 1;
+            }
+            if expected != entries.len() {
+                return Err(changed());
+            }
+        }
+        Ok(Compared {
+            saved,
+            entries,
+            watch_folder,
+        })
+    }
 }
 
 /// The `.git` a record's `gitdir` names, as [`read_record_git_file`] reads it, with its failure
@@ -327,9 +574,14 @@ mod tests {
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::events::log_service::test_fixture::open_log;
 
-    use super::{StaleRecordTools, remove_stale_tree_record};
+    use super::{
+        CapturedFolder, Claims, CopyIdentity, KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, RecordLinks,
+        StaleRecordTools, folder_identity,
+    };
     use crate::git::worktree::claims::KeptCopyClaims;
+    use crate::git::worktree::kept_copy::original::EntryStamp;
     use crate::git::worktree::path_holds::PathHolds;
+    use crate::git::worktree::removal::new_removed_worktree_id;
     use crate::git::worktree::schema::schema_parts;
     use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
@@ -407,7 +659,43 @@ mod tests {
                 .expect("the records folder is read-only");
         }
 
-        let removal = remove_stale_tree_record(tools, &record_folder, &original_path).await;
+        let kept = real_scratch.join("kept");
+        let copy = CopyIdentity::claim(
+            &kept,
+            new_removed_worktree_id(),
+            folder_identity(&real_scratch.join("trees")).expect("the original is identified"),
+            EntryStamp::regular(&record_folder.join("gitdir")).expect("the pointer is identified"),
+            folder_identity(&record_folder).expect("the record is identified"),
+            RecordLinks::read(&record_folder).expect("the links are read"),
+        )
+        .await
+        .expect("the kept folder is claimed");
+        let tree = kept.join(KEPT_TREE_ENTRY);
+        let saved = kept.join(KEPT_RECORD_ENTRY);
+        fs::create_dir(&tree).expect("the kept tree is made");
+        fs::write(
+            tree.join(".git"),
+            format!("gitdir: {}\n", record_folder.display()),
+        )
+        .expect("the kept pointer is written");
+        fs::create_dir(&saved).expect("the record copy omits the linking files");
+        let captured = CapturedFolder {
+            name: record_folder.clone(),
+            saved,
+            copy: copy.with_copy(&tree).expect("the kept tree is claimed"),
+            identity: copy.record,
+            links: Some(copy.links),
+        };
+        let removal = captured
+            .remove(
+                Claims {
+                    tools,
+                    record: &record_folder,
+                    original: &original_path,
+                },
+                true,
+            )
+            .await;
 
         let records_folder_modified = fs::metadata(records_folder)
             .and_then(|metadata| metadata.modified())

@@ -14,6 +14,7 @@ use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::worktree::lifecycle::{RemovedWorktreeId, WorktreeId};
 use sidekicks_contracts::worktree::removed::{WorktreeRestoreRefusal, WorktreeRestoreResponse};
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::mutex_lock::lock;
 
 use super::rows::{
     KeptCopyMount, RemovedWorktreeRow, clear_put_back_mark_statement, mark_put_back_statement,
@@ -79,6 +80,8 @@ impl RemovedWorktreeStore {
         self: &Arc<Self>,
         removed_worktree_id: RemovedWorktreeId,
     ) -> Result<WorktreeRestoreResponse, RemovedWorktreeStoreError> {
+        // This attempt can claim new names before it writes the database mark.
+        lock(&self.stale_record_checked_ids).remove(&removed_worktree_id);
         // A put-back of this copy a crash cut short is undone first, so the copy is whole again.
         let kept = self.require_row(removed_worktree_id).await?;
         self.undo_interrupted_put_back(&kept).await?;

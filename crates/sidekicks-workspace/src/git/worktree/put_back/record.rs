@@ -12,6 +12,7 @@ use sidekicks_platforms::{PathRules, real_path, relative_path};
 use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree};
 use tokio::task::JoinError;
 
+use super::unmarked_names::Reservation;
 use super::{PutBackBranch, PutBackFailure, PutBackStepError, PutBackTools, at};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{
@@ -114,6 +115,15 @@ pub(super) struct TakenRecord {
     pub(super) is_records_folder_made: bool,
 }
 
+/// The name Git uses for a sanitized base at the given counter.
+pub(super) fn numbered_record_name(base: &str, number: u64) -> String {
+    if number == 0 {
+        base.to_owned()
+    } else {
+        format!("{base}{number}")
+    }
+}
+
 // The record folder a put-back writes, by git's own naming: the tree folder's name sanitized as
 // git sanitizes it, with the first free number after it when another record, or the refs a
 // repository keeps apart, already has it; chosen and made under the repository's records hold.
@@ -121,6 +131,7 @@ pub(super) async fn take_record_folder(
     common_folder: &Path,
     tree_name: &str,
     payload: Option<&RefStorePayload>,
+    reservation: &mut Reservation,
 ) -> Result<TakenRecord, PutBackFailure> {
     let name = sanitize_record_name(tree_name);
     let records_folder = common_folder.join(LINKED_RECORDS_FOLDER_NAME);
@@ -141,11 +152,7 @@ pub(super) async fn take_record_folder(
     // Each number is a new name and only finitely many are taken, so the counter ends.
     let mut ordinal = 0_u64;
     loop {
-        let candidate = if ordinal == 0 {
-            name.clone()
-        } else {
-            format!("{name}{ordinal}")
-        };
+        let candidate = numbered_record_name(&name, ordinal);
         ordinal += 1;
         if let Some(payload) = payload {
             let refs_folder = payload.tree_refs_folder(&candidate);
@@ -157,7 +164,7 @@ pub(super) async fn take_record_folder(
             }
         }
         let record_folder = records_folder.join(&candidate);
-        match tokio::fs::create_dir(&record_folder).await {
+        match reservation.take_record(&record_folder, ordinal - 1).await {
             Ok(()) => {
                 return Ok(TakenRecord {
                     record_folder,

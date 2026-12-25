@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::error::Error;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,11 +15,10 @@ use ignore::WalkBuilder;
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_platforms::{
-    entry_identity, is_held_file_error, rename_replacing, rename_without_replacing,
+    EntryIdentity, entry_identity, is_held_file_error, rename_replacing, rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree};
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use tokio::task::JoinError;
 
@@ -168,17 +166,24 @@ pub(crate) async fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?
 }
 
-/// Takes a free folder name in one step. Returns false when another owner has it and
-/// propagates the rename error otherwise.
-pub(crate) async fn take_folder_name(from: &Path, to: &Path) -> io::Result<bool> {
+/// Transfers the identified folder to a free name. Checks ownership on both sides of
+/// the exclusive rename. Fails if the source changed or the destination is occupied.
+pub(crate) async fn take_folder_name(
+    from: &Path,
+    to: &Path,
+    expected: EntryIdentity,
+) -> io::Result<()> {
     let (from, to) = (from.to_path_buf(), to.to_path_buf());
-    tokio::task::spawn_blocking(move || match rename_without_replacing(&from, &to) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => match fs::symlink_metadata(&to).none_if_missing()? {
-            Some(_) => Ok(false),
-            None => Err(error),
-        },
+    tokio::task::spawn_blocking(move || {
+        let require = |name: &Path| {
+            if super::identity::folder_identity(name)? != expected {
+                return Err(io::Error::other("a Git record changed during its rename"));
+            }
+            Ok(())
+        };
+        require(&from)?;
+        rename_without_replacing(&from, &to)?;
+        require(&to)
     })
     .await
     .map_err(io::Error::other)?

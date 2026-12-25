@@ -25,7 +25,6 @@ use super::kept_copy::{
 use super::naming::{is_named_worktree_folder, worktrees_folder};
 use super::path_holds::PathHolds;
 use super::put_back::undo::undo_put_back;
-use super::put_back::unmarked_names::remove_unmarked_names;
 use super::put_back::{PutBackMark, PutBackTools, require_sound_restored_tree};
 use super::reads::common_folder_of_record;
 use super::removed_store::restore::place_kept_tree;
@@ -34,7 +33,7 @@ use super::removed_store::{
     PendingKeptCopy, RemovedWorktreeStore, is_kept_folder, kept_folder_for_tree,
 };
 use super::staged_changes::StagedChangesWorktree;
-use super::stale_record::{StaleRecordTools, remove_stale_record_and_refs};
+use super::stale_record::{KeptRecord, StaleRecordTools, remove_stale_record_and_refs};
 use super::tree_records::{hold_records, read_index_entry_count};
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
@@ -48,7 +47,6 @@ static NAMES: LazyLock<Arc<PathHolds>> = LazyLock::new(Arc::default);
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
     Exists(PathBuf),
-    RemoveRecord(PathBuf),
     Clean(Option<PathBuf>, PathBuf),
     Index(PathBuf),
     Measure(PathBuf),
@@ -64,6 +62,7 @@ pub(crate) enum Task {
     Restore(Box<(RemovedWorktreeRow, KeptCopyMount)>),
     UndoRestore(PutBackMark, WorktreeCopy),
     RemoveStale {
+        id: RemovedWorktreeId,
         kept: PathBuf,
         record: PathBuf,
         original: PathBuf,
@@ -200,11 +199,6 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 .await
                 .map_err(|failure| describe_error(&failure));
             stream.reply(&outcome).await
-        }
-        Task::RemoveRecord(record) => {
-            require_absolute(&record)?;
-            remove_tree_awaited(&record).await?;
-            stream.reply(&()).await
         }
         Task::Clean(record, tree) => {
             check_tree(&root, &tree)?;
@@ -346,87 +340,106 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
         }
         Task::Restore(inputs) => {
             let (kept, mount) = *inputs;
-            check_kept(&root, Path::new(kept.kept_path.as_str()))?;
-            check_tree(&root, Path::new(kept.original_path.as_str()))?;
+            check_discard(
+                &root,
+                Path::new(kept.original_path.as_str()),
+                Path::new(kept.kept_path.as_str()),
+                kept.removed_worktree_id,
+            )?;
             require_absolute(Path::new(mount.canonical_root.as_str()))?;
+            let git = git.clone();
             records::serve(stream, async move |desktop, copies| {
-                let claims = KeptCopyClaims::Windows(desktop.clone());
-                let tools = PutBackTools {
-                    kept: tools(git, &copies),
-                    claims: &claims,
-                };
-                let placed = place_kept_tree(tools, &kept, &mount, &desktop)
-                    .await
-                    .map_err(io::Error::other)?;
-                match desktop
-                    .record(&placed.target_folder, placed.new_branch.clone())
-                    .await?
-                {
-                    Ok(recorded) => Ok(recorded),
-                    Err(failure) => {
-                        let undo = placed
-                            .undo(tools, &desktop)
-                            .await
-                            .err()
-                            .into_iter()
-                            .collect();
-                        Err(io::Error::other(CleanupFailures::new(
-                            io::Error::other(failure),
-                            undo,
-                            "recording the put-back tree",
-                        )))
+                records::hold_discard(kept.removed_worktree_id, async move {
+                    let claims = KeptCopyClaims::Windows(desktop.clone());
+                    let tools = PutBackTools {
+                        kept: tools(&git, &copies),
+                        claims: &claims,
+                    };
+                    let placed = place_kept_tree(tools, &kept, &mount, &desktop)
+                        .await
+                        .map_err(io::Error::other)?;
+                    match desktop
+                        .record(&placed.target_folder, placed.new_branch.clone())
+                        .await?
+                    {
+                        Ok(recorded) => Ok(recorded),
+                        Err(failure) => {
+                            let undo = placed
+                                .undo(tools, &desktop)
+                                .await
+                                .err()
+                                .into_iter()
+                                .collect();
+                            Err(io::Error::other(CleanupFailures::new(
+                                io::Error::other(failure),
+                                undo,
+                                "recording the put-back tree",
+                            )))
+                        }
                     }
-                }
+                })
+                .await
             })
             .await
         }
         Task::UndoRestore(mark, copy) => {
             check_kept(&root, &mark.kept_folder)?;
             check_tree(&root, &mark.target_folder)?;
+            let WorktreeCopy::PuttingBack {
+                removed_worktree_id,
+                ..
+            } = copy
+            else {
+                return Err(io::Error::other("missing put-back claim"));
+            };
+            let git = git.clone();
             records::serve(stream, async move |desktop, copies| {
-                let claims = KeptCopyClaims::Windows(desktop);
-                let tools = PutBackTools {
-                    kept: tools(git, &copies),
-                    claims: &claims,
-                };
-                undo_put_back(tools, &mark, &copy)
-                    .await
-                    .map_err(io::Error::other)
+                records::hold_discard(removed_worktree_id, async move {
+                    let claims = KeptCopyClaims::Windows(desktop);
+                    let tools = PutBackTools {
+                        kept: tools(&git, &copies),
+                        claims: &claims,
+                    };
+                    undo_put_back(tools, &mark, &copy)
+                        .await
+                        .map_err(io::Error::other)
+                })
+                .await
             })
             .await
         }
         Task::RemoveStale {
+            id,
             kept,
             record,
             original,
             clear_names,
         } => {
-            check_kept(&root, &kept)?;
-            check_tree(&root, &original)?;
+            check_discard(&root, &original, &kept, id)?;
             require_absolute(&record)?;
+            let git = git.clone();
             records::serve(stream, async move |desktop, _| {
-                let claims = KeptCopyClaims::Windows(desktop);
-                let tools = StaleRecordTools {
-                    claims: &claims,
-                    names_in_use: &NAMES,
-                };
-                let common = common_folder_of_record(&record)
-                    .ok_or_else(|| io::Error::other("missing common Git folder"))?;
-                let hold = hold_records(common).await?;
-                remove_stale_record_and_refs(tools, git, None, &kept, &record, &original, &hold)
-                    .await
-                    .map_err(io::Error::other)?;
-                if clear_names {
-                    remove_unmarked_names(
-                        tools,
-                        &original,
-                        record.parent().expect("a record has a common folder"),
-                        &hold,
-                    )
-                    .await
-                    .map_err(io::Error::other)?;
-                }
-                Ok(())
+                records::hold_discard(id, async move {
+                    let claims = KeptCopyClaims::Windows(desktop);
+                    let tools = StaleRecordTools {
+                        claims: &claims,
+                        names_in_use: &NAMES,
+                    };
+                    let common = common_folder_of_record(&record)
+                        .ok_or_else(|| io::Error::other("missing common Git folder"))?;
+                    let hold = hold_records(common).await?;
+                    let target = KeptRecord {
+                        id,
+                        kept: &kept,
+                        record: &record,
+                        original: &original,
+                    };
+                    remove_stale_record_and_refs(tools, &git, None, target, &hold, clear_names)
+                        .await
+                        .map(drop)
+                        .map_err(io::Error::other)
+                })
+                .await
             })
             .await
         }

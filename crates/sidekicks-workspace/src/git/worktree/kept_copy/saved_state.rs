@@ -35,6 +35,7 @@ use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
 use crate::git::turn_snapshot::capture_steps::DiffTreeReadError;
 use crate::git::turn_snapshot::command_capture::{RawChange, TreeChange, read_raw_change};
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
+use crate::git::worktree::kept_copy::identity::RefStoreIdentity;
 use crate::git::worktree::kept_copy::pins::{KeptPin, KeptWorktreePins};
 use crate::git::worktree::kept_copy::{KEPT_LFS_ENTRY, KEPT_REF_STORE_ENTRY};
 use crate::git::worktree::reads::{LINKED_RECORDS_FOLDER_NAME, read_current_branch};
@@ -414,29 +415,29 @@ impl RefStorePayload {
 }
 
 /// Copies the refs of the tree whose record is `record_folder` from `payload` into `kept_folder`,
-/// answering their folder in the payload, which goes with the record; `None` when the tree has
-/// none there. Fails with the record's name that is not text, or the copy's failure.
-pub(crate) async fn keep_ref_store(
+/// returning the path and identity in the payload, or `None` without a refs folder. Fails on
+/// non-text names, a changed source or a failed copy.
+pub(super) async fn keep_ref_store(
     payload: &RefStorePayload,
     record_folder: &Path,
     kept_folder: &Path,
-) -> Result<Option<PathBuf>, SavedStateError> {
+) -> Result<Option<(PathBuf, RefStoreIdentity)>, SavedStateError> {
     let source = payload.tree_refs_folder(record_name_of(record_folder)?);
     let kept = kept_folder.join(KEPT_REF_STORE_ENTRY);
     on_blocking_thread(move || {
-        let Some(entry) = fs::symlink_metadata(&source)
+        let Some(identity) = RefStoreIdentity::read(&source)
             .none_if_missing()
             .map_err(at(&source))?
         else {
             return Ok(None);
         };
-        if !entry.is_dir() {
+        copy_tree(&source, &kept, TreeCopyPolicy::IntoEmpty, None)?;
+        if identity != RefStoreIdentity::read(&source).map_err(at(&source))? {
             return Err(SavedStateError::Unexpected(
-                "git's worktree refs are outside their folder",
+                "git's worktree refs changed while copying them",
             ));
         }
-        copy_tree(&source, &kept, TreeCopyPolicy::IntoEmpty, None)?;
-        Ok(Some(source))
+        Ok(Some((source, identity)))
     })
     .await
 }
@@ -791,7 +792,8 @@ mod tests {
 
         let kept = keep_ref_store(&payload, &old_record, &kept_folder)
             .await
-            .expect("the refs are kept");
+            .expect("the refs are kept")
+            .map(|(path, _)| path);
 
         assert_eq!(kept, Some(old_refs.clone()));
         assert_eq!(

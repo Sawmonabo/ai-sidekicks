@@ -218,6 +218,19 @@ impl KeptCopyFixture {
     /// Discards `tree` as the removal does: its kept copy moved aside through the store's row
     /// writes, its retirement recorded with the copy listed, and git's record of it removed.
     pub(crate) async fn discard(&self, tree: &WorktreeRow) -> RemovedWorktreeId {
+        let id = self.discard_before_record_cleanup(tree).await;
+        self.store
+            .remove_record_after_move(id)
+            .await
+            .expect("git's record of the tree is removed");
+        id
+    }
+
+    /// Ends the discard at the retirement write with the original record still in place.
+    pub(crate) async fn discard_before_record_cleanup(
+        &self,
+        tree: &WorktreeRow,
+    ) -> RemovedWorktreeId {
         let removed_worktree_id = new_removed_worktree_id();
         let kept_folder = kept_folder_for(tree, None, &removed_worktree_id);
         let tree_folder = PathBuf::from(tree.fs_root.as_str());
@@ -238,7 +251,7 @@ impl KeptCopyFixture {
             worktree: tree.clone(),
             kept_folder: kept_folder.clone(),
         });
-        let moved = move_worktree_aside(
+        move_worktree_aside(
             KeptCopyTools {
                 git: &self.git,
                 place: None,
@@ -268,10 +281,6 @@ impl KeptCopyFixture {
             )
             .await
             .expect("the retirement is recorded");
-        self.worktrees
-            .remove_worktree_record(None, Some(&moved.state.record_folder))
-            .await
-            .expect("git's record of the tree is removed");
         removed_worktree_id
     }
 

@@ -24,7 +24,6 @@ use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_platforms::CAN_RENAME_REPLACE_EMPTY_FOLDER;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::TreeCopyError;
-use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use tokio::task::JoinError;
 
@@ -35,6 +34,7 @@ use self::record::{
     read_linking_settings, take_record_folder, write_record,
 };
 use self::undo::{PutBackUndoError, undo_put_back};
+use self::unmarked_names::Reservation;
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitCall, GitError, GitRunner, background_read, in_folder};
 use crate::git::worktree::claims::{KeptCopyClaims, KeptCopyClaimsReadError};
@@ -44,13 +44,9 @@ use crate::git::worktree::kept_copy::folder_move::{
 use crate::git::worktree::kept_copy::saved_state::{
     RefStorePayload, RepositoryStoreSettings, SavedStateError,
 };
-use crate::git::worktree::kept_copy::{
-    KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, KeptCopyTools, RowWriteError,
-};
+use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, KeptCopyTools, RowWriteError};
 use crate::git::worktree::naming::read_taken_branch_line;
-use crate::git::worktree::reads::{
-    INITIALIZING_LOCK, RECORD_LOCK_FILE_NAME, has_branch, read_record_named_by,
-};
+use crate::git::worktree::reads::{RECORD_LOCK_FILE_NAME, has_branch, read_record_named_by};
 use crate::git::worktree::stale_record::StaleRecordTools;
 
 pub(crate) mod branch;
@@ -341,6 +337,7 @@ pub(crate) async fn put_worktree_back_at_free_name(
             PutBackInput {
                 kept_folder: input.kept_folder,
                 target_folder: &target_folder,
+                target_number: if is_folder_renamed { ordinal } else { 0 },
                 canonical_root: input.canonical_root,
                 common_folder: input.common_folder,
                 new_branch,
@@ -430,17 +427,27 @@ async fn is_branch_taken(
 struct PutBackInput<'a> {
     kept_folder: &'a Path,
     target_folder: &'a Path,
+    target_number: u32,
     canonical_root: &'a Path,
     common_folder: &'a Path,
     new_branch: Option<PutBackBranch>,
     copy: &'a WorktreeCopy,
 }
 
+// The mark can commit without the acknowledgment reaching this disk. In that case
+// preserve the reservation until the row owner knows which cleanup to run.
+#[derive(Debug, PartialEq, Eq)]
+enum MarkState {
+    Unmarked,
+    AwaitingConfirmation,
+    Placing,
+}
+
 // How far a put-back got, which its undo works from.
 #[derive(Debug)]
 struct PutBackProgress {
     mark: PutBackMark,
-    is_marked: bool,
+    state: MarkState,
     is_branch_made: bool,
     restored: RestoredObjects,
 }
@@ -474,9 +481,9 @@ impl PutBackProgress {
             return failures;
         }
         self.is_branch_made = false;
-        if self.is_marked {
+        if self.state == MarkState::Placing {
             match marks.clear().await {
-                Ok(()) => self.is_marked = false,
+                Ok(()) => self.state = MarkState::Unmarked,
                 Err(failure) => failures.push(PutBackUndoError::ClearMark(failure)),
             }
         }
@@ -507,29 +514,42 @@ async fn put_worktree_back(
         .file_name()
         .expect("a tree's folder ends in its name")
         .to_string_lossy();
-    // The names are taken before the mark names them, so two put-backs never take one name, and
-    // held until this answers, so the cleanup never takes them meanwhile. A crash between leaves
-    // an empty folder and a record holding only the lock, which the cleanup removes.
+    // The claim on disk identifies both names if the process dies before the mark.
+    let WorktreeCopy::PuttingBack {
+        removed_worktree_id,
+        ..
+    } = input.copy
+    else {
+        return Err(failed(PutBackFailure::TargetFolder(io::Error::other(
+            "missing put-back claim",
+        ))));
+    };
     let _target_hold = tools.stale_record().names_in_use.hold(input.target_folder);
-    match tokio::fs::create_dir(input.target_folder).await {
-        Ok(()) => {}
+    let mut reservation = match Reservation::take_target(
+        input.kept_folder,
+        *removed_worktree_id,
+        input.target_folder,
+        input.target_number,
+    )
+    .await
+    {
+        Ok(reservation) => reservation,
         Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {
             return Err(failed(PutBackFailure::NameTaken(TakenName::Folder)));
         }
         Err(failure) => return Err(failed(PutBackFailure::TargetFolder(failure))),
-    }
-    let record = match take_record_folder(input.common_folder, &tree_name, payload.as_ref()).await {
+    };
+    let record = match take_record_folder(
+        input.common_folder,
+        &tree_name,
+        payload.as_ref(),
+        &mut reservation,
+    )
+    .await
+    {
         Ok(record) => record,
         Err(failure) => {
-            let cleanup_failures = tokio::fs::remove_dir(input.target_folder)
-                .await
-                .err()
-                .map(|source| PutBackUndoError::File {
-                    path: input.target_folder.to_path_buf(),
-                    source,
-                })
-                .into_iter()
-                .collect();
+            let cleanup_failures = reservation.abandon(input.target_folder, None).await;
             return Err(CleanupFailures::new(
                 failure,
                 cleanup_failures,
@@ -548,7 +568,7 @@ async fn put_worktree_back(
             record_folder: record.record_folder.clone(),
             new_branch: input.new_branch.clone(),
         },
-        is_marked: false,
+        state: MarkState::Unmarked,
         is_branch_made: false,
         restored: RestoredObjects::default(),
     };
@@ -563,6 +583,7 @@ async fn put_worktree_back(
             lfs_store: &lfs_store,
         },
         &mut progress,
+        &mut reservation,
     )
     .await;
     match placed {
@@ -573,7 +594,15 @@ async fn put_worktree_back(
             copy: input.copy.clone(),
         }),
         Err(failure) => {
-            let undo_failures = progress.undo(tools, marks, input.copy).await;
+            let undo_failures = match progress.state {
+                MarkState::Unmarked => {
+                    reservation
+                        .abandon(input.target_folder, Some(&record.record_folder))
+                        .await
+                }
+                MarkState::AwaitingConfirmation => Vec::new(),
+                MarkState::Placing => progress.undo(tools, marks, input.copy).await,
+            };
             Err(CleanupFailures::new(
                 failure,
                 undo_failures,
@@ -599,37 +628,29 @@ async fn place_tree_back(
     marks: &impl PutBackMarks,
     stores: PutBackStores<'_>,
     progress: &mut PutBackProgress,
+    reservation: &mut Reservation,
 ) -> Result<(), PutBackFailure> {
     let record_folder = &stores.record.record_folder;
     // Locked first, so no prune takes the record while it is half written: with the kept lock's
     // text when the tree was locked, else git's own while it makes a record.
-    let kept_lock_path = input
-        .kept_folder
-        .join(KEPT_RECORD_ENTRY)
-        .join(RECORD_LOCK_FILE_NAME);
-    let kept_lock = tokio::fs::read(&kept_lock_path)
-        .await
-        .none_if_missing()
-        .map_err(|source| PutBackFailure::Record {
-            path: kept_lock_path,
-            source,
-        })?;
-    let lock_path = record_folder.join(RECORD_LOCK_FILE_NAME);
-    tokio::fs::write(
-        &lock_path,
-        kept_lock.as_deref().unwrap_or(INITIALIZING_LOCK),
-    )
-    .await
-    .map_err(|source| PutBackFailure::Record {
-        path: lock_path.clone(),
-        source,
-    })?;
-
+    let temporary_lock =
+        reservation
+            .lock(record_folder)
+            .await
+            .map_err(|source| PutBackFailure::Record {
+                path: record_folder.join(RECORD_LOCK_FILE_NAME),
+                source,
+            })?;
+    progress.state = MarkState::AwaitingConfirmation;
     marks
         .write(&progress.mark)
         .await
         .map_err(PutBackFailure::Mark)?;
-    progress.is_marked = true;
+    reservation
+        .finish(None)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
+    progress.state = MarkState::Placing;
     // Before anything moves: git refuses a name another branch has taken since it was chosen.
     if let Some(new_branch) = &input.new_branch {
         make_branch(tools, input.canonical_root, new_branch).await?;
@@ -677,8 +698,9 @@ async fn place_tree_back(
             .await
             .map_err(PutBackFailure::Refresh)?;
     }
-    if kept_lock.is_none() {
-        tokio::fs::remove_file(&lock_path)
+    if temporary_lock {
+        reservation
+            .unlock(record_folder)
             .await
             .map_err(PutBackFailure::Unlock)?;
     }

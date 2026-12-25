@@ -11,6 +11,7 @@ use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 
+use super::unmarked_names::undo_before_placement;
 use super::{PutBackBranch, PutBackMark, PutBackTools};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitCall, GitError, in_folder};
@@ -91,6 +92,13 @@ pub(crate) async fn undo_put_back(
     mark: &PutBackMark,
     copy: &WorktreeCopy,
 ) -> Result<(), SettleFailures<PutBackUndoError>> {
+    if undo_before_placement(tools.stale_record(), mark, copy)
+        .await
+        .map_err(at(&mark.kept_folder))
+        .map_err(SettleFailures::One)?
+    {
+        return Ok(());
+    }
     settle_all(
         tokio::join!(
             undo_tree_placement(tools, mark, copy),

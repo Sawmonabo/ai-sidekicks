@@ -27,7 +27,7 @@ use crate::git::process::test_repository::git_in_unless_refused;
 use crate::git::worktree::kept_copy::pins::KeptPin;
 use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, RowWriteError};
 use crate::git::worktree::put_back::branch::BranchChoiceError;
-use crate::git::worktree::put_back::unmarked_names::remove_unmarked_names;
+use crate::git::worktree::put_back::unmarked_names::{Reservation, remove_unmarked_names};
 use crate::git::worktree::put_back::{
     PutBackAtFreeNameInput, PutBackBranchChoice, PutBackMark, PutBackMarks,
     put_worktree_back_at_free_name,
@@ -36,7 +36,7 @@ use crate::git::worktree::removal::FolderProcessHold;
 use crate::git::worktree::removal::tests::RemovalFixture;
 use crate::git::worktree::rows::WorktreeRow;
 use crate::git::worktree::service::cleanup::RetiredWorktreeKeeper;
-use crate::git::worktree::stale_record::StaleRecordTools;
+use crate::git::worktree::stale_record::{KeptRecord, StaleRecordTools};
 use crate::git::worktree::tree_records::hold_records;
 
 // A keeper that records each tree a cleanup pass asks it to keep aside.
@@ -261,19 +261,10 @@ async fn a_cleanup_removes_a_crash_left_record_with_its_refs_in_a_refs_payload()
         }
     }
     let tree = fixture.add_tree("fix", "fix").await;
-    let removed_worktree_id = fixture.discard(&tree).await;
+    let removed_worktree_id = fixture.discard_before_record_cleanup(&tree).await;
     let refs_folder = payload.join("worktrees/fix");
     assert!(refs_folder.exists(), "the crash left the tree's refs");
     let record = fixture.common_folder().join("worktrees/fix");
-    fs::create_dir_all(&record).expect("the crash left the record");
-    fs::write(
-        record.join("gitdir"),
-        format!(
-            "{}\n",
-            Path::new(tree.fs_root.as_str()).join(".git").display()
-        ),
-    )
-    .expect("the record names the tree");
 
     fixture
         .store
@@ -296,9 +287,28 @@ async fn a_cleanup_removes_the_names_a_put_back_cut_short_before_its_mark_left()
     let original_path = Path::new(tree.fs_root.as_str());
     let records_folder = fixture.common_folder().join("worktrees");
     let record = records_folder.join("fix");
-    fs::create_dir(original_path).expect("the crash left the empty folder");
-    fs::create_dir(&record).expect("the crash left the record");
-    fs::write(record.join("locked"), "initializing\n").expect("the record is locked");
+    let kept = fixture
+        .store
+        .find_row(removed_worktree_id)
+        .await
+        .expect("the kept copy's row is read")
+        .expect("the kept copy is listed");
+    let mut reservation = Reservation::take_target(
+        Path::new(kept.kept_path.as_str()),
+        removed_worktree_id,
+        original_path,
+        0,
+    )
+    .await
+    .expect("the crash left the empty folder");
+    reservation
+        .take_record(&record, 0)
+        .await
+        .expect("the crash left the record");
+    reservation
+        .lock(&record)
+        .await
+        .expect("the record is locked");
     let tools = StaleRecordTools {
         claims: &fixture.store.claims,
         names_in_use: &fixture.store.deps.names_in_use,
@@ -311,7 +321,7 @@ async fn a_cleanup_removes_the_names_a_put_back_cut_short_before_its_mark_left()
     let records_hold = hold_records(&fixture.common_folder())
         .await
         .expect("the records are held");
-    remove_unmarked_names(tools, original_path, &records_folder, &records_hold)
+    remove_unmarked_names(tools, KeptRecord::from(&kept), &records_hold)
         .await
         .expect("the names a put-back holds are skipped");
     drop(records_hold);
@@ -404,14 +414,9 @@ async fn a_put_back_that_finds_its_name_taken_leaves_the_other_put_back_s_hold()
     let records_hold = hold_records(&common_folder)
         .await
         .expect("the records are held");
-    remove_unmarked_names(
-        tools,
-        original_path,
-        &common_folder.join("worktrees"),
-        &records_hold,
-    )
-    .await
-    .expect("the cleanup's pass runs");
+    remove_unmarked_names(tools, KeptRecord::from(&kept), &records_hold)
+        .await
+        .expect("the cleanup's pass runs");
     assert!(
         original_path.is_dir(),
         "the first put-back's folder stays while it holds the name"

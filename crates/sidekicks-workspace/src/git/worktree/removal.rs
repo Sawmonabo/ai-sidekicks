@@ -42,7 +42,6 @@ use sidekicks_platforms::DOES_WATCH_OUTLIVE_TREE_MOVE;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::{HeldWorkEnd, KeyedLock};
-use sidekicks_std::settle_all::settle_all;
 
 use crate::folder::canonical_path::folder_key;
 use crate::git::branch_name_pattern::last_fatal_line;
@@ -211,7 +210,7 @@ pub enum WorktreeRemovalError {
     RecordRemoval {
         /// The removal's failure.
         #[source]
-        record: Box<dyn Error + Send + Sync>,
+        record: RemovedWorktreeStoreError,
         /// The sweep's failure, when the sweep after it failed too.
         sweep: Option<Box<dyn Error + Send + Sync>>,
     },
@@ -317,10 +316,6 @@ struct RemovalShared {
     // Held per tree by the task of a removal or a keeping aside, from its first read to its end.
     retirements: Arc<KeyedLock<WorktreeId>>,
 }
-
-// git's record of a moved tree that could not be removed, kept to report once the tree's sessions
-// are swept.
-type RecordRemovalFailure = Box<dyn Error + Send + Sync>;
 
 impl WorktreeRemoval {
     /// A removal over `deps`.
@@ -532,7 +527,7 @@ impl RemovalShared {
         row: &WorktreeRow,
         mount: &AttachedMountRow,
         removed_worktree_id: RemovedWorktreeId,
-    ) -> Result<Option<RecordRemovalFailure>, WorktreeRemovalError> {
+    ) -> Result<Option<RemovedWorktreeStoreError>, WorktreeRemovalError> {
         let kept_folder = kept_folder_for(row, mount.place.as_ref(), &removed_worktree_id);
         let moved = self
             .move_aside(row, mount, removed_worktree_id, &kept_folder)
@@ -562,7 +557,9 @@ impl RemovalShared {
             );
         }
         Ok(self
-            .remove_moved_record(mount.place.as_ref(), &moved)
+            .deps
+            .removed_worktrees
+            .remove_record_after_move(removed_worktree_id)
             .await
             .err())
     }
@@ -608,7 +605,9 @@ impl RemovalShared {
                 "git's file-watch daemon could not be stopped at a kept-aside worktree's copy"
             );
         }
-        self.remove_moved_record(mount.place.as_ref(), &moved)
+        self.deps
+            .removed_worktrees
+            .remove_record_after_move(removed_worktree_id)
             .await
             .map_err(|record| WorktreeRemovalError::RecordRemoval {
                 record,
@@ -752,35 +751,6 @@ impl RemovalShared {
         .await
     }
 
-    // Removes git's record of the moved tree and its refs folder in a refs payload, both tried.
-    async fn remove_moved_record(
-        &self,
-        place: Option<&Place>,
-        moved: &MovedAsideWorktree,
-    ) -> Result<(), RecordRemovalFailure> {
-        let ref_store_removed = async {
-            match &moved.ref_store_folder {
-                Some(ref_store_folder) => {
-                    self.deps
-                        .worktrees
-                        .remove_worktree_record(place, Some(ref_store_folder))
-                        .await
-                }
-                None => Ok(()),
-            }
-        };
-        settle_all(
-            tokio::join!(
-                self.deps
-                    .worktrees
-                    .remove_worktree_record(place, Some(&moved.state.record_folder)),
-                ref_store_removed
-            ),
-            "removing git's record of the worktree",
-        )?;
-        Ok(())
-    }
-
     // Records a plain retirement; one another call recorded first is this call's too.
     async fn record_plain_retirement(&self, row: &WorktreeRow) -> Result<(), WorktreeRemovalError> {
         match self
@@ -822,7 +792,7 @@ impl RemovalShared {
     async fn sweep_after_record(
         &self,
         row: &WorktreeRow,
-        record_removal: Option<RecordRemovalFailure>,
+        record_removal: Option<RemovedWorktreeStoreError>,
     ) -> Result<(), WorktreeRemovalError> {
         let swept = self.sweep(row).await;
         match (record_removal, swept) {

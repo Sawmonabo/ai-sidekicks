@@ -13,12 +13,15 @@ use sidekicks_platforms::{
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
+use super::original::{EntryStamp, RecordLinks};
 use super::{
     KEPT_LFS_ENTRY, KEPT_OBJECTS_ENTRY, KEPT_RECORD_ENTRY, KEPT_REF_STORE_ENTRY,
     KEPT_TREE_DELETING_ENTRY, KEPT_TREE_ENTRY,
 };
+use crate::git::GIT_ENTRY_NAME;
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name};
+use crate::git::worktree::put_back::unmarked_names::NameClaims;
 
 const COPY_IDENTITY: &str = "copy-identity";
 
@@ -37,7 +40,7 @@ fn changed() -> io::Error {
 }
 
 /// Returns the identity of a real directory. Blocks and fails on links and other entries.
-pub(super) fn folder_identity(path: &Path) -> io::Result<EntryIdentity> {
+pub(in super::super) fn folder_identity(path: &Path) -> io::Result<EntryIdentity> {
     let entry = entry_identity(path)?;
     if !entry.is_folder {
         return Err(io::Error::other(
@@ -47,29 +50,61 @@ pub(super) fn folder_identity(path: &Path) -> io::Result<EntryIdentity> {
     Ok(entry.identity)
 }
 
+/// The payload directory and its parent, so a change of configuration cannot make
+/// the original refs look absent when Git now points somewhere else.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct RefStoreIdentity {
+    /// The payload's directory of worktree records.
+    pub(in super::super) parent: EntryIdentity,
+    /// This tree's directory in that payload.
+    pub(in super::super) folder: EntryIdentity,
+}
+
+impl RefStoreIdentity {
+    /// Identifies both directories. Blocks and fails on a link or a missing directory.
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            folder: folder_identity(path)?,
+            parent: folder_identity(path.parent().ok_or_else(changed)?)?,
+        })
+    }
+}
+
 /// The row supplies the names. These identities distinguish an interrupted move from an
 /// unrelated folder that later took one of those names, even if only a partial tree remains.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CopyIdentity {
+pub(in super::super) struct CopyIdentity {
     id: RemovedWorktreeId,
     /// The exclusively claimed directory.
-    pub(super) folder: EntryIdentity,
+    pub(in super::super) folder: EntryIdentity,
     /// The original checkout, or the copy that reclaimed its slot during rollback.
     pub(super) original: EntryIdentity,
     /// The tree in the kept folder.
     pub(super) copy: EntryIdentity,
+    /// The captured tree's own pointer, retained until Git's old record is gone.
+    pointer: EntryStamp,
     /// Git's record at the time of capture.
-    pub(super) record: EntryIdentity,
+    pub(in super::super) record: EntryIdentity,
+    /// The two links to the worktree and repository, which are rewritten on put-back.
+    pub(in super::super) links: RecordLinks,
+    /// The captured refs directory if Git keeps this tree's refs in a separate store.
+    pub(in super::super) refs: Option<RefStoreIdentity>,
+    /// The cleanup already finished. Later occupants can reuse both names and inode numbers.
+    pub(in super::super) retired: bool,
+    /// Reservations made before the put-back's database mark was acknowledged.
+    pub(in super::super) names: Option<NameClaims>,
 }
 
 impl CopyIdentity {
     /// Creates the kept directory exclusively before saving any state in it. Fails on a
     /// pre-existing claim, a redirected parent, or a failed write of the identity.
-    pub(super) async fn claim(
+    pub(in super::super) async fn claim(
         kept: &Path,
         id: RemovedWorktreeId,
         original: EntryIdentity,
+        pointer: EntryStamp,
         record: EntryIdentity,
+        links: RecordLinks,
     ) -> io::Result<Self> {
         let kept = kept.to_path_buf();
         joined(
@@ -88,7 +123,12 @@ impl CopyIdentity {
                     folder: folder_identity(&kept)?,
                     original,
                     copy: original,
+                    pointer,
                     record,
+                    links,
+                    refs: None,
+                    retired: false,
+                    names: None,
                 };
                 let bytes = serde_json::to_vec(&claim).map_err(io::Error::other)?;
                 let write = create_file_atomically(
@@ -111,17 +151,18 @@ impl CopyIdentity {
 
     /// Records the staged tree's separate identity before a cross-volume publication.
     /// Blocks and fails on a changed claim or if the update cannot be made durable.
-    pub(super) fn with_copy(mut self, staged: &Path) -> io::Result<Self> {
+    pub(in super::super) fn with_copy(mut self, staged: &Path) -> io::Result<Self> {
         let kept = staged.parent().ok_or_else(changed)?;
         let old = self;
         self.copy = folder_identity(staged)?;
-        self.update(kept, old)?;
+        self.pointer = EntryStamp::regular(&staged.join(GIT_ENTRY_NAME))?;
+        self.update(kept, &old)?;
         Ok(self)
     }
 
     /// Replaces the current claim after verifying its old value. Blocks and fails on a race.
-    pub(super) fn update(self, kept: &Path, old: Self) -> io::Result<()> {
-        if Self::read(kept, self.id)? != old {
+    pub(in super::super) fn update(self, kept: &Path, old: &Self) -> io::Result<()> {
+        if Self::read(kept, self.id)? != *old {
             return Err(changed());
         }
         let bytes = serde_json::to_vec(&self).map_err(io::Error::other)?;
@@ -129,17 +170,17 @@ impl CopyIdentity {
     }
 
     /// Reads a bounded claim, refusing a foreign id or a changed folder. Blocks on its file.
-    pub(super) fn read(kept: &Path, id: RemovedWorktreeId) -> io::Result<Self> {
+    pub(in super::super) fn read(kept: &Path, id: RemovedWorktreeId) -> io::Result<Self> {
         let folder = folder_identity(kept)?;
         let RegularFileOpen::Opened(file) = open_regular_file(kept, Path::new(COPY_IDENTITY))?
         else {
             return Err(changed());
         };
-        // The fixed-width file identities fit in a few hundred decimal characters.
+        // The fixed-width file identities, sizes and times fit in less than 4 KiB.
         let mut bytes = Vec::new();
-        file.take(1025).read_to_end(&mut bytes)?;
+        file.take(4097).read_to_end(&mut bytes)?;
         let expected: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if bytes.len() > 1024 || expected.id != id || expected.folder != folder {
+        if bytes.len() > 4096 || expected.id != id || expected.folder != folder {
             return Err(changed());
         }
         Ok(expected)
@@ -147,7 +188,10 @@ impl CopyIdentity {
 
     /// Reads the claim on restart. A shutdown before its publication or after its removal
     /// authorizes no folder cleanup. Fails if a published claim does not match its directory.
-    pub(super) async fn recover(kept: &Path, id: RemovedWorktreeId) -> io::Result<Option<Self>> {
+    pub(in super::super) async fn recover(
+        kept: &Path,
+        id: RemovedWorktreeId,
+    ) -> io::Result<Option<Self>> {
         let kept = kept.to_path_buf();
         joined(
             tokio::task::spawn_blocking(move || {
@@ -158,6 +202,22 @@ impl CopyIdentity {
                     return Ok(None);
                 }
                 Self::read(&kept, id).map(Some)
+            })
+            .await,
+        )
+    }
+
+    /// Closes the claim on Git's names after both removals. Fails if the kept folder
+    /// changed or its updated claim could not be written.
+    pub(in super::super) async fn finish_retirement(self, kept: &Path) -> io::Result<()> {
+        let kept = kept.to_path_buf();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let retired = Self {
+                    retired: true,
+                    ..self
+                };
+                retired.update(&kept, &self)
             })
             .await,
         )
@@ -175,10 +235,28 @@ impl CopyIdentity {
     /// Checks that the claimed tree, folder and record still agree with the saved identities.
     /// Blocks and fails if any was replaced or is unreadable.
     pub(super) fn require_copy(self, kept: &Path, tree: &Path, record: &Path) -> io::Result<()> {
-        if Self::read(kept, self.id)? != self
-            || self.copy != folder_identity(tree)?
-            || self.record != folder_identity(record)?
-        {
+        self.require_tree(kept, tree)?;
+        if self.record != folder_identity(record)? {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    /// Checks the captured tree and its Git pointer before retiring the old record.
+    /// Blocks and fails on a changed claim or pointer, even within the original directory.
+    pub(in super::super) fn require_captured_tree(self, kept: &Path) -> io::Result<()> {
+        let tree = kept.join(KEPT_TREE_ENTRY);
+        self.require_tree(kept, &tree)?;
+        if self.pointer != EntryStamp::regular(&tree.join(GIT_ENTRY_NAME))? {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    /// Checks the kept directory and its captured tree. Fails on a changed or absent
+    /// claim or tree. Blocks while reading the claim.
+    pub(in super::super) fn require_tree(self, kept: &Path, tree: &Path) -> io::Result<()> {
+        if Self::read(kept, self.id)? != self || self.copy != folder_identity(tree)? {
             return Err(changed());
         }
         Ok(())

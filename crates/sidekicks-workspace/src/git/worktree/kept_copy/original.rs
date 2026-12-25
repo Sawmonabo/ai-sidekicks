@@ -6,15 +6,15 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
-    EntryIdentity, LeftoverSweep, RegularFileOpen, create_file_atomically, entry_changed_at,
-    entry_identity, file_mode, open_regular_file, remove_link, remove_regular_file,
-    rename_without_replacing,
+    EntryIdentity, FileFacts, LeftoverSweep, RegularFileOpen, create_file_atomically,
+    entry_changed_at, entry_identity, file_facts_of, file_mode, open_regular_file, remove_link,
+    remove_regular_file, rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::real_location::{resolve_real_location, resolve_real_path};
@@ -33,8 +33,8 @@ use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::GitRunner;
 use crate::git::turn_snapshot::capture_steps::{IndexLock, joined};
 use crate::git::worktree::reads::{
-    RECORD_GITDIR_FILE_NAME, common_folder_of_record, linked_pointers, own_worktree_record,
-    parse_git_file, read_linked_tree_record, read_pointer,
+    RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME, common_folder_of_record, linked_pointers,
+    own_worktree_record, parse_git_file, read_linked_tree_record, read_pointer,
 };
 use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 
@@ -43,13 +43,18 @@ use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 pub(super) struct Original {
     checkout: Checkout,
     record: EntryIdentity,
-    backlink: EntryStamp,
+    links: RecordLinks,
 }
 
 impl CopyIdentity {
-    // Check the tree at its new name, interpreting its Git pointer at the original location.
-    // The original may be absent, so a relative path can no longer walk through that folder.
-    async fn check_move(self, kept: &Path, tree: &Path, record: &Path) -> io::Result<()> {
+    /// Checks the moved tree's pointer at its original location and the saved record.
+    /// Fails on a changed identity, pointer, index or per-worktree ref.
+    pub(in super::super) async fn check_move(
+        self,
+        kept: &Path,
+        tree: &Path,
+        record: &Path,
+    ) -> io::Result<()> {
         let copy = kept.join(KEPT_TREE_ENTRY);
         let contents = read_pointer(&copy.join(GIT_ENTRY_NAME))
             .await?
@@ -73,15 +78,28 @@ struct Checkout {
     git_file: EntryStamp,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct EntryStamp {
-    identity: EntryIdentity,
-    changed: SystemTime,
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+/// A file or directory's identity, last change time and length.
+pub(in super::super) struct EntryStamp {
+    /// The named filesystem entry.
+    pub(in super::super) identity: EntryIdentity,
+    // A Windows relay must not round a distribution's nanoseconds to 100 ns ticks.
+    changed_ns: i128,
     size: u64,
 }
 
 impl EntryStamp {
-    fn regular(path: &Path) -> io::Result<Self> {
+    /// Reads a real directory's stamp. Blocks and refuses a link or other entry.
+    pub(in super::super) fn folder(path: &Path) -> io::Result<Self> {
+        let entry = entry_identity(path)?;
+        if !entry.is_folder {
+            return Err(changed());
+        }
+        Self::read(&entry)
+    }
+
+    /// Reads a regular file's stamp. Blocks and refuses a link or other entry.
+    pub(in super::super) fn regular(path: &Path) -> io::Result<Self> {
         let entry = entry_identity(path)?;
         if !entry.metadata.is_file() {
             return Err(io::Error::other(
@@ -91,12 +109,86 @@ impl EntryStamp {
         Self::read(&entry)
     }
 
-    fn read(entry: &sidekicks_platforms::IdentifiedEntry) -> io::Result<Self> {
+    /// Uses the facts from one lookup. Fails when the change time cannot be read.
+    pub(in super::super) fn read(entry: &sidekicks_platforms::IdentifiedEntry) -> io::Result<Self> {
+        let nanos = match entry_changed_at(&entry.metadata)?.duration_since(UNIX_EPOCH) {
+            Ok(after) => i128::try_from(after.as_nanos()).map_err(io::Error::other)?,
+            Err(before) => {
+                -i128::try_from(before.duration().as_nanos()).map_err(io::Error::other)?
+            }
+        };
         Ok(Self {
             identity: entry.identity,
-            changed: entry_changed_at(&entry.metadata)?,
+            changed_ns: nanos,
             size: entry.metadata.len(),
         })
+    }
+}
+
+/// Git's two linking files are rebuilt on put-back. Their stamps protect a new writer's
+/// links when removing a stale record without copying the old links into the kept record.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct RecordLinks {
+    gitdir: FileFacts,
+    common: Option<FileFacts>,
+}
+
+impl RecordLinks {
+    /// Reads the stamps without following links. Blocks and fails on an unreadable pointer.
+    pub(in super::super) fn read(record: &Path) -> io::Result<Self> {
+        Ok(Self {
+            gitdir: Self::link(record, RECORD_GITDIR_FILE_NAME)?.ok_or_else(changed)?,
+            common: Self::link(record, RECORD_COMMONDIR_FILE_NAME)?,
+        })
+    }
+
+    // An alias of either omitted file would change its status time as the other name
+    // went. A case variant could also be mistaken for an alias on a case-folded volume.
+    fn link(record: &Path, name: &str) -> io::Result<Option<FileFacts>> {
+        match open_regular_file(record, Path::new(name))? {
+            RegularFileOpen::Gone => Ok(None),
+            RegularFileOpen::Opened(file) => {
+                let facts = file_facts_of(&file)?;
+                if facts.link_count != 1 {
+                    return Err(io::Error::other("a Git linking file has another hard link"));
+                }
+                Ok(Some(facts))
+            }
+            RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(changed()),
+        }
+    }
+
+    fn files(self) -> [(&'static str, Option<FileFacts>); 2] {
+        [
+            (RECORD_COMMONDIR_FILE_NAME, self.common),
+            (RECORD_GITDIR_FILE_NAME, Some(self.gitdir)),
+        ]
+    }
+
+    /// Checks all surviving links before touching the record. Blocks and fails on a
+    /// replacement. Missing links are accepted only after an interrupted removal.
+    pub(in super::super) fn check(self, record: &Path, fresh: bool) -> io::Result<()> {
+        for (name, expected) in self.files() {
+            let current = Self::link(record, name)?;
+            if (fresh || current.is_some()) && current != expected {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes only the original links, backlink last. Blocks and fails on a replacement
+    /// or a failed removal. An interrupted pass can already have removed either one.
+    pub(in super::super) fn remove(self, record: &Path) -> io::Result<()> {
+        for (name, expected) in self.files() {
+            if let Some(stamp) = Self::link(record, name)? {
+                if Some(stamp) != expected {
+                    return Err(changed());
+                }
+                remove_regular_file(record, Path::new(name))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -165,7 +257,15 @@ impl Original {
         kept: &Path,
         id: RemovedWorktreeId,
     ) -> io::Result<CopyIdentity> {
-        CopyIdentity::claim(kept, id, self.checkout.tree, self.record).await
+        CopyIdentity::claim(
+            kept,
+            id,
+            self.checkout.tree,
+            self.checkout.git_file,
+            self.record,
+            self.links,
+        )
+        .await
     }
 
     /// Reads the checkout before Git resolves its record. Fails if the checkout changed
@@ -188,7 +288,7 @@ impl Original {
                 let original = Self {
                     checkout,
                     record: folder_identity(&record)?,
-                    backlink: EntryStamp::regular(&record.join(RECORD_GITDIR_FILE_NAME))?,
+                    links: RecordLinks::read(&record)?,
                 };
                 original.require(&path, &record)?;
                 Ok((record, original))
@@ -207,7 +307,7 @@ impl Original {
     pub(super) fn require(self, tree: &Path, record: &Path) -> io::Result<()> {
         if self.checkout != Checkout::read(tree)?
             || self.record != folder_identity(record)?
-            || self.backlink != EntryStamp::regular(&record.join(RECORD_GITDIR_FILE_NAME))?
+            || self.links != RecordLinks::read(record)?
         {
             return Err(io::Error::other(
                 "the worktree or its Git record was replaced",
@@ -494,7 +594,7 @@ pub(super) async fn undo_move(
             restored.original = folder_identity(&to)?;
             verify_tree(&from, &to)?;
             identity.require_copy(&root, &from, &record_path)?;
-            restored.update(&root, identity)?;
+            restored.update(&root, &identity)?;
             restore_original(&to, &live, restored.original)?;
             Ok(restored)
         })
@@ -526,13 +626,19 @@ fn changed() -> io::Error {
     io::Error::other("the worktree changed during its copy")
 }
 
-struct VerifiedEntry {
+/// A source entry compared against its saved counterpart, with stamps for both.
+pub(in super::super) struct VerifiedEntry {
     relative: PathBuf,
     original: EntryStamp,
     copy: EntryStamp,
 }
 
-fn compare_entry(original: &Path, copy: &Path, relative: &Path) -> io::Result<VerifiedEntry> {
+/// Compares an entry without following links. Blocks and fails on a mismatch or a read error.
+pub(in super::super) fn compare_entry(
+    original: &Path,
+    copy: &Path,
+    relative: &Path,
+) -> io::Result<VerifiedEntry> {
     let source = original.join(relative);
     let destination = copy.join(relative);
     let left = entry_identity(&source)?;
@@ -643,15 +749,25 @@ fn remove_verified_entries(
         if folder_identity(original)? != tree_id || folder_identity(copy)? != copy_id {
             return Err(changed());
         }
+        entry.remove(original, copy)?;
+    }
+    Ok(())
+}
+
+impl VerifiedEntry {
+    /// Rechecks both entries and removes only the one compared. Blocks and fails on
+    /// change or a failed removal. The private source path prevents saves by the old
+    /// name. POSIX cannot exclude a write via an open descriptor up to the unlink.
+    pub(in super::super) fn remove(self, original: &Path, copy: &Path) -> io::Result<()> {
         // Unlinking another name for the same inode changes its status time. Compare
         // bytes, modes and link targets again, then check neither changed during that read.
-        let current = compare_entry(original, copy, &entry.relative)?;
-        let path = original.join(&entry.relative);
-        let saved = entry_identity(&copy.join(&entry.relative))?;
+        let current = compare_entry(original, copy, &self.relative)?;
+        let path = original.join(&self.relative);
+        let saved = entry_identity(&copy.join(&self.relative))?;
         let live = entry_identity(&path)?;
-        if current.copy != entry.copy
+        if current.copy != self.copy
             || EntryStamp::read(&saved)? != current.copy
-            || current.original.identity != entry.original.identity
+            || current.original.identity != self.original.identity
             || EntryStamp::read(&live)? != current.original
         {
             return Err(changed());
@@ -661,15 +777,15 @@ fn remove_verified_entries(
         } else if live.metadata.file_type().is_symlink() {
             remove_link(&path)?;
         } else {
-            remove_regular_file(original, &entry.relative)?;
+            remove_regular_file(original, &self.relative)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
-// Two missing names agree for optional Git files. Compare regular files with bounded buffers
-// and no link traversal.
-fn same_file(live: &Path, kept: &Path, name: &Path) -> io::Result<bool> {
+/// Compares two optional Git files with bounded buffers and no link traversal.
+/// Blocks and fails on a read error. Two missing names agree.
+pub(in super::super) fn same_file(live: &Path, kept: &Path, name: &Path) -> io::Result<bool> {
     let (mut left, mut right) = match (
         open_regular_file(live, name)?,
         open_regular_file(kept, name)?,

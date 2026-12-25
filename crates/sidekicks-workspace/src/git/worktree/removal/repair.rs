@@ -14,21 +14,15 @@ use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_std::file::remove_tree_awaited;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    RecordRemovalFailure, RemovalShared, WorktreeRemoval, WorktreeRemovalError,
-    file_watch_stop_failed,
-};
-use crate::git::worktree::copies::{self, Row, Task, exchange};
+use super::{RemovalShared, WorktreeRemoval, WorktreeRemovalError, file_watch_stop_failed};
+use crate::git::worktree::copies::{self, Task};
 use crate::git::worktree::kept_copy::folder_move::list_leftover_copies;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
 use crate::git::worktree::kept_copy::original::DiscardLocation;
-use crate::git::worktree::reads::common_folder_of_record;
 use crate::git::worktree::removed_store::RemovedWorktreeStoreError;
 use crate::git::worktree::removed_store::rows::finish_statement;
 use crate::git::worktree::rows::WorktreeRow;
 use crate::git::worktree::service::RecordRetirementOptions;
-use crate::git::worktree::stale_record::{StaleRecordTools, at, remove_stale_record_and_refs};
-use crate::git::worktree::tree_records::hold_records_in;
 use crate::git::worktree::unfinished_discards::UnfinishedKeptWorktree;
 use crate::wsl::{Request, Work, distribution_place};
 use sidekicks_contracts::place::Place;
@@ -116,7 +110,7 @@ enum DiscardRepairOutcome {
 // A tree whose sessions a repair leaves to sweep once the kept copy's lock is let go.
 struct PendingSweep {
     row: WorktreeRow,
-    record_removal: Option<RecordRemovalFailure>,
+    record_removal: Option<RemovedWorktreeStoreError>,
 }
 
 // What one repair of a discard did, and the sweep it leaves.
@@ -348,18 +342,13 @@ impl RemovalShared {
         // A copy takes the kept tree's name only once whole, and a deletion takes the tree off it
         // first, so with no kept tree the live tree is the whole one, and a partial copy goes with
         // the kept folder.
-        let record_folder = match &unfinished.record_folder {
-            Some(record_folder) if has_kept_tree || !has_tree => {
-                PathBuf::from(record_folder.as_str())
-            }
-            Some(_) | None => {
-                store.discard_unfinished(unfinished, folder).await?;
-                return Ok(InterruptedDiscardRepair {
-                    outcome: DiscardRepairOutcome::Undone,
-                    sweep: None,
-                });
-            }
-        };
+        if unfinished.record_folder.is_none() || (!has_kept_tree && has_tree) {
+            store.discard_unfinished(unfinished, folder).await?;
+            return Ok(InterruptedDiscardRepair {
+                outcome: DiscardRepairOutcome::Undone,
+                sweep: None,
+            });
+        }
         // With neither there, nothing is known to be whole, so the person decides.
         if !has_kept_tree && !has_tree {
             store.finish_without_tree(&removed_worktree_id).await?;
@@ -387,8 +376,8 @@ impl RemovalShared {
                         },
                     )
                     .await?;
-                let record_removal = self
-                    .remove_own_record(unfinished, &record_folder, &original_path)
+                let record_removal = store
+                    .remove_record_after_move(removed_worktree_id)
                     .await
                     .err();
                 sweep = Some(PendingSweep {
@@ -399,7 +388,8 @@ impl RemovalShared {
                 // A retired tree the sweep was keeping aside: listing the copy finishes it, and
                 // the sweep stamps the row once it finds the folder gone.
                 store.finish(&removed_worktree_id).await?;
-                self.remove_own_record(unfinished, &record_folder, &original_path)
+                store
+                    .remove_record_after_move(removed_worktree_id)
                     .await
                     .map_err(|record| WorktreeRemovalError::RecordRemoval {
                         record,
@@ -418,49 +408,6 @@ impl RemovalShared {
             outcome: DiscardRepairOutcome::Listed,
             sweep,
         })
-    }
-
-    // Removes the moved tree's record once no live row stands at its folder, and only while it is
-    // the copy's own, since a later tree of that folder name may have taken the record's name; with
-    // it goes the tree's refs folder a repository keeping its refs apart holds, when the copy kept
-    // it.
-    async fn remove_own_record(
-        &self,
-        unfinished: &UnfinishedKeptWorktree,
-        record_folder: &Path,
-        original_path: &Path,
-    ) -> Result<(), RecordRemovalFailure> {
-        let store = &self.deps.removed_worktrees;
-        let common_folder = common_folder_of_record(record_folder)
-            .expect("a kept copy's record sits two folders below its git common folder");
-        let records_hold =
-            hold_records_in(&self.deps.git, unfinished.place.as_ref(), common_folder)
-                .await
-                .map_err(at(common_folder))?;
-        if let Some(distribution) = distribution_place(unfinished.place.as_ref()) {
-            let task = Task::RemoveStale {
-                kept: unfinished.kept_folder.as_str().into(),
-                record: record_folder.into(),
-                original: original_path.into(),
-                clear_names: false,
-            };
-            exchange::<()>(store, distribution, task, Row::ReadOnly).await?;
-            return Ok(());
-        }
-        remove_stale_record_and_refs(
-            StaleRecordTools {
-                claims: store.claims(),
-                names_in_use: store.folder_move_tools().names_in_use,
-            },
-            &self.deps.git,
-            unfinished.place.as_ref(),
-            Path::new(unfinished.kept_folder.as_str()),
-            record_folder,
-            original_path,
-            &records_hold,
-        )
-        .await?;
-        Ok(())
     }
 
     // Removes a copy a crash left in the worktrees folder, unless a worktree's row names it.
