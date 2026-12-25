@@ -121,6 +121,8 @@ static RECORD_TOKEN_REPLACEMENT_SQL: LazyLock<String> = LazyLock::new(|| {
          logged_in_at = NULL,
          sign_in_needed_at_estimate = NULL,
          last_refresh_observed_at = NULL,
+         limits_read_at = NULL,
+         reset_credits_available = NULL,
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0"
     )
