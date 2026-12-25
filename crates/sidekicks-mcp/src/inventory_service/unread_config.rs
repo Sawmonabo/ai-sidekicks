@@ -262,8 +262,7 @@ impl McpInventoryService {
         if grant.transport != limits.transport {
             return Err(refused());
         }
-        grant.tool_defaults.enabled_tools = limits.tool_defaults.enabled_tools;
-        grant.tool_defaults.disabled_tools = limits.tool_defaults.disabled_tools;
+        grant.tool_defaults.limit_to(&limits.tool_defaults);
         Ok(Some(constrained))
     }
 

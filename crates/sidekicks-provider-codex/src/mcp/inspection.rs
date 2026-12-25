@@ -16,8 +16,9 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use super::config::server_entry::{
     ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, COMMAND_MEMBER, CWD_MEMBER, CodexServerTransport,
-    ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, ENV_VARS_MEMBER, HTTP_HEADERS_HELPER_MEMBER,
-    HTTP_HEADERS_MEMBER, URL_MEMBER, read_codex_server_transport,
+    DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER,
+    ENV_VARS_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER, URL_MEMBER,
+    read_codex_server_transport,
 };
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
@@ -76,13 +77,18 @@ enum Transport {
 }
 
 impl ListedServer {
-    /// A direct workflow launch needs the current folder's exact effective filters.
+    /// The verified selection may narrow Codex's effective filters to preserve
+    /// personal limits. A missing or unreadable list never establishes permission.
     pub(super) fn matches_filters(&self, selected: &McpServerToolDefaults) -> bool {
-        self.enabled_tools.as_ref() == Some(&json!(selected.enabled_tools))
-            && self.disabled_tools.as_ref().is_some_and(|value| {
-                (value.is_null() && selected.disabled_tools.is_empty())
-                    || *value == json!(selected.disabled_tools)
-            })
+        let (Some(enabled), Some(disabled)) = (&self.enabled_tools, &self.disabled_tools) else {
+            return false;
+        };
+        let members = Map::from_iter([
+            (ENABLED_TOOLS_MEMBER.to_owned(), enabled.clone()),
+            (DISABLED_TOOLS_MEMBER.to_owned(), disabled.clone()),
+        ]);
+        super::config::tools::tool_limits(&members, None)
+            .is_some_and(|reported| reported.permits_tools(selected))
     }
 
     /// A switch by itself has no requirement source. Keep the full provider wording.
@@ -271,14 +277,40 @@ pub(super) struct Listing {
 }
 
 impl Listing {
+    // An exact-name allowlist places all new aliases under Codex's own control.
+    // Use the same fresh name and command for startup and live checks.
+    fn route_probe() -> (String, Value) {
+        let name = format!("sidekicks_{}", mint_uuid_v7().simple());
+        let entry = json!({COMMAND_MEMBER:name});
+        (name, entry)
+    }
+
+    /// Whether this home can still front an external server here. Get one unused
+    /// name without running authentication discovery or passing private arguments.
+    pub(super) async fn permits_routes(
+        service: &CodexService,
+        folder: &Path,
+    ) -> Result<bool, CodexError> {
+        let (name, entry) = Self::route_probe();
+        let args = ["get", "--json", "--", name.as_str()];
+        let config = vec![(MCP_SERVERS_KEY.to_owned(), json!({(name.as_str()):entry}))];
+        let answer = run(service, Some(folder), config, &args).await?;
+        let listed: ListedServer = parse(&answer)?;
+        let transport = read_codex_server_transport(&entry).expect("probe names a command");
+        if listed.name != name || !listed.at(&transport) {
+            return Err(unreported_identity());
+        }
+        Ok(listed.enabled)
+    }
+
     /// Reads the real declarations plus any service-owned routes, never their headers.
     pub(super) async fn read(
         service: &CodexService,
         folder: Option<&Path>,
         mut routes: Map<String, Value>,
     ) -> Result<Self, CodexError> {
-        let probe = format!("sidekicks_{}", mint_uuid_v7().simple());
-        routes.insert(probe.clone(), json!({COMMAND_MEMBER:probe}));
+        let (probe, entry) = Self::route_probe();
+        routes.insert(probe.clone(), entry);
         let requested: Vec<_> = routes
             .iter()
             .map(|(name, entry)| {
@@ -306,6 +338,9 @@ impl Listing {
                 .server(&name, &transport)
                 .ok_or_else(unreported_identity)?;
             if name == probe {
+                if !server.enabled && server.requirement().is_none() {
+                    return Err(unreported_identity());
+                }
                 list.refusal = server.requirement().map(str::to_owned);
             }
         }

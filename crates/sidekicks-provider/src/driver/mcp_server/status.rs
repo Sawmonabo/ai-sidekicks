@@ -115,12 +115,12 @@ pub enum SessionSwitchOffs {
     Unread,
 }
 
-/// The current owner of a verified plugin. Only a daemon route can reuse a connection.
+/// The current owner of a verified declaration. Only a daemon route can reuse a connection.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum McpPluginRoute {
+pub enum McpServerRoute {
     /// The provider must open this transport with its own authority.
     Native,
-    /// The daemon can open the specified revision of the selected program.
+    /// The daemon can open this revision of the selected command or address.
     Fronted(blake3::Hash),
 }
 
@@ -145,14 +145,14 @@ pub trait McpServerStatusSink: Send + Sync {
     /// Replaces the bindings the provider itself reports for this leg.
     fn replace_reported_bindings(&self, _bindings: HashMap<McpServerName, McpServerBindingRef>) {}
 
-    /// Resolves the current session's saved switches for the account about to take a turn.
-    fn session_tool_servers(
+    /// One approved declaration per server name. An opening supplies the session's
+    /// saved switches. A live check uses the active conversation's own switches.
+    fn configured_servers(
         &self,
         _account: sidekicks_contracts::provider::account::record::ProviderAccountId,
-        saved: Vec<crate::driver::session_control::SessionToolServer>,
-    ) -> BoxFuture<'static, Result<Vec<crate::driver::session_control::SessionToolServer>, String>>
-    {
-        ready(Ok(saved)).boxed()
+        _opening: Option<Vec<crate::driver::session_control::SessionToolServer>>,
+    ) -> BoxFuture<'static, Result<Vec<super::read::McpConfiguredServer>, String>> {
+        ready(Ok(Vec::new())).boxed()
     }
 
     /// A provider whose grants can change during a call checks its current table here.
@@ -162,21 +162,11 @@ pub trait McpServerStatusSink: Send + Sync {
 
     /// Read the active selection. A withdrawn selection has no owner. An unreadable
     /// selection prevents reuse without retiring a previously admitted route.
-    fn plugin_route(
+    fn server_route(
         &self,
         _binding: McpServerBindingRef,
-    ) -> BoxFuture<'static, Result<Option<McpPluginRoute>, String>> {
+    ) -> BoxFuture<'static, Result<Option<McpServerRoute>, String>> {
         ready(Ok(None)).boxed()
-    }
-
-    /// Check an execution folder's selection against the project's current permissions.
-    fn permits_plugin(
-        &self,
-        _account: sidekicks_contracts::provider::account::record::ProviderAccountId,
-        _binding: McpServerBindingRef,
-        _selection: super::read::McpPluginLaunch,
-    ) -> BoxFuture<'static, Result<bool, String>> {
-        ready(Ok(false)).boxed()
     }
 
     /// Reads this leg's tool settings for exactly the effective bindings the provider named.

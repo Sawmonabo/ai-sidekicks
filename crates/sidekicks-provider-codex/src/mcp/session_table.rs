@@ -48,6 +48,8 @@ pub(crate) struct CodexLoadedServers {
     servers: BTreeMap<String, McpServerEntry>,
     // Whole entries stay separate until the call has selected a binding.
     transports: BTreeMap<String, Vec<(LayerRole, McpServerEntry)>>,
+    // A disabled project layer can take effect only on a later trust transition.
+    pending_controls: HashSet<String>,
     home_approvals: Map<String, Value>,
     /// Whether any installed app is admitted for this conversation.
     pub(super) admits_apps: Option<bool>,
@@ -55,9 +57,10 @@ pub(crate) struct CodexLoadedServers {
     pub(super) connector_approvals: Map<String, Value>,
     plugins: Vec<InstalledServers>,
     plugin_policy: Map<String, Value>,
+    personal_plugin_policy: Map<String, Value>,
     plugin_switches: Map<String, Value>,
-    /// The verified declarations promoted to this session's local tool route.
-    pub(super) plugin_revisions: BTreeMap<McpServerName, blake3::Hash>,
+    /// The verified declarations before this session's sandbox and override changes.
+    pub(super) launch_revisions: BTreeMap<McpServerName, blake3::Hash>,
     // Whether one of the read's layers sets the memories feature's legacy name.
     is_legacy_memories_key_set: bool,
 }
@@ -181,6 +184,13 @@ impl CodexLoadedServers {
             && self.plugins == other.plugins
     }
 
+    /// Restore the trusted values used by the session table before evaluating its tool grant.
+    pub(super) fn apply_approvals(&self, name: &str, members: &mut Map<String, Value>) {
+        if let Some(Value::Object(approvals)) = self.home_approvals.get(name) {
+            members.extend(approvals.clone());
+        }
+    }
+
     /// The entry the read loads under `name`, its members as Codex merged them.
     pub(crate) fn entry(&self, name: &str) -> Option<&McpServerEntry> {
         self.servers.get(name)
@@ -287,9 +297,7 @@ pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> 
             }
             // The home's own approval values outrank a project's file, which Codex merges by
             // member into the same server.
-            if let Some(Value::Object(approvals)) = table.loaded.home_approvals.get(name) {
-                members.extend(approvals.clone());
-            }
+            table.loaded.apply_approvals(name, &mut members);
             members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
             servers.insert(name.to_owned(), Value::Object(members));
             continue;

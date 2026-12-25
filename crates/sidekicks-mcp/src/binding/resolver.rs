@@ -16,8 +16,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpAccountServers, McpConfiguredServer, McpPluginLaunch, McpServerDeclaration,
-    McpSessionConfig, ProviderMcpServersReading,
+    McpAccountServers, McpConfiguredServer, McpServerDeclaration, McpSessionConfig,
+    ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_std::mutex_lock::lock;
@@ -445,8 +445,7 @@ impl McpAttributionTable {
         provider: &ProviderId,
         account: &ProviderAccountId,
         root: Option<&PlacedPath>,
-        selected: Option<&McpPluginLaunch>,
-    ) -> Vec<(McpServerDeclaration, bool)> {
+    ) -> Vec<(McpServerDeclaration, Option<McpConfiguredServer>)> {
         let roots = lock(&self.roots);
         let Some(servers) = roots
             .account_declared
@@ -476,15 +475,7 @@ impl McpAttributionTable {
                 .collect();
             for server in &config.servers {
                 if let Some(row) = by_key.get(&McpBindingKey::of(&server.binding)) {
-                    let admitted = selected.is_none_or(|current| {
-                        server.plugin.as_ref().is_some_and(|plugin| {
-                            plugin.receipt == current.receipt
-                                && plugin
-                                    .tool_defaults
-                                    .permits_selection(&current.tool_defaults)
-                        })
-                    });
-                    declarations.push(((*row).clone(), server.is_enabled && admitted));
+                    declarations.push(((*row).clone(), Some(server.clone())));
                 }
             }
         }
@@ -499,7 +490,7 @@ impl McpAttributionTable {
                         )
                     })
                     .cloned()
-                    .map(|row| (row, true)),
+                    .map(|row| (row, None)),
             );
         }
         declarations.retain(|(row, _)| eligible(row, provider, root, Some(account)));
@@ -797,7 +788,7 @@ mod tests {
 
         let account_bindings = || {
             table
-                .session_declarations(&provider, &test_provider_account_id(), None, None)
+                .session_declarations(&provider, &test_provider_account_id(), None)
                 .into_iter()
                 .map(|(declaration, _)| declaration.binding)
                 .collect::<Vec<_>>()

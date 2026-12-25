@@ -27,7 +27,7 @@ pub struct McpLegRequest {
     /// The reported provider declaration.
     pub binding: McpServerBindingRef,
     /// Personal selection to verify on the exact provider service at reconnect.
-    pub selection: Option<McpPluginLaunch>,
+    pub selection: Option<McpConfiguredServer>,
 }
 
 /// A live registration's authority, including a fork that has no stored run yet.
@@ -136,12 +136,26 @@ pub struct McpConfiguredServer {
     pub plugin: Option<McpPluginLaunch>,
 }
 
+impl McpConfiguredServer {
+    /// A plugin can run on another installation only with the same package and
+    /// declaration, at least as restrictive a tool set and the same approval modes.
+    pub fn permits_plugin(&self, active: &McpPluginLaunch) -> bool {
+        self.is_enabled
+            && self.plugin.as_ref().is_some_and(|plugin| {
+                plugin.receipt == active.receipt
+                    && plugin
+                        .tool_defaults
+                        .permits_selection(&active.tool_defaults)
+            })
+    }
+}
+
 /// A single provider-owned declaration. Keep the private comparison out of diagnostics.
 #[derive(Clone, PartialEq)]
 pub struct McpDeclaredLaunch {
     /// In-memory identity of the whole entry, including values omitted by the display view.
     pub revision: blake3::Hash,
-    /// The same declaration without tool filters, for comparing a linked checkout.
+    /// The same declaration without tool policy, for comparing an execution folder.
     pub transport: blake3::Hash,
     /// The effective tool filters, retaining trusted approval modes.
     pub tool_defaults: McpServerToolDefaults,
@@ -531,6 +545,22 @@ impl McpProbeScope {
 }
 
 impl McpServerToolDefaults {
+    /// Apply a second tool filter without accepting its approval modes. A present
+    /// empty allowlist still permits no tools, even if the other list is absent.
+    pub fn limit_to(&mut self, limits: &Self) {
+        if let Some(allowed) = &limits.enabled_tools {
+            match &mut self.enabled_tools {
+                Some(names) => names.retain(|name| allowed.contains(name)),
+                None => self.enabled_tools = Some(allowed.clone()),
+            }
+        }
+        for name in &limits.disabled_tools {
+            if !self.disabled_tools.contains(name) {
+                self.disabled_tools.push(name.clone());
+            }
+        }
+    }
+
     /// Whether the execution folder limits access at least as much as this project.
     /// A stored switch can enable a currently disabled tool. Its trusted approval
     /// mode must therefore agree even before the switch is applied.
@@ -544,6 +574,12 @@ impl McpServerToolDefaults {
         {
             return false;
         }
+        self.permits_tools(selected)
+    }
+
+    /// Whether the supplied allow and deny lists permit only a subset of this grant.
+    /// Use this for readings that report filters without the approval settings.
+    pub fn permits_tools(&self, selected: &Self) -> bool {
         let permits =
             |name: &McpToolName| !selected.is_tool_enabled(name) || self.is_tool_enabled(name);
         match &selected.enabled_tools {

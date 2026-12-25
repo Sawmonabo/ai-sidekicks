@@ -10,7 +10,7 @@ use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::TextError;
-use sidekicks_provider::driver::mcp_server::read::McpPluginLaunch;
+use sidekicks_provider::driver::mcp_server::read::McpConfiguredServer;
 use sidekicks_provider::driver::mcp_server::status::McpToolSettings;
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -52,6 +52,14 @@ pub struct McpSessionToolServers {
     refills: KeyedLock<ProviderId>,
 }
 
+fn saved_off(servers: &[SessionToolServer]) -> HashSet<McpBindingKey> {
+    servers
+        .iter()
+        .filter(|server| !server.is_enabled)
+        .map(|server| McpBindingKey::of(&server.binding))
+        .collect()
+}
+
 impl McpSessionToolServers {
     /// A composer reading `table` and `store`, its inventory registered once it is built.
     pub fn new(table: Arc<McpAttributionTable>, store: McpBindingStore) -> Self {
@@ -81,53 +89,43 @@ impl McpSessionToolServers {
         project: Option<&AttachedProjectRoot>,
         saved: &[SessionToolServer],
     ) -> Result<Vec<SessionToolServer>, McpSessionToolServersError> {
-        let root = project
-            .map(attached_root_path)
-            .transpose()
-            .map_err(McpSessionToolServersError::RootPath)?;
-        self.ensure_filled(provider, Some((account, root.as_ref())))
-            .await?;
-        let mut servers = self.current(provider, account, project, root, None).await?;
-        Self::apply_saved_switches(&mut servers, saved);
-        Ok(servers)
+        Ok(self
+            .configured(provider, account, project, Some(saved))
+            .await?
+            .into_iter()
+            .map(|server| SessionToolServer {
+                binding: server.binding,
+                is_enabled: server.is_enabled,
+            })
+            .collect())
     }
 
-    /// Checks a front against the current personal selection and persisted switches.
-    /// Never start another provider service to fill an unavailable inventory during a call.
-    pub async fn permits_plugin(
-        &self,
-        account: &ProviderAccountId,
-        project: Option<&AttachedProjectRoot>,
-        binding: &McpServerBindingRef,
-        selection: &McpPluginLaunch,
-    ) -> Result<bool, McpSessionToolServersError> {
-        let root = project
-            .map(attached_root_path)
-            .transpose()
-            .map_err(McpSessionToolServersError::RootPath)?;
-        let servers = self
-            .current(binding.provider(), account, project, root, Some(selection))
-            .await?;
-        Ok(servers
-            .iter()
-            .any(|row| &row.binding == binding && row.is_enabled))
-    }
-
-    async fn current(
+    /// Read the current grant for each winner. An opening also supplies the saved session
+    /// switches and can fill a missing inventory. A live check never launches a service.
+    /// Refuses an unreadable project, inventory or binding store.
+    pub async fn configured(
         &self,
         provider: &ProviderId,
         account: &ProviderAccountId,
         project: Option<&AttachedProjectRoot>,
-        root: Option<PlacedPath>,
-        selected: Option<&McpPluginLaunch>,
-    ) -> Result<Vec<SessionToolServer>, McpSessionToolServersError> {
+        opening: Option<&[SessionToolServer]>,
+    ) -> Result<Vec<McpConfiguredServer>, McpSessionToolServersError> {
+        let root = project
+            .map(attached_root_path)
+            .transpose()
+            .map_err(McpSessionToolServersError::RootPath)?;
+        if opening.is_some() {
+            self.ensure_filled(provider, Some((account, root.as_ref())))
+                .await?;
+        }
+        let saved_off = saved_off(opening.unwrap_or_default());
         let stored = self.store.read_provider_bindings(provider).await?;
-        let declarations =
-            self.table
-                .session_declarations(provider, account, root.as_ref(), selected);
+        let declarations = self
+            .table
+            .session_declarations(provider, account, root.as_ref());
         let mut names = HashSet::new();
         let mut servers = Vec::new();
-        for (row, native_enabled) in declarations {
+        for (row, configured) in declarations {
             let binding = &row.binding;
             if !names.insert(binding.server_name().clone()) {
                 continue;
@@ -146,29 +144,28 @@ impl McpSessionToolServers {
                 || record
                     .and_then(|record| record.enabled_override)
                     .unwrap_or(default);
-            let is_enabled = enabled
-                && native_enabled
+            let mut grant = configured.unwrap_or_else(|| McpConfiguredServer {
+                binding: binding.clone(),
+                is_enabled: true,
+                declared: None,
+                plugin: None,
+            });
+            grant.is_enabled &= enabled
+                && !saved_off.contains(&key)
                 && !disabled
                 && row.plugin_verdict.is_none()
                 && !project.is_some_and(|project| {
                     record
                         .is_some_and(|record| record.switched_off_in.contains(&project.project_id))
                 });
-            servers.push(SessionToolServer {
-                binding: row.binding,
-                is_enabled,
-            });
+            servers.push(grant);
         }
         Ok(servers)
     }
 
     /// Keeps a session switch off across restarts without transferring it to another binding.
     pub fn apply_saved_switches(servers: &mut [SessionToolServer], saved: &[SessionToolServer]) {
-        let saved_off: HashSet<_> = saved
-            .iter()
-            .filter(|server| !server.is_enabled)
-            .map(|server| McpBindingKey::of(&server.binding))
-            .collect();
+        let saved_off = saved_off(saved);
         if !saved_off.is_empty() {
             for server in servers {
                 server.is_enabled &= !saved_off.contains(&McpBindingKey::of(&server.binding));

@@ -106,13 +106,15 @@ pub(crate) async fn compose_codex_call_table(
     retained: bool,
 ) -> Result<(Map<String, Value>, ThreadHooks), CodexError> {
     let mut effective = settings.clone();
-    if let Some(opened) = opened {
-        effective.tool_servers = opened
+    let grants = if let Some(opened) = opened {
+        opened
             .callback_tools
             .proxy
-            .session_servers(account, effective.tool_servers)
-            .await?;
-    }
+            .session_servers(account, &mut effective.tool_servers)
+            .await?
+    } else {
+        Vec::new()
+    };
     let repository_root = codex_repository_root(&settings.profile_folders);
     let place = service
         .dependencies()
@@ -222,7 +224,8 @@ pub(crate) async fn compose_codex_call_table(
     } else {
         RoutingPolicy::default()
     };
-    policy.read_settings(opened, settings).await?;
+    policy.read_settings(opened, settings, grants).await?;
+    policy.apply_declarations(loaded, &unloaded_entries, &mut servers);
     let overrides = policy.overrides();
     loaded
         .switch_plugins(

@@ -199,7 +199,7 @@ impl LiveClaudeSession {
             let server = FrontedServer {
                 provider_name: name.clone(),
                 binding: binding.clone(),
-                plugin_revision: None,
+                launch_revision: None,
                 lifetime: lifetimes.get(&name).cloned(),
                 live_overrides: overrides
                     .as_ref()

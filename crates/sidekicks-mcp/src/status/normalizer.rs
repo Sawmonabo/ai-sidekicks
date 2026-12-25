@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::inventory::{McpOverrideOrigin, McpServerFailedReason};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::place::{PlacedPath, WslPlace};
@@ -59,6 +60,8 @@ struct McpLegStatusProducer {
     sink: McpLegStatusSink,
     attribution: McpSessionAttribution,
     reported: Mutex<Option<HashMap<McpServerName, McpServerBindingRef>>>,
+    // Forks can correct one declaration on this leg without changing sibling legs.
+    unrunnable: Mutex<Arc<HashMap<McpServerName, McpServerBindingRef>>>,
     is_ended: AtomicBool,
     unresolved: Mutex<HashMap<McpServerName, McpServerStatusEmission>>,
     is_waiting: AtomicBool,
@@ -147,6 +150,7 @@ pub fn open_mcp_leg_status_producer(
     }
     Arc::new_cyclic(|this: &Weak<McpLegStatusProducer>| McpLegStatusProducer {
         sink,
+        unrunnable: Mutex::new(Arc::clone(&attribution.unrunnable)),
         attribution,
         reported: Mutex::default(),
         is_ended: AtomicBool::new(false),
@@ -177,6 +181,19 @@ pub(crate) fn read_under_sign_in_state(
 }
 
 impl McpLegStatusProducer {
+    fn switched_off(&self, binding: &McpServerBindingRef) {
+        self.sink.observe(
+            binding,
+            McpServerStatusEmission {
+                server_name: binding.server_name().clone(),
+                reading: McpServerReading::SwitchedOff,
+                failure_text: None,
+                tools: None,
+            },
+            None,
+        );
+    }
+
     // Retires the leg the first time it is called, so an end and a later drop retire it once, and
     // lets go of every report still unresolved.
     fn retire_once(&self) {
@@ -243,7 +260,11 @@ impl McpUnresolvedReports for McpLegStatusProducer {
 
 impl McpServerStatusSink for McpLegStatusProducer {
     fn binding_id(&self) -> Option<RuntimeBindingId> {
-        Some(self.sink.leg.binding_id.clone())
+        (!self.is_ended.load(Ordering::SeqCst)).then(|| self.sink.leg.binding_id.clone())
+    }
+
+    fn permits_binding(&self, _binding: &McpServerBindingRef) -> bool {
+        !self.is_ended.load(Ordering::SeqCst)
     }
 
     fn project_root(&self) -> Option<PlacedPath> {
@@ -257,19 +278,40 @@ impl McpServerStatusSink for McpLegStatusProducer {
     }
 
     fn replace_reported_bindings(&self, bindings: HashMap<McpServerName, McpServerBindingRef>) {
+        if self.is_ended.load(Ordering::SeqCst) {
+            return;
+        }
         let mut reported = lock(&self.reported);
+        let mut unavailable = lock(&self.unrunnable);
+        if !unavailable.is_empty() {
+            let rows = self
+                .attribution
+                .table
+                .config_declarations(&self.attribution.provider);
+            // A name alone cannot override a Windows launch refusal. Require both
+            // the accepted binding and a current, runnable declaration for it.
+            Arc::make_mut(&mut *unavailable).retain(|name, previous| {
+                let Some(accepted) = bindings.get(name) else {
+                    return true;
+                };
+                let Some(declared) = rows.iter().find(|row| row.binding == *accepted) else {
+                    return true;
+                };
+                if matches!(declared.config, McpServerConfigView::Unknown { .. })
+                    || declared.names_windows_program()
+                {
+                    return true;
+                }
+                if &*previous != accepted {
+                    self.switched_off(previous);
+                }
+                false
+            });
+        }
+        drop(unavailable);
         for (name, binding) in reported.iter().flatten() {
             if bindings.get(name) != Some(binding) {
-                self.sink.observe(
-                    binding,
-                    McpServerStatusEmission {
-                        server_name: name.clone(),
-                        reading: McpServerReading::SwitchedOff,
-                        failure_text: None,
-                        tools: None,
-                    },
-                    None,
-                );
+                self.switched_off(binding);
             }
         }
         *reported = Some(bindings);
@@ -284,7 +326,8 @@ impl McpServerStatusSink for McpLegStatusProducer {
     fn report_status(&self, emission: McpServerStatusEmission) {
         let server_name = emission.server_name().clone();
         // The provider sees a disabled entry. Its effective status remains the launch failure.
-        if self.attribution.unrunnable.contains_key(&server_name) {
+        if self.is_ended.load(Ordering::SeqCst) || lock(&self.unrunnable).contains_key(&server_name)
+        {
             return;
         }
         if let Some(binding) = self.resolve(&server_name) {
@@ -310,7 +353,7 @@ impl McpServerStatusSink for McpLegStatusProducer {
     fn read_servers_off_for_runs(
         &self,
     ) -> futures::future::BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
-        let unavailable = self.attribution.unrunnable.values().cloned().collect();
+        let unavailable = lock(&self.unrunnable).values().cloned().collect();
         Box::pin(std::future::ready(Ok(unavailable)))
     }
 

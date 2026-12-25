@@ -18,6 +18,7 @@ use crate::mcp::config::server_entry::{
     DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, TOOL_APPROVAL_MODE_MEMBER, TOOLS_MEMBER,
     is_switched_off,
 };
+use crate::mcp::config::tools::{tool_limits, write_limits};
 use crate::mcp::proxy::RoutingPolicy;
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::plugins::InstalledServers;
@@ -73,6 +74,9 @@ impl CodexLoadedServers {
     /// A project may become trusted on this call. Account and machine approval settings
     /// still govern its plugins just as they do the top-level table.
     pub(super) fn note_plugin_approvals(&mut self, config: &Value, is_home: bool) {
+        if is_home {
+            self.personal_plugin_policy = Self::plugin_policy(config);
+        }
         for (id, plugin) in config[PLUGINS_KEY].as_object().into_iter().flatten() {
             if id == PLUGIN_DEFAULT {
                 continue;
@@ -109,7 +113,6 @@ impl CodexLoadedServers {
     /// The provider gives explicit switches priority over the default. Cover both undisclosed
     /// remote installs and explicit ids absent from an incomplete marketplace listing.
     fn begin_plugin_selection(&mut self) {
-        self.plugin_revisions.clear();
         self.plugin_switches = self
             .plugin_policy
             .keys()
@@ -189,11 +192,24 @@ impl CodexLoadedServers {
         let mut entry = server.compose_codex_entry();
         if let Some(plugin) = self.plugin_policy.get(id) {
             let policy = &plugin[MCP_SERVERS_KEY][name];
-            for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
-                if let Some(value) = policy.get(key) {
-                    entry.insert(key.to_owned(), value.clone());
-                }
+            let personal = self.personal_plugin_policy.get(id);
+            if personal.is_some_and(|plugin| {
+                is_switched_off(plugin) || is_switched_off(&plugin[MCP_SERVERS_KEY][name])
+            }) {
+                return None;
             }
+            // A person's own setting can replace a package default. A project
+            // can only narrow the result, including for a project-only plugin.
+            let empty = Map::new();
+            let trusted = personal
+                .and_then(|plugin| plugin[MCP_SERVERS_KEY][name].as_object())
+                .unwrap_or(&empty);
+            let mut filters = tool_limits(trusted, Some(&entry))?;
+            filters.limit_to(&tool_limits(
+                policy.as_object().unwrap_or(&empty),
+                Some(&entry),
+            )?);
+            write_limits(&mut entry, &filters);
             let default = policy
                 .get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER)
                 .filter(|mode| !mode.is_null())
@@ -286,6 +302,10 @@ impl CodexLoadedServers {
             else {
                 continue;
             };
+            if service.dependencies().guest.is_some() && server.declaration.names_windows_program()
+            {
+                continue;
+            }
             let Some(mut entry) = self.selected_plugin_entry(server) else {
                 continue;
             };
@@ -312,12 +332,10 @@ impl CodexLoadedServers {
             if entry.contains_key(COMMAND_MEMBER) && (wrap.is_some() || policy.front_plugins) {
                 if !policy.allows_plugin(server, &entry)
                     || crate::mcp::resources::needs_provider(&entry)
-                    || (sidekicks_platforms::distribution_of(home).is_some()
-                        && server.declaration.names_windows_program())
                 {
                     continue;
                 }
-                self.plugin_revisions
+                self.launch_revisions
                     .insert(server_name.clone(), launch.revision);
                 prepare_plugin_data(server.data_folder.as_deref()).await?;
                 if let Some(wrap) = wrap {

@@ -25,6 +25,7 @@ use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_mcp::status::normalizer::{McpSessionAttribution, open_mcp_leg_status_producer};
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
+use sidekicks_provider::driver::mcp_server::read::McpConfiguredServer;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerStatusEmission, McpServerStatusProducer, McpServerStatusSink, McpToolSettings,
     SessionSwitchOffs,
@@ -181,7 +182,11 @@ enum SwitchOffsReadError {
 
 impl McpServerStatusSink for ReportedToolServerKeeper {
     fn binding_id(&self) -> Option<RuntimeBindingId> {
-        Some(self.binding_id.clone())
+        self.producer.binding_id()
+    }
+
+    fn permits_binding(&self, binding: &McpServerBindingRef) -> bool {
+        self.producer.permits_binding(binding)
     }
 
     fn project_root(&self) -> Option<PlacedPath> {
@@ -196,35 +201,18 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
         self.producer.replace_reported_bindings(bindings);
     }
 
-    fn session_tool_servers(
+    fn configured_servers(
         &self,
         account: sidekicks_contracts::provider::account::record::ProviderAccountId,
-        saved: Vec<SessionToolServer>,
-    ) -> BoxFuture<'static, Result<Vec<SessionToolServer>, String>> {
-        let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
+        opening: Option<Vec<SessionToolServer>>,
+    ) -> BoxFuture<'static, Result<Vec<McpConfiguredServer>, String>> {
+        let (servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
         let root = self.root.clone();
         async move {
-            tool_servers
-                .compose(&provider, &account, root.as_ref(), &saved)
+            servers
+                .configured(&provider, &account, root.as_ref(), opening.as_deref())
                 .await
-                .map_err(|error| error.to_string())
-        }
-        .boxed()
-    }
-
-    fn permits_plugin(
-        &self,
-        account: sidekicks_contracts::provider::account::record::ProviderAccountId,
-        binding: McpServerBindingRef,
-        selection: sidekicks_provider::driver::mcp_server::read::McpPluginLaunch,
-    ) -> BoxFuture<'static, Result<bool, String>> {
-        let tool_servers = Arc::clone(&self.tool_servers);
-        let root = self.root.clone();
-        async move {
-            tool_servers
-                .permits_plugin(&account, root.as_ref(), &binding, &selection)
-                .await
-                .map_err(|_| "The plugin's project settings could not be read.".to_owned())
+                .map_err(|_| "The current tool server settings could not be read.".to_owned())
         }
         .boxed()
     }

@@ -1,18 +1,79 @@
 //! Codex's native tool lists and per-tool approvals. A baseline never contains transport
 //! members, and clearing overrides preserves unrelated fields under every tool.
 
+use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
-use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpToolName};
+use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
 use sidekicks_provider::driver::mcp_server::write::{
-    McpNativeToolSettings, McpServerEntry, McpServerWriteRefusal, McpToolBaseline,
-    McpWriteFailureWords,
+    ENTRY_SWITCH_MEMBER, McpNativeToolSettings, McpServerEntry, McpServerWriteRefusal,
+    McpToolBaseline, McpWriteFailureWords,
 };
 
 use super::server_entry::{
-    DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, TOOL_APPROVAL_MODE_MEMBER, TOOLS_MEMBER,
-    read_codex_server_entry,
+    CODEX_TOOL_APPROVAL_MODE, DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER,
+    TOOL_APPROVAL_MODE_MEMBER, TOOLS_MEMBER, read_codex_server_entry,
 };
+
+/// Read a declaration's filters without treating a missing list as an empty one.
+pub(in crate::mcp) fn tool_limits(
+    entry: &Map<String, Value>,
+    base: Option<&Map<String, Value>>,
+) -> Option<McpServerToolDefaults> {
+    let mut defaults = McpServerToolDefaults::with_approval_mode(CODEX_TOOL_APPROVAL_MODE);
+    for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
+        let Some(value) = entry
+            .get(key)
+            .or_else(|| base?.get(key))
+            .filter(|v| !v.is_null())
+        else {
+            continue;
+        };
+        let names = Vec::<McpToolName>::deserialize(value).ok()?;
+        if key == ENABLED_TOOLS_MEMBER {
+            defaults.enabled_tools = Some(names);
+        } else {
+            defaults.disabled_tools = names;
+        }
+    }
+    Some(defaults)
+}
+
+/// A partial layer over a separately supplied declaration can narrow its tool
+/// set. Other settings cannot safely cross the boundary between transports.
+pub(in crate::mcp) fn limit_supplied(
+    grant: &mut McpServerToolDefaults,
+    members: &Map<String, Value>,
+) -> Option<()> {
+    if members
+        .get(ENTRY_SWITCH_MEMBER)
+        .is_some_and(|value| value != &Value::Bool(true))
+        || members.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                ENTRY_SWITCH_MEMBER | ENABLED_TOOLS_MEMBER | DISABLED_TOOLS_MEMBER
+            )
+        })
+    {
+        return None;
+    }
+    grant.limit_to(&tool_limits(members, None)?);
+    Some(())
+}
+
+/// Preserve the narrower grant even if a partial entry would otherwise broaden it.
+pub(in crate::mcp) fn write_limits(entry: &mut Map<String, Value>, limits: &McpServerToolDefaults) {
+    if let Some(allowed) = &limits.enabled_tools {
+        entry.insert(ENABLED_TOOLS_MEMBER.to_owned(), json!(allowed));
+    }
+    if !limits.disabled_tools.is_empty() || entry.contains_key(DISABLED_TOOLS_MEMBER) {
+        entry.insert(
+            DISABLED_TOOLS_MEMBER.to_owned(),
+            json!(limits.disabled_tools),
+        );
+    }
+}
 
 /// The tool facets Codex accepts on a server declaration.
 pub(crate) struct CodexToolSettings;
@@ -168,7 +229,9 @@ pub(crate) fn apply_session_overrides(
         && overrides.iter().any(|setting| setting.enabled.is_some())
     {
         for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
-            if let Some(list) = base.get(key).filter(|value| value.is_array()) {
+            if !members.contains_key(key)
+                && let Some(list) = base.get(key).filter(|value| value.is_array())
+            {
                 members.insert(key.to_owned(), list.clone());
             }
         }

@@ -12,10 +12,10 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_provider::driver::mcp_server::read::{McpPluginLaunch, McpServerToolDefaults};
+use sidekicks_provider::driver::mcp_server::read::{McpConfiguredServer, McpPluginLaunch};
 use sidekicks_provider::driver::mcp_server::status::{
-    McpBindingLifetime, McpPluginRoute, McpServerStatusEmission, McpServerStatusProducer,
-    McpServerStatusSink, McpToolAnnotations, McpToolOverrides, McpToolSettings, SessionSwitchOffs,
+    McpBindingLifetime, McpServerRoute, McpServerStatusEmission, McpServerStatusProducer,
+    McpServerStatusSink, McpToolAnnotations, McpToolOverrides, McpToolSettings,
 };
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::session_control::SessionToolServer;
@@ -25,10 +25,10 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 
 use super::config::server_entry::{
-    CODEX_TOOL_APPROVAL_MODE, COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
-    DISABLED_TOOLS_MEMBER, ENABLED_TOOLS_MEMBER, HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER,
-    REQUIRED_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER,
-    TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
+    COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, DISABLED_TOOLS_MEMBER,
+    ENABLED_TOOLS_MEMBER, HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER, REQUIRED_MEMBER,
+    STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER, TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER,
+    TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
 };
 use super::inspection::{ListedServer, Listing};
 use super::resources::{PluginOwner, confirm_plugin, effective_reach};
@@ -39,6 +39,10 @@ use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::hook_rows::{CodexHookRow, ToolHookRoute};
 use crate::thread::settings::tool_servers::{CodexDaemonToolServers, changed_route};
+
+mod declarations;
+
+pub(super) use declarations::current_route;
 
 type ToolHintsByServer = HashMap<McpServerName, Vec<(McpToolName, McpToolAnnotations)>>;
 
@@ -125,7 +129,9 @@ impl CodexProxy {
 
     /// Only an active declaration in this conversation can authorize another call.
     pub(crate) fn admits(&self, binding: &McpServerBindingRef) -> bool {
-        lock(&self.bindings).get(binding.server_name()) == Some(binding)
+        let sink = lock(&self.status).clone();
+        sink.is_some_and(|sink| sink.permits_binding(binding))
+            && lock(&self.bindings).get(binding.server_name()) == Some(binding)
             && self.source.get().is_none_or(|source| {
                 source
                     .service
@@ -144,19 +150,24 @@ impl CodexProxy {
     pub(crate) async fn session_servers(
         &self,
         account: &ProviderAccountId,
-        saved: Vec<SessionToolServer>,
-    ) -> Result<Vec<SessionToolServer>, CodexError> {
+        saved: &mut Vec<SessionToolServer>,
+    ) -> Result<Vec<McpConfiguredServer>, CodexError> {
         let sink = lock(&self.status).clone();
-        match sink {
-            Some(sink) => sink
-                .session_tool_servers(account.clone(), saved)
-                .await
-                .map_err(|detail| CodexError::Transport {
-                    detail,
-                    cause: None,
-                }),
-            None => Ok(saved),
-        }
+        let Some(sink) = sink else {
+            return Ok(Vec::new());
+        };
+        let grants = sink
+            .configured_servers(account.clone(), Some(std::mem::take(saved)))
+            .await
+            .map_err(|detail| CodexError::Transport {
+                detail,
+                cause: None,
+            })?;
+        saved.extend(grants.iter().map(|server| SessionToolServer {
+            binding: server.binding.clone(),
+            is_enabled: server.is_enabled,
+        }));
+        Ok(grants)
     }
 
     /// Discard the entire previous account's grant, including expanded commands.
@@ -253,10 +264,10 @@ impl McpServerStatusSink for CodexProxy {
         self.admits(binding)
     }
 
-    fn plugin_route(
+    fn server_route(
         &self,
         binding: McpServerBindingRef,
-    ) -> BoxFuture<'static, Result<Option<McpPluginRoute>, String>> {
+    ) -> BoxFuture<'static, Result<Option<McpServerRoute>, String>> {
         let source = self.source.get().cloned();
         let sink = lock(&self.status).clone();
         Box::pin(async move {
@@ -266,49 +277,50 @@ impl McpServerStatusSink for CodexProxy {
             let Some(service) = source.service.upgrade() else {
                 return Ok(None);
             };
-            if !service.serves_account(&source.account) {
+            if !service.serves_account(&source.account) || !sink.permits_binding(&binding) {
                 return Ok(None);
             }
-            let Some(selected) = confirm_plugin(
+            let registration = sink.binding_id();
+            let unavailable = |_| "Codex could not verify the current server settings.".to_owned();
+            let connection = service.connection().map_err(unavailable)?;
+            // The launch refused every new alias under a requirements allowlist.
+            // Recheck that same boundary before another daemon operation.
+            let can_front = Listing::permits_routes(&service, &source.folder)
+                .await
+                .map_err(unavailable)?;
+            // This table has already excluded Windows commands in a guest.
+            // Read its own switches, not the previous table's launch failures:
+            // a corrected program can initialize before acceptance of a fork.
+            let current = current_route(
                 &service,
                 &source.folder,
                 sink.project_root(),
                 &binding,
-                PluginOwner::Codex,
+                async {
+                    Ok(sink
+                        .configured_servers(source.account.clone(), None)
+                        .await?
+                        .into_iter()
+                        .find(|server| server.binding == binding))
+                },
             )
             .await
-            .map_err(|_| "The plugin's current configuration could not be read.".to_owned())?
-            else {
+            .map_err(unavailable)?;
+            if !service.serves_account(&source.account)
+                || !service
+                    .connection()
+                    .is_ok_and(|dial| Arc::ptr_eq(&dial, &connection))
+                || sink.binding_id() != registration
+                || !sink.permits_binding(&binding)
+            {
                 return Ok(None);
-            };
-            let route = if selected.can_front() {
-                McpPluginRoute::Fronted(selected.launch.revision)
+            }
+            Ok(if can_front {
+                current
             } else {
-                McpPluginRoute::Native
-            };
-            let allowed = sink
-                .permits_plugin(source.account.clone(), binding, selected.launch)
-                .await?;
-            Ok((allowed && service.serves_account(&source.account)).then_some(route))
+                current.map(|_| McpServerRoute::Native)
+            })
         })
-    }
-
-    fn read_switch_offs(&self) -> BoxFuture<'static, SessionSwitchOffs> {
-        match lock(&self.status).as_ref() {
-            Some(sink) => sink.read_switch_offs(),
-            None => Box::pin(std::future::ready(SessionSwitchOffs::Unread)),
-        }
-    }
-
-    fn read_servers_off_for_runs(
-        &self,
-    ) -> BoxFuture<'static, Result<Vec<McpServerBindingRef>, String>> {
-        match lock(&self.status).as_ref() {
-            Some(sink) => sink.read_servers_off_for_runs(),
-            None => Box::pin(std::future::ready(Err(
-                "The tool server leg ended.".to_owned()
-            ))),
-        }
     }
 
     fn read_tool_overrides(
@@ -345,6 +357,7 @@ pub(crate) struct RoutingPolicy {
     pub(super) front_plugins: bool,
     front_config: bool,
     principal: Option<McpServerStatusProducer>,
+    grants: HashMap<McpServerName, McpConfiguredServer>,
     // Private, single-attempt evidence for a program leaving Codex's native plugin route.
     listed: Vec<ListedServer>,
     refused: HashSet<String>,
@@ -394,6 +407,7 @@ impl RoutingPolicy {
         &mut self,
         opened: Option<&CodexDaemonToolServers>,
         settings: &CodexThreadSettings,
+        grants: Vec<McpConfiguredServer>,
     ) -> Result<(), CodexError> {
         let bindings: HashMap<_, _> = switched_on_here(
             &settings.tool_servers,
@@ -415,6 +429,11 @@ impl RoutingPolicy {
         } else {
             McpToolSettings::default()
         };
+        self.grants = grants
+            .into_iter()
+            .filter(|server| server.is_enabled)
+            .map(|server| (server.binding.server_name().clone(), server))
+            .collect();
         self.selected = bindings;
         self.tools = tools;
         Ok(())
@@ -465,14 +484,11 @@ impl RoutingPolicy {
                 return Ok(false);
             }
         }
-        let permitted = principal
-            .permits_plugin(account.clone(), binding.clone(), launch.clone())
-            .await
-            .map_err(|detail| CodexError::Transport {
-                detail,
-                cause: None,
-            })?;
-        Ok(permitted && current())
+        Ok(current()
+            && self
+                .grants
+                .get(binding.server_name())
+                .is_some_and(|grant| grant.binding == *binding && grant.permits_plugin(launch)))
     }
 
     /// A sandbox wrap must never turn a refused plugin server into an allowed command.
@@ -566,10 +582,13 @@ impl RoutingPolicy {
             let status: McpServerStatusProducer = proxy
                 .expect("only an opened route has selected bindings")
                 .clone();
+            let Some(revision) = loaded.launch_revisions.get(binding.server_name()) else {
+                return Err(changed_route());
+            };
             candidates.push(FrontedServer {
                 provider_name: binding.server_name().clone(),
                 binding: binding.clone(),
-                plugin_revision: loaded.plugin_revisions.get(binding.server_name()).copied(),
+                launch_revision: Some(*revision),
                 lifetime: self.tools.lifetimes.get(binding.server_name()).cloned(),
                 live_overrides: (plugin || matches!(binding, McpServerBindingRef::Managed { .. }))
                     .then(|| {
@@ -706,25 +725,10 @@ impl RoutingPolicy {
 
 // Partial entries inherit the exact declaration's lists. An unreadable list grants nothing.
 fn hook_tool_enabled(entry: &Value, base: Option<&Map<String, Value>>, tool: &McpToolName) -> bool {
-    let mut defaults = McpServerToolDefaults::with_approval_mode(CODEX_TOOL_APPROVAL_MODE);
-    for key in [ENABLED_TOOLS_MEMBER, DISABLED_TOOLS_MEMBER] {
-        let Some(value) = entry
-            .get(key)
-            .or_else(|| base?.get(key))
-            .filter(|v| !v.is_null())
-        else {
-            continue;
-        };
-        let Ok(names) = Vec::<McpToolName>::deserialize(value) else {
-            return false;
-        };
-        if key == ENABLED_TOOLS_MEMBER {
-            defaults.enabled_tools = Some(names);
-        } else {
-            defaults.disabled_tools = names;
-        }
-    }
-    defaults.is_tool_enabled(tool)
+    entry
+        .as_object()
+        .and_then(|members| super::config::tools::tool_limits(members, base))
+        .is_some_and(|defaults| defaults.is_tool_enabled(tool))
 }
 
 #[derive(Deserialize)]

@@ -1,9 +1,11 @@
 //! A server can receive partial settings only when the provider's table contains
 //! a single transport belonging to that exact binding.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_provider::driver::mcp_server::write::McpServerEntry;
+use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 
 use super::{CodexLoadedServers, read_server_tables};
 use crate::config_read::CodexConfigRead;
@@ -11,6 +13,7 @@ use crate::mcp::config::attribution::LayerRole;
 use crate::mcp::config::server_entry::{
     COMMAND_MEMBER, TOOLS_MEMBER, URL_MEMBER, read_approval_members,
 };
+use crate::mcp::config::tools::{limit_supplied, tool_limits, write_limits};
 use crate::thread::settings::memories::is_codex_legacy_memories_key_set;
 
 impl CodexLoadedServers {
@@ -25,6 +28,7 @@ impl CodexLoadedServers {
         };
         // Project trust is sent with the request. A project currently disabled can still
         // load at that point, so its declarations also need an explicit switch.
+        let mut partial = HashMap::<String, Vec<Map<String, Value>>>::new();
         for layer in read.layers.unwrap_or_default() {
             let Some(role) = LayerRole::of_source(&layer.name) else {
                 continue;
@@ -37,15 +41,34 @@ impl CodexLoadedServers {
             } else if layer.disabled_reason.is_some() {
                 continue;
             }
-            for (name, members) in read_server_tables(layer.config) {
+            for (name, mut members) in read_server_tables(layer.config) {
+                if layer.disabled_reason.is_some() && !members.is_empty() {
+                    loaded.pending_controls.insert(name.clone());
+                }
                 if !members.contains_key(COMMAND_MEMBER) && !members.contains_key(URL_MEMBER) {
+                    partial.entry(name).or_default().push(members);
                     continue;
                 }
-                let entry = McpServerEntry::from_members(members);
                 loaded
                     .servers
                     .entry(name.clone())
-                    .or_insert_with(|| entry.clone());
+                    .or_insert_with(|| McpServerEntry::from_members(members.clone()));
+                // Each partial layer restricts the first whole transport below it.
+                // Isolating that transport from a second declaration must keep those limits.
+                if let Some(overlays) = partial.remove(&name) {
+                    let constrained = tool_limits(&members, None).and_then(|mut limits| {
+                        for overlay in &overlays {
+                            limit_supplied(&mut limits, overlay)?;
+                        }
+                        Some(limits)
+                    });
+                    if let Some(limits) = constrained {
+                        write_limits(&mut members, &limits);
+                    } else {
+                        members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(false));
+                    }
+                }
+                let entry = McpServerEntry::from_members(members);
                 loaded
                     .transports
                     .entry(name)
@@ -69,6 +92,33 @@ impl CodexLoadedServers {
                     | McpServerBindingRef::Managed { .. }
                     | McpServerBindingRef::Project { .. }
             ),
+        }
+    }
+
+    /// A second checkout can replace a transport or leave out the project declaration.
+    /// The private project declaration belongs only to the canonical project.
+    pub(in crate::mcp) fn owns_transport(
+        &self,
+        binding: &McpServerBindingRef,
+        higher_refused: bool,
+    ) -> bool {
+        if matches!(binding, McpServerBindingRef::Local { .. }) {
+            return true;
+        }
+        let name = binding.server_name().as_str();
+        if self.pending_controls.contains(name)
+            || matches!(binding, McpServerBindingRef::Project { .. })
+                && self.isolated(binding).is_none()
+        {
+            return false;
+        }
+        match self
+            .transports
+            .get(name)
+            .and_then(|entries| entries.first())
+        {
+            Some((role, _)) => role.owns(binding) || higher_refused,
+            None => !matches!(binding, McpServerBindingRef::Project { .. }),
         }
     }
 

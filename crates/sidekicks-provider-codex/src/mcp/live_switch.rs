@@ -21,7 +21,7 @@ use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 
-use super::resources::{PluginOwner, confirm_plugin};
+use super::proxy::current_route;
 use crate::lifecycle::CodexDriver;
 use crate::mcp::session_table::is_run_by_codex_table;
 use crate::permission_level::codex_repository_root;
@@ -75,28 +75,22 @@ impl CodexDriver {
         if views.server_leg(&leg).as_ref() != Some(&observed) {
             return Err(retired_registration().into());
         }
-        if matches!(leg.binding, McpServerBindingRef::Plugin { .. }) {
+        if !matches!(leg.binding, McpServerBindingRef::Connector { .. }) {
             let selection = leg.selection.take().ok_or_else(retired_registration)?;
             let service = views.service(session).ok_or_else(retired_registration)?;
-            if !service.serves_account(&observed.account) {
-                return Err(retired_registration().into());
-            }
-            let Some(active) = confirm_plugin(
-                &service,
-                std::path::Path::new(observed.folder.path.as_str()),
-                observed.project.clone(),
-                &leg.binding,
-                PluginOwner::Codex,
-            )
-            .await?
-            else {
-                return Err(retired_registration().into());
-            };
             if !service.serves_account(&observed.account)
-                || active.launch.receipt != selection.receipt
-                || !selection
-                    .tool_defaults
-                    .permits_selection(&active.launch.tool_defaults)
+                || selection.binding != leg.binding
+                || current_route(
+                    &service,
+                    std::path::Path::new(observed.folder.path.as_str()),
+                    observed.project.clone(),
+                    &leg.binding,
+                    std::future::ready(Ok(Some(selection))),
+                )
+                .await?
+                .is_none()
+                || !service.serves_account(&observed.account)
+                || views.server_leg(&leg).as_ref() != Some(&observed)
             {
                 return Err(retired_registration().into());
             }
@@ -213,17 +207,19 @@ pub(crate) fn report_codex_servers_switched_off(record: &CodexSessionRecord) {
     let settings = &record.thread_settings;
     let repository_root = codex_repository_root(&settings.profile_folders);
     for server_name in record.mcp_server_startups.server_names() {
-        if record
-            .mcp_proxy()
-            .is_some_and(|proxy| lock(&proxy.bindings).contains_key(server_name))
-        {
-            continue;
-        }
-        if !is_run_by_codex_table(
-            &settings.tool_servers,
-            repository_root,
-            server_name.as_str(),
-        ) {
+        // An accepted table can narrow the saved switches. Keep the latter as
+        // intent for the next start, never as evidence that the server started.
+        let active = if let Some(proxy) = record.mcp_proxy() {
+            lock(&proxy.bindings).contains_key(server_name)
+                || is_run_by_codex_table(&[], repository_root, server_name.as_str())
+        } else {
+            is_run_by_codex_table(
+                &settings.tool_servers,
+                repository_root,
+                server_name.as_str(),
+            )
+        };
+        if !active {
             producer.report_status(McpServerStatusEmission {
                 server_name: server_name.clone(),
                 reading: McpServerReading::SwitchedOff,

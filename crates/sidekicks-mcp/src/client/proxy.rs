@@ -2,7 +2,6 @@
 //! configuration, policy, hooks and tool names. Only a request on its authenticated entry
 //! opens the actual transport, shared by discovery, resource reads and tool calls.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -23,8 +22,8 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpBindingLifetime, McpListedTool, McpPluginRoute, McpServerReading, McpServerStatusEmission,
-    McpServerStatusSink, McpToolAnnotations, SessionSwitchOffs,
+    McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
+    McpServerStatusSink, McpToolAnnotations,
 };
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_provider::port::tool_server_route::{
@@ -41,6 +40,8 @@ use crate::client::poll::{PollError as _, PollFailure, classify_failure};
 use crate::client::requests::{PageCursors, RequestWait};
 use crate::client::{ConnectionOwner, McpClient, StandingKey};
 use crate::sign_in::service::SignInService;
+
+mod grants;
 
 /// The front of the provider's configured servers, registered on the daemon's tool routes.
 pub struct McpProxy(Arc<ProxyServices>);
@@ -74,7 +75,7 @@ pub(crate) struct ConfiguredServer {
 pub(super) struct RouteLifetime {
     retired: AtomicBool,
     declaration: Option<McpBindingLifetime>,
-    plugin_revision: Option<blake3::Hash>,
+    launch_revision: Option<blake3::Hash>,
     overrides: Option<Arc<[McpToolOverride]>>,
     status: Option<Weak<dyn McpServerStatusSink>>,
 }
@@ -100,7 +101,7 @@ impl RouteLifetime {
         }
         let Some(status) = &self.status else {
             return self
-                .plugin_revision
+                .launch_revision
                 .is_none()
                 .then_some(None)
                 .ok_or_else(closed);
@@ -110,81 +111,6 @@ impl RouteLifetime {
         sink.permits_binding(binding)
             .then_some(id)
             .ok_or_else(closed)
-    }
-
-    /// A queued call can lose a grant while waiting for a listing or receipt. Recheck
-    /// withdrawals only, never expanding the original conversation's tool filters.
-    pub(super) async fn check(
-        &self,
-        name: &McpServerName,
-        binding: &McpServerBindingRef,
-        tool: Option<&str>,
-    ) -> Result<(), ErrorData> {
-        let registration = self.registration(binding)?;
-        let Some(status) = &self.status else {
-            return Ok(());
-        };
-        let sink = status.upgrade().ok_or_else(closed)?;
-        if let Some(revision) = self.plugin_revision {
-            let current = sink
-                .plugin_route(binding.clone())
-                .await
-                .map_err(|error| ErrorData::internal_error(error, None))?;
-            if current != Some(McpPluginRoute::Fronted(revision)) {
-                return Err(closed());
-            }
-        }
-        if sink
-            .read_servers_off_for_runs()
-            .await
-            .map_err(|error| ErrorData::internal_error(error, None))?
-            .contains(binding)
-            || match sink.read_switch_offs().await {
-                SessionSwitchOffs::Project => false,
-                SessionSwitchOffs::Chat(names) => names.contains(name),
-                SessionSwitchOffs::Unread => {
-                    return Err(ErrorData::internal_error(
-                        "The session's tool server settings are unavailable",
-                        None,
-                    ));
-                }
-            }
-        {
-            return Err(ErrorData::invalid_request(
-                "This server is switched off",
-                None,
-            ));
-        }
-        if let (Some(declaration), Some(original), Some(tool)) =
-            (&self.declaration, &self.overrides, tool)
-        {
-            let settings = sink
-                .read_tool_overrides(HashMap::from([(name.clone(), binding.clone())]))
-                .await
-                .map_err(|error| ErrorData::internal_error(error, None))?;
-            if settings.lifetimes.get(name) != Some(declaration) {
-                return Err(closed());
-            }
-            let before = original.iter().find(|row| row.tool_name.as_str() == tool);
-            let now = settings
-                .overrides
-                .get(name)
-                .and_then(|rows| rows.iter().find(|row| row.tool_name.as_str() == tool));
-            if now.and_then(|row| row.enabled) == Some(false)
-                || (before.and_then(|row| row.enabled) == Some(true)
-                    && now.and_then(|row| row.enabled) != Some(true))
-                || before.and_then(|row| row.approval_mode) != now.and_then(|row| row.approval_mode)
-            {
-                return Err(ErrorData::invalid_request(
-                    "The tool's permission settings changed. Try again on the updated connection.",
-                    None,
-                ));
-            }
-        }
-        if self.registration(binding)? != registration {
-            return Err(closed());
-        }
-        Ok(())
     }
 }
 
@@ -312,7 +238,7 @@ impl ToolServerProxy for McpProxy {
             route: Arc::new(RouteLifetime {
                 retired: AtomicBool::new(false),
                 declaration: server.lifetime.clone(),
-                plugin_revision: server.plugin_revision,
+                launch_revision: server.launch_revision,
                 overrides: server.live_overrides.clone(),
                 status: server.status.as_ref().map(Arc::downgrade),
             }),
@@ -435,18 +361,6 @@ impl ConfiguredServer {
         self.route
             .registration(&self.server.binding)
             .is_ok_and(|id| id.as_ref() == Some(binding_id))
-    }
-
-    /// An unavailable catalog blocks reuse without retiring an existing connection.
-    pub(crate) async fn matches_revision(&self) -> Result<Option<bool>, String> {
-        let Some(original) = self.server.plugin_revision else {
-            return Ok(Some(true));
-        };
-        let Some(sink) = &self.server.status else {
-            return Ok(None);
-        };
-        let current = sink.plugin_route(self.server.binding.clone()).await?;
-        Ok(current.map(|route| route == McpPluginRoute::Fronted(original)))
     }
 
     // A late page or failure must not update a replacement's listing or status.
@@ -628,7 +542,7 @@ impl ConfiguredServer {
             () = self.standing.closed() => return Err(closed()),
             result = opening => result,
         };
-        // A switch or the plugin installation may have changed during initialization.
+        // A switch or declaration may have changed during initialization.
         if let Err(error) = verify().await {
             if let Ok(connection) = opened {
                 connection.close().await;
@@ -748,7 +662,7 @@ impl FrontedConnection for ConfiguredServer {
     fn matches(&self, server: &FrontedServer) -> bool {
         self.route.is_current()
             && self.server.binding == server.binding
-            && self.server.plugin_revision == server.plugin_revision
+            && self.server.launch_revision == server.launch_revision
             && self.server.lifetime == server.lifetime
             && self.server.live_overrides == server.live_overrides
             && self.server.provider_name == server.provider_name

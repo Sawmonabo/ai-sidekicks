@@ -36,9 +36,9 @@ pub struct FrontedServer {
     pub provider_name: McpServerName,
     /// The declaration selected for this session.
     pub binding: McpServerBindingRef,
-    /// The effective plugin entry before applying this session's overrides and sandbox.
+    /// The effective entry before applying this session's overrides and sandbox.
     /// A reconnect must re-establish the grant if the provider reports a different entry.
-    pub plugin_revision: Option<blake3::Hash>,
+    pub launch_revision: Option<blake3::Hash>,
     /// The declaration's lifetime at the time the driver read its grants.
     pub lifetime: Option<McpBindingLifetime>,
     /// The settings enforced by the daemon on this route. Native settings keep their

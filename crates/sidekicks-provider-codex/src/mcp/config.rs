@@ -289,7 +289,9 @@ pub(crate) async fn read_codex_mcp_config(
                 _ => &loaded,
             };
             if let Some(entry) = owner.selected_entry(binding) {
-                server.declared = declared_launch(binding, entry, loaded.selected_entry(binding));
+                let effective = loaded.selected_entry(binding);
+                server.is_enabled &= effective.is_none_or(McpServerEntry::switch);
+                server.declared = declared_launch(binding, entry, effective);
             }
         }
         loaded.select_plugins(&packages, |id| ids.contains(id), None);
@@ -332,23 +334,20 @@ pub(super) fn declared_launch(
     if let Some(local) = effective.filter(|local| local.members() != owner.members()) {
         let local = Value::Object(local.members().clone());
         let limits = server_entry::read_codex_server_entry(&local, binding)?.tool_defaults;
-        defaults.enabled_tools = limits.enabled_tools;
-        defaults.disabled_tools = limits.disabled_tools;
+        defaults.limit_to(&limits);
     }
     entry.as_object_mut()?.remove(ENTRY_SWITCH_MEMBER);
-    let transport = if matches!(binding, McpServerBindingRef::Project { .. }) {
-        let mut transport = entry.clone();
-        let members = transport.as_object_mut()?;
-        members.remove(server_entry::ENABLED_TOOLS_MEMBER);
-        members.remove(server_entry::DISABLED_TOOLS_MEMBER);
-        Some(entry_revision(transport))
-    } else {
-        None
-    };
-    let revision = entry_revision(entry);
+    let revision = entry_revision(entry.clone());
+    // Compare the private transport separately from the effective launch limits.
+    // A checkout can narrow tools and cannot choose the credential source.
+    let members = entry.as_object_mut()?;
+    members.remove(server_entry::ENABLED_TOOLS_MEMBER);
+    members.remove(server_entry::DISABLED_TOOLS_MEMBER);
+    members.remove(server_entry::DEFAULT_TOOLS_APPROVAL_MODE_MEMBER);
+    members.remove(server_entry::TOOLS_MEMBER);
     Some(McpDeclaredLaunch {
         revision,
-        transport: transport.unwrap_or(revision),
+        transport: entry_revision(entry),
         tool_defaults: defaults,
     })
 }

@@ -15,7 +15,9 @@ use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg, McpPluginLaunch};
+use sidekicks_provider::driver::mcp_server::read::{
+    McpConfiguredServer, McpLegRequest, McpLiveLeg,
+};
 use sidekicks_provider::port::tool_server_route::FrontedConnection;
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
@@ -340,7 +342,7 @@ impl McpInventoryService {
         scope: &LegScope,
         read: &McpBindingRead,
         driver: &dyn ProviderDriver,
-    ) -> Result<Option<McpPluginLaunch>, McpRefusal> {
+    ) -> Result<Option<McpConfiguredServer>, McpRefusal> {
         let row = &read.row;
         let declaration = &row.declaration;
         let binding = &declaration.binding;
@@ -360,7 +362,6 @@ impl McpInventoryService {
         } else {
             None
         };
-        let plugin = selected.as_ref().and_then(|server| server.plugin.as_ref());
         let active = current
             .as_ref()
             .or(selected.as_ref())
@@ -410,15 +411,14 @@ impl McpInventoryService {
                 binding: Box::new(binding.clone()),
             });
         }
-        if let (Some(root), Some(active)) = (plugin, active)
-            && (root.receipt != active.receipt
-                || !root.tool_defaults.permits_selection(&active.tool_defaults))
+        if let (Some(root), Some(active)) = (&selected, active)
+            && !root.permits_plugin(active)
         {
             return Err(McpRefusal::ServerNotRunning {
                 binding: Box::new(binding.clone()),
             });
         }
-        Ok(active.cloned())
+        Ok(current.or(selected))
     }
 }
 
