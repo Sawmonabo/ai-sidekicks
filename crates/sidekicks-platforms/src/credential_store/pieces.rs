@@ -34,7 +34,7 @@ pub(super) type Generation = [u8; GENERATION_LENGTH];
 /// A head's header and first piece, read from what its entry holds.
 pub(super) struct Head<'stored> {
     /// The generation of the head's pieces.
-    generation: Generation,
+    pub(super) generation: Generation,
     /// How many pieces follow the head.
     count: u64,
     /// The SHA-256 of the whole value.
@@ -91,9 +91,9 @@ pub(super) fn piece_account(account: &str, generation: Generation, number: u64) 
 pub(super) fn piece_of(account: &str) -> Option<(&str, Generation)> {
     let (item_account, suffix) = account.rsplit_once('#')?;
     let (generation_text, number) = suffix.split_once('-')?;
-    let is_number = !number.is_empty()
-        && !number.starts_with('0')
-        && number.bytes().all(|byte| byte.is_ascii_digit());
+    let is_number = !number.starts_with('0')
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.parse::<u64>().is_ok();
     if !is_number || generation_text.len() != 2 * GENERATION_LENGTH {
         return None;
     }

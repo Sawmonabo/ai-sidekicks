@@ -48,6 +48,7 @@
 //! file holds the item from its seal through the file write, so a retry waits for it and is never
 //! overwritten by it.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -690,6 +691,16 @@ impl SecretKeychain for ItemsKeychain {
 
     fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
         Box::pin(self.items.serve(self, |keychain| keychain.accounts()))
+    }
+
+    fn cleanup_accounts(
+        &self,
+        registered: HashSet<String>,
+        can_remove: Box<dyn Fn(&str) -> bool + Send>,
+    ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
+        Box::pin(self.items.serve(self, move |keychain| {
+            keychain.cleanup_accounts(registered, can_remove)
+        }))
     }
 }
 

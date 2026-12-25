@@ -22,6 +22,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 
 use crate::account::credential_home::make_missing_credential_home;
+use crate::account::credential_home::marks::is_minted_id;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::registry::removal::ProviderAccountRemovalError;
 use crate::account::registry::{
@@ -320,28 +321,26 @@ impl ProviderTokenCustody {
     ) -> Result<(), ProviderAccountRemovalError> {
         let accounts = self.registry.read_account_ids_by_removal_intent().await?;
         *pending = accounts.marked;
-        let mut result = self.finish_removals(drivers, pending).await;
-        let tracked: HashSet<&str> = accounts
+        let result = self.finish_removals(drivers, pending).await;
+        let registered = accounts
             .registered
-            .iter()
-            .chain(pending.iter())
-            .map(ProviderAccountId::as_str)
+            .into_iter()
+            .map(|id| id.as_str().to_owned())
             .collect();
-        let items = self
+        let unconfirmed: HashSet<_> = pending.iter().cloned().collect();
+        let cleanup = self
             .keychain
-            .accounts()
+            .cleanup_accounts(
+                registered,
+                Box::new(move |name| {
+                    ProviderAccountId::new(name.to_owned())
+                        .is_some_and(|id| is_minted_id(&id) && !unconfirmed.contains(&id))
+                }),
+            )
             .await
-            .map_err(TokenCustodyError::Sweep)?;
-        for item in items.iter().filter(|item| !tracked.contains(item.as_str())) {
-            let removed = self
-                .keychain
-                .remove(item)
-                .await
-                .map(drop)
-                .map_err(TokenCustodyError::Sweep);
-            result = result.and(removed.map_err(ProviderAccountRemovalError::from));
-        }
-        result
+            .map_err(TokenCustodyError::Sweep)
+            .map_err(ProviderAccountRemovalError::from);
+        result.and(cleanup)
     }
 
     fn status_legs(

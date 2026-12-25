@@ -13,9 +13,10 @@
 //! Every call on a store blocks until the store answers, which on a locked store is when the person
 //! answers its unlock prompt, so a caller runs it on a blocking thread under its own time limit.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -248,10 +249,20 @@ impl CredentialStore {
         service: &str,
         account: &str,
     ) -> Result<Option<SecretString>, CredentialStoreError> {
+        self.read_item(service, account).map(|(value, _)| value)
+    }
+
+    // Keep the generation only after validating the full item. An unreadable
+    // head must not authorize cleanup of any pieces belonging to its owner.
+    fn read_item(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<(Option<SecretString>, Option<pieces::Generation>), CredentialStoreError> {
         let Some(stored) = self.stored_bytes(service, account)? else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        let value = if pieces::is_head(&stored) {
+        let (value, generation) = if pieces::is_head(&stored) {
             let head = pieces::Head::read(&stored)
                 .ok_or_else(|| CredentialStoreError::torn(service, account))?;
             let mut item_pieces = Vec::new();
@@ -261,13 +272,15 @@ impl CredentialStore {
                         .ok_or_else(|| CredentialStoreError::torn(service, account))?,
                 );
             }
-            head.join(&item_pieces)
-                .ok_or_else(|| CredentialStoreError::torn(service, account))?
+            let value = head
+                .join(&item_pieces)
+                .ok_or_else(|| CredentialStoreError::torn(service, account))?;
+            (value, Some(head.generation))
         } else {
-            stored
+            (stored, None)
         };
         match std::str::from_utf8(&value) {
-            Ok(text) => Ok(Some(SecretString::from(text))),
+            Ok(text) => Ok((Some(SecretString::from(text)), generation)),
             Err(_) => Err(CredentialStoreError::from_store_error(
                 keyring_core::Error::BadEncoding(value.to_vec()),
             )),
@@ -290,6 +303,60 @@ impl CredentialStore {
         let mut items = self.entries(service)?;
         items.retain(|item| pieces::piece_of(&item.account).is_none());
         Ok(items)
+    }
+
+    /// Remove entries under this exact service authorized by `can_remove`.
+    /// For registered owners, discard only pieces outside the verified current
+    /// generation. Run in one store turn so a concurrent write cannot still be
+    /// preparing its head. A failed read protects that owner's pieces. Reports
+    /// the first failure after processing every independent item.
+    pub fn cleanup_accounts(
+        &self,
+        service: &str,
+        registered: &HashSet<String, impl BuildHasher>,
+        can_remove: impl Fn(&str) -> bool,
+    ) -> Result<(), CredentialStoreError> {
+        let mut items = BTreeMap::<String, Vec<_>>::new();
+        for item in self.entries(service)? {
+            let piece = self
+                .entry_capacity
+                .and_then(|_| pieces::piece_of(&item.account));
+            let (owner, generation) = match piece {
+                Some((owner, generation)) => (owner, Some(generation)),
+                None => (item.account.as_str(), None),
+            };
+            items
+                .entry(owner.to_owned())
+                .or_default()
+                .push((generation, item));
+        }
+
+        let mut result = Ok(());
+        for (owner, entries) in items {
+            let registered = registered.contains(&owner);
+            let keep = if registered {
+                if entries.iter().all(|(generation, _)| generation.is_none()) {
+                    continue;
+                }
+                match self.read_item(service, &owner) {
+                    Ok((_, generation)) => generation,
+                    Err(error) => {
+                        result = result.and(Err(error));
+                        continue;
+                    }
+                }
+            } else if can_remove(&owner) {
+                None
+            } else {
+                continue;
+            };
+            for (generation, item) in entries {
+                if !registered || generation.is_some() && generation != keep {
+                    result = result.and(item.remove().map(drop));
+                }
+            }
+        }
+        result
     }
 
     /// Every entry filed under exactly `service`, the pieces of a value larger than one entry

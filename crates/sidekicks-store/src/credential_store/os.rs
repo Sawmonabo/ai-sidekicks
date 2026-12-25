@@ -17,6 +17,7 @@
 //! stopped waiting is logged. A provider's own calls on the store take the same turn, through
 //! [`KeychainTurn`].
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -408,6 +409,19 @@ impl SecretKeychain for OsSecretKeychain {
         Box::pin(
             self.store
                 .call(&self.service, account, CredentialStore::remove),
+        )
+    }
+
+    fn cleanup_accounts(
+        &self,
+        registered: HashSet<String>,
+        can_remove: Box<dyn Fn(&str) -> bool + Send>,
+    ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
+        Box::pin(
+            self.store
+                .call(&self.service, "", move |credentials, service, _| {
+                    credentials.cleanup_accounts(service, &registered, can_remove)
+                }),
         )
     }
 

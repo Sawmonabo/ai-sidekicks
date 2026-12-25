@@ -1,6 +1,7 @@
 //! A keychain service over the in-memory test store, and a keychain counting the calls that reach
 //! it, for the tests of the crates that keep secrets.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -146,5 +147,13 @@ impl SecretKeychain for CountingKeychain {
 
     fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>> {
         self.inner.accounts()
+    }
+
+    fn cleanup_accounts(
+        &self,
+        registered: HashSet<String>,
+        can_remove: Box<dyn Fn(&str) -> bool + Send>,
+    ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
+        self.inner.cleanup_accounts(registered, can_remove)
     }
 }

@@ -9,6 +9,7 @@
 //! with the cause.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::error::Error;
 
 use futures::future::BoxFuture;
@@ -53,6 +54,26 @@ pub trait SecretKeychain: Send + Sync {
 
     /// Every account this service files an item under.
     fn accounts(&self) -> BoxFuture<'_, Result<Vec<String>, KeychainRefusal>>;
+
+    /// Remove entries authorized for cleanup. Registered accounts retain
+    /// their current credential. A store that splits large items can also
+    /// retire their unpublished pieces. Reports the first listing or removal
+    /// failure after attempting the independent items.
+    fn cleanup_accounts(
+        &self,
+        registered: HashSet<String>,
+        can_remove: Box<dyn Fn(&str) -> bool + Send>,
+    ) -> BoxFuture<'_, Result<(), KeychainRefusal>> {
+        Box::pin(async move {
+            let mut result = Ok(());
+            for account in self.accounts().await? {
+                if !registered.contains(&account) && can_remove(&account) {
+                    result = result.and(self.remove(&account).await.map(drop));
+                }
+            }
+            result
+        })
+    }
 
     /// Writes `value` under `account` and reads it back, since a keychain that accepts a write may
     /// not have kept it (a locked login keychain or a policy on the Windows credential store can
