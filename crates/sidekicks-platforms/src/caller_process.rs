@@ -48,10 +48,9 @@ pub fn read_responsible_process(_process: &PinnedProcess) -> io::Result<Responsi
 /// `None` when nothing listens there (no socket, a refused connect) or the listener has ended;
 /// fails with the connect's other errors and the peer read's.
 pub async fn unix_domain_listener_process(socket_path: &Path) -> io::Result<Option<PinnedProcess>> {
-    match PinnedUnixDomainStream::connect(socket_path).await {
-        Ok(connection) => Ok(connection.map(|connection| connection.into_parts().1)),
+    match PinnedUnixDomainStream::probe(socket_path).await {
         Err(error) if found_no_listener(&error) => Ok(None),
-        Err(error) => Err(error),
+        result => result,
     }
 }
 

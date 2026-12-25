@@ -15,12 +15,35 @@ pub struct PinnedUnixDomainStream {
     peer: PinnedProcess,
 }
 
+/// A service exchange requires a private endpoint. A listener probe returns no stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketUse {
+    /// An automatically selected provider service.
+    Service,
+    /// A process lookup without any application traffic.
+    Probe,
+}
+
 impl PinnedUnixDomainStream {
-    /// Connects and pins the peer before handing either to the caller. Returns `None` when
-    /// the peer ended. Fails on a refused connect, inspection failure or change of listener.
+    /// Opens a provider service's private socket and pins the peer before handing either to
+    /// the caller. Returns `None` when the peer ended. Fails on a refused connect, inspection
+    /// failure or change of listener.
     pub async fn connect(path: &Path) -> io::Result<Option<Self>> {
+        Self::dial(path, SocketUse::Service).await
+    }
+
+    /// Identifies a listener and drops its stream without sending any data.
+    pub(crate) async fn probe(path: &Path) -> io::Result<Option<PinnedProcess>> {
+        Ok(Self::dial(path, SocketUse::Probe)
+            .await?
+            .map(|dial| dial.peer))
+    }
+
+    async fn dial(path: &Path, purpose: SocketUse) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         {
+            // The kernel supplies the original peer directly for both purposes.
+            let _ = purpose;
             let stream = crate::connect_unix_domain_socket(path).await?;
             tokio::task::spawn_blocking(move || {
                 let process = crate::read_peer_process(&stream).map_err(peer_read_error)?;
@@ -31,7 +54,11 @@ impl PinnedUnixDomainStream {
         }
         #[cfg(windows)]
         {
-            let Some((stream, peer)) = crate::windows::caller_process::connect_pinned(path).await?
+            let path = path.to_owned();
+            let Some((stream, peer)) = tokio::task::spawn_blocking(move || {
+                crate::windows::caller_process::connect_pinned(&path, purpose)
+            })
+            .await??
             else {
                 return Ok(None);
             };

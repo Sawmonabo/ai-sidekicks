@@ -22,12 +22,12 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::caller_process::ParentProcess;
-use crate::socket::connection::peer_read_error;
+use crate::socket::connection::{SocketUse, peer_read_error};
 use crate::windows::error_codes::win32_code;
 use crate::windows::pinned_process::{PinnedProcess, open_process};
 use crate::windows::process_start::read_parent_id;
 use crate::windows::process_user::ProcessUser;
-use crate::windows::socket::unix_domain::UnixDomainStream;
+use crate::windows::socket::unix_domain::{UnixDomainStream, private_socket_path};
 
 /// Pins the named pipe's peer and checks that its process token names this account. Returns
 /// `None` for a peer that cannot be pinned, has exited or is no longer named by the pipe. Fails
@@ -55,31 +55,39 @@ pub fn read_peer_process(stream: &Stream) -> io::Result<Option<PinnedProcess>> {
 /// Windows reports only an id. Close the first connection without writing and open a new
 /// one while holding the candidate process. Its id must match the new socket and its handle
 /// must still be live after that read. A listener change fails the dial.
-pub(crate) async fn connect_pinned(
+pub(crate) fn connect_pinned(
     path: &Path,
+    purpose: SocketUse,
 ) -> io::Result<Option<(UnixDomainStream, PinnedProcess)>> {
-    let probe = crate::connect_unix_domain_socket(path).await?;
-    let Some(peer) = tokio::task::spawn_blocking(move || pin_live_process(peer_id(&probe)?))
-        .await
-        .map_err(io::Error::other)?
+    // All blocking work stays together so cancellation cannot release the directory guard in
+    // the middle of a connect. A probe never receives a stream it could write to.
+    let guarded = match purpose {
+        SocketUse::Service => Some(private_socket_path(path)?),
+        SocketUse::Probe => None,
+    };
+    let path = guarded.as_ref().map_or(path, |(path, _)| path.as_path());
+    let probe = UnixDomainStream::connect_blocking(path)?;
+    let Some(peer) = peer_id(&probe)
+        .and_then(pin_live_process)
         .map_err(peer_read_error)?
     else {
         return Ok(None);
     };
-    let stream = crate::connect_unix_domain_socket(path).await?;
-    tokio::task::spawn_blocking(move || {
-        if peer_id(&stream)? != peer.id() {
-            return Err(io::Error::other("the service socket changed listeners"));
-        }
-        ProcessUser::check_service_peer(peer.handle())?;
-        if peer.wait_for_exit(Duration::ZERO)? {
-            return Ok(None);
-        }
-        Ok(Some((stream, peer)))
-    })
-    .await
-    .map_err(io::Error::other)?
-    .map_err(peer_read_error)
+    drop(probe);
+    let stream = UnixDomainStream::connect_blocking(path)?;
+    if peer_id(&stream).map_err(peer_read_error)? != peer.id() {
+        return Err(io::Error::other("the service socket changed listeners"));
+    }
+    if purpose == SocketUse::Service {
+        ProcessUser::check_service_peer(peer.handle()).map_err(peer_read_error)?;
+    }
+    if peer
+        .wait_for_exit(Duration::ZERO)
+        .map_err(peer_read_error)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((stream, peer)))
 }
 
 // This id alone cannot identify a process that existed when the socket was opened.
