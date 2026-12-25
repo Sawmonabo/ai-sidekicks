@@ -113,6 +113,13 @@ impl Reservation {
                 }
             }
         }
+        if let Some(minted) = &self.minted
+            && let Err(error) = minted.check(&self.services.registry).await
+        {
+            self.release().await;
+            let _unheard = answer.send(Err(error.into()));
+            return;
+        }
         if answer.is_closed() || stopping.is_cancelled() {
             self.release().await;
             return;
@@ -340,6 +347,18 @@ impl Attempt {
         let reservation = &mut self.reservation;
         let home_lock = Arc::clone(&reservation.services.home_lock);
         let hold = home_lock.hold(reservation.account_id.clone()).await;
+        if let Some(minted) = &reservation.minted
+            && let Err(error) = minted.check(&reservation.services.registry).await
+        {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the new account home changed during sign-in"
+            );
+            return (
+                ProviderSignInOutcome::Failed,
+                Some("The account changed during the sign-in"),
+            );
+        }
         let observation = match legs
             .observe_sign_in(reservation.account_id.clone(), reservation.home.clone())
             .await

@@ -21,8 +21,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    PathRules, check_mount_path, create_missing_private_folders, create_new_private_folder,
-    entry_identity, make_folder_link, real_path, remove_tree, wsl,
+    HeldFolder, PathRules, check_mount_path, create_missing_private_folders,
+    create_new_private_folder, entry_identity, make_folder_link, real_path, remove_tree, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -31,9 +31,12 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
+use self::marks::{MarkedHome, clear_minted_mark};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
-use crate::account::homes::{AccountHomesReadError, homes_to_erase, query_account_homes};
+use crate::account::homes::{
+    AccountHomesReadError, HeldAccountHome, homes_to_erase, query_account_homes,
+};
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::account::resolver::credential_home_folders;
 use crate::account::token_custody::{ProviderTokenCustody, TokenCustodyError};
@@ -115,8 +118,8 @@ pub struct HomeSignOut {
     pub provider: ProviderId,
     /// How the account stood on the list.
     pub listing: DataEraseAccountListing,
-    /// The account's home's folders, which the sign-out runs in.
-    pub folders: ProviderAccountFolders,
+    pub(super) folders: ProviderAccountFolders,
+    pub(super) held: Option<Arc<HeldAccountHome>>,
 }
 
 /// An account [`sign_out_homes`] left signed in: its id, its provider, how it stood on the list,
@@ -283,13 +286,17 @@ pub fn check_managed_home(
 /// exists, with the folder of homes above it where that is missing, and the memory link and
 /// credential store folder its provider's `descriptor` names in it, none where none is given.
 /// Fails with the system's error, `AlreadyExists` when a folder already stands there, which is
-/// never taken over; a home whose contents could not be made is removed again.
+/// never taken over. A failed setup that cannot be undone stays marked for recovery.
 pub(super) fn create_credential_home(
     data_folder: &Path,
     descriptor: Option<&ProviderDescriptor>,
     account_id: &ProviderAccountId,
-) -> io::Result<CredentialHome> {
+    provider: &ProviderId,
+) -> io::Result<MarkedHome> {
     account_name(account_id)?;
+    if data_folder.to_str().is_none() || !data_folder.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     has_folder(data_folder)?;
     let homes = account_homes_folder(data_folder);
     create_missing_private_folders(&homes)?;
@@ -298,11 +305,69 @@ pub(super) fn create_credential_home(
     check_mount_path(&root, &root)?;
     let home = CredentialHome(home_path(data_folder, account_id));
     create_new_private_folder(home.path())?;
-    if let Err(error) = furnish_credential_home(data_folder, descriptor, &home) {
-        remove_tree(home.path())?;
+    let held = Arc::new(HeldFolder::open(home.path())?);
+    held.require_named_entry(home.path())?;
+    // Only the empty directory can exist before its identity is durable. No
+    // settings, memory link or credential is written without a matching mark.
+    let mut marked = match MarkedHome::begin(
+        data_folder,
+        account_id,
+        provider,
+        home.clone(),
+        Arc::clone(&held),
+    ) {
+        Ok(marked) => marked,
+        Err(error) => {
+            // Never remove anything in a directory whose mark failed. Only
+            // the original, still empty directory can be given up.
+            let cleanup = held
+                .require_named_entry(home.path())
+                .and_then(|()| fs::remove_dir(home.path()));
+            if let Err(cleanup) = cleanup {
+                tracing::warn!(
+                    error = &cleanup as &(dyn std::error::Error + 'static),
+                    "an unmarked account directory could not be released"
+                );
+            }
+            return Err(error);
+        }
+    };
+    let verify = || {
+        marked
+            .check_minted(data_folder, descriptor)?
+            .map(drop)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    };
+    if let Err(error) = furnish_credential_home(data_folder, descriptor, &marked.home, verify) {
+        let cleanup = remove_held_home(data_folder, &marked, descriptor, &held)
+            .and_then(|()| clear_minted_mark(data_folder, &marked));
+        if let Err(cleanup) = cleanup {
+            tracing::warn!(
+                error = &cleanup as &(dyn std::error::Error + 'static),
+                "a failed home setup remains marked for recovery"
+            );
+        }
         return Err(error);
     }
-    Ok(home)
+    marked.finish(data_folder)?;
+    Ok(marked)
+}
+
+// A provider can be busy for a long time. Confirm both the durable record
+// and the same open directory at the final removal boundary.
+fn remove_held_home(
+    data: &Path,
+    marked: &MarkedHome,
+    descriptor: Option<&ProviderDescriptor>,
+    held: &HeldFolder,
+) -> io::Result<()> {
+    let path = marked.home.path();
+    let Some(_current) = marked.check_minted(data, descriptor)? else {
+        return Err(io::ErrorKind::NotFound.into());
+    };
+    sidekicks_platforms::check_no_nested_mounts(&real_path(path)?)?;
+    held.require_named_entry(path)?;
+    remove_tree(path)
 }
 
 // A home about to be deleted needs both steps to finish before it is safe to remove.
@@ -315,72 +380,71 @@ async fn sign_out_and_stop(
     legs.forget_account(&account_id).await
 }
 
-/// Signs `home` out through its provider's legs among `legs`, where they are given and the home
-/// was made, within `bound`, in the folders its provider's `descriptor` names, then removes it,
-/// answering whether it is gone; a home whose sign-out fails or overruns stays.
+/// Sign out and remove the unadmitted home only while the original mark and
+/// directory still match. `None` for the provider map means no login was started.
+/// An unavailable provider, failed sign-out or uncertain identity preserves the home.
 pub async fn remove_unadmitted_home<S: BuildHasher>(
-    account_id: &ProviderAccountId,
-    provider: &ProviderId,
+    data: &Path,
+    marked: &MarkedHome,
     descriptor: Option<&'static ProviderDescriptor>,
-    home: &CredentialHome,
     legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>, S>>,
     bound: Duration,
 ) -> bool {
-    let path = home.path().to_owned();
-    let id = account_id.clone();
-    let check = move || {
-        // A mint and a mark both derive this path from the daemon's own data folder.
-        let data = path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or(io::ErrorKind::InvalidData)?;
-        check_managed_home(data, &id, &path, descriptor)
-    };
-    let is_made = match run_on_blocking_thread(check.clone()).await {
-        Ok(is_made) => is_made,
+    let provider = &marked.provider;
+    let root = data.to_owned();
+    let record = marked.clone();
+    let held = run_on_blocking_thread(move || record.check_minted(&root, descriptor)).await;
+    if let Some(available) = legs
+        && marked.needs_sign_out()
+    {
+        let Some(legs) = available.get(provider) else {
+            tracing::warn!(
+                provider = provider.as_str(),
+                "an unfinished sign-in has no sign-out service, so its home stays marked"
+            );
+            return false;
+        };
+        // A finished flow can own a temporary folder or a pending observation
+        // even if the account path disappeared. Release these by account id
+        // independently of whether a path-based sign-out is possible.
+        let deadline = tokio::time::Instant::now() + bound;
+        let timed_out = |error| Err(DriverError::Internal(Box::new(error)));
+        let signed_out = if matches!(&held, Ok(Some(_))) {
+            let folders = credential_home_folders(descriptor, &marked.home);
+            let sign_out = legs.sign_out_home(marked.account_id.clone(), folders);
+            tokio::time::timeout_at(deadline, sign_out)
+                .await
+                .unwrap_or_else(timed_out)
+        } else {
+            Ok(())
+        };
+        let stopped = tokio::time::timeout_at(deadline, legs.forget_account(&marked.account_id))
+            .await
+            .unwrap_or_else(timed_out);
+        if let Err(error) = signed_out.and(stopped) {
+            tracing::warn!(
+                provider = provider.as_str(),
+                error = &error as &(dyn std::error::Error + 'static),
+                "an unfinished account could not be released and stays marked for recovery"
+            );
+            return false;
+        }
+    }
+    let held = match held {
+        Ok(Some(held)) => held,
+        Ok(None) => return true,
         Err(error) => {
             tracing::warn!(
                 provider = provider.as_str(),
                 error = &error as &(dyn std::error::Error + 'static),
-                "a new account's home was not read; the next start sweeps it"
+                "an unfinished account home could not be verified and stays marked for recovery"
             );
             return false;
         }
     };
-    if !is_made {
-        return true;
-    }
-    if let Some(legs) = legs.and_then(|legs| legs.get(provider)) {
-        let folders = credential_home_folders(descriptor, home);
-        let sign_out = sign_out_and_stop(legs.as_ref(), account_id.clone(), folders);
-        match tokio::time::timeout(bound, sign_out).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    provider = provider.as_str(),
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a new account's home was not signed out; the next start sweeps it"
-                );
-                return false;
-            }
-            Err(_elapsed) => {
-                tracing::warn!(
-                    provider = provider.as_str(),
-                    "a new account's sign-out outlived its bound; the next start sweeps its home"
-                );
-                return false;
-            }
-        }
-    }
-    let path = home.path().to_owned();
-    match run_on_blocking_thread(move || {
-        if check()? {
-            sidekicks_platforms::check_no_nested_mounts(&real_path(&path)?)?;
-            remove_tree(&path)?;
-        }
-        Ok(())
-    })
-    .await
+    let root = data.to_owned();
+    let record = marked.clone();
+    match run_on_blocking_thread(move || remove_held_home(&root, &record, descriptor, &held)).await
     {
         Ok(()) => true,
         Err(error) => {
@@ -506,7 +570,11 @@ pub(crate) async fn make_missing_credential_home(
     run_on_blocking_thread(move || {
         check_managed_home(&data_folder, &account_id, home.path(), descriptor)?;
         if make_missing_home(&data_folder, &home)? {
-            furnish_credential_home(&data_folder, descriptor, &home)?;
+            let held = HeldFolder::open(home.path())?;
+            furnish_credential_home(&data_folder, descriptor, &home, || {
+                check_managed_home(&data_folder, &account_id, home.path(), descriptor)?;
+                held.require_named_entry(home.path())
+            })?;
         }
         Ok(())
     })
@@ -530,28 +598,39 @@ pub async fn sign_out_homes<'legs>(
     ) -> Option<BoxFuture<'legs, Result<(), DriverError>>>,
     bound: Duration,
 ) -> Vec<HomeLeftSignedIn> {
-    let sign_outs = accounts.into_iter().map(|account| {
-        let signing_out = sign_out(
-            &account.provider,
-            account.account_id.clone(),
-            account.folders,
-        );
-        async move {
-            let cause = match signing_out {
-                None => HomeSignOutError::NoProvider,
-                Some(signing_out) => match tokio::time::timeout(bound, signing_out).await {
-                    Ok(Ok(())) => return None,
-                    Ok(Err(error)) => HomeSignOutError::SignOut(error),
-                    Err(_elapsed) => HomeSignOutError::Overran,
-                },
-            };
-            Some(HomeLeftSignedIn {
-                account_id: account.account_id,
-                provider: account.provider,
-                listing: account.listing,
-                cause,
+    let sign_outs = accounts.into_iter().map(|account| async {
+        let HomeSignOut {
+            provider,
+            account_id,
+            listing,
+            held,
+            folders,
+        } = account;
+        let signing_out = async {
+            let id = account_id.clone();
+            let (_selection, folders) = run_on_blocking_thread(move || {
+                let held = held.ok_or(io::ErrorKind::NotFound)?;
+                held.verify(&id, &folders)?;
+                Ok((held, folders))
             })
-        }
+            .await
+            .map_err(|error| HomeSignOutError::SignOut(DriverError::Internal(Box::new(error))))?;
+            sign_out(&provider, account_id.clone(), folders)
+                .ok_or(HomeSignOutError::NoProvider)?
+                .await
+                .map_err(HomeSignOutError::SignOut)
+        };
+        let cause = match tokio::time::timeout(bound, signing_out).await {
+            Ok(Ok(())) => return None,
+            Ok(Err(error)) => error,
+            Err(_elapsed) => HomeSignOutError::Overran,
+        };
+        Some(HomeLeftSignedIn {
+            account_id,
+            provider,
+            listing,
+            cause,
+        })
     });
     futures::future::join_all(sign_outs)
         .await
@@ -654,11 +733,15 @@ fn furnish_credential_home(
     data_folder: &Path,
     descriptor: Option<&ProviderDescriptor>,
     home: &CredentialHome,
+    verify: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    verify()?;
     link_agent_memory(data_folder, descriptor, home.path())?;
+    verify()?;
     create_missing_private_folders(
         &credential_home_folders(descriptor, home).credential_store_folder,
-    )
+    )?;
+    verify()
 }
 
 /// Checks the managed home's memory link before its process starts. A regular file or folder

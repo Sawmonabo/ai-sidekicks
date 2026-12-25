@@ -105,7 +105,7 @@ impl ProviderAccountRegistry {
                 health: Some(sign_in.health.clone()),
                 observed_auth_mode: sign_in.observed_auth_mode,
             },
-            Some(sign_in_details(&minted.account_id, completed_at, sign_in)),
+            Some(sign_in_details(minted.account_id(), completed_at, sign_in)),
         )
         .await
     }

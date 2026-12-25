@@ -167,8 +167,14 @@ fn a_home_s_agent_memory_resolves_to_the_all_projects_folder() {
     let account_id = ProviderAccountId::new("0123456789abcdef0123456789abcdef".to_owned())
         .expect("a test account id");
 
-    let home = create_credential_home(data_folder.path(), Some(STAND_IN_PROVIDERS[0]), &account_id)
-        .expect("the home is made");
+    let home = create_credential_home(
+        data_folder.path(),
+        Some(STAND_IN_PROVIDERS[0]),
+        &account_id,
+        &first_provider(),
+    )
+    .expect("the home is made")
+    .home;
 
     assert_eq!(
         real_path(&home.path().join("agent-memory")).expect("the link resolves"),

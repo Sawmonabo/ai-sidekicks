@@ -48,7 +48,6 @@ use sidekicks_provider::account::registry::removal::{MarkedRemoval, ProviderAcco
 use sidekicks_provider::account::registry::{
     AccountAdmission, AccountSettingsChange, MintedAccount, RegisteredAccount,
 };
-use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::account::sign_in::{ProviderSignInError, SignedInAccountWatcher};
 use sidekicks_provider::account::token_custody::{TokenAccountRegistration, TokenCustodyError};
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_not_installed};
@@ -219,14 +218,11 @@ async fn register_account(
         }
         ProviderAccountRegisterRequest::Token(registration) => {
             let minted = mint(sources, &registration.provider).await?;
-            let descriptor = sources.accounts.provider_descriptor(minted.provider());
-            let folders = credential_home_folders(descriptor, minted.home());
             let token = registration.non_interactive_token.into_secret();
             let admitted = sources
                 .token_custody
                 .register(
                     &minted,
-                    &folders,
                     TokenAccountRegistration {
                         display_label: registration.display_label,
                         billing_mode: registration.billing_mode,
@@ -287,7 +283,11 @@ fn token_registration_legs<'legs>(
     legs: &'legs HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
 ) -> Option<&'legs HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>> {
     match admitted {
-        Err(TokenCustodyError::NoStatusRead | TokenCustodyError::Sealing(_)) => None,
+        Err(
+            TokenCustodyError::NoStatusRead
+            | TokenCustodyError::Home(_)
+            | TokenCustodyError::Sealing(_),
+        ) => None,
         Ok(()) | Err(_) => Some(legs),
     }
 }

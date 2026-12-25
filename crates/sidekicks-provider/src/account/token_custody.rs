@@ -26,6 +26,7 @@ use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::registry::{
     AccountAdmission, HealthObservation, MintedAccount, ProviderAccountRegistry, RegisteredAccount,
 };
+use crate::account::resolver::credential_home_folders;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::ProviderTokenStatusLegs;
 use crate::driver::contract::error::DriverError;
@@ -48,6 +49,9 @@ pub enum TokenCustodyError {
     /// The provider's status read reported no signed-in mode for the token.
     #[error("the provider did not accept the token")]
     NotAccepted,
+    /// The new home changed before the provider received the credential.
+    #[error("the new account home could not be verified")]
+    Home(#[source] ProviderAccountRegistryError),
     /// The account's provider has no token status read.
     #[error("the provider has no token status read")]
     NoStatusRead,
@@ -110,7 +114,7 @@ impl ProviderTokenCustody {
         }
     }
 
-    /// Registers `minted` on `token`: seals it, runs the status read in `folders`, then writes the
+    /// Seals `token`, checks its status in the verified folders of `minted`, then writes the
     /// row with `registration` and the mode the read observed. Fails with
     /// [`TokenCustodyError::Sealing`] when the keychain refuses, with
     /// [`TokenCustodyError::NotAccepted`] when the provider reports no signed-in mode, and when
@@ -119,19 +123,28 @@ impl ProviderTokenCustody {
     pub async fn register(
         &self,
         minted: &MintedAccount,
-        folders: &ProviderAccountFolders,
         registration: TokenAccountRegistration,
         token: &SecretString,
     ) -> Result<(), TokenCustodyError> {
         let status_legs = self.status_legs(minted.provider())?;
+        minted
+            .check(&self.registry)
+            .await
+            .map_err(TokenCustodyError::Home)?;
         let account_id = minted.account_id();
         let admitted = async {
             self.keychain
                 .write_verified(account_id.as_str(), token)
                 .await
                 .map_err(TokenCustodyError::Sealing)?;
+            minted
+                .check(&self.registry)
+                .await
+                .map_err(TokenCustodyError::Home)?;
+            let descriptor = self.registry.provider_descriptor(minted.provider());
+            let folders = credential_home_folders(descriptor, minted.home());
             let (health, observed_auth_mode) =
-                read_token_status(status_legs, account_id, folders, token).await?;
+                read_token_status(status_legs, account_id, &folders, token).await?;
             let admission = AccountAdmission {
                 display_label: Some(registration.display_label),
                 billing_mode: registration.billing_mode,
@@ -314,7 +327,9 @@ impl From<TokenCustodyError> for HandlerError {
                 RefusalCode::ProviderAccountNotFound,
             )),
             TokenCustodyError::StatusRead(failure) => failure.into(),
-            TokenCustodyError::Registry(failure) => failure.into(),
+            TokenCustodyError::Registry(failure) | TokenCustodyError::Home(failure) => {
+                failure.into()
+            }
             error @ (TokenCustodyError::NoStatusRead
             | TokenCustodyError::Sweep(_)
             | TokenCustodyError::Unsealing(_)

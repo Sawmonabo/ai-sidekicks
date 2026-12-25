@@ -20,10 +20,11 @@ use super::{
     RecordingPublisher, RecordingWatcher, ScriptedFlow, ScriptedLegs, Status, next_notification,
 };
 use crate::account::credential_home::CredentialHome;
+use crate::account::credential_home::test_legs::RecordedSignOuts;
 use crate::account::registry::open_test_registry;
 use crate::account::sign_in::{ProviderSignInBroker, SignInOrigin};
 use crate::driver::contract::account::{
-    ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
+    ProviderAccountLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
@@ -95,7 +96,15 @@ async fn broker_over(
             (first_provider(), Arc::clone(&legs)),
             (second_provider(), legs),
         ]),
-        HashMap::new(),
+        [first_provider(), second_provider()]
+            .into_iter()
+            .map(|provider| {
+                (
+                    provider,
+                    Arc::new(RecordedSignOuts::default()) as Arc<dyn ProviderAccountLegs>,
+                )
+            })
+            .collect(),
         Arc::new(RecordingPublisher(published_sender)),
         Arc::new(RecordingWatcher::default()),
         Arc::default(),

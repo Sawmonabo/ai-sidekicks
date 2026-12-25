@@ -134,12 +134,7 @@ impl Fixture {
     async fn register(&self, name: &str, token: &str) -> ProviderAccountId {
         let minted = self.mint().await;
         self.custody
-            .register(
-                &minted,
-                &folders(&minted),
-                registration(name),
-                &secret(token),
-            )
+            .register(&minted, registration(name), &secret(token))
             .await
             .expect("the token is registered");
         minted.account_id().clone()
@@ -231,14 +226,6 @@ fn registration(name: &str) -> TokenAccountRegistration {
     }
 }
 
-fn folders(minted: &MintedAccount) -> ProviderAccountFolders {
-    let home = minted.home().path().to_owned();
-    ProviderAccountFolders {
-        configuration_folder: home.clone(),
-        credential_store_folder: home,
-    }
-}
-
 /// Every file and folder under `root`, each file with its bytes.
 pub(crate) fn snapshot(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     let mut entries = BTreeMap::new();
@@ -275,12 +262,7 @@ async fn the_start_sweep_finishes_every_crash_point() {
         let account_id = minted.account_id().clone();
         fixture
             .custody
-            .register(
-                &minted,
-                &folders(&minted),
-                registration(label),
-                &secret("t"),
-            )
+            .register(&minted, registration(label), &secret("t"))
             .await
             .expect("the token is registered");
         fixture.mark_removal_intent(&account_id).await;
@@ -303,12 +285,7 @@ async fn the_start_sweep_finishes_every_crash_point() {
     let custody = Arc::clone(&fixture.custody);
     let registration_task = tokio::spawn(async move {
         custody
-            .register(
-                &minted,
-                &folders(&minted),
-                registration("Stopped"),
-                &secret("t"),
-            )
+            .register(&minted, registration("Stopped"), &secret("t"))
             .await
     });
     fixture.status_legs.stalled.notified().await;
@@ -376,12 +353,7 @@ async fn a_refused_seal_answers_its_cause_and_writes_nothing(#[case] cause: Keyc
 
     let refused = fixture
         .custody
-        .register(
-            &minted,
-            &folders(&minted),
-            registration("Sealed"),
-            &secret("token"),
-        )
+        .register(&minted, registration("Sealed"), &secret("token"))
         .await
         .expect_err("a token the keychain refuses is not registered");
 
@@ -574,12 +546,7 @@ async fn replace_hands_the_new_token_once_it_is_sealed() {
     let home_before = snapshot(minted.home().path());
     fixture
         .custody
-        .register(
-            &minted,
-            &folders(&minted),
-            registration("Pasted"),
-            &secret("first"),
-        )
+        .register(&minted, registration("Pasted"), &secret("first"))
         .await
         .expect("the token is registered");
     let account = fixture

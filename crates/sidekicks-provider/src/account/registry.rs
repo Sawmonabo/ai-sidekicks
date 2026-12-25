@@ -45,7 +45,7 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use self::record::{query_accounts, query_registered_account};
-use crate::account::credential_home::marks::{clear_minted_mark, mark_minted};
+use crate::account::credential_home::marks::{MarkedHome, clear_minted_mark};
 use crate::account::credential_home::{
     ACCOUNT_SIGN_OUT_BOUND, CredentialHome, create_credential_home, remove_unadmitted_home,
 };
@@ -164,11 +164,7 @@ static CHANGE_SETTINGS_SQL: LazyLock<String> = LazyLock::new(|| {
 /// A new account's id and credential home, held until the registry commits its row or
 /// [`ProviderAccountRegistry::abandon`] removes the home.
 #[derive(Debug)]
-pub struct MintedAccount {
-    account_id: ProviderAccountId,
-    provider: ProviderId,
-    home: CredentialHome,
-}
+pub struct MintedAccount(MarkedHome);
 
 /// One observation of an account's health: the state and when it was seen, always together.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,25 +328,8 @@ impl ProviderAccountRegistry {
         let data_folder = self.data_folder.clone();
         let descriptor = self.provider_descriptor(&provider);
         run_on_blocking_thread(move || {
-            // Mark first so a stopped start never leaves an unidentifiable home.
-            mark_minted(&data_folder, &account_id, &provider)?;
-            let home = match create_credential_home(&data_folder, descriptor, &account_id) {
-                Ok(home) => home,
-                Err(error) => {
-                    if let Err(cleanup) = clear_minted_mark(&data_folder, &account_id) {
-                        tracing::warn!(
-                            error = &cleanup as &(dyn std::error::Error + 'static),
-                            "the mark of a failed home creation remains for recovery"
-                        );
-                    }
-                    return Err(error);
-                }
-            };
-            Ok(MintedAccount {
-                account_id,
-                provider,
-                home,
-            })
+            create_credential_home(&data_folder, descriptor, &account_id, &provider)
+                .map(MintedAccount)
         })
         .await
         .map_err(ProviderAccountRegistryError::from)
@@ -364,7 +343,7 @@ impl ProviderAccountRegistry {
         admission: &AccountAdmission,
     ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
         self.admit_registration(minted, admission).await?;
-        self.read(minted.account_id.clone()).await
+        self.read(minted.account_id().clone()).await
     }
 
     /// Registers a new account, making it current if its provider has none.
@@ -384,17 +363,19 @@ impl ProviderAccountRegistry {
         admission: &AccountAdmission,
         login_details: Option<WriteStatement>,
     ) -> Result<(), ProviderAccountRegistryError> {
-        let home_path = minted.home.path().to_string_lossy();
+        let home_path = minted.home().path().to_str().ok_or_else(|| {
+            ProviderAccountRegistryError::CredentialHome(std::io::ErrorKind::InvalidData.into())
+        })?;
         let display_label = admission.display_label.as_ref().map(DisplayLabel::as_str);
         let display_label_folded = display_label.map(fold_name);
         let mut statements = vec![WriteStatement {
             sql: Cow::Borrowed(INSERT_ACCOUNT_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
-                text_binding("@account_id", minted.account_id.as_str()),
-                text_binding("@provider", minted.provider.as_str()),
+                text_binding("@account_id", minted.account_id().as_str()),
+                text_binding("@provider", minted.provider().as_str()),
                 nullable_text_binding("@display_label", display_label),
                 nullable_text_binding("@display_label_folded", display_label_folded.as_deref()),
-                text_binding("@credential_home_path", &home_path),
+                text_binding("@credential_home_path", home_path),
                 text_binding("@billing_mode", admission.billing_mode.into()),
                 nullable_text_binding(
                     "@health_state",
@@ -419,15 +400,16 @@ impl ProviderAccountRegistry {
             expected_row_count: Some(1),
         }];
         statements.extend(login_details);
+        minted.check(self).await?;
         self.writer
             .write(statements)
             .await
             .map_err(label_refusal_or_failure)?;
         // The row names the home now, so a start's sweep keeps it with its mark or without.
         let data_folder = self.data_folder.clone();
-        let account_id = minted.account_id.clone();
+        let record = minted.0.clone();
         if let Err(error) =
-            run_on_blocking_thread(move || clear_minted_mark(&data_folder, &account_id)).await
+            run_on_blocking_thread(move || clear_minted_mark(&data_folder, &record)).await
         {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
@@ -537,14 +519,13 @@ impl ProviderAccountRegistry {
         minted: MintedAccount,
         legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>>,
     ) -> Result<(), ProviderAccountRegistryError> {
-        let (bound, provider, home) = (ACCOUNT_SIGN_OUT_BOUND, &minted.provider, &minted.home);
-        let descriptor = self.provider_descriptor(provider);
-        let account_id = &minted.account_id;
-        if !remove_unadmitted_home(account_id, provider, descriptor, home, legs, bound).await {
+        let descriptor = self.provider_descriptor(minted.provider());
+        let home = minted.0;
+        let data = self.data_folder.clone();
+        if !remove_unadmitted_home(&data, &home, descriptor, legs, ACCOUNT_SIGN_OUT_BOUND).await {
             return Ok(());
         }
-        let data_folder = self.data_folder.clone();
-        run_on_blocking_thread(move || clear_minted_mark(&data_folder, &minted.account_id))
+        run_on_blocking_thread(move || clear_minted_mark(&data, &home))
             .await
             .map_err(ProviderAccountRegistryError::from)
     }
@@ -783,19 +764,36 @@ impl RegisteredAccount {
 }
 
 impl MintedAccount {
+    /// Verify the original home and its mark before provider use or admission.
+    pub(super) async fn check(
+        &self,
+        registry: &ProviderAccountRegistry,
+    ) -> Result<(), ProviderAccountRegistryError> {
+        let data = registry.data_folder.clone();
+        let descriptor = registry.provider_descriptor(self.provider());
+        let home = self.0.clone();
+        run_on_blocking_thread(move || {
+            home.check_minted(&data, descriptor)?
+                .map(drop)
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        })
+        .await
+        .map_err(ProviderAccountRegistryError::from)
+    }
+
     /// The account's minted id.
     pub fn account_id(&self) -> &ProviderAccountId {
-        &self.account_id
+        &self.0.account_id
     }
 
     /// The provider the account signs in to.
     pub fn provider(&self) -> &ProviderId {
-        &self.provider
+        &self.0.provider
     }
 
     /// The home its sign-in runs in.
     pub fn home(&self) -> &CredentialHome {
-        &self.home
+        &self.0.home
     }
 }
 

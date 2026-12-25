@@ -4,21 +4,23 @@
 //! those, and the ones that hold its conversations, which a backup keeps; and every home an erase
 //! signs out before it deletes it, the marked ones beside the listed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::Connection;
 use sidekicks_contracts::daemon::data::DataEraseAccountListing;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_platforms::{EntryIdentity, HeldFolder, entry_identity};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::text_column;
 
-use crate::account::credential_home::marks::{MarkedHome, read_minted_homes, read_removed_homes};
+use crate::account::credential_home::marks::{read_minted_homes, read_removed_homes};
 use crate::account::credential_home::{
     ACCOUNT_HOMES_FOLDER_NAME, CredentialHome, HomeSignOut, check_managed_home, has_folder,
 };
@@ -80,6 +82,63 @@ pub struct HomeToErase {
     /// How the account stood on the list.
     pub listing: DataEraseAccountListing,
     descriptor: Option<&'static ProviderDescriptor>,
+    held: Option<Arc<HeldAccountHome>>,
+}
+
+/// The exact folders selected by the inventory, held across provider setup and sign-out.
+pub(super) struct HeldAccountHome {
+    data: PathBuf,
+    descriptor: Option<&'static ProviderDescriptor>,
+    home: Arc<HeldFolder>,
+    store: Option<HeldFolder>,
+}
+
+impl HeldAccountHome {
+    fn select(
+        data: &Path,
+        account: &AccountHome,
+        descriptor: Option<&'static ProviderDescriptor>,
+        home: Arc<HeldFolder>,
+        selected: &mut HashSet<EntryIdentity>,
+    ) -> io::Result<Arc<Self>> {
+        let folders = account.folders_of(descriptor);
+        let store = &folders.credential_store_folder;
+        let distinct = store != &folders.configuration_folder;
+        let held = Arc::new(Self {
+            data: data.to_owned(),
+            descriptor,
+            home,
+            store: (distinct && has_folder(store)?)
+                .then(|| HeldFolder::open(store))
+                .transpose()?,
+        });
+        let identity = entry_identity(&account.home)?.identity;
+        let (id, _) = account.ids().map_err(io::Error::other)?;
+        held.verify(&id, &folders)?;
+        if !selected.insert(identity) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(held)
+    }
+
+    /// Check both the home and any separate credential folder immediately before dispatch.
+    pub(super) fn verify(
+        &self,
+        id: &ProviderAccountId,
+        folders: &ProviderAccountFolders,
+    ) -> io::Result<()> {
+        let home = &folders.configuration_folder;
+        if !check_managed_home(&self.data, id, home, self.descriptor)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let store = &folders.credential_store_folder;
+        if let Some(held) = &self.store {
+            held.require_named_entry(store)?;
+        } else if home != store && has_folder(store)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.home.require_named_entry(home)
+    }
 }
 
 impl AccountHome {
@@ -187,6 +246,7 @@ impl HomeToErase {
         let (account_id, provider) = home.ids()?;
         Ok(HomeSignOut {
             folders: home.folders_of(self.descriptor),
+            held: self.held.clone(),
             account_id,
             provider,
             listing: self.listing,
@@ -209,17 +269,33 @@ pub fn homes_to_erase(
     }
     let removed = read_removed_homes(data_folder)?;
     let minted = read_minted_homes(data_folder)?;
-    let mut named: HashSet<String> = rows.iter().map(|row| row.account_id.clone()).collect();
+    let mut named = HashMap::new();
     let mut homes = Vec::with_capacity(rows.len());
+    let mut selected = HashSet::new();
     for home in rows {
-        let descriptor = match home.check_location(data_folder, find_descriptor) {
-            Ok(descriptor) => descriptor,
+        let (descriptor, held) = match home.check_location(data_folder, find_descriptor) {
+            Ok(descriptor) => {
+                let held = if has_folder(&home.home)? {
+                    Some(HeldAccountHome::select(
+                        data_folder,
+                        &home,
+                        descriptor,
+                        Arc::new(HeldFolder::open(&home.home)?),
+                        &mut selected,
+                    )?)
+                } else {
+                    None
+                };
+                (descriptor, held)
+            }
             // A malformed id is reported as unnamed and never handed to a provider.
-            Err(AccountHomesReadError::UnnamedHome { .. }) => None,
+            Err(AccountHomesReadError::UnnamedHome { .. }) => (None, None),
             Err(error) => return Err(io::Error::other(error)),
         };
+        named.insert(home.account_id.clone(), homes.len());
         homes.push(HomeToErase {
             descriptor,
+            held,
             listing: if home.has_removal_begun {
                 DataEraseAccountListing::Removed
             } else {
@@ -236,31 +312,43 @@ pub fn homes_to_erase(
             .into_iter()
             .map(|home| (home, DataEraseAccountListing::SignInUnfinished)),
     );
-    for (
-        MarkedHome {
-            account_id,
-            provider,
-            home,
-        },
-        listing,
-    ) in marked
-    {
-        let descriptor = find_descriptor(provider.as_str());
-        if !named.insert(account_id.as_str().to_owned())
-            || !check_managed_home(data_folder, &account_id, home.path(), descriptor)?
-        {
+    for (mark, listing) in marked {
+        let descriptor = find_descriptor(mark.provider.as_str());
+        mark.check_retained(data_folder)?;
+        let held = mark.hold(data_folder, descriptor)?;
+        if let Some(&index) = named.get(mark.account_id.as_str()) {
+            let winner = &homes[index];
+            if !mark.needs_sign_out()
+                || winner.home.provider != mark.provider.as_str()
+                || winner.held.is_some() != held.is_some()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if let Some(selected) = &winner.held {
+                selected.verify(&mark.account_id, &winner.home.folders_of(descriptor))?;
+            }
             continue;
         }
+        let Some(held) = held else {
+            continue;
+        };
+        let home = AccountHome {
+            account_id: mark.account_id.as_str().to_owned(),
+            provider: mark.provider.as_str().to_owned(),
+            home: mark.home.path().to_path_buf(),
+            distribution_homes: Vec::new(),
+            has_removal_begun: listing == DataEraseAccountListing::Removed,
+        };
+        let held = HeldAccountHome::select(data_folder, &home, descriptor, held, &mut selected)?;
+        if !mark.needs_sign_out() {
+            continue;
+        }
+        named.insert(home.account_id.clone(), homes.len());
         homes.push(HomeToErase {
             descriptor,
-            home: AccountHome {
-                account_id: account_id.as_str().to_owned(),
-                provider: provider.as_str().to_owned(),
-                home: home.path().to_path_buf(),
-                distribution_homes: Vec::new(),
-                has_removal_begun: listing == DataEraseAccountListing::Removed,
-            },
+            home,
             listing,
+            held: Some(held),
         });
     }
     Ok(homes)

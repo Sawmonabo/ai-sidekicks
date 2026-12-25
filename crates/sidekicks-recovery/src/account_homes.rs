@@ -116,21 +116,12 @@ impl LeftoverMintedHomes {
             .into_iter()
             .map(|(home, descriptor, retained)| async move {
                 if retained
-                    || remove_unadmitted_home(
-                        &home.account_id,
-                        &home.provider,
-                        descriptor,
-                        &home.home,
-                        Some(legs),
-                        bound,
-                    )
-                    .await
+                    || remove_unadmitted_home(data_folder, &home, descriptor, Some(legs), bound)
+                        .await
                 {
                     let data_folder = data_folder.clone();
-                    let account_id = home.account_id;
                     if let Err(error) =
-                        run_on_blocking_thread(move || clear_minted_mark(&data_folder, &account_id))
-                            .await
+                        run_on_blocking_thread(move || clear_minted_mark(&data_folder, &home)).await
                     {
                         tracing::warn!(
                             error = &error as &(dyn std::error::Error + 'static),

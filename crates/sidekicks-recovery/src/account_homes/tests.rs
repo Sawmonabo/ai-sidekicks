@@ -5,7 +5,7 @@ use std::time::Duration;
 use sidekicks_contracts::provider::account::record::{BillingMode, ProviderAccountHealthState};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::account::credential_home::marks::{
-    clear_minted_mark, mark_minted, mark_removed, read_minted_homes,
+    mark_minted, mark_removed, read_minted_homes,
 };
 use sidekicks_provider::account::credential_home::test_legs::RecordedSignOuts;
 use sidekicks_provider::account::registry::{
@@ -51,8 +51,6 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
         .mint(first_provider())
         .await
         .expect("a removed account is minted");
-    clear_minted_mark(data_folder.path(), removed.account_id())
-        .expect("the removed account carries no minted mark");
     mark_removed(data_folder.path(), removed.account_id(), &first_provider())
         .expect("the removed account carries a removed mark");
     let unmade = registry

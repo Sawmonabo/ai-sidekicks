@@ -1,5 +1,5 @@
 //! The marks the daemon keeps beside the homes, never inside one: a file named for the account in
-//! a daemon-owned folder under the data folder, holding the account's provider. A new account
+//! a daemon-owned folder, naming its provider, home identity and state. A new account
 //! carries its minted mark from its mint until a row takes it, which lets a start sign out and
 //! remove a home a stop left with no row. A removed mark keeps a home out of that sweep
 //! even if the minted mark survived. It also tells erase which homes to sign out.
@@ -7,18 +7,21 @@
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
-    HeldFolder, RegularFileChange, RegularFileOpen, ReplacementMode, check_mount_path,
-    create_missing_private_folders, file_facts_of, flush_folder, is_regular_write_stage,
-    open_regular_file, real_path, remove_regular_file, replace_regular_file_while,
+    DirectoryIdentity, HeldFolder, RegularFileChange, RegularFileOpen, ReplacementMode,
+    check_mount_path, create_missing_private_folders, file_facts_of, flush_folder,
+    is_regular_write_stage, open_regular_file, real_path, remove_regular_file,
+    replace_regular_file_while,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 
-use super::{CredentialHome, has_folder, home_path};
+use super::{CredentialHome, check_managed_home, has_folder, home_path};
 use crate::account::registry::is_minted_id;
+use crate::driver::ProviderDescriptor;
 
 /// The folder of minted marks under the data folder, one file per minted account.
 pub const MINTED_MARKS_FOLDER_NAME: &str = "minted-accounts";
@@ -26,43 +29,225 @@ pub const MINTED_MARKS_FOLDER_NAME: &str = "minted-accounts";
 /// The folder of removed marks under the data folder, one file per removed account.
 pub const REMOVED_MARKS_FOLDER_NAME: &str = "removed-accounts";
 
-/// A marked account and its home: the account's id, its provider and where its home is, or would
-/// be.
-#[derive(Debug)]
+// Keep the account in the record too. Moving a mark cannot transfer authorization
+// to a different account, even if someone moves the original folder with it.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Record {
+    account: ProviderAccountId,
+    provider: ProviderId,
+    state: State,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum State {
+    // Only the service has used this folder. Cleanup cannot launch the provider.
+    Preparing(DirectoryIdentity),
+    Minted(DirectoryIdentity),
+    Removed(Option<DirectoryIdentity>),
+}
+
+/// A marked account and the folder the mark names. During a new sign-in the
+/// original folder stays open even while waiting for the provider.
+#[derive(Clone)]
 pub struct MarkedHome {
     /// The account's id.
     pub account_id: ProviderAccountId,
     /// The provider the mark names.
     pub provider: ProviderId,
-    /// The account's home, which a stop may have left made, half made or never made.
+    /// The account's location in the service data folder.
     pub home: CredentialHome,
+    state: State,
+    held: Option<Arc<HeldFolder>>,
 }
 
-/// Marks `account_id` under `data_folder` as minted for `provider` and taken by no row, before its
-/// home is made. Fails with the system's error.
+impl Record {
+    // A permanent removal can supersede only a completed mint of this exact home.
+    fn check_removal(&self, removed: &Self) -> io::Result<()> {
+        let State::Minted(identity) = self.state else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if self.account != removed.account
+            || self.provider != removed.provider
+            || removed.state != State::Removed(Some(identity))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for MarkedHome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MarkedHome")
+            .field("account_id", &self.account_id)
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MarkedHome {
+    /// Record a newly created, empty directory before populating it.
+    pub(super) fn begin(
+        data: &Path,
+        account: &ProviderAccountId,
+        provider: &ProviderId,
+        home: CredentialHome,
+        held: Arc<HeldFolder>,
+    ) -> io::Result<Self> {
+        let state = State::Preparing(DirectoryIdentity::read(home.path())?);
+        let marked = Self {
+            account_id: account.clone(),
+            provider: provider.clone(),
+            home,
+            state,
+            held: Some(held),
+        };
+        write_mark(data, &marked, None)?;
+        Ok(marked)
+    }
+
+    /// Publish that the provider may use this home. A failed transition cannot
+    /// turn another account's or a replacement folder's mark into this one.
+    pub(super) fn finish(&mut self, data: &Path) -> io::Result<()> {
+        let previous = self.state;
+        let State::Preparing(identity) = previous else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        self.state = State::Minted(identity);
+        write_mark(data, self, Some(previous))
+    }
+
+    fn record(&self) -> Record {
+        Record {
+            account: self.account_id.clone(),
+            provider: self.provider.clone(),
+            state: self.state,
+        }
+    }
+
+    /// Whether a provider could have run in this folder.
+    pub(in crate::account) fn needs_sign_out(&self) -> bool {
+        !matches!(self.state, State::Preparing(_))
+    }
+
+    /// Hold the selected directory, checking the original name and disk evidence.
+    /// A missing home has no hold. A replaced or ambiguous home fails closed.
+    pub(in crate::account) fn hold(
+        &self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+    ) -> io::Result<Option<Arc<HeldFolder>>> {
+        let path = self.home.path();
+        if !check_managed_home(data, &self.account_id, path, descriptor)? {
+            return Ok(None);
+        }
+        let expected = match self.state {
+            State::Preparing(identity)
+            | State::Minted(identity)
+            | State::Removed(Some(identity)) => identity,
+            State::Removed(None) => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let held = match &self.held {
+            Some(held) => Arc::clone(held),
+            None if expected.is_ambiguous() => return Err(io::ErrorKind::InvalidData.into()),
+            None => Arc::new(HeldFolder::open(path)?),
+        };
+        if DirectoryIdentity::read(path)? != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        held.require_named_entry(path)?;
+        Ok(Some(held))
+    }
+
+    /// Where both records survived a stop, they must describe the same home.
+    pub(in crate::account) fn check_retained(&self, data: &Path) -> io::Result<()> {
+        if !matches!(self.state, State::Removed(_))
+            && let Some(removed) = read_mark(data, REMOVED_MARKS_FOLDER_NAME, &self.account_id)?
+        {
+            self.record().check_removal(&removed)?;
+        }
+        Ok(())
+    }
+
+    /// Verify a live sign-in or recovery against the same mark and account.
+    pub(in crate::account) fn check_minted(
+        &self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+    ) -> io::Result<Option<Arc<HeldFolder>>> {
+        if has_removed_mark(data, &self.account_id)?
+            || read_mark(data, MINTED_MARKS_FOLDER_NAME, &self.account_id)? != Some(self.record())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.hold(data, descriptor)
+    }
+}
+
+/// Mark a furnished home whose admission did not clear its mark. Fails if
+/// the home cannot be identified or the mark belongs to another account.
+#[cfg(any(test, feature = "test-support"))]
 pub fn mark_minted(
-    data_folder: &Path,
-    account_id: &ProviderAccountId,
+    data: &Path,
+    account: &ProviderAccountId,
     provider: &ProviderId,
 ) -> io::Result<()> {
-    write_mark(MINTED_MARKS_FOLDER_NAME, data_folder, account_id, provider)
+    let home = CredentialHome(home_path(data, account));
+    let held = Arc::new(HeldFolder::open(home.path())?);
+    let state = State::Minted(DirectoryIdentity::read(home.path())?);
+    let marked = MarkedHome {
+        account_id: account.clone(),
+        provider: provider.clone(),
+        home,
+        state,
+        held: Some(held),
+    };
+    write_mark(data, &marked, None)
 }
 
-/// Marks `account_id` under `data_folder` as `provider`'s account removed from the list, before its
-/// row goes, so its kept home stays known as the app's. Fails with the system's error.
+/// Mark a removed account before its row goes. An already missing home is
+/// recorded as such. A later directory at that name cannot inherit the mark.
 pub fn mark_removed(
-    data_folder: &Path,
-    account_id: &ProviderAccountId,
+    data: &Path,
+    account: &ProviderAccountId,
     provider: &ProviderId,
 ) -> io::Result<()> {
-    write_mark(REMOVED_MARKS_FOLDER_NAME, data_folder, account_id, provider)
+    let home = CredentialHome(home_path(data, account));
+    let present = check_managed_home(data, account, home.path(), None)?;
+    let held = present
+        .then(|| HeldFolder::open(home.path()))
+        .transpose()?
+        .map(Arc::new);
+    let identity = present
+        .then(|| DirectoryIdentity::read(home.path()))
+        .transpose()?;
+    let marked = MarkedHome {
+        account_id: account.clone(),
+        provider: provider.clone(),
+        home,
+        state: State::Removed(identity),
+        held,
+    };
+    write_mark(data, &marked, None)?;
+    // An interrupted admission can leave its original minted record. Only
+    // the same provider's removal of the same directory supersedes it.
+    if let Some(record) = read_mark(data, MINTED_MARKS_FOLDER_NAME, account)? {
+        clear_minted_mark(data, &marked_home(data, record))?;
+    }
+    Ok(())
 }
 
-/// Takes `account_id`'s minted mark under `data_folder` away, once a row names its home or its
-/// home is gone; an account with no mark changes nothing. Fails with the system's error.
-pub fn clear_minted_mark(data_folder: &Path, account_id: &ProviderAccountId) -> io::Result<()> {
-    if !check_marks_folder(data_folder, MINTED_MARKS_FOLDER_NAME)? {
+/// Clear only the selected record, after admission or cleanup. A concurrent
+/// removal must name the same provider and home before it can replace this mark.
+pub fn clear_minted_mark(data_folder: &Path, selected: &MarkedHome) -> io::Result<()> {
+    let account_id = &selected.account_id;
+    selected.check_retained(data_folder)?;
+    let Some(record) = read_mark(data_folder, MINTED_MARKS_FOLDER_NAME, account_id)? else {
         return Ok(());
+    };
+    if record != selected.record() {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     let mark = Path::new(MINTED_MARKS_FOLDER_NAME).join(mark_name(account_id)?);
     remove_regular_file(data_folder, &mark)
@@ -84,9 +269,8 @@ pub fn has_removed_mark(data_folder: &Path, account: &ProviderAccountId) -> io::
     ))
 }
 
-/// Every account marked minted under `data_folder`, a mark whose name is no minted id or whose
-/// contents are not UTF-8 or name no provider id left out, as no mint wrote it. Reads on the
-/// calling thread. Fails with the system's error, none where the folder of marks is missing.
+/// Read the minted homes under `data_folder`. Blocks on disk. A missing
+/// folder gives an empty list. Unreadable records fail the inventory.
 pub fn read_minted_homes(data_folder: &Path) -> io::Result<Vec<MarkedHome>> {
     read_marks(MINTED_MARKS_FOLDER_NAME, data_folder)
 }
@@ -112,7 +296,12 @@ pub async fn removed_provider(
         if !has_folder(&data)? {
             return Ok(None);
         }
-        read_mark(&data, REMOVED_MARKS_FOLDER_NAME, &account)
+        let Some(record) = read_mark(&data, REMOVED_MARKS_FOLDER_NAME, &account)? else {
+            return Ok(None);
+        };
+        let marked = marked_home(&data, record);
+        let _held = marked.hold(&data, None)?;
+        Ok(Some(marked.provider))
     })
     .await?
 }
@@ -135,51 +324,70 @@ fn check_marks_folder(data: &Path, name: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-// Writes `account_id`'s mark naming `provider` into the folder `marks_folder_name` names under
-// `data_folder`, made when missing.
-fn write_mark(
-    marks_folder_name: &str,
-    data_folder: &Path,
-    account_id: &ProviderAccountId,
-    provider: &ProviderId,
-) -> io::Result<()> {
-    let mark = Path::new(mark_name(account_id)?);
-    let root = data_folder.join(marks_folder_name);
-    has_folder(data_folder)?;
+// A new mark never replaces an existing one. Only the exact provisioning
+// record may be updated, while the original home remains held and verified.
+fn write_mark(data: &Path, marked: &MarkedHome, previous: Option<State>) -> io::Result<()> {
+    let account = &marked.account_id;
+    let folder = if matches!(marked.state, State::Removed(_)) {
+        REMOVED_MARKS_FOLDER_NAME
+    } else {
+        MINTED_MARKS_FOLDER_NAME
+    };
+    let mark = Path::new(mark_name(account)?);
+    let root = data.join(folder);
+    has_folder(data)?;
     create_missing_private_folders(&root)?;
     let held = HeldFolder::open(&root)?;
+    let record = marked.record();
     let check = || {
-        if !check_marks_folder(data_folder, marks_folder_name)? {
+        if matches!(record.state, State::Removed(_)) {
+            if let Some(minted) = read_mark(data, MINTED_MARKS_FOLDER_NAME, account)? {
+                minted.check_removal(&record)?;
+            }
+        } else if has_removed_mark(data, account)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if !check_marks_folder(data, folder)? {
             return Err(io::ErrorKind::NotFound.into());
         }
-        held.require_named_entry(&root)
+        held.require_named_entry(&root)?;
+        if marked.hold(data, None)?.is_some() != marked.held.is_some() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
     };
     check()?;
-    // A repeated removal after a stop may have made this mark already. Neither
-    // that retry nor a concurrent creation can replace a different owner's mark.
-    let created = replace_regular_file_while(
+    let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    let published = replace_regular_file_while(
         &root,
         mark,
         ReplacementMode::Exact(0o600),
-        |file| file.write_all(provider.as_str().as_bytes()),
+        |file| file.write_all(&bytes),
         || {
             check()?;
-            Ok(RegularFileChange::Create)
+            let Some(state) = previous else {
+                return Ok(RegularFileChange::Create);
+            };
+            let expected = Record {
+                state,
+                ..marked.record()
+            };
+            if read_mark(data, folder, account)? != Some(expected) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(RegularFileChange::Replace)
         },
     )?;
     check()?;
-    if !created && read_mark(data_folder, marks_folder_name, account_id)?.as_ref() != Some(provider)
+    if (!published && !matches!(marked.state, State::Removed(_)))
+        || read_mark(data, folder, account)? != Some(record)
     {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     flush_folder(&root)
 }
 
-fn read_mark(
-    data: &Path,
-    folder: &str,
-    account: &ProviderAccountId,
-) -> io::Result<Option<ProviderId>> {
+fn read_mark(data: &Path, folder: &str, account: &ProviderAccountId) -> io::Result<Option<Record>> {
     if !check_marks_folder(data, folder)? {
         return Ok(None);
     }
@@ -190,13 +398,19 @@ fn read_mark(
             if facts.link_count != 1 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            // A provider id is short. Never read an unbounded replacement into memory.
+            // The record has bounded ids, one identity and a state. It never holds credentials.
             let mut bytes = Vec::new();
             (&file).take(1024).read_to_end(&mut bytes)?;
             if file_facts_of(&file)? != facts || facts.size != bytes.len() as u64 {
-                return Ok(None);
+                return Err(io::ErrorKind::InvalidData.into());
             }
-            Ok(String::from_utf8(bytes).ok().and_then(ProviderId::new))
+            let record: Record = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let removed = matches!(record.state, State::Removed(_));
+            if record.account != *account || removed != (folder == REMOVED_MARKS_FOLDER_NAME) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some(record))
         }
         RegularFileOpen::Gone => Ok(None),
         RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(io::Error::new(
@@ -206,8 +420,17 @@ fn read_mark(
     }
 }
 
-// Every account marked in the folder `marks_folder_name` names under `data_folder`, a mark that
-// names no account id, or whose contents are not UTF-8 or name no provider id, left out.
+fn marked_home(data: &Path, record: Record) -> MarkedHome {
+    MarkedHome {
+        home: CredentialHome(home_path(data, &record.account)),
+        account_id: record.account,
+        provider: record.provider,
+        state: record.state,
+        held: None,
+    }
+}
+
+// Ignore foreign filenames. A valid marker name with unreadable contents prevents cleanup.
 fn read_marks(marks_folder_name: &str, data_folder: &Path) -> io::Result<Vec<MarkedHome>> {
     let folder = data_folder.join(marks_folder_name);
     if !check_marks_folder(data_folder, marks_folder_name)? {
@@ -226,14 +449,9 @@ fn read_marks(marks_folder_name: &str, data_folder: &Path) -> io::Result<Vec<Mar
         let Some(account_id) = ProviderAccountId::new(name).filter(is_minted_id) else {
             continue;
         };
-        let Some(provider) = read_mark(data_folder, marks_folder_name, &account_id)? else {
-            continue;
-        };
-        marked.push(MarkedHome {
-            home: CredentialHome(home_path(data_folder, &account_id)),
-            account_id,
-            provider,
-        });
+        if let Some(record) = read_mark(data_folder, marks_folder_name, &account_id)? {
+            marked.push(marked_home(data_folder, record));
+        }
     }
     Ok(marked)
 }

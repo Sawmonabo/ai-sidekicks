@@ -6,6 +6,7 @@
 //! it. The startup sweep finishes an interrupted removal.
 
 use std::borrow::Cow;
+use std::io;
 use std::sync::LazyLock;
 
 use rusqlite::OptionalExtension;
@@ -27,8 +28,9 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{returned_parsed, text_column};
 
 use super::record::ACCOUNT_ORDER_SQL;
-use super::{ProviderAccountRegistry, StoredValueRefused, refusal_or_failure};
-use crate::account::credential_home::marks::{clear_minted_mark, mark_removed};
+use super::{ProviderAccountRegistry, StoredValueRefused, is_minted_id, refusal_or_failure};
+use crate::account::credential_home::home_path;
+use crate::account::credential_home::marks::mark_removed;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::observer::AccountLiveTurns;
@@ -39,7 +41,8 @@ use crate::driver::registry::ProviderRegistry;
 
 // Every row, those whose removal has begun included.
 const SELECT_ACCOUNT_REMOVAL_INTENTS_SQL: &str =
-    "SELECT account_id, removal_intent FROM provider_accounts ORDER BY account_id";
+    "SELECT account_id, removal_intent, credential_home_path FROM provider_accounts
+      ORDER BY account_id";
 
 const SELECT_MARKED_ACCOUNT_PROVIDER_SQL: &str =
     "SELECT provider FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 1";
@@ -222,13 +225,14 @@ impl ProviderAccountRegistry {
             .await
     }
 
-    /// Every stored account id, split by whether its removal has begun. Fails when the accounts
-    /// cannot be read.
+    /// Every stored account id, split by removal intent. Reject the entire sweep
+    /// if an unreadable or aliased row might still name a candidate's home.
     pub async fn read_account_ids_by_removal_intent(
         &self,
     ) -> Result<AccountIdsByRemovalIntent, ProviderAccountRegistryError> {
+        let data = self.data_folder.clone();
         self.reads
-            .read(ReadLength::Short, |connection| {
+            .read(ReadLength::Short, move |connection| {
                 let mut ids = AccountIdsByRemovalIntent::default();
                 let mut statement =
                     connection.prepare_cached(SELECT_ACCOUNT_REMOVAL_INTENTS_SQL)?;
@@ -237,6 +241,14 @@ impl ProviderAccountRegistry {
                     let account_id = text_column(row, 0, |text| {
                         ProviderAccountId::new(text).ok_or(StoredValueRefused("account id"))
                     })?;
+                    let stored = row.get::<_, String>(2)?;
+                    if !is_minted_id(&account_id)
+                        || home_path(&data, &account_id).to_str() != Some(stored.as_str())
+                    {
+                        return Err(ProviderAccountRegistryError::CredentialHome(
+                            io::ErrorKind::InvalidData.into(),
+                        ));
+                    }
                     if row.get::<_, bool>(1)? {
                         ids.marked.push(account_id);
                     } else {
@@ -278,15 +290,12 @@ impl ProviderAccountRegistry {
             })
             .await?;
         let (data_folder, marked) = (self.data_folder.clone(), account_id.clone());
-        run_on_blocking_thread(move || {
-            mark_removed(&data_folder, &marked, &provider)?;
-            clear_minted_mark(&data_folder, &marked)
-        })
-        .await
-        .map_err(|failure| match failure {
-            BlockingStepError::Step(error) => ProviderAccountRegistryError::RemovedMark(error),
-            BlockingStepError::Ended(ended) => ProviderAccountRegistryError::TaskEnded(ended),
-        })?;
+        run_on_blocking_thread(move || mark_removed(&data_folder, &marked, &provider))
+            .await
+            .map_err(|failure| match failure {
+                BlockingStepError::Step(error) => ProviderAccountRegistryError::RemovedMark(error),
+                BlockingStepError::Ended(ended) => ProviderAccountRegistryError::TaskEnded(ended),
+            })?;
         let account_binding =
             || StatementBindings::Named(vec![text_binding("@account_id", account_id.as_str())]);
         self.write(vec![
