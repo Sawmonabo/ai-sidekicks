@@ -29,9 +29,9 @@ use tokio_util::sync::CancellationToken;
 use crate::DESCRIPTOR;
 use crate::account::api_key::{log_in_with_api_key, read_codex_api_key};
 use crate::app_server_protocol::{
-    ENVIRONMENT_ADD_METHOD, THREAD_LOADED_LIST_METHOD, ThreadLoadedListParams,
+    INITIALIZE_METHOD, THREAD_LOADED_LIST_METHOD, ThreadLoadedListParams,
 };
-use crate::exec_relay::{CodexExecRelay, RelayedThread, compose_codex_executor_arguments};
+use crate::exec_relay::{CodexExecRelay, RelayedThread};
 use crate::native_program::{CodexNativeCommand, CodexNativeProgram, resolve_codex_native_program};
 use crate::privacy::read_codex_privacy;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
@@ -46,7 +46,7 @@ use crate::service::start_lock::{CodexStartLock, take_codex_start_lock};
 use crate::service::supervisor::own_record::{
     EarlierRecordFile, PublishedRecordFile, socket_record_file,
 };
-use crate::service::supervisor::start::account::start_account_home_service;
+use crate::service::supervisor::start::account::start_relayed_service;
 use crate::service::supervisor::start::lasting_launch::{connect, read_physical_socket};
 pub(super) use crate::service::supervisor::start::terminal::TerminalVacancy;
 use crate::service::supervisor::start::terminal::{start_terminal_service, while_starting};
@@ -58,7 +58,7 @@ use crate::service::trust::{TerminalHooks, terminal_restart_owed};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
-use crate::transport::socket::CodexSocketWait;
+use crate::transport::socket::{CodexSocketWait, UpgradeTimeout};
 use crate::version::{CODEX_CLIENT_NAME, CodexInitializeReply, read_reported_version};
 
 mod account;
@@ -253,90 +253,6 @@ async fn resolve_joined_native_command(
             );
             None
         }
-    }
-}
-
-// An account's service: its relay readied first, the service then started or joined as a lasting
-// service, and the relay's environment added on its connection before the start answers, so it
-// precedes any resume of a conversation there; a joined service takes the new relay's environment
-// in place of the one its former daemon's relay served. The switching service is handed its
-// account's tokens there too, and an API-key account's service its key, after the environment, so
-// a start, a crash's restart and a rejoin all carry the account before any conversation resumes or
-// any run is admitted on it.
-async fn start_relayed_service(
-    service: &Arc<CodexService>,
-    launch: u64,
-    cancel: &CancellationToken,
-    executable: &ResolvedProviderExecutable,
-) -> Result<StartedService, StartFailure> {
-    let relay = service.exec_relay_or_insert_with(|| compose_exec_relay(service));
-    let executor_launch = compose_codex_native_launch(
-        &service.dependencies().data_folder,
-        executable,
-        compose_codex_executor_arguments(if executable.guest.is_some() {
-            &CodexHomeKind::Switching
-        } else {
-            &service.home().kind
-        }),
-    )
-    .await?
-    .launch;
-    let environment_add = if executor_launch.distribution.is_some() {
-        let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
-        while_starting(cancel, deadline, async {
-            relay
-                .start(executor_launch)
-                .await
-                .map_err(StartFailure::from)
-        })
-        .await?
-    } else {
-        relay.start(executor_launch).await?
-    };
-    let started = if executable.guest.is_some() {
-        start_own_child_service(service, launch, cancel, executable, None).await?
-    } else {
-        start_account_home_service(service, launch, cancel, executable).await?
-    };
-    let readied = async {
-        started
-            .connection
-            .request(ENVIRONMENT_ADD_METHOD, &environment_add)
-            .await?;
-        if executable.guest.is_some() {
-            return service
-                .dependencies()
-                .switching
-                .hand_at_start(service, &started.connection)
-                .await;
-        }
-        match &service.home().kind {
-            CodexHomeKind::Switching => {
-                service
-                    .dependencies()
-                    .switching
-                    .hand_at_start(service, &started.connection)
-                    .await
-            }
-            CodexHomeKind::ApiKeyAccount(provider_account_id) => {
-                hand_api_key(service, &started.connection, provider_account_id).await
-            }
-            CodexHomeKind::Account(_)
-            | CodexHomeKind::PersonalFolder
-            | CodexHomeKind::CapabilityRead
-            | CodexHomeKind::McpSignIn
-            | CodexHomeKind::RemovedAccount
-            | CodexHomeKind::TokenStatusRead => Ok(()),
-        }
-    }
-    .await;
-    match readied {
-        Ok(()) => Ok(started),
-        Err(error) => Err(StartFailure {
-            error,
-            process: started.process.map(Box::new),
-            earlier_record_file: started.earlier_record_file,
-        }),
     }
 }
 
@@ -545,8 +461,8 @@ pub(super) async fn name_beside(
 /// names, with its export admitted again from `telemetry`, its record's token and tag, so its
 /// exports are still taken; its record is published on `service` from the join's start, and a
 /// terminal service's hooks are compared with the ones this daemon would start it with. A join the
-/// service fails hands an account process to teardown. A refused terminal join leaves both
-/// the running service and its record alone, since it may be serving an active turn.
+/// service refuses leaves the process and its record alone. Only a managed
+/// account process that never answers the handshake is retired instead.
 #[expect(
     clippy::too_many_arguments,
     reason = "a join takes the start's ticket, cancel and build beside the record it joins and its \
@@ -560,7 +476,7 @@ pub(super) async fn join_former_service(
     executable: &ResolvedProviderExecutable,
     mut lasting: LastingCodexService,
     telemetry: Option<KeptLaunchTelemetry>,
-    record_file: LastingServiceRecordFile,
+    joining: Arc<LockedServiceRecord>,
     physical_socket: PathBuf,
 ) -> Result<StartedService, StartFailure> {
     let restored = telemetry.and_then(|kept| restore_daemon_export(service, &kept));
@@ -573,47 +489,61 @@ pub(super) async fn join_former_service(
             .is_some_and(|target| target.port() != launch.export_port)
     });
     lasting.keep_telemetry(restored);
-    // Published first, so a daemon stop under way leaves the joined record to this service.
+    let record_file = joining.file().clone();
     let published = PublishedRecordFile::publish(service, record_file.clone(), lasting.record());
-    let joined = async {
-        let (connection, reply) = connect(
-            service,
-            &physical_socket,
-            launch,
-            CodexSocketWait::Never,
-            None,
-            cancel,
-        )
-        .await?;
-        let is_restart_owed = kind == CodexServiceKind::Terminal
-            && !service.is_retiring_terminal()
-            && terminal_restart_owed(service, &connection).await?;
-        let version = read_service_version(&reply, &executable.resolved_executable_path)?;
-        Ok::<_, CodexError>((connection, version, is_restart_owed || moved))
-    }
+    let opened = connect(
+        service,
+        &physical_socket,
+        launch,
+        CodexSocketWait::Rejoin(&lasting),
+        None,
+        cancel,
+    )
     .await;
-    let process = Some(CodexServiceProcess::Lasting {
+    let process = CodexServiceProcess::Lasting {
         service: Arc::new(lasting),
         unpublished: None,
         record_file,
-    });
-    match joined {
-        Ok((connection, version, is_restart_owed)) => Ok(StartedService {
-            kind,
-            process,
-            connection,
-            version,
-            physical_socket,
-            is_restart_owed,
-            earlier_record_file: Some(Box::new(published.hand_back())),
-        }),
-        Err(error) if kind == CodexServiceKind::Terminal => Err(StartFailure::from(error)),
-        Err(error) => Err(StartFailure {
-            error,
-            process: process.map(Box::new),
-            earlier_record_file: Some(Box::new(published.hand_back())),
-        }),
-    }
+    };
+    let (connection, reply) = match opened {
+        Err(error)
+            if kind == CodexServiceKind::Account
+                && !cancel.is_cancelled()
+                && match &error {
+                    CodexError::Transport {
+                        cause: Some(cause), ..
+                    } => cause.is::<UpgradeTimeout>(),
+                    CodexError::Unanswered { method, .. } => {
+                        method == INITIALIZE_METHOD && error.is_past_deadline()
+                    }
+                    _ => false,
+                } =>
+        {
+            return Err(StartFailure {
+                error,
+                process: Some(Box::new(process)),
+                earlier_record_file: Some(Box::new(published.hand_back())),
+            });
+        }
+        other => other?,
+    };
+    let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
+    let is_restart_owed = kind == CodexServiceKind::Terminal
+        && !service.is_retiring_terminal()
+        && while_starting(cancel, deadline, async {
+            Ok(terminal_restart_owed(service, &connection).await?)
+        })
+        .await?;
+    let version = read_service_version(&reply, &executable.resolved_executable_path)?;
+    Ok(StartedService {
+        kind,
+        process: Some(process),
+        connection,
+        version,
+        physical_socket,
+        is_restart_owed: is_restart_owed || moved,
+        earlier_record_file: Some(Box::new(published.hand_back().joining(joining))),
+    })
 }
 
 /// Every conversation the service has loaded, read page by page. Fails as a page's request does,

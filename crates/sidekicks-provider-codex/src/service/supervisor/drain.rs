@@ -106,9 +106,15 @@ pub(super) async fn drain_lasting_service(
             .map_err(io::Error::other)??;
         drains.drain(&Arc::new(locked), lasting).await
     };
-    let mut end = run_until(deadline, begun)
+    let end = run_until(deadline, begun)
         .await
         .map_err(|cut| io::Error::new(io::ErrorKind::TimedOut, cut))??;
+    finish_drain(end).await
+}
+
+/// Waits without the folder lock for the original service and its cleanup.
+/// Returns false if shutdown stopped tracking the drain, or fails on a lost receipt.
+pub(super) async fn finish_drain(mut end: LastingServiceDrainWatch) -> io::Result<bool> {
     let finished = end
         .wait_for(|state| !matches!(state, None | Some(LastingServiceDrainEnd::Exited)))
         .await;

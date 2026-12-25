@@ -11,7 +11,9 @@ use std::sync::Arc;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio_util::sync::CancellationToken;
 
-use crate::service::home::CodexServiceKind;
+use crate::app_server_protocol::ENVIRONMENT_ADD_METHOD;
+use crate::exec_relay::compose_codex_executor_arguments;
+use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::record::LockedServiceRecord;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{retire_last_process_record, socket_record_file};
@@ -23,29 +25,144 @@ use crate::service::supervisor::start::lasting_launch::{
     LaunchedLastingService, launch_lasting_service, name_lasting_log_file,
 };
 use crate::service::supervisor::start::{
-    StartFailure, StartedService, compose_launch, join_former_service, name_beside,
-    read_service_version, start_failed,
+    StartFailure, StartedService, compose_codex_native_launch, compose_exec_relay, compose_launch,
+    hand_api_key, join_former_service, name_beside, read_codex_loaded_threads,
+    read_service_version, start_failed, start_own_child_service, start_stood_down, while_starting,
 };
+use crate::session::errors::CodexError;
+use crate::thread::view::{CodexThreadStatus, request_thread_reading};
+use crate::transport::connection::CodexAppServerConnection;
 
-/// Starts the service on `service`'s account home under the start ticket `launch`, under the lock
-/// of the home's records: the running service the records keep for it is joined, and otherwise one
-/// is launched and kept in its record; `cancel` stands the start down.
-pub(super) async fn start_account_home_service(
+/// Readies the executor and the owned or rejoined service. No conversation is
+/// admitted before the relay and any required login are confirmed. Cancellation
+/// leaves the dispatched service with its supervisor for teardown.
+pub(super) async fn start_relayed_service(
     service: &Arc<CodexService>,
     launch: u64,
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
 ) -> Result<StartedService, StartFailure> {
-    let record_file = socket_record_file(service, service.socket_path())
-        .await
-        .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
-    let locked = lock_record(record_file).await?;
-    let log_file = name_lasting_log_file(service).await?;
-    let (socket, locked) = match settle_account_records(service, &locked).await? {
+    let relay = service.exec_relay_or_insert_with(|| compose_exec_relay(service));
+    let dependencies = service.dependencies();
+    let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
+    let executor_launch = while_starting(cancel, deadline, async {
+        let arguments = compose_codex_executor_arguments(if executable.guest.is_some() {
+            &CodexHomeKind::Switching
+        } else {
+            &service.home().kind
+        });
+        let native =
+            compose_codex_native_launch(&dependencies.data_folder, executable, arguments).await?;
+        Ok(native.launch)
+    })
+    .await?;
+    let starting = relay.start(executor_launch);
+    let environment = if executable.guest.is_some() {
+        while_starting(cancel, deadline, async { Ok(starting.await?) }).await?
+    } else {
+        // A native executor already handed to the spawner must retain its owner.
+        starting.await?
+    };
+    if cancel.is_cancelled() {
+        return Err(start_stood_down());
+    }
+    let started = if executable.guest.is_some() {
+        start_own_child_service(service, launch, cancel, executable, None).await?
+    } else {
+        start_account_home_service(service, launch, cancel, executable).await?
+    };
+    let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
+    let hands_login = executable.guest.is_some() || service.home().kind == CodexHomeKind::Switching;
+    let needs_hand = hands_login || matches!(service.home().kind, CodexHomeKind::ApiKeyAccount(_));
+    let retained = started
+        .earlier_record_file
+        .as_ref()
+        .is_some_and(|prior| prior.is_joining());
+    let ready = async {
+        // A retained conversation may still have an answer in flight. A new
+        // credential invalidates it even if it identifies the same account.
+        if retained && needs_hand {
+            require_idle_login(&started.connection, deadline).await?;
+        }
+        let connection = &started.connection;
+        connection
+            .request(ENVIRONMENT_ADD_METHOD, &environment)
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(start_stood_down());
+        }
+        if hands_login {
+            dependencies
+                .switching
+                .hand_at_start(service, connection)
+                .await?;
+        } else if let CodexHomeKind::ApiKeyAccount(account) = &service.home().kind {
+            hand_api_key(service, connection, account).await?;
+        }
+        Ok(())
+    };
+    match while_starting(cancel, deadline, ready).await {
+        Ok(()) => Ok(started),
+        Err(mut failure) => {
+            failure.process = started.process.map(Box::new);
+            failure.earlier_record_file = started.earlier_record_file;
+            Err(failure)
+        }
+    }
+}
+
+// A failed or ambiguous reading cannot authorize a login on a retained service.
+async fn require_idle_login(
+    connection: &CodexAppServerConnection,
+    deadline: tokio::time::Instant,
+) -> Result<(), CodexError> {
+    for id in read_codex_loaded_threads(connection).await? {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let reading = request_thread_reading(connection, &id, remaining).await?;
+        if !reading.is_some_and(|thread| {
+            thread.id.as_deref() == Some(id.as_str())
+                && matches!(
+                    thread.status,
+                    Some(
+                        CodexThreadStatus::NotLoaded
+                            | CodexThreadStatus::Idle
+                            | CodexThreadStatus::SystemError
+                    )
+                )
+        }) {
+            return Err(CodexError::Transport {
+                detail: "Codex could not confirm the retained conversation was idle.".to_owned(),
+                cause: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+// Start or join one account service under its home record lock.
+async fn start_account_home_service(
+    service: &Arc<CodexService>,
+    launch: u64,
+    cancel: &CancellationToken,
+    executable: &ResolvedProviderExecutable,
+) -> Result<StartedService, StartFailure> {
+    let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
+    let (locked, settled) = while_starting(cancel, deadline, async {
+        let record_file = socket_record_file(service, service.socket_path())
+            .await
+            .map_err(|error| {
+                start_failed("The Codex service's record could not be named.", error)
+            })?;
+        let locked = lock_record(record_file).await?;
+        let settled = settle_account_records(service, &locked).await?;
+        Ok((locked, settled))
+    })
+    .await?;
+    let (socket, locked) = match settled {
         KeptRecordsOutcome::Join {
             lasting,
             telemetry,
-            record_file,
+            joining,
             physical_socket,
         } => {
             return join_former_service(
@@ -56,20 +173,26 @@ pub(super) async fn start_account_home_service(
                 executable,
                 *lasting,
                 telemetry,
-                record_file,
+                joining,
                 physical_socket,
             )
             .await;
         }
         KeptRecordsOutcome::LaunchOnHome => (service.socket_path().to_owned(), locked),
-        KeptRecordsOutcome::LaunchBeside => name_beside(service, &locked).await?,
+        KeptRecordsOutcome::LaunchBeside => {
+            while_starting(cancel, deadline, name_beside(service, &locked)).await?
+        }
     };
-    let process_launch = compose_launch(
-        service,
-        executable,
-        service.launch_config_overrides(),
-        &socket,
-    )
+    let (process_launch, log_file) = while_starting(cancel, deadline, async {
+        let process_launch = compose_launch(
+            service,
+            executable,
+            service.launch_config_overrides(),
+            &socket,
+        )
+        .await?;
+        Ok((process_launch, name_lasting_log_file(service).await?))
+    })
     .await?;
     let LaunchedLastingService {
         process,

@@ -55,14 +55,14 @@ pub(super) type KeptRead = (
 
 /// What a home service's start does once it settled the folder's records.
 pub(super) enum KeptRecordsOutcome {
-    /// It joins a former daemon's running service, whose record `record_file` keeps.
+    /// It joins a former daemon's running service, held by `joining`.
     Join {
         /// The service, boxed as the larger arm by far.
         lasting: Box<LastingCodexService>,
         /// The token and tag its record keeps for its exports, which the join admits again.
         telemetry: Option<KeptLaunchTelemetry>,
-        /// Its record's file.
-        record_file: LastingServiceRecordFile,
+        /// The record lock carried through the join until adoption or withdrawal.
+        joining: Arc<LockedServiceRecord>,
         /// Where its record says its socket really is, which the join dials.
         physical_socket: PathBuf,
     },
@@ -376,26 +376,25 @@ pub(crate) async fn retire_ended_kept_services(
 }
 
 // The lock of the records of the Codex folder `codex_home` under `data_folder`, on its home
-// socket's record, `None` where the folder keeps no records, as a Codex folder that is not there
-// keeps none. Fails as the name or the lock does.
+// socket's record, if that folder exists. Fails as the name or lock does.
 async fn lock_existing_home_record(
     data_folder: &Path,
     codex_home: &Path,
 ) -> Result<Option<LockedServiceRecord>, StartFailure> {
-    let named =
-        LastingServiceRecordFile::of_socket(data_folder, codex_home, &home_socket_path(codex_home))
-            .none_if_missing()
-            .map_err(|error| {
-                start_failed("The Codex service's record could not be named.", error)
-            })?;
-    let Some(record_file) = named else {
-        return Ok(None);
-    };
-    tokio::task::spawn_blocking(move || record_file.lock_existing())
-        .await
-        .map_err(io::Error::other)
-        .and_then(|locked| locked)
-        .map_err(|error| start_failed("The Codex service's record could not be locked.", error))
+    let data = data_folder.to_owned();
+    let home = codex_home.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let file = LastingServiceRecordFile::of_socket(&data, &home, &home_socket_path(&home))
+            .none_if_missing()?;
+        match file {
+            Some(file) => file.lock_existing(),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(io::Error::other)
+    .and_then(|locked| locked)
+    .map_err(|error| start_failed("The Codex service's record could not be locked.", error))
 }
 
 /// The read of every record file kept for the folder's services under the start's own hold
@@ -543,7 +542,7 @@ pub(super) async fn join_one_drain_others(
         {
             join = Some(KeptRecordsOutcome::Join {
                 physical_socket,
-                record_file: running.locked.file().clone(),
+                joining: running.locked,
                 lasting: Box::new(running.lasting),
                 telemetry: running.record.telemetry,
             });

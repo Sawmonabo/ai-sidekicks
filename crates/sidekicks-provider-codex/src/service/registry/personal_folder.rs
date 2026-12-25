@@ -179,7 +179,7 @@ impl CodexServiceRegistry {
                 return Err(internal(io::ErrorKind::NotADirectory.into()));
             }
         }
-        let service = self.register_home(home, socket, Arc::clone(&dependencies));
+        let service = self.register_home(home, None, socket, Arc::clone(&dependencies))?;
         if !is_terminal_reach_home(service.home()) {
             return Err(internal(io::Error::other(
                 "An account is using the terminal folder.",

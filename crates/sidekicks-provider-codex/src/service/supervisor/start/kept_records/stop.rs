@@ -8,18 +8,103 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::join_all;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::account::credential_home::{check_managed_home, home_path};
 use sidekicks_provider::driver::daemon_stop::run_until;
+use sidekicks_std::file::real_location::real_location;
 use tokio::time::Instant;
 
-use super::{end_recorded_service, lock_record, on_record, read_record_untouched};
+use super::{
+    end_recorded_service, lock_record, on_record, read_kept_records, read_record_untouched,
+    record_read_failed, repin_kept_records, retire_former_service,
+};
 use crate::service::record::{
     LastingServiceRecordFile, LockedServiceRecord, one_recorded_file_per_folder,
 };
+use crate::service::registry::home_socket_path;
 use crate::service::supervisor::CodexService;
-use crate::service::supervisor::own_record::live_record_files;
+use crate::service::supervisor::drain::{LastingServiceDrains, finish_drain};
 use crate::service::supervisor::runner::{SERVICE_STOP_GRACE, stop_grace_by};
 use crate::service::supervisor::start::{StartFailure, start_failed};
 use crate::session::errors::CodexError;
+
+/// Confirm that a withdrawn native account has no retained Codex service, even
+/// if its supervisor could not start. Withdraw and drain verified listeners
+/// before releasing the account. A timeout leaves the drain under supervision.
+/// Fails if the managed home, its records or process identities cannot be verified.
+pub(crate) async fn confirm_account_stop(
+    data: PathBuf,
+    account: ProviderAccountId,
+    drains: &LastingServiceDrains,
+) -> Result<(), CodexError> {
+    let checked = async {
+        let (socket, locked) = tokio::task::spawn_blocking(move || {
+            let home = home_path(&data, &account);
+            // A removed home can still have records under the daemon's data folder.
+            check_managed_home(&data, &account, &home, Some(&crate::DESCRIPTOR))?;
+            let socket = home_socket_path(&home);
+            let file =
+                LastingServiceRecordFile::on_resolved_home(&data, &real_location(&home)?, &socket)?;
+            Ok::<_, io::Error>((socket, file.lock_existing()?))
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        .map_err(|error| start_failed("The Codex account home could not be checked.", error))?;
+        let Some(locked) = locked else {
+            return Ok(());
+        };
+        let mut records = Vec::new();
+        for (held, read) in read_kept_records(&Arc::new(locked)).await? {
+            if let Some(record) = read.map_err(record_read_failed)? {
+                if record.home_socket != socket {
+                    return Err(start_failed(
+                        "The Codex service record does not belong to this account.",
+                        io::Error::from(io::ErrorKind::InvalidData),
+                    ));
+                }
+                records.push((held, record));
+            }
+        }
+        let (running, ended) = repin_kept_records(records).await?;
+        for (held, record) in ended {
+            retire_former_service(&held, record).await?;
+        }
+        let mut endings = Vec::new();
+        for mut service in running {
+            if !service.record.is_replaced {
+                service.record.is_replaced = true;
+                on_record(&service.locked, move |held| held.write(&service.record))
+                    .await
+                    .map_err(|error| {
+                        start_failed("The retained Codex service could not be withdrawn.", error)
+                    })?;
+            }
+            let end = drains
+                .drain(&service.locked, Arc::new(service.lasting))
+                .await
+                .map_err(|error| {
+                    start_failed("The retained Codex service could not drain.", error)
+                })?;
+            endings.push(end);
+        }
+        // Every record held the same lock. The cleanup tasks now need it themselves.
+        let wait = join_all(endings.into_iter().map(finish_drain));
+        let finished = tokio::time::timeout(SERVICE_STOP_GRACE, wait)
+            .await
+            .map_err(|error| start_failed("A retained Codex service is still draining.", error))?;
+        for end in finished {
+            if !end.map_err(|error| start_failed("A retained Codex service did not end.", error))? {
+                return Err(start_failed(
+                    "The daemon stopped waiting for a retained Codex service.",
+                    io::Error::from(io::ErrorKind::Interrupted),
+                ));
+            }
+        }
+        Ok(())
+    };
+    checked.await.map_err(|failure| failure.error)
+}
 
 /// Which stop ends the lasting services the records under the data folder still keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,9 +122,9 @@ pub(crate) enum KeptServicesStop {
 }
 
 /// Stops every lasting service a record under `data_folder` still keeps: for the daemon's stop,
-/// beside its own services' stops, and for the erase, with no daemon running. A record one of
-/// `live_services` names, read once the folder's lock is held so a start that published since the
-/// stop began is seen, is left to that service's supervisor. One a former daemon
+/// beside its own services' stops, and for the erase, with no daemon running. A process
+/// still owned by a live supervisor under this exact record and process identity
+/// is left to that supervisor, checked under the folder lock. One a former daemon
 /// kept is stopped and its record removed, what an ended one left is ended, and one draining is
 /// left to its drain under [`KeptServicesStop::DaemonStop`] and stopped under
 /// [`KeptServicesStop::Erase`]. All are stopped together, so the stop takes one grace whatever the
@@ -115,31 +200,26 @@ async fn stop_folder_kept_services(
 ) -> Vec<CodexError> {
     let held = async {
         let locked = lock_record(file).await?;
-        let services = live_services.to_vec();
-        let (others, live_records) = on_record(&locked, move |locked| {
-            Ok((locked.others()?, live_record_files(&services)))
-        })
-        .await
-        .map_err(|error| start_failed("The Codex services' records could not be listed.", error))?;
-        // Read under the hold, which every start publishes under, so a stop leaves a live
-        // record to its supervisor and never signals it twice.
-        Ok::<_, StartFailure>((
-            live_records,
+        let others = on_record(&locked, LockedServiceRecord::others)
+            .await
+            .map_err(|error| {
+                start_failed("The Codex services' records could not be listed.", error)
+            })?;
+        Ok::<_, StartFailure>(
             std::iter::once(locked)
                 .chain(others.into_iter().map(Arc::new))
                 .collect::<Vec<_>>(),
-        ))
+        )
     }
     .await;
-    let (live_records, records) = match held {
+    let records = match held {
         Ok(records) => records,
         Err(failure) => return vec![failure.error],
     };
     join_all(
         records
             .iter()
-            .filter(|locked| !live_records.contains(locked.file()))
-            .map(|locked| stop_kept_record(locked, stop)),
+            .map(|locked| stop_kept_record(locked, stop, live_services)),
     )
     .await
     .into_iter()
@@ -152,12 +232,21 @@ async fn stop_folder_kept_services(
 async fn stop_kept_record(
     locked: &Arc<LockedServiceRecord>,
     stop: KeptServicesStop,
+    live_services: &[Arc<CodexService>],
 ) -> Vec<CodexError> {
     let record = match read_record_untouched(locked).await {
         Ok(Some(record)) => record,
         Ok(None) => return Vec::new(),
         Err(failure) => return vec![failure.error],
     };
+    // A launch publishes before its write. A join keeps this same lock until
+    // it is adopted or gives the record back, even on a failed login.
+    if live_services
+        .iter()
+        .any(|service| service.owns_record(locked.file(), &record.process))
+    {
+        return Vec::new();
+    }
     let grace = match stop {
         KeptServicesStop::DaemonStop { deadline } => stop_grace_by(deadline),
         KeptServicesStop::Erase => SERVICE_STOP_GRACE,

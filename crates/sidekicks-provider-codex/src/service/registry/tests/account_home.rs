@@ -237,6 +237,7 @@ async fn an_api_key_accounts_service_is_handed_its_key_at_each_start() {
         [
             "environment/add",
             "account/login/start",
+            "thread/loaded/list",
             "environment/add",
             "account/login/start"
         ],
@@ -244,7 +245,7 @@ async fn an_api_key_accounts_service_is_handed_its_key_at_each_start() {
     );
     let login = json!({"type": "apiKey", "apiKey": TEST_KEY});
     assert_eq!(handed[1]["params"], login);
-    assert_eq!(handed[3]["params"], login);
+    assert_eq!(handed[4]["params"], login);
     assert!(!codex_home.join("auth.json").exists());
 }
 

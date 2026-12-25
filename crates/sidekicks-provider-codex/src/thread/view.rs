@@ -133,6 +133,7 @@ struct ThreadMembers {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadReadingMembers {
+    id: Option<Box<RawValue>>,
     name: Option<Box<RawValue>>,
     preview: Option<Box<RawValue>>,
     source: Option<Box<RawValue>>,
@@ -148,6 +149,8 @@ struct ThreadReadingMembers {
 /// A thread as `thread/read` names it, without its turns.
 #[derive(Debug)]
 pub(crate) struct CodexThreadReading {
+    /// The conversation the reply describes.
+    pub(crate) id: Option<String>,
     /// The name the thread was given, `None` where it has none or a blank one.
     pub(crate) name: Option<String>,
     /// The thread's preview, `None` where it has none or a blank one.
@@ -208,6 +211,7 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
         .ephemeral
         .and_then(|ephemeral| serde_json::from_str::<bool>(ephemeral.get()).ok());
     Some(CodexThreadReading {
+        id: thread.id.and_then(|id| read_codex_given_text(&id)),
         name: thread.name.and_then(|name| read_codex_given_text(&name)),
         preview: thread
             .preview

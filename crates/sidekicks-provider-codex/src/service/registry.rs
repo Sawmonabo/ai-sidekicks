@@ -38,7 +38,7 @@ use crate::service::home::{
 };
 use crate::service::record::recorded_home_keys;
 use crate::service::registry::personal_folder::stored_turns::StoredTurnWaits;
-use crate::service::registry::retire::retire_service;
+use crate::service::registry::retire::{AccountAdmission, HomeLookup, retire_service};
 use crate::service::registry::transient::SharedTransients;
 use crate::service::socket_link::{SocketLinkMove, is_listening, prepare_socket_link};
 use crate::service::start_lock::take_codex_start_lock;
@@ -125,6 +125,8 @@ struct RegisteredServices {
     // Services that left their home and are ending, so a shutdown meanwhile stops them too: those a
     // planned restart took over from until they are retired, and the one the switch-off stops.
     replaced: Vec<Arc<CodexService>>,
+    // A lookup may only publish while its account still permits admission.
+    admissions: HashMap<ProviderAccountId, AccountAdmission>,
     // A failed account withdrawal remains retryable even after forgetting its carried login.
     withdrawing: HashMap<CodexServiceId, ProviderAccountId>,
     // Services held by the reads and account acts no session names, on an account's home or the
@@ -177,31 +179,43 @@ impl CodexServiceRegistry {
         &self,
         provider_account_id: &ProviderAccountId,
     ) -> Result<Arc<CodexService>, DriverError> {
+        let lookup = self.lock().begin_lookup(provider_account_id)?;
         let home = self.homes.codex_home_for(provider_account_id).await?;
-        if let Some(existing) = self.lock().by_home.get(&home.codex_home) {
-            return Ok(Arc::clone(existing));
-        }
-        Ok(self.service_on_home(home))
+        self.service_on_home(home, Some(lookup))
+            .map_err(DriverError::from)
     }
 
     /// The one switching service, on [`CODEX_SWITCHING_HOME_FOLDER`] under the data folder, made
     /// but not started when it is the home's first use, the home's folder made first. Fails when
     /// the folder cannot be made.
-    pub(crate) async fn switching_service(&self) -> Result<Arc<CodexService>, DriverError> {
+    async fn switching_service(
+        &self,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<Arc<CodexService>, DriverError> {
         let codex_home = switching_home(&self.dependencies.data_folder);
-        if let Some(existing) = self.lock().by_home.get(&codex_home) {
-            return Ok(Arc::clone(existing));
-        }
+        let lookup = {
+            let mut services = self.lock();
+            let lookup = account.map(|id| services.begin_lookup(id)).transpose()?;
+            services.check_lookup(lookup.as_ref(), &codex_home)?;
+            if let Some(existing) = services.by_home.get(&codex_home) {
+                return Ok(Arc::clone(existing));
+            }
+            lookup
+        };
         let folder = codex_home.clone();
         tokio::task::spawn_blocking(move || create_private_folder(&folder))
             .await
             .map_err(io::Error::other)
             .and_then(|made| made)
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        Ok(self.service_on_home(CodexServiceHome {
-            codex_home,
-            kind: CodexHomeKind::Switching,
-        }))
+        self.service_on_home(
+            CodexServiceHome {
+                codex_home,
+                kind: CodexHomeKind::Switching,
+            },
+            lookup,
+        )
+        .map_err(DriverError::from)
     }
 
     /// The switching service while it serves, never made or started here; `None` while it does
@@ -227,28 +241,36 @@ impl CodexServiceRegistry {
     ) -> Result<Arc<CodexService>, DriverError> {
         match home {
             CodexConversationHome::Account => self.service_for(provider_account_id).await,
-            CodexConversationHome::Switching => self.switching_service().await,
+            CodexConversationHome::Switching => {
+                self.switching_service(Some(provider_account_id)).await
+            }
         }
     }
 
     // The service registered on `home`, made when none is: the terminal service on the person's
     // own folder, the daemon's own lasting one on an account's home or the switching home.
-    fn service_on_home(&self, home: CodexServiceHome) -> Arc<CodexService> {
+    fn service_on_home(
+        &self,
+        home: CodexServiceHome,
+        lookup: Option<HomeLookup<'_>>,
+    ) -> Result<Arc<CodexService>, CodexError> {
         let socket = home_socket_path(&home.codex_home);
-        self.register_home(home, socket, Arc::clone(&self.dependencies))
+        self.register_home(home, lookup, socket, Arc::clone(&self.dependencies))
     }
 
     fn register_home(
         &self,
         home: CodexServiceHome,
+        lookup: Option<HomeLookup<'_>>,
         home_socket: PathBuf,
         dependencies: Arc<CodexServiceDependencies>,
-    ) -> Arc<CodexService> {
+    ) -> Result<Arc<CodexService>, CodexError> {
         let kind = own_service_kind(&home.kind);
         let config_overrides = home_config_overrides(&home.kind);
         let mut services = self.lock();
+        services.check_lookup(lookup.as_ref(), &home.codex_home)?;
         // Another caller may have made it while the home resolved.
-        match services.by_home.entry(home.codex_home.clone()) {
+        Ok(match services.by_home.entry(home.codex_home.clone()) {
             Entry::Occupied(registered) => Arc::clone(registered.get()),
             Entry::Vacant(slot) => {
                 let service = CodexService::new(
@@ -263,7 +285,7 @@ impl CodexServiceRegistry {
                 );
                 Arc::clone(slot.insert(service))
             }
-        }
+        })
     }
 
     /// The person's own Codex folder, the one home the terminal service runs on.

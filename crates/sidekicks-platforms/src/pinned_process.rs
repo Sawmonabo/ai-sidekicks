@@ -76,6 +76,16 @@ impl ProcessRecord {
         self.start
     }
 
+    /// Whether two observations name the same process. A socket peer has no handle
+    /// to the launcher's job, so only the process start and boot marks identify it here.
+    /// Keep the launch pin open and recheck its record while comparing a live peer.
+    pub fn same_process(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.start == other.start
+            && self.started_at == other.started_at
+            && self.boot == other.boot
+    }
+
     /// The process this record names, pinned; `None` when the machine has started again since,
     /// the process has ended, or its id now names another process, and then what it started may
     /// still run, which [`Self::end_survivors`] ends. Fails with the system's error, on macOS with

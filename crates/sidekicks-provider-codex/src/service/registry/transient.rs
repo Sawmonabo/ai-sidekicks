@@ -32,7 +32,6 @@ use tokio_util::task::TaskTracker;
 use crate::service::command_line::compose_thread_unload_override;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::registry::personal_folder::read::ReadFolderAction;
-use crate::service::registry::retire::retire_service;
 use crate::service::registry::{
     CodexServiceRegistry, RegisteredServices, home_config_overrides, home_socket_path,
     own_socket_path,
@@ -97,53 +96,39 @@ impl CodexServiceRegistry {
         &self,
         hold: KeyHold<'static, CodexServiceHome>,
     ) -> Result<KeyHold<'static, CodexServiceHome>, CodexError> {
-        let (prior, withdrawals) = {
+        let failed = |error| CodexError::Transport {
+            detail: "The previous Codex service could not be retired.".to_owned(),
+            cause: Some(Box::new(error)),
+        };
+        if let Some(id) = hold.key().provider_account_id()
+            && let Some(stopping) = self.withdraw_account(id, true)?
+        {
+            stopping.await.map_err(failed)??;
+        }
+        let prior = {
             let registered = self.lock();
-            if registered.is_shutting_down {
-                return Err(shut_down_refusal());
-            }
-            let withdrawn = |service: &&Arc<CodexService>| {
-                service.is_shut_down()
-                    && registered
-                        .withdrawing
-                        .get(&service.id())
-                        .is_some_and(|id| Some(id) == hold.key().provider_account_id())
-            };
-            // Admission is per account, including reads in another distribution.
-            let prior = registered
+            registered.check_admission(hold.key().provider_account_id(), &hold.key().codex_home)?;
+            registered
                 .transient
                 .iter()
-                .filter(|service| service.home() == hold.key() || withdrawn(service))
+                .filter(|service| service.home() == hold.key())
                 .cloned()
-                .collect::<Vec<_>>();
-            let withdrawals = registered
-                .replaced
-                .iter()
-                .filter(withdrawn)
-                .cloned()
-                .collect::<Vec<_>>();
-            (prior, withdrawals)
+                .collect::<Vec<_>>()
         };
-        if prior.is_empty() && withdrawals.is_empty() {
+        if prior.is_empty() {
             return Ok(hold);
         }
         let services = Arc::clone(&self.services);
         self.dependencies
             .tasks
             .spawn(async move {
-                for service in withdrawals {
-                    retire_service(&services, &service).await?;
-                }
                 for service in prior {
                     retire_transient(&services, &service).await?;
                 }
                 Ok(hold)
             })
             .await
-            .map_err(|error| CodexError::Transport {
-                detail: "The previous Codex service could not be retired.".to_owned(),
-                cause: Some(Box::new(error)),
-            })?
+            .map_err(failed)?
     }
 
     // A transient service on the home `hold` holds, of the kind it holds it under, made but not
@@ -199,14 +184,10 @@ impl CodexServiceRegistry {
             config_overrides,
         );
         let mut services = self.lock();
-        if services.is_shutting_down {
-            return Err(shut_down_refusal());
-        }
-        if let Some(account) = service.home().provider_account_id()
-            && services.withdrawing.values().any(|id| id == account)
-        {
-            return Err(withdrawn_refusal());
-        }
+        services.check_admission(
+            service.home().provider_account_id(),
+            &service.home().codex_home,
+        )?;
         services.transient.push(Arc::clone(&service));
         let transient = Arc::new(HeldTransientService {
             service,
@@ -487,10 +468,10 @@ pub(super) async fn retire_transient(
     Ok(())
 }
 
-// The refusal of a start of a transient service withdrawn from a removed account's home.
-fn withdrawn_refusal() -> CodexError {
+/// Refusal while work is being withdrawn from an account home.
+pub(super) fn withdrawn_refusal() -> CodexError {
     CodexError::Transport {
-        detail: "The Codex service on a removed account's home was stopped.".to_owned(),
+        detail: "The Codex services for this account have not finished stopping.".to_owned(),
         cause: None,
     }
 }

@@ -1,18 +1,105 @@
 //! Retire withdrawn services exactly once. Keep failed stops registered under
 //! the original service and account until a later stop can confirm the end.
 
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::task::JoinHandle;
 
-use super::transient::retire_transient;
+use super::transient::{retire_transient, withdrawn_refusal};
 use super::{CodexServiceRegistry, RegisteredServices};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::refusals::shut_down_refusal;
+use crate::service::supervisor::start::kept_records::stop::confirm_account_stop;
 use crate::session::errors::CodexError;
+
+/// What can publish a service for this account.
+pub(super) enum AccountAdmission {
+    /// The identity shared by concurrent lookups until the last one finishes.
+    Resolving(Weak<()>),
+    /// A withdrawal task is still running.
+    Withdrawing,
+    /// A failed withdrawal must finish before the home can be used again.
+    Unconfirmed,
+}
+
+/// A home resolution in flight. Withdrawal invalidates it under the registry lock.
+pub(super) struct HomeLookup<'a> {
+    account: &'a ProviderAccountId,
+    identity: Arc<()>,
+}
+
+impl RegisteredServices {
+    /// Starts a home lookup, refusing a shutdown or account withdrawal.
+    pub(super) fn begin_lookup<'a>(
+        &mut self,
+        account: &'a ProviderAccountId,
+    ) -> Result<HomeLookup<'a>, CodexError> {
+        if self.is_shutting_down {
+            return Err(shut_down_refusal());
+        }
+        self.admissions.retain(
+            |_, entry| !matches!(entry, AccountAdmission::Resolving(id) if id.strong_count() == 0),
+        );
+        let identity = match self.admissions.get(account) {
+            Some(AccountAdmission::Resolving(id)) => id.upgrade(),
+            Some(_) => return Err(withdrawn_refusal()),
+            None => None,
+        }
+        .unwrap_or_default();
+        self.admissions.insert(
+            account.clone(),
+            AccountAdmission::Resolving(Arc::downgrade(&identity)),
+        );
+        Ok(HomeLookup { account, identity })
+    }
+
+    /// A withdrawal can finish while an earlier lookup is awaiting disk access.
+    /// Refuse publishing using that stale account even if its home remains.
+    pub(super) fn check_lookup(
+        &self,
+        lookup: Option<&HomeLookup<'_>>,
+        home: &Path,
+    ) -> Result<(), CodexError> {
+        if let Some(lookup) = lookup
+            && !matches!(
+                self.admissions.get(lookup.account),
+                Some(AccountAdmission::Resolving(id))
+                    if id.ptr_eq(&Arc::downgrade(&lookup.identity))
+            )
+        {
+            return Err(withdrawn_refusal());
+        }
+        self.check_admission(lookup.map(|lookup| lookup.account), home)
+    }
+
+    /// Admission and insertion share one lock with withdrawal. Failed stops
+    /// keep blocking the affected account until that supervisor can retire.
+    pub(super) fn check_admission(
+        &self,
+        account: Option<&ProviderAccountId>,
+        home: &Path,
+    ) -> Result<(), CodexError> {
+        if self.is_shutting_down {
+            return Err(shut_down_refusal());
+        }
+        // An account switch cannot claim a home still owned by an earlier withdrawal.
+        if self.replaced.iter().any(|service| {
+            service.home().codex_home == home && self.withdrawing.contains_key(&service.id())
+        }) || account.is_some_and(|account| {
+            matches!(
+                self.admissions.get(account),
+                Some(AccountAdmission::Withdrawing | AccountAdmission::Unconfirmed)
+            ) || self.withdrawing.values().any(|id| id == account)
+        }) {
+            return Err(withdrawn_refusal());
+        }
+        Ok(())
+    }
+}
 
 impl CodexServiceRegistry {
     /// Withdraw every service using this account, including already replaced
@@ -22,11 +109,39 @@ impl CodexServiceRegistry {
         &self,
         account: &ProviderAccountId,
     ) -> Result<JoinHandle<Result<(), CodexError>>, CodexError> {
+        self.withdraw_account(account, false)?
+            .ok_or_else(withdrawn_refusal)
+    }
+
+    /// A read may retry an unconfirmed withdrawal. The claim is atomic with
+    /// that check so it cannot retire a newly admitted service. Fails as
+    /// [`Self::stop_account_services`] does.
+    pub(super) fn withdraw_account(
+        &self,
+        account: &ProviderAccountId,
+        retry_only: bool,
+    ) -> Result<Option<JoinHandle<Result<(), CodexError>>>, CodexError> {
         let mut holders = Vec::new();
         let (lasting, transients) = {
             let mut registered = self.lock();
             if registered.is_shutting_down {
                 return Err(shut_down_refusal());
+            }
+            if retry_only
+                && !matches!(
+                    registered.admissions.get(account),
+                    Some(AccountAdmission::Unconfirmed)
+                )
+            {
+                return Ok(None);
+            }
+            if matches!(
+                registered
+                    .admissions
+                    .insert(account.clone(), AccountAdmission::Withdrawing),
+                Some(AccountAdmission::Withdrawing)
+            ) {
+                return Err(withdrawn_refusal());
             }
             let removed: Vec<_> = registered
                 .by_home
@@ -65,7 +180,10 @@ impl CodexServiceRegistry {
             }
         }
         let services = Arc::clone(&self.services);
-        Ok(self.dependencies.tasks.spawn(async move {
+        let data = self.dependencies.data_folder.clone();
+        let drains = self.dependencies.drains.clone();
+        let withdrawing = account.clone();
+        Ok(Some(self.dependencies.tasks.spawn(async move {
             let (lasting, transient) = tokio::join!(
                 join_all(
                     lasting
@@ -78,8 +196,22 @@ impl CodexServiceRegistry {
                         .map(|service| retire_transient(&services, service))
                 ),
             );
-            lasting.into_iter().chain(transient).collect()
-        }))
+            let confirmed = confirm_account_stop(data, withdrawing.clone(), &drains).await;
+            let result: Result<(), CodexError> = lasting
+                .into_iter()
+                .chain(transient)
+                .chain([confirmed])
+                .collect();
+            let mut registered = lock(&services);
+            if result.is_ok() {
+                registered.admissions.remove(&withdrawing);
+            } else {
+                registered
+                    .admissions
+                    .insert(withdrawing, AccountAdmission::Unconfirmed);
+            }
+            result
+        })))
     }
 
     /// Takes the current service off its home, kept among the replaced while it ends.

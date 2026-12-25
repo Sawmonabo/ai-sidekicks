@@ -56,7 +56,7 @@ impl CodexServiceRegistry {
         if !retire_ended_kept_services(&self.dependencies.data_folder, &home.codex_home).await? {
             return Ok(());
         }
-        let service = self.service_on_home(home);
+        let service = self.service_on_home(home, None)?;
         let _retirement = service.retire_terminal();
         Ok(service
             .ensure_started(self.dependencies.startup_timeout)
@@ -76,7 +76,7 @@ impl CodexServiceRegistry {
             return Ok(());
         }
         let service = match home {
-            KeptServiceHome::Switching(_) => self.switching_service().await?,
+            KeptServiceHome::Switching(_) => self.switching_service(None).await?,
             KeptServiceHome::Account(account) => self.service_for(account).await?,
         };
         Ok(service

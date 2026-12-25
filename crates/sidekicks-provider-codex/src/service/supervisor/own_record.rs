@@ -3,17 +3,19 @@
 //! once that process ended, its mark once a service started beside it took its place, and a later
 //! start's retire of the record its last process was kept in.
 
-use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sidekicks_platforms::ProcessRecord;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::service::record::{LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::supervisor::CodexService;
-use crate::service::supervisor::start::kept_records::{lock_record, on_record, retire_kept_record};
+use crate::service::supervisor::start::kept_records::{
+    lock_record, on_record, retire_drained_service, retire_kept_record,
+};
 use crate::service::supervisor::start::{StartFailure, start_failed};
 use crate::session::errors::CodexError;
 
@@ -22,6 +24,8 @@ use crate::session::errors::CodexError;
 pub(super) struct OwnedServiceRecord {
     file: LastingServiceRecordFile,
     process: ProcessRecord,
+    // A crash retains the identity for cleanup but no longer has a supervisor stop.
+    has_stop_owner: AtomicBool,
 }
 
 /// A launch or join keeps its publication until it hands the process back for teardown.
@@ -34,6 +38,8 @@ pub(super) struct PublishedRecordFile<'service> {
 pub(super) struct EarlierRecordFile {
     published: Arc<OwnedServiceRecord>,
     previous: Option<Arc<OwnedServiceRecord>>,
+    // Prevent the daemon's kept stop from observing a tentative join as an adoption.
+    joining: Option<Arc<LockedServiceRecord>>,
 }
 
 impl CodexService {
@@ -44,11 +50,9 @@ impl CodexService {
             .map(|record| record.process.clone())
     }
 
-    /// Which record a daemon stop must leave to this service.
-    pub(super) fn process_record_file(&self) -> Option<LastingServiceRecordFile> {
-        lock(&self.owned_record)
-            .as_ref()
-            .map(|record| record.file.clone())
+    /// Whether this service has a publication whose home link may need cleanup.
+    pub(super) fn has_owned_record(&self) -> bool {
+        lock(&self.owned_record).is_some()
     }
 
     /// Adopting a joined listener or a transient child ends ownership of any old record.
@@ -67,6 +71,7 @@ impl<'service> PublishedRecordFile<'service> {
         let published = Arc::new(OwnedServiceRecord {
             file,
             process: process.clone(),
+            has_stop_owner: AtomicBool::new(true),
         });
         let previous = lock(&service.owned_record).replace(Arc::clone(&published));
         Self {
@@ -74,6 +79,7 @@ impl<'service> PublishedRecordFile<'service> {
             publication: Some(EarlierRecordFile {
                 published,
                 previous,
+                joining: None,
             }),
         }
     }
@@ -87,14 +93,26 @@ impl<'service> PublishedRecordFile<'service> {
 }
 
 impl EarlierRecordFile {
+    /// Keeps this record locked through adoption or withdrawal. If the join
+    /// fails, the daemon's kept stop can then claim the still-running service.
+    pub(super) fn joining(mut self, record: Arc<LockedServiceRecord>) -> Self {
+        self.joining = Some(record);
+        self
+    }
+
+    /// A failed or superseded join does not own the retained process.
+    pub(super) fn is_joining(&self) -> bool {
+        self.joining.is_some()
+    }
+
     /// Restores a name only when no other attempt took its place.
-    pub(super) fn restore(self, service: &CodexService) {
+    pub(super) fn restore(&self, service: &CodexService) {
         let mut current = lock(&service.owned_record);
         if current
             .as_ref()
             .is_some_and(|held| Arc::ptr_eq(held, &self.published))
         {
-            *current = self.previous;
+            *current = self.previous.clone();
         }
     }
 }
@@ -120,29 +138,44 @@ pub(crate) async fn socket_record_file(
         .await?
 }
 
-/// The record files a daemon stop leaves to `services`, which the kept stop skips: the record of
-/// each of the daemon's own services, which its supervisor stops, the one a launch or a join under
-/// way publishes first among them, and a joined service's, left alone because the daemon never
-/// stops it. Each service's socket's record is among them too; a record whose Codex folder no
-/// longer resolves cannot be named, so the kept stop takes it.
-pub(super) fn live_record_files(
-    services: &[Arc<CodexService>],
-) -> HashSet<LastingServiceRecordFile> {
-    services
-        .iter()
-        .flat_map(|service| {
-            [
-                service.process_record_file(),
-                LastingServiceRecordFile::of_socket(
-                    &service.dependencies().data_folder,
-                    &service.home().codex_home,
-                    service.socket_path(),
-                )
-                .ok(),
-            ]
+impl CodexService {
+    /// Relinquishes shutdown responsibility when the process exits. Keep its
+    /// identity for recovery until a later launch actually replaces it.
+    pub(super) fn release_record_stop(&self) {
+        if let Some(record) = lock(&self.owned_record).as_ref() {
+            record.has_stop_owner.store(false, Ordering::Release);
+        }
+    }
+
+    /// A crash can release the stop after the daemon already skipped this record.
+    /// Once the supervisor has shut down, settle that exact process's survivors.
+    /// Fails on a lock, read or cleanup error.
+    pub(super) async fn retire_released_record(&self) -> Result<(), CodexError> {
+        let record = lock(&self.owned_record).clone();
+        if let Some(record) = record.filter(|owned| !owned.has_stop_owner.load(Ordering::Acquire)) {
+            let locked = lock_record(record.file.clone())
+                .await
+                .map_err(|failure| failure.error)?;
+            retire_drained_service(&locked, &record.process)
+                .await
+                .map_err(|failure| failure.error)?;
+        }
+        Ok(())
+    }
+
+    /// A daemon stop leaves only the exact process this supervisor owns. A
+    /// reserved socket or a different launch at an old name confers no claim.
+    pub(super) fn owns_record(
+        &self,
+        file: &LastingServiceRecordFile,
+        process: &ProcessRecord,
+    ) -> bool {
+        lock(&self.owned_record).as_ref().is_some_and(|record| {
+            record.has_stop_owner.load(Ordering::Acquire)
+                && &record.file == file
+                && &record.process == process
         })
-        .flatten()
-        .collect()
+    }
 }
 
 /// Retires the record of the process `service`'s last start brought up,

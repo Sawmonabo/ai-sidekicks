@@ -12,7 +12,6 @@ use tokio::time::{Instant, timeout_at};
 use super::{
     KILL_REAP_SHARE, Parked, RunnerInput, SERVICE_STOP_GRACE, ServiceRunner, stop_grace_by,
 };
-use crate::service::home::CodexServiceKind;
 use crate::service::socket_link::clear_ended_socket_link;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::drain::drain_lasting_service;
@@ -95,9 +94,14 @@ impl RunnerInput {
     async fn stop_and_wait(mut self, service: &CodexService) -> Result<(), CodexError> {
         let (send, accepted) = oneshot::channel();
         self.stop_receipt = Some(send);
+        let permanent = matches!(self.event, SupervisorEvent::Shutdown { .. });
         service.send_input(self);
         let tickets = accepted.await.map_err(stop_error)?;
-        wait_for_tickets(tickets).await
+        let result = wait_for_tickets(tickets).await;
+        if permanent {
+            service.retire_released_record().await?;
+        }
+        result
     }
 }
 
@@ -186,13 +190,9 @@ impl ServiceRunner {
                 Some(Parked::Started(started, held)) => {
                     let limit = *deadline.borrow();
                     close_connection(&started.connection, limit).await;
-                    // A canceled join has no right to stop a previous daemon's terminal.
-                    let process = started.process.filter(|process| {
-                        started.kind != CodexServiceKind::Terminal || process.exited().is_some()
-                    });
                     let stop = Stop {
                         ticket,
-                        process,
+                        process: started.process,
                         physical_socket: Some(started.physical_socket),
                         earlier: started.earlier_record_file.map(|prior| *prior),
                         end,
@@ -280,6 +280,11 @@ impl Stop {
         service: &CodexService,
         deadline: StopDeadline,
     ) -> Result<(), CodexError> {
+        if let Some(prior) = self.earlier.as_ref().filter(|prior| prior.is_joining()) {
+            // A failed join leaves the service available for rejoin or daemon stop.
+            prior.restore(service);
+            return Ok(());
+        }
         match (self.process, self.end) {
             (None, _) => PendingStop::retry(&mut held, service, deadline).await?,
             (
@@ -443,7 +448,7 @@ pub(super) async fn clear_home_socket_link(
     deadline: Option<tokio::time::Instant>,
 ) {
     // Joined services own their own links. The distribution checks its own link under its lock.
-    if service.dependencies.guest.is_some() || service.process_record_file().is_none() {
+    if service.dependencies.guest.is_some() || !service.has_owned_record() {
         return;
     }
     let Some(physical_socket) = physical_socket else {

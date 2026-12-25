@@ -186,7 +186,7 @@ pub(super) async fn start_terminal_service(
         KeptRecordsOutcome::Join {
             lasting,
             telemetry,
-            record_file,
+            joining,
             physical_socket,
         } => {
             return join_former_service(
@@ -197,7 +197,7 @@ pub(super) async fn start_terminal_service(
                 executable,
                 *lasting,
                 telemetry,
-                record_file,
+                joining,
                 physical_socket,
             )
             .await;
@@ -326,10 +326,6 @@ pub(super) async fn launch_terminal_service(
         Ok((hooks, process_launch, log_file))
     };
     let (hooks, process_launch, log_file) = while_starting(cancel, deadline, prepare).await?;
-    // A start stood down before its launch launches nothing.
-    if cancel.is_cancelled() {
-        return Err(start_stood_down());
-    }
     let LaunchedLastingService {
         process,
         connection,

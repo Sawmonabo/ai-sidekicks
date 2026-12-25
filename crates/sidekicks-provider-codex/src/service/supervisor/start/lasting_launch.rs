@@ -78,6 +78,7 @@ pub(super) async fn launch_lasting_service(
         process_launch,
         telemetry,
         log_file,
+        cancel,
     )
     .await
     .map_err(|error| start_failed("The Codex service could not be started.", error))?;
@@ -165,13 +166,14 @@ pub(in crate::service::supervisor) async fn connect(
     service: &Arc<CodexService>,
     socket: &Path,
     dial: u64,
-    wait: CodexSocketWait,
+    wait: CodexSocketWait<'_>,
     exit: Option<CodexServiceExit>,
     cancel: &CancellationToken,
 ) -> Result<(Arc<CodexAppServerConnection>, Box<RawValue>), CodexError> {
     let dependencies = service.dependencies();
     let startup_timeout = dependencies.startup_timeout;
     let opening = async {
+        let deadline = tokio::time::Instant::now() + startup_timeout;
         let (sender, receiver) = dial_service(socket, wait, dependencies, cancel).await?;
         service.start_connection(sender.serving_process().cloned());
         open_codex_connection(
@@ -179,7 +181,7 @@ pub(in crate::service::supervisor) async fn connect(
             receiver,
             service.connection_handlers(dial),
             CODEX_CLIENT_NAME,
-            startup_timeout,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
         )
         .await
     };
@@ -199,15 +201,9 @@ pub(in crate::service::supervisor) async fn connect(
                 Err(error) => Box::new(std::io::Error::new(error.kind(), error.to_string())),
             }),
         }),
-        opened = tokio::time::timeout(startup_timeout, opening) => match opened {
-            Ok(opened) => opened.map(|(connection, reply)| (Arc::new(connection), reply)),
-            Err(_elapsed) => Err(CodexError::Transport {
-                detail: format!(
-                    "The Codex service did not answer within {startup_timeout:?} of its start."
-                ),
-                cause: None,
-            }),
-        },
+        // The handshake owns its remaining deadline. Preserve whether a request
+        // was sent and went unanswered, distinct from never reaching a listener.
+        opened = opening => opened.map(|(connection, reply)| (Arc::new(connection), reply)),
     }
 }
 

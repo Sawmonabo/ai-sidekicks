@@ -564,6 +564,7 @@ impl ServiceRunner {
         // The connection's end unloads every conversation on it.
         service.lock_routing().settle_closed(None);
         if is_process_gone {
+            service.release_record_stop();
             self.process = None;
         }
         if let Some(connection) = connection {

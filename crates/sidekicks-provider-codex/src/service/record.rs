@@ -174,13 +174,24 @@ impl LastingServiceRecordFile {
         codex_home: &Path,
         socket: &Path,
     ) -> io::Result<Self> {
+        Self::on_resolved_home(data_folder, &real_path(codex_home)?, socket)
+    }
+
+    /// The record for a socket on an already resolved home. Its surviving
+    /// records remain addressable after removal. Fails on an unnamed socket.
+    pub(crate) fn on_resolved_home(
+        data_folder: &Path,
+        resolved: &Path,
+        socket: &Path,
+    ) -> io::Result<Self> {
         let socket_name = socket.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a Codex service's socket path names no file",
             )
         })?;
-        let record = home_record_folder(data_folder, codex_home)?.join(format!(
+        let folder = service_record_folder(data_folder).join(provider_home_key(resolved));
+        let record = folder.join(format!(
             "{}{RECORD_FILE_SUFFIX}",
             socket_name.to_string_lossy()
         ));
@@ -406,12 +417,6 @@ impl std::fmt::Debug for KeptLaunchTelemetry {
             .field("export_port", &self.export_port)
             .finish()
     }
-}
-
-/// The folder of the records of the services on `codex_home`, named for the folder resolved.
-fn home_record_folder(data_folder: &Path, codex_home: &Path) -> io::Result<PathBuf> {
-    let key = provider_home_key(&real_path(codex_home)?);
-    Ok(service_record_folder(data_folder).join(key))
 }
 
 // Every record file kept under `data_folder`, of every Codex folder, a folder's records listed

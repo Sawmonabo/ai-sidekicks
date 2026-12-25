@@ -37,6 +37,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_util::sync::CancellationToken;
 
 use crate::service::record::{KeptLaunchTelemetry, LockedServiceRecord};
 use crate::service::telemetry_switches::CodexLaunchTelemetry;
@@ -404,9 +405,7 @@ impl LastingCodexService {
             let Some(listener) = peer.record()? else {
                 return Ok::<_, io::Error>(false);
             };
-            Ok(listener.id() == expected.id()
-                && listener.start() == expected.start()
-                && original.record()?.as_ref() == Some(&expected))
+            Ok(listener.same_process(&expected) && original.record()?.as_ref() == Some(&expected))
         })
         .await
         .map_err(io::Error::other)
@@ -474,8 +473,13 @@ pub(crate) async fn start_lasting_codex_service(
     mut launch: CodexProcessLaunch,
     telemetry: Option<CodexLaunchTelemetry>,
     log_file: &Path,
+    cancel: &CancellationToken,
 ) -> io::Result<LastingCodexService> {
-    let error_output = open_provider_service_log(log_file).await?;
+    let error_output = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+        opened = open_provider_service_log(log_file) => opened?,
+    };
     launch.environment.push((
         CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_NAME.to_owned(),
         CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_VALUE.to_owned(),
@@ -491,8 +495,16 @@ pub(crate) async fn start_lasting_codex_service(
         working_folder: launch.working_folder,
         error_output,
     };
+    // After dispatch the caller must take ownership even if cancellation wins
+    // during the OS spawn. A queued job can still stand down without launching.
+    let cancel = cancel.clone();
     let started = spawner
-        .run(move || spawn_lasting_child(command))
+        .run(move || {
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            spawn_lasting_child(command)
+        })
         .await
         .and_then(|spawned| spawned);
     let LastingChild {

@@ -210,6 +210,7 @@ impl CodexServiceRegistry {
         home: CodexConversationHome,
         guest: Arc<GuestHome>,
     ) -> Result<Arc<CodexService>, DriverError> {
+        let lookup = self.lock().begin_lookup(account)?;
         let (linux_home, kind) = match home {
             CodexConversationHome::Account => (
                 guest
@@ -226,8 +227,12 @@ impl CodexServiceRegistry {
             ),
         };
         let codex_home = guest.host_path(&linux_home);
-        if let Some(existing) = self.lock().by_home.get(&codex_home) {
-            return Ok(Arc::clone(existing));
+        {
+            let services = self.lock();
+            services.check_lookup(Some(&lookup), &codex_home)?;
+            if let Some(existing) = services.by_home.get(&codex_home) {
+                return Ok(Arc::clone(existing));
+            }
         }
         if matches!(kind, CodexHomeKind::Switching) {
             tokio::fs::create_dir_all(&codex_home)
@@ -237,6 +242,7 @@ impl CodexServiceRegistry {
         let socket = PathBuf::from(PathRules::NATIVE.posix_form(&home_socket_path(&linux_home)));
         let dependencies = self.distribution_dependencies(guest, linux_home, None);
         let mut services = self.lock();
+        services.check_lookup(Some(&lookup), &codex_home)?;
         Ok(Arc::clone(
             services
                 .by_home

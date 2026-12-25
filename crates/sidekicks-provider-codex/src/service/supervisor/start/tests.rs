@@ -95,10 +95,15 @@ async fn a_former_service_its_record_no_longer_pins_leaves_no_tree_running() {
         working_folder: folder.path().to_owned(),
     };
     let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
-    let service =
-        start_lasting_codex_service(&spawner, launch, None, &folder.path().join("codex.log"))
-            .await
-            .expect("the root starts");
+    let service = start_lasting_codex_service(
+        &spawner,
+        launch,
+        None,
+        &folder.path().join("codex.log"),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("the root starts");
     let mut survivor = tokio::time::timeout(SURVIVOR_WAIT, listener.accept())
         .await
         .expect("the survivor starts in time")

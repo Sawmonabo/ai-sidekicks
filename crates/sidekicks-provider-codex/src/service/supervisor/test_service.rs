@@ -783,6 +783,7 @@ async fn keep_service_in_record(
         },
         None,
         &folder.join("kept.log"),
+        &tokio_util::sync::CancellationToken::new(),
     )
     .await
     .expect("the kept service starts");

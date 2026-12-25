@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_util::sync::CancellationToken;
 
+use crate::service::process::LastingCodexService;
 use crate::service::supervisor::CodexServiceDependencies;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 
@@ -39,14 +40,21 @@ const CODEX_SOCKET_ADDRESS: &str = "ws://localhost/";
 const CODEX_MAX_UNFRAGMENTED_MESSAGE_BYTES_HEADER: &str =
     "x-codex-websocket-max-unfragmented-message-bytes";
 
-/// Whether a dial waits for the service to listen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexSocketWait {
+/// Whether to wait for a listener or require a previously pinned process.
+#[derive(Clone, Copy)]
+pub(crate) enum CodexSocketWait<'a> {
     /// A service the daemon just started: the dial waits until it listens.
     UntilListening,
     /// The person's own service: the dial takes the socket as it is.
     Never,
+    /// A retained service must still answer through its own listener.
+    Rejoin(&'a LastingCodexService),
 }
+
+/// A connected listener that did not answer the WebSocket upgrade in time.
+#[derive(Debug, thiserror::Error)]
+#[error("the Codex service did not answer the WebSocket upgrade")]
+pub(crate) struct UpgradeTimeout(#[source] tokio::time::error::Elapsed);
 
 /// What one read of a service's socket gives.
 #[derive(Debug)]
@@ -133,17 +141,19 @@ impl CodexServiceSocketReceiver {
 /// drop. A guest holds its own listener process. Fails on cancellation, timeout or dial error.
 pub(crate) async fn dial_service(
     socket: &Path,
-    wait: CodexSocketWait,
+    wait: CodexSocketWait<'_>,
     dependencies: &CodexServiceDependencies,
     cancel: &CancellationToken,
 ) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
-    let dial = async {
+    let connect = async {
         let Some(guest) = &dependencies.guest else {
             let connection = match wait {
                 CodexSocketWait::UntilListening => {
                     PinnedUnixDomainStream::connect_when_listening(socket).await
                 }
-                CodexSocketWait::Never => PinnedUnixDomainStream::connect(socket).await,
+                CodexSocketWait::Never | CodexSocketWait::Rejoin(_) => {
+                    PinnedUnixDomainStream::connect(socket).await
+                }
             }
             .map_err(|error| {
                 let what = if found_no_listener(&error) {
@@ -163,8 +173,32 @@ pub(crate) async fn dial_service(
                         error,
                     )
                 })?;
-            return upgrade(Box::new(stream), Some(Arc::new(hold))).await;
+            if let CodexSocketWait::Rejoin(service) = wait {
+                let same = hold
+                    .serving_process()
+                    .is_some_and(|peer| service.record().same_process(peer));
+                if !same
+                    || service.has_ended().await.map_err(|error| {
+                        transport_failure("the retained Codex service could not be checked", error)
+                    })?
+                {
+                    return Err(CodexError::Transport {
+                        detail: "The retained Codex service changed its listener.".to_owned(),
+                        cause: None,
+                    });
+                }
+            }
+            return Ok((
+                Box::new(stream) as Box<dyn ServiceStream>,
+                Some(Arc::new(hold)),
+            ));
         };
+        if matches!(wait, CodexSocketWait::Rejoin(_)) {
+            return Err(CodexError::Transport {
+                detail: "A retained Codex service cannot move to a distribution.".to_owned(),
+                cause: None,
+            });
+        }
         let stream = sidekicks_provider::wsl::connect(
             &dependencies.spawner,
             &guest.place,
@@ -174,15 +208,28 @@ pub(crate) async fn dial_service(
         )
         .await
         .map_err(|error| transport_failure("the Codex service could not be reached", error))?;
-        upgrade(Box::new(stream), None).await
+        Ok((Box::new(stream) as Box<dyn ServiceStream>, None))
+    };
+    let dial = async {
+        let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
+        let (stream, hold) =
+            tokio::time::timeout_at(deadline, connect)
+                .await
+                .map_err(|error| {
+                    transport_failure("the Codex service could not be reached", error)
+                })??;
+        tokio::time::timeout_at(deadline, upgrade(stream, hold))
+            .await
+            .map_err(|error| {
+                transport_failure("the Codex service did not answer", UpgradeTimeout(error))
+            })?
     };
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(CodexError::Transport {
             detail: "the dial to the Codex service was canceled".to_owned(), cause: None,
         }),
-        result = tokio::time::timeout(dependencies.startup_timeout, dial) =>
-            result.map_err(|error| transport_failure("the Codex service did not answer", error))?,
+        result = dial => result,
     }
 }
 
