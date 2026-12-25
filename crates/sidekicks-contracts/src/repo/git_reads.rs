@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::git::local::DiffFileUnreadableReason;
 use crate::git::shared::GitRefName;
-use crate::repo::mount::RepoMountId;
+use crate::release_manifest::Sha256Hex;
+use crate::repo::mount::{RepoMountId, WorkspaceId};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
@@ -129,6 +130,17 @@ pub struct ProjectBranchListResponse {
     pub counts_as_of: Option<WireInstant>,
 }
 
+/// The checkout in which the daemon resolved a file. A later read still derives the folder
+/// from the session. This constraint can only refuse a read after the checkout changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewCheckout {
+    /// The workspace whose Review pane can show this file.
+    pub workspace_id: WorkspaceId,
+    /// The session, mount, workspace revision and disk identities, without exposing paths.
+    pub version: Sha256Hex,
+}
+
 /// Which side of a comparison a gap read is on: a `committed` side is read from git's object
 /// store; a `workingTree` side from disk, and only while the file there still has the blob id the
 /// diff was read at.
@@ -162,6 +174,14 @@ macro_rules! file_read_request {
         pub struct $name {
             /// The session whose working folder is read.
             pub session_id: SessionId,
+            /// When navigating from a checked path, require its original checkout.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "ReviewCheckout")]
+            pub checkout: Option<ReviewCheckout>,
             /// The file, inside the working folder.
             pub path: FilesystemPath,
             $($own)*
@@ -320,6 +340,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<BranchHolder>(),
         Definition::read::<ProjectBranchListEntry>(),
         Definition::read::<ProjectBranchListResponse>(),
+        Definition::read::<ReviewCheckout>(),
         Definition::read::<ProjectFileSide>(),
         Definition::read::<ProjectFileLineRange>(),
         Definition::read::<ProjectFileReadRequest>(),

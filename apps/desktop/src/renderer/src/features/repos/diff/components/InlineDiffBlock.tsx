@@ -3,7 +3,7 @@
 // and faded there, with a footer counting the lines drawn, lifting the cut, and copying the
 // file's whole patch. A file inside the cut is drawn whole and its footer has nothing to lift. A
 // file with no lines to draw keeps its header and writes what changed where its lines would be,
-// with a footer only where it has a patch to copy; a patch this version cannot read is drawn under
+// with a footer when it can copy a patch or open Review. A patch it cannot read is drawn under
 // that line as the provider sent it, cut and opened as rows are, with no count of lines.
 //
 // The rows are drawn in steps of a fixed count, each step one box, laid out and painted on its own,
@@ -19,7 +19,6 @@
 
 // The rows' own sheet, shared with Review's renderer so a change reads the same in both, then the
 // block's and the flow's look.
-import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import "./DiffRenderer.css";
 import "./InlineDiffBlock.css";
 
@@ -27,6 +26,8 @@ import { memo, useContext, useState, useSyncExternalStore } from "react";
 
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
+import { useWorkspaceOpen } from "#renderer/components/Markdown/hooks/useWorkspaceOpen.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { MeasuringFrames } from "#renderer/components/MeasuringFrames/MeasuringFrames.js";
 import {
   TranscriptBodyViewportContext,
@@ -55,6 +56,7 @@ import { DIFF_FLOW_STEP_ROWS, DIFF_ROW_HEIGHT_REM } from "../measures.js";
 import { diffFileCopiedPatch, type DiffFile } from "../model.js";
 import { diffFlowCutRowCount, type DiffFlowRows } from "../rows/flow.js";
 import { DiffRowView } from "./DiffRowView.js";
+import { OpenInReview } from "./OpenInReview.js";
 
 /** What one file's block is drawn from: the file, its rows in the flow, and the flow's measures. */
 export interface InlineDiffBlockProps {
@@ -89,8 +91,10 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
   const cutElement = rawPatch === undefined ? rowsElement : rawElement;
   const copiedPatch = diffFileCopiedPatch(props.file);
   const workspace = useContext(WorkspaceFiles);
-  const openInReview = workspace
-    ? () => void workspace.open({ path: props.file.path }, true)
+  const open = workspace?.openChanges && workspace.open;
+  const { run, refusal } = useWorkspaceOpen(workspace ?? WorkspaceFiles, props.file.path);
+  const openInReview = open
+    ? () => run((signal) => open({ path: props.file.path }, signal))
     : undefined;
   const viewport = useContext(TranscriptBodyViewportContext);
   const isWindowed = isOpen && viewport !== undefined;
@@ -108,7 +112,8 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
     cutRowCount + 2 * Math.ceil(flowHeightPx / rowHeightPx),
   );
   const drawnRowCount = mountedRowCount ?? Math.min(rowCount, cutRowCount);
-  const cutHeightPx = isOpen ? undefined : cutRowCount * rowHeightPx;
+  const hasBody = rawPatch !== undefined || flowRows.lineCount > 0;
+  const cutHeightPx = isOpen || !hasBody ? undefined : cutRowCount * rowHeightPx;
   const { isCut, drawnLineCount } = useRowsCut(
     cutElement,
     cutHeightPx,
@@ -229,17 +234,19 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
             <PatchCopy patch={copiedPatch} hasSeparator={flowRows.lineCount > 0 || isCut} />
           )}
           {openInReview ? (
-            <>
-              <span aria-hidden="true">·</span>
-              <HoverLabel text={props.file.path} textRole="description">
-                <button type="button" className="meridian-link-button" onClick={openInReview}>
-                  Open in Review <span aria-hidden="true">→</span>
-                </button>
-              </HoverLabel>
-            </>
+            <OpenInReview
+              onOpen={openInReview}
+              path={props.file.path}
+              hasSeparator={flowRows.lineCount > 0 || isCut || copiedPatch !== undefined}
+            />
           ) : null}
         </div>
       ) : null}
+      {refusal && (
+        <span data-copy-excluded="">
+          <InlineRefusal {...refusal} />
+        </span>
+      )}
     </div>
   );
 }

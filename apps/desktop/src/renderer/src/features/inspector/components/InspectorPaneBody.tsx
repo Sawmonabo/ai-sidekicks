@@ -150,9 +150,7 @@ function SessionDetails({
         registry={accounts}
       />
       <ContextSection session={session} providerName={providerName} />
-      {!isChat ? (
-        <ChangesSection session={session} checkout={current} frameStore={frameStore} />
-      ) : null}
+      {!isChat ? <ChangesSection session={session} frameStore={frameStore} /> : null}
       <ArtifactsSection session={session} isChat={isChat} frameStore={frameStore} />
       {checkout ? (
         <WorkflowSession

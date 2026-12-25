@@ -38,26 +38,28 @@ export interface DiffFlowRows {
    * other file.
    */
   readonly rawLineCount: number;
-  /** Whether the block has a footer: a count of its lines, or a patch to copy. */
+  /** Whether the block has a count of its lines, a patch to copy or a link to Review. */
   readonly hasFooter: boolean;
 }
 
-/** What a block takes beyond its rows, in CSS pixels: its footer, and the space under it. */
+/** Measured folded heights by file position and the gap between blocks, in CSS pixels. */
 export interface DiffBlockOverhead {
-  readonly footerPx: number;
+  readonly collapsedPx: readonly number[];
   readonly gapPx: number;
 }
 
 /**
  * The flow's rows of each file of one diff, each built the first time its block is reckoned or
- * drawn, so the files folded past two screens build none.
+ * drawn. Files beyond the prefix that could fit in two screens build no rows.
  */
 export class DiffFlowRowsByFile {
   readonly #diff: DiffModel;
+  readonly #canReview: boolean;
   readonly #rowsByFile: (DiffFlowRows | undefined)[] = [];
 
-  public constructor(diff: DiffModel) {
+  public constructor(diff: DiffModel, canReview = false) {
     this.#diff = diff;
+    this.#canReview = canReview;
   }
 
   /** How many files the diff holds. */
@@ -75,7 +77,7 @@ export class DiffFlowRowsByFile {
     if (file === undefined) {
       throw new Error(`No file ${String(fileIndex)} in the diff.`);
     }
-    const rows = diffFlowRowsOf(this.#diff, file, fileIndex);
+    const rows = diffFlowRowsOf(this.#diff, file, fileIndex, this.#canReview);
     this.#rowsByFile[fileIndex] = rows;
     return rows;
   }
@@ -99,7 +101,7 @@ export function diffFlowCutRowCount(flowHeightPx: number, rowHeightPx: number): 
  * How many of a call's files draw a block: as many as two screens of the flow hold, each block
  * reckoned at its rows of `rowHeightPx` up to the cut, a row for its notes where it has no lines,
  * the lines of a patch shown as sent up to the cut, its footer where it has one and the space
- * under it, and always the first. A count of files, so it never changes how any one block is
+ * between blocks, and always the first. A count of files, so it never changes how any one block is
  * drawn; it builds the rows of the files it reckons only.
  */
 export function diffFlowDrawnFileCount(
@@ -119,7 +121,8 @@ export function diffFlowDrawnFileCount(
       (flowRows.bodyNotes.length > 0 ? 1 : 0) +
       Math.min(flowRows.rawLineCount, cutRowCount);
     const blockPx =
-      blockRowCount * rowHeightPx + (flowRows.hasFooter ? overhead.footerPx : 0) + overhead.gapPx;
+      (overhead.collapsedPx[fileIndex] || blockRowCount * rowHeightPx) +
+      (drawnFileCount > 0 ? overhead.gapPx : 0);
     if (drawnFileCount > 0 && usedPx + blockPx > heldPx) {
       break;
     }
@@ -134,7 +137,12 @@ export function diffFlowDrawnFileCount(
  * stands for the lines skipped above it. A single file with lines takes its name from the tool
  * row. In a change to several files each block names its own file.
  */
-function diffFlowRowsOf(diff: DiffModel, file: DiffFile, fileIndex: number): DiffFlowRows {
+function diffFlowRowsOf(
+  diff: DiffModel,
+  file: DiffFile,
+  fileIndex: number,
+  canReview: boolean,
+): DiffFlowRows {
   const index = new DiffRowIndex({ baseRef: diff.baseRef, headRef: diff.headRef, files: [file] });
   const noLines = file.hunks.length === 0;
   const rows: DiffRow[] = [];
@@ -182,7 +190,7 @@ function diffFlowRowsOf(diff: DiffModel, file: DiffFile, fileIndex: number): Dif
       file.patchUnavailable?.reason === "unreadable"
         ? textLineCount(file.patchUnavailable.rawPatch)
         : 0,
-    hasFooter: lineCount > 0 || diffFileCopiedPatch(file) !== undefined,
+    hasFooter: canReview || lineCount > 0 || diffFileCopiedPatch(file) !== undefined,
   };
 }
 

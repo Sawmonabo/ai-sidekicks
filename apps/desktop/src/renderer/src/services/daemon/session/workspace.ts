@@ -29,8 +29,9 @@ export type InspectedCheckout = PaneAddressOf<"inspector">["entity"];
 export async function readSessionWorkspace(
   bridge: PlatformBridge,
   sessionId: string,
+  options: DaemonCallOptions = {},
 ): Promise<DaemonReply<InspectedCheckout | undefined>> {
-  const reply = await readWorkspaceEntries(bridge, sessionId);
+  const reply = await readWorkspaceEntries(bridge, sessionId, options);
   if (reply.status === "refused") {
     return reply;
   }

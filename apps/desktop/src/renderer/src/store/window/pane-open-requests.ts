@@ -10,6 +10,7 @@ import type { PlanState } from "@ai-sidekicks/contracts/plan";
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 import { Emitter } from "#renderer/lib/emitter.js";
+import { ReadScope } from "#renderer/lib/reads/scope.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 
 /** A press on a stored file, picture or plan in this window. */
@@ -36,27 +37,78 @@ export interface PaneOpenRequest {
   readonly returnToEnd?: boolean;
 }
 
+/** An open that still needs the workspace, file or changes before it can take the pane. */
+export interface PendingFileOpen {
+  readonly signal: AbortSignal;
+  readonly finish: () => void;
+}
+
 /** Requests follow a session across all windows while its view mounts. */
 export class PaneOpenRequests {
   readonly #artifactRequests = new Emitter<ArtifactRequest>("artifact reader request");
-  #waitingForReader: ArtifactRequest | undefined;
+  readonly #waitingForReader = new Map<string, ArtifactRequest>();
 
   readonly #arrivals = new Emitter<PaneOpenRequest>("pane open request");
 
   readonly #held = new Map<string, PaneOpenRequest>();
 
   readonly #limit = new Map<string, PaneOpenRequest>();
+  readonly #fileReads = new Map<string, ReadScope>();
+
+  /** Across the header, transcript and inspector only the last file press may take Review. */
+  public beginFileOpen(sessionId: string): PendingFileOpen {
+    this.cancelFileOpen(sessionId);
+    const scope = new ReadScope();
+    this.#fileReads.set(sessionId, scope);
+    return {
+      signal: scope.openRound().signal,
+      finish: () => {
+        if (this.#fileReads.get(sessionId) === scope) this.cancelFileOpen(sessionId);
+      },
+    };
+  }
+
+  /** Only the pressing view's signal ends its own read, even if another view has taken over. */
+  public async readFileOpen<TResult>(
+    sessionId: string,
+    owner: AbortSignal | undefined,
+    read: (signal: AbortSignal) => Promise<TResult>,
+  ): Promise<TResult | undefined> {
+    if (owner?.aborted) return;
+    const pending = this.beginFileOpen(sessionId);
+    owner?.addEventListener("abort", pending.finish, { once: true });
+    try {
+      const result = await read(pending.signal);
+      return pending.signal.aborted ? undefined : result;
+    } finally {
+      owner?.removeEventListener("abort", pending.finish);
+      pending.finish();
+    }
+  }
+
+  /** A synchronous open or explicit close wins over an earlier read. */
+  public cancelFileOpen(sessionId: string): void {
+    const pending = this.#fileReads.get(sessionId);
+    this.#fileReads.delete(sessionId);
+    pending?.abandon();
+  }
+
   /** Retain the latest press until a newly raised session has mounted its reader. */
   public openArtifact(request: ArtifactRequest): void {
-    this.#waitingForReader = request;
+    this.cancelFileOpen(request.sessionId);
+    const held = this.#held.get(request.sessionId);
+    if (held?.address.kind === "diff" || held?.address.kind === "file") {
+      this.#held.delete(request.sessionId);
+    }
+    this.#waitingForReader.set(request.sessionId, request);
     this.#artifactRequests.emit(request);
   }
   /** Only the owning conversation may take a document pressed in its detached inspector. */
   public onArtifact(sessionId: string, open: (request: ArtifactRequest) => void): Unsubscribe {
     const take = (): void => {
-      const request = this.#waitingForReader;
-      if (request?.sessionId !== sessionId) return;
-      this.#waitingForReader = undefined;
+      const request = this.#waitingForReader.get(sessionId);
+      if (!request) return;
+      this.#waitingForReader.delete(sessionId);
       open(request);
     };
     const unsubscribe = this.#artifactRequests.subscribe(take);
@@ -66,6 +118,10 @@ export class PaneOpenRequests {
 
   /** Hold a request, replacing any request still held, and tell the layouts it arrived. */
   public request(request: PaneOpenRequest): void {
+    if (request.address.kind === "diff" || request.address.kind === "file") {
+      this.cancelFileOpen(request.sessionId);
+      this.#waitingForReader.delete(request.sessionId);
+    }
     this.#held.set(request.sessionId, request);
     if (request.focusLimit === undefined) this.#limit.delete(request.sessionId);
     else this.#limit.set(request.sessionId, request);

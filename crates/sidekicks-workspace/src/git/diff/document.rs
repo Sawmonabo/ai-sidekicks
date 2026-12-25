@@ -4,18 +4,22 @@
 use std::io::{self, BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{
     ProjectFileLineRange, ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide,
+    ReviewCheckout,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::path::{
     TranscriptFile, TranscriptPath, TranscriptPathResolveRequest, TranscriptPathResolveResponse,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_platforms::real_path;
 use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_platforms::{PathRules, entry_identity, real_path};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -24,62 +28,139 @@ use super::DiffError;
 use super::editor::open_checkout_file;
 use crate::git::is_checkout_path;
 use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
+use crate::working_folder::WorkingFolderRepository;
 use crate::wsl::{Request, Work, distribution_place};
 
-/// Resolves candidate links on the session's own disk. Disk and distribution failures propagate.
+/// Resolves candidate links on the session's own disk, or rechecks just the checkout for a
+/// subsequent read. A checkout that disappeared or changed during the check returns `None` so
+/// the caller cannot retry against a replacement. Other disk and distribution failures propagate.
 pub async fn resolve_paths(
     git: &GitRunner,
+    session_id: SessionId,
     place: Option<&Place>,
-    root: &Path,
+    repository: &WorkingFolderRepository,
     folder: PathBuf,
-    request: TranscriptPathResolveRequest,
-) -> io::Result<TranscriptPathResolveResponse> {
-    if let Some(distribution) = distribution_place(place) {
+    request: Option<TranscriptPathResolveRequest>,
+) -> io::Result<Option<TranscriptPathResolveResponse>> {
+    let root = repository.checkout();
+    let checked = if let Some(distribution) = distribution_place(place) {
         let work = Request(Work::ReplyPaths(root.to_owned(), folder, request));
-        return wsl::request(git.spawner(), distribution, &work).await;
-    }
-    local_paths(root, folder, request).await
+        wsl::request(git.spawner(), distribution, &work).await?
+    } else {
+        local_paths(root, folder, request).await?
+    };
+    let Some((disk, paths)) = checked else {
+        return Ok(None);
+    };
+    let version = digest_canonical_json(&serde_json::json!([
+        session_id,
+        place,
+        repository.workspace_id,
+        repository.workspace_updated_at,
+        repository.repo_mount_id,
+        repository.lineage_id,
+        repository.is_project,
+        repository.vcs_type,
+        disk,
+    ]))
+    .map_err(io::Error::other)?;
+    let checkout = ReviewCheckout {
+        workspace_id: repository.workspace_id,
+        version,
+    };
+    Ok(Some(TranscriptPathResolveResponse { checkout, paths }))
 }
 
 /// Check a batch on this disk. A disk failure leaves no partial set of links.
 pub(crate) async fn local_paths(
     root: &Path,
     folder: PathBuf,
-    request: TranscriptPathResolveRequest,
-) -> io::Result<TranscriptPathResolveResponse> {
+    request: Option<TranscriptPathResolveRequest>,
+) -> io::Result<Option<(Sha256Hex, Vec<TranscriptPath>)>> {
     read_within_ceiling(root, move |root| {
-        let valid = folder.starts_with(root) && real_path(root)? == root;
+        let disk = match checkout_identity(root, &folder) {
+            Ok(disk) => disk,
+            Err(error) if unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(request) = request else {
+            return Ok(Some((disk, Vec::new())));
+        };
         let paths = request
             .paths
             .into_vec()
             .into_iter()
             .map(|path| {
-                let file = if valid {
-                    resolve_one(
-                        root,
-                        &folder,
-                        path.as_str(),
-                        request.literal.is_some(),
-                        request.offer.is_some(),
-                    )?
-                } else {
-                    None
+                let target = TranscriptPath {
+                    path,
+                    file: None,
+                    change_candidate: None,
                 };
-                Ok(TranscriptPath { path, file })
+                resolve_one(
+                    root,
+                    &folder,
+                    target,
+                    request.literal.is_some(),
+                    request.offer.is_some(),
+                )
             })
-            .collect::<io::Result<_>>()?;
-        Ok(TranscriptPathResolveResponse { paths })
+            .collect::<io::Result<_>>();
+        match checkout_identity(root, &folder) {
+            Ok(after) if after == disk => Ok(Some((disk, paths?))),
+            Ok(_) => Ok(None),
+            Err(error) if unavailable(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     })
     .await
+}
+
+// An id alone can survive a rename or be recycled. Include the resolved names, on the
+// filesystem that owns them, and never send those names or file ids to the desktop.
+fn checkout_identity(root: &Path, folder: &Path) -> io::Result<Sha256Hex> {
+    if !folder.starts_with(root) || real_path(root)? != root || real_path(folder)? != folder {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The working folder no longer matches its checkout",
+        ));
+    }
+    let key = |path: &Path| -> io::Result<_> {
+        let entry = entry_identity(path)?;
+        if !entry.is_folder {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The checkout folder is unavailable",
+            ));
+        }
+        let name: PathBuf = PathRules::NATIVE
+            .comparable_components(path)
+            .into_iter()
+            .collect();
+        let text = name.into_os_string().into_string().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "The folder name is not UTF-8")
+        })?;
+        let created = entry
+            .metadata
+            .created()
+            .and_then(|time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(io::Error::other)
+            })
+            .ok();
+        Ok((text, entry.identity.to_string(), created))
+    };
+    let directory = (folder != root).then(|| key(folder)).transpose()?;
+    digest_canonical_json(&serde_json::json!([key(root)?, directory])).map_err(io::Error::other)
 }
 
 fn resolve_one(
     root: &Path,
     folder: &Path,
-    candidate: &str,
+    mut target: TranscriptPath,
     literal: bool,
     offer: bool,
-) -> io::Result<Option<TranscriptFile>> {
+) -> io::Result<TranscriptPath> {
+    let candidate = target.path.as_str();
     let (text, line, column) = if literal {
         (candidate, None, None)
     } else {
@@ -94,12 +175,29 @@ fn resolve_one(
     };
     let joined = folder.join(text);
     let Ok(relative) = joined.strip_prefix(root) else {
-        return Ok(None);
+        return Ok(target);
     };
     if !is_checkout_path(relative) {
-        return Ok(None);
+        return Ok(target);
     }
-    let path = match real_path(&joined) {
+    target.file = checked_file(root, &joined, line, column, offer)?;
+    if literal && !offer {
+        // Keep only the supplied name in checkout coordinates. A missing file, a link
+        // outside the checkout and a denied read all give the same lexical answer.
+        target.change_candidate = checkout_name(relative)
+            .filter(|name| target.file.as_ref().is_none_or(|file| &file.path != name));
+    }
+    Ok(target)
+}
+
+fn checked_file(
+    root: &Path,
+    joined: &Path,
+    line: Option<SafeInt<1>>,
+    column: Option<SafeInt<1>>,
+    offer: bool,
+) -> io::Result<Option<TranscriptFile>> {
+    let path = match real_path(joined) {
         Ok(path) => path,
         Err(error) if unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
@@ -113,11 +211,7 @@ fn resolve_one(
     let relative = path
         .strip_prefix(root)
         .expect("the checked file is in the checkout");
-    let Some(path_text) = relative.to_str() else {
-        return Ok(None);
-    };
-    let relative = path_text.replace(std::path::MAIN_SEPARATOR, "/");
-    let Ok(relative) = FilesystemPath::new(relative) else {
+    let Some(relative) = checkout_name(relative) else {
         return Ok(None);
     };
     let open_path = if offer {
@@ -132,6 +226,14 @@ fn resolve_one(
         column,
         open_path,
     }))
+}
+
+fn checkout_name(relative: &Path) -> Option<FilesystemPath> {
+    // A lossy replacement could select another file. Normalize redundant separators and dots
+    // only after the path has passed the checkout's component checks.
+    relative.to_str()?;
+    let name: PathBuf = relative.components().collect();
+    FilesystemPath::new(PathRules::NATIVE.posix_form(&name)).ok()
 }
 
 fn unavailable(error: &io::Error) -> bool {

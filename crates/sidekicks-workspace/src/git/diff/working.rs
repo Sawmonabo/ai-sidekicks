@@ -5,7 +5,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::git::local::{DiffFileUnreadableReason, GitDiffSummaryResponse};
+use sidekicks_contracts::git::local::DiffFileUnreadableReason;
+use sidekicks_contracts::git::local::summary::GitDiffSummaryResponse;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;

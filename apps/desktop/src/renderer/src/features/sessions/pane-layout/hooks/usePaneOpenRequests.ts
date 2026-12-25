@@ -31,6 +31,22 @@ export function usePaneOpenRequests(
     restoredSessionIdRef.current = undefined;
   }, [layout, sessionId]);
 
+  useEffect(() => {
+    if (!sessionId) return;
+    let previous = layout.snapshot().panes;
+    return layout.subscribe(({ panes }) => {
+      if (previous === panes) return;
+      // Both the pane's close control and its keyboard shortcut remove it here.
+      const closed = previous.some(
+        (pane) =>
+          (pane.kind === "diff" || pane.kind === "file") &&
+          !panes.some((next) => next.paneId === pane.paneId),
+      );
+      previous = panes;
+      if (closed && restoredSessionIdRef.current === sessionId) requests.cancelFileOpen(sessionId);
+    });
+  }, [layout, requests, sessionId]);
+
   useEffect(
     () =>
       requests.onArrival((request) => {

@@ -47,8 +47,9 @@ export function ComparisonChanges({
   if (review && filePath && !state.value.files.some((file) => file.path === filePath)) {
     return (
       <ProjectFile
-        key={filePath}
+        key={review.fileVisit}
         session={review.session}
+        source={review.comparison}
         path={filePath}
         line={review.target?.line}
         comparison={state.value}

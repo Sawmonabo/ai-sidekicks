@@ -7,8 +7,11 @@
 
 import "./InlineDiffCard.css";
 
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 
+import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
+import { useWorkspaceOpen } from "#renderer/components/Markdown/hooks/useWorkspaceOpen.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -22,8 +25,9 @@ import { type DiffModel } from "../model.js";
 // Type-only: `patch-parse.ts` calls the diff library, and this card is registered eagerly, so
 // a value import would put the parser on the initial import graph.
 import type { ComparedStates } from "../patch-parse.js";
-import { DiffFlowRowsByFile, diffFlowDrawnFileCount } from "../rows/flow.js";
+import { DiffFlowRowsByFile } from "../rows/flow.js";
 import { InlineDiffBlock } from "./InlineDiffBlock.js";
+import { OpenInReview } from "./OpenInReview.js";
 
 /** What the diff card is drawn from: the row's registry props and, once read, the diff. */
 export interface InlineDiffCardProps {
@@ -82,20 +86,19 @@ function InlineDiffBlocks(props: {
   readonly cardElement: HTMLElement | null;
 }): React.JSX.Element {
   const { flowHeightPx } = props;
+  const workspace = useContext(WorkspaceFiles);
+  const openChanges = workspace?.openChanges;
+  const { run, refusal } = useWorkspaceOpen(workspace ?? WorkspaceFiles, undefined);
   const { model: diff, openFileIndexes, onOpenFile } = props.diff;
-  const rowsByFile = useMemo(() => new DiffFlowRowsByFile(diff), [diff]);
+  const canReview = openChanges !== undefined;
+  const rowsByFile = useMemo(() => new DiffFlowRowsByFile(diff, canReview), [diff, canReview]);
   const rowHeightPx = useDiffRowHeightPx();
-  // Until the first block's footer is laid out, a footer is reckoned as one row; it is read before
-  // the first paint, so the count a person sees is the measured one.
-  const blockOverhead = useDiffBlockOverhead(props.cardElement, diff.files.length > 0) ?? {
-    footerPx: rowHeightPx,
-    gapPx: 0,
-  };
-  const drawnFileCount = diffFlowDrawnFileCount(
+  const drawnFileCount = useDiffBlockOverhead(
+    props.cardElement,
     rowsByFile,
     flowHeightPx,
-    blockOverhead,
     rowHeightPx,
+    openFileIndexes,
   );
   const foldedFileCount = diff.files.length - drawnFileCount;
 
@@ -120,6 +123,8 @@ function InlineDiffBlocks(props: {
           <span>{`${formatCount(foldedFileCount)} more ${foldedFileCount === 1 ? "file" : "files"} changed`}</span>
           <span aria-hidden="true">·</span>
           <span>{`${formatCount(diff.files.length)} total`}</span>
+          {openChanges ? <OpenInReview onOpen={() => run(openChanges)} hasSeparator /> : null}
+          {refusal && <InlineRefusal {...refusal} />}
         </div>
       )}
     </>

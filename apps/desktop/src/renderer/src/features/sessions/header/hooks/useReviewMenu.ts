@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef } from "react";
 import type { ReviewMenu } from "../panes.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { requestWords } from "#renderer/lib/change-request.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useWorkingChanges } from "#renderer/services/daemon/session/hooks/useWorkingChanges.js";
@@ -32,6 +33,7 @@ export function useReviewMenu(
       ? entry.sessionId
       : undefined;
   const { state, read } = useWorkingChanges(bridge, store, sessionId, false);
+  const scope = useReadScope(store ?? frame, sessionId);
   const host = useChangeRequests(
     bridge,
     sessionId,
@@ -54,24 +56,27 @@ export function useReviewMenu(
   const open = useCallback(
     async (requestNumber?: number) => {
       if (!store || !sessionId) return;
-      const checkout = await readSessionWorkspace(bridge, sessionId);
-      if (current.current !== store) return;
-      if (checkout.status === "refused")
-        return store.composerRequests.postLateRefusal(checkout.refusal);
-      if (!checkout.value) {
-        read?.refresh("user-request");
-        return;
-      }
-      store.composerRequests.review(requestNumber === undefined ? "changes" : { requestNumber });
-      const { sessionsTrackList } = frame.getState();
-      if (sessionsTrackList !== undefined) frame.toggleSessionsTrackList(sessionsTrackList);
-      frame.paneOpenRequests.request({
-        sessionId,
-        address: { kind: "diff", entity: checkout.value },
-        restoreFocus: () => button.current?.focus({ preventScroll: true }),
+      const owner = scope.openRound();
+      await frame.paneOpenRequests.readFileOpen(sessionId, owner.signal, async (signal) => {
+        const checkout = await readSessionWorkspace(bridge, sessionId, { signal });
+        if (signal.aborted || current.current !== store) return;
+        if (checkout.status === "refused")
+          return store.composerRequests.postLateRefusal(checkout.refusal);
+        if (!checkout.value) {
+          read?.refresh("user-request");
+          return;
+        }
+        store.composerRequests.review(requestNumber === undefined ? "changes" : { requestNumber });
+        const { sessionsTrackList } = frame.getState();
+        if (sessionsTrackList !== undefined) frame.toggleSessionsTrackList(sessionsTrackList);
+        frame.paneOpenRequests.request({
+          sessionId,
+          address: { kind: "diff", entity: checkout.value },
+          restoreFocus: () => button.current?.focus({ preventScroll: true }),
+        });
       });
     },
-    [store, sessionId, bridge, current, frame, read],
+    [store, sessionId, bridge, current, frame, read, scope],
   );
   const toggle = useCallback(() => {
     if (canRetry) {

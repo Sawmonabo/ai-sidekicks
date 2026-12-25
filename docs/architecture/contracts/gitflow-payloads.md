@@ -11,7 +11,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // read answers before any run, and it carries everything the change-request form opens with — the
 // base, the head, whether the act pushes first (`neverLeftMachine`) and the hosting service's
 // request word — so no separate prepare call exists. It is re-read after every git act, on each
-// `git.settled`, and when the working tree changes. The same request also serves git.diff.summary,
+// `git.settled`, and when the working tree changes. The same request also serves
 // git.commitMessage.generate and git.label.list.
 interface GitSessionRequest {
   sessionId: SessionId;
@@ -35,12 +35,27 @@ interface GitBranchContextReadResponse {
   countsAsOf?: string;
 }
 
+// Transcript paths and the Inspector send this value back with reads of the selected change
+// or file, including reloads. The daemon resolves the session's own checkout before and after
+// the read. A different workspace, mount or checkout fails with git.readFailed.
+interface ReviewCheckout {
+  workspaceId: WorkspaceId;
+  version: string; // opaque digest of the session, workspace revision, mount and disk identity
+}
+
 // GitDiffSummary gives the session header the totals for the Changes tab, including untracked
 // files. A binary change or a rename can enable Review even with both line counts at zero.
+interface GitDiffSummaryRequest {
+  sessionId: SessionId;
+  includePaths: boolean; // true in the Inspector, false in the header
+}
 interface GitDiffSummaryResponse {
   additions: number;
   deletions: number;
   files: number;
+  // The Inspector receives both fields together and can select only a matching change.
+  checkout?: ReviewCheckout;
+  paths?: Array<{ path: string; additions: number; deletions: number }>;
 }
 
 // GitDiffRead returns a full comparison, one patch per file. Working changes compare against
@@ -52,7 +67,7 @@ type WorkflowRunSnapshotPoint =
   | { epoch: number; point: "pause"; pauseNumber: number } // an approval pause, counted from 1; epoch counted from 0
   | { epoch: number; point: "end" }; // each re-execution of the run opens the next epoch
 type GitDiffReadRequest =
-  | { sessionId: SessionId; scope: "changes" }
+  | { sessionId: SessionId; scope: "changes"; checkout?: ReviewCheckout }
   | { sessionId: SessionId; scope: "branch"; base?: string; commitId?: string } // commitId narrows to one commit
   | { sessionId: SessionId; scope: "changeRequest"; changeRequestNumber: number; commitId?: string }
   | {
@@ -103,6 +118,27 @@ interface GitDiffReadResponse {
     agent?: { agentId: string; name: string };
   }>;
 }
+
+// A checked working file can open outside a patch. Gap reads additionally name the blob
+// and side together. The daemon returns stale when the working side no longer matches.
+type ProjectFileReadRequest = {
+  sessionId: SessionId;
+  checkout?: ReviewCheckout;
+  path: string;
+  lines?: { from: number; count: number }; // one-based first line and positive count
+} & ({ blobId?: never; side?: never } | { blobId: string; side: "workingTree" | "committed" });
+type ProjectFileReadResponse =
+  | {
+      outcome: "lines";
+      path: string;
+      lines: string[];
+      firstLine: number;
+      totalLines: number;
+      openPath?: string;
+    }
+  | { outcome: "binary"; openPath?: string }
+  | { outcome: "stale" }
+  | { outcome: "unreadable"; reason: "permissionDenied" | "notRegularFile" };
 
 // The four ship acts. The preview and the act are built by the same daemon code, so the
 // commands shown before the press are the commands that run.
@@ -444,7 +480,8 @@ Plan-008's git flow is exposed as the `git.*` methods below. Method-name strings
 | --- | --- | --- | --- |
 | `git.branchContext.read` | `query` | `GitSessionRequest` | `GitBranchContextReadResponse` |
 | `git.diff.read` | `query` | `GitDiffReadRequest` | `GitDiffReadResponse` |
-| `git.diff.summary` | `query` | `GitSessionRequest` | `GitDiffSummaryResponse` |
+| `git.diff.summary` | `query` | `GitDiffSummaryRequest` | `GitDiffSummaryResponse` |
+| `project.file.read` | `query` | `ProjectFileReadRequest` | `ProjectFileReadResponse` |
 | `git.action.preview` | `query` | `GitActionPreviewRequest` | `GitActionPreviewResponse` |
 | `git.action.execute` | `mutation` | `GitActionExecuteRequest` | `GitActionExecuteResponse` |
 | `git.action.subscribe` | `subscription` | `GitActionSubscribeRequest` | `GitActFrame` (stream) |

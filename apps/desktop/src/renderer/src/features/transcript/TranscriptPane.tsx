@@ -93,8 +93,8 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
   const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
   return (
     <WebLinkProvider open={openLink} navigation={frameStore}>
-      <ChatArtifacts value={undefined}>
-        <ConversationFiles session={props.sessionStore} frameStore={frameStore}>
+      <ConversationFiles session={props.context.sessionStore} frameStore={frameStore}>
+        <ChatArtifacts value={undefined}>
           <WorkflowWindow value={frameStore}>
             <TranscriptFeed
               child={props.child}
@@ -111,8 +111,8 @@ export function ChildTranscript(props: ChildConversationProps): React.JSX.Elemen
               }
             />
           </WorkflowWindow>
-        </ConversationFiles>
-      </ChatArtifacts>
+        </ChatArtifacts>
+      </ConversationFiles>
     </WebLinkProvider>
   );
 }

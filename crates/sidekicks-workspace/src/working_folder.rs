@@ -9,9 +9,12 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType, WorkspaceState};
+use sidekicks_contracts::repo::mount::{
+    RepoMountId, RepoMountState, VcsType, WorkspaceId, WorkspaceState,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_store::database::sql_list::sql_list_of;
@@ -44,7 +47,8 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT sessions.shape, workspace.fs_root, sessions.place,
          mount.id, mount.canonical_root, mount.origin, mount.lineage_id, mount.vcs_type,
-         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')
+         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
+         workspace.id, workspace.updated_at
     FROM sessions
     LEFT JOIN workspaces AS workspace
       ON workspace.id = (SELECT id FROM workspaces
@@ -78,6 +82,10 @@ pub struct SessionWorkingFolder {
 /// The attached repository mount a session's working folder belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkingFolderRepository {
+    /// The session workspace that supplied the working folder.
+    pub workspace_id: WorkspaceId,
+    /// The stored revision. Moving the workspace can preserve its id.
+    pub workspace_updated_at: WireInstant,
     /// The mount.
     pub repo_mount_id: RepoMountId,
     /// The repository's own checkout, resolved at attach.
@@ -135,6 +143,8 @@ pub fn read_working_folder(
                         lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
                         vcs_type: text_column(row, 7, closed_word)?,
                         checkout_root: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
+                        workspace_id: text_column(row, 9, |text| WorkspaceId::new(&text))?,
+                        workspace_updated_at: text_column(row, 10, WireInstant::try_from)?,
                     }),
                     None => None,
                 },

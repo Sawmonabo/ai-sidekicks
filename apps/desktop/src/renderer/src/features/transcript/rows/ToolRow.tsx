@@ -4,6 +4,8 @@ import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkspaceFiles } from "#renderer/components/Markdown/WorkspaceFile.js";
+import { useWorkspaceOpen } from "#renderer/components/Markdown/hooks/useWorkspaceOpen.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { RunningCommandRow } from "#renderer/components/RunningCommandRow/RunningCommandRow.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
@@ -51,12 +53,16 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
 function ProviderToolRow(props: ToolRowProps): React.JSX.Element {
   const { row, liveText } = props;
   const heading = toolRowHeadingOf(row);
-  const { word, file, argument, patchCall, failed, exit, outcome } = heading;
+  const { word, file, argument, failed, exit, outcome } = heading;
+  const workspace = useContext(WorkspaceFiles);
+  const patchCall = workspace?.isProject ? heading.patchCall : undefined;
   const originalName = heading.originalName === word ? undefined : heading.originalName;
   const inputOnly = holdsToolInput(row);
   const input = inputOnly ? row.content : row.toolResult?.arguments;
   const hasOutput =
-    !patchCall && !row.toolDecision && (liveText !== undefined || (!inputOnly && hasToolBody(row)));
+    !heading.patchCall &&
+    !row.toolDecision &&
+    (liveText !== undefined || (!inputOnly && hasToolBody(row)));
   const output = hasOutput
     ? (liveText ?? (row.content?.status === "available" ? row.content.body : undefined))
     : undefined;
@@ -168,6 +174,8 @@ function ToolFile({
   readonly label: string;
 }): React.JSX.Element {
   const files = useContext(WorkspaceFiles);
+  const open = files?.open;
+  const { run, refusal } = useWorkspaceOpen(files ?? WorkspaceFiles, file.path);
   const separator = Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\")) + 1;
   const path = (
     <>
@@ -177,19 +185,26 @@ function ToolFile({
       <bdi className="meridian-tool-card__filename">{label.slice(separator)}</bdi>
     </>
   );
-  return files ? (
-    <button
-      className="meridian-tool-card__path"
-      type="button"
-      data-copy-as-text=""
-      aria-label={`Open ${label}`}
-      onClick={(event) => {
-        event.stopPropagation();
-        void files.open(file, true);
-      }}
-    >
-      {path}
-    </button>
+  return open ? (
+    <>
+      <button
+        className="meridian-tool-card__path"
+        type="button"
+        data-copy-as-text=""
+        aria-label={`Open ${label}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          run((signal) => open(file, signal));
+        }}
+      >
+        {path}
+      </button>
+      {refusal && (
+        <span data-copy-excluded="">
+          <InlineRefusal {...refusal} />
+        </span>
+      )}
+    </>
   ) : (
     <span className="meridian-tool-card__path">{path}</span>
   );

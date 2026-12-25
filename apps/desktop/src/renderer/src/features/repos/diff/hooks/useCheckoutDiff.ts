@@ -5,6 +5,7 @@ import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
+import type { ReviewFile } from "#renderer/store/session/composer-requests.js";
 import type { DiffModel } from "../model.js";
 import { diffModelFromRead } from "../read-model.js";
 import {
@@ -18,6 +19,7 @@ import {
 export function useCheckoutDiff(
   review: ReviewSession,
   change: WorkingTreeChange | undefined,
+  cancelPendingOpen: () => void,
 ): Reading & {
   readonly isCurrent: boolean;
   readonly filePath: string | undefined;
@@ -53,23 +55,15 @@ export function useCheckoutDiff(
           revision: (previous?.revision ?? 0) + 1,
         }));
       } else {
+        const { checkout, file, ...supplied } = destination;
         setSelection((previous) => ({
-          comparison: { sessionId, scope: "changes" },
+          comparison: { sessionId, scope: "changes", ...(checkout && { checkout }) },
           revision: (previous?.revision ?? 0) + 1,
-          ...("path" in destination
-            ? {
-                filePath: destination.path,
-                ...(destination.line === undefined
-                  ? {}
-                  : {
-                      target: {
-                        path: destination.path,
-                        side: "added" as const,
-                        line: destination.line,
-                      },
-                    }),
-              }
-            : { supplied: { status: "served" as const, ...destination } }),
+          supplied: { status: "served" as const, ...supplied },
+          ...(file && { file: { ...file, visit: (previous?.revision ?? 0) + 1 } }),
+          ...(file?.line === undefined
+            ? {}
+            : { target: { path: file.path, side: "added" as const, line: file.line } }),
         }));
       }
     }
@@ -80,6 +74,7 @@ export function useCheckoutDiff(
     return requests.onReview(receive);
   }, [requests, sessionId]);
   function select(comparison: CheckoutComparison, target?: ReviewLine): void {
+    cancelPendingOpen();
     setShowNotes(false);
     setSelection((previous) => {
       const changed = selectedCommit(previous?.comparison) !== selectedCommit(comparison);
@@ -107,8 +102,18 @@ export function useCheckoutDiff(
             ? { ...value, refreshFailed: true }
             : { state: { kind: "failed", refusal: reply.refusal } };
         }
+        const model = diffModelFromRead(reply.value, reply.fileRefs);
+        // A deletion has no live file. Only a path from this comparison may become
+        // the selected file, as a standalone path would trigger a working file read.
+        const file = selection?.file;
+        const filePath = file?.changeOnly
+          ? model.files.find((item) => item.path === file.path)?.path
+          : file?.path;
         return {
-          state: { kind: "loaded", value: diffModelFromRead(reply.value, reply.fileRefs) },
+          state: { kind: "loaded", value: model },
+          filePath,
+          fileTarget: file && selection?.target,
+          fileVisit: filePath ? file?.visit : undefined,
           comparison: selection?.comparison,
           revision: selection?.revision,
           change,
@@ -149,12 +154,16 @@ export function useCheckoutDiff(
     ...value,
     comparison: value.comparison ?? selection?.comparison,
     isCurrent,
-    filePath: isCurrent ? selection?.filePath : undefined,
-    target: isCurrent ? selection?.target : undefined,
+    filePath: value.filePath,
+    target: isCurrent ? selection?.target : value.fileTarget,
     showNotes,
     select,
-    openNotes: () => setShowNotes(true),
+    openNotes: () => {
+      cancelPendingOpen();
+      setShowNotes(true);
+    },
     reload: (requestNumber) => {
+      cancelPendingOpen();
       setShowNotes(false);
       setSelection(
         (previous) =>
@@ -164,8 +173,8 @@ export function useCheckoutDiff(
                 ? selectAllCommits(previous.comparison)
                 : { scope: "changeRequest", sessionId, changeRequestNumber: requestNumber },
             revision: previous.revision + 1,
-            ...(requestNumber === undefined && previous.filePath
-              ? { filePath: previous.filePath, ...(previous.target && { target: previous.target }) }
+            ...(requestNumber === undefined && previous.file
+              ? { file: previous.file, ...(previous.target && { target: previous.target }) }
               : {}),
           },
       );
@@ -185,7 +194,7 @@ export function useCheckoutDiff(
 
 interface Selection {
   readonly comparison: CheckoutComparison;
-  readonly filePath?: string;
+  readonly file?: ReviewFile & { readonly visit: number };
   readonly supplied?: DaemonReply<GitDiffReadResponse>;
   readonly target?: ReviewLine;
   readonly revision: number;
@@ -193,6 +202,9 @@ interface Selection {
 
 interface Reading {
   readonly state: PushDrivenReadState<DiffModel>;
+  readonly filePath?: string | undefined;
+  readonly fileTarget?: ReviewLine | undefined;
+  readonly fileVisit?: number | undefined;
   readonly comparison?: CheckoutComparison | undefined;
   readonly revision?: number | undefined;
   readonly change?: WorkingTreeChange | undefined;

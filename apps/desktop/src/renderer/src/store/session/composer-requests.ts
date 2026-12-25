@@ -10,6 +10,7 @@
 
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
+import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type { SessionRestoreResend } from "@ai-sidekicks/contracts/session/restore";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
@@ -19,15 +20,21 @@ import type { HeldValues } from "./held-values.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
+/** A literal change may only select a real diff row. A checked file can also stand alone. */
+export type ReviewFile =
+  | { readonly path: string; readonly changeOnly: true; readonly line?: never }
+  | { readonly path: string; readonly changeOnly: false; readonly line?: number | undefined };
+
 /** An explicit checkout comparison from the composer, the held notes, or an open request. */
 export type ReviewDestination =
   | {
       readonly value: GitDiffReadResponse;
       readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
+      readonly checkout?: ReviewCheckout;
+      readonly file?: ReviewFile;
     }
   | "notes"
   | "changes"
-  | { readonly path: string; readonly line?: number | undefined }
   | { readonly requestNumber: number };
 
 /**

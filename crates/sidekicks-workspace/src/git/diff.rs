@@ -4,9 +4,8 @@
 use std::path::Path;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::git::local::{
-    DiffFile, DiffFileStep, DiffFileUnreadableReason, GitDiffPath, GitDiffSummaryResponse,
-};
+use sidekicks_contracts::git::local::summary::{GitDiffPath, GitDiffSummaryResponse};
+use sidekicks_contracts::git::local::{DiffFile, DiffFileStep, DiffFileUnreadableReason};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
@@ -249,6 +248,7 @@ fn summary(
         }
     }
     Ok(GitDiffSummaryResponse {
+        checkout: None,
         paths,
         additions: SafeInt::new(additions).ok_or(DiffError::Incomplete)?,
         deletions: SafeInt::new(deletions).ok_or(DiffError::Incomplete)?,

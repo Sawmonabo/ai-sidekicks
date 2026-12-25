@@ -10,19 +10,21 @@ import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js"
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { unreadableFileReason, type DiffModel } from "../../model.js";
-import type { ReviewSession } from "../../review.js";
+import type { CheckoutComparison, ReviewSession } from "../../review.js";
 import { FileActions } from "../FileActions.js";
 import { FileLines } from "./FileLines.js";
 
 /** Show the working file when the requested path or line has no patch to reveal. */
 export function ProjectFile({
   session,
+  source,
   path,
   line,
   comparison,
   showChanges,
 }: {
   readonly session: ReviewSession;
+  readonly source: CheckoutComparison;
   readonly path: string;
   readonly line: number | undefined;
   readonly comparison: DiffModel;
@@ -30,10 +32,16 @@ export function ProjectFile({
 }): React.JSX.Element {
   const clock = useClock();
   const { bridge, sessionId } = session;
+  const checkout = source.scope === "changes" ? source.checkout : undefined;
   const read = useCallback(
     (signal: AbortSignal) =>
-      callDaemon(bridge, "project.file.read", { sessionId, path }, { signal }),
-    [bridge, sessionId, path, comparison],
+      callDaemon(
+        bridge,
+        "project.file.read",
+        { sessionId, path, ...(checkout && { checkout }) },
+        { signal },
+      ),
+    [bridge, sessionId, path, checkout, comparison],
   );
   const { reply, retry } = useDaemonRead(read);
   const result = reply?.status === "served" ? reply.value : undefined;

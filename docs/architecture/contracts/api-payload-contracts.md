@@ -352,6 +352,12 @@ An index, not a second contract: each region of the session screen, what it need
 
 ---
 
+## Opening A Session File
+
+[Transcript paths](./transcript-payloads.md) use `transcript.path.resolve` to check names in the session's workspace. Only real files draw as prose links. A tool's literal name can also select a change such as a deletion. See [Spec-011](../../specs/011-transcript-and-reasoning.md) and [Plan-010 T3.11](../../plans/010-transcript-and-reasoning.md).
+
+[Review](./gitflow-payloads.md) uses `git.diff.summary` for the header's totals and the Inspector's paths. `git.diff.read` returns each file's kind, binary status and patch when available, including untracked files in Changes. Branch and change request comparisons include commits and can select one commit. A file selected from a path check or the Inspector stays bound to its original checkout. `project.file.read` serves the standalone working file and supports line ranges for gaps. The desktop currently uses the standalone form. See [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) and [Plan-008 T8.3](../../plans/008-gitflow-pr-and-diff-attribution.md).
+
 ## Operations Not Yet Built
 
 Every desktop ↔ backend operation below has its name, its owning spec and its owning plan, and none has a handler yet. A method's request and response schemas land in `crates/sidekicks-contracts/js` with the unit that builds it, and its row leaves this table when its handler ships. Where an area file already documents a method's payload, that section is the payload's home; this table is only the list of what is still to build. The members are the ones the design states; a method carried on the relay reaches the daemon the same way as one sent from the desktop app.
@@ -515,8 +521,6 @@ Every desktop ↔ backend operation below has its name, its owning spec and its 
 | `git.changeRequest.text.generate` | Generate change-request title and body | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.5 |
 | `git.checkLog.read` | A failing check's raw log | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.8 |
 | `git.commitMessage.generate` | Generate a commit message | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.5 |
-| `git.diff.read` | Review's diff: Changes, Branch or Pull request scope against a base, the last two with their commits and narrowable to one commit; file kind words, binary, untracked, one whole patch per path | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.3 |
-| `git.diff.summary` | Changed files and lines added and deleted in the working folder, without patches | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.3 |
 | `git.action.execute` | Use the preview’s `previewKey` to guard the checkout, tip and arguments for ship acts such as commit, push, pull, open change request (base, draft, reviewers, labels); retry from the failed command | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.4 |
 | `git.action.preview {sessionId, act, formValues}` → `{commands, previewKey}` | Show the exact commands an act will run, before the press | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.4 |
 | `git.action.subscribe` | Per-command progress of a running ship act, including whether a failed command can be retried | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.4 |
@@ -630,12 +634,6 @@ Every desktop ↔ backend operation below has its name, its owning spec and its 
 | `preview.screencast.file.choose {sessionId, pageId, messageId, files, folderName?}` | The device's files for a page's chooser or File System Access picker its press or key opened, a folder's each with its path inside it (`files: {artifactId, path?}[]`), each staged first through the `artifact.ingest.start` / `artifact.ingest.write` / `artifact.ingest.complete` trio, so its bounds and refusals apply; an empty list is a cancel | [Spec-027](../../specs/027-remote-control.md) | [Plan-025](../../plans/025-remote-control.md) Phase 7; [Plan-020](../../plans/020-desktop-app-and-renderer.md) T-020r-8-2 |
 | `preview.screencast.save.acknowledge {sessionId, pageId, saveId}` | The device has written a saved file's last part, or thrown a held save away with `Cancel`; the service deletes its copy and starts the device's next save | [Spec-027](../../specs/027-remote-control.md) | [Plan-025](../../plans/025-remote-control.md) Phase 7; [Plan-020](../../plans/020-desktop-app-and-renderer.md) T-020r-8-2 |
 | `preview.page.zoom.update` | Per-page zoom factor (main's `setZoomFactor`; on the headless host a device-metrics override) | [Spec-021](../../specs/021-desktop-app-and-renderer.md) | [Plan-020](../../plans/020-desktop-app-and-renderer.md) T-020r-8-2 |
-
-### `project.*`
-
-| Method and members | What it serves | Spec | Plan |
-| --- | --- | --- | --- |
-| `project.file.read` | Read a working-tree file not in the diff, and the lines inside a collapsed gap | [Spec-009](../../specs/009-gitflow-pr-and-diff-attribution.md) | [Plan-008](../../plans/008-gitflow-pr-and-diff-attribution.md) T8.3 |
 
 ### `provider.*`
 
@@ -766,7 +764,6 @@ Every desktop ↔ backend operation below has its name, its owning spec and its 
 | `transcript.body.read` {sessionId, rowId, offset?} | A row's large body or whole output, read only when its control is pressed; a reply larger than one transport message comes back in consecutive parts, each naming its `offset` and the `nextOffset` the next part starts at, null on the last | [Spec-011](../../specs/011-transcript-and-reasoning.md) | [Plan-010](../../plans/010-transcript-and-reasoning.md) T3.4 |
 | `transcript.childRun.expand` | A child's rows, fetched on demand, including a finished child's stored record | [Spec-011](../../specs/011-transcript-and-reasoning.md) | [Plan-010](../../plans/010-transcript-and-reasoning.md) T1.4, T3.1 |
 | `transcript.patch.list` {sessionId, toolCallId, cursor?} | Every patch a call did not carry, in one read, each file's patch or why it cannot be read (`absent`, or `unreadable` with the text the provider sent); a reply larger than one transport message comes back in consecutive parts, the request's `cursor` `{fileIndex, offset}` naming where a part starts and the reply's `next` where the next one does, null on the last | [Spec-011](../../specs/011-transcript-and-reasoning.md) | [Plan-010](../../plans/010-transcript-and-reasoning.md) T3.5 |
-| `transcript.path.resolve` {sessionId, paths} | Which paths a reply's prose names are real files inside the session's workspace, each with the line and column the reply named, so only those draw as links; `{paths: [{path, file: {path, line?, column?} \| null}]}`, refusing an unknown session `session.notFound` | [Spec-011](../../specs/011-transcript-and-reasoning.md) | [Plan-010](../../plans/010-transcript-and-reasoning.md) T3.11 |
 | `transcript.read` | Read the transcript | [Spec-011](../../specs/011-transcript-and-reasoning.md) | [Plan-010](../../plans/010-transcript-and-reasoning.md) T1.4, T2.4 |
 | `transcript.reasoning.read` | The reasoning surface | [Spec-011](../../specs/011-transcript-and-reasoning.md) | [Plan-010](../../plans/010-transcript-and-reasoning.md) T1.4, T1.3, T3.2 |
 

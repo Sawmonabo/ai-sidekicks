@@ -486,15 +486,22 @@ interface TranscriptPatchListResponse {
 // the daemon does not hold is refused with `session.notFound`.
 interface TranscriptPathResolveRequest {
   sessionId: SessionId;
-  paths: string[]; // as written in the reply
+  paths: string[]; // 1 to TRANSCRIPT_PATH_BATCH names, as written
+  literal?: true; // a tool or artifact name, including any leading @ and trailing :digits
+  offer?: true; // an explicit editor action asks for a checked absolute openPath
 }
 interface TranscriptPathResolveResponse {
+  checkout: ReviewCheckout; // see Gitflow Payload Contracts, required on follow-up Review reads
   // One entry per requested path, in request order. `file` is null unless the path, normalized and
   // with its links followed, names a real file inside the workspace, so a path that names nothing
   // or leaves the workspace answers null and reveals nothing about what lies outside.
   paths: Array<{
     path: string;
-    file: { path: string /* in the workspace */; line?: number; column?: number } | null;
+    file: { path: string; line?: number; column?: number; openPath?: string } | null;
+    // A literal name without an editor offer can identify a missing file or a symlink
+    // whose target differs. Match the exact checkout-relative name against Changes.
+    // This candidate never authorizes a file read, a link or an editor grant.
+    changeCandidate?: string;
   }>;
 }
 

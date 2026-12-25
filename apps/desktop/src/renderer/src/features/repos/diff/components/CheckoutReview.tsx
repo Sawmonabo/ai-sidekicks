@@ -19,6 +19,7 @@ import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProj
 import { canUseProjectFolder } from "#renderer/store/projects/list.js";
 import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import { BasePicker } from "../../acts/components/BasePicker.js";
 import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { useBranchContext } from "#renderer/services/daemon/session/hooks/useBranchContext.js";
@@ -41,9 +42,11 @@ import { ReviewSend, SteerWithNotes } from "./ReviewSend.js";
 export function CheckoutReview({
   bridge,
   session,
+  requests: paneRequests,
 }: {
   readonly bridge: PlatformBridge;
   readonly session: SessionStore;
+  readonly requests: PaneOpenRequests;
 }): React.JSX.Element {
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
   const { session: entry, project } = useSessionProject(
@@ -75,7 +78,8 @@ export function CheckoutReview({
     sessionId,
     () => undefined,
   );
-  const checkout = useCheckoutDiff(review, branch.change);
+  const cancelPendingOpen = (): void => paneRequests.cancelFileOpen(sessionId);
+  const checkout = useCheckoutDiff(review, branch.change, cancelPendingOpen);
   const { select, comparison, state, showNotes } = checkout;
   const diff = state.kind === "loaded" ? state.value : undefined;
   const showingRequest = comparison?.scope === "changeRequest";
@@ -374,6 +378,8 @@ export function CheckoutReview({
             notes: visibleNotes,
             hosted: moved ? undefined : hosted,
             filePath: checkout.filePath,
+            fileVisit: checkout.fileVisit,
+            cancelPendingOpen,
             target: wrongRequest ? undefined : checkout.target,
           }}
         />

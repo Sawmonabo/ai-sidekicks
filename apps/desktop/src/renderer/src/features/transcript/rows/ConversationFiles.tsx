@@ -1,25 +1,38 @@
-import { useEffect, useMemo } from "react";
+import { createContext, useContext, useMemo } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import {
   TRANSCRIPT_PATH_BATCH,
   type TranscriptFile,
 } from "@ai-sidekicks/contracts/transcript/path";
 import {
+  type CheckedFile,
   WorkspaceFiles,
   type WorkspaceFileLinks,
 } from "#renderer/components/Markdown/WorkspaceFile.js";
-import { refuse } from "#renderer/lib/refusal/contract.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import { isReadAbandoned, type ReadScope } from "#renderer/lib/reads/scope.js";
+import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { useOpenArtifact } from "#renderer/services/artifacts/hooks/useOpenArtifact.js";
+import {
+  ChatArtifacts,
+  openChatFile,
+  type SessionArtifacts,
+} from "#renderer/services/artifacts/hooks/useSessionArtifacts.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { openChanges, unavailableFile } from "#renderer/services/daemon/session/open-changes.js";
 import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
-import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
-import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+
+/** One session's opener for attachments in sent and queued turns. */
+export const ConversationArtifacts: React.Context<ReturnType<typeof useOpenArtifact> | undefined> =
+  createContext<ReturnType<typeof useOpenArtifact> | undefined>(undefined);
 
 /** The parent and a child's log share the same workspace and navigation rules. */
 export function ConversationFiles({
@@ -31,35 +44,81 @@ export function ConversationFiles({
   readonly frameStore: WindowStore;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
+  if (!session) return <>{children}</>;
+  return (
+    <SessionFiles session={session} frameStore={frameStore}>
+      {children}
+    </SessionFiles>
+  );
+}
+
+function SessionFiles({
+  session,
+  frameStore,
+  children,
+}: {
+  readonly session: SessionStore;
+  readonly frameStore: WindowStore;
+  readonly children: React.ReactNode;
+}): React.JSX.Element {
   const bridge = usePlatformBridge();
-  const openArtifact = useOpenArtifact(frameStore);
+  const openArtifact = useOpenArtifact(frameStore, session);
+  const shape = useSessionStore(session, selectSessionShape);
+  const canOpenPanes = useContext(ChildNavigationContext);
+  const list = useContext(ChatArtifacts);
+  const whenListed = list?.session === session ? list.whenListed : undefined;
+  const scope = useReadScope(session, shape);
   const links = useMemo(
     () =>
-      session === undefined
+      shape === undefined
         ? undefined
-        : conversationFiles(bridge, session, frameStore, openArtifact),
-    [bridge, session, frameStore, openArtifact],
+        : conversationFiles({
+            bridge,
+            session,
+            frameStore,
+            openArtifact,
+            isProject: shape === "project",
+            canOpenPanes,
+            whenListed,
+            scope,
+          }),
+    [bridge, session, frameStore, openArtifact, shape, canOpenPanes, whenListed, scope],
   );
-  useEffect(() => links?.cancel, [links]);
-  return <WorkspaceFiles value={links}>{children}</WorkspaceFiles>;
+  return (
+    <ConversationArtifacts value={openArtifact}>
+      <WorkspaceFiles value={links}>{children}</WorkspaceFiles>
+    </ConversationArtifacts>
+  );
 }
 
 interface Candidate {
   readonly listeners: Set<() => void>;
-  file?: TranscriptFile;
+  file?: CheckedFile;
 }
 
-function conversationFiles(
-  bridge: PlatformBridge,
-  session: SessionStore,
-  frameStore: WindowStore,
-  openArtifact: ReturnType<typeof useOpenArtifact>,
-): WorkspaceFileLinks & { readonly cancel: () => void } {
+function conversationFiles({
+  bridge,
+  session,
+  frameStore,
+  openArtifact,
+  isProject,
+  canOpenPanes,
+  whenListed,
+  scope,
+}: {
+  readonly bridge: PlatformBridge;
+  readonly session: SessionStore;
+  readonly frameStore: WindowStore;
+  readonly openArtifact: ReturnType<typeof useOpenArtifact>;
+  readonly isProject: boolean;
+  readonly canOpenPanes: boolean;
+  readonly whenListed: SessionArtifacts["whenListed"] | undefined;
+  readonly scope: ReadScope;
+}): WorkspaceFileLinks {
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
   const visible = new Map<string, Candidate>();
   const pending = new Set<string>();
   let reading = false;
-  let navigation = 0;
 
   function schedule(): void {
     if (reading || pending.size === 0) return;
@@ -77,18 +136,18 @@ function conversationFiles(
     }
     const [first, ...rest] = paths;
     if (first !== undefined) {
-      const reply = await callDaemon(bridge, "transcript.path.resolve", {
-        sessionId,
-        paths: [first, ...rest],
-      });
-      if (reply.status === "refused") {
-        if (paths.some((path) => visible.has(path)))
-          session.composerRequests.postLateRefusal(reply.refusal);
-      } else {
+      const round = scope.openRound();
+      const reply = await callDaemon(
+        bridge,
+        "transcript.path.resolve",
+        { sessionId, paths: [first, ...rest] },
+        { signal: round.signal },
+      );
+      if (round.isCurrent && reply.status === "served") {
         for (const { path, file } of reply.value.paths) {
           const entry = visible.get(path);
           if (!entry || !file || pending.has(path)) continue;
-          entry.file = file;
+          entry.file = { ...file, checkout: reply.value.checkout };
           for (const listener of entry.listeners) listener();
         }
       }
@@ -97,16 +156,67 @@ function conversationFiles(
     schedule();
   }
 
-  function missing(): void {
-    session.composerRequests.postLateRefusal(
-      refuse("transcript", "file.unavailable", "This file isn't available in this session."),
-    );
-  }
+  const panes = frameStore.paneOpenRequests;
+  const open: WorkspaceFileLinks["open"] = canOpenPanes
+    ? (file, owner) =>
+        panes.readFileOpen(sessionId, owner, async (signal) => {
+          // A recognized Markdown link already carries the exact checked file. A tool path
+          // is literal, including a colon and digits, and earns its own check at the press.
+          let checkout: ReviewCheckout;
+          let checked: TranscriptFile | undefined;
+          let candidate: string | undefined;
+          if ("checkout" in file) {
+            checkout = file.checkout;
+            checked = file;
+          } else {
+            const reply = await callDaemon(
+              bridge,
+              "transcript.path.resolve",
+              { sessionId, paths: [file.path], literal: true },
+              { signal },
+            );
+            if (isReadAbandoned(signal)) return;
+            if (reply.status === "refused") return reply.refusal;
+            checkout = reply.value.checkout;
+            const target = reply.value.paths[0];
+            candidate = target?.changeCandidate;
+            if (target?.file) {
+              checked = { ...target.file, ...(file.line !== undefined && { line: file.line }) };
+            }
+          }
+          if (isProject && (candidate || checked)) {
+            return openChanges(bridge, session, frameStore, signal, checkout, candidate, checked);
+          }
+          if (checked) {
+            return openChatFile(
+              bridge,
+              session,
+              openArtifact,
+              whenListed,
+              signal,
+              checked.path,
+              checked.line,
+            );
+          }
+          return unavailableFile();
+        })
+    : undefined;
 
   return {
-    cancel() {
-      navigation += 1;
-    },
+    isProject,
+    open,
+    openChanges:
+      canOpenPanes && isProject
+        ? (owner) =>
+            panes.readFileOpen(sessionId, owner, async (signal) => {
+              const checkout = await readSessionWorkspace(bridge, sessionId, { signal });
+              if (isReadAbandoned(signal)) return;
+              if (checkout.status === "refused") return checkout.refusal;
+              if (!checkout.value) return unavailableFile();
+              session.composerRequests.review("changes");
+              panes.request({ sessionId, address: { kind: "diff", entity: checkout.value } });
+            })
+        : undefined,
     subscribe(path, listener) {
       let entry = visible.get(path);
       if (!entry) {
@@ -125,56 +235,5 @@ function conversationFiles(
       };
     },
     file: (path) => visible.get(path)?.file,
-    async open(file, literal) {
-      const press = ++navigation;
-      let path = file.path;
-      if (literal) {
-        const answer = await callDaemon(bridge, "transcript.path.resolve", {
-          sessionId,
-          paths: [path],
-          literal: true,
-        });
-        if (press !== navigation) return;
-        if (answer.status === "refused")
-          return session.composerRequests.postLateRefusal(answer.refusal);
-        const target = answer.value.paths[0]?.file;
-        if (!target) return missing();
-        path = target.path;
-      }
-      const directory = sessionDirectoryFeeds.stateOf(sessionDirectoryFeedFor(bridge));
-      if (listedSessionOf(directory, sessionId)?.shape === "chat") {
-        const list = await callDaemon(bridge, "artifact.list", { sessionId });
-        if (press !== navigation) return;
-        if (list.status === "refused")
-          return session.composerRequests.postLateRefusal(list.refusal);
-        const entry = list.value.artifacts.find(
-          (item) => item.kind === "file" && item.path === path,
-        );
-        if (entry?.kind !== "file") return missing();
-        const mimeType = entry.manifest.metadata["mediaType"];
-        openArtifact({
-          sessionId,
-          artifactId: entry.manifest.id,
-          name: entry.path,
-          mimeType: typeof mimeType === "string" ? mimeType : undefined,
-          versionCount: entry.versionCount,
-          line: file.line,
-        });
-      } else {
-        const checkout = await readSessionWorkspace(bridge, sessionId);
-        if (press !== navigation) return;
-        if (checkout.status === "refused")
-          return session.composerRequests.postLateRefusal(checkout.refusal);
-        if (!checkout.value) return missing();
-        session.composerRequests.review({
-          path,
-          ...(file.line === undefined ? {} : { line: file.line }),
-        });
-        frameStore.paneOpenRequests.request({
-          sessionId,
-          address: { kind: "diff", entity: checkout.value },
-        });
-      }
-    },
   };
 }

@@ -1,5 +1,6 @@
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
+import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -110,18 +111,28 @@ export function mountedActions(
   actions.set("diff", async (line) => {
     if (session?.shape !== "project" || splitFirstWord(line.text).rest.trim() !== "")
       return AS_TYPED;
-    const workspace = await readSessionWorkspace(bridge, sessionId);
-    if (workspace.status === "refused") return workspace;
-    if (workspace.value === undefined) return AS_TYPED;
-    const changes = await callDaemon(bridge, "git.diff.read", { sessionId, scope: "changes" });
-    if (changes.status === "refused") return changes;
-    if (changes.value.files.length === 0) return AS_TYPED;
-    sessionStore.composerRequests.review(changes);
-    input.frameStore.paneOpenRequests.request({
-      sessionId,
-      address: { kind: "diff", entity: workspace.value },
-    });
-    return APPLIED;
+    const panes = input.frameStore.paneOpenRequests;
+    const { signal, finish } = panes.beginFileOpen(sessionId);
+    try {
+      const workspace = await readSessionWorkspace(bridge, sessionId, { signal });
+      if (isReadAbandoned(signal)) return { status: "not-run" };
+      if (workspace.status === "refused") return workspace;
+      if (workspace.value === undefined) return AS_TYPED;
+      const changes = await callDaemon(
+        bridge,
+        "git.diff.read",
+        { sessionId, scope: "changes" },
+        { signal },
+      );
+      if (isReadAbandoned(signal)) return { status: "not-run" };
+      if (changes.status === "refused") return changes;
+      if (changes.value.files.length === 0) return AS_TYPED;
+      sessionStore.composerRequests.review(changes);
+      panes.request({ sessionId, address: { kind: "diff", entity: workspace.value } });
+      return APPLIED;
+    } finally {
+      finish();
+    }
   });
   actions.set("copy", async (line) => {
     const value = splitFirstWord(line.text).rest.trim();

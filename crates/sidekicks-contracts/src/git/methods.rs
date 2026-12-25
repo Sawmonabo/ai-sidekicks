@@ -9,12 +9,12 @@ use crate::git::hosting::{
     GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, GitReviewThreadResolveResponse,
     GitReviewerListRequest, GitReviewerListResponse, GitSessionRequest,
 };
+use crate::git::local::summary::{GitDiffSummaryRequest, GitDiffSummaryResponse};
 use crate::git::local::{
     GitActFrame, GitActionExecuteRequest, GitActionExecuteResponse, GitActionPreviewRequest,
     GitActionPreviewResponse, GitActionSubscribeRequest, GitBranchContextReadResponse,
     GitChangeRequestTextGenerateRequest, GitChangeRequestTextGenerateResponse,
     GitCommitMessageGenerateResponse, GitDiffReadRequest, GitDiffReadResponse,
-    GitDiffSummaryRequest, GitDiffSummaryResponse,
 };
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;

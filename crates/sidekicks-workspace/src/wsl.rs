@@ -57,7 +57,7 @@ pub(crate) enum Work {
     ReplyPaths(
         PathBuf,
         PathBuf,
-        sidekicks_contracts::transcript::path::TranscriptPathResolveRequest,
+        Option<sidekicks_contracts::transcript::path::TranscriptPathResolveRequest>,
     ),
     Translate(PathBuf),
     NativePath(PathBuf),

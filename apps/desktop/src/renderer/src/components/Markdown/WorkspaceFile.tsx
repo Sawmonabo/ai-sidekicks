@@ -1,13 +1,25 @@
 import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
+import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
+import { InlineRefusal } from "../Refusal/InlineRefusal.js";
+import { useWorkspaceOpen } from "./hooks/useWorkspaceOpen.js";
+
+/** An already resolved Markdown link stays tied to the checkout that supplied it. */
+export type CheckedFile = TranscriptFile & { readonly checkout: ReviewCheckout };
 
 /** The session checks only names visible in the conversation. */
 export interface WorkspaceFileLinks {
+  readonly isProject: boolean;
   readonly subscribe: (path: string, listener: () => void) => () => void;
-  readonly file: (path: string) => TranscriptFile | undefined;
-  readonly open: (file: TranscriptFile, literal?: boolean) => Promise<void>;
+  readonly file: (path: string) => CheckedFile | undefined;
+  readonly open:
+    | ((file: CheckedFile | TranscriptFile, signal: AbortSignal) => Promise<Refusal | undefined>)
+    | undefined;
+  /** Review is available only in project conversations. */
+  readonly openChanges: ((signal: AbortSignal) => Promise<Refusal | undefined>) | undefined;
 }
 
 /** Only conversation panes supply a workspace. */
@@ -25,16 +37,28 @@ export function WorkspaceFile(props: {
   const path = props.path;
   const subscribe = useCallback(
     (listener: () => void) => {
-      if (!links || !path || path.includes("\0") || [...path].length > FILE_PATH_MAX_LEN) {
+      if (!links?.open || !path || path.includes("\0") || [...path].length > FILE_PATH_MAX_LEN) {
         return () => undefined;
       }
       return links.subscribe(path, listener);
     },
     [links, path],
   );
-  const read = (): TranscriptFile | undefined => links?.file(path);
+  const read = (): CheckedFile | undefined => links?.file(path);
   const file = useSyncExternalStore(subscribe, read, read);
-  if (!links || !file) return <>{props.children}</>;
+  if (!links?.open || !file) return <>{props.children}</>;
+  return <FileLink {...props} file={file} open={links.open} />;
+}
+
+function FileLink(props: {
+  readonly path: string;
+  readonly isNamed?: boolean;
+  readonly children: React.ReactNode;
+  readonly file: CheckedFile;
+  readonly open: NonNullable<WorkspaceFileLinks["open"]>;
+}): React.JSX.Element {
+  const { file, path } = props;
+  const { run, refusal } = useWorkspaceOpen(file, path);
   const action = `Open ${path}`;
   const button = (
     <button
@@ -43,18 +67,27 @@ export function WorkspaceFile(props: {
       aria-label={props.isNamed ? undefined : action}
       onClick={(event) => {
         event.stopPropagation();
-        void links.open(file);
+        run((signal) => props.open(file, signal));
       }}
     >
       {props.children}
     </button>
   );
-  return props.isNamed ? (
-    <HoverLabel text={action} textRole="name">
-      {button}
-    </HoverLabel>
-  ) : (
-    button
+  return (
+    <>
+      {props.isNamed ? (
+        <HoverLabel text={action} textRole="name">
+          {button}
+        </HoverLabel>
+      ) : (
+        button
+      )}
+      {refusal && (
+        <span data-copy-excluded="">
+          <InlineRefusal {...refusal} />
+        </span>
+      )}
+    </>
   );
 }
 

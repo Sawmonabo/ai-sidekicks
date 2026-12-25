@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AttachmentChip } from "#renderer/components/AttachmentChip/AttachmentChip.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
@@ -24,21 +25,26 @@ export function ReviewNoteChip({
   const [discard, setDiscard] = useState<HeldReviewNotes["notes"]>();
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal | string>();
+  const scope = useReadScope(sessionStore, sessionId);
   const name = held.notes.length === 1 ? "1 note" : `${formatCount(held.notes.length)} notes`;
 
   async function open(): Promise<void> {
     if (pending) return;
     setPending(true);
     setFailure(undefined);
-    const reply = await readSessionWorkspace(bridge, sessionId);
-    setPending(false);
-    if (reply.status === "refused") return setFailure(reply.refusal);
-    if (!reply.value) return setFailure("Couldn't open review · Working folder gone");
-    sessionStore.composerRequests.review("notes");
-    frameStore.paneOpenRequests.request({
-      sessionId,
-      address: { kind: "diff", entity: reply.value },
+    const owner = scope.openRound();
+    await frameStore.paneOpenRequests.readFileOpen(sessionId, owner.signal, async (signal) => {
+      const reply = await readSessionWorkspace(bridge, sessionId, { signal });
+      if (signal.aborted) return;
+      if (reply.status === "refused") return setFailure(reply.refusal);
+      if (!reply.value) return setFailure("Couldn't open review · Working folder gone");
+      sessionStore.composerRequests.review("notes");
+      frameStore.paneOpenRequests.request({
+        sessionId,
+        address: { kind: "diff", entity: reply.value },
+      });
     });
+    setPending(false);
   }
 
   async function remove(): Promise<void> {

@@ -52,7 +52,7 @@ export function ComposerAttachmentStrip(
 ): React.JSX.Element | null {
   const clock = useClock();
   const { files, snapshot, staging, review } = props;
-  const openArtifact = useOpenArtifact(props.frameStore);
+  const openArtifact = useOpenArtifact(props.frameStore, props.sessionStore);
   const [picked, setPicked] = useState<{ file: PendingCopy; column: Element }>();
   const close = useCallback(() => setPicked(undefined), []);
   const { region } = props;

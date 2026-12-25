@@ -12,7 +12,11 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
-import type { ArtifactListReading, ArtifactRowActOutcome } from "../list/reading.js";
+import type {
+  ArtifactListReading,
+  ArtifactRowActOutcome,
+  ArtifactsSectionState,
+} from "../list/reading.js";
 import type { ArtifactOperations } from "../list/reads.js";
 import type { ArtifactPayloadOutcome } from "#renderer/store/artifact-payload.js";
 import { ArtifactListReader } from "../list/reader.js";
@@ -20,6 +24,10 @@ import { ArtifactListReader } from "../list/reader.js";
 /** What the hook hands its component: the reading, and the acts it can put to the port. */
 export interface ArtifactListBinding {
   readonly reading: ArtifactListReading;
+  readonly whenListed: (
+    signal: AbortSignal,
+    ready: (state: ArtifactsSectionState) => boolean,
+  ) => Promise<ArtifactsSectionState | undefined>;
   readonly refresh: () => void;
   readonly readManifest: (artifactId: ArtifactId) => Promise<ArtifactRowActOutcome>;
   readonly fetchPayload: (artifactId: ArtifactId) => Promise<ArtifactPayloadOutcome>;
@@ -68,6 +76,8 @@ export function useArtifactList(
       reader === undefined
         ? undefined
         : {
+            whenListed: (signal: AbortSignal, ready: (state: ArtifactsSectionState) => boolean) =>
+              whenListed(reader, signal, ready),
             refresh: () => reader.refresh(),
             readManifest: (artifactId: ArtifactId) => reader.readManifest(artifactId),
             fetchPayload: (artifactId: ArtifactId) => reader.fetchPayload(artifactId),
@@ -77,4 +87,31 @@ export function useArtifactList(
   return binding === undefined || actions === undefined
     ? undefined
     : { reading: binding.reading, ...actions };
+}
+
+// A file press during the initial read joins it. Giving up the press leaves that read alone.
+function whenListed(
+  reader: ArtifactListReader,
+  signal: AbortSignal,
+  ready: (state: ArtifactsSectionState) => boolean,
+): Promise<ArtifactsSectionState | undefined> {
+  if (signal.aborted || reader.isDisposed) return Promise.resolve(undefined);
+  const { artifacts } = reader.snapshot;
+  if (ready(artifacts)) return Promise.resolve(artifacts);
+  return new Promise((resolve) => {
+    const unsubscribe = reader.subscribe((next) => {
+      if (next.artifacts === artifacts || next.artifacts.kind === "loading") return;
+      signal.removeEventListener("abort", stop);
+      unsubscribe();
+      resolve(next.artifacts);
+    });
+    function stop(): void {
+      unsubscribe();
+      resolve(undefined);
+    }
+    signal.addEventListener("abort", stop, { once: true });
+    // A new file can be named before its artifact event reaches the chat. Ask the existing
+    // reader for one refresh on a miss or a previous failure, joining its normal schedule.
+    if (artifacts.kind !== "loading") reader.refresh();
+  });
 }

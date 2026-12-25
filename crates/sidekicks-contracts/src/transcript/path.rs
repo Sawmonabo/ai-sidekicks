@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::FilesystemPath;
+use crate::repo::git_reads::ReviewCheckout;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
@@ -74,7 +75,7 @@ pub struct TranscriptFile {
     pub open_path: Option<FilesystemPath>,
 }
 
-/// A candidate and its target. Missing and outside names have the same answer.
+/// A candidate and its target. A missing or outside name never carries a checked file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscriptPath {
@@ -84,6 +85,15 @@ pub struct TranscriptPath {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<TranscriptFile>")]
     pub file: Option<TranscriptFile>,
+    /// A literal name, when missing or different from the checked file, in checkout coordinates
+    /// for matching an existing change such as a deletion or symlink. Grants no file access.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub change_candidate: Option<FilesystemPath>,
 }
 
 /// One answer per candidate, in request order.
@@ -91,6 +101,8 @@ pub struct TranscriptPath {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct TranscriptPathResolveResponse {
+    /// The workspace and checkout the daemon checked.
+    pub checkout: ReviewCheckout,
     /// The names and the files they refer to.
     pub paths: Vec<TranscriptPath>,
 }

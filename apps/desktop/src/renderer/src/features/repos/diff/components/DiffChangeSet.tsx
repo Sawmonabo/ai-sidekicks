@@ -117,6 +117,10 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   }
   const nextFile = useLocalKeybinding("review.nextFile");
   const previousFile = useLocalKeybinding("review.previousFile");
+  function chooseFile(path: string | undefined): void {
+    review?.cancelPendingOpen();
+    selectFilePath(path);
+  }
   function moveFile(event: React.KeyboardEvent<HTMLDivElement>): void {
     if (!review || event.repeat || isEditableTarget(event.target)) return;
     const forward = nextFile(event.nativeEvent);
@@ -124,7 +128,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
     const index = diff.files.findIndex((file) => file.path === selectedFilePath);
     const next = index < 0 ? (forward ? 0 : diff.files.length - 1) : index + (forward ? 1 : -1);
     const file = diff.files[next];
-    if (file) selectFilePath(file.path);
+    if (file) chooseFile(file.path);
     event.preventDefault();
   }
   const subject = useMemo(() => ({ diff, selectedFilePath }), [diff, selectedFilePath]);
@@ -181,7 +185,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
             <DiffFileList
               diff={diff}
               selectedFilePath={selectedFilePath}
-              onSelectFilePath={selectFilePath}
+              onSelectFilePath={chooseFile}
             />
             {column && sizePx > 0 && (
               <PaneEdge
@@ -204,15 +208,20 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
         >
           {outsidePatch && !showPatch && review && target && selectedFilePath === target.path ? (
             <ProjectFile
+              key={review.fileVisit}
               session={review.session}
+              source={review.comparison}
               comparison={diff}
               path={target.path}
               line={target.line}
-              showChanges={() => setShowPatch(true)}
+              showChanges={() => {
+                review.cancelPendingOpen();
+                setShowPatch(true);
+              }}
             />
           ) : (
             <DiffRenderer
-              key={review?.filePath}
+              key={review?.fileVisit}
               model={diff}
               review={review}
               folded={folded}

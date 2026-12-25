@@ -116,11 +116,13 @@ it("opens the right change in Review when two edited files have the same name", 
   });
   const opened: string[] = [];
   const { block } = drawBlock(edited("api/index.ts"), [edited("web/index.ts")], {
+    isProject: true,
     subscribe: () => () => undefined,
     file: () => undefined,
+    openChanges: () => expect.fail("a file opens only its own change"),
     open: ({ path }) => {
       opened.push(path);
-      return Promise.resolve();
+      return Promise.resolve(undefined);
     },
   });
   const table = within(block).getByRole("table");

@@ -4,12 +4,12 @@ import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { AttachmentChip } from "#renderer/components/AttachmentChip/AttachmentChip.js";
 import { MessagePicture } from "#renderer/components/MessagePicture/MessagePicture.js";
 import { attachmentName } from "#renderer/lib/attachment-name.js";
+import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { useMessagePicture } from "#renderer/services/artifacts/hooks/useMessagePicture.js";
-import { useOpenArtifact } from "#renderer/services/artifacts/hooks/useOpenArtifact.js";
+import { hasDocumentReader } from "#renderer/services/artifacts/hooks/useOpenArtifact.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SentFile } from "#renderer/store/session/sent-messages.js";
-import type { WindowStore } from "#renderer/store/window/store.js";
-import { WorkflowWindow } from "../../rows/WorkflowRow.js";
+import { ConversationArtifacts } from "../../rows/ConversationFiles.js";
 
 /** The same files stay under a user turn as its local press becomes a queued and then a sent row. */
 export function MessageFiles(props: {
@@ -18,12 +18,16 @@ export function MessageFiles(props: {
   readonly attachments?: readonly MessageAttachmentSummary[] | undefined;
 }): React.JSX.Element {
   const clock = useClock();
-  const frameStore = useContext(WorkflowWindow);
+  const openArtifact = useContext(ConversationArtifacts);
+  const canOpenPanes = useContext(ChildNavigationContext);
   const { sessionId } = props;
   return (
     <>
       {props.attachments?.map((file) =>
-        sessionId === undefined || frameStore === undefined || file.fileName === undefined ? (
+        sessionId === undefined ||
+        openArtifact === undefined ||
+        file.fileName === undefined ||
+        (!canOpenPanes && !hasDocumentReader(file)) ? (
           <AttachmentChip
             key={file.artifactId}
             name={attachmentName(file)}
@@ -32,8 +36,14 @@ export function MessageFiles(props: {
         ) : (
           <StoredFile
             key={file.artifactId}
-            sessionId={sessionId}
-            frameStore={frameStore}
+            open={() =>
+              openArtifact({
+                sessionId,
+                artifactId: file.artifactId,
+                name: file.fileName,
+                mimeType: file.mimeType,
+              })
+            }
             file={file}
           />
         ),
@@ -65,17 +75,13 @@ export function StoredPicture({
 }
 
 function StoredFile({
-  sessionId,
-  frameStore,
+  open,
   file,
 }: {
-  readonly sessionId: string;
-  readonly frameStore: WindowStore;
+  readonly open: () => void;
   readonly file: Extract<MessageAttachmentSummary, { fileName: string }>;
 }): React.JSX.Element {
-  const openArtifact = useOpenArtifact(frameStore);
   const { artifactId, fileName: name, mimeType, sizeBytes, markCount } = file;
-  const open = (): void => openArtifact({ sessionId, artifactId, name, mimeType });
   return mimeType.startsWith("image/") ? (
     <StoredPicture artifactId={artifactId} name={name} open={open} />
   ) : (

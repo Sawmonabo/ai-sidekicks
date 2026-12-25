@@ -41,11 +41,14 @@ export type ReviewTarget = Pick<
 
 /** The facts at an editable checkout diff. Workflow and conversation comparisons omit these. */
 export interface ReviewAnnotations {
+  readonly cancelPendingOpen: () => void;
   readonly session: ReviewSession;
   readonly hosted: HostedReview | undefined;
   readonly comparison: CheckoutComparison;
   readonly notes: readonly ReviewNote[];
   readonly filePath: string | undefined;
+  /** Repeat presses start at the file again. A reload keeps the previous position. */
+  readonly fileVisit: number | undefined;
   readonly target: ReviewLine | undefined;
 }
 
