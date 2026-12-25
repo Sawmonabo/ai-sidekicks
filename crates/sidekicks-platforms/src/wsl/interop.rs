@@ -59,14 +59,18 @@ fn start_in_distribution() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn host_options(arguments: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString]> {
-    // A backup path after -- may itself be named --help or --isolated-home.
+    // A file after -- may itself be named --help or --isolated-home.
     let options = arguments
         .split(|arg| arg == "--")
         .next()
         .unwrap_or_default();
     let forward = options.first().is_some_and(|arg| {
         arg == "daemon"
-            || ((arg == "account" || arg == "data" || arg == "crash" || arg == "open")
+            || ((arg == "account"
+                || arg == "data"
+                || arg == "crash"
+                || arg == "open"
+                || arg == "workflow")
                 && arguments.len() > 1
                 && !options.iter().any(|arg| arg == "--help" || arg == "-h"))
     }) && !options.iter().any(|arg| {
@@ -76,6 +80,34 @@ fn host_options(arguments: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString
                 .starts_with(&format!("{}=", crate::ISOLATED_HOME_OPTION))
     });
     forward.then_some(options)
+}
+
+// Interop leaves paths in guest spelling. Only commands with a positional
+// file need translation. Their options are flags and take no values.
+#[cfg(target_os = "linux")]
+fn file_argument(arguments: &[std::ffi::OsString]) -> Option<usize> {
+    let group = arguments.first()?;
+    let mut after_separator = false;
+    let mut positional = arguments
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, argument)| {
+            if after_separator {
+                return true;
+            }
+            after_separator = *argument == "--";
+            !argument.as_encoded_bytes().starts_with(b"-")
+        });
+    let (_, verb) = positional.next()?;
+    if group == "workflow" && verb == "export" {
+        positional.next()?; // The definition id stays in its original spelling.
+    } else if !(group == "workflow" && verb == "import"
+        || group == "data" && (verb == "restore" || verb == "export"))
+    {
+        return None;
+    }
+    positional.next().map(|(index, _)| index)
 }
 
 /// Replaces an installed guest CLI with the Windows CLI for commands owned by the host.
@@ -97,22 +129,12 @@ pub fn run_host_daemon_command(arguments: &[std::ffi::OsString]) -> io::Result<(
         let distribution = std::env::var_os("WSL_DISTRO_NAME")
             .ok_or_else(|| io::Error::other("this terminal is outside WSL"))?;
         let mut command = std::process::Command::new(host_program()?);
-        // Interop does not translate a CLI argument naming a backup or export destination.
-        if let [group, verb, rest @ ..] = arguments
-            && group == "data"
-            && (verb == "restore" || verb == "export")
-        {
-            command.arg(group).arg(verb);
-            let mut positional = false;
-            for item in rest {
-                if !positional && item.as_encoded_bytes().starts_with(b"-") {
-                    positional = item == "--";
-                    command.arg(item);
-                } else {
-                    let folder = std::path::absolute(item)?;
-                    command.arg(translated_path(&folder, crate::PathRules::Windows)?);
-                }
-            }
+        if let Some(index) = file_argument(arguments) {
+            let path = std::path::absolute(&arguments[index])?;
+            command
+                .args(&arguments[..index])
+                .arg(translated_path(&path, crate::PathRules::Windows)?)
+                .args(&arguments[index + 1..]);
         } else {
             command.args(options);
             if matches!(options, [group, verb] if group == "daemon" && verb == "bridge") {
@@ -194,9 +216,12 @@ fn translated_path(
         .arg(path)
         .output()?;
     let text = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
-    let path = text.trim_end_matches(['\r', '\n']);
-    if !output.status.success() || !target.names_complete_location(path) {
-        return Err(io::Error::other("WSL could not translate the folder path"));
+    let path = text.strip_suffix('\n').unwrap_or(text);
+    if !output.status.success()
+        || path.contains(['\r', '\n'])
+        || !target.names_complete_location(path)
+    {
+        return Err(io::Error::other("WSL could not translate the path"));
     }
     Ok(path.into())
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::project::ProjectId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::handle_id::handle_id;
 use crate::wire::integer::SafeInt;
@@ -529,6 +530,23 @@ impl WorkflowNodeKindSpec {
             |param_id| params.as_map().get(param_id).map(|value| &value.0),
             &self.params,
         )
+    }
+
+    /// Read the trigger's saved repository, using the caller's project only for kinds
+    /// without that setting. An unset value selects no project and a malformed id fails.
+    pub fn trigger_repository(
+        &self,
+        params: &JsonRecord,
+        fallback: Option<ProjectId>,
+    ) -> serde_json::Result<Option<ProjectId>> {
+        let Some(id) = self.repository_param() else {
+            return Ok(fallback);
+        };
+        params
+            .as_map()
+            .get(id.0.as_str())
+            .map(|value| serde_json::from_value(value.0.clone()))
+            .transpose()
     }
 
     /// The id of the kind's first top-level `project` leaf, which on a trigger kind is its

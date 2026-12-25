@@ -10,11 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::exit_codes::{ProcessEnding, exit_code_for_failure};
 
-/// Runs `body` connected to the instance's daemon, with a token the person's first Ctrl-C
-/// cancels, so each call the body makes through `call_until` settles as canceled. A Ctrl-C while
-/// the connection opens, or a second one while the body waits on its cancel's answer, ends the
-/// command as a canceled call. Fails as the connect or the body does, and `ClientError::Canceled`
-/// after such a Ctrl-C.
+/// Run `body` on the instance's daemon, giving it until the second Ctrl-C to clean up.
+/// Propagate connection and command failures, or `ClientError::Canceled` on Ctrl-C
+/// even if the operation already took effect.
 pub(crate) fn run_connected<T>(
     instance: &DaemonInstance,
     body: impl AsyncFnOnce(&DaemonConnection, &CancellationToken) -> anyhow::Result<T>,
@@ -22,16 +20,22 @@ pub(crate) fn run_connected<T>(
     run_listening_for_ctrl_c(async |ctrl_c| {
         let endpoint = daemon_endpoint(instance)?;
         let connection = tokio::select! {
-            connected = DaemonConnection::connect(endpoint) => connected?,
+            biased;
             _ = ctrl_c.recv() => return Err(ClientError::Canceled.into()),
+            connected = DaemonConnection::connect(endpoint) => connected?,
         };
         let cancel = CancellationToken::new();
         let outcome = tokio::select! {
-            outcome = body(&connection, &cancel) => outcome,
+            biased;
             () = cancel_on_ctrl_c(ctrl_c, &cancel) => Err(ClientError::Canceled.into()),
+            outcome = body(&connection, &cancel) => outcome,
         };
         connection.close().await;
-        outcome
+        if cancel.is_cancelled() {
+            Err(ClientError::Canceled.into())
+        } else {
+            outcome
+        }
     })
 }
 

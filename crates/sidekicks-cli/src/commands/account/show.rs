@@ -6,9 +6,9 @@ use sidekicks_contracts::account::sign_in::{
     UNUSED_SIGN_IN_DAYS,
 };
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_std::terminal_text::strip_terminal_controls;
 
 use super::next_state;
+use crate::commands::one_line;
 
 /// Reads just the initial state. Fails if the service cannot supply it.
 pub(super) async fn show(client: &JsonRpcClient) -> anyhow::Result<String> {
@@ -32,8 +32,7 @@ pub(super) async fn show(client: &JsonRpcClient) -> anyhow::Result<String> {
 
 /// The name comes from the hosted account and must stay on one terminal line.
 pub(super) fn signed_in_as(name: &str) -> String {
-    let name = strip_terminal_controls(name.as_bytes()).replace(['\n', '\t'], " ");
-    format!("Signed in as {name}")
+    format!("Signed in as {}", one_line(name))
 }
 
 /// The signed-out line shared by the account and daemon status commands.

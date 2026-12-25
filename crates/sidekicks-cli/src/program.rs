@@ -29,6 +29,7 @@ use crate::commands::daemon::{
 };
 use crate::commands::data::{DataCommand, run_data_command};
 use crate::commands::open::{OpenArgs, open};
+use crate::commands::workflow::{WorkflowArgs, run_workflow_command};
 use crate::exit_codes::{ExitCode, ProcessEnding, exit_code_for_failure};
 
 /// The program's arguments; each command joins [`Command`].
@@ -66,6 +67,8 @@ enum Command {
     Data(DataCommand),
     /// Open a sidekicks:// address in the app.
     Open(OpenArgs),
+    /// Manage saved workflows and their runs.
+    Workflow(WorkflowArgs),
 }
 
 /// Runs the program over `args` (the program's name first) and answers how the process ends. Help
@@ -163,6 +166,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
         Command::Daemon(command) => run_daemon_command(&command, context),
         Command::Data(command) => run_data_command(&command, context),
         Command::Open(args) => open(&args),
+        Command::Workflow(args) => run_workflow_command(&args, context),
     }
 }
 

@@ -9,7 +9,6 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension as _};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
-use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -338,20 +337,15 @@ impl RunCommands {
         let mut project_id = request.project_id;
         if is_node_run
             && request.session_id.is_none()
-            && let Some(repository) = self
+            && let Some(kind) = self
                 .engine
                 .reloader
                 .kinds
                 .kind_of(&WorkflowNode::from(&route.trigger))
-                .and_then(|kind| kind.spec.repository_param())
         {
-            project_id = route
-                .trigger
-                .params
-                .as_map()
-                .get(repository.0.as_str())
-                .map(|value| serde_json::from_value::<ProjectId>(value.0.clone()))
-                .transpose()
+            project_id = kind
+                .spec
+                .trigger_repository(&route.trigger.params, project_id)
                 .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         }
         receipt.own_folder = request.session_id.is_none() && project_id.is_none();

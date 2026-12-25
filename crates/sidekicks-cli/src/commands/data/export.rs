@@ -3,9 +3,9 @@
 //! once it is done. A Ctrl-C stops the export, and the command ends as the Ctrl-C does.
 
 use std::io::Write;
-use std::path::{self, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
 use clap::Args;
 use futures::StreamExt as _;
 use sidekicks_client::error::ClientError;
@@ -15,10 +15,10 @@ use sidekicks_contracts::daemon::data::{
     DaemonDataExportStartRequest, DaemonDataExportSubscribe, DaemonDataExportSubscribeRequest,
     DataExportJobId, DataExportProgress,
 };
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_std::number::LocalNumberFormat;
 
 use crate::command_context::CommandContext;
+use crate::commands::{one_line, service_path};
 use crate::connected_command::run_connected;
 use crate::exit_codes::ExitCode;
 
@@ -36,16 +36,7 @@ pub(crate) fn export_data<Output: Write, ErrorOutput: Write>(
     args: &ExportArgs,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let folder = path::absolute(&args.folder)
-        .with_context(|| format!("could not resolve {}", args.folder.display()))?;
-    let destination = folder
-        .into_os_string()
-        .into_string()
-        .map_err(|folder| anyhow!("the folder's path is not text: {}", folder.display()))
-        .and_then(|folder| {
-            FilesystemPath::new(folder.clone())
-                .with_context(|| format!("the folder's path cannot be sent: {folder}"))
-        })?;
+    let destination = service_path(&args.folder)?;
     let stderr = &mut context.stderr;
     let numbers = LocalNumberFormat::read();
     let exported = run_connected(&context.instance, async |connection, cancel| {
@@ -90,16 +81,16 @@ pub(crate) fn export_data<Output: Write, ErrorOutput: Write>(
                     return Ok(format!(
                         "Exported {} to {}.\n",
                         describe_session_count(sessions_exported.get(), &numbers),
-                        path.as_str()
+                        one_line(path.as_str())
                     ));
                 }
                 DataExportProgress::Failed { message } => {
-                    return Err(anyhow!("the export failed: {}", message.as_str()));
+                    return Err(anyhow!("the export failed: {}", one_line(message.as_str())));
                 }
                 DataExportProgress::Canceled { path } => {
                     return Err(anyhow!(
                         "the export was canceled; {} holds what was written before it stopped",
-                        path.as_str()
+                        one_line(path.as_str())
                     ));
                 }
             }
