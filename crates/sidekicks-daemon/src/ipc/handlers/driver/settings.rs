@@ -233,7 +233,7 @@ async fn read_section(
 ) -> Result<ProviderSection, HandlerError> {
     let driver = sources.providers.lookup(id)?;
     let descriptor = sources.providers.descriptor(id)?;
-    let places = installations.readings(id, &inputs.paths).await?;
+    let places = installations.readings(id, &inputs.paths).await?.places;
     let knobs = inputs.knobs.knobs_of(id);
     let values = inputs.rows.as_map().get(id).cloned().unwrap_or_default();
     let (rows, options) =

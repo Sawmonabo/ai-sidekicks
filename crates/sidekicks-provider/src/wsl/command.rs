@@ -12,7 +12,7 @@ use sidekicks_platforms::{FileFacts, PathRules, ProgramStart, Spawner, windows_d
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
-use super::{GuestHome, GuestInstall, Request, user_home};
+use super::{GuestHome, GuestInstall, GuestTarget, Request, user_home};
 use crate::command_search::{CommandScope, ProviderCommandSearch, list_command_folders};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
@@ -93,7 +93,7 @@ impl GuestHome {
             version_arguments,
         };
         let read = async {
-            let mut stream = wsl::open(spawner, &self.place, &request).await?;
+            let mut stream = GuestTarget::Selected(self).open(spawner, &request).await?;
             stream.read_reply::<()>().await?;
             stream.reply(environment).await?;
             stream
@@ -259,15 +259,12 @@ pub async fn run_installer(
 ) -> io::Result<InstallOutcome> {
     let request = Request::Install(install);
     // The open input stream distinguishes an active install from an explicit stop.
-    let mut stream = if automatic {
-        wsl::observe(spawner, place, &request)
-            .await?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "The distribution stopped.")
-            })?
+    let target = if automatic {
+        GuestTarget::Running(place)
     } else {
-        wsl::open(spawner, place, &request).await?
+        GuestTarget::Current(place)
     };
+    let mut stream = target.open(spawner, &request).await?;
     tokio::select! {
         result = stream.read_reply() => return result,
         () = stop.cancelled() => stream.write_u8(0).await?,

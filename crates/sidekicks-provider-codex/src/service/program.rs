@@ -123,7 +123,7 @@ impl CodexProgramResolver for CodexGuestProgram {
         async move {
             let updated = sidekicks_provider::wsl::prepare_home(
                 &self.spawner,
-                &self.guest.place,
+                sidekicks_provider::wsl::GuestTarget::Selected(&self.guest),
                 &DESCRIPTOR,
                 None,
             )

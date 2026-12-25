@@ -17,7 +17,7 @@ use sidekicks_provider::driver::session_control::PurgeSessionParams;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_provider::spawned_version::parse_cli_version_report;
-use sidekicks_provider::wsl::{GuestHome, guest_child_process, read_build};
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, guest_child_process, read_build};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::OnceCell;
@@ -108,7 +108,7 @@ impl Request {
         if matches!(self, Self::NamesSocket { .. } | Self::PeerSend { .. }) {
             return RuleFileRequest::send_if_running(
                 spawner,
-                &guest.place,
+                GuestTarget::Selected(guest),
                 DESCRIPTOR.provider_id(),
                 &FileRequest::Session(self, None),
             )

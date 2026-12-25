@@ -42,6 +42,14 @@ mod watch_commands;
 
 type Key = (ProviderId, Option<Place>);
 
+/// The settings rows and whether any saved distribution was left out of this list.
+pub(super) struct InstallationReadings {
+    /// The entries for the native host and the distributions currently known.
+    pub(super) places: Vec<ProviderPlaceReading>,
+    /// A previously checked distribution has no current WSL 2 row.
+    pub(super) missing_distribution: bool,
+}
+
 /// The latest reading lives in the database. Only the running checks and jobs need a lock.
 pub(crate) struct Installations {
     providers: Arc<ProviderRegistry>,
@@ -122,7 +130,7 @@ impl Installations {
         &self,
         id: &ProviderId,
         paths: &ProviderCommandPathValues,
-    ) -> Result<Vec<ProviderPlaceReading>, HandlerError> {
+    ) -> Result<InstallationReadings, HandlerError> {
         // Sample before reading the store so a finishing check cannot clear its indicator on
         // an older reading. Its completion wakes the feed for the committed result.
         let checking = lock(&self.checking).clone();
@@ -181,7 +189,15 @@ impl Installations {
                 });
             }
         }
-        Ok(readings)
+        let missing_distribution = rows.iter().any(|row| {
+            matches!(&row.place, Some(Place::Wsl(place)) if !distributions
+                .iter()
+                .any(|current| current.version == 2 && current.place == *place))
+        });
+        Ok(InstallationReadings {
+            places: readings,
+            missing_distribution,
+        })
     }
 
     async fn discover(&self) -> Result<(), HandlerError> {

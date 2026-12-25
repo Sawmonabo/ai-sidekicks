@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::rules::{
@@ -22,7 +22,7 @@ use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, Operation};
 
 use super::error::DriverError;
-use crate::wsl::GuestHome;
+use crate::wsl::{GuestHome, GuestScope, GuestTarget};
 
 /// An attached project in the place where the provider reads its settings.
 #[derive(Clone, Serialize, Deserialize)]
@@ -89,10 +89,9 @@ pub trait ProviderRules {
 /// A driver's file operation, dispatched to the same driver in the distribution.
 #[derive(Serialize, Deserialize)]
 pub struct RuleFileRequest {
-    /// The driver that knows the file format.
-    pub provider: ProviderId,
-    /// The driver's request, made from provider replies and daemon-resolved paths.
-    pub input: Value,
+    provider: ProviderId,
+    scope: GuestScope,
+    input: Value,
 }
 
 impl Operation for RuleFileRequest {
@@ -143,18 +142,15 @@ impl RuleSources {
     /// Fails if the guest cannot prepare the home.
     pub async fn guest_for_account(
         &self,
-        guest: &Arc<GuestHome>,
+        guest: &GuestHome,
         descriptor: &crate::driver::ProviderDescriptor,
         account: Option<&ProviderAccountId>,
     ) -> Result<Arc<GuestHome>, DriverError> {
-        let Some(id) = account else {
-            return Ok(Arc::clone(guest));
-        };
         let mut home = crate::wsl::prepare_home(
             &self.spawner,
-            &guest.place,
+            GuestTarget::Selected(guest),
             descriptor,
-            Some((&self.registry, id)),
+            account.map(|id| (self.registry.as_ref(), id)),
         )
         .await
         .map_err(internal)?;
@@ -164,22 +160,41 @@ impl RuleSources {
 }
 
 impl RuleFileRequest {
-    fn new(provider: ProviderId, input: &impl Serialize) -> Result<Self, DriverError> {
+    /// Refuse a new server with different roots before dispatching or preparing its helpers.
+    /// Fails if the selected guest's data folder or host mount changed.
+    pub async fn into_checked(self, spawner: &Spawner) -> io::Result<(ProviderId, Value)> {
+        // Server-wide cleanup uses only an account id. It must still release its watches
+        // when the private mount has gone away.
+        if let GuestScope::Selected(roots) = self.scope {
+            roots.checked(spawner).await?;
+        }
+        Ok((self.provider, self.input))
+    }
+
+    fn new(
+        scope: GuestScope,
+        provider: ProviderId,
+        input: &impl Serialize,
+    ) -> Result<Self, DriverError> {
         Ok(Self {
+            scope,
             provider,
             input: serde_json::to_value(input).map_err(internal)?,
         })
     }
 
     /// Performs an operation only while the distribution is serving. A disconnected server
-    /// returns no answer and stays asleep.
+    /// returns no answer and stays asleep. Use a selected target for all file operations.
+    /// A place alone permits only releasing server state by id.
     pub async fn send_if_running<T: serde::de::DeserializeOwned>(
         spawner: &Spawner,
-        place: &WslPlace,
+        target: GuestTarget<'_>,
         provider: ProviderId,
         input: &impl Serialize,
     ) -> Result<Option<T>, DriverError> {
-        let request = Self::new(provider, input)?;
+        let place = target.place();
+        let scope = target.scope();
+        let request = Self::new(scope, provider, input)?;
         let reply: Option<Result<Value, RuleRefusal>> =
             wsl::request_if_running(spawner, place, &request)
                 .await
@@ -199,10 +214,10 @@ impl RuleFileRequest {
         provider: ProviderId,
         input: &impl Serialize,
     ) -> Result<T, DriverError> {
-        let request = Self::new(provider, input)?;
-        let reply: Result<Value, RuleRefusal> = wsl::request(spawner, &guest.place, &request)
-            .await
-            .map_err(internal)?;
+        let target = GuestTarget::Selected(guest);
+        let request = Self::new(target.scope(), provider, input)?;
+        let reply: Result<Value, RuleRefusal> =
+            target.request(spawner, &request).await.map_err(internal)?;
         serde_json::from_value(reply?).map_err(internal)
     }
 }

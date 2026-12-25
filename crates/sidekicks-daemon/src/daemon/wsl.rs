@@ -126,9 +126,10 @@ impl Guest {
             }
             RuleFileRequest::SERVICE => {
                 let request: RuleFileRequest = serde_json::from_value(arguments)?;
+                let (provider, input) = request.into_checked(&self.spawner).await?;
                 let driver = crate::provider_table::PROVIDER_REGISTRATIONS
                     .iter()
-                    .find(|driver| driver.descriptor.id == request.provider.as_str())
+                    .find(|driver| driver.descriptor.id == provider.as_str())
                     .ok_or_else(|| io::Error::other("unknown rule provider"))?;
                 let repositories = super::process::providers::ResolvedRepositories(
                     sidekicks_workspace::repo::root_resolver::RepoRootResolver::new(
@@ -140,7 +141,7 @@ impl Guest {
                     spawner: self.spawner.clone(),
                     bun: super::bun::GuestBun::shared(&self.spawner).await?,
                 };
-                let result = (driver.rule_files)(services, request.input).await?;
+                let result = (driver.rule_files)(services, input).await?;
                 stream.reply(&result).await
             }
             sidekicks_agent::wsl::Request::<()>::SERVICE => {

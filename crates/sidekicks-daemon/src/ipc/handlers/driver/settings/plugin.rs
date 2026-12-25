@@ -85,7 +85,7 @@ impl Changes {
                 .await?
                 .settings
                 .provider_command_paths;
-            let places = self.installations.readings(&provider, &paths).await?;
+            let places = self.installations.readings(&provider, &paths).await?.places;
             if !places.iter().any(|reading| {
                 same_place(reading.place.as_ref(), place.as_ref())
                     && matches!(

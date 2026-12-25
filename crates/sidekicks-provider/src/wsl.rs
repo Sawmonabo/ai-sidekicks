@@ -26,8 +26,8 @@ pub use watch::wait_for_change;
 pub use crate::command::channel::guest::guest_child_process;
 pub use command::{executable, inspect, read_build, run_installer};
 pub use home::{
-    DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, GuestRoots, account_guest,
-    prepare_home, session_distribution, session_guest,
+    DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, GuestRoots, GuestScope,
+    GuestTarget, account_guest, prepare_home, session_distribution, session_guest,
 };
 pub use loopback::ProviderLoopback;
 pub use process::{
@@ -85,6 +85,8 @@ pub enum Request {
     Prepare {
         /// The server's distribution, retained by the launch.
         place: WslPlace,
+        /// Previously selected roots when this request continues a read.
+        scope: GuestScope,
         /// The provider whose home conventions apply.
         provider: ProviderId,
         /// An account running in this place, absent for an unauthenticated probe.
@@ -223,10 +225,12 @@ pub async fn serve(
         }
         Request::Prepare {
             place,
+            scope,
             provider,
             account,
         } => {
-            let home = home::resolve(spawner, place, descriptor(&provider)?, account).await?;
+            let home =
+                home::resolve(spawner, place, scope, descriptor(&provider)?, account).await?;
             stream.reply(&home).await
         }
         Request::CheckAccountHome {
@@ -235,7 +239,7 @@ pub async fn serve(
             account,
         } => {
             let provider = descriptor(&provider)?;
-            let folders = roots.checked(spawner)?.clone();
+            let folders = roots.checked(spawner).await?.clone();
             tokio::task::spawn_blocking(move || {
                 for data in [&folders.data, &folders.mounted_data] {
                     crate::account::credential_home::check_guest_home(data, provider, &account)?;
@@ -246,7 +250,7 @@ pub async fn serve(
             stream.reply(&()).await
         }
         Request::IsManagedProfile { roots, folder } => {
-            let data = &roots.checked(spawner)?.data;
+            let data = &roots.checked(spawner).await?.data;
             let managed =
                 crate::account::credential_home::is_managed_profile(data, &folder).await?;
             stream.reply(&managed).await
@@ -257,7 +261,7 @@ pub async fn serve(
             command,
             version_arguments,
         } => {
-            let data = roots.checked(spawner)?.data.clone();
+            let data = roots.checked(spawner).await?.data.clone();
             stream.reply(&()).await?;
             let environment = stream.read_reply().await?;
             let resolved = command::launch_build(
@@ -274,7 +278,7 @@ pub async fn serve(
         Request::Launch { roots } => {
             let is_provider = roots.is_some();
             if let Some(roots) = roots {
-                roots.checked(spawner)?;
+                roots.checked(spawner).await?;
             }
             process::serve(spawner, stream, is_provider, None).await
         }
@@ -297,7 +301,7 @@ pub async fn serve(
             socket,
             lock,
         } => {
-            roots.checked(spawner)?;
+            roots.checked(spawner).await?;
             socket::inspect(spawner, &socket, lock, stream).await
         }
         Request::Listen => loopback::listen(stream).await,
@@ -339,16 +343,12 @@ pub async fn inspect_socket(
     lock: Option<(PathBuf, std::time::Duration)>,
 ) -> io::Result<(bool, Option<GuestVacancy>)> {
     let reserve = lock.is_some();
-    let mut stream = wsl::open(
-        spawner,
-        &guest.place,
-        &Request::ServiceSocket {
-            roots: guest.roots(),
-            socket: socket.to_owned(),
-            lock,
-        },
-    )
-    .await?;
+    let request = Request::ServiceSocket {
+        roots: guest.roots(),
+        socket: socket.to_owned(),
+        lock,
+    };
+    let mut stream = GuestTarget::Selected(guest).open(spawner, &request).await?;
     let listening: bool = stream.read_reply().await?;
     let vacancy = if reserve && !listening {
         Some(GuestVacancy(stream, guest.selected_program()?))

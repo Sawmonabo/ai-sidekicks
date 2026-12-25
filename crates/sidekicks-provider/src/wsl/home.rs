@@ -139,9 +139,15 @@ impl DistributionHomes {
         let descriptor = registry
             .provider_descriptor(&account.provider)
             .ok_or(AccountFoldersError::NotFound)?;
-        let mut home = prepare_registered(&self.spawner, &place, descriptor, registry, &account)
-            .await
-            .map_err(|error| AccountFoldersError::Read(Box::new(error)))?;
+        let mut home = prepare_registered(
+            &self.spawner,
+            GuestTarget::Current(&place),
+            descriptor,
+            registry,
+            &account,
+        )
+        .await
+        .map_err(|error| AccountFoldersError::Read(Box::new(error)))?;
         home.command = crate::installation::command_override(
             paths,
             &account.provider,
@@ -154,19 +160,16 @@ impl DistributionHomes {
 
 async fn prepare_registered(
     spawner: &Spawner,
-    place: &WslPlace,
+    target: GuestTarget<'_>,
     descriptor: &ProviderDescriptor,
     registry: &ProviderAccountRegistry,
     account: &RegisteredAccount,
 ) -> io::Result<GuestHome> {
-    let request = Request::Prepare {
-        place: place.clone(),
-        provider: descriptor.provider_id(),
-        account: Some(account.account_id.clone()),
-    };
-    let home = wsl::request(spawner, place, &request).await?;
+    let home = target
+        .prepare(spawner, descriptor, Some(account.account_id.clone()))
+        .await?;
     registry
-        .record_distribution_home(account, place)
+        .record_distribution_home(account, target.place())
         .await
         .map_err(io::Error::other)?;
     Ok(home)
@@ -176,6 +179,9 @@ async fn prepare_registered(
 /// sign-in folder is shared between copies of the account home.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestHome {
+    // A read may keep using this server but may never start a replacement.
+    #[serde(skip)]
+    running_only: bool,
     /// Set only on the copy returned for a specific resolved executable.
     #[serde(skip)]
     pub(super) selected: Option<GuestExecutable>,
@@ -205,6 +211,120 @@ pub struct GuestHome {
     pub account: Option<GuestAccount>,
 }
 
+/// Whether a host operation may start a distribution and which paths it can use.
+#[derive(Clone, Copy)]
+pub enum GuestTarget<'a> {
+    /// A new selection that can start the server.
+    Current(&'a WslPlace),
+    /// A passive read or update by id through a server already running there.
+    Running(&'a WslPlace),
+    /// Continue on the original storage roots with the same permission to start the server.
+    Selected(&'a GuestHome),
+}
+
+impl<'a> From<&'a WslPlace> for GuestTarget<'a> {
+    fn from(place: &'a WslPlace) -> Self {
+        Self::Current(place)
+    }
+}
+
+impl<'a> GuestTarget<'a> {
+    /// Which distribution may answer this call.
+    pub(crate) fn place(self) -> &'a WslPlace {
+        match self {
+            Self::Current(place) | Self::Running(place) => place,
+            Self::Selected(guest) => &guest.place,
+        }
+    }
+
+    /// The expected roots to check before the guest uses a retained path.
+    pub(crate) fn scope(self) -> GuestScope {
+        match self {
+            Self::Current(_) | Self::Running(_) => GuestScope::Current,
+            Self::Selected(guest) => GuestScope::Selected(guest.roots()),
+        }
+    }
+
+    /// Whether an operation must leave the distribution stopped if its channel closes.
+    pub fn running_only(self) -> bool {
+        match self {
+            Self::Current(_) => false,
+            Self::Running(_) => true,
+            Self::Selected(guest) => guest.running_only,
+        }
+    }
+
+    /// Never reconnect a passive caller, including after a prior successful request.
+    pub(crate) async fn request<T: serde::de::DeserializeOwned>(
+        self,
+        spawner: &Spawner,
+        operation: &impl wsl::Operation,
+    ) -> io::Result<T> {
+        if self.running_only() {
+            wsl::request_if_running(spawner, self.place(), operation)
+                .await?
+                .ok_or_else(stopped)
+        } else {
+            wsl::request(spawner, self.place(), operation).await
+        }
+    }
+
+    /// Keep the same wake policy on streams used by command resolution and launch.
+    pub(crate) async fn open(
+        self,
+        spawner: &Spawner,
+        operation: &impl wsl::Operation,
+    ) -> io::Result<wsl::WslStream> {
+        if self.running_only() {
+            wsl::observe(spawner, self.place(), operation)
+                .await?
+                .ok_or_else(stopped)
+        } else {
+            wsl::open(spawner, self.place(), operation).await
+        }
+    }
+
+    async fn prepare(
+        self,
+        spawner: &Spawner,
+        provider: &ProviderDescriptor,
+        account: Option<ProviderAccountId>,
+    ) -> io::Result<GuestHome> {
+        let request = Request::Prepare {
+            place: self.place().clone(),
+            scope: self.scope(),
+            provider: provider.provider_id(),
+            account,
+        };
+        let mut home: GuestHome = self.request(spawner, &request).await?;
+        home.running_only = self.running_only();
+        Ok(home)
+    }
+}
+
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "The distribution stopped.")
+}
+
+/// Which storage roots may serve a request.
+#[derive(Serialize, Deserialize)]
+pub enum GuestScope {
+    /// Use the running service's own paths.
+    Current,
+    /// Refuse a server whose storage differs from these previously resolved paths.
+    Selected(GuestRoots),
+}
+
+impl GuestScope {
+    /// Check before any path-dependent operation, including creating account folders.
+    pub(crate) async fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
+        match self {
+            Self::Current => active_folders(spawner).await,
+            Self::Selected(roots) => roots.checked(spawner).await,
+        }
+    }
+}
+
 /// The storage paths observed when the host selected this distribution. A replacement
 /// guest must confirm both before the host uses any paths it retained.
 #[derive(Serialize, Deserialize)]
@@ -215,17 +335,37 @@ pub struct GuestRoots {
 
 impl GuestRoots {
     /// Returns the active roots only if they still name this selected home.
-    pub(crate) fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
-        let folders = guest_folders(spawner)?;
-        if self.data.as_os_str() != folders.data.as_os_str()
-            || self.mounted_data.as_os_str() != folders.mounted_data.as_os_str()
-        {
+    pub(crate) async fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
+        let folders = active_folders(spawner).await?;
+        self.require(folders)?;
+        Ok(folders)
+    }
+
+    fn matches(&self, data: &Path, mounted_data: &Path) -> bool {
+        self.data.as_os_str() == data.as_os_str()
+            && self.mounted_data.as_os_str() == mounted_data.as_os_str()
+    }
+
+    fn require(&self, folders: &wsl::GuestFolders) -> io::Result<()> {
+        if !self.matches(&folders.data, &folders.mounted_data) {
             return Err(io::Error::other(
                 "the distribution's storage folders changed",
             ));
         }
-        Ok(folders)
+        Ok(())
     }
+}
+
+// A running server can lose its Windows mount after it first resolved the paths.
+async fn active_folders(spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
+    let folders = guest_folders(spawner)?;
+    let current = tokio::task::spawn_blocking(wsl::runtime_folders).await??;
+    GuestRoots {
+        data: current.data,
+        mounted_data: current.mounted_data,
+    }
+    .require(folders)?;
+    Ok(folders)
 }
 
 /// A provider's local configuration and central sign-in, both in the guest's spelling.
@@ -257,6 +397,11 @@ impl GuestHome {
         })
     }
 
+    /// Whether a service already running there can use this selection's paths.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        self.place == other.place && self.roots().matches(&other.data, &other.mounted_data)
+    }
+
     /// The original guest roots to verify after a reconnect.
     pub(crate) fn roots(&self) -> GuestRoots {
         GuestRoots {
@@ -272,7 +417,7 @@ impl GuestHome {
             roots: self.roots(),
             folder: folder.to_owned(),
         };
-        wsl::request(spawner, &self.place, &request).await
+        GuestTarget::Selected(self).request(spawner, &request).await
     }
 
     /// Checks this distribution's local and mounted account folders before using a shared
@@ -288,7 +433,8 @@ impl GuestHome {
             provider: provider.provider_id(),
             account: account.clone(),
         };
-        wsl::request::<()>(spawner, &self.place, &request)
+        GuestTarget::Selected(self)
+            .request::<()>(spawner, &request)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))
     }
@@ -314,35 +460,32 @@ impl GuestHome {
 }
 
 /// Prepares a distribution's launch folders. It never reads, copies or moves sign-in data.
-pub async fn prepare_home(
+pub async fn prepare_home<'a>(
     spawner: &Spawner,
-    place: &WslPlace,
+    target: impl Into<GuestTarget<'a>>,
     provider: &ProviderDescriptor,
     account: Option<(&ProviderAccountRegistry, &ProviderAccountId)>,
 ) -> io::Result<GuestHome> {
+    let target = target.into();
     if let Some((registry, id)) = account {
         let account = registry.read(id.clone()).await.map_err(io::Error::other)?;
         if account.provider != provider.provider_id() {
             return Err(io::ErrorKind::NotFound.into());
         }
-        return prepare_registered(spawner, place, provider, registry, &account).await;
+        return prepare_registered(spawner, target, provider, registry, &account).await;
     }
-    let request = Request::Prepare {
-        place: place.clone(),
-        provider: provider.provider_id(),
-        account: None,
-    };
-    wsl::request(spawner, place, &request).await
+    target.prepare(spawner, provider, None).await
 }
 
 pub(super) async fn resolve(
     spawner: &Spawner,
     place: WslPlace,
+    scope: GuestScope,
     provider: &'static ProviderDescriptor,
     account: Option<ProviderAccountId>,
 ) -> io::Result<GuestHome> {
+    let folders = scope.checked(spawner).await?;
     let environment = guest_environment(spawner)?.snapshot();
-    let folders = guest_folders(spawner)?;
     let account = if let Some(id) = account {
         let mounted = home_path(&folders.mounted_data, &id);
         let folders = folders.clone();
@@ -379,6 +522,7 @@ pub(super) async fn resolve(
         .map_err(io::Error::other)?
         .deny_paths;
     Ok(GuestHome {
+        running_only: false,
         selected: None,
         command: None,
         scratch: crate::scratch_folder::provider_scratch_folder(&folders.data),

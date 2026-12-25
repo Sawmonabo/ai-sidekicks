@@ -11,7 +11,7 @@ use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::account::credential_home::{home_path, is_account_home};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::RuleFileRequest;
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 
 use super::SetupCopies;
 use crate::DESCRIPTOR;
@@ -56,7 +56,12 @@ pub(crate) async fn forget_in_distributions(
     let places = running_distributions(spawner).borrow().clone();
     let request = FileRequest::Session(Request::ForgetSetup(account.clone()), None);
     let results = futures::future::join_all(places.iter().map(|place| {
-        RuleFileRequest::send_if_running::<()>(spawner, place, DESCRIPTOR.provider_id(), &request)
+        RuleFileRequest::send_if_running::<()>(
+            spawner,
+            GuestTarget::Running(place),
+            DESCRIPTOR.provider_id(),
+            &request,
+        )
     }))
     .await;
     for result in results {

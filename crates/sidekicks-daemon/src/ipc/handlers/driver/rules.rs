@@ -1,6 +1,8 @@
 //! Provider files are read anew for each call, scoped to registered homes and attached projects.
 //! A client can request a revoke by the digest of a rule, never by path or text.
 
+use std::collections::HashSet;
+use std::io;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -21,10 +23,11 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
-use sidekicks_provider::driver::contract::rules::{RuleProject, RuleSources};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::rules::{RuleProject, RuleRefusal, RuleSources};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::posture::{CURATED_CREDENTIAL_POLICY_REF, ExecutionPostureService};
-use sidekicks_provider::wsl::prepare_home;
+use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use sidekicks_workspace::project::records::ProjectRecords;
 
 use super::installation::Installations;
@@ -73,35 +76,49 @@ pub(crate) fn register(
     )
 }
 
+struct RuleInventory {
+    sources: Vec<RuleSources>,
+    // The rule id alone cannot identify a place whose files were unavailable.
+    skipped: bool,
+}
+
 impl RuleMethods {
-    async fn sources(&self, provider: &ProviderId) -> Result<Vec<RuleSources>, HandlerError> {
+    async fn inventory(&self, provider: &ProviderId) -> Result<RuleInventory, HandlerError> {
         let descriptor = self.providers.descriptor(provider)?;
         let settings = self.installations.settings.read().await?;
-        let places = self
+        let readings = self
             .installations
             .readings(provider, &settings.settings.provider_command_paths)
             .await?;
-        let stopped = self.installations.stopped();
+        let mut skipped = readings.missing_distribution;
         let accounts = self.accounts.list(Some(provider.clone())).await?;
         let projects = self.projects.read_attached_roots().await?;
         let mut sources = Vec::new();
-        for reading in places {
-            if !matches!(
-                reading.installation,
-                Some(ProviderInstallation::Installed { .. })
-            ) {
-                continue;
-            }
-            let guest = if let Some(Place::Wsl(place)) = &reading.place {
-                if stopped
-                    .as_ref()
-                    .is_some_and(|list| list.as_slice().contains(place))
-                {
+        for reading in readings.places {
+            match reading.installation {
+                Some(ProviderInstallation::Installed { .. }) => {}
+                Some(
+                    ProviderInstallation::NoBuildForSystem {}
+                    | ProviderInstallation::DistributionNeedsWsl2 {},
+                ) => continue,
+                Some(
+                    ProviderInstallation::Indeterminate {} | ProviderInstallation::NotInstalled {},
+                )
+                | None => {
+                    skipped = true;
                     continue;
                 }
-                let mut guest = prepare_home(&self.spawner, place, descriptor, None)
-                    .await
-                    .map_err(internal)?;
+            }
+            let guest = if let Some(Place::Wsl(place)) = &reading.place {
+                let target = GuestTarget::Running(place);
+                let mut guest = match prepare_home(&self.spawner, target, descriptor, None).await {
+                    Ok(guest) => guest,
+                    Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+                        skipped = true;
+                        continue;
+                    }
+                    Err(error) => return Err(internal(error)),
+                };
                 guest.command = reading.command_path.map(|path| path.as_str().to_owned());
                 Some(Arc::new(guest))
             } else {
@@ -134,7 +151,19 @@ impl RuleMethods {
                 spawner: self.spawner.clone(),
             });
         }
-        Ok(sources)
+        let reached = sources
+            .iter()
+            .filter_map(|source| source.guest.as_ref().map(|guest| &guest.place))
+            .collect::<HashSet<_>>();
+        skipped |= accounts
+            .iter()
+            .flat_map(|account| &account.distribution_homes)
+            .chain(projects.iter().filter_map(|root| match &root.place {
+                Some(Place::Wsl(place)) => Some(place),
+                Some(Place::Windows(_)) | None => None,
+            }))
+            .any(|place| !reached.contains(place));
+        Ok(RuleInventory { sources, skipped })
     }
 
     async fn list(
@@ -144,7 +173,7 @@ impl RuleMethods {
         let driver = self.providers.lookup(&provider)?;
         let mut rules = Vec::new();
         let mut ignored = Vec::new();
-        for source in self.sources(&provider).await? {
+        for source in self.inventory(&provider).await?.sources {
             let reading = driver.list_standing_rules(source).await?;
             rules.extend(reading.rows);
             ignored.extend(reading.ignored);
@@ -163,13 +192,21 @@ impl RuleMethods {
     ) -> Result<ProviderStandingRuleRevokeResponse, HandlerError> {
         let driver = self.providers.lookup(&request.provider)?;
         let mut outcome = ProviderStandingRuleRevokeOutcome::AlreadyAbsent;
-        for source in self.sources(&request.provider).await? {
+        let inventory = self.inventory(&request.provider).await?;
+        let incomplete = inventory.skipped || inventory.sources.is_empty();
+        for source in inventory.sources {
             outcome = driver
                 .revoke_standing_rule(source, request.rule_id.clone())
                 .await?;
             if outcome == ProviderStandingRuleRevokeOutcome::Revoked {
                 break;
             }
+        }
+        if outcome == ProviderStandingRuleRevokeOutcome::AlreadyAbsent && incomplete {
+            return Err(DriverError::from(RuleRefusal::Refused(
+                "Some settings are unavailable, so the rule could not be checked.".into(),
+            ))
+            .into());
         }
         Ok(ProviderStandingRuleRevokeResponse {
             rule_id: request.rule_id,
@@ -185,7 +222,7 @@ impl RuleMethods {
         let mut entries = Vec::new();
         let mut denies = Vec::new();
         let mut ignored = Vec::new();
-        for source in self.sources(&provider).await? {
+        for source in self.inventory(&provider).await?.sources {
             let native;
             let built_in = if let Some(guest) = &source.guest {
                 &guest.deny_paths

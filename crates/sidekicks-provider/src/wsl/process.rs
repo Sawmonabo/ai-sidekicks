@@ -143,16 +143,18 @@ pub async fn launch(
     command: GuestCommand,
     secret: Option<(&str, &SecretString)>,
 ) -> io::Result<GuestChild> {
-    let (place, roots, selected) = match target {
+    let (target, roots, selected) = match target {
         GuestLaunch::Provider(home) => (
-            &home.place,
+            super::GuestTarget::Selected(home),
             Some(home.roots()),
             Some(home.selected_program()?),
         ),
-        GuestLaunch::Tool(place) if secret.is_none() => (place, None, None),
+        GuestLaunch::Tool(place) if secret.is_none() => {
+            (super::GuestTarget::Current(place), None, None)
+        }
         GuestLaunch::Tool(_) => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let stream = wsl::open(spawner, place, &Request::Launch { roots }).await?;
+    let stream = target.open(spawner, &Request::Launch { roots }).await?;
     launch_on_stream(stream, selected, command, secret).await
 }
 

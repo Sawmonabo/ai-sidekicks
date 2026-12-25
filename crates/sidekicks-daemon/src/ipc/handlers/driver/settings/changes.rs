@@ -194,6 +194,7 @@ impl Changes {
                     if !installations
                         .readings(&provider, &paths)
                         .await?
+                        .places
                         .iter()
                         .any(|reading| {
                             matches!(
@@ -270,7 +271,8 @@ impl Changes {
                 let inputs = installations.settings.read().await?.settings;
                 let places = installations
                     .readings(&provider, &inputs.provider_command_paths)
-                    .await?;
+                    .await?
+                    .places;
                 let current = inputs
                     .provider_settings
                     .as_map()
