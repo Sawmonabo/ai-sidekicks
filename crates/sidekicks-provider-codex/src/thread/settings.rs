@@ -311,6 +311,7 @@ pub(crate) fn compose_codex_thread_resume_params(
         runtime_workspace_roots: None,
         sandbox: None,
         service_tier: None,
+        use_search_mcp: None,
     }
 }
 
@@ -336,6 +337,7 @@ pub(crate) fn compose_codex_bare_thread_resume_params(thread_id: String) -> Thre
         sandbox: None,
         service_tier: None,
         thread_id,
+        use_search_mcp: None,
     }
 }
 
@@ -373,6 +375,7 @@ pub(crate) fn compose_codex_thread_fork_params(
         sandbox: None,
         service_tier: None,
         thread_source: None,
+        use_search_mcp: None,
     }
 }
 

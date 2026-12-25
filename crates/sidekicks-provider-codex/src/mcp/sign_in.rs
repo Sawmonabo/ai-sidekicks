@@ -608,6 +608,7 @@ async fn run_login(
                     name: name.as_str().to_owned(),
                     thread_id: thread_id.clone(),
                     client_registration: None,
+                    environment_id: None,
                     scopes: None,
                     timeout_secs: Some(i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX)),
                 },

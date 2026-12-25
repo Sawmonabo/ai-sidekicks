@@ -31,13 +31,14 @@ CREATE TABLE session_voice_calls (
   session_id TEXT NOT NULL,
   provider_name TEXT NOT NULL,
   account_id TEXT NOT NULL,
-  model TEXT NOT NULL,
+  model TEXT, -- NULL when the provider could not identify the model
   after_sequence INTEGER NOT NULL, -- position among the session's other charges
   elapsed_ms INTEGER NOT NULL CHECK(elapsed_ms >= 0),
   usd_micros INTEGER CHECK(usd_micros IS NULL OR usd_micros >= 0)
 ) STRICT;
 CREATE INDEX idx_session_voice_calls ON session_voice_calls(session_id);
-CREATE INDEX idx_unpriced_voice_calls ON session_voice_calls(call_id) WHERE usd_micros IS NULL;
+CREATE INDEX idx_unpriced_voice_calls ON session_voice_calls(call_id)
+  WHERE usd_micros IS NULL AND model IS NOT NULL;
 CREATE INDEX idx_session_voice_notices ON session_events(session_id, sequence DESC)
   WHERE type='session.notice.posted' AND CASE WHEN json_valid(payload) THEN
   json_extract(payload, '$.kind') IN ('voiceStarted','voiceEnded') END;

@@ -21,7 +21,8 @@ use sidekicks_provider::driver::contract::params_and_results::GetCapabilitiesRes
 
 use crate::app_server_protocol::{
     SKILLS_LIST_METHOD, THREAD_COMPACT_START_METHOD, THREAD_GOAL_CLEAR_METHOD,
-    THREAD_GOAL_SET_METHOD, THREAD_START_METHOD, TURN_START_METHOD, TURN_STEER_METHOD,
+    THREAD_GOAL_GET_METHOD, THREAD_GOAL_SET_METHOD, THREAD_START_METHOD, TURN_START_METHOD,
+    TURN_STEER_METHOD,
 };
 use crate::capabilities::read_codex_capabilities;
 use crate::service::supervisor::CodexService;
@@ -54,9 +55,13 @@ const fn detection_of(flag: DriverCapabilityFlag) -> CapabilityDetection {
                 probe_names: &[TURN_STEER_METHOD],
             }
         }
-        // The setter alone would report a build that cannot clear a goal as fully capable.
+        // A replacement must first read the existing goal so a failed start can restore it.
         DriverCapabilityFlag::SessionGoals => CapabilityDetection::Probed {
-            probe_names: &[THREAD_GOAL_SET_METHOD, THREAD_GOAL_CLEAR_METHOD],
+            probe_names: &[
+                THREAD_GOAL_GET_METHOD,
+                THREAD_GOAL_SET_METHOD,
+                THREAD_GOAL_CLEAR_METHOD,
+            ],
         },
         DriverCapabilityFlag::ContextCompaction => CapabilityDetection::Probed {
             probe_names: &[THREAD_COMPACT_START_METHOD],

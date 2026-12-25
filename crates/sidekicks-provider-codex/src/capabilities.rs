@@ -150,6 +150,7 @@ async fn read_catalog(
                     cursor,
                     include_hidden: None,
                     limit: None,
+                    model_provider: None,
                 },
             )
             .await?;
@@ -247,11 +248,11 @@ impl CodexModelCatalogReader {
             .ok_or("skipping a row that is not an object")?;
         let id =
             read_catalog_text(row, "id").ok_or("skipping a row with an unreadable model id")?;
+        let name = read_catalog_text(row, "displayName")
+            .ok_or("skipping a row with an unreadable display name")?;
         if !self.seen_ids.insert(id.as_str().to_owned()) {
             return Err("skipping a duplicate model id");
         }
-        let name = read_catalog_text(row, "displayName")
-            .ok_or("skipping a row with an unreadable display name")?;
         let (tier_ids, fast) = self.read_service_tiers(row, &id, place, diagnostics);
         // Absent, not empty, when the model publishes no tier: it has no speed selection. The
         // standard level leads so a person can ask for it back, never doubled.

@@ -12,7 +12,7 @@ Talking instead of typing, on Claude Code and on Codex, with the same keys: `/vo
 The mode, the call voice and the dictation language are keys in the machine's settings file, read and written through the preload bridge's `machineSettings.read()` / `machineSettings.write(change)` ([§Settings Surface Reads And Writes](./settings-payloads.md#settings-surface-reads-and-writes)):
 
 - `voice.mode`: `hold` or `tap`, one for every provider, default `hold`.
-- `voice.callVoice`: the voice a spoken call answers in, picked on the `Voice` row of Settings › Providers › Codex, under the line `Applies from the next call.`, whose choices `voice.list` gives. Missing, the call takes Codex's own `realtime.voice` where the person's Codex settings set one, and Codex's default where they do not; a pick is sent as `voice` on each `thread/realtime/start`, so it applies from the next call.
+- `voice.callVoice` holds the app-wide speaking voice preference across sign-ins. Preserve it and any session override while Codex lacks independent selection. Never apply either by writing account settings or sending an unsupported field. Once independent selection works, resolve the session override or global choice at call start.
 - `voice.dictationLanguage`: the language dictation sends, picked on the `Dictation language` row of Settings › Providers › Claude Code, under the line `Also the language Claude Code replies in. Applies to sessions started later.`. Missing, it follows Claude Code's own `language` as the person's Claude Code settings give it; a pick is passed to the app's Claude Code sessions as `language` in `--settings`, so it also sets the language Claude Code replies in there.
 
 `/voice settings` in a session opens Settings › Providers at that session's provider, on its voice row. No method here carries the mode, and nothing is written into any provider's own configuration. From another device the device in hand is the microphone: dictation's frames reach the machine over the encrypted relay, and a call's offer and answer pass through the machine. The speech socket and `thread/realtime/appendSpeech` are the daemon's own, and no client calls them.
@@ -32,7 +32,11 @@ The window mints a private UUID for each start. Only the issuing connection and 
 | `voice.call.subscribe` | `subscription` | `VoiceOperation` | `VoiceCallFrame` (stream) |
 | `voice.list` | `query` | `VoiceListRequest` | `VoiceListResponse` |
 
-Voice on an account whose sign-in kind its provider gives no voice (on Claude Code, an API-key or cloud-provider account) is refused with `voice.accountNotEntitled` (403) on `voice.state.update` and on each start, `data.fields` `{reason: signInKindNotEntitled, provider}`, `provider` the session's, and the strip draws one sentence, the same on every provider: `Voice isn't available on <account>.` A provider or installed build without voice refuses `voice.dictation.start` and `voice.call.start` with `provider.capability.unsupported`, `data.fields` `{providerId, leg}` with `leg` `dictation` or `voiceCall`. `voice.call.start` refuses with `voice.call.startFailed` (503) when the provider's realtime service or the network failed before its answer arrived, with `provider.account.notAuthenticated` when the provider refused the account's sign-in, with `provider.account.allowanceExhausted` (429) when the account's allowance is spent, and with `provider.timeout` when no answer came in time. `voice.dictation.start` and `voice.call.start` in a session voice is not on in refuse with `voice.notOn` (409). A second start in the same session stops the recording or call in progress without canceling it, keeping its words, and starts the new one. `voice.list {provider}` is answered by that provider's driver: an id no driver answers is refused `provider.notFound`, a provider without a spoken call `provider.capability.unsupported` with `leg` `voiceCall`, and a list call the provider fails `provider.unavailable` with its own words.
+A dictation-only account without entitlement refuses `voice.state.update` and `voice.dictation.start` with `voice.accountNotEntitled` (403) and `{reason: signInKindNotEntitled, provider}`. The strip reads `Voice isn't available on <account>.` A call has its own checks. Starting either operation or turning voice on can report a missing session, provider or current account (`session.notFound`, `provider.notFound`, `provider.account.notRegistered`). A start without the requested leg refuses `provider.capability.unsupported` with `{providerId, leg}`, where `leg` is `dictation` or `voiceCall`. A start outside the active session refuses `voice.notOn` (409). Starting again ends the previous operation and keeps its words.
+
+A call requires the admitted account and a ready session. An unavailable service or connection refuses `provider.unavailable`. A signed-out account refuses `provider.account.notAuthenticated`. A confirmed spent allowance refuses `provider.account.allowanceExhausted` (429). An unanswered request can return `provider.timeout`. A failed start, including an unreadable sign-in, returns `voice.call.startFailed` (503). No voice display read is required.
+
+`voice.list` reads the [speaking voice](../../reference/provider-wire/codex.md#threadrealtime--realtime-voice-gated) for the selected account on an existing connection. An unknown provider refuses `provider.notFound`, and a provider without a call leg refuses `provider.capability.unsupported` with `leg` set to `voiceCall`. A failed lookup, stale target, missing connection or unmatched selection yields `selectedName: null`. On opening or changing sign-in, clear the old name and discard stale replies. Show the next-call name read-only with `Follows Codex` beneath it. When unknown, show just `Follows Codex`. Never infer the voice of an ongoing call.
 
 ```ts
 // Which session voice is on in, or null when it is off: the request of `voice.state.update`, its
@@ -93,8 +97,8 @@ type VoiceDictationFailure =
   | { reason: "serviceError"; message: string };
 
 // A Codex call, started at the first hold or tap of Space once voice is on there. The daemon passes
-// the offer in `thread/realtime/start` with the voice picked in the machine's settings file, where
-// one is picked, and the session's earlier spoken exchange, and returns Codex's answer.
+// the offer in `thread/realtime/start` on that session's existing thread, includes the earlier
+// spoken exchange and returns Codex's answer.
 interface VoiceCallStartRequest extends VoiceOperation {
   sessionId: SessionId;
   offerSdp: string; // non-empty
@@ -119,16 +123,13 @@ type VoiceCallEndCause =
   | { cause: "closed"; reason: string | null }
   | { cause: "error"; message: string }; // non-empty
 
-// The provider whose voices are listed; the handler asks that provider's driver, so no shared code
-// branches on which provider it is.
+// The current account shown when the provider's settings opened.
 interface VoiceListRequest {
   provider: ProviderId;
+  accountId: ProviderAccountId;
 }
-// The voices the provider offers a call (Codex's own `v1` list) and the one it uses until the
-// person picks another, for the `Voice` row in that provider's section of Settings › Providers. The
-// pick is written to the machine's settings file, never into the provider's configuration.
+// Read-only display for the next call. An unavailable selection yields null.
 interface VoiceListResponse {
-  voices: string[]; // each non-empty
-  defaultVoice: string; // non-empty
+  selectedName: string | null; // non-empty when known
 }
 ```

@@ -13,6 +13,7 @@ use strum::VariantArray;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::provider::account::record::ProviderAccountId;
 use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -357,24 +358,26 @@ pub enum VoiceCallFrame {
     Error(VoiceCallErrorFrame),
 }
 
-/// `voice.list`: the provider whose voices are asked for; its driver answers.
+/// `voice.list` reads the provider's selection for the next call on the current account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceListRequest {
     /// The provider.
     pub provider: ProviderId,
+    /// The account shown when the settings opened.
+    pub account_id: ProviderAccountId,
 }
 
-/// The voices the provider offers a call, and the one it uses until the person picks another.
+/// The provider's display name for the next call, when known.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceListResponse {
-    /// The voices.
-    pub voices: Vec<NonEmptyText>,
-    /// The voice used until the person picks another.
-    pub default_voice: NonEmptyText,
+    /// `null` when the account changed or its live service cannot confirm the selection.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<NonEmptyText>")]
+    pub selected_name: Option<NonEmptyText>,
 }
 
 methods! {
@@ -385,7 +388,10 @@ methods! {
             mutating: true,
             params: VoiceState,
             result: VoiceState,
-            refusals: [SessionNotFound, VoiceAccountNotEntitled],
+            refusals: [
+                SessionNotFound, ProviderNotFound, ProviderAccountNotRegistered,
+                VoiceAccountNotEntitled,
+            ],
         },
         /// Follows which session voice is on in.
         VoiceStateSubscribe = subscription "voice.state.subscribe" {
@@ -402,6 +408,8 @@ methods! {
             result: EmptyPayload,
             refusals: [
                 SessionNotFound,
+                ProviderNotFound,
+                ProviderAccountNotRegistered,
                 VoiceNotOn,
                 VoiceAccountNotEntitled,
                 ProviderCapabilityUnsupported,
@@ -436,8 +444,10 @@ methods! {
             result: VoiceCallStartResponse,
             refusals: [
                 SessionNotFound,
+                ProviderNotFound,
+                ProviderAccountNotRegistered,
                 VoiceNotOn,
-                VoiceAccountNotEntitled,
+                ProviderUnavailable,
                 ProviderCapabilityUnsupported,
                 VoiceCallStartFailed,
                 ProviderAccountNotAuthenticated,
@@ -460,12 +470,12 @@ methods! {
             emission: VoiceCallFrame,
             refusals: [VoiceNotOn],
         },
-        /// The voices the provider offers a call.
+        /// Reads the speaking voice on an existing provider connection.
         VoiceList = query "voice.list" {
             mutating: false,
             params: VoiceListRequest,
             result: VoiceListResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
         },
     ];
 }

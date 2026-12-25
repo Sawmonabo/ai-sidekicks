@@ -231,30 +231,43 @@ impl CallLog for SpokenLog {
 
     fn duration<'a>(
         &'a self,
-        model: &'a str,
+        model: Option<&'a str>,
         rate: Option<u64>,
         duration: Duration,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             let elapsed_ms = u64::try_from(duration.as_millis())?;
             let prices = self.prices.require_port()?;
-            prices.mark_in_use(&[model]).await;
-            let per_second = prices
-                .table()
-                .row(model)
-                .and_then(|row| row.input_cost_per_second);
-            let cost = quote_call(per_second, rate, elapsed_ms)?.map(|price| i64::from(price.0));
-            self.writer.write(vec![WriteStatement{
-                sql:Cow::Borrowed("INSERT INTO session_voice_calls
+            let cost = if let Some(model) = model {
+                prices.mark_in_use(&[model]).await;
+                let per_second = prices
+                    .table()
+                    .row(model)
+                    .and_then(|row| row.input_cost_per_second);
+                quote_call(per_second, rate, elapsed_ms)?.map(|price| i64::from(price.0))
+            } else {
+                None
+            };
+            self.writer
+                .write(vec![WriteStatement {
+                    sql: Cow::Borrowed(
+                        "INSERT INTO session_voice_calls
                     (session_id, provider_name, account_id, model, elapsed_ms, usd_micros, after_sequence)
                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, COALESCE(MAX(sequence),0)
-                    FROM session_events WHERE session_id=?1"),
-                bindings:StatementBindings::Positional(vec![
-                    self.session.text().as_str().to_owned().into(),self.provider.as_str().to_owned().into(),self.account.as_str().to_owned().into(),
-                    model.to_owned().into(),i64::try_from(elapsed_ms)?.into(),cost.into()
-                ]),expected_row_count:Some(1)
-            }]).await?;
-            if cost.is_none() {
+                    FROM session_events WHERE session_id=?1",
+                    ),
+                    bindings: StatementBindings::Positional(vec![
+                        self.session.text().as_str().to_owned().into(),
+                        self.provider.as_str().to_owned().into(),
+                        self.account.as_str().to_owned().into(),
+                        model.map(str::to_owned).into(),
+                        i64::try_from(elapsed_ms)?.into(),
+                        cost.into(),
+                    ]),
+                    expected_row_count: Some(1),
+                }])
+                .await?;
+            if model.is_some() && cost.is_none() {
                 prices.call_unpriced();
             }
             Ok(())

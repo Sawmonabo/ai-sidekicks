@@ -9,15 +9,20 @@ import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 export function ProviderDisclosure({
   control,
   actions,
+  onOpenChange,
   children,
 }: {
   readonly control: SettingsControl;
   readonly actions?: ReactNode;
+  readonly onOpenChange?: (open: boolean) => void;
   readonly children: ReactNode;
 }): React.JSX.Element {
   const hintId = useId();
   return (
-    <Collapsible.Root className="meridian-settings-provider__disclosure">
+    <Collapsible.Root
+      className="meridian-settings-provider__disclosure"
+      onOpenChange={(open) => onOpenChange?.(open)}
+    >
       <div className="meridian-settings-provider__summary">
         <Collapsible.Trigger
           className="meridian-disclosure-trigger meridian-settings-provider__trigger"

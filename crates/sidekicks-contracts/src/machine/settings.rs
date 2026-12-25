@@ -356,14 +356,13 @@ pub enum VoiceMode {
     Tap,
 }
 
-/// Voice's settings. `callVoice`, the voice a spoken call answers in, and `dictationLanguage`, the
-/// language dictation hears, are `null` until picked, while the provider's own value is followed.
+/// Voice preferences across sign-ins. The speaking voice and dictation language default to `null`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VoiceSettings {
     /// How Space works.
     pub mode: VoiceMode,
-    /// The voice a spoken call answers in.
+    /// The app-wide preference, preserved while the provider lacks per-call voice selection.
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>")]
     pub call_voice: Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>,

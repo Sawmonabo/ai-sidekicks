@@ -142,6 +142,7 @@ pub(super) async fn delete_conversation(
         .request_within(
             THREAD_DELETE_METHOD,
             &ThreadDeleteParams {
+                saved_side_chat_ids: None,
                 thread_id: thread_id.to_owned(),
             },
             CODEX_THREAD_DELETE_TIMEOUT,

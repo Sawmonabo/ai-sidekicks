@@ -93,9 +93,11 @@ impl Active {
                     .ok_or_else(|| start_failed("The voice service sent no peer answer."));
                 self.answer(answer);
             }
-            THREAD_REALTIME_STARTED_METHOD => self
-                .call
-                .started(&self.model, voices::minute_rate(&self.model)),
+            THREAD_REALTIME_STARTED_METHOD => {
+                let model = self.model.as_deref();
+                self.call
+                    .started(model, model.and_then(voices::minute_rate));
+            }
             THREAD_REALTIME_CLOSED_METHOD => {
                 return Some(if let Some(error) = lock(&self.failure).take() {
                     End::Error(error)

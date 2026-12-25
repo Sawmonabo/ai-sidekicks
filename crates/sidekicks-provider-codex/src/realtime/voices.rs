@@ -1,73 +1,97 @@
-//! The account supplies both its available voices and the effective default.
+//! An account can report its next speaking voice. A call uses its own thread's model.
+
+use std::path::Path;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
-use sidekicks_contracts::voice::VoiceListResponse;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use std::path::Path;
+use sidekicks_provider::driver::read_current_account;
+use sidekicks_provider::record_readers::{read_non_empty_string, read_non_empty_text};
 
+use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
-    THREAD_REALTIME_LIST_VOICES_METHOD, ThreadRealtimeListVoicesParams,
+    ACCOUNT_VOICE_SETTINGS_READ_METHOD, AccountVoiceSettingsReadParams,
 };
+use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
 use crate::config_read::read_codex_config;
-use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
+use crate::lifecycle::CodexDriver;
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
 #[derive(Deserialize)]
 struct Reply {
-    voices: Voices,
+    selected: NonEmptyText,
+    voices: Vec<Value>,
+}
+
+/// Use an existing shared connection, or an existing pinned one on the same account.
+/// Looking at settings must never prepare a home, start a server or write a selection.
+pub(super) async fn selected_name(
+    driver: &CodexDriver,
+    account: &ProviderAccountId,
+) -> Option<NonEmptyText> {
+    let accounts = &driver.parts().ok()?.ports.provider_accounts;
+    let current = || read_current_account(accounts, DESCRIPTOR.provider_id());
+    if current().await.ok()? != *account {
+        return None;
+    }
+    let service = driver.registry.live_account_service(account).await.ok()??;
+    let connection = service.connection().ok()?;
+    let reply = {
+        // Keep a switch away and back from attributing the other account's answer to this one.
+        let _read = service.lease_turn();
+        if !service.serves_account(account) {
+            return None;
+        }
+        connection
+            .request_within(
+                ACCOUNT_VOICE_SETTINGS_READ_METHOD,
+                &AccountVoiceSettingsReadParams {
+                    spoken_language: None,
+                },
+                CODEX_ACCOUNT_READ_TIMEOUT,
+            )
+            .await
+            .ok()?
+    };
+    let registered = driver.registry.live_account_service(account).await.ok()??;
+    if current().await.ok()? != *account
+        || !Arc::ptr_eq(&service, &registered)
+        || !Arc::ptr_eq(&connection, &service.connection().ok()?)
+    {
+        return None;
+    }
+    let Reply { selected, voices } = read_codex_object(reply.get())?;
+    let voice = voices
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|row| read_non_empty_string(row, "voice") == Some(selected.as_str()))?;
+    read_non_empty_text(voice, "name").filter(|name| !name.as_str().trim().is_empty())
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Voices {
-    v1: Vec<NonEmptyText>,
-    default_v1: NonEmptyText,
+struct CallConfig {
+    experimental_realtime_ws_model: Option<NonEmptyText>,
 }
 
-pub(super) struct Settings {
-    pub(super) list: VoiceListResponse,
-    pub(super) model: String,
-}
-
-/// Reads a pick in the conversation's own project, or the current account for the settings page.
-pub(super) async fn settings(
+/// The V3 start response does not report a model. Only a successful read with no override
+/// implies Codex's V3 default. An unreadable configuration leaves the duration unpriced.
+pub(super) async fn call_model(
     connection: &CodexAppServerConnection,
-    folder: Option<&Path>,
-) -> Result<Settings, CodexError> {
-    let params: ThreadRealtimeListVoicesParams = serde_json::from_value(serde_json::json!({}))
-        .expect("the voice list takes an empty object");
-    let (reply, config) = tokio::try_join!(
-        connection.request(THREAD_REALTIME_LIST_VOICES_METHOD, &params),
-        read_codex_config::<Value>(connection, folder, false)
-    )?;
-    let voices = read_codex_object::<Reply>(reply.get())
-        .ok_or_else(|| unreadable_reply(THREAD_REALTIME_LIST_VOICES_METHOD))?
-        .voices;
-    let picked = config
-        .config
-        .pointer("/realtime/voice")
-        .and_then(Value::as_str);
-    let default_voice = voices
-        .v1
-        .iter()
-        .find(|voice| Some(voice.as_str()) == picked)
-        .cloned()
-        .unwrap_or(voices.default_v1);
-    let model = config
-        .config
-        .pointer("/realtime/model")
-        .or_else(|| config.config.get("experimental_realtime_ws_model"))
-        .and_then(Value::as_str)
-        .unwrap_or("gpt-live-1-codex")
-        .to_owned();
-    Ok(Settings {
-        list: VoiceListResponse {
-            voices: voices.v1,
-            default_voice,
-        },
-        model,
-    })
+    folder: &Path,
+) -> Option<String> {
+    let config = tokio::time::timeout(
+        CODEX_ACCOUNT_READ_TIMEOUT,
+        read_codex_config::<CallConfig>(connection, Some(folder), false),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    Some(config.config.experimental_realtime_ws_model.map_or_else(
+        || "gpt-live-1.1-codex".to_owned(),
+        NonEmptyText::into_string,
+    ))
 }
 
 /// Published duration prices, in micro-dollars per minute. Token-priced models have no

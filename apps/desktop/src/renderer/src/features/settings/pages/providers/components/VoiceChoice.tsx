@@ -1,8 +1,7 @@
-import { useCallback } from "react";
+import { useId, useMemo } from "react";
+import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { VOICE_DICTATION_LANGUAGES, type VoiceKind } from "@ai-sidekicks/contracts/voice";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
@@ -10,6 +9,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { MachineSettingRow } from "#renderer/features/settings/components/MachineSettingRow.js";
 import { PreferenceChoiceRow } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
+import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
 import { useSettingsFileLoadingDelay } from "#renderer/features/settings/hooks/useSettingsFileLoadingDelay.js";
 import { VOICE_CONTROLS } from "../controls.js";
 
@@ -18,50 +18,69 @@ const languages = VOICE_DICTATION_LANGUAGES.map((code) => names.of(code) ?? code
   (left, right) => left.localeCompare(right),
 );
 
-/** An unset choice follows this provider, even if the provider later changes its own default. */
+/** Only the open panel needs the provider's next-call setting. Dictation is a local choice. */
 export function VoiceChoice({
-  section,
   kind,
-  hasAccounts,
-  hasDefault,
-}: {
+  section,
+  accountId,
+}: VoiceSettings & { readonly kind: VoiceKind }): React.JSX.Element {
+  return kind === "call" ? (
+    <SpeakingVoice section={section} accountId={accountId} />
+  ) : (
+    <DictationLanguage section={section} />
+  );
+}
+
+interface VoiceSettings {
   readonly section: ProviderSection;
-  readonly kind: VoiceKind;
-  readonly hasAccounts: boolean;
-  readonly hasDefault: boolean;
-}): React.JSX.Element {
+  readonly accountId: ProviderAccountId | undefined;
+}
+
+function SpeakingVoice({ section, accountId }: VoiceSettings): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const id = useId();
+  const read = useMemo(
+    () =>
+      accountId === undefined
+        ? undefined
+        : (signal: AbortSignal) =>
+            callDaemon(bridge, "voice.list", { provider: section.provider, accountId }, { signal }),
+    [accountId, bridge, section.provider],
+  );
+  const { reply } = useDaemonRead(read);
+  const name = reply?.status === "served" ? reply.value.selectedName : null;
+  return (
+    <PreferenceRow
+      control={VOICE_CONTROLS.call}
+      controlElementId={id}
+      descriptionLines={[]}
+      changedFromDefault={undefined}
+      renderControl={() => (
+        <output id={id} tabIndex={0}>
+          {name !== null && (
+            <>
+              {name}
+              <br />
+            </>
+          )}
+          <span className="meridian-settings-page__aside">Follows {section.name}</span>
+        </output>
+      )}
+    />
+  );
+}
+
+function DictationLanguage({ section }: { readonly section: ProviderSection }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const preferences = useMachineSettings(bridge);
   const delayed = useSettingsFileLoadingDelay(preferences.snapshot, useClock());
-  const read = useCallback(
-    (signal: AbortSignal) =>
-      callDaemon(bridge, "voice.list", { provider: section.provider }, { signal }),
-    [bridge, section.provider],
-  );
-  // The live voice list comes from the default account. Dictation languages are local.
-  const { reply, retry } = useDaemonRead(kind === "call" && hasDefault ? read : undefined);
-  const list = reply?.status === "served" ? reply.value : undefined;
-  const member = kind === "call" ? "callVoice" : "dictationLanguage";
   const voice = preferences.settings.voice;
-  const value = voice[member] ?? "";
-  const choices = kind === "call" ? (list?.voices ?? []) : languages;
-  const defaultOption = {
-    value: "",
-    label:
-      list === undefined
-        ? `Follow ${section.name}`
-        : `Follow ${section.name} · ${list.defaultVoice}`,
-  };
-  const description =
-    kind === "dictation"
-      ? `Also the language ${section.name} replies in. Applies to sessions started later.`
-      : hasDefault
-        ? "Applies from the next call."
-        : hasAccounts
-          ? `Set a default account for ${section.name} to choose a voice.`
-          : `Sign in to ${section.name} to choose a voice.`;
-  const descriptionLines = [description];
-  const control = VOICE_CONTROLS[kind];
+  const value = voice.dictationLanguage ?? "";
+  const defaultOption = { value: "", label: `Follow ${section.name}` };
+  const descriptionLines = [
+    `Also the language ${section.name} replies in. Applies to sessions started later.`,
+  ];
+  const control = VOICE_CONTROLS.dictation;
   return (
     <MachineSettingRow
       preferences={preferences}
@@ -70,32 +89,26 @@ export function VoiceChoice({
       descriptionLines={descriptionLines}
       isPastLoadingDelay={delayed}
       renderControlRow={() => (
-        <>
-          <PreferenceChoiceRow
-            control={control}
-            descriptionLines={descriptionLines}
-            value={value}
-            defaultOption={defaultOption}
-            isPending={preferences.isPending("voice") || (kind === "call" && !list)}
-            options={[
-              defaultOption,
-              ...(value !== "" && !choices.includes(value)
-                ? [{ label: value, value, isDisabled: true }]
-                : []),
-              ...choices.map((option) => ({ label: option, value: option })),
-            ]}
-            onChoose={(selected) =>
-              preferences.choose("voice", { ...voice, [member]: selected === "" ? null : selected })
-            }
-          />
-          {reply?.status === "refused" ? (
-            <InlineRefusal
-              code={reply.refusal.code}
-              detail={refusedActWords("load voices", reply.refusal)}
-              onTryAgain={retry}
-            />
-          ) : null}
-        </>
+        <PreferenceChoiceRow
+          control={control}
+          descriptionLines={descriptionLines}
+          value={value}
+          defaultOption={defaultOption}
+          isPending={preferences.isPending("voice")}
+          options={[
+            defaultOption,
+            ...(value !== "" && !languages.includes(value)
+              ? [{ label: value, value, isDisabled: true }]
+              : []),
+            ...languages.map((option) => ({ label: option, value: option })),
+          ]}
+          onChoose={(selected) =>
+            preferences.choose("voice", {
+              ...voice,
+              dictationLanguage: selected === "" ? null : selected,
+            })
+          }
+        />
       )}
     />
   );

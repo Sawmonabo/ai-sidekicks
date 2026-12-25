@@ -87,6 +87,7 @@ impl CodexSessionEstablishment {
                     permissions: None,
                     service_tier: None,
                     thread_source: None,
+                    use_search_mcp: None,
                 },
             )
             .await?;

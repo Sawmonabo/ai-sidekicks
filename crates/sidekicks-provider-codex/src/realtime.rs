@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex, Weak};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::voice::{VoiceCallStartResponse, VoiceListResponse};
+use sidekicks_contracts::voice::VoiceCallStartResponse;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
-use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::voice::call::{Call, CallRequest, End};
 use sidekicks_provider::voice::{VoiceCallLeg, VoiceProvider};
 use sidekicks_std::mutex_lock::lock;
@@ -29,13 +29,13 @@ use crate::app_server_protocol::{
 };
 use crate::auth_status::{CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account};
 use crate::lifecycle::{CodexDriver, internal};
+use crate::rate_limits::thread_rate_limits;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::slots::no_live_session_refusal;
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 use crate::usage_limit_signal::classify_codex_usage_limit_signal;
 use spoken_turns::SpokenTurns;
-use voices::settings;
 
 mod frames;
 mod spoken_turns;
@@ -55,7 +55,7 @@ struct Active {
     thread: String,
     service: Arc<CodexService>,
     connection: Arc<CodexAppServerConnection>,
-    model: String,
+    model: Option<String>,
     id: String,
     answer: Mutex<Option<oneshot::Sender<Answer>>>,
     turns: Mutex<SpokenTurns>,
@@ -74,21 +74,8 @@ impl VoiceCallLeg for CodexDriver {
         voices::minute_rate(model)
     }
 
-    fn list_voices(&self) -> BoxFuture<'_, Result<VoiceListResponse, DriverError>> {
-        Box::pin(async move {
-            let parts = self.parts()?;
-            let account =
-                read_current_account(&parts.ports.provider_accounts, DESCRIPTOR.provider_id())
-                    .await?;
-            let guest = self.registry.preferred_guest(Some(&account)).await?;
-            self.registry
-                .read_on_account_home(&account, guest.as_ref(), |service| async move {
-                    let connection = service.connection()?;
-                    Ok::<_, CodexError>(settings(&connection, None).await?.list)
-                })
-                .await
-                .map_err(|error| refusal(error, RefusalCode::ProviderUnavailable))
-        })
+    fn speaking_voice(&self, account: ProviderAccountId) -> BoxFuture<'_, Option<NonEmptyText>> {
+        Box::pin(async move { voices::selected_name(self, &account).await })
     }
 
     fn start_call(&self, request: CallRequest) -> BoxFuture<'_, Answer> {
@@ -98,29 +85,71 @@ impl VoiceCallLeg for CodexDriver {
                 .sessions
                 .views
                 .conversation(request.session)
+                .filter(|view| view.provider_account_id == request.account)
                 .ok_or_else(|| no_live_session_refusal(request.session))?;
-            let connection = view.service.connection()?;
-            if matches!(
-                read_codex_account(&connection, CODEX_ACCOUNT_READ_TIMEOUT).await?,
-                CodexAccountReading::SignedOut
-            ) {
-                return Err(DomainError::new(
-                    "Sign in to start a call.",
-                    RefusalCode::ProviderAccountNotAuthenticated,
-                )
-                .into());
+            // Keep the admitted payer through the account reads and the offer's answer.
+            let _offer = view.service.lease_turn();
+            if !view.service.serves_account(&request.account) {
+                return Err(no_live_session_refusal(request.session).into());
             }
-            let account = view.provider_account_id;
-            let observed = view.service.rate_limit_observation_of(&account);
-            let generation = parts
+            let connection = view.service.connection()?;
+            let accounts = parts
                 .ports
                 .provider_accounts
                 .require_port()
-                .map_err(internal)?
-                .read_credential_generation(account.clone())
+                .map_err(internal)?;
+            let generation = accounts
+                .read_credential_generation(request.account.clone())
                 .await
                 .map_err(DriverError::Internal)?;
-            if let Some(signal) = classify_codex_usage_limit_signal(&observed, account, generation)
+            let folder = view
+                .cwd
+                .as_deref()
+                .map_or(view.working_directory.as_path(), std::path::Path::new);
+            let (sign_in, model, limits) = tokio::join!(
+                read_codex_account(&connection, CODEX_ACCOUNT_READ_TIMEOUT),
+                voices::call_model(&connection, folder),
+                thread_rate_limits(&connection, &view.thread_id),
+            );
+            let current_generation = accounts
+                .read_credential_generation(request.account.clone())
+                .await
+                .map_err(DriverError::Internal)?;
+            let current = self.sessions.views.conversation(request.session);
+            if generation != current_generation
+                || !view.service.serves_account(&request.account)
+                || !Arc::ptr_eq(&connection, &view.service.connection()?)
+                || !current.is_some_and(|current| {
+                    current.provider_account_id == request.account
+                        && current.thread_id == view.thread_id
+                        && Arc::ptr_eq(&current.service, &view.service)
+                })
+            {
+                return Err(start_failed(
+                    "The account or conversation changed. Try again.",
+                ));
+            }
+            match sign_in? {
+                CodexAccountReading::SignedIn { .. } => {}
+                CodexAccountReading::SignedOut => {
+                    return Err(DomainError::new(
+                        "Sign in to start a call.",
+                        RefusalCode::ProviderAccountNotAuthenticated,
+                    )
+                    .into());
+                }
+                CodexAccountReading::Unreadable => {
+                    return Err(start_failed(
+                        "Codex couldn't confirm the sign-in. Try again.",
+                    ));
+                }
+            }
+            if let Some(observed) = limits
+                && let Some(signal) = classify_codex_usage_limit_signal(
+                    &observed,
+                    view.provider_account_id,
+                    generation,
+                )
                 && let Some(boundary) = signal.reset_boundary
                 && boundary.resets_at.as_str() > WireInstant::now().as_str()
             {
@@ -130,13 +159,8 @@ impl VoiceCallLeg for CodexDriver {
                 )
                 .into());
             }
-            let choices = settings(&connection, Some(&view.working_directory))
-                .await
-                .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed))?;
-            let voice = request
-                .voice
-                .as_deref()
-                .unwrap_or_else(|| choices.list.default_voice.as_str());
+            view.service
+                .check_takes_new_work(THREAD_REALTIME_START_METHOD)?;
             let initial = request
                 .initial
                 .into_iter()
@@ -153,7 +177,6 @@ impl VoiceCallLeg for CodexDriver {
                 "transport": {"type": "webrtc", "sdp": request.offer.as_str()},
                 "clientManagedHandoffs": true,
                 "includeStartupContext": false,
-                "voice": voice,
                 "initialItems": initial,
                 "realtimeSessionId": id,
             }))
@@ -167,7 +190,7 @@ impl VoiceCallLeg for CodexDriver {
                 thread: view.thread_id,
                 service: view.service,
                 connection,
-                model: choices.model,
+                model,
                 id,
                 answer: Mutex::new(Some(answer)),
                 turns: Mutex::default(),

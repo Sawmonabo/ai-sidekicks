@@ -376,6 +376,8 @@ pub(crate) async fn read_codex_turn_reply(
     loop {
         let params = ThreadItemsListParams {
             cursor: cursor.clone().map(CodexItemsCursor::Page),
+            defer_images: None,
+            defer_output: None,
             limit: None,
             sort_direction: Some(SortDirection::Desc),
             thread_id: thread_id.to_owned(),
@@ -552,6 +554,8 @@ async fn read_items_page(
 ) -> Result<CodexPage, CodexError> {
     let params = ThreadItemsListParams {
         cursor,
+        defer_images: None,
+        defer_output: None,
         limit: Some(CODEX_TURNS_PAGE_LIMIT),
         sort_direction: None,
         thread_id: thread_id.to_owned(),
@@ -575,6 +579,7 @@ async fn read_turns_page(
 ) -> Result<Option<CodexPage>, CodexError> {
     let params = ThreadTurnsListParams {
         cursor,
+        defer_images: None,
         items_view: Some(items_view),
         limit: Some(limit),
         sort_direction: None,

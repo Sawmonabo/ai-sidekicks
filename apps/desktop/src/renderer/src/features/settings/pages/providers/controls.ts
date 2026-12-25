@@ -15,7 +15,7 @@ interface ApprovalSwitch<Member extends string> extends SettingsControl {
 /** The provider settings that can be reached from an active conversation. */
 export const VOICE_CONTROLS: Readonly<Record<VoiceKind, SettingsControl>> = {
   dictation: { id: voiceControlId("dictation"), label: "Dictation language" },
-  call: { id: voiceControlId("call"), label: "Voice" },
+  call: { id: voiceControlId("call"), label: "Speaking voice" },
 };
 
 /** The controls apply to every provider on this machine. */

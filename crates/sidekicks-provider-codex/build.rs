@@ -13,19 +13,19 @@ use serde_json::Value;
 use sha3::{Digest, Sha3_256};
 use typify::{TypeSpace, TypeSpaceSettings};
 
-/// Codex's app-server protocol schemas: the release's own compressed bundle, which its
-/// `app-server generate-json-schema --experimental` writes out.
+/// Codex's precomputed schemas, including experimental declarations. The connection negotiates
+/// capabilities independently of the definitions used to build the driver.
 const CODEX_PROTOCOL_BUNDLE: &str =
     "vendor/codex-app-server-protocol/app-server-exports-experimental.json.zst";
 
 /// The SHA3-256 of [`CODEX_PROTOCOL_BUNDLE`] as the release ships it.
 const CODEX_PROTOCOL_BUNDLE_SHA3_256: &str =
-    "0936f7ffb276be0d3a69ca2cf59a0e016dbaa79bfb8b457f6ac5d48209c975c2";
+    "d6fb440a20127fb26abce905bd6d6cbc880a2c23d8c7b1b581dabd5544074fec";
 
 /// The Codex release tag [`CODEX_PROTOCOL_BUNDLE`] comes from, named in a hash mismatch. The
 /// bundle names no version of its own, so its hash is the build's one check of the release; a
 /// newer release moves the file and its hash whole.
-const CODEX_PROTOCOL_RELEASE: &str = "rust-v0.166.0";
+const CODEX_PROTOCOL_RELEASE: &str = "rust-v0.180.0";
 
 /// The protocol types this driver sends, generated with every type they reach.
 const CODEX_SENT_TYPES: &[&str] = &[
@@ -33,7 +33,7 @@ const CODEX_SENT_TYPES: &[&str] = &[
     "ThreadMetadataUpdateParams",
     "ThreadRealtimeStartParams",
     "ThreadRealtimeStopParams",
-    "ThreadRealtimeListVoicesParams",
+    "AccountVoiceSettingsReadParams",
     "ThreadRealtimeAppendSpeechParams",
     "ThreadResumeParams",
     "ThreadForkParams",

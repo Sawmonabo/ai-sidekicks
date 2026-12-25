@@ -284,6 +284,7 @@ async fn fork_terminal(
                 sandbox: None,
                 service_tier: None,
                 thread_source: None,
+                use_search_mcp: None,
                 base_instructions: None,
                 developer_instructions: None,
                 approvals_reviewer: None,

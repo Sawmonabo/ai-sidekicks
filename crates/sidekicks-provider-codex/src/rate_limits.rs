@@ -17,8 +17,10 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{ACCOUNT_RATE_LIMITS_READ_METHOD, GetAccountRateLimitsParams};
+use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::errors::CodexError;
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::usage_limit_signal::{
     CodexRateLimitObservation, observe_codex_rate_limit_read, read_codex_epoch_seconds,
 };
@@ -64,6 +66,33 @@ enum Filing {
     Record,
     /// The caller records the whole set, so the filing only counts them as recorded.
     RecordedByCaller,
+}
+
+// The reset-credit details cost Codex a second lookup the rows never carry.
+fn rate_limit_params(thread_id: Option<String>) -> GetAccountRateLimitsParams {
+    GetAccountRateLimitsParams {
+        exclude_reset_credit_details: Some(true),
+        supports_luna_reserve: None,
+        thread_id,
+    }
+}
+
+/// Ask the loaded thread's provider about its current allowance. This reading does not
+/// replace the account-wide service readings, which can belong to a different provider.
+pub(crate) async fn thread_rate_limits(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Option<CodexRateLimitObservation> {
+    let reply = connection
+        .request_within(
+            ACCOUNT_RATE_LIMITS_READ_METHOD,
+            &rate_limit_params(Some(thread_id.to_owned())),
+            CODEX_ACCOUNT_READ_TIMEOUT,
+        )
+        .await
+        .ok()?;
+    let limits = read_codex_object(reply.get())?;
+    Some(observe_codex_rate_limit_read(&limits))
 }
 
 impl CodexRateLimitFiling {
@@ -118,11 +147,7 @@ impl CodexRateLimitFiling {
             .connection()?
             .request_ordered(
                 ACCOUNT_RATE_LIMITS_READ_METHOD,
-                // The reset-credit details cost Codex a second lookup the rows never carry.
-                &GetAccountRateLimitsParams {
-                    exclude_reset_credit_details: Some(true),
-                    supports_luna_reserve: None,
-                },
+                &rate_limit_params(None),
                 service.rate_limit_read_hook(),
             )
             .await?;

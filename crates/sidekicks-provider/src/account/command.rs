@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::ProviderInstallation;
 use sidekicks_platforms::{Spawner, wsl};
@@ -23,6 +24,21 @@ pub async fn preferred_guest(
     descriptor: &ProviderDescriptor,
     account: Option<GuestAccountRequest<'_>>,
 ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+    let Some(place) = preferred_account_place(spawner, pool, descriptor).await? else {
+        return Ok(None);
+    };
+    account_guest(spawner, search, descriptor, &place, account)
+        .await
+        .map(Some)
+}
+
+/// Chooses the account command's place without preparing a home or starting a distribution.
+/// A native command takes precedence. A read failure leaves the choice unknown.
+pub async fn preferred_account_place(
+    spawner: &Spawner,
+    pool: &DatabaseReadPool,
+    descriptor: &ProviderDescriptor,
+) -> Result<Option<WslPlace>, DriverError> {
     if !wsl::is_host(spawner) {
         return Ok(None);
     }
@@ -34,19 +50,12 @@ pub async fn preferred_guest(
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
     let provider = descriptor.provider_id();
-    let place = pool
-        .read(ReadLength::Short, move |reader| {
-            preferred_distribution(reader, &provider, &distributions)
-                .map_err(ProviderAccountRegistryError::from)
-        })
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let Some(place) = place else {
-        return Ok(None);
-    };
-    account_guest(spawner, search, descriptor, &place, account)
-        .await
-        .map(Some)
+    pool.read(ReadLength::Short, move |reader| {
+        preferred_distribution(reader, &provider, &distributions)
+            .map_err(ProviderAccountRegistryError::from)
+    })
+    .await
+    .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 impl HelperModeServices {

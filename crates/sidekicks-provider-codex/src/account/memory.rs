@@ -208,8 +208,10 @@ pub(crate) async fn read_memory_feature_switch(
             .request(
                 EXPERIMENTAL_FEATURE_LIST_METHOD,
                 &ExperimentalFeatureListParams {
+                    compact: None,
                     cursor: cursor.clone(),
                     limit: None,
+                    names: None,
                     thread_id: thread_id.clone(),
                 },
             )

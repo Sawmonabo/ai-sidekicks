@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::account::command::preferred_guest;
+use sidekicks_provider::account::command::{preferred_account_place, preferred_guest};
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::GuestHome;
@@ -51,6 +51,33 @@ pub(super) enum HomeHold {
 }
 
 impl CodexServiceRegistry {
+    /// For display reads with no session, reuse a live service on the account's preferred
+    /// installation. Prefer the shared service and never start or borrow a temporary one.
+    pub(crate) async fn live_account_service(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Result<Option<Arc<CodexService>>, DriverError> {
+        let place = preferred_account_place(
+            &self.dependencies.spawner,
+            &self.dependencies.pool,
+            &crate::DESCRIPTOR,
+        )
+        .await?;
+        Ok(self
+            .services()
+            .into_iter()
+            .filter(|service| {
+                service
+                    .dependencies()
+                    .guest
+                    .as_ref()
+                    .map(|guest| &guest.place)
+                    == place.as_ref()
+                    && service.serves_account(account)
+            })
+            .min_by_key(|service| service.home().kind != CodexHomeKind::Switching))
+    }
+
     /// Runs `read`, which no session names, on a started service on `provider_account_id`'s home:
     /// the account's lasting service while it serves; else the transient service on the home,
     /// shared with every caller on it of the same home kind and stopped once its last holder
@@ -305,6 +332,16 @@ impl CodexServiceRegistry {
     ) -> Result<HeldServiceOnHome, CodexError> {
         self.start_shared_transient(&transient).await?;
         Ok(HeldServiceOnHome(HeldService::Transient(transient)))
+    }
+}
+
+impl CodexService {
+    /// A service in recovery or moving to another account cannot confirm this account's data.
+    pub(crate) fn serves_account(&self, account: &ProviderAccountId) -> bool {
+        self.is_serving()
+            && !self.is_coming_back()
+            && self.dependencies().switching.held_switch_on(self).is_none()
+            && self.provider_account_id().as_ref() == Some(account)
     }
 }
 

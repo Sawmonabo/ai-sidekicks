@@ -49,6 +49,7 @@ export function ProviderCommands({
   const stopped = useStoppedDistributions();
   const bridge = usePlatformBridge();
   const [saving, setSaving] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const { name, provider, places } = section;
   const current = accounts.find((account) => account.isDefault);
@@ -168,7 +169,10 @@ export function ProviderCommands({
         )}
       </div>
       <div className="meridian-provider-command__preferences">
-        <ProviderDisclosure control={{ id: `${provider}-settings`, label: "Session settings" }}>
+        <ProviderDisclosure
+          control={{ id: `${provider}-settings`, label: "Session settings" }}
+          onOpenChange={setSettingsOpen}
+        >
           <ProviderLimits section={section} />
           {section.rows.map((row) => (
             <div
@@ -196,8 +200,7 @@ export function ProviderCommands({
               }
               section={section}
               kind={kind}
-              hasAccounts={accounts.length > 0}
-              hasDefault={current !== undefined}
+              accountId={settingsOpen ? current?.accountId : undefined}
             />
           ))}
         </ProviderDisclosure>

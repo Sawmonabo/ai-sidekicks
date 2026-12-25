@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
@@ -35,10 +36,12 @@ use crate::mcp::status_list::list_codex_mcp_server_status_pages;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
 use crate::transport::connection::{read_codex_object, unreadable_reply};
 
-// One server's row of the full list: its name and its resources; the rest is not read.
+// A thread-wide server has no environment. Keep a scoped server's exact registration for reads.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ResourceRow {
     name: String,
+    environment_id: Option<NonEmptyText>,
     #[serde(default)]
     resources: Vec<Value>,
 }
@@ -167,32 +170,39 @@ impl CodexDriver {
         let connection = conversation.connection?;
         // The read's own refusal of an unknown server carries no code to read, so the list for the
         // name says whether the conversation runs it.
-        let mut is_listed = false;
+        let mut registration = None;
         let mut is_page_unread = false;
-        list_codex_mcp_server_status_pages(
+        let complete = list_codex_mcp_server_status_pages(
             &connection,
             Some(&conversation.thread_id),
             Some(&wire_name),
             McpServerStatusDetail::ToolsAndAuthOnly,
             |rows| match Vec::<ResourceRow>::deserialize(rows) {
-                Ok(rows) => is_listed |= rows.iter().any(|row| row.name == wire_name),
+                Ok(rows) => {
+                    for row in rows.into_iter().filter(|row| row.name == wire_name) {
+                        if registration.replace(row).is_some() {
+                            is_page_unread = true;
+                        }
+                    }
+                }
                 Err(_) => is_page_unread = true,
             },
         )
         .await?;
-        if is_page_unread {
+        if is_page_unread || !complete {
             return Err(DriverError::from(unreadable_reply(
                 MCP_SERVER_STATUS_LIST_METHOD,
             )));
         }
-        if !is_listed {
-            return Err(DriverError::from(not_a_session_server(&server_name)));
-        }
+        let registration =
+            registration.ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
         let reply = connection
             .request(
                 MCP_SERVER_RESOURCE_READ_METHOD,
                 &McpResourceReadParams {
                     thread_id: Some(conversation.thread_id),
+                    environment_id: registration.environment_id.map(NonEmptyText::into_string),
+                    meta: None,
                     origin_call_id: None,
                     server: wire_name,
                     uri,

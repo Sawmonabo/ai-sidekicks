@@ -53,7 +53,7 @@ pub(crate) enum CodexAskKind {
 
 /// A server request the daemon routes to a person or the callback-tool host, by its method. A
 /// token refresh goes to the connection's [`CodexTokenRefresher`] where it has one; every other
-/// method, `currentTime/read` and `attestation/generate` among them, and a token refresh on a
+/// method, including `attestation/generate`, and a token refresh on a
 /// connection with no refresher, is answered `-32601` through [`compose_unrouted_request_error`].
 /// A refusal answers `decline`, never `cancel`, which would interrupt the turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

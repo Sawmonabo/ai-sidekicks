@@ -276,7 +276,8 @@ impl CallPrices {
                 .read(ReadLength::Short, move |reader| {
                     let mut statement = reader.prepare(
                         "SELECT call_id, provider_name, model, elapsed_ms
-                     FROM session_voice_calls WHERE call_id>? AND usd_micros IS NULL
+                     FROM session_voice_calls
+                     WHERE call_id>? AND usd_micros IS NULL AND model IS NOT NULL
                      ORDER BY call_id LIMIT 64",
                     )?;
                     Ok::<_, BoxedError>(

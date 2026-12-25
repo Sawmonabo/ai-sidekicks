@@ -198,6 +198,7 @@ pub(crate) async fn read_codex_config<Config: DeserializeOwned>(
             CONFIG_READ_METHOD,
             &ConfigReadParams {
                 cwd: cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
+                exclude_origins: None,
                 include_layers: Some(include_layers),
             },
         )

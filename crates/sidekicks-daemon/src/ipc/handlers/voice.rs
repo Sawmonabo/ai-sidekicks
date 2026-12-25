@@ -17,8 +17,8 @@ use sidekicks_contracts::voice::{
     VoiceAccountNotEntitledDetails, VoiceAccountNotEntitledReason, VoiceCallFrame, VoiceCallStart,
     VoiceCallStartRequest, VoiceCallStartResponse, VoiceCallStop, VoiceCallSubscribe,
     VoiceDictationFrame, VoiceDictationStart, VoiceDictationStartRequest, VoiceDictationStop,
-    VoiceDictationSubscribe, VoiceDictationWrite, VoiceList, VoiceState, VoiceStateSubscribe,
-    VoiceStateUpdate,
+    VoiceDictationSubscribe, VoiceDictationWrite, VoiceList, VoiceListResponse, VoiceState,
+    VoiceStateSubscribe, VoiceStateUpdate,
 };
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
@@ -101,8 +101,16 @@ impl VoiceMethods {
         )
         .await?;
         let account = resolve_admitted_account(&self.accounts, &provider, bound).await?;
-        if let Some(leg) = driver.dictation()
-            && !leg.entitled(account.clone()).await?
+        Ok(Selection {
+            provider,
+            account,
+            driver,
+        })
+    }
+
+    async fn require_dictation_entitlement(selection: &Selection) -> Result<(), HandlerError> {
+        if let Some(leg) = selection.driver.dictation()
+            && !leg.entitled(selection.account.clone()).await?
         {
             return Err(DomainError::new(
                 "This account does not offer voice.",
@@ -110,15 +118,11 @@ impl VoiceMethods {
             )
             .with_detail(VoiceAccountNotEntitledDetails {
                 reason: VoiceAccountNotEntitledReason::SignInKindNotEntitled,
-                provider,
+                provider: selection.provider.clone(),
             })
             .into());
         }
-        Ok(Selection {
-            provider,
-            account,
-            driver,
-        })
+        Ok(())
     }
 
     fn require_on(&self, session: SessionId) -> Result<(), HandlerError> {
@@ -155,7 +159,10 @@ impl VoiceMethods {
             ) {
                 return Err(session_not_found(&session_id).into());
             }
-            self.selected(session_id).await?;
+            let selection = self.selected(session_id).await?;
+            if selection.driver.voice_call().is_none() {
+                Self::require_dictation_entitlement(&selection).await?;
+            }
             let mode = self
                 .settings
                 .read()
@@ -185,11 +192,13 @@ impl VoiceMethods {
     ) -> Result<EmptyPayload, HandlerError> {
         let session = request.session_id;
         self.require_on(session)?;
+        let selection = self.selected(session).await?;
+        Self::require_dictation_entitlement(&selection).await?;
         let Selection {
             provider,
             account,
             driver,
-        } = self.selected(session).await?;
+        } = selection;
         driver
             .dictation()
             .ok_or_else(|| provider_leg_unsupported(&provider, ProviderLeg::Dictation))?;
@@ -249,15 +258,6 @@ impl VoiceMethods {
         let leg = driver
             .voice_call()
             .ok_or_else(|| provider_leg_unsupported(&provider, ProviderLeg::VoiceCall))?;
-        let voice = self
-            .settings
-            .read()
-            .await
-            .map_err(internal)?
-            .settings
-            .voice
-            .call_voice
-            .map(FreeFormText::into_string);
         let hold = self.sleep.hold(session).await.map_err(internal)?;
         let mut work = self.activity.lifecycle.lock().await;
         self.require_on(session)?;
@@ -266,10 +266,14 @@ impl VoiceMethods {
         }
         work.finish(&self.activity).await?;
         let initial = self.initial_items(session).await?;
+        let current = self.selected(session).await?;
+        if current.account != account || !Arc::ptr_eq(&driver, &current.driver) {
+            return Err(operation_ended());
+        }
         let log = SpokenLog {
             session,
             provider,
-            account,
+            account: account.clone(),
             device,
             _hold: hold,
             appender: Arc::clone(&self.appender),
@@ -282,7 +286,7 @@ impl VoiceMethods {
             .start_call(CallRequest {
                 session,
                 offer: request.offer_sdp,
-                voice,
+                account,
                 initial,
                 call: Arc::clone(&call),
             })
@@ -463,7 +467,9 @@ pub(crate) fn register(
             let leg = driver.voice_call().ok_or_else(|| {
                 provider_leg_unsupported(&request.provider, ProviderLeg::VoiceCall)
             })?;
-            Ok(leg.list_voices().await?)
+            Ok(VoiceListResponse {
+                selected_name: leg.speaking_voice(request.account_id).await,
+            })
         }
         .boxed()
     })
