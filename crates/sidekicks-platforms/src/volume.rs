@@ -21,26 +21,42 @@ pub fn find_process_mount<'a>(
 /// Windows volume mount points are junctions, which the tree remover never follows.
 pub fn check_no_nested_mounts(folder: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    {
-        use crate::linux::mount_info::{MOUNT_INFO_PATH, mount_entries};
-
-        // Comparing devices would miss a bind mount from the same volume.
-        let table = std::fs::read_to_string(MOUNT_INFO_PATH)?;
-        if mount_entries(&table).any(|entry| entry.mount_point.starts_with(folder)) {
-            return Err(io::Error::other("the folder contains a mount point"));
-        }
-    }
+    check_mount_path(folder, folder)?;
     #[cfg(target_os = "macos")]
     for entry in walkdir::WalkDir::new(folder).follow_root_links(false) {
         let entry = entry?;
-        if entry.file_type().is_dir()
-            && crate::macos::volume::read_mount_point(entry.path())? == entry.path()
-        {
-            return Err(io::Error::other("the folder contains a mount point"));
+        if entry.file_type().is_dir() {
+            check_mount_path(entry.path(), entry.path())?;
         }
     }
     #[cfg(target_os = "windows")]
     let _ = folder;
+    Ok(())
+}
+
+/// Refuses a mount from `root` through `folder`, both real existing folders. Use before
+/// editing direct entries in a private folder whose links and junctions were already checked.
+/// Linux also checks mounts on files beneath the folder, including same-volume bind mounts.
+pub fn check_mount_path(root: &Path, folder: &Path) -> io::Result<()> {
+    if !folder.starts_with(root) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use crate::linux::mount_info::{MOUNT_INFO_PATH, mount_entries};
+
+        let table = std::fs::read_to_string(MOUNT_INFO_PATH)?;
+        if mount_entries(&table).any(|entry| {
+            entry.mount_point.starts_with(folder)
+                || entry.mount_point.starts_with(root) && folder.starts_with(&entry.mount_point)
+        }) {
+            return Err(io::Error::other("the folder contains a mount point"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if crate::macos::volume::read_mount_point(folder)?.starts_with(root) {
+        return Err(io::Error::other("the folder contains a mount point"));
+    }
     Ok(())
 }
 

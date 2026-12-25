@@ -34,8 +34,10 @@ use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::DESCRIPTOR;
-use crate::lifecycle::ClaudeDriver;
-use crate::live_sessions::{ClaudeRegistryHome, read_driver_registry_homes};
+use crate::lifecycle::{ClaudeDriver, internal};
+use crate::live_sessions::{
+    ClaudeRegistryHome, personal_registry_folder, read_driver_registry_homes,
+};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::compose_claude_scratch_folder;
 use crate::spawn::launch::ClaudeProcessLauncher;
@@ -169,16 +171,33 @@ async fn list_claude_agents(
     }
 }
 
-fn registry_environment<'home>(
+async fn registry_environment<'home>(
     sources: &ClaudeSpawnSources,
     home: &'home ClaudeRegistryHome,
 ) -> Result<(Vec<(String, String)>, Option<&'home std::path::Path>), DriverError> {
     match home {
-        ClaudeRegistryHome::Person(_) => Ok((sources.environment_without_home(&[], &[])?, None)),
-        ClaudeRegistryHome::Account(folders) => Ok((
-            sources.account_process_environment(folders, &[], &[])?,
-            Some(folders.configuration_folder.as_path()),
-        )),
+        ClaudeRegistryHome::Person(folder) => {
+            let environment = sources.environment_without_home(&[], &[])?;
+            let current = personal_registry_folder(sources, &environment).await?;
+            if current.as_ref() != Some(folder) {
+                return Err(internal(io::Error::other(
+                    "Claude Code's personal configuration folder changed",
+                )));
+            }
+            Ok((environment, None))
+        }
+        ClaudeRegistryHome::Account(folders) => {
+            let folder = folders.configuration_folder.as_path();
+            sources
+                .own_setup
+                .hand_over_for(folder, None)
+                .await
+                .map_err(internal)?;
+            Ok((
+                sources.account_process_environment(folders, &[], &[])?,
+                Some(folder),
+            ))
+        }
     }
 }
 
@@ -189,8 +208,9 @@ async fn run_claude_agents(
     sources: &ClaudeSpawnSources,
     home: &ClaudeRegistryHome,
 ) -> Result<Vec<ClaudeAgentsListRow>, ClaudeAgentsListError> {
-    let (mut environment, account_home) =
-        registry_environment(sources, home).map_err(ClaudeAgentsListError::Build)?;
+    let (mut environment, account_home) = registry_environment(sources, home)
+        .await
+        .map_err(ClaudeAgentsListError::Build)?;
     if let Some(background_work) = &DESCRIPTOR.background_work {
         let off_switch = background_work.off_switch.0;
         let is_persons_own = PathRules::NATIVE

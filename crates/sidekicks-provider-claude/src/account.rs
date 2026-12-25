@@ -154,12 +154,15 @@ impl ProviderAccountLegs for ClaudeAccountLegs {
             if let Some(folder) = command.and_then(|command| command.temporary) {
                 folder.remove().await;
             }
+            let forgotten = crate::spawn::own_setup::distribution::forget_in_distributions(
+                &self.sources.0.spawner,
+                &account,
+            )
+            .await;
             if let Some(stopping) = stopping {
-                stopping
-                    .await
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
+                stopping.await.map_err(crate::lifecycle::internal)?;
             }
-            Ok(())
+            forgotten
         }
         .boxed()
     }

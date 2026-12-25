@@ -21,8 +21,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    PathRules, create_missing_private_folders, create_new_private_folder, entry_identity,
-    make_folder_link, real_path, remove_tree, wsl,
+    PathRules, check_mount_path, create_missing_private_folders, create_new_private_folder,
+    entry_identity, make_folder_link, real_path, remove_tree, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -256,9 +256,16 @@ pub(super) fn check_managed_home(
             "the account home is outside its managed location",
         ));
     }
-    if !has_folder(data)? || !has_folder(&account_homes_folder(data))? || !has_folder(home)? {
+    let homes = account_homes_folder(data);
+    if !has_folder(data)? || !has_folder(&homes)? {
         return Ok(false);
     }
+    if !has_folder(home)? {
+        let root = real_path(&homes)?;
+        check_mount_path(&root, &root)?;
+        return Ok(false);
+    }
+    check_mount_path(&real_path(&homes)?, &real_path(home)?)?;
     if let Some(provider) = descriptor {
         let mut store = home.to_owned();
         for component in provider.account_home_credential_store_folder {
@@ -286,6 +293,8 @@ pub(super) fn create_credential_home(
     let homes = account_homes_folder(data_folder);
     create_missing_private_folders(&homes)?;
     has_folder(&homes)?;
+    let root = real_path(&homes)?;
+    check_mount_path(&root, &root)?;
     let home = CredentialHome(home_path(data_folder, account_id));
     create_new_private_folder(home.path())?;
     if let Err(error) = furnish_credential_home(data_folder, descriptor, &home) {
@@ -425,11 +434,34 @@ pub(crate) fn check_guest_home(
     account: &ProviderAccountId,
 ) -> io::Result<()> {
     check_managed_home(data, account, &home_path(data, account), Some(descriptor))?;
-    let homes = account_homes_folder(data);
-    if has_folder(&homes)? {
-        sidekicks_platforms::check_no_nested_mounts(&real_path(&homes)?)?;
-    }
     Ok(())
+}
+
+/// Rechecks the configuration home retained by a session before a settings copy. The current
+/// sign-in can belong to another account. A missing home is never recreated by a file watch.
+pub fn prepare_setup_home(
+    data: &Path,
+    mounted_data: Option<&Path>,
+    descriptor: &ProviderDescriptor,
+    home: &Path,
+) -> io::Result<bool> {
+    let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
+    let account = setup_account(home)?;
+    if !check_managed_home(data, &account, home, Some(descriptor))? {
+        return Ok(false);
+    }
+    if let Some(shared) = mounted_data {
+        check_guest_home(shared, descriptor, &account)?;
+        link_agent_memory(shared, Some(descriptor), home)?;
+    }
+    Ok(true)
+}
+
+fn setup_account(home: &Path) -> io::Result<ProviderAccountId> {
+    home.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| ProviderAccountId::new(name.to_owned()))
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 /// Makes a distribution's local home with its shared memory link, without making a second
@@ -600,6 +632,12 @@ fn make_missing_home(data: &Path, home: &CredentialHome) -> io::Result<bool> {
         return Err(io::ErrorKind::NotADirectory.into());
     }
     let is_missing = !has_folder(home.path())?;
+    let root = real_path(&homes)?;
+    if is_missing {
+        check_mount_path(&root, &root)?;
+    } else {
+        check_mount_path(&root, &real_path(home.path())?)?;
+    }
     create_missing_private_folders(home.path())?;
     if has_folder(home.path())? {
         Ok(is_missing)
@@ -632,11 +670,8 @@ pub async fn ensure_agent_memory_link(
     let home = home.to_owned();
     run_on_blocking_thread(move || {
         let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
-        if !is_account_home(&data_folder, &home)
-            || !has_folder(&data_folder)?
-            || !has_folder(&account_homes_folder(&data_folder))?
-            || !has_folder(&home)?
-        {
+        let account = setup_account(&home)?;
+        if !check_managed_home(&data_folder, &account, &home, Some(descriptor))? {
             return Err(io::ErrorKind::NotADirectory.into());
         }
         link_agent_memory(&data_folder, Some(descriptor), &home)

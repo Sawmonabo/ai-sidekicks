@@ -157,12 +157,29 @@ impl ClaudeSpawnSources {
                 resolve_claude_build(&self.command_search, &self.home_folder, environment).await?
             }
         };
-        let account = host_config_folder(&executable.environment, executable.guest.as_deref());
-        let home = account.as_deref().filter(|folder| match guest {
-            Some(guest) => is_account_home(&guest.host_path(&guest.data), folder),
-            None => is_account_home(&self.data_folder, folder),
-        });
-        let settings = compose_claude_subcommand_settings(&executable.environment, home)
+        let home = match guest {
+            Some(guest) => {
+                crate::spawn::own_setup::distribution::hand_over(
+                    &self.spawner,
+                    guest,
+                    &executable.environment,
+                    None,
+                )
+                .await?
+            }
+            None => {
+                let home = host_config_folder(&executable.environment, None)
+                    .filter(|folder| is_account_home(&self.data_folder, folder));
+                if let Some(folder) = &home {
+                    self.own_setup
+                        .hand_over_for(folder, None)
+                        .await
+                        .map_err(crate::lifecycle::internal)?;
+                }
+                home
+            }
+        };
+        let settings = compose_claude_subcommand_settings(&executable.environment, home.as_deref())
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
         terminal

@@ -17,6 +17,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::Deserialize;
 use sidekicks_platforms::{LocalSocketAddress, PathRules, local_socket_address};
+use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::resolver::credential_home_folders;
@@ -27,6 +28,7 @@ use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::DESCRIPTOR;
+use crate::lifecycle::internal;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::claude_config_folder;
 
@@ -92,18 +94,12 @@ impl ClaudeRegistryHome {
     }
 }
 
-/// The homes whose registries name the Claude Code sessions on this machine: the person's own,
-/// from `base_environment`, then each Claude account's home, a config folder already listed
-/// skipped. Fails when the accounts cannot be read.
-pub(crate) async fn read_claude_registry_homes(
-    base_environment: &[(String, String)],
+// The personal registry comes first where it is distinct from the registered accounts.
+async fn read_claude_registry_homes(
+    person: Option<PathBuf>,
     accounts: &ProviderAccountRegistry,
 ) -> Result<Vec<ClaudeRegistryHome>, ProviderAccountRegistryError> {
-    let mut homes: Vec<ClaudeRegistryHome> =
-        claude_config_folder(base_environment, PathRules::NATIVE)
-            .map(ClaudeRegistryHome::Person)
-            .into_iter()
-            .collect();
+    let mut homes: Vec<ClaudeRegistryHome> = Vec::new();
     for account in accounts.list(Some(DESCRIPTOR.provider_id())).await? {
         let folders = credential_home_folders(Some(&DESCRIPTOR), &account.credential_home);
         if !homes
@@ -113,20 +109,44 @@ pub(crate) async fn read_claude_registry_homes(
             homes.push(ClaudeRegistryHome::Account(folders));
         }
     }
+    if let Some(folder) = person
+        && !homes.iter().any(|home| home.config_folder() == folder)
+    {
+        homes.insert(0, ClaudeRegistryHome::Person(folder));
+    }
     Ok(homes)
 }
 
-/// The config folders of [`read_claude_registry_homes`], in its order. Fails as it does.
+/// The config folders for a registry read. Fails when the accounts cannot be listed.
 pub(crate) async fn read_claude_registry_folders(
     base_environment: &[(String, String)],
     accounts: &ProviderAccountRegistry,
 ) -> Result<Vec<PathBuf>, ProviderAccountRegistryError> {
+    let person = claude_config_folder(base_environment, PathRules::NATIVE);
     Ok(config_folders(
-        &read_claude_registry_homes(base_environment, accounts).await?,
+        &read_claude_registry_homes(person, accounts).await?,
     ))
 }
 
-/// [`read_claude_registry_homes`] over the environment and the account registry `sources` hold.
+/// A personal command must never run on a managed folder with the login's credentials.
+pub(crate) async fn personal_registry_folder(
+    sources: &ClaudeSpawnSources,
+    environment: &[(String, String)],
+) -> Result<Option<PathBuf>, DriverError> {
+    let Some(folder) = claude_config_folder(environment, PathRules::NATIVE) else {
+        return Ok(None);
+    };
+    if !folder.is_absolute()
+        || is_managed_profile(&sources.data_folder, &folder)
+            .await
+            .map_err(internal)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(folder))
+}
+
+/// The personal and registered homes available to the driver's session commands.
 /// Fails while the account registry is unregistered and as the accounts cannot be read.
 pub(crate) async fn read_driver_registry_homes(
     sources: &ClaudeSpawnSources,
@@ -136,7 +156,8 @@ pub(crate) async fn read_driver_registry_homes(
         .provider_account_registry
         .require_port()
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    read_claude_registry_homes(&sources.base_environment.snapshot(), accounts)
+    let person = personal_registry_folder(sources, &sources.base_environment.snapshot()).await?;
+    read_claude_registry_homes(person, accounts)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))
 }

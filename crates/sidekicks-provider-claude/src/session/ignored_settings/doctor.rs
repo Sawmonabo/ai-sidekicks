@@ -24,8 +24,11 @@ use crate::session::rules::{
     CLAUDE_SHARED_SETTINGS_FILE, CLAUDE_USER_SETTINGS_FILE, list_claude_local_settings_files,
     settings_path,
 };
-use crate::session::settings_file::{ClaudeSettingsSources, list_managed_settings_files};
+use crate::session::settings_file::{
+    ClaudeSettingsSources, list_managed_settings_files, read_settings_bytes,
+};
 use crate::spawn::one_shot_command::{ClaudeCommandInput, run_claude_one_shot};
+use crate::spawn::own_setup::ClaudeOwnSetup;
 
 /// The arguments after the Claude Code command that print its checks.
 const CLAUDE_DOCTOR_ARGUMENTS: [&str; 1] = ["doctor"];
@@ -70,6 +73,7 @@ pub(crate) struct ClaudeSettingsContent {
 /// at most one reading per open session.
 pub(crate) struct ClaudeDoctorReadings {
     spawner: Spawner,
+    own_setup: Arc<ClaudeOwnSetup>,
     // Held across each run; tokio's lock hands it on in the order it was asked for.
     run_turn: Arc<tokio::sync::Mutex<()>>,
     newest: Arc<Mutex<ClaudeNewestDoctorReadings>>,
@@ -112,9 +116,10 @@ impl ClaudeNewestDoctorReadings {
 
 impl ClaudeDoctorReadings {
     /// No reading yet; each run starts on `spawner`.
-    pub(crate) fn new(spawner: Spawner) -> Self {
+    pub(crate) fn new(spawner: Spawner, own_setup: Arc<ClaudeOwnSetup>) -> Self {
         Self {
             spawner,
+            own_setup,
             run_turn: Arc::default(),
             newest: Arc::default(),
         }
@@ -145,6 +150,7 @@ impl ClaudeDoctorReadings {
         newest.asked += 1;
         let asked = newest.asked;
         let spawner = self.spawner.clone();
+        let own_setup = Arc::clone(&self.own_setup);
         let executable = Arc::clone(executable);
         let account_home = account_home.map(Path::to_path_buf);
         let working_folder = working_folder.to_path_buf();
@@ -164,6 +170,7 @@ impl ClaudeDoctorReadings {
             Some(
                 run_claude_doctor(
                     &spawner,
+                    &own_setup,
                     &executable,
                     account_home.as_deref(),
                     &working_folder,
@@ -236,7 +243,7 @@ pub(crate) async fn hash_claude_settings_content(
     content.update(build.as_os_str().as_encoded_bytes());
     content.update(&[0]);
     for file in files {
-        let bytes = match tokio::fs::read(&file).await.none_if_missing() {
+        let bytes = match read_settings_bytes(&file).await.none_if_missing() {
             Ok(None) => continue,
             Ok(Some(bytes)) => Some(bytes),
             Err(_unreadable) => None,
@@ -261,13 +268,21 @@ pub(crate) async fn hash_claude_settings_content(
 // exit is not read.
 async fn run_claude_doctor(
     spawner: &Spawner,
+    own_setup: &ClaudeOwnSetup,
     executable: &ResolvedProviderExecutable,
     account_home: Option<&Path>,
     working_folder: &Path,
 ) -> Vec<ClaudeDroppedSetting> {
     let mut output = OutputTail::<CLAUDE_DOCTOR_OUTPUT_MAX_LEN>::new();
-    let ran = tokio::time::timeout(
-        CLAUDE_DOCTOR_TIMEOUT,
+    let ran = tokio::time::timeout(CLAUDE_DOCTOR_TIMEOUT, async {
+        if executable.guest.is_none()
+            && let Some(home) = account_home
+        {
+            own_setup
+                .hand_over_for(home, None)
+                .await
+                .map_err(crate::lifecycle::internal)?;
+        }
         run_claude_one_shot(
             spawner,
             executable,
@@ -276,8 +291,10 @@ async fn run_claude_doctor(
             working_folder,
             Some(&mut |chunk: &[u8]| output.push(chunk)),
             ClaudeCommandInput::Closed,
-        ),
-    )
+        )
+        .await
+        .map_err(crate::lifecycle::internal)
+    })
     .await;
     match ran {
         Ok(Ok(_ended)) => read_invalid_settings(&output.into_text()),

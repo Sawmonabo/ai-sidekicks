@@ -247,6 +247,7 @@ impl ClaudeDriver {
         )));
         let sources = Arc::new(ClaudeSpawnSources {
             agent: None,
+            own_setup: Arc::clone(&own_setup),
             spawner: services.spawner.clone(),
             runtime_bindings: Arc::clone(&services.runtime_bindings),
             pool: Arc::clone(&services.pool),
@@ -646,6 +647,7 @@ impl ClaudeDriver {
                 context_readings,
                 ignored_settings: Arc::new(ClaudeIgnoredSettings::new(
                     sources.spawner.clone(),
+                    Arc::clone(&sources.own_setup),
                     Arc::clone(dispatch),
                     &sources.data_folder,
                 )),

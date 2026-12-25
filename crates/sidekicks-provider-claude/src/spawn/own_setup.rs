@@ -10,32 +10,28 @@
 //! of a file there, and the settings copy. Any other file, link or folder at such a name, as a
 //! session or an installer makes one, is left as it stands, and their own folder is never written.
 
-use std::collections::BTreeMap;
-use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{
-    LeftoverSweep, PathRules, create_file_atomically, is_link_refusal, make_file_link,
-    make_folder_link, remove_link,
+    LeftoverSweep, PathRules, ReplacementMode, check_isolated_file, check_mount_path,
+    create_file_atomically, flush_folder, has_file_mode, is_link_refusal, make_file_link,
+    make_folder_link, real_path, remove_link, remove_regular_file, replace_regular_file,
 };
-use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::DriverServices;
-use sidekicks_std::file::atomic_write::write_and_flush_if_changed;
-use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_workspace::file_watch::{
-    FileWatch, FileWatchError, FileWatchNotice, WalkFilter, WatchedRoot,
-};
-use tokio_util::task::AbortOnDropHandle;
 
+use self::watch::SetupCopies;
 use crate::mcp::config::trust::sync_claude_project_trust;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
-use crate::spawn::environment::claude_config_folder;
+use crate::session::settings_file::{SetupFile, read_setup_file};
+
+pub(crate) mod distribution;
+mod watch;
 
 // The person's instructions, linked, or imported where the system refuses a file link.
 const INSTRUCTIONS_FILE: &str = "CLAUDE.md";
@@ -57,15 +53,11 @@ const SETTINGS_COPY_MODE: u32 = 0o400;
 // The mode of the file holding the import line.
 const IMPORT_LINE_MODE: u32 = 0o600;
 
-/// The person's own setup, handed to account folders: where their config folder is, and every
-/// account folder handed over to since the daemon's start, with the one watch that hands each over
-/// again when the person's files change.
+/// Copy personal settings into managed homes and watch each source while an account uses it.
 pub(crate) struct ClaudeOwnSetup {
     login: Option<sidekicks_platforms::LoginEnvironment>,
-    data_folder: PathBuf,
     pool: Arc<DatabaseReadPool>,
-    // Held across each hand-over and refresh, so two never write one account folder at once.
-    handed_over: tokio::sync::Mutex<HandedOverFolders>,
+    copies: Arc<SetupCopies>,
 }
 
 /// Why the person's own setup could not be handed to an account folder.
@@ -82,15 +74,6 @@ pub(crate) struct ClaudeOwnSetupError {
     failure: io::Error,
 }
 
-// The account folders handed over to, and the watch over the person's config folder while one
-// runs.
-#[derive(Default)]
-struct HandedOverFolders {
-    // Each account changes source at its next launch. A running account keeps its own links.
-    account_folders: BTreeMap<PathBuf, PathBuf>,
-    watch: Option<(PathBuf, AbortOnDropHandle<()>)>,
-}
-
 // What stands at one name of an account folder, never followed through a link: a link the
 // hand-over made, with where it leads, or any other entry.
 enum Standing {
@@ -104,7 +87,7 @@ enum Standing {
 impl ClaudeOwnSetup {
     /// Keeps a settings copy from exposing an install while its options are being saved.
     pub(crate) async fn hold_changes(&self) -> impl Send + use<'_> {
-        self.handed_over.lock().await
+        self.copies.handed_over.lock().await
     }
 
     /// Reads the person's config folder at each start. Isolated processes pass no login and
@@ -115,22 +98,15 @@ impl ClaudeOwnSetup {
     ) -> Self {
         Self {
             login,
-            data_folder: services.data_folder.clone(),
             pool: Arc::clone(&services.pool),
-            handed_over: tokio::sync::Mutex::default(),
+            copies: SetupCopies::new(services.data_folder.clone(), None),
         }
     }
 
     /// Stops updating this account on sign-out or removal.
     /// An ongoing settings copy finishes under the same lock first.
     pub(crate) async fn forget_account(&self, account: &ProviderAccountId) {
-        let mut folders = self.handed_over.lock().await;
-        folders
-            .account_folders
-            .remove(&home_path(&self.data_folder, account));
-        if folders.account_folders.is_empty() {
-            folders.watch = None;
-        }
+        self.copies.forget(account).await;
     }
 
     /// Applies the attached folders under the same lock at startup, on project changes and
@@ -140,133 +116,41 @@ impl ClaudeOwnSetup {
         account_folder: &Path,
         environment: &[(String, String)],
     ) -> Result<(), ClaudeOwnSetupError> {
-        let _hold = self.handed_over.lock().await;
-        sync_claude_project_trust(&self.pool, &self.data_folder, account_folder, environment)
+        let _hold = self.copies.handed_over.lock().await;
+        sync_claude_project_trust(&self.pool, &self.copies.data, account_folder, environment)
             .await
             .map_err(failure_at(account_folder))
     }
 
-    /// Hands the setup to `account_folder` before a process starts on it, each entry compared and
-    /// only what differs replaced, and keeps handing it over as the person's files change, the
-    /// watch started first where none runs and their config folder exists. An account folder not
-    /// there, or a person with no home known, is handed nothing. Fails as an entry cannot be read,
-    /// made or replaced.
-    pub(crate) async fn hand_over(
-        self: &Arc<Self>,
-        account_folder: &Path,
-    ) -> Result<(), ClaudeOwnSetupError> {
-        let Some(login) = self.login.clone() else {
-            return Ok(());
-        };
-        // On a task of its own, so a caller that stops waiting never frees the lock while the
-        // hand-over still writes.
-        let own_setup = Arc::clone(self);
-        let place = account_folder.to_path_buf();
-        tokio::spawn(async move { own_setup.hand_over_holding_lock(&login, &place).await })
-            .await
-            .map_err(|failure| failure_at(account_folder)(io::Error::other(failure)))?
-    }
-
-    // `hand_over` under the one lock every hand-over and refresh takes, so no two ever write one
-    // account folder at once.
-    async fn hand_over_holding_lock(
-        self: &Arc<Self>,
-        login: &sidekicks_platforms::LoginEnvironment,
-        account_folder: &Path,
-    ) -> Result<(), ClaudeOwnSetupError> {
-        let mut handed_over = self.handed_over.lock().await;
-        let Some(own_folder) = claude_config_folder(&login.snapshot(), PathRules::NATIVE) else {
-            return Ok(());
-        };
-        // Started before the hand-over, so a change made while it runs is told.
-        self.keep_watch(&own_folder, &mut handed_over).await;
-        let previous = handed_over
-            .account_folders
-            .get(account_folder)
-            .unwrap_or(&own_folder);
-        if hand_over_on_blocking_thread(&own_folder, account_folder, previous).await? {
-            handed_over
-                .account_folders
-                .insert(account_folder.to_path_buf(), own_folder);
-        } else {
-            handed_over.account_folders.remove(account_folder);
+    /// Hand over to an account's own home on registration, startup or a plugin change.
+    pub(crate) async fn hand_over(&self, folder: &Path) -> Result<(), ClaudeOwnSetupError> {
+        let owner = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| ProviderAccountId::new(name.to_owned()))
+            .ok_or_else(|| failure_at(folder)(io::ErrorKind::InvalidData.into()))?;
+        if let Some(login) = self.login.clone() {
+            self.copies.hand_over(login, folder, Some(owner)).await?;
         }
         Ok(())
     }
 
-    // Starts the watch over the person's config folder where none runs, a failed one included; a
-    // folder not made yet is watched from the first start after it is.
-    async fn keep_watch(self: &Arc<Self>, own_folder: &Path, handed_over: &mut HandedOverFolders) {
-        if handed_over
-            .watch
-            .as_ref()
-            .is_some_and(|(root, watch)| root == own_folder && !watch.is_finished())
-        {
-            return;
-        }
-        handed_over.watch = None;
-        let root = WatchedRoot {
-            path: own_folder.to_path_buf(),
-            filter: own_setup_filter(),
+    /// Refresh the exact configuration folder used by this launch. A session may use another
+    /// account's folder after switching. A one-shot read adds no persistent watch of its own.
+    pub(crate) async fn hand_over_for(
+        &self,
+        folder: &Path,
+        user: Option<ProviderAccountId>,
+    ) -> Result<(), ClaudeOwnSetupError> {
+        let Some(login) = self.login.clone() else {
+            return Ok(());
         };
-        match <FileWatch>::start(vec![root]).await {
-            Ok((watch, _feed)) => {
-                let task = tokio::spawn(refresh_on_changes(
-                    Arc::downgrade(self),
-                    own_folder.to_path_buf(),
-                    watch,
-                ));
-                handed_over.watch = Some((own_folder.to_path_buf(), AbortOnDropHandle::new(task)));
-            }
-            Err(FileWatchError::RootUnresolved { source, .. })
-                if source.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the person's own Claude Code setup is not watched, so a change of theirs reaches \
-                 an account at its next start"
-            ),
+        if self.copies.hand_over(login, folder, user).await? {
+            Ok(())
+        } else {
+            Err(failure_at(folder)(io::ErrorKind::NotFound.into()))
         }
     }
-
-    // Hands the setup over again to every account folder handed over to, after a change of the
-    // person's files; a failure is logged with its cause, the folder's next start handing it over,
-    // and a folder gone is dropped.
-    async fn refresh(&self, own_folder: &Path) {
-        let mut handed_over = self.handed_over.lock().await;
-        let account_folders: Vec<PathBuf> = handed_over
-            .account_folders
-            .iter()
-            .filter(|(_, root)| root.as_path() == own_folder)
-            .map(|(account, _)| account.clone())
-            .collect();
-        for account_folder in account_folders {
-            match hand_over_on_blocking_thread(own_folder, &account_folder, own_folder).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    handed_over.account_folders.remove(&account_folder);
-                }
-                Err(error) => tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the person's own Claude Code setup could not be handed over again after a \
-                     change of theirs; the folder's next start hands it over"
-                ),
-            }
-        }
-    }
-}
-
-// `hand_over_claude_own_setup` on a blocking thread.
-async fn hand_over_on_blocking_thread(
-    own_folder: &Path,
-    account_folder: &Path,
-    previous: &Path,
-) -> Result<bool, ClaudeOwnSetupError> {
-    let (own_folder, place) = (own_folder.to_path_buf(), account_folder.to_path_buf());
-    let previous = previous.to_path_buf();
-    run_on_blocking_thread(move || Ok(hand_over_claude_own_setup(&own_folder, &place, &previous)))
-        .await
-        .map_err(io::Error::from)
-        .map_err(failure_at(account_folder))?
 }
 
 /// Hands the setup in `own_folder` to `account_folder`, each entry compared and only what differs
@@ -276,6 +160,7 @@ fn hand_over_claude_own_setup(
     own_folder: &Path,
     account_folder: &Path,
     previous: &Path,
+    settings: Option<&[u8]>,
 ) -> Result<bool, ClaudeOwnSetupError> {
     match fs::symlink_metadata(account_folder) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -306,11 +191,8 @@ fn hand_over_claude_own_setup(
         &place(SKILLS_FOLDER),
     )
     .map_err(failure_at(&place(SKILLS_FOLDER)))?;
-    place_settings_copy(
-        &own_folder.join(CLAUDE_USER_SETTINGS_FILE),
-        &place(CLAUDE_USER_SETTINGS_FILE),
-    )
-    .map_err(failure_at(&place(CLAUDE_USER_SETTINGS_FILE)))?;
+    place_settings_copy(settings, &place(CLAUDE_USER_SETTINGS_FILE))
+        .map_err(failure_at(&place(CLAUDE_USER_SETTINGS_FILE)))?;
     Ok(true)
 }
 
@@ -322,7 +204,7 @@ fn place_instructions(own_folder: &Path, source: Option<&Path>, place: &Path) ->
     match read_standing(own_folder, place)? {
         Standing::Folder | Standing::OtherLink => return Ok(()),
         Standing::File => {
-            let text = fs::read(place)?;
+            let text = read_setup_file(place, SetupFile::Isolated)?;
             if !is_own_import_line(own_folder, &text) {
                 return Ok(());
             }
@@ -378,6 +260,8 @@ fn place_skills(own_folder: &Path, source: &Path, place: &Path) -> io::Result<()
         }
         Standing::Folder => {}
     }
+    let root = place.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    check_mount_path(&real_path(root)?, &real_path(place)?)?;
     for entry in fs::read_dir(place)? {
         let entry_place = entry?.path();
         let is_theirs = entry_place
@@ -460,38 +344,53 @@ fn place_link(own_folder: &Path, source: Option<&Path>, place: &Path) -> io::Res
     }
 }
 
-// Makes `place` a read-only copy of the person's settings file at `source`, its bytes as they are,
-// replaced whole and at once only where they differ, and removes the copy where they have none; a
-// folder at `place` stays.
-fn place_settings_copy(source: &Path, place: &Path) -> io::Result<()> {
-    let own_bytes = match fs::read(source) {
-        Ok(bytes) => Some(crate::plugins::accounts::pin(source, bytes)?),
-        Err(missing) if missing.kind() == io::ErrorKind::NotFound => None,
-        Err(failure) => return Err(failure),
-    };
+// Resolve the file separately from its logical name. Plugin paths stay relative to the
+// user's profile even when the file is a link to a dotfiles folder.
+fn read_copy(source: &Path, settings: &Path) -> io::Result<Option<Vec<u8>>> {
+    match read_setup_file(settings, SetupFile::Isolated) {
+        Ok(bytes) => crate::plugins::accounts::pin(source, bytes).map(Some),
+        Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(failure) => Err(failure),
+    }
+}
+
+// Publish the bytes and read-only permissions together. Only a regular, private account
+// copy or a link itself can be replaced. Never follow a link or chmod a reopened path.
+fn place_settings_copy(settings: Option<&[u8]>, place: &Path) -> io::Result<()> {
+    let root = place.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let relative = Path::new(CLAUDE_USER_SETTINGS_FILE);
     let metadata = match fs::symlink_metadata(place) {
         Ok(metadata) => Some(metadata),
         Err(missing) if missing.kind() == io::ErrorKind::NotFound => None,
         Err(failure) => return Err(failure),
     };
-    if metadata.as_ref().is_some_and(fs::Metadata::is_dir) {
-        return Ok(());
+    if let Some(metadata) = &metadata
+        && !metadata.is_symlink()
+    {
+        check_isolated_file(root, relative)?;
+        if let Some(bytes) = settings
+            && metadata.len() == bytes.len() as u64
+            && metadata.permissions().readonly()
+            && has_file_mode(place, SETTINGS_COPY_MODE)?
+            && read_setup_file(place, SetupFile::Isolated)? == bytes
+        {
+            return Ok(());
+        }
     }
-    let Some(own_bytes) = own_bytes else {
-        return match metadata {
-            Some(metadata) if metadata.file_type().is_symlink() => remove_link(place),
-            Some(_) => fs::remove_file(place),
-            None => Ok(()),
-        };
-    };
-    write_and_flush_if_changed(place, &own_bytes, SETTINGS_COPY_MODE).map_err(io::Error::other)?;
-    // Windows keeps no mode, so the copy is made read-only by its one attribute.
-    let mut permissions = fs::symlink_metadata(place)?.permissions();
-    if !permissions.readonly() {
-        permissions.set_readonly(true);
-        fs::set_permissions(place, permissions)?;
+    match settings {
+        Some(bytes) => replace_regular_file(
+            root,
+            relative,
+            ReplacementMode::Exact(SETTINGS_COPY_MODE),
+            |file| file.write_all(bytes),
+        )?,
+        None => match metadata {
+            Some(metadata) if metadata.is_symlink() => remove_link(place)?,
+            Some(_) => remove_regular_file(root, relative)?,
+            None => return Ok(()),
+        },
     }
-    Ok(())
+    flush_folder(root)
 }
 
 // What stands at `place`, never followed through a link: a link is ours where it leads into the
@@ -537,52 +436,6 @@ fn failure_at(place: &Path) -> impl FnOnce(io::Error) -> ClaudeOwnSetupError {
     move |failure| ClaudeOwnSetupError { place, failure }
 }
 
-// What the watch keeps of the person's config folder: the folder itself, each entry the hand-over
-// reads and each entry of the skills folder, so none of its many other folders takes a watch.
-fn own_setup_filter() -> WalkFilter {
-    WalkFilter::new(|relative_path: &Path| {
-        let mut components = relative_path.components().map(Component::as_os_str);
-        match (components.next(), components.next(), components.next()) {
-            (None, _, _) => true,
-            (Some(name), None, _) => [INSTRUCTIONS_FILE, CLAUDE_USER_SETTINGS_FILE, SKILLS_FOLDER]
-                .iter()
-                .chain(&LINKED_FOLDERS)
-                .any(|handed_over| name == *handed_over),
-            (Some(folder), Some(_), None) => folder == SKILLS_FOLDER,
-            (Some(_), Some(_), Some(_)) => false,
-        }
-    })
-}
-
-// Hands the setup over again at each change the watch tells, until its owner is gone or the watch
-// fails, which the next start sees and starts again.
-async fn refresh_on_changes(
-    own_setup: Weak<ClaudeOwnSetup>,
-    own_folder: PathBuf,
-    mut watch: FileWatch,
-) {
-    while let Some(notice) = watch.next_notice().await {
-        match notice {
-            FileWatchNotice::Changed(_) => {
-                let Some(own_setup) = own_setup.upgrade() else {
-                    return;
-                };
-                own_setup.refresh(&own_folder).await;
-            }
-            // The watch logs each folder the system's ceiling kept it from watching.
-            FileWatchNotice::Incomplete => {}
-            FileWatchNotice::Failed(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the watch of the person's own Claude Code setup failed; the next start \
-                     watches it again"
-                );
-                return;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -592,7 +445,7 @@ mod tests {
     use sidekicks_platforms::make_folder_link;
     use sidekicks_provider::account::memory_import::test_fixture::{snapshot, write};
 
-    use super::hand_over_claude_own_setup;
+    use super::{hand_over_claude_own_setup, read_copy};
 
     // Every entry under `folder` but those under `left_out`.
     fn snapshot_without(folder: &Path, left_out: &str) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -617,8 +470,10 @@ mod tests {
         write(&own.join("settings.json"), b"{ \"hooks\" : {} }\n");
         fs::create_dir(&account).expect("the account folder is made");
 
-        let is_standing =
-            hand_over_claude_own_setup(&own, &account, &own).expect("the first hand-over runs");
+        let file = own.join("settings.json");
+        let first = read_copy(&file, &file).expect("the original settings read");
+        let is_standing = hand_over_claude_own_setup(&own, &account, &own, first.as_deref())
+            .expect("the first hand-over runs");
         assert!(is_standing);
 
         // The person removes a folder, adds a skill and edits their settings; a session makes a
@@ -644,7 +499,9 @@ mod tests {
         let own_before = snapshot(&own);
         let outside_before = snapshot_without(root.path(), "account");
 
-        hand_over_claude_own_setup(&own, &account, &own).expect("the second hand-over runs");
+        let second = read_copy(&file, &file).expect("the changed settings read");
+        hand_over_claude_own_setup(&own, &account, &own, second.as_deref())
+            .expect("the second hand-over runs");
 
         assert_eq!(snapshot(&own), own_before);
         assert_eq!(snapshot_without(root.path(), "account"), outside_before);

@@ -33,10 +33,20 @@ use crate::delivery::requests::answers::read_claude_repository;
 use crate::hooks::peer_send::check_registry;
 use crate::live_sessions::names_socket;
 use crate::spawn::environment::{ClaudeEnvironmentSources, claude_config_folder};
+use crate::spawn::own_setup::distribution;
 
 /// A read or edit against the distribution's own paths. No host environment travels with it.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
+    /// Refresh the distribution's settings, rules and links for this configuration home.
+    HandOver {
+        /// The account under which the conversation's configuration was created.
+        account: ProviderAccountId,
+        /// The current sign-in, or none for a transient file check.
+        user: Option<ProviderAccountId>,
+    },
+    /// Stop refreshing this account's files on sign-out or removal.
+    ForgetSetup(ProviderAccountId),
     /// Resolve the project and worktree that supply settings.
     Repository(PathBuf),
     /// Compare a send target with the daemon's inbox, following local folder links.
@@ -98,11 +108,14 @@ impl Request {
         if matches!(self, Self::NamesSocket { .. } | Self::PeerSend { .. }) {
             return RuleFileRequest::send_if_running(
                 spawner,
-                guest,
+                &guest.place,
                 DESCRIPTOR.provider_id(),
                 &FileRequest::Session(self, None),
             )
-            .await;
+            .await?
+            .ok_or_else(|| {
+                crate::lifecycle::internal(io::Error::from(io::ErrorKind::NotConnected))
+            });
         }
         RuleFileRequest::send(
             spawner,
@@ -133,6 +146,14 @@ impl Request {
             .map_err(io::Error::other)
         };
         match self {
+            Self::HandOver { account, user } => {
+                distribution::apply(spawner, &account, user).await?;
+                Ok(Value::Null)
+            }
+            Self::ForgetSetup(account) => {
+                distribution::forget(&account).await;
+                Ok(Value::Null)
+            }
             Self::NamesSocket { address, socket } => {
                 Ok(Value::Bool(names_socket(&address, &socket).await))
             }

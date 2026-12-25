@@ -7,7 +7,7 @@
 //! other byte kept, and refuses a file that is not a strict JSON object, never overwriting it.
 
 use std::ffi::OsString;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -15,10 +15,13 @@ use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstObject, CstRootNode};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{
+    PathRules, RegularFileOpen, file_facts_of, open_regular_file, real_path,
+};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::project_rule_folders::RuleFileHolds;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, rewrite_file_in_place};
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::{MissingEntry, is_gone};
@@ -180,13 +183,62 @@ pub(crate) fn is_unreadable_path(error: &io::Error) -> bool {
     is_gone(error) || error.kind() == ErrorKind::PermissionDenied
 }
 
+/// Personal settings may have other names. A file the service copies between homes must
+/// have just one so a hard link into private storage cannot supply the copy.
+pub(crate) enum SetupFile {
+    /// Read a file in place.
+    Personal,
+    /// Read a file that crosses the managed account boundary.
+    Isolated,
+}
+
+/// Open a resolved config file without following another link or blocking on a pipe.
+pub(crate) fn read_setup_file(path: &Path, kind: SetupFile) -> io::Result<Vec<u8>> {
+    let root = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let relative = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
+    match open_regular_file(root, relative)? {
+        RegularFileOpen::Opened(file) => {
+            if matches!(kind, SetupFile::Isolated) && file_facts_of(&file)?.link_count != 1 {
+                return Err(io::Error::other(
+                    "Claude Code's setup file has another name",
+                ));
+            }
+            let length = file.metadata()?.len();
+            // Bound an untrusted settings document like Claude Code's other JSON records.
+            if length > crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES as u64 {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            let mut bytes = Vec::new();
+            file.take(length.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != length {
+                return Err(io::Error::other(
+                    "Claude Code's settings changed during the read",
+                ));
+            }
+            Ok(bytes)
+        }
+        RegularFileOpen::Gone => Err(ErrorKind::NotFound.into()),
+        RegularFileOpen::SpecialFile if path.is_dir() => Err(ErrorKind::IsADirectory.into()),
+        RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(ErrorKind::InvalidData.into()),
+    }
+}
+
+/// Follow the person's own links before the regular-file open, within the file-read deadline.
+pub(crate) async fn read_settings_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    read_within_ceiling(path, |path| {
+        read_setup_file(&real_path(path)?, SetupFile::Personal)
+    })
+    .await
+}
+
 /// One settings file as read: `None` when the daemon cannot read it or a folder stands at its
 /// path, else its text parsed as strict JSON, the parse failure where it is not; each caller
 /// decides what a file that is not a settings object means. Returns any other read failure.
 pub(crate) async fn read_claude_settings_json(
     file_path: &Path,
 ) -> io::Result<Option<serde_json::Result<Value>>> {
-    match tokio::fs::read(file_path).await {
+    match read_settings_bytes(file_path).await {
         Ok(bytes) => Ok(Some(serde_json::from_str(&decode_inbound_json(&bytes)))),
         // Claude Code starts past a folder at a settings file's path and applies the files below.
         Err(error) if is_unreadable_path(&error) || error.kind() == ErrorKind::IsADirectory => {
@@ -485,8 +537,11 @@ pub(crate) async fn read_settings_file(
     hold: &ClaudeSettingsFileHold,
 ) -> Result<Option<String>, ClaudeSettingsFileError> {
     let file = hold.file();
-    tokio::fs::read_to_string(file)
+    read_settings_bytes(file)
         .await
+        .and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|_| io::Error::from(ErrorKind::InvalidData))
+        })
         .none_if_missing()
         .map_err(|failure| ClaudeSettingsFileError::Read {
             path: file.to_path_buf(),

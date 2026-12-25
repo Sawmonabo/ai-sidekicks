@@ -39,7 +39,7 @@ use crate::session::process::{
 use crate::session::rules::ClaudeRulesError;
 use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::environment::claude_config_folder;
-use crate::spawn::own_setup::{ClaudeOwnSetup, ClaudeOwnSetupError};
+use crate::spawn::own_setup::{ClaudeOwnSetup, ClaudeOwnSetupError, distribution};
 use crate::spawn::settings::ClaudeLaunchSettings;
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 
@@ -237,28 +237,13 @@ impl ClaudeProcessLauncher {
         if self.lock().stop_deadline.is_some() {
             return Err(ClaudeLaunchError::Stopping);
         }
-        if let Some(account_home) = self.read_account_home(&launch) {
-            // A distribution prepares its own local home and memory link. Never hand Windows
-            // settings over to a Linux configuration folder.
-            if launch.guest.is_none() {
-                ensure_agent_memory_link(&self.data_folder, &crate::DESCRIPTOR, &account_home)
-                    .await
-                    .map_err(ClaudeLaunchError::MemoryLink)?;
-                if let Some(LaunchSettingsSources { own_setup, .. }) = &self.settings {
-                    own_setup
-                        .sync_project_trust(&account_home, &launch.environment)
-                        .await?;
-                    own_setup.hand_over(&account_home).await?;
-                }
-            }
-            // A config switch runs on the person's own config folder, never an account's home, so
-            // only the daemon's own document is pinned.
-            if let ClaudeLaunchSettings::Daemon(settings) = &mut launch.settings {
-                settings
-                    .pin_to_account_home(&launch.environment, &account_home)
-                    .await
-                    .map_err(ClaudeLaunchError::SettingsCopy)?;
-            }
+        if let Some(account_home) = self.prepare_account_home(&launch).await?
+            && let ClaudeLaunchSettings::Daemon(settings) = &mut launch.settings
+        {
+            settings
+                .pin_to_account_home(&launch.environment, &account_home)
+                .await
+                .map_err(ClaudeLaunchError::SettingsCopy)?;
         }
         if launch.token.is_none()
             && let Some(provider_account_id) = launch.account.read()
@@ -339,14 +324,36 @@ impl ClaudeProcessLauncher {
     }
 
     // Read the account's settings copy only when this launch actually uses an account's home.
-    fn read_account_home(&self, launch: &ClaudeProcessLaunch) -> Option<PathBuf> {
-        match &launch.guest {
-            Some(guest) => claude_config_folder(&launch.environment, PathRules::Posix)
-                .filter(|folder| is_account_home(&guest.data, folder))
-                .map(|folder| guest.host_path(&folder)),
-            None => claude_config_folder(&launch.environment, PathRules::NATIVE)
-                .filter(|folder| is_account_home(&self.data_folder, folder)),
+    async fn prepare_account_home(
+        &self,
+        launch: &ClaudeProcessLaunch,
+    ) -> Result<Option<PathBuf>, ClaudeLaunchError> {
+        if let Some(guest) = &launch.guest {
+            return Ok(distribution::hand_over(
+                &self.spawner,
+                guest,
+                &launch.environment,
+                launch.account.read(),
+            )
+            .await?);
         }
+        let Some(home) = claude_config_folder(&launch.environment, PathRules::NATIVE)
+            .filter(|folder| is_account_home(&self.data_folder, folder))
+        else {
+            return Ok(None);
+        };
+        ensure_agent_memory_link(&self.data_folder, &crate::DESCRIPTOR, &home)
+            .await
+            .map_err(ClaudeLaunchError::MemoryLink)?;
+        if let Some(LaunchSettingsSources { own_setup, .. }) = &self.settings {
+            own_setup
+                .sync_project_trust(&home, &launch.environment)
+                .await?;
+            own_setup
+                .hand_over_for(&home, launch.account.read())
+                .await?;
+        }
+        Ok(Some(home))
     }
 
     fn lock(&self) -> MutexGuard<'_, LiveProcesses> {

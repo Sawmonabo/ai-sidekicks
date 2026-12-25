@@ -38,10 +38,13 @@ use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeEnvironmentSources, ClaudeProcessHome, claude_config_folder,
     compose_claude_person_config_environment,
 };
+use crate::spawn::own_setup::ClaudeOwnSetup;
 
 /// The daemon's services a spawn reads where it builds its legs and context.
 #[derive(Clone)]
 pub(crate) struct ClaudeSpawnSources {
+    /// The same managed settings copies used by live launches and individual commands.
+    pub(crate) own_setup: Arc<ClaudeOwnSetup>,
     /// The fixed configuration of an agent working apart from the session's lead.
     pub(crate) agent:
         Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,

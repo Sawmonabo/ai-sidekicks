@@ -50,6 +50,7 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeSettingsReply, FLAG_SETTINGS_SOURCE, POLICY_SETTINGS_SOURCE,
 };
+use crate::spawn::own_setup::ClaudeOwnSetup;
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 use crate::spawn::settings::{CLAUDE_CLEANUP_PERIOD_DAYS, CLAUDE_CLEANUP_PERIOD_SETTING};
 
@@ -223,11 +224,12 @@ impl ClaudeIgnoredSettings {
     /// `spawner`, and the daemon's own settings files under `data_folder` are never reported.
     pub(crate) fn new(
         spawner: Spawner,
+        own_setup: Arc<ClaudeOwnSetup>,
         dispatch: Arc<dyn InboundDispatch>,
         data_folder: &Path,
     ) -> Self {
         Self {
-            doctor: ClaudeDoctorReadings::new(spawner),
+            doctor: ClaudeDoctorReadings::new(spawner, own_setup),
             dispatch,
             daemon_private_files_folder: compose_claude_private_files_folder(data_folder),
             starts: AtomicU64::new(0),

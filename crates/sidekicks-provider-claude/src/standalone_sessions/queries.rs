@@ -51,7 +51,7 @@ impl TerminalSessionQueries for ClaudeDriver {
                 .ok_or_else(|| internal(ClaudeInboxDeliveryError::Gone))?;
             let (home, _) = find_terminal_file(self, &session_id).await?;
             let sources = &self.sources;
-            let (environment, account_home) = registry_environment(sources, &home)?;
+            let (environment, account_home) = registry_environment(sources, &home).await?;
             let settings = sources
                 .read_settings_sources(home.config_folder().to_owned(), &folder, None)
                 .await?;

@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::rules::{
@@ -171,20 +171,24 @@ impl RuleFileRequest {
         })
     }
 
-    /// Reads files for a running process. Fails if its server disconnected, without restarting it.
+    /// Performs an operation only while the distribution is serving. A disconnected server
+    /// returns no answer and stays asleep.
     pub async fn send_if_running<T: serde::de::DeserializeOwned>(
         spawner: &Spawner,
-        guest: &GuestHome,
+        place: &WslPlace,
         provider: ProviderId,
         input: &impl Serialize,
-    ) -> Result<T, DriverError> {
+    ) -> Result<Option<T>, DriverError> {
         let request = Self::new(provider, input)?;
-        let reply: Result<Value, RuleRefusal> =
-            wsl::request_if_running(spawner, &guest.place, &request)
+        let reply: Option<Result<Value, RuleRefusal>> =
+            wsl::request_if_running(spawner, place, &request)
                 .await
-                .map_err(internal)?
-                .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotConnected)))?;
-        serde_json::from_value(reply?).map_err(internal)
+                .map_err(internal)?;
+        reply
+            .transpose()?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(internal)
     }
 
     /// Runs the driver's file operation in the distribution and decodes its result.

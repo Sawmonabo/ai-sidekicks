@@ -1,40 +1,38 @@
 //! One-shot plugin commands run in a scratch folder with hooks disabled. Only the provider
 //! reads and writes saved answers. Sensitive values never travel in arguments or error messages.
 
-use crate::spawn::environment::{
-    ClaudeProcessEnvironmentRequest, claude_configured_places, compose_claude_process_environment,
-};
-use crate::spawn::one_shot_command::compose_claude_subcommand_arguments;
-use crate::spawn::settings::ClaudeSpawnSettings;
-use sidekicks_platforms::PathRules;
-use sidekicks_provider::spawn_environment::SessionEnvironment;
-use sidekicks_provider::wsl::GuestHome;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::plugin::{PluginOptionValues, PluginToken};
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::account::credential_home::is_managed_profile;
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::plugin::plugin_failure;
 use sidekicks_provider::inbound_json::decode_inbound_json;
+use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::wsl::GuestHome;
 use zeroize::Zeroizing;
 
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::{
-    ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
+    ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
+    claude_configured_places, compose_claude_process_environment, compose_claude_scratch_folder,
 };
 use crate::spawn::launch::control_only::ClaudeShortProcess;
 use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
-    ClaudeCommandInput, run_claude_one_shot, run_claude_one_shot_reply,
+    ClaudeCommandInput, compose_claude_subcommand_arguments, run_claude_one_shot,
+    run_claude_one_shot_reply,
 };
-use sidekicks_provider::account::credential_home::is_managed_profile;
-use sidekicks_provider::account::registry::RegisteredAccount;
-use sidekicks_provider::account::resolver::credential_home_folders;
+use crate::spawn::settings::ClaudeSpawnSettings;
 
 const REPLY_LIMIT: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(135);
@@ -201,6 +199,20 @@ impl<'sources> Commands<'sources> {
         reply.map(|_| ()).map_err(internal)
     }
 
+    // Plugin actions can start several processes. Refresh before each, without registering a
+    // second account watch or taking the managed-copy lock for terminal plugin changes.
+    async fn account_home(&self) -> Result<Option<&Path>, DriverError> {
+        if !self.is_account {
+            return Ok(None);
+        }
+        self.sources
+            .own_setup
+            .hand_over_for(&self.folder, None)
+            .await
+            .map_err(internal)?;
+        Ok(Some(&self.folder))
+    }
+
     async fn run(
         &self,
         arguments: &[&str],
@@ -212,7 +224,7 @@ impl<'sources> Commands<'sources> {
                 &self.sources.spawner,
                 &self.executable,
                 arguments,
-                self.is_account.then_some(self.folder.as_path()),
+                self.account_home().await?,
                 &self.scratch,
                 REPLY_LIMIT,
             ),
@@ -279,7 +291,7 @@ impl<'sources> Commands<'sources> {
                 &self.sources.spawner,
                 &self.executable,
                 &["plugin", "configure", argument(id)?, "--values-stdin"],
-                self.is_account.then_some(self.folder.as_path()),
+                self.account_home().await?,
                 &self.scratch,
                 None,
                 ClaudeCommandInput::Secrets(&values),

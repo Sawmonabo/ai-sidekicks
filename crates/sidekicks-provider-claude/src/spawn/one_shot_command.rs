@@ -114,10 +114,20 @@ pub(crate) async fn run_claude_one_shot(
     take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
     input: ClaudeCommandInput<'_>,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
-    let host_home = executable
-        .guest
-        .as_ref()
-        .and_then(|guest| account_home.map(|path| guest.host_path(path)));
+    let host_home = match (&executable.guest, account_home) {
+        (Some(guest), Some(folder)) => {
+            let home = super::own_setup::distribution::hand_over(
+                spawner,
+                guest,
+                &executable.environment,
+                None,
+            )
+            .await
+            .map_err(|error| ClaudeOneShotError::Start(io::Error::other(error)))?;
+            Some(home.unwrap_or_else(|| guest.host_path(folder)))
+        }
+        _ => None,
+    };
     let mut settings = compose_claude_subcommand_settings(
         &executable.environment,
         host_home.as_deref().or(account_home),
