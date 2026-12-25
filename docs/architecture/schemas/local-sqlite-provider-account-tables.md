@@ -18,7 +18,11 @@ CREATE TABLE provider_accounts (
   -- A missing identity authorizes no access. The record contains no credentials.
   credential_home_identity TEXT CHECK(credential_home_identity IS NULL
                                       OR json_valid(credential_home_identity)),
-  -- Distributions with local configuration copies, in order of first use.
+  -- Each distribution and its private local folder identity, in order of first use.
+  -- The guest records the folder and parent in its private mint before publication.
+  -- After preparation, the host records them only if the registration, credential
+  -- generation and earlier placements still match. The guest then clears its mint.
+  -- Only distribution names are exposed to clients.
   distribution_homes    TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(distribution_homes)),
   credential_generation INTEGER NOT NULL DEFAULT 1
                         CHECK(credential_generation >= 1),  -- monotonic, starts at 1; bumped at every credential-home lifecycle transition (I-023-2). The CHECK makes the floor enforced rather than asserted: a zero or negative generation sorts BEFORE a freshly registered account, so a reading stamped with one would read as newer than the account it describes and invert the staleness comparison the stamp exists for. A fractional generation never reaches the column: a `STRICT` INTEGER column stores `2.0` and `'3'` as integers and refuses `1.5`, so a monotonic counter cannot become divisible.

@@ -39,7 +39,7 @@ fn row(
 ) -> RegisteredAccount {
     RegisteredAccount {
         account_id: account_id(id),
-        distribution_homes: Vec::new(),
+        distribution_homes: Default::default(),
         provider: provider(provider_id),
         credential_home: CredentialHome::at(format!("/data/accounts/{id}").into()),
         credential_generation: CredentialGeneration::new(1).expect("a test generation"),

@@ -73,6 +73,7 @@ use sidekicks_store::machine::local::{LocalMachineError, read_local_machine};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::backup::generations::{BackupGeneration, backups_to_prune};
+use crate::daemon::backup::roots::MirrorSources;
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
 
 mod daily;
@@ -83,9 +84,8 @@ pub(crate) const BACKUP_LOCK_FILE_NAME: &str = "backup.lock";
 // An empty file made before the copy, so even a crash leaves evidence for the next cleanup.
 const BACKUP_OWNER: &str = ".sidekicks-backup";
 
-/// The statements a run's reads prepare, counted into the read pool's capacity: the read of the
-/// last run, and the read of the sessions' folders on other volumes.
-pub(crate) const BACKUP_STATEMENT_CAPACITY: usize = 2;
+/// Only the last run is read through the live pool. Mirror sources use the copy.
+pub(crate) const BACKUP_STATEMENT_CAPACITY: usize = 1;
 
 /// A run's processor budget, and a repack's, since a `VACUUM` copies the store too: one second
 /// per 256 MiB of store.
@@ -133,8 +133,9 @@ pub(crate) struct BackupManifestFacts {
 }
 
 /// Reads the files and folders the mirror keeps, as they stand at the run.
-pub(crate) type MirrorRootsReader =
-    Arc<dyn Fn() -> BoxFuture<'static, io::Result<Vec<MirrorRoot>>> + Send + Sync>;
+pub(crate) type MirrorRootsReader = Arc<
+    dyn Fn(Arc<MirrorSources>) -> BoxFuture<'static, io::Result<Vec<MirrorRoot>>> + Send + Sync,
+>;
 
 /// What the runs read and write through.
 pub(crate) struct BackupDeps {
@@ -492,10 +493,12 @@ impl Backups {
         let checked = staged.to_path_buf();
         let database = backup_folder.join(BACKUP_DATABASE_FILE_NAME);
         let placed = database.clone();
-        let total_bytes = run_blocking(move || check_and_place(&checked, &placed))
-            .await
-            .map_err(BackupRunError::Interrupted)??;
-        let roots = (self.deps.read_mirror_roots)()
+        let data = self.data_folder();
+        let (total_bytes, sources) =
+            run_blocking(move || check_and_place(&data, &checked, &placed))
+                .await
+                .map_err(BackupRunError::Interrupted)??;
+        let roots = (self.deps.read_mirror_roots)(Arc::clone(&sources))
             .await
             .map_err(BackupRunError::MirrorRoots)?;
         let mirror_folder = folder.join(MIRROR_FOLDER_NAME);
@@ -543,6 +546,7 @@ impl Backups {
             &self.deps.home_folder,
             &database,
             folder,
+            sources,
             trigger,
             stop,
         )
@@ -818,25 +822,34 @@ fn take_folder_lock(data: &Path, folder: &Path) -> Result<File, BackupRunError> 
 }
 
 // Checks the staged copy whole, flushes it, renames it to `database` and flushes its folder;
-// answers its size.
-fn check_and_place(staged: &Path, database: &Path) -> Result<u64, BackupRunError> {
+// answers its size and its account and volume inventory.
+fn check_and_place(
+    data: &Path,
+    staged: &Path,
+    database: &Path,
+) -> Result<(u64, Arc<MirrorSources>), BackupRunError> {
     // Opened for writing: the copy keeps the source's write-ahead-log mark, and a read-only open of
     // such a file finds no log to read; the close removes the log it made.
     let connection = Connection::open(staged).map_err(BackupRunError::Check)?;
     let rows = read_integrity_check(&connection).map_err(BackupRunError::Check)?;
-    connection
-        .close()
-        .map_err(|(_connection, failure)| BackupRunError::Check(failure))?;
     if rows != [SOUND_ROW] {
         return Err(BackupRunError::Damaged(rows.join("; ")));
     }
+    let sources =
+        MirrorSources::read(data, database, &connection).map_err(BackupRunError::MirrorRoots)?;
+    connection
+        .close()
+        .map_err(|(_connection, failure)| BackupRunError::Check(failure))?;
     flush_file(staged).map_err(at(staged))?;
     rename_replacing(staged, database).map_err(at(database))?;
     let folder = database
         .parent()
         .expect("a backup's copy sits in its folder");
     flush_folder(folder).map_err(at(folder))?;
-    Ok(fs::metadata(database).map_err(at(database))?.len())
+    Ok((
+        fs::metadata(database).map_err(at(database))?.len(),
+        Arc::new(sources),
+    ))
 }
 
 fn read_integrity_check(connection: &Connection) -> rusqlite::Result<Vec<String>> {

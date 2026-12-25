@@ -13,6 +13,7 @@ use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{PathRules, PinnedUnixDomainStream, Spawner};
 use tokio::io::AsyncReadExt as _;
 
+use crate::account::credential_home::StagedFolder;
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 
 mod command;
@@ -83,6 +84,13 @@ pub enum Request {
         /// The driver's source and destination folders inside the distribution.
         stores: Vec<crate::driver::contract::account::MemoryImportStore>,
     },
+    /// Retire a pending guest mint after the native registry committed its identity.
+    ConfirmHome {
+        /// The storage used by the guest when it made the directory.
+        roots: GuestRoots,
+        /// The provider that owns this selection.
+        provider: ProviderId,
+    },
     /// Resolve an account's local home or a short-lived provider read.
     Prepare {
         /// The server's distribution, retained by the launch.
@@ -92,7 +100,7 @@ pub enum Request {
         /// The provider whose home conventions apply.
         provider: ProviderId,
         /// An account running in this place, absent for an unauthenticated probe.
-        account: Option<ProviderAccountId>,
+        account: Option<(ProviderAccountId, Option<StagedFolder>)>,
     },
     /// Check the guest and mounted homes without creating either before a credential operation.
     CheckAccountHome {
@@ -235,6 +243,10 @@ pub async fn serve(
             })
             .await??;
             stream.reply(&count).await
+        }
+        Request::ConfirmHome { roots, provider } => {
+            roots.confirm(spawner, &provider).await?;
+            stream.reply(&()).await
         }
         Request::Prepare {
             place,

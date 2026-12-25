@@ -45,7 +45,7 @@ const SELECT_ACCOUNT_REMOVAL_INTENTS_SQL: &str =
       ORDER BY account_id";
 
 const SELECT_MARKED_ACCOUNT_SQL: &str =
-    "SELECT provider, credential_home_path, credential_home_identity
+    "SELECT provider, credential_home_path, credential_home_identity, distribution_homes
        FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 1";
 
 const DELETE_MARKED_ACCOUNT_SQL: &str =
@@ -285,7 +285,7 @@ impl ProviderAccountRegistry {
         account_id: &ProviderAccountId,
     ) -> Result<(), ProviderAccountRegistryError> {
         let marked = account_id.clone();
-        let (provider, home) = self
+        let (provider, home, places) = self
             .reads
             .read(ReadLength::Short, move |connection| {
                 connection
@@ -296,7 +296,8 @@ impl ProviderAccountRegistry {
                             let provider = text_column(row, 0, |text| {
                                 ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
                             })?;
-                            Ok((provider, CredentialHome::from_row(row, 1, 2)?))
+                            let places = text_column(row, 3, |text| serde_json::from_str(&text))?;
+                            Ok((provider, CredentialHome::from_row(row, 1, 2)?, places))
                         },
                     )
                     .optional()?
@@ -306,7 +307,7 @@ impl ProviderAccountRegistry {
         let (data_folder, marked) = (self.data_folder.clone(), account_id.clone());
         let descriptor = self.provider_descriptor(&provider);
         run_on_blocking_thread(move || {
-            mark_removed(&data_folder, &marked, &provider, descriptor, home)
+            mark_removed(&data_folder, &marked, &provider, descriptor, home, places)
         })
         .await
         .map_err(|failure| match failure {

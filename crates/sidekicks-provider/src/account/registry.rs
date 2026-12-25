@@ -25,11 +25,10 @@ use std::sync::{Arc, LazyLock};
 use rusqlite::ErrorCode;
 use rusqlite::types::{Type, Value};
 use sidekicks_contracts::name_fold::fold_name;
-use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_ACCOUNT_DISPLAY_LABEL_MAX_LEN,
     ProviderAccountHealthState, ProviderAccountId, ProviderAccountMemoryImportOutcome,
-    ProviderAccountNotification, ProviderAuthMode,
+    ProviderAuthMode,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -44,6 +43,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
+pub use self::distribution::HomePlacements;
 use self::record::{query_accounts, query_registered_account};
 use crate::account::credential_home::marks::{ACCOUNT_ID_BYTES, MarkedHome, clear_minted_mark};
 use crate::account::credential_home::{
@@ -56,6 +56,7 @@ use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountL
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 use crate::wsl::{GuestHome, prepare_home};
 
+mod distribution;
 mod health;
 pub(crate) mod read_hold;
 pub mod record;
@@ -231,7 +232,7 @@ pub struct RegisteredAccount {
     /// Its credential home.
     pub credential_home: CredentialHome,
     /// Distributions with a local configuration folder, in order of first use.
-    pub distribution_homes: Vec<WslPlace>,
+    pub distribution_homes: HomePlacements,
     /// Its credential generation.
     pub credential_generation: CredentialGeneration,
     /// How it is charged.
@@ -419,44 +420,6 @@ impl ProviderAccountRegistry {
                 error = &error as &(dyn std::error::Error + 'static),
                 "an admitted account's home kept its minted mark; the next start clears it"
             );
-        }
-        Ok(())
-    }
-
-    /// Records the first successful use in a distribution. Concurrent starts append and
-    /// publish once. Fails if the account was removed while the distribution started.
-    pub(crate) async fn record_distribution_home(
-        &self,
-        account: &RegisteredAccount,
-        place: &WslPlace,
-    ) -> Result<(), ProviderAccountRegistryError> {
-        if account.distribution_homes.contains(place) {
-            return Ok(());
-        }
-        let written = self
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(
-                    "UPDATE provider_accounts
-                    SET distribution_homes = json_insert(distribution_homes, '$[#]',
-                                                         json_object('distro', @distro))
-                  WHERE account_id = @account AND removal_intent = 0
-                    AND NOT EXISTS(SELECT 1 FROM json_each(distribution_homes)
-                                    WHERE json_extract(value, '$.distro') = @distro)",
-                ),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@distro", place.distro.as_str()),
-                    text_binding("@account", account.account_id.as_str()),
-                ]),
-                expected_row_count: None,
-            }])
-            .await?;
-        let updated = self.read(account.account_id.clone()).await?;
-        if written[0].row_count != 0
-            && let Some(publisher) = &self.publisher
-        {
-            publisher.publish(ProviderAccountNotification::AccountChanged {
-                account: updated.to_provider_account(),
-            });
         }
         Ok(())
     }

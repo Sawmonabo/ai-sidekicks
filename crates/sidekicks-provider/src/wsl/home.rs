@@ -3,22 +3,26 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::machine::settings::ProviderCommandPathValues;
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, guest_environment, guest_folders};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::session_place::read_session_place;
 
 use super::command::GuestExecutable;
 use super::{Request, user_home};
-use crate::account::credential_home::{home_path, prepare_guest_home};
+use crate::account::credential_home::{
+    StagedFolder, confirm_guest_home, home_path, prepare_guest_home, verify_guest_home,
+};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::command_search::ProviderCommandSearch;
@@ -167,13 +171,38 @@ async fn prepare_registered(
     registry: &ProviderAccountRegistry,
     account: &RegisteredAccount,
 ) -> io::Result<GuestHome> {
+    // Different distributions append to the same account row. Its ordinary
+    // sign-in lock may already be held by a caller of this operation.
+    static PLACEMENTS: LazyLock<KeyedLock<ProviderAccountId>> = LazyLock::new(KeyedLock::new);
+    let id = account.account_id.clone();
+    let _hold = PLACEMENTS.acquire(id.clone()).await;
+    let place = target.place();
+    let current = registry.check_guest_selection(account, place, None).await?;
+    let previous = current.distribution_homes.selection(place);
     let home = target
-        .prepare(spawner, descriptor, Some(account.account_id.clone()))
+        .prepare(spawner, descriptor, Some((id.clone(), previous)))
         .await?;
+    let selected = home.account.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+    if selected.selection.0 != id
+        || previous.is_some_and(|folder| folder != selected.selection.1)
+        || home.place != *place
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let folder = selected.selection.1;
+    if previous.is_none() {
+        registry
+            .record_distribution_home(&current, place, folder)
+            .await?;
+        let request = Request::ConfirmHome {
+            roots: home.roots(),
+            provider: current.provider.clone(),
+        };
+        target.request::<()>(spawner, &request).await?;
+    }
     registry
-        .record_distribution_home(account, target.place())
-        .await
-        .map_err(io::Error::other)?;
+        .check_guest_selection(&current, place, Some(folder))
+        .await?;
     Ok(home)
 }
 
@@ -290,7 +319,7 @@ impl<'a> GuestTarget<'a> {
         self,
         spawner: &Spawner,
         provider: &ProviderDescriptor,
-        account: Option<ProviderAccountId>,
+        account: Option<(ProviderAccountId, Option<StagedFolder>)>,
     ) -> io::Result<GuestHome> {
         let request = Request::Prepare {
             place: self.place().clone(),
@@ -333,6 +362,7 @@ impl GuestScope {
 pub struct GuestRoots {
     data: PathBuf,
     mounted_data: PathBuf,
+    account: Option<(ProviderAccountId, StagedFolder)>,
 }
 
 impl GuestRoots {
@@ -340,7 +370,20 @@ impl GuestRoots {
     pub(crate) async fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
         let folders = active_folders(spawner).await?;
         self.require(folders)?;
+        if let Some((id, selected)) = self.account {
+            let data = folders.data.clone();
+            tokio::task::spawn_blocking(move || verify_guest_home(&data, &id, selected)).await??;
+        }
         Ok(folders)
+    }
+
+    /// Acknowledge only the account this successful guest preparation selected.
+    pub(super) async fn confirm(self, spawner: &Spawner, provider: &ProviderId) -> io::Result<()> {
+        let (id, selected) = self.account.clone().ok_or(io::ErrorKind::InvalidInput)?;
+        let data = self.checked(spawner).await?.data.clone();
+        let provider = provider.clone();
+        tokio::task::spawn_blocking(move || confirm_guest_home(&data, &id, &provider, selected))
+            .await?
     }
 
     fn matches(&self, data: &Path, mounted_data: &Path) -> bool {
@@ -365,6 +408,7 @@ async fn active_folders(spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
     GuestRoots {
         data: current.data,
         mounted_data: current.mounted_data,
+        account: None,
     }
     .require(folders)?;
     Ok(folders)
@@ -373,6 +417,7 @@ async fn active_folders(spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
 /// A provider's local configuration and central sign-in, both in the guest's spelling.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestAccount {
+    selection: (ProviderAccountId, StagedFolder),
     /// Configuration and session data on the distribution's disk.
     pub local: PathBuf,
     /// The account on Windows, used only by a credential operation.
@@ -409,6 +454,10 @@ impl GuestHome {
         GuestRoots {
             data: self.data.clone(),
             mounted_data: self.mounted_data.clone(),
+            account: self
+                .account
+                .as_ref()
+                .map(|account| account.selection.clone()),
         }
     }
 
@@ -484,15 +533,22 @@ pub(super) async fn resolve(
     place: WslPlace,
     scope: GuestScope,
     provider: &'static ProviderDescriptor,
-    account: Option<ProviderAccountId>,
+    account: Option<(ProviderAccountId, Option<StagedFolder>)>,
 ) -> io::Result<GuestHome> {
     let folders = scope.checked(spawner).await?;
     let environment = guest_environment(spawner)?.snapshot();
-    let account = if let Some(id) = account {
+    let account = if let Some((id, previous)) = account {
         let mounted = home_path(&folders.mounted_data, &id);
         let folders = folders.clone();
-        let local = tokio::task::spawn_blocking(move || {
-            prepare_guest_home(&folders.data, &folders.mounted_data, provider, &id)
+        let account_id = id.clone();
+        let (local, selected) = tokio::task::spawn_blocking(move || {
+            prepare_guest_home(
+                &folders.data,
+                &folders.mounted_data,
+                provider,
+                &id,
+                previous,
+            )
         })
         .await??;
         let store = provider
@@ -500,6 +556,7 @@ pub(super) async fn resolve(
             .iter()
             .fold(mounted.clone(), |path, part| path.join(part));
         Some(GuestAccount {
+            selection: (account_id, selected),
             local,
             mounted,
             store,

@@ -10,6 +10,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::VolumeId;
 use sidekicks_platforms::wsl::{GuestFolders, Operation};
+use sidekicks_provider::account::credential_home::StagedFolder;
 use sidekicks_recovery::database_file::restore::RestoreChange;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
 use sidekicks_session::checkpoints::volume_folders::restored_clone_folder;
@@ -42,10 +43,23 @@ impl Operation for Request {
 
 #[derive(Serialize, Deserialize)]
 enum Work {
-    Read(Root, Option<VolumeFolder>),
+    Read {
+        root: Root,
+        volume: Option<VolumeFolder>,
+        owner: Option<StagedFolder>,
+    },
     Check(Root),
     Stage(Root, u64),
     Change(Root, u64, RestoreChange),
+}
+
+// An absent conversation tree under a known account can be pruned. A
+// missing account itself has no authority to discard an earlier copy.
+#[derive(Serialize, Deserialize)]
+enum BackupSource {
+    Present,
+    Missing,
+    OwnerMissing,
 }
 
 // A backup may only target a known workspace, conversation folder or session's clone store.

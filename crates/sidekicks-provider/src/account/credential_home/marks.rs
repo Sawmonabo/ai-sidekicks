@@ -22,10 +22,14 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use super::identity::HomePresence;
 use super::provision::StagedFolder;
 use super::{CredentialHome, CredentialHomeIdentity, check_managed_home, has_folder, home_path};
+use crate::account::registry::HomePlacements;
 use crate::driver::ProviderDescriptor;
 
 /// The random bytes of a minted account id, written as hexadecimal.
 pub(in crate::account) const ACCOUNT_ID_BYTES: usize = 16;
+
+// Include the bounded names of distributions that hold retained conversations.
+const MAX_MARK_BYTES: u64 = 1024 * 1024;
 
 /// The folder of minted marks under the data folder, one file per minted account.
 pub const MINTED_MARKS_FOLDER_NAME: &str = "minted-accounts";
@@ -39,6 +43,7 @@ pub const REMOVED_MARKS_FOLDER_NAME: &str = "removed-accounts";
 struct Record {
     account: ProviderAccountId,
     provider: ProviderId,
+    distribution_homes: HomePlacements,
     previous: Option<CredentialHomeIdentity>,
     state: State,
 }
@@ -63,6 +68,8 @@ pub struct MarkedHome {
     pub provider: ProviderId,
     /// The account's location in the service data folder.
     pub home: CredentialHome,
+    /// Local conversation homes of a removed account, never sign-in authority.
+    pub(in crate::account) distribution_homes: HomePlacements,
     previous: Option<CredentialHomeIdentity>,
     state: State,
     held: Option<Arc<HeldFolder>>,
@@ -111,6 +118,25 @@ impl MarkedHome {
         data: &Path,
         account: &ProviderAccountId,
         provider: &ProviderId,
+        home: CredentialHome,
+        previous: Option<CredentialHomeIdentity>,
+        descriptor: Option<&ProviderDescriptor>,
+    ) -> io::Result<(Self, Arc<HeldFolder>)> {
+        let (mut marked, held) = Self::stage(data, account, provider, home, previous, descriptor)?;
+        if let State::Publishing(stage) = marked.state {
+            marked.require_mint(data, descriptor)?;
+            stage.publish(marked.home.path(), &held)?;
+            let before = marked.state;
+            marked.state = State::Preparing(stage.entry);
+            write_mark(data, &marked, Some(before), descriptor)?;
+        }
+        Ok((marked, held))
+    }
+
+    fn stage(
+        data: &Path,
+        account: &ProviderAccountId,
+        provider: &ProviderId,
         mut home: CredentialHome,
         previous: Option<CredentialHomeIdentity>,
         descriptor: Option<&ProviderDescriptor>,
@@ -127,10 +153,11 @@ impl MarkedHome {
             }
         };
         let held = Arc::new(held);
-        let mut marked = Self {
+        let marked = Self {
             account_id: account.clone(),
             provider: provider.clone(),
             home,
+            distribution_homes: HomePlacements::default(),
             previous,
             state,
             held: Some(Arc::clone(&held)),
@@ -146,13 +173,44 @@ impl MarkedHome {
             }
             return Err(error);
         }
-        if let State::Publishing(stage) = state {
-            marked.require_mint(data, descriptor)?;
-            stage.publish(marked.home.path(), &held)?;
-            marked.state = State::Preparing(stage.entry);
-            write_mark(data, &marked, Some(state), descriptor)?;
-        }
         Ok((marked, held))
+    }
+
+    /// The guest carries a new directory through a disconnected reply using
+    /// its original mint mark. Only native registration retires that proof.
+    pub(super) fn guest_selection(
+        data: &Path,
+        account: &ProviderAccountId,
+        provider: &ProviderId,
+        registered: Option<StagedFolder>,
+    ) -> io::Result<StagedFolder> {
+        let path = home_path(data, account);
+        let marked = match (pending_mint(data, account)?, registered) {
+            (Some(marked), _) => marked,
+            (None, Some(selected)) => {
+                super::verify_guest_home(data, account, selected)?;
+                return Ok(selected);
+            }
+            (None, None) => {
+                let home = CredentialHome(path, None);
+                Self::stage(data, account, provider, home, None, None)?.0
+            }
+        };
+        let State::Publishing(selected) = marked.state else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if marked.provider != *provider
+            || marked.previous.is_some()
+            || registered.is_some_and(|expected| expected != selected)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        marked.require_mint(data, None)?;
+        if registered.is_some() {
+            super::verify_guest_home(data, account, selected)?;
+            clear_minted_mark(data, &marked)?;
+        }
+        Ok(selected)
     }
 
     /// Bind a distinct store to its own identity before publishing its name.
@@ -238,6 +296,7 @@ impl MarkedHome {
         Record {
             account: self.account_id.clone(),
             provider: self.provider.clone(),
+            distribution_homes: self.distribution_homes.clone(),
             previous: self.previous,
             state: self.state,
         }
@@ -380,6 +439,7 @@ pub fn mark_minted(
         account_id: account.clone(),
         provider: provider.clone(),
         home,
+        distribution_homes: HomePlacements::default(),
         previous: None,
         state: State::Minted(identity),
         held: Some(held),
@@ -395,6 +455,7 @@ pub fn mark_removed(
     provider: &ProviderId,
     descriptor: Option<&ProviderDescriptor>,
     home: CredentialHome,
+    distribution_homes: HomePlacements,
 ) -> io::Result<()> {
     let present = home.presence(data, account, descriptor)? == HomePresence::Complete;
     let held = present
@@ -408,6 +469,7 @@ pub fn mark_removed(
         account_id: account.clone(),
         provider: provider.clone(),
         home,
+        distribution_homes,
         previous: None,
         state: State::Removed(identity),
         held,
@@ -507,7 +569,7 @@ pub async fn removed_home(
 }
 
 /// Check the exact registry spelling so recovery cannot delete through an alias.
-pub(in crate::account) fn is_minted_id(account: &ProviderAccountId) -> bool {
+pub fn is_minted_id(account: &ProviderAccountId) -> bool {
     let id = account.as_str();
     id.len() == ACCOUNT_ID_BYTES * 2
         && id
@@ -572,6 +634,9 @@ fn write_mark(
     };
     check()?;
     let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_MARK_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let published = replace_regular_file_while(
         &root,
         mark,
@@ -612,16 +677,18 @@ fn read_mark(data: &Path, folder: &str, account: &ProviderAccountId) -> io::Resu
             if facts.link_count != 1 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            // The record has bounded ids, one identity and a state. It never holds credentials.
             let mut bytes = Vec::new();
-            (&file).take(2048).read_to_end(&mut bytes)?;
+            (&file).take(MAX_MARK_BYTES).read_to_end(&mut bytes)?;
             if file_facts_of(&file)? != facts || facts.size != bytes.len() as u64 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let record: Record = serde_json::from_slice(&bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             let removed = matches!(record.state, State::Removed(_));
-            if record.account != *account || removed != (folder == REMOVED_MARKS_FOLDER_NAME) {
+            if record.account != *account
+                || removed != (folder == REMOVED_MARKS_FOLDER_NAME)
+                || (!removed && !record.distribution_homes.is_empty())
+            {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             Ok(Some(record))
@@ -639,6 +706,7 @@ fn marked_home(data: &Path, record: Record) -> MarkedHome {
         home: CredentialHome(home_path(data, &record.account), record.state.identity()),
         account_id: record.account,
         provider: record.provider,
+        distribution_homes: record.distribution_homes,
         previous: record.previous,
         state: record.state,
         held: None,

@@ -45,7 +45,7 @@ CREATE TABLE provider_accounts (
   -- The original home and, when separate, the credential store directory. NULL grants no access.
   credential_home_identity  TEXT CHECK(credential_home_identity IS NULL
                                        OR json_valid(credential_home_identity)),
-  -- Every distribution with a local configuration folder, in order of first use.
+  -- Each distribution and its private folder selection, in order of first use.
   distribution_homes        TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(distribution_homes)),
   -- Starts at 1 and is bumped at every credential-home transition; below 1 a reading would sort
   -- before the account it describes.

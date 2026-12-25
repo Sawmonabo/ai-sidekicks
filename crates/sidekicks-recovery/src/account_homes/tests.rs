@@ -57,6 +57,7 @@ async fn a_start_removes_only_the_homes_minted_for_accounts_no_row_took() {
         &first_provider(),
         Some(STAND_IN_PROVIDERS[0]),
         removed.home().clone(),
+        Default::default(),
     )
     .expect("the removed account carries a removed mark");
     let unmade = registry

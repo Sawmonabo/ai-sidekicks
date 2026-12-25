@@ -23,7 +23,7 @@ pub struct CredentialHomeIdentity {
 
 /// Which parts of the original account are still on disk. A replaced entry is an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::account) enum HomePresence {
+pub enum HomePresence {
     /// The configuration folder is gone.
     Missing,
     /// Only the configuration folder remains. The provider uses a separate store.
@@ -44,6 +44,11 @@ impl CredentialHomeIdentity {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(Self { home, store })
+    }
+
+    /// The registered configuration folder, which owns conversation storage.
+    pub fn configuration(&self) -> DirectoryIdentity {
+        self.home
     }
 
     /// The same bounded record is used on admission, home replacement and restore.
@@ -90,7 +95,7 @@ impl CredentialHome {
     }
 
     /// Authenticate surviving folders even when another one has disappeared.
-    pub(in crate::account) fn presence(
+    pub fn presence(
         &self,
         data: &Path,
         account: &ProviderAccountId,

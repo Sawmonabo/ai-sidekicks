@@ -31,9 +31,9 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
-pub use self::identity::CredentialHomeIdentity;
-use self::identity::HomePresence;
+pub use self::identity::{CredentialHomeIdentity, HomePresence};
 use self::marks::{MarkedHome, clear_minted_mark};
+pub use self::provision::StagedFolder;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::homes::{
@@ -534,26 +534,81 @@ pub fn home_account(home: &Path) -> io::Result<ProviderAccountId> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-/// Makes a distribution's local home with its shared memory link, without making a second
-/// sign-in folder. Fails if an existing folder or link is unsafe to use.
+/// A guest publishes its own local folder under the original mint mark. A
+/// retry can finish a cut-short publication without adopting a bystander.
+/// The credential folder stays on the Windows disk.
 pub(crate) fn prepare_guest_home(
     data: &Path,
     shared_data: &Path,
     descriptor: &ProviderDescriptor,
     account: &ProviderAccountId,
-) -> io::Result<PathBuf> {
+    registered: Option<StagedFolder>,
+) -> io::Result<(PathBuf, StagedFolder)> {
     let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
+    let path = home_path(data, account);
     check_guest_home(shared_data, descriptor, account)?;
-    let home = open_guest_home(data, account)?;
-    link_agent_memory(shared_data, Some(descriptor), &home)?;
-    Ok(home)
+    check_managed_home(data, account, &path, Some(descriptor))?;
+    if registered.is_none() {
+        let parent = account_homes_folder(data);
+        create_missing_private_folders(&parent)?;
+        if !has_folder(&parent)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let root = real_path(&parent)?;
+        check_mount_path(&root, &root)?;
+    }
+    let selected =
+        MarkedHome::guest_selection(data, account, &descriptor.provider_id(), registered)?;
+    let original = selected.locate(&path)?.ok_or(io::ErrorKind::NotFound)?;
+    let held = HeldFolder::open(&original)?;
+    if original != path {
+        selected.publish(&path, &held)?;
+    }
+    verify_guest_home(data, account, selected)?;
+    held.require_named_entry(&path)?;
+    link_agent_memory(shared_data, Some(descriptor), &path)?;
+    held.require_named_entry(&path)?;
+    Ok((path, selected))
 }
 
-fn open_guest_home(data: &Path, account: &ProviderAccountId) -> io::Result<PathBuf> {
-    account_name(account)?;
-    let home = CredentialHome(home_path(data, account), None);
-    make_missing_home(data, &home)?;
-    Ok(home.0)
+/// Retire only the exact guest mint that the native registry has accepted.
+pub(crate) fn confirm_guest_home(
+    data: &Path,
+    account: &ProviderAccountId,
+    provider: &ProviderId,
+    selected: StagedFolder,
+) -> io::Result<()> {
+    let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
+    MarkedHome::guest_selection(data, account, provider, Some(selected))?;
+    Ok(())
+}
+
+/// A missing guest folder cannot authorize pruning a backup. A changed
+/// parent, substituted folder or unfinished publication is always refused.
+pub fn guest_home_present(
+    data: &Path,
+    account: &ProviderAccountId,
+    selected: StagedFolder,
+) -> io::Result<bool> {
+    let path = home_path(data, account);
+    let present = check_managed_home(data, account, &path, None)?;
+    match selected.locate(&path)? {
+        None if !present => Ok(false),
+        Some(original) if present && original == path => Ok(true),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// A live guest selection never authorizes an unpublished or replacement home.
+pub(crate) fn verify_guest_home(
+    data: &Path,
+    account: &ProviderAccountId,
+    selected: StagedFolder,
+) -> io::Result<()> {
+    if !guest_home_present(data, account, selected)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(())
 }
 
 /// Under an explicit change's home lock, rebuild a missing home or just its
@@ -718,30 +773,6 @@ impl From<CredentialHomeResetError> for HandlerError {
 impl fmt::Debug for CredentialHome {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("CredentialHome(..)")
-    }
-}
-
-// Makes `home` with the folders above it where it is missing, answering whether it was; a link or
-// file standing in its place is refused, never made into a home.
-fn make_missing_home(data: &Path, home: &CredentialHome) -> io::Result<bool> {
-    has_folder(data)?;
-    let homes = account_homes_folder(data);
-    create_missing_private_folders(&homes)?;
-    if !is_account_home(data, home.path()) || !has_folder(&homes)? {
-        return Err(io::ErrorKind::NotADirectory.into());
-    }
-    let is_missing = !has_folder(home.path())?;
-    let root = real_path(&homes)?;
-    if is_missing {
-        check_mount_path(&root, &root)?;
-    } else {
-        check_mount_path(&root, &real_path(home.path())?)?;
-    }
-    create_missing_private_folders(home.path())?;
-    if has_folder(home.path())? {
-        Ok(is_missing)
-    } else {
-        Err(io::ErrorKind::NotADirectory.into())
     }
 }
 

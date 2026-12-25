@@ -14,7 +14,7 @@
 //! a restore always writes the copy to the place; a folder other than the place that is gone or
 //! cannot be read while its root is copied, a drive unplugged, never empties the copy.
 //!
-//! Each git folder under a root is copied whole by one routine in both directions: the files that
+//! Outside selected conversation folders, each git folder is copied whole. The files that
 //! name its objects read first, its objects copied next, under the hold its writer gives it, the
 //! files that name them placed last, so a copy cut short holds refs over a superset of their
 //! objects.
@@ -37,8 +37,12 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use crate::backup_mirror::git_folder::is_git_folder;
+use crate::backup_mirror::source::check_mirror_tree;
 
 mod git_folder;
+mod source;
+
+pub use source::MirrorDirectory;
 
 /// The mirror's folder inside the backups folder; it holds no manifest, so no reader takes it
 /// for a backup.
@@ -82,6 +86,8 @@ pub struct MirrorRoot {
 pub enum MirrorCopySource {
     /// The root's own place under the home folder.
     Place,
+    /// A conversation folder under the same selected account throughout this run.
+    Selected(MirrorDirectory),
     /// Another folder, absolute, which may lie outside the home folder.
     Folder(PathBuf),
     /// Nowhere: the copy stays as the last run left it.
@@ -137,6 +143,15 @@ impl MirrorRoot {
             .strip_prefix(home)
             .map_err(|_outside| MirrorRootError::Source)?;
         Self::new(name, source)
+    }
+
+    /// Require this run's still-owned source before copying or pruning a conversation.
+    #[must_use]
+    pub fn selected(self, directory: MirrorDirectory) -> Self {
+        Self {
+            copy_source: MirrorCopySource::Selected(directory),
+            ..self
+        }
     }
 
     /// This root with its copy taken from `folder`, an absolute path that may lie outside the home
@@ -266,6 +281,7 @@ struct Leveling<'run> {
     // The folder a root's copy is taken from when it is not the root's place, whose absence keeps
     // the copy as it stands.
     away_folder: Option<&'run Path>,
+    selection: Option<&'run MirrorDirectory>,
     stop: &'run CancellationToken,
     report: &'run mut MirrorReport,
 }
@@ -299,7 +315,7 @@ pub fn prepare_mirror_folder(folder: &Path) -> io::Result<()> {
 /// Brings the mirror at `mirror_folder` level with `roots`, each a place under `home`: the folder
 /// made owner-only where it is missing and the precision of its times probed, then each changed
 /// file copied, each copy whose source is gone deleted, and every folder of a root no longer
-/// listed deleted. Each git folder under a root is copied whole by one routine: its refs and the
+/// listed deleted. Selected conversation roots always use ordinary files. Elsewhere the refs and
 /// other files that name objects read first and staged beside their copies, then its objects
 /// copied under the hold `git_folders` gives it, then the staged files placed, and only then the
 /// copies its source no longer lists removed, so a run cut short anywhere leaves refs over a
@@ -326,17 +342,19 @@ pub fn mirror_roots(
         move |source| MirrorError::Io { path, source }
     };
     prepare_mirror_folder(mirror_folder).map_err(at(mirror_folder))?;
-    check_mirror_tree(mirror_folder, false, stop)?;
+    for pending in check_mirror_tree(mirror_folder, false, stop)? {
+        pending.recover(stop)?;
+    }
     let precision = probe_time_precision(mirror_folder).map_err(at(mirror_folder))?;
     let mut report = MirrorReport::default();
     for root in roots {
         let place;
-        let (source, is_other_folder) = match &root.copy_source {
-            MirrorCopySource::Place => {
+        let source = match &root.copy_source {
+            MirrorCopySource::Place | MirrorCopySource::Selected(_) => {
                 place = root.place(home);
-                (&place, false)
+                &place
             }
-            MirrorCopySource::Folder(folder) => (folder, true),
+            MirrorCopySource::Folder(folder) => folder,
             MirrorCopySource::KeptAsIs => continue,
         };
         level_with_git_folders(
@@ -344,12 +362,15 @@ pub fn mirror_roots(
             &mirror_folder.join(&root.name),
             precision,
             git_folders,
-            is_other_folder,
+            &root.copy_source,
             stop,
             &mut report,
         )?;
     }
     for entry in fs::read_dir(mirror_folder).map_err(at(mirror_folder))? {
+        if stop.is_cancelled() {
+            return Err(MirrorError::Stopped);
+        }
         let entry = entry.map_err(at(mirror_folder))?;
         let name = entry.file_name();
         if name == MIRROR_OWNER
@@ -378,58 +399,21 @@ pub fn bring_level(
     stop: &CancellationToken,
 ) -> Result<MirrorReport, MirrorError> {
     let mut report = MirrorReport::default();
-    check_mirror_tree(source, false, stop)?;
+    let pending = check_mirror_tree(source, false, stop)?;
     level_with_git_folders(
         source,
         copy,
         precision,
         &UnwrittenGitFolders,
-        false,
+        &MirrorCopySource::Place,
         stop,
         &mut report,
     )?;
-    check_mirror_tree(copy, true, stop)?;
+    for interrupted in pending {
+        interrupted.restore(source, copy, precision, stop, &mut report)?;
+    }
+    check_mirror_tree(copy, true, stop).map(drop)?;
     Ok(report)
-}
-
-fn check_mirror_tree(
-    root: &Path,
-    flush: bool,
-    stop: &CancellationToken,
-) -> Result<(), MirrorError> {
-    let failed = |source| MirrorError::Io {
-        path: root.to_owned(),
-        source,
-    };
-    if fs::symlink_metadata(root)
-        .none_if_missing()
-        .map_err(failed)?
-        .is_none()
-    {
-        return Ok(());
-    }
-    for item in WalkDir::new(root)
-        .follow_root_links(false)
-        .contents_first(flush)
-    {
-        if stop.is_cancelled() {
-            return Err(MirrorError::Stopped);
-        }
-        let item = item.map_err(|error| failed(error.into()))?;
-        let path = item.path();
-        if item.file_type().is_dir() {
-            if flush {
-                flush_folder(path).map_err(failed)?;
-            } else if !entry_identity(path).map_err(failed)?.is_folder {
-                return Err(failed(io::Error::other("a mirror directory is a link")));
-            }
-        } else if !item.file_type().is_file() {
-            return Err(failed(io::Error::other(
-                "a mirror entry is a link or a special file",
-            )));
-        }
-    }
-    Ok(())
 }
 
 impl TryFrom<ListedMirrorRoot> for MirrorRoot {
@@ -479,7 +463,7 @@ impl LiveGitFolders for UnwrittenGitFolders {
 }
 
 // Brings `copy` level with `source`, each git folder under it held through `git_folders`, adding
-// what it did to `report`. A source that `is_other_folder`, a root's copy taken from a folder
+// what it did to `report`. A source that supplies a root's copy from a folder
 // other than its place, that is gone when the leveling starts, before a copy is removed, or after
 // a read fails, as when its drive was unplugged, keeps the copy with what was copied so far,
 // removes nothing more and is named in the report's skipped folders.
@@ -488,14 +472,26 @@ fn level_with_git_folders(
     copy: &Path,
     precision: Duration,
     git_folders: &dyn LiveGitFolders,
-    is_other_folder: bool,
+    origin: &MirrorCopySource,
     stop: &CancellationToken,
     report: &mut MirrorReport,
 ) -> Result<(), MirrorError> {
+    let selection = if let MirrorCopySource::Selected(selected) = origin {
+        if selected.path() != source {
+            return Err(MirrorError::Io {
+                path: source.to_owned(),
+                source: io::ErrorKind::InvalidInput.into(),
+            });
+        }
+        Some(selected)
+    } else {
+        None
+    };
     let mut leveling = Leveling {
         precision,
         git_folders,
-        away_folder: is_other_folder.then_some(source),
+        away_folder: matches!(origin, MirrorCopySource::Folder(_)).then_some(source),
+        selection,
         stop,
         report: &mut *report,
     };
@@ -519,8 +515,20 @@ impl Leveling<'_> {
     // Brings `copy` level with `source`.
     fn level(&mut self, source: &Path, copy: &Path) -> Result<(), LevelStop> {
         self.check_away()?;
+        let check = |directory: Option<&MirrorDirectory>| {
+            if let Some(selected) = directory {
+                selected.check_mounts().map_err(|error| MirrorError::Io {
+                    path: source.to_owned(),
+                    source: error,
+                })?;
+            }
+            Ok::<_, MirrorError>(())
+        };
+        check(self.selection)?;
         self.copy_changed(source, copy)?;
-        self.remove_gone(source, copy)
+        check(self.selection)?;
+        self.remove_gone(source, copy)?;
+        self.check_away()
     }
 
     // Fails with `Stopped` once the stop fires.
@@ -534,6 +542,12 @@ impl Leveling<'_> {
     // Fails with `Away` when the folder the copy is taken from, other than the root's place, is
     // gone or its stat fails, as a drive pulled mid-read answers before its mount goes.
     fn check_away(&self) -> Result<(), LevelStop> {
+        if let Some(directory) = self.selection {
+            directory.check().map_err(|source| MirrorError::Io {
+                path: directory.path().to_owned(),
+                source,
+            })?;
+        }
         match self.away_folder {
             Some(folder) if fs::symlink_metadata(folder).is_err() => Err(LevelStop::Away),
             _ => Ok(()),
@@ -585,6 +599,7 @@ impl Leveling<'_> {
         let mut walk = WalkDir::new(source).follow_root_links(false).into_iter();
         while let Some(entry) = walk.next() {
             self.check_stop()?;
+            self.check_away()?;
             let entry = entry.map_err(|failure| self.walk_failed(source, failure))?;
             let relative = entry
                 .path()
@@ -598,7 +613,7 @@ impl Leveling<'_> {
                 }
                 continue;
             }
-            if file_type.is_dir() && is_git_folder(entry.path()) {
+            if self.selection.is_none() && file_type.is_dir() && is_git_folder(entry.path()) {
                 walk.skip_current_dir();
                 self.copy_git_folder(entry.path(), &copy)?;
                 continue;
@@ -606,12 +621,23 @@ impl Leveling<'_> {
             let copy_metadata = fs::symlink_metadata(&copy)
                 .none_if_missing()
                 .map_err(|error| self.failed(&copy, error))?;
+            if self.selection.is_some()
+                && copy_metadata.as_ref().is_some_and(|prior| {
+                    file_type.is_dir() && prior.is_file() || file_type.is_file() && prior.is_dir()
+                })
+            {
+                if file_type.is_dir() {
+                    walk.skip_current_dir();
+                }
+                self.replace_kind(entry.path(), &copy)?;
+                continue;
+            }
             if file_type.is_dir() {
                 if copy_metadata
                     .as_ref()
                     .is_some_and(|metadata| !metadata.is_dir())
                 {
-                    fs::remove_file(&copy).map_err(|error| self.failed(&copy, error))?;
+                    self.remove(&copy, false)?;
                 }
                 fs::create_dir_all(&copy).map_err(|error| self.failed(&copy, error))?;
                 continue;
@@ -628,6 +654,7 @@ impl Leveling<'_> {
                 &copy,
                 copy_metadata.as_ref(),
                 self.precision,
+                self.selection,
             )
             .map_err(|error| self.failed(&copy, error))?;
             if is_copied {
@@ -672,10 +699,14 @@ impl Leveling<'_> {
                 Err(failure) => return Err(self.failed(&original, failure)),
             };
             let is_kept = original_metadata.is_some_and(|metadata| {
-                metadata.is_dir() == entry.file_type().is_dir() && !metadata.is_symlink()
+                (metadata.is_dir() && entry.file_type().is_dir())
+                    || (metadata.is_file() && entry.file_type().is_file())
             });
             if is_kept {
-                if entry.file_type().is_dir() && is_git_folder(&original) {
+                if self.selection.is_none()
+                    && entry.file_type().is_dir()
+                    && is_git_folder(&original)
+                {
                     walk.skip_current_dir();
                 }
                 continue;
@@ -732,7 +763,7 @@ fn is_unchanged_copy(copy: &fs::Metadata, source: &fs::Metadata, precision: Dura
 }
 
 // Copies the file `source`, whose metadata is `metadata`, over `copy`, whose metadata is
-// `copy_metadata`, unless the copy holds it at `precision`; a folder at the copy is removed first.
+// `copy_metadata`, unless the copy holds it at `precision`.
 // Answers whether it copied.
 fn copy_when_changed(
     source: &Path,
@@ -740,19 +771,29 @@ fn copy_when_changed(
     copy: &Path,
     copy_metadata: Option<&fs::Metadata>,
     precision: Duration,
+    selection: Option<&MirrorDirectory>,
 ) -> io::Result<bool> {
-    if let Some(copy_metadata) = copy_metadata {
-        if is_unchanged_copy(copy_metadata, metadata, precision) {
-            return Ok(false);
-        }
-        if copy_metadata.is_dir() {
-            remove_tree(copy)?;
-        }
+    let directory = copy_metadata.is_some_and(fs::Metadata::is_dir);
+    if let Some(selected) = selection {
+        return selected.copy(source, copy, copy_metadata, precision);
     }
-    copy_file(source, copy, metadata.modified()?, |from, to| {
-        fs::copy(from, to)
-    })?;
-    Ok(true)
+    let unchanged =
+        copy_metadata.is_some_and(|prior| is_unchanged_copy(prior, metadata, precision));
+    if !unchanged {
+        copy_file(
+            source,
+            copy,
+            metadata.modified()?,
+            |from, to| fs::copy(from, to),
+            || {
+                if directory {
+                    remove_tree(copy)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(!unchanged)
 }
 
 // Where a copy on its way to `copy` is written: `.<name>` and the suffix beside it.
@@ -780,12 +821,15 @@ fn copy_file(
     copy: &Path,
     modified: SystemTime,
     copy_bytes: impl FnOnce(&Path, &Path) -> io::Result<u64>,
+    confirm: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let in_progress = in_progress_path(copy);
     write_in_progress(source, &in_progress, modified, copy_bytes)?;
-    rename_replacing(&in_progress, copy).map_err(|failure| {
-        remove_file_after_failure(failure, &in_progress, "the mirror's copy").into_io_error()
-    })
+    confirm()
+        .and_then(|()| rename_replacing(&in_progress, copy))
+        .map_err(|failure| {
+            remove_file_after_failure(failure, &in_progress, "the mirror's copy").into_io_error()
+        })
 }
 
 // Copies `source` to `in_progress` through `copy_bytes`, with `modified` as its modification time,

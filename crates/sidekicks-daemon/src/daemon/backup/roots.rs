@@ -7,6 +7,7 @@
 //! workflow run's capture folders. No root is wider than what it keeps, since a restore removes
 //! from a place whatever its copy lacks.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
@@ -19,12 +20,16 @@ use sidekicks_agent::definition::file::ours::own_agent_folder;
 use sidekicks_agent::skill::OWN_ROOT;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_provider::account::credential_home::home_path;
+use sidekicks_platforms::{RegularFileOpen, file_facts_of, open_regular_file};
+use sidekicks_provider::account::credential_home::marks::is_minted_id;
+use sidekicks_provider::account::credential_home::{HomePresence, home_path};
 use sidekicks_provider::account::homes::{
-    account_home_conversation_folders, read_account_homes, switching_homes,
+    AccountHome, account_home_conversation_folders, backup_account_homes, query_account_homes,
+    switching_homes,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, every_volume_folder};
@@ -33,13 +38,13 @@ use sidekicks_session::checkpoints::volume_folders::{
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
-use sidekicks_store::backup_mirror::{MirrorRoot, MirrorRootError};
+use sidekicks_store::backup_mirror::{
+    MIRROR_FOLDER_NAME, MIRROR_ROOTS_FILE_NAME, MirrorDirectory, MirrorRoot, MirrorRootError,
+    prepare_mirror_folder,
+};
 use sidekicks_store::data_folder::{
     agent_memory_folder, data_folder, read_workflow_run_folders, session_storage_root,
     workflow_run_folder,
-};
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
@@ -58,32 +63,46 @@ struct KeptPlaceRefused {
     source: MirrorRootError,
 }
 
-/// Why the sessions' folders on other volumes could not be read for the mirror.
-#[derive(Debug, thiserror::Error)]
-enum VolumeCloneFoldersReadError {
-    /// The read pool did not run the read.
-    #[error("the read pool did not read the sessions' folders on other volumes")]
-    Pool(#[from] DatabaseReadError),
-    /// SQLite refused the read, or a stored column does not read as its type.
-    #[error("the sessions' folders on other volumes could not be read")]
-    Query(#[from] rusqlite::Error),
+/// The account and volume owners in the copied database. Both the native
+/// mirror and every guest copy use this selection through the whole run.
+pub(crate) struct MirrorSources {
+    mirror: PathBuf,
+    pub(super) accounts: Vec<AccountHome>,
+    pub(super) volumes: Vec<(SessionId, VolumeFolder)>,
 }
 
-/// Lists, at each run, the places the mirror keeps under `home_folder`, the accounts and the
-/// sessions' folders on other volumes read through `reads`, each account's conversation folders
-/// from its provider's descriptor in `providers`. The listing fails when the accounts or the
+impl MirrorSources {
+    pub(super) fn read(
+        data: &Path,
+        database: &Path,
+        store: &rusqlite::Connection,
+    ) -> io::Result<Self> {
+        let backups = database
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let accounts = query_account_homes(store).map_err(io::Error::other)?;
+        Ok(Self {
+            mirror: backups.join(MIRROR_FOLDER_NAME),
+            accounts: backup_account_homes(data, accounts)?,
+            volumes: every_volume_folder(store).map_err(io::Error::other)?,
+        })
+    }
+}
+
+/// Lists, at each run, the places the mirror keeps under `home_folder` using
+/// the generation's account and volume owners and each provider's declared
+/// conversation folders. The listing fails when the accounts or the
 /// folders cannot be read, when the folders' state reads do not finish, or with
 /// [`io::ErrorKind::InvalidData`] naming a place that is not under `home_folder`.
 pub(crate) fn mirror_roots_reader(
     home_folder: PathBuf,
-    reads: Arc<DatabaseReadPool>,
     providers: Arc<ProviderRegistry>,
 ) -> MirrorRootsReader {
-    Arc::new(move || {
+    Arc::new(move |sources| {
         let home_folder = home_folder.clone();
-        let reads = Arc::clone(&reads);
         let providers = Arc::clone(&providers);
-        async move { read_mirror_roots(&home_folder, &reads, &providers).await }.boxed()
+        async move { read_mirror_roots(&home_folder, sources, providers).await }.boxed()
     })
 }
 
@@ -111,11 +130,7 @@ fn fixed_places(home_folder: &Path) -> Vec<(String, PathBuf)> {
 
 /// Derives the home of a managed account. Its id must name one folder on either system.
 pub(super) fn account_folder(data: &Path, account: &ProviderAccountId) -> Option<PathBuf> {
-    let id = account.as_str();
-    if id.contains(['/', '\\', ':']) || id.ends_with(['.', ' ']) {
-        return None;
-    }
-    Some(home_path(data, account))
+    is_minted_id(account).then(|| home_path(data, account))
 }
 
 /// The mirror can outlive an account or a run in a particular database generation. Derive
@@ -177,58 +192,121 @@ pub(super) fn permits_restore(home: &Path, root: &MirrorRoot) -> bool {
     false
 }
 
+// An unavailable driver cannot select any folders. Retain the previous
+// listing under its exact account id without opening the account itself.
+fn keep_unavailable(
+    mirror: &Path,
+    home: &Path,
+    unavailable: &HashSet<ProviderAccountId>,
+    roots: &mut Vec<MirrorRoot>,
+) -> io::Result<()> {
+    prepare_mirror_folder(mirror)?;
+    let file = match open_regular_file(mirror, Path::new(MIRROR_ROOTS_FILE_NAME))? {
+        RegularFileOpen::Opened(file) if file_facts_of(&file)?.link_count == 1 => file,
+        RegularFileOpen::Gone => return Ok(()),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    let data = data_folder(home);
+    let previous: Vec<MirrorRoot> = serde_json::from_reader(io::BufReader::new(file))?;
+    for root in previous {
+        if root.name().starts_with("switching-")
+            && root.place(home).starts_with(&data)
+            && !roots.iter().any(|known| known.name() == root.name())
+        {
+            roots.push(root.kept_as_is());
+            continue;
+        }
+        let Some(id) = root
+            .name()
+            .strip_prefix("account-")
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(account, _)| ProviderAccountId::new(account.to_owned()))
+        else {
+            continue;
+        };
+        if unavailable.contains(&id) && root.place(home).starts_with(home_path(&data, &id)) {
+            roots.push(root.kept_as_is());
+        }
+    }
+    Ok(())
+}
+
 async fn read_mirror_roots(
     home_folder: &Path,
-    reads: &DatabaseReadPool,
-    providers: &ProviderRegistry,
+    sources: Arc<MirrorSources>,
+    providers: Arc<ProviderRegistry>,
 ) -> io::Result<Vec<MirrorRoot>> {
     let data_folder = data_folder(home_folder);
-    let mut places = fixed_places(home_folder);
-    for account_home in read_account_homes(reads).await.map_err(io::Error::other)? {
-        for (components, folder) in
-            account_home_conversation_folders(providers, &account_home.provider, &account_home.home)
-        {
-            let name = format!(
-                "account-{}-{}",
-                account_home.account_id,
-                components.join("-")
-            );
-            places.push((name, folder));
+    let places = fixed_places(home_folder);
+    let inventory = Arc::clone(&sources);
+    let data = data_folder.clone();
+    let home = home_folder.to_owned();
+    let mut roots = run_blocking(move || {
+        let root = |name, place: PathBuf| {
+            MirrorRoot::under_home(name, &home, &place).map_err(|source| refused(place, source))
+        };
+        let mut roots = places
+            .into_iter()
+            .map(|(name, place)| root(name, place))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut unavailable = HashSet::new();
+        for account in &inventory.accounts {
+            let id = ProviderAccountId::new(account.account_id.clone())
+                .filter(is_minted_id)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let provider =
+                ProviderId::new(account.provider.clone()).ok_or(io::ErrorKind::InvalidData)?;
+            let Ok(descriptor) = providers.descriptor(&provider) else {
+                unavailable.insert(id);
+                continue;
+            };
+            let owner = account.credential_home();
+            let presence = owner.presence(&data, &id, Some(descriptor))?;
+            for (components, folder) in account_home_conversation_folders(descriptor, &account.home)
+            {
+                let name = format!("account-{}-{}", account.account_id, components.join("-"));
+                let location = root(name, folder.clone())?;
+                roots.push(if presence == HomePresence::Missing {
+                    location.kept_as_is()
+                } else {
+                    let selected =
+                        MirrorDirectory::select(&data, &folder)?.ok_or(io::ErrorKind::NotFound)?;
+                    selected.require_owner(&account.home, owner.identity()?.configuration())?;
+                    location.selected(selected)
+                });
+            }
+            if owner.presence(&data, &id, Some(descriptor))? != presence {
+                return Err(io::Error::other("the account changed during backup"));
+            }
         }
-    }
-    for switching_home in switching_homes(providers, &data_folder) {
-        for (components, folder) in account_home_conversation_folders(
-            providers,
-            &switching_home.provider,
-            &switching_home.home,
-        ) {
-            let name = format!(
-                "switching-{}-{}",
-                switching_home.provider,
-                components.join("-")
-            );
-            places.push((name, folder));
+        for switching in switching_homes(&providers, &data) {
+            let provider =
+                ProviderId::new(switching.provider).expect("a registered provider has a valid id");
+            let descriptor = providers.descriptor(&provider).map_err(io::Error::other)?;
+            for (components, folder) in
+                account_home_conversation_folders(descriptor, &switching.home)
+            {
+                let name = format!("switching-{}-{}", descriptor.id, components.join("-"));
+                let location = root(name, folder.clone())?;
+                roots.push(match MirrorDirectory::select(&data, &folder)? {
+                    Some(selected) => location.selected(selected),
+                    None => location.kept_as_is(),
+                });
+            }
         }
-    }
-    let mut roots = places
-        .into_iter()
-        .map(|(name, place)| {
-            MirrorRoot::under_home(name, home_folder, &place)
-                .map_err(|source| refused(place, source))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let volume_folders = reads
-        .read(ReadLength::Short, |connection| {
-            every_volume_folder(connection).map_err(VolumeCloneFoldersReadError::from)
-        })
-        .await
-        .map_err(io::Error::other)?;
+        keep_unavailable(&inventory.mirror, &home, &unavailable, &mut roots)?;
+        Ok::<_, io::Error>(roots)
+    })
+    .await
+    .map_err(io::Error::other)??;
     let read_data_folder = data_folder.clone();
     let volume_folders = run_blocking(move || {
-        volume_folders
-            .into_iter()
+        sources
+            .volumes
+            .iter()
             // Guest volumes are streamed with their distribution. Never stat Linux paths here.
             .filter(|(_, folder)| !matches!(folder.place, Some(Place::Wsl(_))))
+            .cloned()
             .map(|(session_id, volume_folder)| {
                 let restored =
                     restored_clone_folder(&read_data_folder, &session_id, &volume_folder.volume_id);

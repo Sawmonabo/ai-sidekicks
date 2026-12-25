@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 use sidekicks_contracts::daemon::data::DataEraseAccountListing;
-use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{EntryIdentity, HeldFolder, entry_identity};
@@ -20,11 +19,12 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::stored_column::text_column;
 
-use crate::account::credential_home::marks::{read_minted_homes, read_removed_homes};
+use crate::account::credential_home::marks::{MarkedHome, read_minted_homes, read_removed_homes};
 use crate::account::credential_home::{
     ACCOUNT_HOMES_FOLDER_NAME, CredentialHome, CredentialHomeIdentity, HomeSignOut,
     check_managed_home, has_folder,
 };
+use crate::account::registry::HomePlacements;
 use crate::account::resolver::credential_home_folders;
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
@@ -65,7 +65,7 @@ pub struct AccountHome {
     pub home: PathBuf,
     identity: Option<CredentialHomeIdentity>,
     /// The distributions with a local copy of this registered account's configuration.
-    pub distribution_homes: Vec<WslPlace>,
+    pub distribution_homes: HomePlacements,
     /// Whether the account's removal has begun.
     pub has_removal_begun: bool,
 }
@@ -150,6 +150,17 @@ impl HeldAccountHome {
 }
 
 impl AccountHome {
+    fn from_mark(mark: &MarkedHome, removed: bool) -> Self {
+        Self {
+            account_id: mark.account_id.as_str().to_owned(),
+            provider: mark.provider.as_str().to_owned(),
+            home: mark.home.path().to_path_buf(),
+            identity: mark.home.1,
+            distribution_homes: mark.distribution_homes.clone(),
+            has_removal_begun: removed,
+        }
+    }
+
     /// Verifies the location before a provider command or a move of the account's sign-in.
     /// Returns the descriptor that supplied the checked credential folder.
     pub fn check_location(
@@ -261,6 +272,35 @@ pub fn query_account_homes(
     Ok(homes)
 }
 
+/// An account removed after a switch may still own an active conversation.
+/// Include its retained home once, without granting it sign-in authority.
+pub fn backup_account_homes(
+    data: &Path,
+    mut rows: Vec<AccountHome>,
+) -> io::Result<Vec<AccountHome>> {
+    let registered: HashMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.account_id.clone(), index))
+        .collect();
+    for mark in read_removed_homes(data)? {
+        let retained = AccountHome::from_mark(&mark, true);
+        if let Some(index) = registered.get(&retained.account_id) {
+            let row = &rows[*index];
+            if row.provider != retained.provider
+                || row.home.as_os_str() != retained.home.as_os_str()
+                || row.identity != retained.identity
+                || row.distribution_homes != retained.distribution_homes
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        } else {
+            rows.push(retained);
+        }
+    }
+    Ok(rows)
+}
+
 impl HomeToErase {
     /// The row used to report a sign-out failure, including an unnamed account.
     pub fn home(&self) -> &AccountHome {
@@ -366,14 +406,7 @@ pub fn homes_to_erase(
         if !mark.needs_sign_out() {
             continue;
         }
-        let home = AccountHome {
-            account_id: mark.account_id.as_str().to_owned(),
-            provider: mark.provider.as_str().to_owned(),
-            home: mark.home.path().to_path_buf(),
-            identity: mark.home.1,
-            distribution_homes: Vec::new(),
-            has_removal_begun: listing == DataEraseAccountListing::Removed,
-        };
+        let home = AccountHome::from_mark(&mark, listing == DataEraseAccountListing::Removed);
         let held = HeldAccountHome::select(data_folder, &home, descriptor, held, &mut selected)?;
         named.insert(home.account_id.clone(), homes.len());
         homes.push(HomeToErase {
@@ -396,18 +429,11 @@ pub fn account_home_diagnostic_folders(
         .collect()
 }
 
-/// The conversation folders `provider`'s descriptor in `providers` names, each with its
-/// components, under `home`.
+/// The provider's conversation folders and their components under `home`.
 pub fn account_home_conversation_folders(
-    providers: &ProviderRegistry,
-    provider: &str,
+    descriptor: &ProviderDescriptor,
     home: &Path,
 ) -> Vec<(&'static [&'static str], PathBuf)> {
-    let Some(descriptor) = ProviderId::new(provider.to_owned())
-        .and_then(|provider| providers.descriptor(&provider).ok())
-    else {
-        return Vec::new();
-    };
     descriptor_folders(home, descriptor.account_home_conversation_folders).collect()
 }
 

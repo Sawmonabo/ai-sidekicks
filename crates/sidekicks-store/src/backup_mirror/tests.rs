@@ -165,8 +165,14 @@ fn a_copy_that_fails_partway_leaves_no_file_beside_the_copy() {
         Err(io::Error::from(io::ErrorKind::StorageFull))
     };
 
-    let failure = copy_file(&source, &copy, modified(&source), copy_half_then_fail)
-        .expect_err("the copy fails");
+    let failure = copy_file(
+        &source,
+        &copy,
+        modified(&source),
+        copy_half_then_fail,
+        || Ok(()),
+    )
+    .expect_err("the copy fails");
 
     assert_eq!(failure.kind(), io::ErrorKind::StorageFull);
     assert!(!in_progress_path(&copy).exists());

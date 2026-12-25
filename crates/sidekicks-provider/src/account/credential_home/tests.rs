@@ -241,6 +241,7 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
         &first_provider(),
         Some(STAND_IN_PROVIDERS[0]),
         super::CredentialHome::at(super::home_path(data_folder.path(), &gone)),
+        Default::default(),
     )
     .expect("a home with no folder is marked");
     writer

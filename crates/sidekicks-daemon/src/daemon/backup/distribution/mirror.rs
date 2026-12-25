@@ -16,12 +16,12 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{Spawner, check_no_nested_mounts, file_facts, real_path};
-use sidekicks_provider::account::homes::query_account_homes;
+use sidekicks_provider::account::credential_home::StagedFolder;
 use sidekicks_recovery::database_file::restore::{
     RestoreChange, RestoreFiles, RestoreLocations, check_restore_path,
 };
 use sidekicks_session::checkpoints::distribution::read_volume_folder_in;
-use sidekicks_session::checkpoints::store::shadows::{VolumeFolder, every_volume_folder};
+use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
 use sidekicks_session::checkpoints::volume_folders::VolumeFolderState;
 use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::scheduler::budget::run_blocking;
@@ -33,8 +33,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
-use super::{CHUNK_BYTES, Entry, Request, Root, Work, chunk_size, locations};
-use crate::daemon::backup::roots::permits_restore;
+use super::{BackupSource, CHUNK_BYTES, Entry, Request, Root, Work, chunk_size, locations};
+use crate::daemon::backup::roots::{MirrorSources, permits_restore};
 use crate::daemon::backup::run::{BACKUP_FILE_MODE, BackupTrigger};
 use crate::daemon::machine_settings::file::machine_settings_file_path;
 use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
@@ -83,22 +83,36 @@ CREATE TEMP TABLE kept_entries (id INTEGER PRIMARY KEY);
 struct Part {
     revision: blake3::Hasher,
     sessions: u64,
-    roots: Vec<(Root, Option<VolumeFolder>)>,
+    roots: Vec<CopyRoot>,
+    unavailable: HashSet<String>,
+}
+
+struct CopyRoot {
+    root: Root,
+    volume: Option<VolumeFolder>,
+    owner: Option<StagedFolder>,
 }
 
 impl Part {
-    fn conversations(&mut self, provider: &str, account: Option<&ProviderAccountId>) {
+    fn conversations(
+        &mut self,
+        provider: &str,
+        account: Option<(&ProviderAccountId, StagedFolder)>,
+    ) {
         if let Some(descriptor) = descriptor_of(provider) {
             for components in descriptor.account_home_conversation_folders {
-                self.roots.push((
-                    Root::Conversations {
+                self.roots.push(CopyRoot {
+                    root: Root::Conversations {
                         provider: provider.to_owned(),
-                        account: account.cloned(),
+                        account: account.map(|(id, _)| id.clone()),
                         components: components.iter().map(|part| (*part).to_owned()).collect(),
                     },
-                    None,
-                ));
+                    volume: None,
+                    owner: account.map(|(_, owner)| owner),
+                });
             }
+        } else {
+            self.unavailable.insert(provider.to_owned());
         }
     }
 }
@@ -127,30 +141,47 @@ fn session_parts(store: &Connection) -> rusqlite::Result<HashMap<WslPlace, Part>
     Ok(parts)
 }
 
-fn list_parts(store: &Connection, trigger: BackupTrigger) -> MirrorResult<HashMap<WslPlace, Part>> {
+fn list_parts(
+    store: &Connection,
+    sources: &MirrorSources,
+    trigger: BackupTrigger,
+) -> MirrorResult<HashMap<WslPlace, Part>> {
     let mut parts = session_parts(store)?;
-    for account in query_account_homes(store)? {
-        let id = ProviderAccountId::new(account.account_id)
+    for account in &sources.accounts {
+        let id = ProviderAccountId::new(account.account_id.clone())
             .ok_or("a backup account has an invalid id")?;
-        for place in account.distribution_homes {
-            if trigger == BackupTrigger::Now || parts.contains_key(&place) {
+        for place in account.distribution_homes.places() {
+            if trigger == BackupTrigger::Now || parts.contains_key(place) {
+                let owner = account
+                    .distribution_homes
+                    .selection(place)
+                    .ok_or("a distribution home has no registered identity")?;
                 parts
-                    .entry(place)
+                    .entry(place.clone())
                     .or_default()
-                    .conversations(&account.provider, Some(&id));
+                    .conversations(&account.provider, Some((&id, owner)));
             }
         }
     }
-    for (session, volume) in every_volume_folder(store)? {
+    for (session, volume) in &sources.volumes {
         if let Some(Place::Wsl(place)) = &volume.place {
-            parts.entry(place.clone()).or_default().roots.push((
-                Root::Clones(session, volume.volume_id.clone()),
-                Some(volume),
-            ));
+            parts
+                .entry(place.clone())
+                .or_default()
+                .roots
+                .push(CopyRoot {
+                    root: Root::Clones(session.clone(), volume.volume_id.clone()),
+                    volume: Some(volume.clone()),
+                    owner: None,
+                });
         }
     }
     for part in parts.values_mut() {
-        part.roots.push((Root::Workspaces, None));
+        part.roots.push(CopyRoot {
+            root: Root::Workspaces,
+            volume: None,
+            owner: None,
+        });
         for provider in PROVIDERS {
             if provider.switching_home_folder.is_some() {
                 part.conversations(provider.id, None);
@@ -177,6 +208,7 @@ pub(in crate::daemon::backup) async fn backup(
     home: &Path,
     database: &Path,
     folder: &Path,
+    sources: Arc<MirrorSources>,
     trigger: BackupTrigger,
     stop: &CancellationToken,
 ) -> io::Result<Option<Parts>> {
@@ -196,7 +228,7 @@ pub(in crate::daemon::backup) async fn backup(
             return Ok(None);
         }
         let store = open_database_reader(&database, 0)?;
-        let parts = list_parts(&store, trigger)?;
+        let parts = list_parts(&store, &sources, trigger)?;
         if parts.is_empty() && !folder.join(DATABASE).try_exists()? {
             return Ok(None);
         }
@@ -271,8 +303,23 @@ async fn update_parts(
              ON CONFLICT(distro) DO UPDATE SET revision = excluded.revision",
             (name, revision),
         )?;
-        for (root, volume) in part.roots {
-            update_root(spawner, mirror, &place, root, volume).await?;
+        if !part.unavailable.is_empty() {
+            let mut existing = mirror.prepare("SELECT id, spec FROM roots WHERE distro = ?1")?;
+            let mut rows = existing.query([name])?;
+            while let Some(row) = rows.next()? {
+                let spec: String = row.get(1)?;
+                if let Root::Conversations { provider, .. } = serde_json::from_str(&spec)?
+                    && part.unavailable.contains(&provider)
+                {
+                    mirror.execute(
+                        "INSERT INTO kept_roots VALUES (?1)",
+                        [row.get::<_, i64>(0)?],
+                    )?;
+                }
+            }
+        }
+        for root in part.roots {
+            update_root(spawner, mirror, &place, root).await?;
         }
         mirror.execute(
             "DELETE FROM roots WHERE distro = ?1 AND id NOT IN kept_roots",
@@ -288,9 +335,13 @@ async fn update_root(
     spawner: &Spawner,
     mirror: &Connection,
     place: &WslPlace,
-    root: Root,
-    volume: Option<VolumeFolder>,
+    source: CopyRoot,
 ) -> MirrorResult<()> {
+    let CopyRoot {
+        root,
+        volume,
+        owner,
+    } = source;
     let name = place.distro.as_str();
     let spec = serde_json::to_string(&root)?;
     let source = match volume {
@@ -305,10 +356,16 @@ async fn update_root(
         _ => None,
     };
     let keep_if_missing = matches!(root, Root::Clones(..));
-    let mut stream = wsl::open(spawner, place, &Request(Work::Read(root, source))).await?;
-    if !stream.read_reply::<bool>().await? {
-        if keep_if_missing {
-            // An absent external volume with no restored copy keeps the last readable one.
+    let request = Request(Work::Read {
+        root,
+        volume: source,
+        owner,
+    });
+    let mut stream = wsl::open(spawner, place, &request).await?;
+    let status = stream.read_reply::<BackupSource>().await?;
+    if !matches!(status, BackupSource::Present) {
+        if keep_if_missing || matches!(status, BackupSource::OwnerMissing) {
+            // An unavailable external volume or account keeps the last readable copy.
             mirror.execute(
                 "INSERT INTO kept_roots SELECT id FROM roots WHERE distro = ?1 AND spec = ?2",
                 (name, spec),

@@ -188,7 +188,7 @@ impl RuleMethods {
             .collect::<HashSet<_>>();
         let guests = accounts
             .iter()
-            .flat_map(|account| &account.distribution_homes)
+            .flat_map(|account| account.distribution_homes.places())
             .chain(projects.iter().filter_map(|root| match &root.place {
                 Some(Place::Wsl(place)) => Some(place),
                 Some(Place::Windows(_)) | None => None,

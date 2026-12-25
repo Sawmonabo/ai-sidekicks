@@ -519,6 +519,7 @@ impl Leveling<'_> {
                             &target,
                             copy_metadata.as_ref(),
                             self.precision,
+                            self.selection,
                         )
                     });
             match copied {

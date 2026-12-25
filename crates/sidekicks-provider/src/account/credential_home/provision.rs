@@ -15,13 +15,23 @@ use super::has_folder;
 /// An empty directory made exclusively for this setup. Derive its temporary
 /// name from a number so a stored mark can never supply path components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct StagedFolder {
+pub struct StagedFolder {
     pub(super) parent: DirectoryIdentity,
     pub(super) entry: DirectoryIdentity,
     suffix: u64,
 }
 
 impl StagedFolder {
+    /// The directory itself, unchanged when it acquires its final name.
+    pub fn identity(self) -> DirectoryIdentity {
+        self.entry
+    }
+
+    /// Both names require enough information to distinguish a replacement.
+    pub(crate) fn is_ambiguous(self) -> bool {
+        self.parent.is_ambiguous() || self.entry.is_ambiguous()
+    }
+
     /// Create an empty private sibling and pin its entry through the move.
     pub(super) fn create(target: &Path) -> io::Result<(Self, HeldFolder)> {
         let parent = parent_of(target)?;
@@ -58,7 +68,7 @@ impl StagedFolder {
         if !has_folder(parent)? {
             return Ok(None);
         }
-        if DirectoryIdentity::read(parent)? != self.parent || self.parent.is_ambiguous() {
+        if DirectoryIdentity::read(parent)? != self.parent || self.is_ambiguous() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let stage = stage_path(parent, self.suffix);
@@ -95,7 +105,7 @@ impl StagedFolder {
 
     fn check(&self, path: &Path) -> io::Result<()> {
         let parent = parent_of(path)?;
-        if self.entry.is_ambiguous()
+        if self.is_ambiguous()
             || DirectoryIdentity::read(path)? != self.entry
             || DirectoryIdentity::read(parent)? != self.parent
         {

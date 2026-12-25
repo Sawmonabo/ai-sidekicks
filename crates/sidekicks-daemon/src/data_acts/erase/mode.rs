@@ -463,8 +463,15 @@ mod tests {
             CredentialHome::existing(home.to_owned(), descriptor)
                 .expect("the account's directories are identified")
         };
-        mark_removed(&data, &marked[0], &claude, descriptor, select(&homes[2]))
-            .expect("the removed account is marked");
+        mark_removed(
+            &data,
+            &marked[0],
+            &claude,
+            descriptor,
+            select(&homes[2]),
+            Default::default(),
+        )
+        .expect("the removed account is marked");
         mark_minted(&data, &marked[1], &claude, descriptor)
             .expect("the unfinished sign-in is marked");
         for (home, is_default) in homes.iter().zip([1, 0]) {

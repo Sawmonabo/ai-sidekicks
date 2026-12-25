@@ -214,7 +214,7 @@ impl RegisteredAccount {
                     is_default: self.is_default,
                     home_places: (!self.distribution_homes.is_empty()).then(|| {
                         let mut places = vec![Place::Windows(WindowsPlace::Value)];
-                        places.extend(self.distribution_homes.iter().cloned().map(Place::Wsl));
+                        places.extend(self.distribution_homes.places().cloned().map(Place::Wsl));
                         UniqueList::new(places).expect("a home list always starts with Windows")
                     }),
                     $($health)*

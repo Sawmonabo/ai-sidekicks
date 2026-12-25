@@ -372,7 +372,6 @@ impl DaemonProcess {
             home_folder: home_folder.to_path_buf(),
             read_mirror_roots: mirror_roots_reader(
                 home_folder.to_path_buf(),
-                Arc::clone(&reads),
                 Arc::clone(&providers.registry),
             ),
             git_folders: Arc::new(BackupGitFolders::new(
