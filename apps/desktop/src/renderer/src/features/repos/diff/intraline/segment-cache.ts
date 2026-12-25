@@ -1,8 +1,6 @@
-// Word-level highlights are computed when a row is materialized, not at parse time, and are
-// memoized per delete/insert pair in a bounded register. Every replaced pair is compared,
-// whatever its length: a short pair on the window's own thread, so its marks are in the row's
-// first paint, and a long one on the window's alignment worker, the row drawing its whole-line
-// wash until the marks land. A long pair the worker fails on draws its whole line.
+// Compare a replaced pair as its row is drawn. Only local changes get word marks. A short
+// comparison runs here and a longer one on the window's worker. The whole-line wash carries
+// a pending comparison, an unavailable result, or a line that changed too much to mark.
 
 import { DIFF_INTRALINE_CACHE_ENTRY_CAP } from "../caps.js";
 import {
@@ -152,10 +150,20 @@ export class IntralineSegmentCache {
    * worker has not failed on it.
    */
   #computedPair(pair: LinePair): IntralinePairReading {
-    if (pair.deletedText.length + pair.insertedText.length <= WINDOW_THREAD_PAIR_CHARACTERS) {
+    const before = pair.deletedText.length;
+    const after = pair.insertedText.length;
+    // If one line more than doubles, even a perfect alignment would mark most of it.
+    if (
+      Math.max(before, after) > MAX_MARKED_LINE_LENGTH ||
+      Math.max(before, after) > 2 * Math.min(before, after) ||
+      pair.deletedText === pair.insertedText
+    ) {
+      return wholePair(pair);
+    }
+    if (before + after <= WINDOW_THREAD_PAIR_CHARACTERS) {
       // The deleted line is always the first argument so one comparison yields both sides;
       // two comparisons could disagree about which words survived.
-      return readingOf(intralineSegments(pair.deletedText, pair.insertedText));
+      return readingOf(pair, intralineSegments(pair.deletedText, pair.insertedText));
     }
     if (!this.#pendingPairs.has(pair.key) && !this.#failedPairs.has(pair.key)) {
       this.#pendingPairs.set(pair.key, pair);
@@ -163,12 +171,14 @@ export class IntralineSegmentCache {
         .align(pair.deletedText, pair.insertedText, this.#pairsInFlight.signal)
         .then(
           (segments) => {
+            if (this.#pendingPairs.get(pair.key) !== pair) return;
             this.#pendingPairs.delete(pair.key);
-            this.#remember(pair.key, readingOf(segments));
+            this.#remember(pair.key, readingOf(pair, segments));
             this.#markLanded(pair.hunk, pair.pairStart);
             this.#notify();
           },
           () => {
+            if (this.#pendingPairs.get(pair.key) !== pair) return;
             // The worker recorded its failure in the window's diagnostics; this pair keeps its
             // whole-line wash, and every other pair is still marked.
             this.#pendingPairs.delete(pair.key);
@@ -179,10 +189,7 @@ export class IntralineSegmentCache {
         );
     }
     // Not remembered: the marks replace it when they land.
-    return {
-      deleted: wholeLineReading(pair.deletedText),
-      inserted: wholeLineReading(pair.insertedText),
-    };
+    return wholePair(pair);
   }
 
   #markLanded(hunk: DiffHunk, pairStart: number): void {
@@ -223,6 +230,9 @@ export class IntralineSegmentCache {
  */
 const WINDOW_THREAD_PAIR_CHARACTERS = 1_000;
 
+/** Beyond this many UTF-16 units on either side, keep only the row wash. */
+const MAX_MARKED_LINE_LENGTH = 4_096;
+
 /** A replaced line and the line that replaced it, keyed by where the pair sits. */
 interface LinePair {
   readonly key: string;
@@ -242,8 +252,26 @@ interface IntralinePairReading {
   readonly inserted: IntralineReading;
 }
 
-function readingOf(pair: IntralineSegmentPair): IntralinePairReading {
-  return { deleted: { segments: pair.deleted }, inserted: { segments: pair.inserted } };
+/** Judge both sides after snapping to words so a rewrite cannot be marked end to end. */
+function readingOf(pair: LinePair, aligned: IntralineSegmentPair): IntralinePairReading {
+  if (
+    changedLength(aligned.deleted) > pair.deletedText.length / 2 ||
+    changedLength(aligned.inserted) > pair.insertedText.length / 2
+  ) {
+    return wholePair(pair);
+  }
+  return { deleted: { segments: aligned.deleted }, inserted: { segments: aligned.inserted } };
+}
+
+function changedLength(segments: readonly DiffIntralineSegment[]): number {
+  return segments.reduce((sum, segment) => sum + (segment.changed ? segment.text.length : 0), 0);
+}
+
+function wholePair(pair: LinePair): IntralinePairReading {
+  return {
+    deleted: wholeLineReading(pair.deletedText),
+    inserted: wholeLineReading(pair.insertedText),
+  };
 }
 
 /** One line's own text, unsplit: what a line with no counterpart reads as. */

@@ -59,7 +59,7 @@ export interface DiffRowFacts {
    * Where this row's word-level segmentation comes from. Held per model, not per index, so a
    * gap expansion keeps everything already computed.
    */
-  readonly intraline: IntralineSegmentCache;
+  readonly intraline: IntralineSegmentCache | undefined;
   readonly syntax: DiffSyntax | undefined;
   readonly viewMode: DiffViewMode;
   /**
@@ -77,7 +77,8 @@ export const DiffRowView: React.MemoExoticComponent<
   const { row, index, rowIndex } = props;
   // A long pair's marks land after the row first draws; reading the landing re-renders this row
   // alone when they do.
-  useSyncExternalStore(props.intraline.subscribe, () => props.intraline.landingFor(row));
+  const marks = row.kind === "line" ? props.intraline : undefined;
+  useSyncExternalStore(marks?.subscribe ?? subscribeToNothing, () => marks?.landingFor(row));
   // `data-index` is the virtualizer's contract for a measured node; it paints nothing.
   const rowProps: RowElementProps = {
     role: "row",
@@ -174,7 +175,7 @@ export const DiffRowView: React.MemoExoticComponent<
   }
 
   const line = index.lineFor(row);
-  const reading = props.intraline.readingFor(row, row.lineIndex);
+  const reading = marks?.readingFor(row, row.lineIndex) ?? line;
   const split = props.viewMode === "split";
   const ending = (split ? row.missingNewline : line.noNewlineAtEnd) && (
     <span
@@ -232,7 +233,7 @@ export const DiffRowView: React.MemoExoticComponent<
     const pairedReading =
       pairedLine === undefined || row.pairedLineIndex === undefined
         ? undefined
-        : props.intraline.readingFor(row, row.pairedLineIndex);
+        : (marks?.readingFor(row, row.pairedLineIndex) ?? pairedLine);
     return (
       <div
         {...rowProps}
@@ -286,6 +287,11 @@ export const DiffRowView: React.MemoExoticComponent<
     </div>
   );
 });
+
+/** Headers and measurement frames never wait for word marks. */
+function subscribeToNothing(): () => void {
+  return () => undefined;
+}
 
 /** What every row element carries: its role, its place among the rows, and its measurement. */
 interface RowElementProps {

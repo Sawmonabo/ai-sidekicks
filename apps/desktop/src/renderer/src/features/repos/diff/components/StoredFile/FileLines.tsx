@@ -1,8 +1,9 @@
 import "./FileLines.css";
 
-import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import { HighlightedRange } from "#renderer/components/Markdown/highlight/HighlightedSource.js";
 import { useCodeSpans } from "#renderer/components/Markdown/highlight/hooks/useCodeSpans.js";
+import { useSyntaxSelection } from "#renderer/components/Markdown/highlight/hooks/useSyntaxSelection.js";
 import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useCodeSpanReader } from "#renderer/services/highlight/hooks/useCodeSpanReader.js";
@@ -10,7 +11,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useDiffRowHeightPx } from "../../hooks/useDiffRowHeightPx.js";
 import { DIFF_WINDOW_OVERSCAN_ROWS, DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../../measures.js";
 import { DIFF_LINE_KIND_LABELS } from "../../rows/row-text.js";
-import { fileLanguage, SyntaxSelection, syntaxSource } from "../../syntax.js";
+import { fileLanguage, syntaxSource } from "../../syntax.js";
 import type { LineComparison } from "./comparison.js";
 
 /** A removed line indexes the previous text, whose language can differ after a rename. */
@@ -27,11 +28,7 @@ export function FileLines({ current, comparison, name, line }: FileLinesProps): 
   );
   const reader = useCodeSpanReader();
   const scroller = useRef<HTMLDivElement>(null);
-  const selection = useMemo(() => new SyntaxSelection(), []);
-  const whenUnselected = useCallback(
-    (paint: () => void) => selection.whenFree(scroller.current, paint),
-    [selection],
-  );
+  const whenUnselected = useSyntaxSelection(scroller);
   const language = fileLanguage(name);
   const currentInput = useMemo(() => language && syntaxSource(lines), [language, lines]);
   const currentSpans = useCodeSpans(currentInput?.source, language, reader, whenUnselected);

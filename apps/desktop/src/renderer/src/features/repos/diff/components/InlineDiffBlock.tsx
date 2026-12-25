@@ -335,10 +335,7 @@ function WindowedFlowRows(props: {
           />
         ),
       )}
-      <FlowStepMeasuringFrame
-        measurement={stepWindow.layout.window.measurement}
-        intraline={intraline}
-      />
+      <FlowStepMeasuringFrame measurement={stepWindow.layout.window.measurement} />
     </>
   );
 }
@@ -350,7 +347,6 @@ function WindowedFlowRows(props: {
  */
 function FlowStepMeasuringFrame(props: {
   readonly measurement: OffScreenMeasurement<DiffFlowRows>;
-  readonly intraline: IntralineSegmentCache;
 }): React.JSX.Element | null {
   const { measurement } = props;
   const frame = useSyncExternalStore(measurement.subscribe, measurement.read);
@@ -379,7 +375,7 @@ function FlowStepMeasuringFrame(props: {
               <FlowRowStep
                 key={`${String(frame.slice)}:${String(index)}`}
                 flowRows={flowRows}
-                intraline={props.intraline}
+                intraline={undefined}
                 syntax={undefined}
                 step={index}
                 end={stepEndOf(index, flowRows.rows.length)}
@@ -399,8 +395,8 @@ function FlowStepMeasuringFrame(props: {
  */
 const FlowRowStep = memo(function FlowRowStep(props: {
   readonly flowRows: DiffFlowRows;
-  readonly intraline: IntralineSegmentCache;
-  /** Color cannot change a measurement, so only visible steps ask for it. */
+  /** Neither word marks nor syntax colors change a measurement. Only visible steps ask. */
+  readonly intraline: IntralineSegmentCache | undefined;
   readonly syntax: DiffSyntax | undefined;
   readonly step: number;
   readonly end: number;

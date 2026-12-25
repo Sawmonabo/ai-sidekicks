@@ -1,4 +1,4 @@
-// One transcript viewport's record of the reader's selection, behind the viewport's only
+// One transcript viewport's record of the reader's selection, behind the document's shared
 // `selectionchange` listener. The record is the truth: each end is a row key and a position in that
 // row's text (`preservation.ts`), so the selection outlives the rows it runs through leaving the
 // window, and copy reads it rather than the browser's selection.
@@ -32,6 +32,8 @@
 //     made it (`settling.ts`), for what acts on a finished selection rather than on each change.
 
 import type { Unsubscribe } from "#shared/preload-api.js";
+import { Emitter } from "#renderer/lib/emitter.js";
+import { selectionChanges } from "#renderer/lib/selection-change.js";
 import {
   isAfter,
   rowEdgePoint,
@@ -79,6 +81,7 @@ export class ViewportSelectionTracker {
   readonly #rowKeyByElement = new Map<Node, string>();
   readonly #rowElementByKey = new Map<string, HTMLElement>();
   readonly #listeners = new Set<() => void>();
+  readonly #shownChanges = new Emitter<void>("shown selection change");
   readonly #recordListeners = new Set<() => void>();
   readonly #settling = new SelectionSettling(() => this.#selection !== undefined);
   /** The end rows as they were drawn when the window let them go, by row key. */
@@ -122,13 +125,10 @@ export class ViewportSelectionTracker {
     const listening = new AbortController();
     const ownerDocument = scrollContainer.ownerDocument;
     const options = { capture: true, signal: listening.signal };
-    ownerDocument.addEventListener(
-      "selectionchange",
-      () => {
-        this.#readSelection(scrollContainer);
-      },
-      { signal: listening.signal },
-    );
+    const release = selectionChanges.subscribe(ownerDocument, () => {
+      this.#readSelection(scrollContainer);
+    });
+    listening.signal.addEventListener("abort", release, { once: true });
     // The browser's Select All, from a key or the Edit menu, starts its selection at the body; a
     // drag starts at the node pressed.
     ownerDocument.addEventListener(
@@ -259,6 +259,11 @@ export class ViewportSelectionTracker {
     return () => {
       this.#listeners.delete(listener);
     };
+  }
+
+  /** Hear where the browser shows the record, including Select All, which pins no rows. */
+  public subscribeToShownSelection(listener: () => void): Unsubscribe {
+    return this.#shownChanges.subscribe(listener);
   }
 
   /**
@@ -792,10 +797,11 @@ export class ViewportSelectionTracker {
     );
   }
 
-  /** Takes `range` as the published range and tells subscribers, unless none stays none. */
+  /** A visible selection can change without moving a pin. Only pin readers skip that event. */
   #publish(range: AbstractRange | undefined): void {
     const hadRange = this.#selectionRange !== undefined;
     this.#selectionRange = range;
+    this.#shownChanges.emit();
     if (hadRange || range !== undefined) {
       for (const listener of this.#listeners) {
         listener();

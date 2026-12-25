@@ -47,17 +47,11 @@ export function CodeBlock(props: CodeBlockProps): React.JSX.Element {
         </div>
       )}
       <pre className="meridian-code" data-language={props.infoString ?? undefined}>
-        <code>
-          {language === undefined ? (
-            props.source
-          ) : (
-            <HighlightedSource
-              source={props.source}
-              language={language}
-              codeSpanReader={props.codeSpanReader}
-            />
-          )}
-        </code>
+        <HighlightedSource
+          source={props.source}
+          language={language}
+          codeSpanReader={props.codeSpanReader}
+        />
       </pre>
     </div>
   );

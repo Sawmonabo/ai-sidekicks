@@ -16,7 +16,7 @@ export function DiffLineText(props: {
 }): React.JSX.Element {
   const { line } = props;
   const side = props.side ?? (line.kind === "delete" ? "base" : "head");
-  const { code, color } = useDiffLineSyntax(props.syntax, props.row, side);
+  const { code, color, reading } = useDiffLineSyntax(props.syntax, props.row, side, props.reading);
   let offset = color?.start ?? 0;
   return (
     <>
@@ -25,7 +25,7 @@ export function DiffLineText(props: {
       </span>
       <span className="meridian-visually-hidden">{DIFF_LINE_KIND_LABELS[line.kind]}</span>
       <code className="meridian-diff__code" ref={code}>
-        {props.reading.segments.map((segment, segmentIndex) => {
+        {reading.segments.map((segment, segmentIndex) => {
           const start = offset;
           offset += segment.text.length;
           const text = color ? (

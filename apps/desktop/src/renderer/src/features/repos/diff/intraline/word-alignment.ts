@@ -1,5 +1,5 @@
-// The word-level comparison of one replaced line pair, for any length of line. jsdiff's word
-// tokenizer splits the text, and its Myers differ (`diffArrays`) aligns a stretch exactly when
+// The word-level comparison of one replaced line pair. Unicode identifiers stay whole,
+// and jsdiff's Myers differ (`diffArrays`) aligns a stretch exactly when
 // the stretch is small. A long stretch is first split at the words that occur exactly once on
 // each side (patience diffing, as `git diff --patience` does), so the work grows with the line's
 // length rather than with the product of the two lengths. A stretch with no such word and an edit
@@ -7,7 +7,6 @@
 // dropped one: every pair keeps its marks.
 
 import { diffArrays } from "diff/lib/diff/array.js";
-import { wordsWithSpaceDiff } from "diff/lib/diff/word.js";
 
 import { wholeLineSegments, type DiffIntralineSegment } from "../model.js";
 
@@ -82,7 +81,9 @@ interface AlignedRunStep {
 }
 
 function wordsOf(text: string): readonly string[] {
-  return wordsWithSpaceDiff.tokenize(text);
+  // An identifier can mix scripts, digits and combining marks. Keep whitespace runs
+  // intact and take other punctuation and symbols one Unicode code point at a time.
+  return text.match(/[\p{ID_Continue}$\u200c\u200d]+|\s+|./gu) ?? [];
 }
 
 /**

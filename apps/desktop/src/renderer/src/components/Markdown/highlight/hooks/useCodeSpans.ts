@@ -2,7 +2,7 @@
 // which a block that moves on or unmounts abandons. The block keeps one id for its life, so each
 // read for its next version replaces the one before it while that one waits in the daemon.
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 
 import type { HighlightLanguage } from "@ai-sidekicks/contracts/highlight";
 
@@ -18,34 +18,51 @@ export function useCodeSpans(
   source: string | undefined,
   language: HighlightLanguage | undefined,
   reader: CodeSpanReader,
-  whenUnselected?: (paint: () => void) => (() => void) | undefined,
+  whenUnselected: (paint: () => void) => (() => void) | undefined,
 ): Uint32Array | undefined {
   const blockKey =
     source === undefined || language === undefined ? undefined : codeSpanKey({ language, source });
   const readScope = useReadScope(reader, blockKey);
+  const [initialScope] = useState(readScope);
   const [blockId] = useState(() => crypto.randomUUID());
-  // A remount paints from the reader at once. Keep a visible block's paint across cache
-  // eviction and drop it in the same render that loses its source or language.
-  const { value: painted, publish } = useSubjectScopedState(readScope, undefined, () =>
-    source === undefined || language === undefined
-      ? undefined
-      : reader.heldSpans({ language, source }),
+  const held = useMemo(
+    () =>
+      source === undefined || language === undefined
+        ? undefined
+        : reader.heldSpans({ language, source }),
+    [reader, language, source],
+  );
+  const { value: painted, publish } = useSubjectScopedState<Uint32Array | undefined>(
+    readScope,
+    undefined,
+    () => (readScope === initialScope ? held : undefined),
   );
 
+  // An existing fence can gain a language when it settles. Unlike a fresh mount, even
+  // a cache hit must wait for a selection over its plain text.
+  useLayoutEffect(() => {
+    if (held !== undefined && painted !== held) return whenUnselected(() => publish(held));
+  }, [held, painted, publish, whenUnselected]);
+
   useEffect(() => {
-    if (painted !== undefined || language === undefined || source === undefined) return;
+    if (
+      held !== undefined ||
+      painted !== undefined ||
+      language === undefined ||
+      source === undefined
+    ) {
+      return;
+    }
     const round = readScope.openRound();
     let cancel: (() => void) | undefined;
     void reader.readSpans({ language, source }, blockId, round.signal).then((spans) => {
       if (spans === undefined || !round.isCurrent) return;
-      const paint = (): void => {
+      cancel = whenUnselected(() => {
         round.settle(() => publish(spans));
-      };
-      if (whenUnselected) cancel = whenUnselected(paint);
-      else paint();
+      });
     });
     return () => cancel?.();
-  }, [reader, readScope, painted, publish, blockId, language, source, whenUnselected]);
+  }, [reader, readScope, held, painted, publish, blockId, language, source, whenUnselected]);
 
   return painted;
 }

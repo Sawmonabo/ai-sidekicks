@@ -3,7 +3,7 @@
 // nothing moves when the colors arrive.
 
 import "./HighlightedSource.css";
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import {
   HIGHLIGHT_SPAN_CLASSES,
   HIGHLIGHT_SPAN_WIDTH,
@@ -12,22 +12,29 @@ import {
 
 import { canHighlight, type CodeSpanReader } from "./code-span-reader.js";
 import { useCodeSpans } from "./hooks/useCodeSpans.js";
+import { useSyntaxSelection } from "./hooks/useSyntaxSelection.js";
 
 /** What one colored source is drawn from. */
 export interface HighlightedSourceProps {
   readonly source: string;
-  readonly language: HighlightLanguage;
+  readonly language: HighlightLanguage | undefined;
   readonly codeSpanReader: CodeSpanReader;
 }
 
 /** The source with its color spans painted, or plain until the spans arrive. */
 export function HighlightedSource(props: HighlightedSourceProps): React.JSX.Element {
+  const code = useRef<HTMLElement>(null);
+  const whenUnselected = useSyntaxSelection(code);
   const source = useMemo(
-    () => (canHighlight(props.source) ? props.source : undefined),
-    [props.source],
+    () => (props.language && canHighlight(props.source) ? props.source : undefined),
+    [props.language, props.source],
   );
-  const spans = useCodeSpans(source, props.language, props.codeSpanReader);
-  return <HighlightedRange text={props.source} spans={spans} start={0} />;
+  const spans = useCodeSpans(source, props.language, props.codeSpanReader, whenUnselected);
+  return (
+    <code ref={code}>
+      <HighlightedRange text={props.source} spans={spans} start={0} />
+    </code>
+  );
 }
 
 /**

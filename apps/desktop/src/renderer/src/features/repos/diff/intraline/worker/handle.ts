@@ -28,7 +28,7 @@ export class AlignmentWorker {
     const requestId = this.#nextRequestId;
     this.#nextRequestId += 1;
     return new Promise((resolve, reject) => {
-      const worker = this.#started();
+      if (signal.aborted) return;
       const onAbort = (): void => {
         this.#settle(requestId);
       };
@@ -41,7 +41,16 @@ export class AlignmentWorker {
         },
       });
       const request: AlignmentRequest = { requestId, previousText, nextText };
-      worker.postMessage(request);
+      try {
+        this.#started().postMessage(request);
+      } catch (cause) {
+        // A rejected dispatch belongs to this pair. Leave other posted requests running.
+        const pending = this.#settle(requestId);
+        if (!pending) return;
+        const error = new Error("could not start the intraline alignment", { cause });
+        pending.reject(error);
+        recordWorkerFailure(error);
+      }
     });
   }
 
@@ -59,17 +68,20 @@ export class AlignmentWorker {
       return this.#worker;
     }
     const worker = new AlignmentWorkerScript();
+    this.#worker = worker;
     worker.addEventListener("message", (event: MessageEvent<AlignmentReply>) => {
+      if (this.#worker !== worker) return;
       this.#settle(event.data.requestId)?.resolve(event.data.pair);
     });
     // A worker that cannot load or throws fails every alignment it holds; none is dropped.
     worker.addEventListener("error", (event: ErrorEvent) => {
+      if (this.#worker !== worker) return;
       this.#failAll(new Error(`the intraline alignment worker failed: ${event.message}`));
     });
     worker.addEventListener("messageerror", () => {
+      if (this.#worker !== worker) return;
       this.#failAll(new Error("the intraline alignment worker sent a reply that did not arrive"));
     });
-    this.#worker = worker;
     return worker;
   }
 
@@ -85,7 +97,6 @@ export class AlignmentWorker {
   }
 
   #failAll(error: Error): void {
-    recordRejectedRequest("features/repos/diff/intraline", "alignment-worker-failed", error);
     const failed = [...this.#pendingById.values()];
     this.#pendingById.clear();
     this.#end();
@@ -93,12 +104,18 @@ export class AlignmentWorker {
       pending.detach();
       pending.reject(error);
     }
+    recordWorkerFailure(error);
   }
 
   #end(): void {
-    this.#worker?.terminate();
+    const worker = this.#worker;
     this.#worker = undefined;
+    worker?.terminate();
   }
+}
+
+function recordWorkerFailure(error: Error): void {
+  recordRejectedRequest("features/repos/diff/intraline", "alignment-worker-failed", error);
 }
 
 interface PendingAlignment {

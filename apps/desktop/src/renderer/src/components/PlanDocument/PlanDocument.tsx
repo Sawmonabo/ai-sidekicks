@@ -3,6 +3,7 @@ import "./PlanDocument.css";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { MarkdownDocument, type MarkdownDocumentProps } from "../Markdown/MarkdownDocument.js";
 import { usePlanSelection } from "./hooks/usePlanSelection.js";
+import { PLAN_BODY_ATTRIBUTE } from "./selection.js";
 
 /** The document and its provenance, shared by the conversation and the artifact reader. */
 export interface PlanDocumentProps extends MarkdownDocumentProps {
@@ -18,7 +19,7 @@ export function PlanDocument(props: PlanDocumentProps): React.JSX.Element {
   return (
     <article className="meridian-plan-document" aria-label="Plan">
       <div className="meridian-plan-document__paper">
-        <div ref={body} className="meridian-markdown">
+        <div ref={body} className="meridian-markdown" {...{ [PLAN_BODY_ATTRIBUTE]: "" }}>
           <MarkdownDocument
             text={props.text}
             clock={props.clock}

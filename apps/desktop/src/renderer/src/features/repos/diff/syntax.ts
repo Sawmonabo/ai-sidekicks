@@ -7,7 +7,6 @@ import {
   type CodeSpanReader,
 } from "#renderer/components/Markdown/highlight/code-span-reader.js";
 import { resolveHighlightableLanguage } from "#renderer/components/Markdown/highlight/languages.js";
-import type { TranscriptBodyViewport } from "#renderer/components/TranscriptBodyViewport/context.js";
 import { isReadAbandoned, ReadScope } from "#renderer/lib/reads/scope.js";
 import { diffLineText, type DiffLine, type DiffModel, type DiffSide } from "./model.js";
 import type { DiffLineRow } from "./rows/model.js";
@@ -22,23 +21,16 @@ export interface LineSyntax {
 export class DiffSyntax {
   readonly #model: DiffModel;
   readonly #reader: CodeSpanReader;
-  readonly #selection: SyntaxSelection;
   readonly #active = new Map<string, SyntaxBlock>();
 
-  public constructor(
-    model: DiffModel,
-    reader: CodeSpanReader,
-    viewport: TranscriptBodyViewport | undefined,
-  ) {
+  public constructor(model: DiffModel, reader: CodeSpanReader) {
     this.#model = model;
     this.#reader = reader;
-    this.#selection = new SyntaxSelection(viewport);
   }
 
   /** Join the read while the line is drawn, abandoning it when its last line leaves. */
   public watch(
     { fileIndex, hunkIndex, source, side, lineIndex }: SyntaxLocation,
-    element: HTMLElement,
     paint: (color: LineSyntax) => void,
   ): (() => void) | undefined {
     const file = this.#model.files[fileIndex];
@@ -58,64 +50,10 @@ export class DiffSyntax {
       this.#active.set(key, block);
       block.start(this.#reader, language, lines.slice(first, end), side);
     }
-    let cancel: (() => void) | undefined;
-    const release = block.watch(lineIndex - first, (color) => {
-      cancel?.();
-      cancel = this.#selection.whenFree(element, () => paint(color));
-    });
+    const release = block.watch(lineIndex - first, paint);
     return () => {
       if (release()) this.#active.delete(key);
-      cancel?.();
     };
-  }
-}
-
-/** Keep the browser's selected text nodes in place as syntax reads finish. */
-export class SyntaxSelection {
-  readonly #viewport: TranscriptBodyViewport | undefined;
-  readonly #selected = new Map<() => void, HTMLElement>();
-  #stopListening: (() => void) | undefined;
-
-  public constructor(viewport?: TranscriptBodyViewport) {
-    this.#viewport = viewport;
-  }
-
-  /** Paint immediately or return a cancellation for the deferred paint. */
-  public whenFree(element: HTMLElement | null, paint: () => void): (() => void) | undefined {
-    if (!element || !lineSelected(element)) {
-      paint();
-      return;
-    }
-    this.#selected.set(paint, element);
-    if (!this.#stopListening) this.#listen(element.ownerDocument);
-    return () => {
-      this.#selected.delete(paint);
-      this.#releaseIfEmpty();
-    };
-  }
-
-  // Share the conversation's selection listener. Review holds one only while a paint waits.
-  #listen(owner: Document): void {
-    const update = (): void => {
-      for (const [apply, line] of this.#selected) {
-        if (lineSelected(line)) continue;
-        this.#selected.delete(apply);
-        apply();
-      }
-      this.#releaseIfEmpty();
-    };
-    if (this.#viewport) {
-      this.#stopListening = this.#viewport.subscribeToSelection(update);
-    } else {
-      owner.addEventListener("selectionchange", update);
-      this.#stopListening = () => owner.removeEventListener("selectionchange", update);
-    }
-  }
-
-  #releaseIfEmpty(): void {
-    if (this.#selected.size !== 0) return;
-    this.#stopListening?.();
-    this.#stopListening = undefined;
   }
 }
 
@@ -250,9 +188,4 @@ class SyntaxBlock {
     });
     for (const update of this.#listeners) update();
   }
-}
-
-function lineSelected(element: HTMLElement): boolean {
-  const selection = element.ownerDocument.getSelection();
-  return !!selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(element);
 }

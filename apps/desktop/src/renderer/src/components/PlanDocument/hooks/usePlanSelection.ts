@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { selectionChanges } from "#renderer/lib/selection-change.js";
+import { selectedPlanBody } from "../selection.js";
 
 /** Follow a selection wholly within the Markdown, keeping its offer beside the final line. */
 export function usePlanSelection(onQuote: (text: string) => void): PlanQuote {
@@ -11,10 +13,9 @@ export function usePlanSelection(onQuote: (text: string) => void): PlanQuote {
     const readSelection = (): void => {
       const selected = owner.getSelection();
       if (
-        !selected ||
+        !selected?.rangeCount ||
         selected.isCollapsed ||
-        !content.contains(selected.anchorNode) ||
-        !content.contains(selected.focusNode)
+        selectedPlanBody(selected.getRangeAt(0)) !== content
       ) {
         setSelection(undefined);
         return;
@@ -34,8 +35,7 @@ export function usePlanSelection(onQuote: (text: string) => void): PlanQuote {
           : { right: Math.max(0, bounds.width - end) };
       setSelection({ text, position: { top: last.bottom - bounds.top, ...anchor } });
     };
-    owner.addEventListener("selectionchange", readSelection);
-    return () => owner.removeEventListener("selectionchange", readSelection);
+    return selectionChanges.subscribe(owner, readSelection);
   }, []);
   return {
     body,
