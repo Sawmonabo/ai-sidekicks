@@ -4,6 +4,7 @@
 use std::io::{self, BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
@@ -11,8 +12,9 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::{
     ProjectFileLineRange, ProjectFileReadRequest, ProjectFileReadResponse, ProjectFileSide,
-    ReviewCheckout,
+    ReviewCheckout, ReviewFileOffer, ReviewFileOrigin,
 };
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::path::{
     TranscriptFile, TranscriptPath, TranscriptPathResolveRequest, TranscriptPathResolveResponse,
@@ -25,10 +27,10 @@ use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::DiffError;
-use super::editor::open_checkout_file;
+use super::editor::{creation_time, file_offer, open_checkout_file};
 use crate::git::is_checkout_path;
 use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
-use crate::working_folder::WorkingFolderRepository;
+use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
 use crate::wsl::{Request, Work, distribution_place};
 
 /// Resolves candidate links on the session's own disk, or rechecks just the checkout for a
@@ -44,15 +46,41 @@ pub async fn resolve_paths(
 ) -> io::Result<Option<TranscriptPathResolveResponse>> {
     let root = repository.checkout();
     let checked = if let Some(distribution) = distribution_place(place) {
+        let saved = matches!(
+            request,
+            Some(TranscriptPathResolveRequest::Artifact { retry: None, .. })
+        );
         let work = Request(Work::ReplyPaths(root.to_owned(), folder, request));
-        wsl::request(git.spawner(), distribution, &work).await?
+        if saved {
+            // Displaying a saved version never needs to start a distribution.
+            wsl::request_if_running(git.spawner(), distribution, &work)
+                .await?
+                .flatten()
+        } else {
+            wsl::request(git.spawner(), distribution, &work).await?
+        }
     } else {
         local_paths(root, folder, request).await?
     };
     let Some((disk, paths)) = checked else {
         return Ok(None);
     };
-    let version = digest_canonical_json(&serde_json::json!([
+    let revision = workspace_revision(session_id, place, repository)?;
+    let checkout = ReviewCheckout {
+        workspace_id: repository.workspace_id,
+        version: checkout_version(&revision, &disk)?,
+    };
+    Ok(Some(TranscriptPathResolveResponse { checkout, paths }))
+}
+
+// Only the service owns the session records. A distribution can check their digest against the
+// expected checkout version using the identities it reads from its own disk.
+fn workspace_revision(
+    session_id: SessionId,
+    place: Option<&Place>,
+    repository: &WorkingFolderRepository,
+) -> io::Result<Sha256Hex> {
+    digest_canonical_json(&serde_json::json!([
         session_id,
         place,
         repository.workspace_id,
@@ -61,14 +89,103 @@ pub async fn resolve_paths(
         repository.lineage_id,
         repository.is_project,
         repository.vcs_type,
-        disk,
     ]))
-    .map_err(io::Error::other)?;
-    let checkout = ReviewCheckout {
-        workspace_id: repository.workspace_id,
-        version,
-    };
-    Ok(Some(TranscriptPathResolveResponse { checkout, paths }))
+    .map_err(io::Error::other)
+}
+
+fn checkout_version(revision: &Sha256Hex, disk: &Sha256Hex) -> io::Result<Sha256Hex> {
+    digest_canonical_json(&serde_json::json!([revision, disk])).map_err(io::Error::other)
+}
+
+/// The live session's directories and the exact file a native action must still name.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReviewTarget {
+    root: PathBuf,
+    folder: PathBuf,
+    revision: Sha256Hex,
+    expected: ReviewFileOrigin,
+}
+
+impl ReviewTarget {
+    /// Compare the stored workspace first. Refuse detached and moved workspaces before doing I/O.
+    pub(crate) fn new(
+        session: SessionId,
+        working: &SessionWorkingFolder,
+        expected: ReviewFileOrigin,
+    ) -> io::Result<Self> {
+        let repository = working
+            .repository
+            .as_ref()
+            .filter(|repo| repo.workspace_id == expected.checkout.workspace_id)
+            .ok_or_else(stale_target)?;
+        if expected.version.commit.is_some()
+            && (!repository.is_project || repository.vcs_type != VcsType::Git)
+        {
+            return Err(stale_target());
+        }
+        Ok(Self {
+            root: repository.checkout().to_owned(),
+            folder: working.working_folder.clone().ok_or_else(stale_target)?,
+            revision: workspace_revision(session, working.place.as_ref(), repository)?,
+            expected,
+        })
+    }
+
+    /// Recheck the checkout and the regular file on this disk before using its path.
+    /// Fail on a disk error, a replaced file or a changed workspace.
+    pub(crate) async fn verify_entry(&self, path: &FilesystemPath) -> io::Result<()> {
+        if !self.root.is_absolute() || !self.folder.is_absolute() {
+            return Err(stale_target());
+        }
+        let folder = self.folder.clone();
+        let path = path.clone();
+        let (disk, file) = read_within_ceiling(&self.root, move |root| {
+            let disk = checkout_identity(root, &folder)?;
+            let file =
+                open_checkout_file(root, Path::new(path.as_str()))?.ok_or_else(stale_target)?;
+            Ok((disk, file_offer(path, &file)?))
+        })
+        .await?;
+        if checkout_version(&self.revision, &disk)? != self.expected.checkout.version
+            || file.version.entry != self.expected.version.entry
+        {
+            return Err(stale_target());
+        }
+        Ok(())
+    }
+
+    /// Verify immediately before returning the native name, propagating disk and Git errors.
+    /// Refuse committed files that no longer match the tip and blob after Git's clean filters.
+    pub(crate) async fn verify(&self, git: &GitRunner, path: &FilesystemPath) -> io::Result<()> {
+        self.verify_entry(path).await?;
+        if let Some(commit) = &self.expected.version.commit {
+            let relative = Path::new(path.as_str())
+                .strip_prefix(&self.root)
+                .ok()
+                .and_then(checkout_name)
+                .ok_or_else(stale_target)?;
+            let blobs = super::branch::working_blobs(
+                git,
+                None,
+                &self.root,
+                std::iter::once(relative.as_str()),
+            )
+            .await
+            .map_err(io::Error::other)?;
+            let head = super::checkout_head(git, None, &self.root)
+                .await
+                .map_err(io::Error::other)?;
+            if head.as_ref() != Some(&commit.head) || blobs.first() != Some(&commit.blob) {
+                return Err(stale_target());
+            }
+            self.verify_entry(path).await?;
+        }
+        Ok(())
+    }
+}
+
+fn stale_target() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "The reviewed file has changed")
 }
 
 /// Check a batch on this disk. A disk failure leaves no partial set of links.
@@ -86,9 +203,13 @@ pub(crate) async fn local_paths(
         let Some(request) = request else {
             return Ok(Some((disk, Vec::new())));
         };
-        let paths = request
-            .paths
-            .into_vec()
+        let (paths, literal, offer) = match request {
+            TranscriptPathResolveRequest::Paths { paths, literal, .. } => {
+                (paths.into_vec(), literal.is_some(), false)
+            }
+            TranscriptPathResolveRequest::Artifact { path, .. } => (vec![path], true, true),
+        };
+        let paths = paths
             .into_iter()
             .map(|path| {
                 let target = TranscriptPath {
@@ -96,13 +217,7 @@ pub(crate) async fn local_paths(
                     file: None,
                     change_candidate: None,
                 };
-                resolve_one(
-                    root,
-                    &folder,
-                    target,
-                    request.literal.is_some(),
-                    request.offer.is_some(),
-                )
+                resolve_one(root, &folder, target, literal, offer)
             })
             .collect::<io::Result<_>>();
         match checkout_identity(root, &folder) {
@@ -139,14 +254,7 @@ fn checkout_identity(root: &Path, folder: &Path) -> io::Result<Sha256Hex> {
         let text = name.into_os_string().into_string().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "The folder name is not UTF-8")
         })?;
-        let created = entry
-            .metadata
-            .created()
-            .and_then(|time| {
-                time.duration_since(std::time::UNIX_EPOCH)
-                    .map_err(io::Error::other)
-            })
-            .ok();
+        let created = creation_time(&entry.metadata);
         Ok((text, entry.identity.to_string(), created))
     };
     let directory = (folder != root).then(|| key(folder)).transpose()?;
@@ -202,21 +310,26 @@ fn checked_file(
         Err(error) if unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    match open_checkout_file(root, &path) {
+    if offer && path != joined {
+        return Ok(None);
+    }
+    let file = match open_checkout_file(root, &path) {
         Ok(None) => return Ok(None),
-        Ok(Some(_)) => {}
+        Ok(Some(file)) => file,
         Err(error) if unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
-    }
+    };
     let relative = path
         .strip_prefix(root)
         .expect("the checked file is in the checkout");
     let Some(relative) = checkout_name(relative) else {
         return Ok(None);
     };
-    let open_path = if offer {
+    let open_file = if offer {
         path.to_str()
             .and_then(|name| FilesystemPath::new(name.to_owned()).ok())
+            .map(|name| file_offer(name, &file))
+            .transpose()?
     } else {
         None
     };
@@ -224,7 +337,7 @@ fn checked_file(
         path: relative,
         line,
         column,
-        open_path,
+        open_file,
     }))
 }
 
@@ -337,12 +450,14 @@ async fn read_local(
             let reply = extract_lines(path, None, bytes.as_slice(), lines)?;
             return Ok((reply, Some((blob, bytes))));
         }
-        let open_path = absolute
+        let open_file = absolute
             .to_str()
-            .and_then(|path| FilesystemPath::new(path.to_owned()).ok());
+            .and_then(|path| FilesystemPath::new(path.to_owned()).ok())
+            .map(|name| file_offer(name, &file))
+            .transpose()?;
         // Keep only the requested lines. A whole file never needs a second copy of its bytes.
         Ok((
-            extract_lines(path, open_path, BufReader::new(file), lines)?,
+            extract_lines(path, open_file, BufReader::new(file), lines)?,
             None,
         ))
     })
@@ -373,7 +488,7 @@ fn unreadable(reason: DiffFileUnreadableReason) -> ProjectFileReadResponse {
 
 fn extract_lines(
     path: FilesystemPath,
-    open_path: Option<FilesystemPath>,
+    open_file: Option<ReviewFileOffer>,
     reader: impl BufRead,
     range: Option<ProjectFileLineRange>,
 ) -> io::Result<ProjectFileReadResponse> {
@@ -386,7 +501,12 @@ fn extract_lines(
         let line = match line {
             Ok(line) if !line.contains('\0') => line,
             Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
-            _ => return Ok(ProjectFileReadResponse::Binary { open_path }),
+            _ => {
+                return Ok(ProjectFileReadResponse::Binary {
+                    open_file,
+                    checkout: None,
+                });
+            }
         };
         if total >= start && total - start < count {
             lines.push(line);
@@ -395,7 +515,8 @@ fn extract_lines(
     }
     Ok(ProjectFileReadResponse::Lines {
         path,
-        open_path,
+        open_file,
+        checkout: None,
         first_line,
         lines,
         total_lines: SafeInt::new(total).expect("line count fits memory"),

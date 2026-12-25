@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
+use sidekicks_artifact::read::owns_workspace_path;
 use sidekicks_contracts::git::local::summary::{GitDiffSummaryRequest, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{
     DiffCommit, DiffCommitAgent, GitDiffReadRequest, GitDiffReadResponse, WorkflowRunSnapshotPoint,
@@ -15,7 +16,9 @@ use sidekicks_contracts::git::methods::{GitDiffRead, GitDiffSummary};
 use sidekicks_contracts::git::shared::HostingAddress;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::git_reads::{GitObjectId, ProjectFileReadRequest, ReviewCheckout};
+use sidekicks_contracts::repo::git_reads::{
+    GitObjectId, ProjectFileReadRequest, ProjectFileReadResponse, ReviewCheckout,
+};
 use sidekicks_contracts::repo::methods::ProjectFileRead;
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::run::id::RunId;
@@ -132,16 +135,26 @@ pub(crate) fn register_git_diff(
                     }
                 };
                 read(context, "Couldn't load file", || async {
-                    let project = files.project(session_id, checkout).await?;
-                    let document = read_document(
+                    let (project, origin) = files.project(session_id, checkout).await?;
+                    let mut document = read_document(
                         &files.git,
                         project.place.as_ref(),
                         &project.root,
                         request.clone(),
                     )
                     .await?;
-                    if let Some(checkout) = checkout {
-                        files.require_checkout(session_id, checkout).await?;
+                    files.require_checkout(session_id, &origin).await?;
+                    if let ProjectFileReadResponse::Lines {
+                        open_file: Some(_),
+                        checkout,
+                        ..
+                    }
+                    | ProjectFileReadResponse::Binary {
+                        open_file: Some(_),
+                        checkout,
+                    } = &mut document
+                    {
+                        *checkout = Some(origin);
                     }
                     Ok(document)
                 })
@@ -155,14 +168,13 @@ pub(crate) fn register_git_diff(
         move |request: TranscriptPathResolveRequest, context: HandlerContext| {
             let paths = Arc::clone(&paths);
             async move {
+                let session_id = request.session_id();
                 let folder = tokio::sync::OnceCell::new();
                 read(context, "Couldn't check file paths", || async {
                     // A retry must check the same workspace as the first attempt.
-                    let selected = folder
-                        .get_or_try_init(|| paths.folder(request.session_id))
-                        .await?;
+                    let selected = folder.get_or_try_init(|| paths.folder(session_id)).await?;
                     paths
-                        .resolve(request.session_id, selected, Some(request.clone()))
+                        .resolve(session_id, selected, Some(request.clone()))
                         .await
                 })
                 .await
@@ -239,6 +251,27 @@ impl Review {
         request: Option<TranscriptPathResolveRequest>,
     ) -> Result<TranscriptPathResolveResponse, ReviewError> {
         let repository = folder.repository.as_ref().ok_or(ReviewError::Unavailable)?;
+        if let Some(TranscriptPathResolveRequest::Artifact {
+            artifact_id, path, ..
+        }) = &request
+        {
+            if repository.is_project {
+                return Err(ReviewError::Unavailable);
+            }
+            let artifact_id = *artifact_id;
+            let path = path.clone();
+            let mount = repository.repo_mount_id;
+            let owns_path = self
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    owns_workspace_path(reader, artifact_id, mount, path.as_str())
+                        .map_err(ReviewError::from)
+                })
+                .await?;
+            if !owns_path {
+                return Err(ReviewError::Unavailable);
+            }
+        }
         let directory = folder
             .working_folder
             .clone()
@@ -264,24 +297,25 @@ impl Review {
         &self,
         session_id: SessionId,
         expected: &ReviewCheckout,
-    ) -> Result<SessionWorkingFolder, ReviewError> {
+    ) -> Result<(), ReviewError> {
         let folder = self.folder(session_id).await?;
         if self.resolve(session_id, &folder, None).await?.checkout != *expected {
             return Err(ReviewError::Unavailable);
         }
-        Ok(folder)
+        Ok(())
     }
 
     async fn project(
         &self,
         session_id: SessionId,
         checkout: Option<&ReviewCheckout>,
-    ) -> Result<Project<'_>, ReviewError> {
-        let folder = match checkout {
-            Some(expected) => self.require_checkout(session_id, expected).await?,
-            None => self.folder(session_id).await?,
-        };
-        self.project_in(session_id, folder)
+    ) -> Result<(Project<'_>, ReviewCheckout), ReviewError> {
+        let folder = self.folder(session_id).await?;
+        let origin = self.resolve(session_id, &folder, None).await?.checkout;
+        if checkout.is_some_and(|expected| *expected != origin) {
+            return Err(ReviewError::Unavailable);
+        }
+        Ok((self.project_in(session_id, folder)?, origin))
     }
 
     fn project_in(
@@ -351,7 +385,7 @@ impl Review {
                 to,
             } => return self.workflow(session_id, workflow_run_id, from, to).await,
         };
-        let project = self.project(session_id, checkout).await?;
+        let (project, origin) = self.project(session_id, checkout).await?;
         let root = project.root.as_path();
         let place = project.place.as_ref();
         let Comparison {
@@ -454,10 +488,9 @@ impl Review {
                 Ok::<_, ReviewError>(files)
             })
             .await?;
-        if let Some(expected) = checkout {
-            self.require_checkout(session_id, expected).await?;
-        }
+        self.require_checkout(session_id, &origin).await?;
         Ok(GitDiffReadResponse {
+            checkout: Some(origin),
             head: label(head)?,
             head_commit_id,
             request_url,
@@ -545,6 +578,7 @@ impl Review {
             })
             .collect::<Result<_, _>>()?;
         Ok(GitDiffReadResponse {
+            checkout: None,
             head: point_name(to),
             head_commit_id: None,
             request_url: None,

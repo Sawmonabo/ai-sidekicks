@@ -13,6 +13,7 @@ use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::machine::id::MachineId;
 use crate::place::{DistroName, Place, WslPlace};
 use crate::project::{ProjectId, ProjectName};
+use crate::repo::git_reads::ReviewFileOrigin;
 use crate::repo::mount::{RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceId};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -105,14 +106,14 @@ pub enum MachineFolderNativePathRequest {
         session_id: SessionId,
         /// The file in the session's place.
         path: FilesystemPath,
-        /// Recheck that an editor target from Review still belongs to this checkout.
+        /// Require the original file in the original checkout when redeeming a Review token.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::wire::present"
         )]
-        #[schemars(with = "True")]
-        review: Option<True>,
+        #[schemars(with = "ReviewFileOrigin")]
+        review: Option<ReviewFileOrigin>,
     },
     /// The folder a mount offered to open in an editor.
     Project {

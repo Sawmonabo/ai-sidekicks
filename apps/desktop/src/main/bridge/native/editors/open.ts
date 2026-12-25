@@ -20,6 +20,8 @@ export interface EditorOpening {
    */
   readonly installedEditors: () => InstalledEditors;
   readonly runProgram: ProgramRunner;
+  /** A page's file grant can expire while locating the editor or preparing its arguments. */
+  readonly verifyAfterDiscovery?: () => Promise<void>;
   /** Opens the path in the app the system assigns it (`shell.openPath`); rejects on failure. */
   readonly openWithSystemDefault: (targetPath: string) => Promise<void>;
 }
@@ -78,6 +80,7 @@ export async function openInEditor(
   const installedEditors = opening.installedEditors();
   const appPath = (await installedEditors.locate([editor])).get(editor.id);
   if (appPath === undefined) {
+    await opening.verifyAfterDiscovery?.();
     await opening.openWithSystemDefault(request.targetPath);
     return;
   }
@@ -88,6 +91,7 @@ export async function openInEditor(
     request.line,
     request.wsl,
   );
+  await opening.verifyAfterDiscovery?.();
   if (launch.detached) {
     await startDetachedProgram(launch.command, launch.programArguments);
     return;

@@ -6,7 +6,7 @@ use std::path::Path;
 use sidekicks_contracts::git::local::DiffCommit;
 use sidekicks_contracts::git::shared::{GitShortObjectId, HostingAddress};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::git_reads::{GitObjectId, ReviewFileCommit};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 
@@ -187,7 +187,27 @@ pub async fn read_branch(
         && super::checkout_head(git, place, root).await?.as_ref() == Some(&pair.head.commit)
     {
         super::editor::offer_paths(git, place, root, &mut files).await?;
-        retain_matching_blobs(git, place, root, &mut files).await?;
+        let paths = files
+            .iter()
+            .filter(|file| file.open_file.is_some())
+            .map(|file| file.path.as_str());
+        let ids = working_blobs(git, place, root, paths).await?;
+        let on_tip =
+            super::checkout_head(git, place, root).await?.as_ref() == Some(&pair.head.commit);
+        for (file, blob) in files
+            .iter_mut()
+            .filter(|file| file.open_file.is_some())
+            .zip(ids)
+        {
+            if !on_tip || file.new_blob_id.as_ref() != Some(&blob) {
+                file.open_file = None;
+            } else if let Some(offer) = &mut file.open_file {
+                offer.version.commit = Some(ReviewFileCommit {
+                    head: pair.head.commit.clone(),
+                    blob,
+                });
+            }
+        }
     }
     Ok(BranchChanges {
         base_commit_id: from,
@@ -223,19 +243,21 @@ pub(crate) async fn read_patches(
     files(&changes.stdout)
 }
 
-// Ask Git for the actual working blobs, including any clean filters. Index metadata alone
-// can miss local edits in files marked assume-unchanged.
-async fn retain_matching_blobs(
+/// Ask Git for actual working blobs with clean filters, even on files marked assume-unchanged.
+/// Fail if Git cannot respond with one object id per name.
+pub(super) async fn working_blobs<'a>(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
-    files: &mut [FilePatch],
-) -> Result<(), DiffError> {
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<Vec<GitObjectId>, DiffError> {
     let mut input = Vec::new();
-    for file in files.iter().filter(|file| file.open_path.is_some()) {
+    let mut count = 0;
+    for path in paths {
+        count += 1;
         // --stdin-paths takes one C-quoted name per line, including names with a newline.
         input.push(b'"');
-        for byte in file.path.bytes() {
+        for byte in path.bytes() {
             match byte {
                 b'"' | b'\\' => input.extend([b'\\', byte]),
                 b'\n' => input.extend_from_slice(b"\\n"),
@@ -246,19 +268,16 @@ async fn retain_matching_blobs(
         input.extend([b'"', b'\n']);
     }
     if input.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let call = GitCall::read(background_read(root, &["hash-object", "--stdin-paths"]));
     let answer = git.run(place, call.with_input(input)).await?;
-    let mut ids = std::str::from_utf8(&answer.stdout)?.lines();
-    for file in files.iter_mut().filter(|file| file.open_path.is_some()) {
-        let id = ids.next().ok_or(DiffError::Incomplete)?;
-        if file.new_blob_id.as_ref().map(GitObjectId::as_str) != Some(id) {
-            file.open_path = None;
-        }
-    }
-    if ids.next().is_some() {
+    let ids = std::str::from_utf8(&answer.stdout)?
+        .lines()
+        .map(|id| GitObjectId::new(id.to_owned()).ok_or(DiffError::Incomplete))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.len() != count {
         return Err(DiffError::Incomplete);
     }
-    Ok(())
+    Ok(ids)
 }

@@ -5,13 +5,13 @@ import { diffFileChangeCounts, type DiffFile } from "../model.js";
 export function DiffFileHeader({
   file,
   line,
-  sessionId,
+  reload,
   folded,
   toggle,
 }: {
   readonly file: DiffFile;
   readonly line?: number | undefined;
-  readonly sessionId?: string | undefined;
+  readonly reload: (() => void) | undefined;
   readonly folded: boolean;
   readonly toggle: () => void;
 }): React.JSX.Element {
@@ -28,7 +28,7 @@ export function DiffFileHeader({
       </button>
       <span className="meridian-review__added">+{insertions}</span>
       <span className="meridian-review__removed">−{deletions}</span>
-      <FileActions path={file.path} sessionId={sessionId} line={line} fileRef={file.fileRef} />
+      <FileActions path={file.path} reload={reload} line={line} fileRef={file.fileRef} />
     </>
   );
 }

@@ -1,63 +1,64 @@
-import { useState } from "react";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 /** Open only a file the service offered in the active checkout. Display names alone can be copied. */
-export function FileActions({
-  path,
-  sessionId,
-  fileRef,
-  line,
-}: FileActionsProps): React.JSX.Element {
+export function FileActions({ path, fileRef, line, reload }: FileActionsProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const copy = useClipboardCopy({ text: path });
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const { value: state, publish } = useSubjectScopedState<"idle" | "busy" | Refusal>(
+    bridge,
+    JSON.stringify([path, fileRef, line]),
+    () => "idle",
+  );
 
   async function open(): Promise<void> {
-    setBusy(true);
-    setFailed(false);
+    if (fileRef === undefined) return;
+    publish("busy");
     try {
-      let grant = fileRef;
-      if (grant === undefined && sessionId !== undefined) {
-        const reply = await callDaemon(bridge, "transcript.path.resolve", {
-          sessionId: heldIdAsWireId(sessionId),
-          paths: [path],
-          literal: true,
-          offer: true,
-        });
-        if (reply.status === "served") {
-          const absolute = reply.value.paths[0]?.file?.openPath;
-          if (absolute !== undefined) grant = reply.fileRefs?.[absolute];
-        }
-      }
-      if (grant === undefined) {
-        setFailed(true);
-        return;
-      }
-      await bridge.native.openInEditor(grant, line);
+      await bridge.native.openInEditor(fileRef, line);
+      publish("idle");
     } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
+      publish(
+        refuse(
+          "review",
+          "file-not-opened",
+          reload
+            ? "Couldn’t open in editor. Reload if the file changed."
+            : "Couldn’t open in editor.",
+        ),
+      );
     }
   }
 
   return (
     <>
-      {(fileRef !== undefined || sessionId !== undefined) && (
+      {fileRef !== undefined && (
         <button
           type="button"
           className="meridian-clickable-word"
-          disabled={busy}
+          disabled={state === "busy"}
           onClick={() => void open()}
         >
-          {failed ? "Couldn't open in editor · Try again" : "Open in editor"}
+          Open in editor
         </button>
+      )}
+      {typeof state === "object" && (
+        <InlineRefusal
+          {...state}
+          attempt={state}
+          action={
+            reload && (
+              <button type="button" className="meridian-clickable-word" onClick={reload}>
+                Reload
+              </button>
+            )
+          }
+        />
       )}
       <CopyButton clipboardCopy={copy} label="Copy path" />
     </>
@@ -66,7 +67,7 @@ export function FileActions({
 
 interface FileActionsProps {
   readonly path: string;
-  readonly sessionId?: string | undefined;
   readonly fileRef?: FilePathRef | undefined;
   readonly line?: number | undefined;
+  readonly reload?: (() => void) | undefined;
 }

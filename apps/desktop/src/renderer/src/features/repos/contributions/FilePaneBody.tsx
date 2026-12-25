@@ -11,7 +11,7 @@ export const Body: (context: PaneContext) => React.ReactNode = paneBodyForKind(
     <PaneFrame kind="file">
       <StoredFile
         key={JSON.stringify([entity.id, entity.line])}
-        sessionId={sessionStore?.sessionId}
+        session={sessionStore}
         line={entity.line}
         artifactId={entity.id as ArtifactId}
         name={entity.name}

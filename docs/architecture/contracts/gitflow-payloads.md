@@ -43,6 +43,15 @@ interface ReviewCheckout {
   version: string; // opaque digest of the session, workspace revision, mount and disk identity
 }
 
+// Main pairs each checked file with its response's checkout for editor and file manager actions.
+interface ReviewFileOffer {
+  path: string; // absolute on the disk that owns the session
+  version: {
+    entry: string; // name and file identity, stable across ordinary edits
+    commit?: { head: string; blob: string }; // branch and change request offers only
+  };
+}
+
 // GitDiffSummary gives the session header the totals for the Changes tab, including untracked
 // files. A binary change or a rename can enable Review even with both line counts at zero.
 interface GitDiffSummaryRequest {
@@ -78,6 +87,7 @@ type GitDiffReadRequest =
       to: WorkflowRunSnapshotPoint;
     };
 interface GitDiffReadResponse {
+  checkout?: ReviewCheckout; // supplied for session comparisons, omitted on workflow runs
   head: string;
   base: string;
   headCommitId?: string; // the full branch or request tip, even while viewing one commit
@@ -89,7 +99,7 @@ interface GitDiffReadResponse {
     oldPath?: string; // present exactly on a rename
     // A regular file in the session checkout, in that disk's absolute form. Branch and request
     // comparisons require the checked-out tip and matching blob. Workflow snapshots omit it.
-    openPath?: string;
+    openFile?: ReviewFileOffer;
     kind: "added" | "deleted" | "renamed" | "modified"; // a copy reads `added`
     modeChanged?: boolean;
     binary?: boolean;
@@ -134,9 +144,10 @@ type ProjectFileReadResponse =
       lines: string[];
       firstLine: number;
       totalLines: number;
-      openPath?: string;
+      openFile?: ReviewFileOffer; // a working file only, supplied together with checkout
+      checkout?: ReviewCheckout;
     }
-  | { outcome: "binary"; openPath?: string }
+  | { outcome: "binary"; openFile?: ReviewFileOffer; checkout?: ReviewCheckout }
   | { outcome: "stale" }
   | { outcome: "unreadable"; reason: "permissionDenied" | "notRegularFile" };
 

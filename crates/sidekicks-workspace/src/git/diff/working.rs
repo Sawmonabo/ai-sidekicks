@@ -415,7 +415,7 @@ fn unread_path(path: &str, status: u8, reason: DiffFileUnreadableReason) -> File
     FilePatch {
         path: path.to_owned(),
         regular: false,
-        open_path: None,
+        open_file: None,
         status,
         old_path: None,
         patch: Vec::new(),

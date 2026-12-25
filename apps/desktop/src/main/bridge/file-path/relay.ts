@@ -13,6 +13,7 @@
 // and for a mint on a frame or transcript page only where `mayOfferPathsToOpen` finds one may sit.
 
 import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders";
+import type { ReviewFileOffer, ReviewFileOrigin } from "@ai-sidekicks/contracts/repo/git-reads";
 import { GIT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/git/methods";
 import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -119,9 +120,9 @@ const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new M
   [CLONE_PREVIEW, [["folder"]]],
   [MOUNT_READ, [["canonicalRoot"]]],
   [REPO_METHOD_DESCRIPTORS["workspace.list"].method, [["workspaces", "*", "fsRoot"]]],
-  [DIFF_READ, [["files", "*", "openPath"]]],
-  [FILE_READ, [["openPath"]]],
-  [PATH_RESOLVE, [["paths", "*", "file", "openPath"]]],
+  [DIFF_READ, [["files", "*", "openFile"]]],
+  [FILE_READ, [["openFile"]]],
+  [PATH_RESOLVE, [["paths", "*", "file", "openFile"]]],
   [
     PROVIDER_METHOD_DESCRIPTORS["provider.standingRule.list"].method,
     [["ignored", "*", "openPath"]],
@@ -184,14 +185,19 @@ export function mayOfferPathsToOpen(method: string, json: string): boolean {
   );
 }
 
-/** Main needs only paths to grant a review file. Leave the patch in the client helper. */
+/** Leave patch bodies and source lines in the helper. Main needs only offers and their origin. */
 export function replyFileOffers(method: string, value: unknown): unknown {
   if (method === FILE_READ) {
-    return isPlainObject(value) ? { openPath: value["openPath"] } : undefined;
+    return isPlainObject(value)
+      ? { openFile: value["openFile"], checkout: value["checkout"] }
+      : undefined;
   }
   if (method !== DIFF_READ) return value;
   const diff = value as GitDiffReadResponse;
-  return { files: diff.files.flatMap(({ openPath }) => (openPath ? [{ openPath }] : [])) };
+  return {
+    checkout: diff.checkout,
+    files: diff.files.flatMap(({ openFile }) => (openFile ? [{ openFile }] : [])),
+  };
 }
 
 /** Keep transcript bodies out of the helper's mint request to main. */
@@ -252,18 +258,31 @@ export function mintTokensForPaths(
   const mount = method === MOUNT_READ ? (value as RepoMountReadResponse) : undefined;
   const location = typeof mount?.place === "object" ? mount.place : sessionId;
   const refsByPath = new Map<string, FilePathRef>();
-  for (const path of offeredPaths(method, value)) {
+  const needsOrigin = method === DIFF_READ || method === FILE_READ || method === PATH_RESOLVE;
+  const checkout = needsOrigin
+    ? (value as Pick<GitDiffReadResponse, "checkout"> | undefined)?.checkout
+    : undefined;
+  for (const offer of offeredPaths(method, value)) {
+    let path = offer;
+    let review: ReviewFileOrigin | undefined;
+    if (needsOrigin) {
+      const file = offer as ReviewFileOffer | undefined;
+      if (
+        typeof sessionId !== "string" ||
+        typeof checkout?.workspaceId !== "string" ||
+        typeof checkout.version !== "string" ||
+        typeof file?.version?.entry !== "string"
+      ) {
+        continue;
+      }
+      review = { checkout, version: file.version };
+      path = file.path;
+    }
     if (typeof path === "string" && isAbsolutePath(path) && !refsByPath.has(path)) {
       const purpose = method === CLONE_PREVIEW ? "clone" : method === FORM_READ ? "folder" : "open";
       refsByPath.set(
         path,
-        filePathRefs.mint(
-          owner,
-          purpose,
-          path,
-          purpose === "open" ? location : undefined,
-          method === DIFF_READ || method === FILE_READ || method === PATH_RESOLVE,
-        ),
+        filePathRefs.mint(owner, purpose, path, purpose === "open" ? location : undefined, review),
       );
     }
   }

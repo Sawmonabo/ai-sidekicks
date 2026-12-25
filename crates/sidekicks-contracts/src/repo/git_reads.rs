@@ -141,6 +141,52 @@ pub struct ReviewCheckout {
     pub version: Sha256Hex,
 }
 
+/// A branch or change request offers a working file only when its tip and blob match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewFileCommit {
+    /// The checked-out commit that supplied this comparison.
+    pub head: GitObjectId,
+    /// The file's content after Git applies its clean filters.
+    pub blob: GitObjectId,
+}
+
+/// An editor offer follows edits to a working file, but never silently changes a commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewFileVersion {
+    /// The name and identity of the regular file on the owning disk.
+    pub entry: Sha256Hex,
+    /// Present only for a file reviewed against a branch or change request.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ReviewFileCommit")]
+    pub commit: Option<ReviewFileCommit>,
+}
+
+/// A regular file checked on the disk that owns the session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewFileOffer {
+    /// The absolute name used by the editor or file manager.
+    pub path: FilesystemPath,
+    /// The entry and any commit constraint on its contents.
+    pub version: ReviewFileVersion,
+}
+
+/// The file and checkout that a Review token must still name when redeemed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewFileOrigin {
+    /// The checkout that offered the path.
+    pub checkout: ReviewCheckout,
+    /// The identity from that file's offer.
+    pub version: ReviewFileVersion,
+}
+
 /// Which side of a comparison a gap read is on: a `committed` side is read from git's object
 /// store; a `workingTree` side from disk, and only while the file there still has the blob id the
 /// diff was read at.
@@ -264,27 +310,43 @@ pub enum ProjectFileReadResponse {
         first_line: SafeInt<1>,
         /// How many lines the file has.
         total_lines: SafeInt<0>,
-        /// The checked absolute path, only for a regular working file.
+        /// A checked editor target, only for a regular working file.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::wire::present"
         )]
-        #[schemars(with = "FilesystemPath")]
-        open_path: Option<FilesystemPath>,
+        #[schemars(with = "ReviewFileOffer")]
+        open_file: Option<ReviewFileOffer>,
+        /// The checkout that offered the working file, absent for a gap.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ReviewCheckout")]
+        checkout: Option<ReviewCheckout>,
     },
     /// The working-tree side no longer holds the blob.
     Stale {},
     /// The file is not text.
     Binary {
-        /// The checked absolute path, only for a regular working file.
+        /// A checked editor target, only for a regular working file.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::wire::present"
         )]
-        #[schemars(with = "FilesystemPath")]
-        open_path: Option<FilesystemPath>,
+        #[schemars(with = "ReviewFileOffer")]
+        open_file: Option<ReviewFileOffer>,
+        /// The checkout that offered the working file, absent for a gap.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ReviewCheckout")]
+        checkout: Option<ReviewCheckout>,
     },
     /// The path was inaccessible or did not name a file this checkout can show.
     Unreadable {
@@ -341,6 +403,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProjectBranchListEntry>(),
         Definition::read::<ProjectBranchListResponse>(),
         Definition::read::<ReviewCheckout>(),
+        Definition::read::<ReviewFileCommit>(),
+        Definition::read::<ReviewFileVersion>(),
+        Definition::read::<ReviewFileOffer>(),
+        Definition::read::<ReviewFileOrigin>(),
         Definition::read::<ProjectFileSide>(),
         Definition::read::<ProjectFileLineRange>(),
         Definition::read::<ProjectFileReadRequest>(),

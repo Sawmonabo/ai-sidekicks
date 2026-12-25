@@ -380,6 +380,7 @@ export function CheckoutReview({
             filePath: checkout.filePath,
             fileVisit: checkout.fileVisit,
             cancelPendingOpen,
+            reload,
             target: wrongRequest ? undefined : checkout.target,
           }}
         />

@@ -35,8 +35,8 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{
     DistributionFile, MachineFolderListEntry, MachineFolderListFolderRequest,
     MachineFolderListFolderResponse, MachineFolderListRequest, MachineFolderListResponse,
-    MachineFolderListTopResponse, MachineFolderNativePathResponse, MachineFolderPathSegment,
-    MachineFolderTopEntry, RepoMountRootResolutionReason,
+    MachineFolderListTopResponse, MachineFolderNativePathRequest, MachineFolderNativePathResponse,
+    MachineFolderPathSegment, MachineFolderTopEntry, RepoMountRootResolutionReason,
 };
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::list::{BoundedVec, UniqueList};
@@ -53,9 +53,11 @@ use sidekicks_std::retry::read::{is_retryable_read_failure, read_with_one_retry}
 use sidekicks_std::settle_all::SettleFailures;
 
 use crate::folder::canonical_path::canonical_folder_path;
+use crate::git::diff::document::ReviewTarget;
 use crate::git::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::{ROOT_RESOLUTION_GIT_TIMEOUT, refusal_of_filesystem_failure};
+use crate::working_folder::SessionWorkingFolder;
 use crate::wsl::{self, Request, Work, native_place};
 use sidekicks_platforms::wsl::{distributions, drive_roots};
 
@@ -99,52 +101,51 @@ impl FolderListService {
         Self { home_folder, git }
     }
 
-    /// Recheck the offered file against the live workspace before translating its path.
-    /// Refuses a stale target or a file no longer reachable inside this checkout.
-    pub async fn review_path(
-        &self,
-        folder: &crate::working_folder::SessionWorkingFolder,
-        path: FilesystemPath,
-    ) -> Result<MachineFolderNativePathResponse, RepoRefusal> {
-        let unavailable = RepoRefusal::RootResolutionFailed {
-            reason: RepoMountRootResolutionReason::NotReadable,
-            detail: None,
-        };
-        let Some(repository) = &folder.repository else {
-            return Err(unavailable);
-        };
-        let place = folder.place.as_ref();
-        let checks = crate::git::diff::editor::check_files(
-            &self.git,
-            place,
-            repository.checkout(),
-            vec![path.clone()],
-        )
-        .await
-        .map_err(|error| refusal_of_filesystem_failure(&error))?;
-        if checks != [true] {
-            return Err(unavailable);
-        }
-        self.native_path(place, path).await
-    }
-
-    /// Resolve the native path for a local editor or file manager in the session's place.
+    /// Resolve a native path for an editor or file manager on the owning disk.
+    /// Refuse failed translations and Review files that changed identity or checkout.
     pub async fn native_path(
         &self,
-        place: Option<&Place>,
-        path: FilesystemPath,
+        request: MachineFolderNativePathRequest,
+        folder: Option<&SessionWorkingFolder>,
     ) -> Result<MachineFolderNativePathResponse, RepoRefusal> {
+        let (place, path, review) = match request {
+            MachineFolderNativePathRequest::Project { place, path } => {
+                (Some(Place::Wsl(place)), path, None)
+            }
+            MachineFolderNativePathRequest::Session {
+                session_id,
+                path,
+                review,
+            } => {
+                let folder = folder.ok_or(RepoRefusal::RootResolutionFailed {
+                    reason: RepoMountRootResolutionReason::NotReadable,
+                    detail: None,
+                })?;
+                let review = review
+                    .map(|origin| ReviewTarget::new(session_id, folder, origin))
+                    .transpose()
+                    .map_err(|error| refusal_of_filesystem_failure(&error))?;
+                (folder.place.clone(), path, review)
+            }
+        };
         let Some(Place::Wsl(place)) = place else {
+            if let Some(target) = review {
+                target
+                    .verify(&self.git, &path)
+                    .await
+                    .map_err(|error| refusal_of_filesystem_failure(&error))?;
+            }
             return Ok(MachineFolderNativePathResponse {
                 path,
                 wsl: None,
                 reveal_parent: None,
             });
         };
+        let reviewed = review.is_some();
         let (windows, user): (String, String) = sidekicks_platforms::wsl::request(
             self.git.spawner(),
-            place,
-            &Request(Work::NativePath(path.as_str().into())),
+            &place,
+            &Request(Work::NativePath(path.clone(), review.map(Box::new))),
         )
         .await
         .map_err(|error| refusal_of_filesystem_failure(&error))?;
@@ -152,12 +153,25 @@ impl FolderListService {
             .chars()
             .any(|ch| ('\u{f001}'..='\u{f07f}').contains(&ch))
             .then(True::default);
-        let wsl =
-            sidekicks_platforms::distribution_of(Path::new(&windows)).map(|_| DistributionFile {
-                distro: place.distro.clone(),
-                user,
-                path,
+        let share = sidekicks_platforms::distribution_of(Path::new(&windows));
+        // Drive roots are already native at admission. An unrelated share, host path or a name
+        // which changes under WSL's character escaping cannot redeem a distribution file.
+        if reviewed
+            && !share.as_ref().is_some_and(|unc| {
+                unc.distro.eq_ignore_ascii_case(place.distro.as_str())
+                    && unc.linux_path == path.as_str()
+            })
+        {
+            return Err(RepoRefusal::RootResolutionFailed {
+                reason: RepoMountRootResolutionReason::NotReadable,
+                detail: None,
             });
+        }
+        let wsl = share.map(|_| DistributionFile {
+            distro: place.distro,
+            user,
+            path,
+        });
         let path = FilesystemPath::new(windows).map_err(|_| RepoRefusal::RootResolutionFailed {
             reason: RepoMountRootResolutionReason::PathTooLong,
             detail: None,

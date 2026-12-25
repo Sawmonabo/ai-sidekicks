@@ -79,7 +79,7 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
       {entity.kind === "artifact" ? (
         <StoredFile
           key={JSON.stringify([entity.id, entity.line])}
-          sessionId={sessionId}
+          session={context.sessionStore}
           line={entity.line}
           artifactId={entity.id as ArtifactId}
           name={entity.name}

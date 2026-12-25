@@ -56,7 +56,7 @@ export function diffModelFromRead(
     commits: response.commits,
     files: response.files.map((file) => ({
       ...diffFileFromWire(file, comparedStates),
-      fileRef: file.openPath ? fileRefs?.[file.openPath] : undefined,
+      fileRef: file.openFile ? fileRefs?.[file.openFile.path] : undefined,
     })),
   };
 }

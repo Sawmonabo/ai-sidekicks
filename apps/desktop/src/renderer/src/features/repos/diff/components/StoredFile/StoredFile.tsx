@@ -1,11 +1,13 @@
 import "./StoredFile.css";
 
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { formatCount, formatDateTime } from "#renderer/lib/wire/figures.js";
@@ -13,9 +15,13 @@ import type { WorkerPort } from "#renderer/lib/worker-port.js";
 import { readArtifactPayload } from "#renderer/services/artifacts/payload-read.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { selectSessionShape } from "#renderer/store/session/selectors.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { LineComparison, VersionPair } from "./comparison.js";
 import { FileLines, type FileComparison } from "./FileLines.js";
 import { FileActions } from "../FileActions.js";
@@ -27,7 +33,7 @@ export function StoredFile({
   artifactId,
   name,
   line,
-  sessionId,
+  session,
 }: StoredFileProps): React.JSX.Element {
   const [selection, setSelection] = useState<{
     number: number;
@@ -54,7 +60,18 @@ export function StoredFile({
     <div className="meridian-stored-file">
       <div className="meridian-stored-file__path">
         {title && <WireFigure value={title} truncate />}
-        {file?.path && <FileActions path={file.path} sessionId={sessionId} line={line} />}
+        {file?.path &&
+          (session ? (
+            <SavedPathActions
+              bridge={bridge}
+              session={session}
+              path={file.path}
+              id={file.id}
+              line={line}
+            />
+          ) : (
+            <FileActions path={file.path} />
+          ))}
       </div>
       {version && (
         <div className="meridian-stored-file__versions">
@@ -120,12 +137,67 @@ export function StoredFile({
 interface StoredFileProps {
   readonly bridge: PlatformBridge;
   readonly artifactId: ArtifactId;
-  readonly sessionId: string | undefined;
+  readonly session: SessionStore | undefined;
   readonly line: number | undefined;
   readonly name: string | undefined;
 }
 
+// Only the version on screen can offer a live editor action. Loading the previous bytes for
+// Compare never authorizes a second file or delays displaying the saved text.
+function SavedPathActions({
+  bridge,
+  session,
+  path,
+  id,
+  line,
+}: Pick<StoredFileProps, "bridge" | "line"> & {
+  readonly session: SessionStore;
+  readonly path: string;
+  readonly id: ArtifactId;
+}): React.JSX.Element {
+  const shape = useSessionStore(session, selectSessionShape);
+  const { value: attempt, publish } = useSubjectScopedState(
+    session,
+    JSON.stringify([id, path, shape]),
+    () => 0,
+  );
+  const retry = (): void => publish((previous) => previous + 1);
+  const read = useMemo(() => {
+    if (shape !== "chat") return undefined;
+    return (signal: AbortSignal) =>
+      callDaemon(
+        bridge,
+        "transcript.path.resolve",
+        {
+          sessionId: heldIdAsWireId(session.sessionId),
+          path,
+          artifactId: id,
+          ...(attempt > 0 && { retry: true as const }),
+        },
+        { signal },
+      );
+  }, [bridge, session, shape, path, id, attempt]);
+  const { reply } = useDaemonRead(read);
+  const checked = reply?.status === "served" ? reply : undefined;
+  const absolute = checked?.value.paths[0]?.file?.openFile?.path;
+  const fileRef = absolute === undefined ? undefined : checked?.fileRefs?.[absolute];
+  return (
+    <>
+      <FileActions path={path} fileRef={fileRef} line={line} reload={retry} />
+      {reply?.status === "refused" && (
+        <InlineRefusal
+          code={reply.refusal.code}
+          detail="Couldn’t check the file in the chat folder."
+          attempt={reply.refusal}
+          onTryAgain={retry}
+        />
+      )}
+    </>
+  );
+}
+
 interface FileVersion {
+  readonly id: ArtifactId;
   readonly path: string | undefined;
   readonly name: string | undefined;
   readonly createdAt: string;
@@ -150,6 +222,7 @@ async function readVersion(
   return {
     status: "served",
     value: {
+      id: reply.manifest.id,
       path: reply.workspacePath,
       name: typeof fileName === "string" ? fileName : undefined,
       createdAt: reply.manifest.createdAt,

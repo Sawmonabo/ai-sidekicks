@@ -11,7 +11,7 @@ use crate::free_form_string::FilesystemPath;
 use crate::git::hosting::{ChangeRequestSummary, GitHostKind, ReviewSubmitVerdict};
 use crate::git::shared::{ChangeRequestNumber, GitRefName, GitShortObjectId, HostingAddress};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
-use crate::repo::git_reads::{GitObjectId, ReviewCheckout};
+use crate::repo::git_reads::{GitObjectId, ReviewCheckout, ReviewFileOffer};
 use crate::run::id::RunId;
 use crate::session::draft::ProviderRefusedReason;
 use crate::session::id::SessionId;
@@ -300,8 +300,8 @@ macro_rules! diff_file {
                     skip_serializing_if = "Option::is_none",
                     deserialize_with = "crate::wire::present"
                 )]
-                #[schemars(with = "FilesystemPath")]
-                open_path: Option<FilesystemPath>,
+                #[schemars(with = "ReviewFileOffer")]
+                open_file: Option<ReviewFileOffer>,
                 /// Whether its mode changed.
                 #[serde(
                     default,
@@ -458,6 +458,14 @@ pub struct DiffCommit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct GitDiffReadResponse {
+    /// The checkout that supplied the comparison, absent for workflow snapshots.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ReviewCheckout")]
+    pub checkout: Option<ReviewCheckout>,
     /// The head end.
     pub head: NonEmptyText,
     /// The branch or request tip, even when the comparison shows only one commit.

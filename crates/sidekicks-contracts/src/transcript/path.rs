@@ -3,8 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::artifacts::id::ArtifactId;
 use crate::free_form_string::FilesystemPath;
-use crate::repo::git_reads::ReviewCheckout;
+use crate::repo::git_reads::{ReviewCheckout, ReviewFileOffer};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
@@ -16,31 +17,52 @@ ts_constants! {
     pub const TRANSCRIPT_PATH_BATCH: usize = 128;
 }
 
-/// Check a batch against the session's current workspace, without opening any file in an editor.
+/// Resolve names from a reply or check one open saved version against its original workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct TranscriptPathResolveRequest {
-    /// The session whose workspace the reply describes.
-    pub session_id: SessionId,
-    /// The names as written, including any line or column suffix.
-    pub paths: BoundedVec<FilesystemPath, 1, TRANSCRIPT_PATH_BATCH>,
-    /// A tool or artifact names a literal path, even when it ends in a colon and digits.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "True")]
-    pub literal: Option<True>,
-    /// An explicit editor action also asks for a path the desktop can grant.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "True")]
-    pub offer: Option<True>,
+pub enum TranscriptPathResolveRequest {
+    /// Reply links and tool paths never grant editor access.
+    Paths {
+        /// The session whose workspace the reply describes.
+        session_id: SessionId,
+        /// The names as written, including any line or column suffix.
+        paths: BoundedVec<FilesystemPath, 1, TRANSCRIPT_PATH_BATCH>,
+        /// A tool names a literal path, even when it ends in a colon and digits.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        literal: Option<True>,
+    },
+    /// An open saved version can offer an editor action only for its own mount and literal path.
+    Artifact {
+        /// The session showing the version.
+        session_id: SessionId,
+        /// The displayed manifest.
+        artifact_id: ArtifactId,
+        /// Its literal workspace path.
+        path: FilesystemPath,
+        /// Only an explicit retry may start a stopped distribution.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        retry: Option<True>,
+    },
+}
+
+impl TranscriptPathResolveRequest {
+    /// The session whose live working folder must be checked.
+    pub fn session_id(&self) -> SessionId {
+        match self {
+            Self::Paths { session_id, .. } | Self::Artifact { session_id, .. } => *session_id,
+        }
+    }
 }
 
 /// A regular file in this workspace, with one-based coordinates when the reply supplied them.
@@ -65,14 +87,14 @@ pub struct TranscriptFile {
     )]
     #[schemars(with = "SafeInt<1>")]
     pub column: Option<SafeInt<1>>,
-    /// Only a requested, checked absolute path can back an editor grant.
+    /// Only a requested, checked file can back an editor grant.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "FilesystemPath")]
-    pub open_path: Option<FilesystemPath>,
+    #[schemars(with = "ReviewFileOffer")]
+    pub open_file: Option<ReviewFileOffer>,
 }
 
 /// A candidate and its target. A missing or outside name never carries a checked file.

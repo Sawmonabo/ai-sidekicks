@@ -45,7 +45,7 @@ export function ProjectFile({
   );
   const { reply, retry } = useDaemonRead(read);
   const result = reply?.status === "served" ? reply.value : undefined;
-  const absolute = result && "openPath" in result ? result.openPath : undefined;
+  const absolute = result && "openFile" in result ? result.openFile?.path : undefined;
   const fileRef = absolute && reply?.status === "served" ? reply.fileRefs?.[absolute] : undefined;
   return (
     <div className="meridian-stored-file">
@@ -56,7 +56,7 @@ export function ProjectFile({
             Show changes
           </button>
         )}
-        <FileActions path={path} fileRef={fileRef} line={line} />
+        <FileActions path={path} fileRef={fileRef} line={line} reload={retry} />
       </div>
       {reply?.status === "refused" ? (
         <Nothing

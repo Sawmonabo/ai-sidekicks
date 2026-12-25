@@ -4,18 +4,22 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{
-    MachineFolderListRequest, MachineFolderNativePathRequest,
+    MachineFolderListRequest, MachineFolderNativePathRequest, RepoMountRootResolutionReason,
 };
 use sidekicks_contracts::repo::methods::{MachineFolderList, MachineFolderNativePath};
-use sidekicks_ipc::registry::HandlerError;
-use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::registry::{
+    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_workspace::folder::list::FolderListService;
-use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
+use sidekicks_workspace::repo::errors::RepoRefusal;
+use sidekicks_workspace::working_folder::{
+    SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
+};
 
 /// Register folder listing and native path resolution on the local service.
 pub(crate) fn register_machine_folders(
@@ -28,41 +32,31 @@ pub(crate) fn register_machine_folders(
             let native = Arc::clone(&native);
             let reads = Arc::clone(&reads);
             async move {
-                let (place, path) = match request {
-                    MachineFolderNativePathRequest::Project { place, path } => {
-                        (Some(Place::Wsl(place)), path)
-                    }
+                let (folder, recheck) = match &request {
+                    MachineFolderNativePathRequest::Project { .. } => (None, None),
                     MachineFolderNativePathRequest::Session {
-                        session_id,
-                        path,
-                        review,
-                    } => {
-                        let result = reads
-                            .read(ReadLength::Short, move |reader| {
-                                Ok::<_, DatabaseReadError>(read_working_folder(reader, &session_id))
-                            })
-                            .await
-                            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-                        let place = match result {
-                            Ok(folder) if review.is_some() => {
-                                return native
-                                    .review_path(&folder, path)
-                                    .await
-                                    .map_err(|error| HandlerError::Refused(error.into()));
-                            }
-                            Ok(folder) => folder.place,
-                            Err(WorkingFolderReadError::Refused(refusal)) => {
-                                return Err(refusal.into());
-                            }
-                            Err(error) => return Err(HandlerError::Internal(Box::new(error))),
-                        };
-                        (place, path)
-                    }
+                        session_id, review, ..
+                    } => (
+                        Some(working_folder(&reads, *session_id).await?),
+                        review.as_ref().map(|_| *session_id),
+                    ),
                 };
-                native
-                    .native_path(place.as_ref(), path)
+                let target = native
+                    .native_path(request, folder.as_ref())
                     .await
-                    .map_err(|error| HandlerError::Refused(error.into()))
+                    .map_err(|error| HandlerError::Refused(error.into()))?;
+                if let Some(session_id) = recheck
+                    && Some(working_folder(&reads, session_id).await?) != folder
+                {
+                    return Err(HandlerError::Refused(
+                        RepoRefusal::RootResolutionFailed {
+                            reason: RepoMountRootResolutionReason::NotReadable,
+                            detail: None,
+                        }
+                        .into(),
+                    ));
+                }
+                Ok(target)
             }
             .boxed()
         },
@@ -73,4 +67,20 @@ pub(crate) fn register_machine_folders(
             async move { Ok(folders.list(request).await?) }.boxed()
         },
     )
+}
+
+async fn working_folder(
+    reads: &DatabaseReadPool,
+    session_id: SessionId,
+) -> Result<SessionWorkingFolder, HandlerError> {
+    let result = reads
+        .read(ReadLength::Short, move |reader| {
+            Ok::<_, DatabaseReadError>(read_working_folder(reader, &session_id))
+        })
+        .await
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    result.map_err(|error| match error {
+        WorkingFolderReadError::Refused(refusal) => refusal.into(),
+        error => HandlerError::Internal(Box::new(error)),
+    })
 }

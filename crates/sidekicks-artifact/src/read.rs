@@ -19,6 +19,7 @@ use sidekicks_contracts::artifacts::operations::{
     ArtifactReadInline, ArtifactReadRequest, ArtifactReadResponse,
 };
 use sidekicks_contracts::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -192,6 +193,34 @@ pub(crate) async fn read_step_attachment(
         .await
 }
 
+/// Checks whether the artifact belongs to this live chat folder and path, even after conversion.
+/// An unreadable manifest fails the check, and missing or standalone artifacts return false.
+pub fn owns_workspace_path(
+    connection: &Connection,
+    artifact_id: ArtifactId,
+    mount: RepoMountId,
+    path: &str,
+) -> rusqlite::Result<bool> {
+    Ok(read_group(connection, artifact_id)
+        .optional()?
+        .flatten()
+        .is_some_and(|(owner, name)| owner == mount && name.as_str() == path))
+}
+
+// Keep the distinction between no matching manifest (no row) and a standalone version (no group).
+fn read_group(
+    connection: &Connection,
+    artifact_id: ArtifactId,
+) -> rusqlite::Result<Option<(RepoMountId, ComposedText)>> {
+    connection.prepare_cached(GROUP_OF_SQL)?.query_row(
+        named_params! { "@artifactId": artifact_id.text().as_str() },
+        |row| {
+            let mount = optional_text_column(row, 0, |text| RepoMountId::new(&text))?;
+            Ok(mount.zip(optional_text_column(row, 1, stored_workspace_path)?))
+        },
+    )
+}
+
 // The version `version` of `artifact_id`'s group, the newest when `None`; `None` for an id no
 // manifest holds or a version past the count.
 fn read_version(
@@ -199,20 +228,7 @@ fn read_version(
     artifact_id: ArtifactId,
     version: Option<SafeInt<1>>,
 ) -> Result<Option<StoredVersion>, ArtifactError> {
-    let Some(group) = connection
-        .prepare_cached(GROUP_OF_SQL)?
-        .query_row(
-            named_params! { "@artifactId": artifact_id.text().as_str() },
-            |row| {
-                Ok(row.get::<_, Option<String>>(0)?.zip(optional_text_column(
-                    row,
-                    1,
-                    stored_workspace_path,
-                )?))
-            },
-        )
-        .optional()?
-    else {
+    let Some(group) = read_group(connection, artifact_id).optional()? else {
         return Ok(None);
     };
     let Some((repo_mount_id, workspace_path)) = group else {
@@ -229,7 +245,7 @@ fn read_version(
     };
     let version_count: SafeInt<1> = connection.prepare_cached(VERSION_COUNT_SQL)?.query_row(
         named_params! {
-            "@repoMountId": repo_mount_id,
+            "@repoMountId": repo_mount_id.text().as_str(),
             "@workspacePath": workspace_path.as_str(),
         },
         |row| safe_int_column(row, 0),
@@ -242,7 +258,7 @@ fn read_version(
         .prepare_cached(&VERSION_SQL)?
         .query_row(
             named_params! {
-                "@repoMountId": repo_mount_id,
+                "@repoMountId": repo_mount_id.text().as_str(),
                 "@workspacePath": workspace_path.as_str(),
                 "@versionNumber": i64::from(version_number),
             },

@@ -7,7 +7,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::summary::{GitDiffPath, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{DiffFile, DiffFileStep, DiffFileUnreadableReason};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::git_reads::{GitObjectId, ReviewFileOffer};
 use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
 use sidekicks_contracts::wire::text::TextError;
 
@@ -88,7 +88,7 @@ pub struct FilePatch {
     status: u8,
     regular: bool,
     #[serde(skip)]
-    open_path: Option<FilesystemPath>,
+    open_file: Option<ReviewFileOffer>,
     mode_changed: bool,
     old_blob_id: Option<GitObjectId>,
     new_blob_id: Option<GitObjectId>,
@@ -134,7 +134,7 @@ impl FilePatch {
                 DiffFile::$kind {
                     path,
                     old_path: $old,
-                    open_path: self.open_path,
+                    open_file: self.open_file,
                     mode_changed: self.mode_changed.then_some(true),
                     binary: self.binary.then_some(true),
                     unreadable: self.unreadable,
@@ -297,7 +297,7 @@ pub(crate) fn files(mut remaining: &[u8]) -> Result<Vec<FilePatch>, DiffError> {
             binary: false,
             status,
             regular: matches!(new_mode, "100644" | "100755"),
-            open_path: None,
+            open_file: None,
             mode_changed: !matches!(status, b'A' | b'D') && old_mode != new_mode,
             old_blob_id,
             new_blob_id,

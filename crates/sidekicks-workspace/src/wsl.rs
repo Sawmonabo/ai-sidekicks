@@ -17,6 +17,7 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::folder::list::{FolderListError, FolderListService};
+use crate::git::diff::document::ReviewTarget;
 use crate::git::process::{GitRunner, transport};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::{
@@ -60,7 +61,7 @@ pub(crate) enum Work {
         Option<sidekicks_contracts::transcript::path::TranscriptPathResolveRequest>,
     ),
     Translate(PathBuf),
-    NativePath(PathBuf),
+    NativePath(FilesystemPath, Option<Box<ReviewTarget>>),
     List(MachineFolderListFolderRequest),
     Resolve(PathBuf),
     Repository(PathBuf),
@@ -133,12 +134,19 @@ pub async fn serve(
             let checks = crate::git::diff::editor::local_files(&root, paths).await?;
             stream.reply(&checks).await
         }
-        Work::NativePath(path) => {
-            require_absolute(&path)?;
+        Work::NativePath(path, review) => {
+            let absolute = Path::new(path.as_str());
+            require_absolute(absolute)?;
+            if let Some(target) = &review {
+                target.verify_entry(&path).await?;
+            }
             let (translated, account) = tokio::try_join!(
-                folders::windows_path(git.spawner(), path),
+                folders::windows_path(git.spawner(), absolute.to_owned()),
                 folders::login_name(),
             )?;
+            if let Some(target) = &review {
+                target.verify(git, &path).await?;
+            }
             stream.reply(&(translated, account)).await
         }
         Work::Translate(path) => {

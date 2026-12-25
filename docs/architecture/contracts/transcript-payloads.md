@@ -484,12 +484,16 @@ interface TranscriptPatchListResponse {
 // in backticks or `@`-prefixed, with or without `:line` or `:line:col`), resolved against the
 // session's own workspace so the screen draws a link only for a real file inside it. A session id
 // the daemon does not hold is refused with `session.notFound`.
-interface TranscriptPathResolveRequest {
-  sessionId: SessionId;
-  paths: string[]; // 1 to TRANSCRIPT_PATH_BATCH names, as written
-  literal?: true; // a tool or artifact name, including any leading @ and trailing :digits
-  offer?: true; // an explicit editor action asks for a checked absolute openPath
-}
+type TranscriptPathResolveRequest =
+  | {
+      sessionId: SessionId;
+      paths: string[]; // 1 to TRANSCRIPT_PATH_BATCH names, as written
+      literal?: true; // tool names keep any leading @ and trailing :digits
+    }
+  // Only the open saved version can offer an editor action. Its literal name and original
+  // managed mount must match. A converted project cannot inherit the saved file's grant.
+  // Only the person's explicit retry may start a sleeping distribution.
+  | { sessionId: SessionId; artifactId: ArtifactId; path: string; retry?: true };
 interface TranscriptPathResolveResponse {
   checkout: ReviewCheckout; // see Gitflow Payload Contracts, required on follow-up Review reads
   // One entry per requested path, in request order. `file` is null unless the path, normalized and
@@ -497,7 +501,7 @@ interface TranscriptPathResolveResponse {
   // or leaves the workspace answers null and reveals nothing about what lies outside.
   paths: Array<{
     path: string;
-    file: { path: string; line?: number; column?: number; openPath?: string } | null;
+    file: { path: string; line?: number; column?: number; openFile?: ReviewFileOffer } | null;
     // A literal name without an editor offer can identify a missing file or a symlink
     // whose target differs. Match the exact checkout-relative name against Changes.
     // This candidate never authorizes a file read, a link or an editor grant.

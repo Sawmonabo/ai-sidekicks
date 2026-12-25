@@ -39,7 +39,7 @@ import { isPlainObject } from "../services/plain-object.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { MainTopics } from "./daemon.js";
-import type { FilePathRefs } from "./file-path/refs.js";
+import type { FileOpening, FilePathRefs } from "./file-path/refs.js";
 import { KEYBOARD_MAP_FILE_NAME, KeyboardMapFile, parseKeyboardMap } from "./keyboard-map-file.js";
 import { ClipboardCopies } from "./native/clipboard/copies.js";
 import { clipboardHostsOn } from "./native/clipboard/host.js";
@@ -138,20 +138,21 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       close();
     }
   }
-  async function nativeFile(
-    event: IpcMainInvokeEvent,
-    ref: unknown,
-  ): Promise<MachineFolderNativePathResponse> {
-    const { path, location, review } = filePathRefs.requireOpen(event.sender, ref);
+  async function nativeFile(opening: FileOpening): Promise<MachineFolderNativePathResponse> {
+    opening.assertCurrent();
+    const { path, location, review } = opening;
     if (location === undefined) return { path };
     const client = daemonLink.client;
     if (client === undefined) throw new Error(NOT_ANSWERING_MESSAGE);
-    return client.call(
+    const target = await client.call(
       "machine.folder.nativePath",
       typeof location === "string"
-        ? { sessionId: location, path, ...(review ? { review: true as const } : {}) }
+        ? { sessionId: location, path, ...(review && { review }) }
         : { place: location, path },
     );
+    opening.assertCurrent();
+    if (client !== daemonLink.client) throw new Error(NOT_ANSWERING_MESSAGE);
+    return target;
   }
   function saveDialog(defaultPath: string) {
     const owner = windowContext.openWindows.windowUsedLast();
@@ -313,11 +314,28 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     },
     [BRIDGE_CHANNELS.openInEditor]: async (event, request) => {
       const { ref, line } = parseEditorOpenRequest(request);
-      const target = await nativeFile(event, ref);
+      const opening = filePathRefs.beginOpen(event.sender, ref);
+      const editorId = await readChosenEditorId(daemonLink);
+      const target = await nativeFile(opening);
+      opening.assertCurrent();
       await openInEditor(
         {
           installedEditors: () => operatingSystem.installedEditors(runProgram),
           runProgram,
+          verifyAfterDiscovery: async () => {
+            if (opening.review !== undefined) {
+              const fresh = await nativeFile(opening);
+              if (
+                target.path !== fresh.path ||
+                target.wsl?.distro !== fresh.wsl?.distro ||
+                target.wsl?.user !== fresh.wsl?.user ||
+                target.wsl?.path !== fresh.wsl?.path
+              ) {
+                throw new Error("The reviewed file changed while locating the editor.");
+              }
+            }
+            opening.assertCurrent();
+          },
           openWithSystemDefault: async (systemTarget) => {
             // `openPath` answers a failure as a fixed message naming no path; it never rejects.
             const failure = await shell.openPath(systemTarget);
@@ -330,7 +348,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
           targetPath: target.path,
           ...(target.wsl === undefined ? {} : { wsl: target.wsl }),
           line,
-          editorId: await readChosenEditorId(daemonLink),
+          editorId,
         },
       );
     },
@@ -353,7 +371,9 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.addClipboardFormatting]: (_event, request) =>
       clipboardCopies.addClipboardFormatting(request),
     [BRIDGE_CHANNELS.revealInFileExplorer]: async (event, ref) => {
-      const target = await nativeFile(event, ref);
+      const opening = filePathRefs.beginOpen(event.sender, ref);
+      const target = await nativeFile(opening);
+      opening.assertCurrent();
       shell.showItemInFolder(
         target.revealParent === true ? path.dirname(target.path) : target.path,
       );
