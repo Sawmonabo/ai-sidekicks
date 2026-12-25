@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::outbound_text::OutboundText;
@@ -29,8 +30,8 @@ use crate::delivery::streamed_blocks::{
 };
 use crate::delivery::system::read_claude_refusal_without_fallback;
 use crate::event_normalizer::is_claude_result_frame_kind;
-use crate::hooks::callbacks::answer_claude_request;
 use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
+use crate::hooks::callbacks::{answer_claude_request, answer_copy_hook};
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeCodeProcess, ClaudeStreamFrame};
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
@@ -151,9 +152,11 @@ struct ResultFrame {
 pub(crate) async fn run_claude_one_turn(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
+    shell_lines: &ShellLineReadingBound,
     request: ClaudeOneTurnRequest<'_>,
 ) -> ClaudeOneTurnOutcome {
     let session_id = request.spawn.legs.session_id;
+    let background_work = &request.spawn.legs.background_work;
     let servers = request.spawn.in_process_servers.cloned();
     let provider_account_id = request.provider_account_id;
     let command_channel = request.spawn.legs.command_channel.clone();
@@ -228,15 +231,21 @@ pub(crate) async fn run_claude_one_turn(
                     read_lead_frame(&frame, &mut reading);
                 }
                 ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Request(asked)) => {
-                    if let Some(checks) = &request.message_checks
-                        && let Some(denial) = checks.copy_denial(&session_id, &asked.body).await
+                    if let Some(answer) = answer_copy_hook(
+                        &asked.body,
+                        &session_id,
+                        request.message_checks.as_ref(),
+                        shell_lines,
+                        background_work,
+                    )
+                    .await
                     {
                         answer_claude_request(
                             &*process,
                             &session_id,
                             &provider_account_id,
                             asked.request_id,
-                            &denial,
+                            &answer,
                         )
                         .await;
                         continue;

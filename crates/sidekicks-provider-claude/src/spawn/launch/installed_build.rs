@@ -14,14 +14,15 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::ProgramFolder;
+use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::capability::probe::CapabilityProbeExchange;
 use sidekicks_provider::command_search::{ProviderCommandSearch, list_command_folders};
-use sidekicks_provider::driver::ReportedVersionReading;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     GetCapabilitiesResult, SpawnedVersionBindingCarriers,
 };
 use sidekicks_provider::driver::session_control::SubagentDefinition;
+use sidekicks_provider::driver::{DriverServices, ReportedVersionReading};
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::spawned_version::{
     ProviderVersionHandshakeRequest, ResolvedProviderExecutable, read_spawned_version,
@@ -211,22 +212,23 @@ pub(crate) struct ClaudeInstalledBuild {
     launcher: Arc<ClaudeProcessLauncher>,
     command_search: Arc<ProviderCommandSearch>,
     home_folder: PathBuf,
+    shell_lines: Arc<ShellLineReadingBound>,
     agent_sdk: Arc<ClaudeAgentSdkCalls>,
 }
 
 impl ClaudeInstalledBuild {
-    /// The build `command_search` finds below `home_folder` when the environment's `PATH` holds
-    /// none, started through `launcher`, how each read of its version ends noted to `agent_sdk`.
+    /// Finds the build through the driver's command search and checks one-turn shell calls
+    /// under the same reading bound as live sessions.
     pub(crate) fn new(
         launcher: Arc<ClaudeProcessLauncher>,
-        command_search: Arc<ProviderCommandSearch>,
-        home_folder: PathBuf,
+        services: &DriverServices,
         agent_sdk: Arc<ClaudeAgentSdkCalls>,
     ) -> Self {
         Self {
             launcher,
-            command_search,
-            home_folder,
+            command_search: Arc::clone(&services.command_search),
+            home_folder: services.home_folder.clone(),
+            shell_lines: Arc::clone(&services.shell_lines),
             agent_sdk,
         }
     }
@@ -518,7 +520,10 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 )
                 .await
             {
-                Ok(executable) => run_claude_one_turn(&self.launcher, &executable, request).await,
+                Ok(executable) => {
+                    run_claude_one_turn(&self.launcher, &executable, &self.shell_lines, request)
+                        .await
+                }
                 Err(error) => ClaudeOneTurnOutcome {
                     reply: Err(error.into()),
                     spend: None,

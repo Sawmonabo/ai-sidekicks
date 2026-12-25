@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_agent::tools::shell::{ShellRunArguments, ShellWaitArguments};
 use sidekicks_contracts::command::CommandId;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -97,11 +96,7 @@ impl ShellTools {
         let sandbox = self.sandbox_owner(pool, session, run).await?;
         let shells = self.shells.command_list(session, sandbox).await;
         if shells.is_empty() {
-            return Ok(
-                "This session has no shells open. shell_run opens one when you leave out \
-                       terminal_id."
-                    .to_owned(),
-            );
+            return Ok("No terminals are available in this session.".to_owned());
         }
         let machine = read_local_machine(pool)
             .await
@@ -199,8 +194,7 @@ impl ShellTools {
             CommandPreparation::Ready(command) => command,
             CommandPreparation::SelectionRequired => {
                 return Err(AgentToolError::Refused(
-                    "Not run: this session has shells open, so name one. Call shell_list to see \
-                     them."
+                    "The command needs a terminal id. Ask the person which terminal to use."
                         .to_owned(),
                 ));
             }
@@ -264,21 +258,17 @@ impl ShellTools {
         {
             ShellRunStart::ReportsNoMarks => {
                 return Err(AgentToolError::Refused(format!(
-                    "Not run: shell {terminal} reports no command marks, so a command in it cannot \
-                     be followed. Pick a shell that reports marks from shell_list."
+                    "Shell {terminal} reports no command marks, so the command cannot be tracked."
                 )));
             }
             ShellRunStart::Busy => {
                 return Err(AgentToolError::Refused(format!(
-                    "Not run: shell {terminal} is busy with a command that has not ended. Wait on \
-                     it with shell_wait, or pick another shell."
+                    "Shell {terminal} is busy with another command."
                 )));
             }
             ShellRunStart::NotIdle => {
                 return Err(AgentToolError::Refused(format!(
-                    "Not run: someone typed into shell {terminal} since its last prompt, and your \
-                     command would join their half-typed line. Pick another shell, or ask the \
-                     person."
+                    "Someone has already typed part of a command in shell {terminal}."
                 )));
             }
             ShellRunStart::Started(started) => started,
@@ -407,12 +397,6 @@ fn duplicate() -> AgentToolError {
 fn command_error(error: HandlerError) -> AgentToolError {
     match error {
         HandlerError::Canceled => access_refused(),
-        HandlerError::Refused(refusal) if refusal.code == RefusalCode::TerminalNotFound => {
-            AgentToolError::Refused(format!(
-                "Not run: {}. Call shell_list to see the available shells.",
-                refusal.message
-            ))
-        }
         HandlerError::Refused(refusal) => AgentToolError::Refused(refusal.message),
         HandlerError::Internal(error) => AgentToolError::Failed(error),
     }

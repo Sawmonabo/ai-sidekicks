@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::queue::MessageContent;
@@ -20,15 +19,18 @@ use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_comm
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use sidekicks_provider::lenient_json::read_lenient;
+use sidekicks_provider::driver::native_helpers::HelperMessages;
+use sidekicks_provider::lenient_json::{LenientElement, read_is_non_empty_text, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_std::error_description::describe_error;
 
 use crate::DESCRIPTOR;
+use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::hooks::command_capture::{
-    ClaudeCommandEnd, ClaudeCommandTarget, ClaudeCommandWindows, read_claude_command_target,
+    CLAUDE_MONITOR_TOOL_NAME, ClaudeCommandEnd, ClaudeCommandTarget, ClaudeCommandWindows,
+    read_claude_command_target,
 };
 use crate::hooks::edit_checkpoint::{keep_copy_then_answer, read_claude_edit};
 use crate::hooks::helper_steers::ClaudeHelperSteers;
@@ -43,17 +45,10 @@ use crate::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
 use crate::session::transport::user_message::ClaudeWriteAttempt;
+use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 use crate::tools::ClaudeAgentTools;
-use sidekicks_provider::driver::native_helpers::HelperMessages;
 
 pub(crate) mod helper_calls;
-
-/// The reason the background-work hook gives a background shell call that sets no time limit.
-pub(crate) const UNTIMED_BACKGROUND_REASON: &str = "Not started: a command run with \
-    run_in_background and no timeout is stopped after 30 minutes. Call Bash again with `timeout` \
-    set to how long you expect it to run, plus a margin, in milliseconds; or, for a server, a \
-    watcher or anything meant to keep running until someone stops it, start it with shell_run \
-    instead.";
 
 // The subagent type Claude Code starts on the caller's own model and effort, whatever its call
 // names.
@@ -115,7 +110,7 @@ pub(crate) enum ClaudeRequestRoute {
     CheckBackgroundWork {
         /// The request's id.
         request_id: String,
-        /// The shell call the hook was asked about.
+        /// The shell call to check.
         call: ClaudeShellCall,
         /// The call's tool-use id, `None` where the hook names none.
         tool_use_id: Option<String>,
@@ -249,10 +244,9 @@ struct HookToolInput {
     #[serde(default, deserialize_with = "read_lenient")]
     command: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
+    ws: Option<HookWebSocket>,
+    #[serde(default, deserialize_with = "read_lenient")]
     run_in_background: Option<bool>,
-    // Only whether a limit is set is read; Claude Code checks its type before the hook runs.
-    #[serde(default)]
-    timeout: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "read_lenient")]
     to: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -267,6 +261,24 @@ struct HookToolInput {
     model: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     effort: Option<String>,
+}
+
+// A Monitor WebSocket watch carries a URL in place of a shell command.
+#[derive(Deserialize)]
+struct HookWebSocket {
+    #[serde(default, rename = "url", deserialize_with = "read_is_non_empty_text")]
+    has_url: bool,
+}
+
+/// What the Bash or Monitor hook has to check before the tool can run.
+#[derive(Debug)]
+pub(crate) enum ClaudeShellCall {
+    /// A command that may start a separate provider session.
+    Command(String),
+    /// A Monitor watch with no shell command.
+    WebSocket,
+    /// A hook with no usable tool name or input.
+    Unreadable,
 }
 
 /// What a helper's `Agent` call asked for, read from its pre-tool hook: the ask it hands the
@@ -287,26 +299,6 @@ pub(crate) struct ClaudeHelperCall {
     pub(crate) effort: Option<ProviderToken>,
 }
 
-/// The parts of a shell call the background-work hook reads.
-#[derive(Debug, Default)]
-pub(crate) struct ClaudeShellCall {
-    /// The command line, `None` where the call carries none.
-    pub(crate) command: Option<String>,
-    /// Whether the call runs in the background with no time limit of its own, which Claude Code
-    /// stops after 30 minutes.
-    pub(crate) is_untimed_background: bool,
-}
-
-impl ClaudeShellCall {
-    fn of(tool_input: HookToolInput) -> Self {
-        Self {
-            command: tool_input.command.filter(|command| !command.is_empty()),
-            is_untimed_background: tool_input.run_in_background == Some(true)
-                && tool_input.timeout.is_none(),
-        }
-    }
-}
-
 /// The effort a helper's own pre-tool hook reports it working at: the level Claude Code runs it at,
 /// which may differ from what its `Agent` call asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -318,7 +310,13 @@ pub(crate) struct ClaudeHelperEffort {
     pub(crate) effort: Option<ProviderToken>,
 }
 
-lenient_object!(HookInput, HookToolInput, HookToolResponse, HookEffort);
+lenient_object!(
+    HookInput,
+    HookToolInput,
+    HookToolResponse,
+    HookEffort,
+    HookWebSocket
+);
 
 /// Routes the session's requests and withdrawals, returning the effort a helper reports on a
 /// pre-tool hook. A message target and the posture for a helper start are checked before a pause.
@@ -436,9 +434,7 @@ pub(crate) fn route_claude_request(
         ),
         RegisteredHook::BackgroundWork => ClaudeRequestRoute::CheckBackgroundWork {
             tool_use_id: call_id,
-            call: input
-                .and_then(|input| input.tool_input)
-                .map_or_default(ClaudeShellCall::of),
+            call: read_shell_call(input),
             request_id: request.request_id,
             agent_id,
         },
@@ -533,24 +529,60 @@ pub(crate) fn route_claude_request(
     (route, helper_effort)
 }
 
-/// The background-work hook's answer to a shell `call`, at every level, since a level that never
-/// asks never reaches the answer to an ask: denied, with the reason the agent reads, when the line
-/// starts some provider's background work or the call runs in the background with no time limit;
-/// any other call passes. The line is read once, on `shell_lines`' blocking thread.
+fn read_shell_call(input: Option<HookInput>) -> ClaudeShellCall {
+    let Some((name, tool)) = input.and_then(|input| input.tool_name.zip(input.tool_input)) else {
+        return ClaudeShellCall::Unreadable;
+    };
+    match (name.as_str(), tool.command, tool.ws) {
+        (CLAUDE_SHELL_TOOL_NAME | CLAUDE_MONITOR_TOOL_NAME, Some(command), None)
+            if !command.trim().is_empty() =>
+        {
+            ClaudeShellCall::Command(command)
+        }
+        (CLAUDE_MONITOR_TOOL_NAME, None, Some(ws)) if ws.has_url => ClaudeShellCall::WebSocket,
+        _ => ClaudeShellCall::Unreadable,
+    }
+}
+
+/// Checks a copy's message and shell hooks without taking the live session's command windows.
+/// Other requests go through the copy's own permission checks.
+pub(crate) async fn answer_copy_hook(
+    body: &ClaudeInboundRequestBody,
+    session_id: &SessionId,
+    message_checks: Option<&ClaudeMessageChecks>,
+    shell_lines: &ShellLineReadingBound,
+    background_work: &Arc<BackgroundWorkForms>,
+) -> Option<ClaudeHookAnswer> {
+    let ClaudeInboundRequestBody::HookCallback(callback) = body else {
+        return None;
+    };
+    if let Some(checks) = message_checks
+        && let Some(denial) = checks.copy_denial(session_id, body).await
+    {
+        return Some(denial);
+    }
+    if callback.callback_id.as_deref() != Some(RegisteredHook::BackgroundWork.id()) {
+        return None;
+    }
+    let call = read_shell_call(read_hook_input(callback));
+    Some(answer_background_work_check(shell_lines, background_work, call).await)
+}
+
+/// Denies commands that start a separate provider session outside the app's control, even at
+/// levels that never ask. Claude Code controls the lifetime of ordinary shell commands.
 pub(crate) async fn answer_background_work_check(
     shell_lines: &ShellLineReadingBound,
     background_work: &Arc<BackgroundWorkForms>,
     call: ClaudeShellCall,
 ) -> ClaudeHookAnswer {
-    let untimed_answer = if call.is_untimed_background {
-        ClaudeHookAnswer::Deny {
-            reason: UNTIMED_BACKGROUND_REASON.to_owned(),
+    let command = match call {
+        ClaudeShellCall::Command(command) => command,
+        ClaudeShellCall::WebSocket => return ClaudeHookAnswer::Pass,
+        ClaudeShellCall::Unreadable => {
+            return ClaudeHookAnswer::Deny {
+                reason: "Could not read the command to check it before running.".to_owned(),
+            };
         }
-    } else {
-        ClaudeHookAnswer::Pass
-    };
-    let Some(command) = call.command else {
-        return untimed_answer;
     };
     let background_work = Arc::clone(background_work);
     let refusal = shell_lines
@@ -560,7 +592,7 @@ pub(crate) async fn answer_background_work_check(
         })
         .await
         .expect("a shell-line read never panics, and a panic ends the daemon");
-    refusal.map_or(untimed_answer, |reason| ClaudeHookAnswer::Deny {
+    refusal.map_or(ClaudeHookAnswer::Pass, |reason| ClaudeHookAnswer::Deny {
         reason: reason.to_owned(),
     })
 }
@@ -800,10 +832,10 @@ fn read_hooked_capture(
 
 /// The hook's input, `None` where it carries none or none the hooks read.
 fn read_hook_input(callback: &ClaudeHookCallback) -> Option<HookInput> {
-    callback
-        .input
-        .as_deref()
-        .and_then(|input: &RawValue| serde_json::from_str(input.get()).ok())
+    let input = callback.input.as_deref()?;
+    serde_json::from_str::<LenientElement<HookInput>>(input.get())
+        .ok()?
+        .0
 }
 
 /// The calling helper's id, never empty; `None` on the lead.

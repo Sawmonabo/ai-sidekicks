@@ -198,8 +198,7 @@ impl ClaudeDriver {
         let agent_sdk = Arc::new(ClaudeAgentSdkCalls::new(services));
         let starts = Arc::new(ClaudeInstalledBuild::new(
             Arc::clone(&launcher),
-            Arc::clone(&services.command_search),
-            services.home_folder.clone(),
+            services,
             Arc::clone(&agent_sdk),
         ));
         Self::with_sign_in(

@@ -220,9 +220,7 @@ impl ShellCommand {
         let mut failed = false;
         let words = match end {
             None => format!(
-                "Still running in {terminal} · command_id {command}. Output so far:\n{text}\n\
-                 Call shell_wait {} to wait again.",
-                serde_json::json!({ "command_id": command })
+                "Still running in {terminal} · command_id {command}. Output so far:\n{text}"
             ),
             Some(ShellCommandEnd::StartUnconfirmed { interrupt_accepted }) => {
                 failed = true;
@@ -232,7 +230,8 @@ impl ShellCommand {
                     "The interrupt failed. The unfinished line may still be in the shell."
                 };
                 format!(
-                    "Shell {terminal} did not confirm that the command started. {detail} Check the shell before retrying."
+                    "Shell {terminal} did not confirm that the command started. {detail} \
+                     Ask the person to confirm the outcome before retrying."
                 )
             }
             Some(_) if output.stopped => self.start.stopped_message(),

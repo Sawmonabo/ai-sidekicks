@@ -10,4 +10,3 @@ pub(super) mod legs;
 pub(crate) mod one_shot_command;
 pub(super) mod own_setup;
 pub(super) mod settings;
-pub(super) mod system_prompt;

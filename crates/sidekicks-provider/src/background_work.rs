@@ -100,8 +100,8 @@ pub fn refuse_shell_command(
 }
 
 /// Each of `forms`' background-work forms written plainly, `<program> <subcommand or flag>`, once
-/// each, for a provider's own deny rules at the levels that never ask; every other spelling is
-/// read by [`refuse_shell_command`] in the provider's pre-tool hook.
+/// each, for the provider's native deny rules. Drivers can also check shell commands through
+/// [`refuse_shell_command`] where their command grammar matches the reader.
 pub fn plain_background_work_forms(forms: &BackgroundWorkForms) -> Vec<String> {
     let mut plain: Vec<String> = Vec::new();
     for provider in &forms.providers {

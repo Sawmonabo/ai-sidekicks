@@ -10,7 +10,7 @@ use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
-use crate::hooks::command_capture::compose_command_capture_matcher;
+use crate::hooks::command_capture::{CLAUDE_MONITOR_TOOL_NAME, compose_command_capture_matcher};
 use crate::session::transport::control::{
     ClaudeAgentDefinition, ClaudeControlRequest, ClaudeHookMatcher, ClaudeHooks,
     ClaudeSdkMcpServerConfig,
@@ -54,7 +54,7 @@ pub(crate) enum ClaudeHookCallback {
     McpToolCheck,
     /// Records a tool call the provider denied.
     PermissionDenied,
-    /// Refuses a shell command that starts background work.
+    /// Refuses a Bash or Monitor command that starts a separate unmanaged provider session.
     BackgroundWork,
     /// Adds delivery notes at the head of the next turn.
     DeliveryAtPrompt,
@@ -119,7 +119,9 @@ pub(crate) fn compose_claude_initialize_request(
             ClaudeHookCallback::QuestionBridge,
         ),
         unheld(
-            Some(format!("^{CLAUDE_SHELL_TOOL_NAME}$")),
+            Some(format!(
+                "^({CLAUDE_SHELL_TOOL_NAME}|{CLAUDE_MONITOR_TOOL_NAME})$"
+            )),
             ClaudeHookCallback::BackgroundWork,
         ),
         held(

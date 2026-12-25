@@ -39,6 +39,7 @@ use sidekicks_workspace::git::process::environment::{
 
 use crate::DESCRIPTOR;
 use crate::delivery::commands::ClaudeCommandChannel;
+use crate::hooks::command_capture::CLAUDE_POWERSHELL_TOOL_NAME;
 use crate::session::added_folders::ClaudeAddedFolder;
 use crate::session::rules::{
     ClaudeRulesError, compose_claude_session_rule_lists, compose_path_content,
@@ -549,7 +550,7 @@ pub(crate) fn compose_claude_start_permissions(
 
 /// The session's whole permission rules at `level` with `writable_roots`: the credential paths
 /// denied to every file-reading tool, a writable git folder's `hooks/` and `config` denied to every
-/// editing tool, every provider's background work written plainly denied at Sandboxed and YOLO,
+/// editing tool, unmanaged provider launches denied in PowerShell and at Sandboxed and YOLO in Bash,
 /// and the session's own rules; no ask rule, so at Reviewed Claude Code's own reviewer decides
 /// every call no rule of the person's asks for. At Sandboxed the file tools are held to the working
 /// directories, the agent-memory folder one of them, with the memory folder, the working folder and
@@ -594,13 +595,12 @@ pub(crate) fn compose_claude_permissions(
         })
         .collect();
     deny.extend(own.deny);
-    // The levels that never ask never reach the daemon's answer to an ask, so background work
-    // written plainly is denied here; the pre-tool hook reads every other spelling.
-    if matches!(
-        level,
-        Some(PermissionLevel::Sandboxed | PermissionLevel::Yolo)
-    ) {
-        for form in plain_background_work_forms(request.background_work) {
+    // Claude Code parses PowerShell itself. Bash and Monitor also share the Bash pre-tool
+    // check. Keep their native denials at levels where no tool ask reaches the daemon.
+    for form in plain_background_work_forms(request.background_work) {
+        deny.push(format!("{CLAUDE_POWERSHELL_TOOL_NAME}({form})"));
+        deny.push(format!("{CLAUDE_POWERSHELL_TOOL_NAME}({form} *)"));
+        if is_sandboxed || level == Some(PermissionLevel::Yolo) {
             deny.push(format!("{CLAUDE_SHELL_TOOL_NAME}({form})"));
             deny.push(format!("{CLAUDE_SHELL_TOOL_NAME}({form} *)"));
         }
@@ -859,7 +859,7 @@ mod tests {
             working_folders: &[],
             session_rules: &[],
             path_rules: PathRules::Posix,
-            background_work: &BackgroundWorkForms::of_providers(&[&DESCRIPTOR]),
+            background_work: &BackgroundWorkForms::of_providers(&[]),
             added_folders: &[],
         };
 

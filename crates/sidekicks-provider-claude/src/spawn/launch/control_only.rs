@@ -42,7 +42,6 @@ use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeModelCatalogR
 use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
-use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
 
 /// The command line every short process starts with: stream-json both ways, each frame written.
 pub(crate) const CLAUDE_SHORT_PROCESS_ARGUMENTS: [&str; 6] = [
@@ -441,14 +440,9 @@ pub(crate) async fn read_claude_context_usage(
     }
 }
 
-/// The command line of a process that keeps nothing, with the daemon's appended system prompt,
-/// on `model` where given.
+/// The command line of a process that keeps nothing, on `model` where given.
 pub(crate) fn compose_claude_control_only_arguments(model: Option<&str>) -> Vec<String> {
-    let mut arguments: Vec<String> = CLAUDE_CONTROL_ONLY_ARGUMENTS
-        .into_iter()
-        .chain(claude_appended_system_prompt_arguments())
-        .map(str::to_owned)
-        .collect();
+    let mut arguments: Vec<String> = CLAUDE_CONTROL_ONLY_ARGUMENTS.map(str::to_owned).into();
     if let Some(model) = model {
         arguments.extend(["--model".to_owned(), model.to_owned()]);
     }

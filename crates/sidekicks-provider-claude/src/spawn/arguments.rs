@@ -14,7 +14,6 @@ use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolic
 
 use crate::hooks::registration::CLAUDE_HELPER_TOOL_NAME;
 use crate::session::transport::control::ClaudePermissionMode;
-use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
 use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 
 /// The flag that has Claude Code load no MCP server but those its command line names; under an
@@ -147,14 +146,14 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     if let Some(RequestedEffort::Level(level)) = request.effort {
         arguments.extend(["--effort".to_owned(), level.as_str().to_owned()]);
     }
-    let [flag, mut prompt] = claude_appended_system_prompt_arguments().map(str::to_owned);
     if let Some(instructions) = request.agent.map(AgentSettings::instructions)
         && !instructions.is_empty()
     {
-        prompt.push_str("\n\n");
-        prompt.push_str(&instructions);
+        arguments.extend([
+            "--append-system-prompt".to_owned(),
+            instructions.into_owned(),
+        ]);
     }
-    arguments.extend([flag, prompt]);
     arguments.extend(
         conversation_arguments(&request.conversation)
             .into_iter()

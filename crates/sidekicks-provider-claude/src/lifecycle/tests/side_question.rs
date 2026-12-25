@@ -14,6 +14,7 @@ use sidekicks_contracts::session::controls::methods::SideQuestionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{PathRules, ProgramStart, Spawner};
+use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
@@ -275,9 +276,13 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
     };
     let conversation_files = count_conversation_files(&home.join("projects"));
 
+    let shell_lines = ShellLineReadingBound::new(
+        sidekicks_platforms::read_command_argument_limit().expect("the command limit reads"),
+    );
     let turn = run_claude_one_turn(
         &launcher,
         &executable,
+        &shell_lines,
         ClaudeOneTurnRequest {
             spawn: ClaudeSessionSpawn {
                 agent_pack: &[],
