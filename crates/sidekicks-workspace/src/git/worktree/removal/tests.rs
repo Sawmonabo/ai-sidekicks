@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::OptionalExtension;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -30,8 +30,7 @@ use crate::git::process::{
 };
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::kept_copy::{
-    KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, KeptCopyRowWrites, KeptCopyTools, WorktreeAside,
-    move_worktree_aside,
+    KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY, KeptCopyTools, WorktreeAside, move_worktree_aside,
 };
 use crate::git::worktree::occupancy::{MOUNT_OCCUPANCY_STATEMENT_CAPACITY, MountOccupancyReader};
 use crate::git::worktree::reads::tree_name_of;
@@ -156,49 +155,12 @@ impl RemovalFixture {
             .map(|id| RemovedWorktreeId::new(&id).expect("a stored kept copy id"))
     }
 
-    /// A discard of `tree` a crash cut after its row named the record and before the tree moved:
-    /// the kept folder holds only a part of what the copy makes.
+    /// Leaves the real pending row and its saved state at the instant before the tree moves.
     pub(super) async fn cut_before_move(&self, tree: &WorktreeRow) -> RemovedWorktreeId {
-        let removed_worktree_id = new_removed_worktree_id();
+        let (removed_worktree_id, _) = self.cut_after_move(tree).await;
         let kept_folder = kept_folder_for(tree, None, &removed_worktree_id);
-        self.kept
-            .store
-            .pending_kept_copy(KeptWorktreeRecord {
-                removed_worktree_id,
-                worktree: tree.clone(),
-                kept_folder: kept_folder.clone(),
-            })
-            .record_pending()
-            .await
-            .expect("the pending row is written");
-        std::fs::create_dir_all(kept_folder.join(KEPT_RECORD_ENTRY))
-            .expect("a part of the kept copy is made");
-        // The row names the record together with the commit the tree was on, as the copy writes
-        // them.
-        let head_commit = self
-            .kept
-            .git(Path::new(tree.fs_root.as_str()), &["rev-parse", "HEAD"])
-            .await;
-        self.kept
-            .database
-            .reader()
-            .execute(
-                "UPDATE removed_worktrees SET record_folder = ?1, head_commit = ?3 WHERE id = ?2",
-                params![
-                    self.kept
-                        .common_folder()
-                        .join("worktrees")
-                        .join(
-                            Path::new(tree.fs_root.as_str())
-                                .file_name()
-                                .expect("a name")
-                        )
-                        .to_string_lossy(),
-                    removed_worktree_id.to_string(),
-                    head_commit.trim()
-                ],
-            )
-            .expect("the row names the tree's record");
+        std::fs::rename(kept_folder.join(KEPT_TREE_ENTRY), tree.fs_root.as_str())
+            .expect("only the tree move is reversed");
         removed_worktree_id
     }
 

@@ -19,9 +19,9 @@ use super::{
     file_watch_stop_failed,
 };
 use crate::git::worktree::copies::{self, Row, Task, exchange};
-use crate::git::worktree::kept_copy::KEPT_TREE_ENTRY;
 use crate::git::worktree::kept_copy::folder_move::list_leftover_copies;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
+use crate::git::worktree::kept_copy::original::DiscardLocation;
 use crate::git::worktree::reads::common_folder_of_record;
 use crate::git::worktree::removed_store::RemovedWorktreeStoreError;
 use crate::git::worktree::removed_store::rows::finish_statement;
@@ -30,7 +30,7 @@ use crate::git::worktree::service::RecordRetirementOptions;
 use crate::git::worktree::stale_record::{StaleRecordTools, at, remove_stale_record_and_refs};
 use crate::git::worktree::tree_records::hold_records_in;
 use crate::git::worktree::unfinished_discards::UnfinishedKeptWorktree;
-use crate::wsl::{Request, Work, distribution_place, join};
+use crate::wsl::{Request, Work, distribution_place};
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::wsl;
 
@@ -326,11 +326,23 @@ impl RemovalShared {
         let kept_folder = PathBuf::from(unfinished.kept_folder.as_str());
         let original_path = PathBuf::from(unfinished.original_path.as_str());
         let place = unfinished.place.as_ref();
-        let kept_tree = join(place, &kept_folder, KEPT_TREE_ENTRY);
-        let (has_kept_tree, has_tree) = tokio::try_join!(
-            copies::exists(&self.deps.git, place, &kept_tree),
-            copies::exists(&self.deps.git, place, &original_path)
+        let DiscardLocation {
+            has_copy: has_kept_tree,
+            has_tree,
+            folder,
+        } = copies::recover(
+            &self.deps.git,
+            place,
+            &self.deps.worktrees_folder,
+            &original_path,
+            &kept_folder,
+            removed_worktree_id,
+            unfinished
+                .record_folder
+                .as_ref()
+                .map(|path| Path::new(path.as_str())),
         )
+        .await
         .map_err(WorktreeRemovalError::Folder)?;
         // The tree moves only once what the copy records is written, so without it nothing moved.
         // A copy takes the kept tree's name only once whole, and a deletion takes the tree off it
@@ -341,7 +353,7 @@ impl RemovalShared {
                 PathBuf::from(record_folder.as_str())
             }
             Some(_) | None => {
-                store.discard_unfinished(unfinished).await?;
+                store.discard_unfinished(unfinished, folder).await?;
                 return Ok(InterruptedDiscardRepair {
                     outcome: DiscardRepairOutcome::Undone,
                     sweep: None,

@@ -14,6 +14,7 @@ use nix::fcntl::{OFlag, openat, renameat};
 use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
+use crate::posix::c_string::c_string;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
 
 /// Whether a rename of a folder replaces an empty folder already at its destination: yes, as
@@ -165,6 +166,35 @@ pub fn file_mode(path: &Path) -> io::Result<u32> {
 /// `DirectoryNotEmpty` or `AlreadyExists` for a folder at `to` that holds anything.
 pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
+}
+
+/// Renames an entry only if the destination is free, in one filesystem operation. Fails
+/// with the system error for an occupied name, an unsupported volume or a failed rename.
+/// Never falls back to a separate existence check and replacing rename.
+pub fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    let from = c_string(from.as_os_str())?;
+    let to = c_string(to.as_os_str())?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: renameat2 reads two NUL-terminated strings held through this call. Both
+    // directory arguments are AT_FDCWD. The syscall is available across Linux libc variants.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: both NUL-terminated strings stay live while renamex_np reads their paths.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Removes `path` and everything under it, as `rm -rf` does: a link is removed and never followed,

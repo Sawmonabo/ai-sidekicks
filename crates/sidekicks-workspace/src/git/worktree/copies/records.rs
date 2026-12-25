@@ -3,23 +3,51 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
+use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::keyed_lock::KeyedLock;
 use tokio::sync::{mpsc, oneshot};
 
 use super::Task;
 use crate::git::worktree::claims::{Claims, read_claims};
 use crate::git::worktree::copy_progress::WorktreeCopiesUnderWay;
+use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
 use crate::git::worktree::kept_copy::{KeptCopyRowWrites, KeptWorktreeState, RowWriteError};
 use crate::git::worktree::put_back::{PutBackBranch, PutBackMark, PutBackMarks};
 use crate::git::worktree::removed_store::restore::{KeptCopyPutBackMarks, RecordedPutBack};
 use crate::git::worktree::removed_store::rows::KeptCopyMount;
 use crate::git::worktree::removed_store::{PendingKeptCopy, RemovedWorktreeStore};
 use crate::wsl::{Request, Work};
+
+// A disconnected Windows request can release its database hold before the distribution
+// finishes a move. Repair on this disk must wait until that work has settled.
+static DISCARDS: LazyLock<Arc<KeyedLock<RemovedWorktreeId>>> = LazyLock::new(Arc::default);
+
+/// Finishes an admitted discard, undo or repair even when its response stream closes.
+/// Holds the guest open until completion. Fails with the work's error or an interrupted task.
+pub(super) async fn hold_discard<T: Send + 'static>(
+    id: RemovedWorktreeId,
+    work: impl Future<Output = io::Result<T>> + Send + 'static,
+) -> io::Result<T> {
+    let active = wsl::hold_guest_request();
+    DISCARDS
+        .run_held(
+            id,
+            async move {
+                let _active = active;
+                work.await
+            },
+            log_landed_late("settling a worktree discard", HeldWorkSubject::KeptCopy(id)),
+        )
+        .await
+        .map_err(io::Error::other)?
+}
 
 #[derive(Serialize, Deserialize)]
 enum Frame {

@@ -24,9 +24,11 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_platforms::{path_from_program_output, resolve_path_against};
+use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::missing_entry::is_missing_entry;
 
 use crate::folder::canonical_path::folder_key;
+use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{
     GIT_FATAL_EXIT_CODE, GitCall, GitError, GitRunner, background_read, strip_carriage_return,
     strip_line_end,
@@ -705,21 +707,14 @@ pub(crate) async fn read_linked_tree_record(
 /// none. Fails with the read's error, or on Windows with `InvalidData` for a record that is not
 /// UTF-8.
 pub async fn read_record_named_by(git_file: &Path) -> io::Result<Option<PathBuf>> {
-    // A folder is checked first, since reading one fails differently from system to system.
-    let contents = match tokio::fs::metadata(git_file).await {
-        Ok(metadata) if metadata.is_dir() => return Ok(None),
-        Ok(_) => tokio::fs::read(git_file).await,
-        Err(failure) => Err(failure),
-    };
-    let contents = match contents {
-        Ok(contents) => contents,
-        Err(failure) if is_missing_entry(&failure) => return Ok(None),
-        Err(failure) => return Err(failure),
+    let Some(contents) = read_pointer(git_file).await? else {
+        return Ok(None);
     };
     parse_git_file(git_file, &contents)
 }
 
-fn parse_git_file(git_file: &Path, contents: &[u8]) -> io::Result<Option<PathBuf>> {
+/// Parses a pointer at its original location. Fails on a path this system cannot decode.
+pub(crate) fn parse_git_file(git_file: &Path, contents: &[u8]) -> io::Result<Option<PathBuf>> {
     let Some(mut named) = contents.strip_prefix(GIT_FILE_PREFIX) else {
         return Ok(None);
     };
@@ -743,52 +738,64 @@ fn parse_git_file(git_file: &Path, contents: &[u8]) -> io::Result<Option<PathBuf
 /// a working tree is untrusted and cannot grant access to another record or arbitrary folder.
 /// Fails if the pointer, record or back pointer cannot be read.
 pub async fn own_worktree_record(git_file: &Path, common: &Path) -> io::Result<Option<PathBuf>> {
-    use sidekicks_std::file::real_location::resolve_real_path;
+    let Some(named) = read_record_named_by(git_file).await? else {
+        return Ok(None);
+    };
+    let Some((record, back)) = linked_pointers(&named, common).await? else {
+        return Ok(None);
+    };
+    Ok((resolve_real_path(&back).await? == resolve_real_path(git_file).await?).then_some(record))
+}
 
-    let Some(contents) = read_pointer(git_file).await? else {
-        return Ok(None);
-    };
-    let Some(record) = parse_git_file(git_file, &contents)? else {
-        return Ok(None);
-    };
-    let record = resolve_real_path(&record).await?;
+/// Resolves the named record under `common` and reads its backlink. Fails on either read error.
+pub(crate) async fn linked_pointers(
+    named: &Path,
+    common: &Path,
+) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let record = resolve_real_path(named).await?;
     let records = resolve_real_path(common)
         .await?
         .join(LINKED_RECORDS_FOLDER_NAME);
     if record.parent() != Some(records.as_path()) {
         return Ok(None);
     }
-    let Some(contents) = read_pointer(&record.join(RECORD_GITDIR_FILE_NAME)).await? else {
-        return Ok(None);
-    };
-    let Some(back) = parse_gitdir(&record, &contents)? else {
-        return Ok(None);
-    };
-    if resolve_real_path(&back).await? != resolve_real_path(git_file).await? {
-        return Ok(None);
-    }
-    Ok(Some(record))
+    Ok(read_record_git_file(&record)
+        .await?
+        .map(|back| (record, back)))
 }
 
-// A symlink to somebody else's pointer cannot authorize a write to their record.
-async fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// Reads a regular Git pointer. Fails on a link, special file, oversize or unreadable entry.
+pub(crate) async fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
 
-    use sidekicks_platforms::{RegularFileOpen, open_regular_file};
+    use sidekicks_platforms::{RegularFileOpen, entry_identity, open_regular_file};
     use sidekicks_std::file::bounded_read::read_within_ceiling;
 
     read_within_ceiling(path, |path| {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(None);
         };
-        let RegularFileOpen::Opened(file) = open_regular_file(parent, Path::new(name))? else {
+        // Some systems refuse to open a folder as a file even for reading.
+        if name == GIT_ENTRY_NAME && entry_identity(path).is_ok_and(|entry| entry.is_folder) {
             return Ok(None);
+        }
+        let file = match open_regular_file(parent, Path::new(name)) {
+            Ok(RegularFileOpen::Opened(file)) => file,
+            Ok(RegularFileOpen::Gone) => return Ok(None),
+            Ok(RegularFileOpen::Link | RegularFileOpen::SpecialFile) => {
+                return Err(io::Error::other("a Git pointer is not a regular file"));
+            }
+            Err(error) if is_missing_entry(&error) => return Ok(None),
+            Err(error) => return Err(error),
         };
         // Allow four UTF-8 bytes per character, the gitdir prefix and a trailing CRLF.
         let limit = FILE_PATH_MAX_LEN * 4 + GIT_FILE_PREFIX.len() + 2;
         let mut contents = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut contents)?;
-        Ok((contents.len() <= limit).then_some(contents))
+        if contents.len() > limit {
+            return Err(io::Error::other("a Git pointer is too long"));
+        }
+        Ok(Some(contents))
     })
     .await
 }
@@ -798,10 +805,8 @@ async fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// `None` for a record with no `gitdir` or an empty one. Fails with the read's error, or with
 /// `InvalidData` for a relative `gitdir` or a record folder that is not UTF-8.
 pub(crate) async fn read_record_git_file(record_folder: &Path) -> io::Result<Option<PathBuf>> {
-    let contents = match tokio::fs::read(record_folder.join(RECORD_GITDIR_FILE_NAME)).await {
-        Ok(contents) => contents,
-        Err(failure) if is_missing_entry(&failure) => return Ok(None),
-        Err(failure) => return Err(failure),
+    let Some(contents) = read_pointer(&record_folder.join(RECORD_GITDIR_FILE_NAME)).await? else {
+        return Ok(None);
     };
     parse_gitdir(record_folder, &contents)
 }

@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::place::Place;
-use sidekicks_platforms::CAN_RENAME_REPLACE_EMPTY_FOLDER;
-use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::folder::canonical_path::canonical_folder_path;
@@ -23,7 +21,7 @@ use crate::git::process::GitRunner;
 use crate::git::worktree::claims::{KeptCopyClaims, KeptCopyClaimsReadError};
 use crate::git::worktree::folder_names::read_folder_names;
 use crate::git::worktree::kept_copy::KEPT_REF_STORE_ENTRY;
-use crate::git::worktree::kept_copy::folder_move::rename_folder;
+use crate::git::worktree::kept_copy::folder_move::{rename_folder, take_folder_name};
 use crate::git::worktree::kept_copy::saved_state::{RepositoryStoreSettings, SavedStateError};
 use crate::git::worktree::leftover_name::{LeftoverKind, is_leftover_name, leftover_name};
 use crate::git::worktree::path_holds::PathHolds;
@@ -65,10 +63,6 @@ pub(crate) enum StaleRecordError {
     /// The repository's refs payload could not be read to remove the tree's refs there.
     #[error("the repository's refs payload could not be read")]
     RefStore(#[source] SavedStateError),
-    /// The record set aside could not take its name back, and the empty folder that held the name
-    /// could not be removed either.
-    #[error(transparent)]
-    TakeName(#[from] CleanupFailures<io::Error>),
 }
 
 /// Turns a file operation's failure at `path` into the error that names the path.
@@ -251,7 +245,10 @@ async fn put_record_back(
     aside_folder: &Path,
     record_folder: &Path,
 ) -> Result<(), StaleRecordError> {
-    if take_record_name(aside_folder, record_folder).await? {
+    if take_folder_name(aside_folder, record_folder)
+        .await
+        .map_err(at(aside_folder))?
+    {
         return Ok(());
     }
     let aside_git_file = read_named_git_file(aside_folder).await?;
@@ -269,48 +266,6 @@ async fn put_record_back(
          aside, so that copy is left where it is"
     );
     Ok(())
-}
-
-// Moves the record set aside to `record_folder` while that name is free, answering whether it did.
-// Where a rename replaces an empty folder, the name is taken by making that folder first, so a
-// put-back's making of it fails and takes the next number, and the rename then replaces the empty
-// folder; where the system refuses to rename a folder onto one that exists, the rename alone takes
-// it.
-async fn take_record_name(
-    aside_folder: &Path,
-    record_folder: &Path,
-) -> Result<bool, StaleRecordError> {
-    if !CAN_RENAME_REPLACE_EMPTY_FOLDER {
-        return match rename_folder(aside_folder, record_folder).await {
-            Ok(()) => Ok(true),
-            Err(failure) => {
-                if tokio::fs::try_exists(record_folder)
-                    .await
-                    .map_err(at(record_folder))?
-                {
-                    Ok(false)
-                } else {
-                    Err(at(aside_folder)(failure))
-                }
-            }
-        };
-    }
-    match tokio::fs::create_dir(record_folder).await {
-        Ok(()) => {}
-        Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(failure) => return Err(at(record_folder)(failure)),
-    }
-    if let Err(failure) = rename_folder(aside_folder, record_folder).await {
-        let cleanup_failures = tokio::fs::remove_dir(record_folder)
-            .await
-            .err()
-            .into_iter()
-            .collect();
-        return Err(
-            CleanupFailures::new(failure, cleanup_failures, "putting git's record back").into(),
-        );
-    }
-    Ok(true)
 }
 
 /// The `.git` a record's `gitdir` names, as [`read_record_git_file`] reads it, with its failure

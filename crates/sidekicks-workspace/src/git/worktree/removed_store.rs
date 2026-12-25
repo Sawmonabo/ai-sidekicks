@@ -61,8 +61,8 @@ use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::kept_copy::folder_move::FolderMoveTools;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
 use crate::git::worktree::kept_copy::{
-    KeptCopyRowWrites, KeptCopyTools, KeptWorktreeState, RowWriteError, delete_kept_copy,
-    measure_kept_copy,
+    KeptCopyRowWrites, KeptCopyTools, KeptDeletion, KeptWorktreeState, RowWriteError,
+    delete_kept_copy, measure_kept_copy,
 };
 use crate::git::worktree::path_holds::PathHolds;
 use crate::git::worktree::put_back::undo::undo_put_back;
@@ -77,7 +77,7 @@ use crate::trust_envelope::components_equal;
 use crate::wsl::distribution_place;
 
 mod folders;
-pub(crate) use folders::{is_kept_folder, kept_folder_for};
+pub(crate) use folders::{is_kept_folder, kept_folder_for, kept_folder_for_tree};
 pub(crate) mod restore;
 pub(crate) mod rows;
 #[cfg(test)]
@@ -265,6 +265,7 @@ impl RemovedWorktreeStore {
     pub(crate) async fn discard_unfinished(
         &self,
         unfinished: &UnfinishedKeptWorktree,
+        folder: Option<sidekicks_platforms::EntryIdentity>,
     ) -> Result<(), RemovedWorktreeStoreError> {
         let removed_worktree_id = unfinished.removed_worktree_id;
         let mount = self
@@ -287,6 +288,7 @@ impl RemovedWorktreeStore {
             Path::new(unfinished.kept_folder.as_str()),
             unfinished.place.as_ref(),
             pins,
+            KeptDeletion::Pending(folder),
         )
         .await?;
         self.forget_pending(&removed_worktree_id).await
@@ -688,6 +690,7 @@ impl RemovedWorktreeStore {
             Path::new(kept.kept_path.as_str()),
             kept.place.as_ref(),
             pins,
+            KeptDeletion::Listed,
         )
         .await?;
         self.write(vec![delete_row_statement(&kept.removed_worktree_id)])
@@ -705,12 +708,13 @@ impl RemovedWorktreeStore {
         kept_folder: &Path,
         place: Option<&Place>,
         pins: Option<PathBuf>,
+        deletion: KeptDeletion,
     ) -> Result<(), RemovedWorktreeStoreError> {
         if let Some(distribution) = distribution_place(place) {
             return copies::request(
                 &self.deps.git,
                 distribution,
-                Task::Delete(kept_folder.into(), pins, *removed_worktree_id),
+                Task::Delete(kept_folder.into(), pins, *removed_worktree_id, deletion),
             )
             .await
             .map_err(RemovedWorktreeStoreError::failed);
@@ -726,6 +730,7 @@ impl RemovedWorktreeStore {
             kept_folder,
             pins.as_deref(),
             removed_worktree_id,
+            deletion,
         )
         .await
         .map_err(RemovedWorktreeStoreError::failed)

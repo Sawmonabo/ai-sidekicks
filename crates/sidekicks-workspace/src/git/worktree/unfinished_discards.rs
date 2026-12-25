@@ -29,7 +29,8 @@ static SELECT_UNFINISHED_SQL: LazyLock<String> = LazyLock::new(|| {
   FROM removed_worktrees AS kept
   JOIN repo_mounts ON repo_mounts.id = kept.mount_id
   LEFT JOIN worktrees AS tree
-    ON tree.repo_mount_id = kept.mount_id
+    ON tree.id = kept.original_worktree_id
+   AND tree.repo_mount_id = kept.mount_id
    AND tree.fs_root = kept.original_path
    AND {}
  WHERE kept.removed_at IS NULL
@@ -54,7 +55,7 @@ pub(crate) struct UnfinishedKeptWorktree {
     /// Git's record of the tree as git named it, written with what the copy records just before
     /// the tree moves; `None` until then.
     pub(crate) record_folder: Option<FilesystemPath>,
-    /// The tree's row as the discard read it, or `None` when no live row is at its folder.
+    /// The original tree's row while it still lives at this path. A new claimant is unrelated.
     pub(crate) worktree: Option<WorktreeRow>,
 }
 

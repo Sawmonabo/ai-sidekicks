@@ -16,7 +16,20 @@ pub(crate) fn kept_folder_for(
     place: Option<&Place>,
     removed_worktree_id: &RemovedWorktreeId,
 ) -> PathBuf {
-    let fs_root = Path::new(worktree.fs_root.as_str());
+    kept_folder_for_tree(
+        Path::new(worktree.fs_root.as_str()),
+        place,
+        removed_worktree_id,
+    )
+}
+
+/// The unique kept folder for this tree path and discard, on the machine holding the tree.
+/// The caller must first establish that the path names a worktree under a project.
+pub(crate) fn kept_folder_for_tree(
+    fs_root: &Path,
+    place: Option<&Place>,
+    removed_worktree_id: &RemovedWorktreeId,
+) -> PathBuf {
     let project_folder = fs_root
         .parent()
         .expect("a tree's folder sits inside its project's folder");

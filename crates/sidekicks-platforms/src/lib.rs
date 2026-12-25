@@ -22,8 +22,9 @@
               the user-namespace check's and the scratch volume's `unshare` and map writes, the \
               scratch volume's `mount`, the boot id's `sysctl`, the \
               Windows host-name, free-room, volume-root (`GetVolumePathNameW`, `GetDriveTypeW`) \
-              and file-information calls, the Windows replacing rename's `MoveFileExW`, the \
-              opening of an address (macOS's \
+              and file-information calls, non-replacing renames on Linux (`renameat2`) and \
+              macOS (`renamex_np`), both rename policies on Windows (`MoveFileExW`), the opening \
+              of an address (macOS's \
               `LSOpenCFURLRef`, Windows' `CoInitializeEx`, `ShellExecuteExW` and \
               `CoUninitialize`), the read of whether a browser reaches its person (macOS's \
               `SessionGetInfo`, Windows' `GetProcessWindowStation` and \
@@ -417,7 +418,7 @@ pub use posix::file_system::{
 pub use posix::file_system::{
     CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
     make_folder_link, open_regular_file, remove_link, remove_regular_file, remove_tree,
-    rename_replacing, replace_regular_file,
+    rename_replacing, rename_without_replacing, replace_regular_file,
 };
 #[cfg(unix)]
 pub use posix::login_shell::{isolated_service_environment, login_shell, name_as_login_shell};
@@ -699,7 +700,7 @@ pub use windows::file_system::{
 pub use windows::file_system::{
     CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
     make_folder_link, open_regular_file, remove_link, remove_regular_file, remove_tree,
-    rename_replacing, replace_regular_file,
+    rename_replacing, rename_without_replacing, replace_regular_file,
 };
 #[cfg(target_os = "windows")]
 pub use windows::input_wait::{may_wait_for_input, read_input_wait};

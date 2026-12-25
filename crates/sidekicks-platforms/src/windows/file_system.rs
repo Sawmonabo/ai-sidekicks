@@ -13,8 +13,8 @@ use std::path::Path;
 use walkdir::WalkDir;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, MOVE_FILE_FLAGS,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
@@ -167,7 +167,7 @@ pub fn file_mode(path: &Path) -> io::Result<u32> {
 /// empty or not. Fails with `InvalidInput` when a path holds a NUL, or with the system's error, a
 /// move across volumes among them; a read-only file whose move still fails is left writable.
 pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
-    match move_replacing(from, to) {
+    match move_entry(from, to, MOVEFILE_REPLACE_EXISTING) {
         // The system refuses to replace a read-only file; its attribute is cleared and the move
         // made once more.
         Err(refusal)
@@ -180,10 +180,16 @@ pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
             )]
             permissions.set_readonly(false);
             fs::set_permissions(to, permissions)?;
-            move_replacing(from, to)
+            move_entry(from, to, MOVEFILE_REPLACE_EXISTING)
         }
         moved => moved,
     }
+}
+
+/// Renames an entry only if the destination is free, leaving its attributes untouched on
+/// refusal. Fails with the system error for an occupied name or a failed rename.
+pub fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    move_entry(from, to, 0)
 }
 
 // Whether a file, never a link, stands at `path` with its read-only attribute set.
@@ -192,8 +198,8 @@ fn is_read_only_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
 }
 
-// Moves `from` over `to` with `MoveFileExW`, a file at `to` replaced, written through to disk.
-fn move_replacing(from: &Path, to: &Path) -> io::Result<()> {
+// Both rename policies use the same path encoding and write through to disk.
+fn move_entry(from: &Path, to: &Path, flags: MOVE_FILE_FLAGS) -> io::Result<()> {
     let mut from_units = verbatim_path(from)?;
     from_units.push(0);
     let mut to_units = verbatim_path(to)?;
@@ -204,7 +210,7 @@ fn move_replacing(from: &Path, to: &Path) -> io::Result<()> {
         MoveFileExW(
             from_units.as_ptr(),
             to_units.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            flags | MOVEFILE_WRITE_THROUGH,
         )
     };
     if moved == 0 {
