@@ -22,7 +22,7 @@ use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::rules::{
     GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
-    RuleSources,
+    RuleRevoke, RuleSources,
 };
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::port_registration::PortRegistration;
@@ -144,7 +144,7 @@ impl ProviderRules for CodexDriver {
         &self,
         sources: RuleSources,
         id: ProviderStandingRuleId,
-    ) -> BoxFuture<'_, Result<ProviderStandingRuleRevokeOutcome, DriverError>> {
+    ) -> BoxFuture<'_, Result<RuleRevoke, DriverError>> {
         Box::pin(async move {
             let (files, ignored) = self.read_rule_folders(&sources).await?;
             let result = if let Some(guest) = &sources.guest {
@@ -158,13 +158,7 @@ impl ProviderRules for CodexDriver {
             } else {
                 files.revoke(&id).await?
             };
-            if result == ProviderStandingRuleRevokeOutcome::AlreadyAbsent && !ignored.is_empty() {
-                return Err(RuleRefusal::Refused(
-                    "Codex could not read every settings file to confirm this revoke.".into(),
-                )
-                .into());
-            }
-            Ok(result)
+            Ok(RuleRevoke::from_read(result, &ignored))
         })
     }
 

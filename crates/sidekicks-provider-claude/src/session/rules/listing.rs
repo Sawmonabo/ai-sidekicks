@@ -19,7 +19,7 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::{
     GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
-    RuleSources,
+    RuleRevoke, RuleSources,
 };
 use sidekicks_provider::port::repository_reader::RepositoryReader;
 use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
@@ -110,18 +110,14 @@ impl ProviderRules for ClaudeDriver {
         &self,
         sources: RuleSources,
         id: ProviderStandingRuleId,
-    ) -> BoxFuture<'_, Result<ProviderStandingRuleRevokeOutcome, DriverError>> {
+    ) -> BoxFuture<'_, Result<RuleRevoke, DriverError>> {
         Box::pin(async move {
             let listing = self.list_rules(&sources, Some(&id), false).await?;
             if !listing.revoked {
-                if !listing.ignored.is_empty() {
-                    return Err(RuleRefusal::Refused(
-                        "Claude Code could not read every settings file to confirm this revoke."
-                            .into(),
-                    )
-                    .into());
-                }
-                return Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent);
+                return Ok(RuleRevoke::from_read(
+                    ProviderStandingRuleRevokeOutcome::AlreadyAbsent,
+                    &listing.ignored,
+                ));
             }
             let after = self.list_rules(&sources, None, false).await?;
             if after.rules.iter().any(|rule| rule.rule_id == id) {
@@ -129,7 +125,9 @@ impl ProviderRules for ClaudeDriver {
                     RuleRefusal::Refused("Claude Code still lists this rule.".into()).into(),
                 );
             }
-            Ok(ProviderStandingRuleRevokeOutcome::Revoked)
+            Ok(RuleRevoke::Confirmed(
+                ProviderStandingRuleRevokeOutcome::Revoked,
+            ))
         })
     }
 
@@ -170,9 +168,7 @@ impl ClaudeDriver {
             let project = sources.projects.get(index);
             let (report, ignored) = self.read_rules(sources, account, project, paths).await?;
             for row in ignored {
-                if !listing.ignored.iter().any(|existing| {
-                    existing.file == row.file && existing.account_id == row.account_id
-                }) {
+                if !listing.ignored.contains(&row) {
                     listing.ignored.push(row);
                 }
             }

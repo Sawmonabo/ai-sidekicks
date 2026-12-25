@@ -9,9 +9,9 @@ use futures::FutureExt as _;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::rules::{
-    ProviderProtectedPath, ProviderProtectedPathListResponse, ProviderStandingRuleListResponse,
-    ProviderStandingRuleRevokeOutcome, ProviderStandingRuleRevokeRequest,
-    ProviderStandingRuleRevokeResponse,
+    ProviderIgnoredSettings, ProviderProtectedPath, ProviderProtectedPathListResponse,
+    ProviderStandingRuleListResponse, ProviderStandingRuleRevokeOutcome,
+    ProviderStandingRuleRevokeRequest, ProviderStandingRuleRevokeResponse,
 };
 use sidekicks_contracts::provider::settings::{
     ProviderInstallation, ProviderProtectedPathList, ProviderRequest, ProviderStandingRuleList,
@@ -24,7 +24,9 @@ use sidekicks_ipc::registry::{
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::rules::{RuleProject, RuleRefusal, RuleSources};
+use sidekicks_provider::driver::contract::rules::{
+    RuleProject, RuleRefusal, RuleRevoke, RuleSources,
+};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::posture::{CURATED_CREDENTIAL_POLICY_REF, ExecutionPostureService};
 use sidekicks_provider::wsl::{GuestTarget, prepare_home};
@@ -78,8 +80,20 @@ pub(crate) fn register(
 
 struct RuleInventory {
     sources: Vec<RuleSources>,
+    unavailable: Vec<ProviderIgnoredSettings>,
     // The rule id alone cannot identify a place whose files were unavailable.
     skipped: bool,
+}
+
+fn unavailable(place: Option<Place>) -> ProviderIgnoredSettings {
+    ProviderIgnoredSettings {
+        place,
+        file: None,
+        open_path: None,
+        account_id: None,
+        message: FreeFormText::new("Settings could not be read here.".to_owned())
+            .expect("the notice fits a provider failure"),
+    }
 }
 
 impl RuleMethods {
@@ -90,9 +104,19 @@ impl RuleMethods {
             .installations
             .readings(provider, &settings.settings.provider_command_paths)
             .await?;
-        let mut skipped = readings.missing_distribution;
+        let mut skipped = !readings.missing_distributions.is_empty();
+        let mut notices = readings
+            .missing_distributions
+            .into_iter()
+            .filter(|row| matches!(row.installation, ProviderInstallation::Installed { .. }))
+            .map(|row| unavailable(row.place))
+            .collect::<Vec<_>>();
         let accounts = self.accounts.list(Some(provider.clone())).await?;
         let projects = self.projects.read_attached_roots().await?;
+        let has_native_files = !accounts.is_empty()
+            || projects
+                .iter()
+                .any(|root| !matches!(root.place, Some(Place::Wsl(_))));
         let mut sources = Vec::new();
         for reading in readings.places {
             match reading.installation {
@@ -101,10 +125,15 @@ impl RuleMethods {
                     ProviderInstallation::NoBuildForSystem {}
                     | ProviderInstallation::DistributionNeedsWsl2 {},
                 ) => continue,
-                Some(
-                    ProviderInstallation::Indeterminate {} | ProviderInstallation::NotInstalled {},
-                )
-                | None => {
+                Some(ProviderInstallation::Indeterminate {}) => {
+                    notices.push(unavailable(reading.place));
+                    skipped = true;
+                    continue;
+                }
+                Some(ProviderInstallation::NotInstalled {}) | None => {
+                    if has_native_files && !matches!(reading.place, Some(Place::Wsl(_))) {
+                        notices.push(unavailable(reading.place));
+                    }
                     skipped = true;
                     continue;
                 }
@@ -114,6 +143,7 @@ impl RuleMethods {
                 let mut guest = match prepare_home(&self.spawner, target, descriptor, None).await {
                     Ok(guest) => guest,
                     Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+                        notices.push(unavailable(reading.place));
                         skipped = true;
                         continue;
                     }
@@ -151,19 +181,30 @@ impl RuleMethods {
                 spawner: self.spawner.clone(),
             });
         }
-        let reached = sources
+        let mut reported = sources
             .iter()
-            .filter_map(|source| source.guest.as_ref().map(|guest| &guest.place))
+            .map(|source| source.place.clone())
+            .chain(notices.iter().map(|notice| notice.place.clone()))
             .collect::<HashSet<_>>();
-        skipped |= accounts
+        let guests = accounts
             .iter()
             .flat_map(|account| &account.distribution_homes)
             .chain(projects.iter().filter_map(|root| match &root.place {
                 Some(Place::Wsl(place)) => Some(place),
                 Some(Place::Windows(_)) | None => None,
-            }))
-            .any(|place| !reached.contains(place));
-        Ok(RuleInventory { sources, skipped })
+            }));
+        for guest in guests {
+            let place = Some(Place::Wsl(guest.clone()));
+            if reported.insert(place.clone()) {
+                notices.push(unavailable(place));
+                skipped = true;
+            }
+        }
+        Ok(RuleInventory {
+            sources,
+            unavailable: notices,
+            skipped,
+        })
     }
 
     async fn list(
@@ -172,8 +213,9 @@ impl RuleMethods {
     ) -> Result<ProviderStandingRuleListResponse, HandlerError> {
         let driver = self.providers.lookup(&provider)?;
         let mut rules = Vec::new();
-        let mut ignored = Vec::new();
-        for source in self.inventory(&provider).await?.sources {
+        let inventory = self.inventory(&provider).await?;
+        let mut ignored = inventory.unavailable;
+        for source in inventory.sources {
             let reading = driver.list_standing_rules(source).await?;
             rules.extend(reading.rows);
             ignored.extend(reading.ignored);
@@ -193,13 +235,18 @@ impl RuleMethods {
         let driver = self.providers.lookup(&request.provider)?;
         let mut outcome = ProviderStandingRuleRevokeOutcome::AlreadyAbsent;
         let inventory = self.inventory(&request.provider).await?;
-        let incomplete = inventory.skipped || inventory.sources.is_empty();
+        let mut incomplete = inventory.skipped || inventory.sources.is_empty();
         for source in inventory.sources {
-            outcome = driver
+            match driver
                 .revoke_standing_rule(source, request.rule_id.clone())
-                .await?;
-            if outcome == ProviderStandingRuleRevokeOutcome::Revoked {
-                break;
+                .await?
+            {
+                RuleRevoke::Incomplete => incomplete = true,
+                RuleRevoke::Confirmed(ProviderStandingRuleRevokeOutcome::AlreadyAbsent) => {}
+                RuleRevoke::Confirmed(ProviderStandingRuleRevokeOutcome::Revoked) => {
+                    outcome = ProviderStandingRuleRevokeOutcome::Revoked;
+                    break;
+                }
             }
         }
         if outcome == ProviderStandingRuleRevokeOutcome::AlreadyAbsent && incomplete {
@@ -221,8 +268,9 @@ impl RuleMethods {
         let driver = self.providers.lookup(&provider)?;
         let mut entries = Vec::new();
         let mut denies = Vec::new();
-        let mut ignored = Vec::new();
-        for source in self.inventory(&provider).await?.sources {
+        let inventory = self.inventory(&provider).await?;
+        let mut ignored = inventory.unavailable;
+        for source in inventory.sources {
             let native;
             let built_in = if let Some(guest) = &source.guest {
                 &guest.deny_paths

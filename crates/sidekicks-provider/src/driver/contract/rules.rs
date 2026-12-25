@@ -77,13 +77,35 @@ pub trait ProviderRules {
         &self,
         sources: RuleSources,
         id: ProviderStandingRuleId,
-    ) -> BoxFuture<'_, Result<ProviderStandingRuleRevokeOutcome, DriverError>>;
+    ) -> BoxFuture<'_, Result<RuleRevoke, DriverError>>;
 
     /// Reads the provider's own denies, failing when the provider cannot be reached.
     fn list_protected_paths(
         &self,
         sources: RuleSources,
     ) -> BoxFuture<'_, Result<RuleReading<ProviderProtectedPath>, DriverError>>;
+}
+
+/// The result of checking one place for a rule. Edit failures remain driver errors.
+pub enum RuleRevoke {
+    /// The provider removed the rule or confirmed its absence.
+    Confirmed(ProviderStandingRuleRevokeOutcome),
+    /// No match was found among the readable files, but at least one file was skipped.
+    Incomplete,
+}
+
+impl RuleRevoke {
+    /// A missed id proves absence only when the provider could inspect every source.
+    pub fn from_read(
+        outcome: ProviderStandingRuleRevokeOutcome,
+        ignored: &[ProviderIgnoredSettings],
+    ) -> Self {
+        if outcome == ProviderStandingRuleRevokeOutcome::AlreadyAbsent && !ignored.is_empty() {
+            Self::Incomplete
+        } else {
+            Self::Confirmed(outcome)
+        }
+    }
 }
 
 /// A driver's file operation, dispatched to the same driver in the distribution.
@@ -252,8 +274,12 @@ impl ProviderRules for super::MockProviderDriver {
         &self,
         _sources: RuleSources,
         _id: ProviderStandingRuleId,
-    ) -> BoxFuture<'_, Result<ProviderStandingRuleRevokeOutcome, DriverError>> {
-        Box::pin(async { Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent) })
+    ) -> BoxFuture<'_, Result<RuleRevoke, DriverError>> {
+        Box::pin(async {
+            Ok(RuleRevoke::Confirmed(
+                ProviderStandingRuleRevokeOutcome::AlreadyAbsent,
+            ))
+        })
     }
 
     fn list_protected_paths(

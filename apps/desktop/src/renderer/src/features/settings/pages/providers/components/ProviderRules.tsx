@@ -39,20 +39,17 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
   const { reply: paths, retry: retryPaths } = useDaemonRead(
     rules === undefined ? undefined : readPaths,
   );
-  const [confirming, setConfirming] = useState<ProviderStandingRuleId>();
-  const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState<ExtendedRefusal>();
+  const [change, setChange] = useState<Revoke>();
+  const saving = change?.phase === "saving";
 
   async function revoke(ruleId: ProviderStandingRuleId): Promise<void> {
-    setSaving(true);
-    setFailure(undefined);
+    setChange({ ruleId, phase: "saving" });
     const reply = await callDaemon(bridge, "provider.standingRule.revoke", { provider, ruleId });
-    setSaving(false);
     if (reply.status === "refused") {
-      setFailure(reply.refusal);
+      setChange({ ruleId, phase: "failed", refusal: reply.refusal });
       return;
     }
-    setConfirming(undefined);
+    setChange(undefined);
     retry();
   }
 
@@ -73,22 +70,32 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
               </span>
               {rule.scope !== undefined &&
                 rule.sourcePath !== undefined &&
-                (confirming === rule.ruleId ? (
+                (change?.ruleId === rule.ruleId ? (
                   <>
-                    Revoke this rule?
+                    {change.phase === "failed" ? (
+                      <Failure
+                        refusal={change.refusal}
+                        action="revoke this rule"
+                        retry={() => void revoke(rule.ruleId)}
+                      />
+                    ) : (
+                      <>
+                        Revoke this rule?
+                        <button
+                          type="button"
+                          className="meridian-clickable-word"
+                          disabled={saving}
+                          onClick={() => void revoke(rule.ruleId)}
+                        >
+                          Revoke
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="meridian-clickable-word"
                       disabled={saving}
-                      onClick={() => void revoke(rule.ruleId)}
-                    >
-                      Revoke
-                    </button>
-                    <button
-                      type="button"
-                      className="meridian-clickable-word"
-                      disabled={saving}
-                      onClick={() => setConfirming(undefined)}
+                      onClick={() => setChange(undefined)}
                     >
                       Cancel
                     </button>
@@ -98,7 +105,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
                     type="button"
                     className="meridian-clickable-word"
                     disabled={saving}
-                    onClick={() => setConfirming(rule.ruleId)}
+                    onClick={() => setChange({ ruleId: rule.ruleId, phase: "confirm" })}
                   >
                     Revoke
                   </button>
@@ -114,7 +121,6 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
           )}
         </>
       )}
-      {failure !== undefined && <Failure refusal={failure} action="revoke this rule" />}
       <Notices section={section} reply={rules} retry={retry} />
       <h4>Protected paths</h4>
       <p className="meridian-settings-page__aside">
@@ -140,10 +146,25 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
           ))}
         </>
       )}
-      {rules !== undefined && <Notices section={section} reply={paths} retry={retryPaths} />}
+      {rules !== undefined && (
+        <Notices
+          section={section}
+          reply={paths}
+          retry={retryPaths}
+          shown={rules.status === "served" ? rules.value.ignored : []}
+        />
+      )}
     </>
   );
 }
+
+type Revoke =
+  | { readonly ruleId: ProviderStandingRuleId; readonly phase: "confirm" | "saving" }
+  | {
+      readonly ruleId: ProviderStandingRuleId;
+      readonly phase: "failed";
+      readonly refusal: ExtendedRefusal;
+    };
 type Rules = ProviderStandingRuleListResponse;
 
 type Paths = ProviderProtectedPathListResponse;
@@ -173,10 +194,12 @@ function Notices({
   section,
   reply,
   retry,
+  shown = [],
 }: {
   readonly section: ProviderSection;
   readonly reply: DaemonReply<Rules | Paths> | undefined;
   readonly retry: () => void;
+  readonly shown?: Rules["ignored"];
 }): ReactNode {
   const bridge = usePlatformBridge();
   const clock = useClock();
@@ -188,12 +211,17 @@ function Notices({
   if (reply.status === "refused") {
     return <Failure refusal={reply.refusal} action="read settings" retry={retry} />;
   }
+  const visible = new Set(shown.map((row) => JSON.stringify(row)));
   return reply.value.ignored.map((row) => {
+    const key = JSON.stringify(row);
+    if (visible.has(key)) return null;
+    visible.add(key);
     const ref = row.openPath === undefined ? undefined : reply.fileRefs?.[row.openPath];
     return (
-      <div key={JSON.stringify(row)} className="meridian-settings-page__aside">
-        {section.name} ignored{" "}
-        {placedPath(row.file ?? `its ${section.settingsFileWord}`, row.place)}
+      <div key={key} className="meridian-settings-page__aside">
+        {row.file === undefined
+          ? placedPath(`${section.name} settings`, row.place)
+          : `${section.name} ignored ${placedPath(row.file, row.place)}`}
         {" · "}
         {providerSentences(row.message)}
         {ref !== undefined && <OpenSettingsFile onOpen={() => bridge.native.openInEditor(ref)} />}
@@ -208,7 +236,7 @@ function Failure({
   retry,
 }: {
   readonly refusal: ExtendedRefusal;
-  readonly action: string;
+  readonly action: "read settings" | "revoke this rule";
   readonly retry?: () => void;
 }): ReactNode {
   return (
@@ -216,7 +244,7 @@ function Failure({
       code={refusal.code}
       attempt={refusal}
       onTryAgain={retry}
-      isQuiet
+      isQuiet={action === "read settings"}
       detail={distributionRefusal(refusal) ?? refusedActWords(action, refusal)}
     />
   );

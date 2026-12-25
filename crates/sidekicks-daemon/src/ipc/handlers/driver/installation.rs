@@ -22,7 +22,7 @@ use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::installation::{
-    command_override, read_native_installation, read_place_readings,
+    StoredPlaceReading, command_override, read_native_installation, read_place_readings,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
@@ -42,12 +42,12 @@ mod watch_commands;
 
 type Key = (ProviderId, Option<Place>);
 
-/// The settings rows and whether any saved distribution was left out of this list.
+/// The settings rows and any saved distributions left out of this list.
 pub(super) struct InstallationReadings {
     /// The entries for the native host and the distributions currently known.
     pub(super) places: Vec<ProviderPlaceReading>,
-    /// A previously checked distribution has no current WSL 2 row.
-    pub(super) missing_distribution: bool,
+    /// Previously checked distributions with no current WSL 2 row.
+    pub(super) missing_distributions: Vec<StoredPlaceReading>,
 }
 
 /// The latest reading lives in the database. Only the running checks and jobs need a lock.
@@ -189,14 +189,17 @@ impl Installations {
                 });
             }
         }
-        let missing_distribution = rows.iter().any(|row| {
-            matches!(&row.place, Some(Place::Wsl(place)) if !distributions
-                .iter()
-                .any(|current| current.version == 2 && current.place == *place))
-        });
+        let missing_distributions = rows
+            .into_iter()
+            .filter(|row| {
+                matches!(&row.place, Some(Place::Wsl(place)) if !distributions
+                    .iter()
+                    .any(|current| current.version == 2 && current.place == *place))
+            })
+            .collect();
         Ok(InstallationReadings {
             places: readings,
-            missing_distribution,
+            missing_distributions,
         })
     }
 

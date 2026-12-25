@@ -18,7 +18,7 @@ use crate::wire::text::{FreeFormText, branded_text};
 /// A protected-path pattern or a standing rule's text.
 type RuleText = FreeFormText<PROVIDER_RULE_TEXT_MAX_LEN>;
 
-/// A settings file the provider skipped and its own reason, with credential text removed.
+/// Settings a provider skipped or the service could not read in a place.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderIgnoredSettings {
@@ -38,7 +38,7 @@ pub struct ProviderIgnoredSettings {
     )]
     #[schemars(with = "FilesystemPath")]
     pub open_path: Option<FilesystemPath>,
-    /// Where the file belongs on a machine with distributions.
+    /// The place whose settings could not be read, including an unavailable distribution.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -54,7 +54,7 @@ pub struct ProviderIgnoredSettings {
     )]
     #[schemars(with = "ProviderAccountId")]
     pub account_id: Option<ProviderAccountId>,
-    /// The reason the provider gave.
+    /// The provider’s reason with credential text removed, or a brief explanation when absent.
     pub message: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
 }
 
@@ -146,7 +146,7 @@ pub struct ProviderProtectedPathListResponse {
     pub entries: Vec<ProviderProtectedPath>,
     /// Which permission levels enforce the paths.
     pub enforcement: RuleText,
-    /// The files the provider ignored.
+    /// The settings files or places the list could not fully cover.
     pub ignored: Vec<ProviderIgnoredSettings>,
 }
 
@@ -238,7 +238,7 @@ pub struct ProviderStandingRuleListResponse {
     pub provider: ProviderId,
     /// Its rules.
     pub rules: Vec<ProviderStandingRule>,
-    /// The files the provider ignored.
+    /// The settings files or places the list could not fully cover.
     pub ignored: Vec<ProviderIgnoredSettings>,
     /// When the provider follows a revoke.
     pub effect: ProviderRuleEffect,

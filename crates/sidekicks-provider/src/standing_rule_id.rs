@@ -19,8 +19,8 @@ pub fn mint_standing_rule_id(
     text: &str,
 ) -> ProviderStandingRuleId {
     let (place_kind, place_name) = match place {
-        None => ("", ""),
-        Some(Place::Windows(_)) => ("windows", ""),
+        // The native host gains a label when the first WSL distribution appears.
+        None | Some(Place::Windows(_)) => ("", ""),
         Some(Place::Wsl(wsl)) => ("wsl", wsl.distro.as_str()),
     };
     let (scope_kind, scope_id) = match scope {

@@ -1,19 +1,23 @@
 //! One short process per home and project pair. Claude Code decides which settings apply.
 //! The process receives no sign-in, messages, hooks or tool servers and keeps no conversation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::rules::ProviderIgnoredSettings;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, distribution_of};
+use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::rules::{RuleProject, RuleSources};
 use sidekicks_provider::spawn_environment::SessionEnvironment;
 
-use super::CLAUDE_USER_SETTINGS_FILE;
 use super::listing::{Report, Rule};
 use super::protected_paths::sandbox_denies;
+use super::{
+    CLAUDE_SHARED_SETTINGS_FILE, CLAUDE_USER_SETTINGS_FILE, local_settings_path, settings_path,
+};
 use crate::DESCRIPTOR;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::session::person_files::ClaudePersonFiles;
@@ -165,7 +169,7 @@ impl ClaudeDriver {
                 .process
                 .send_control_request(ClaudeControlRequest::ListPermissionRules {})
                 .await?;
-            let reply: Reply = serde_json::from_str(
+            let mut reply: Reply = serde_json::from_str(
                 answer
                     .response
                     .as_deref()
@@ -183,7 +187,12 @@ impl ClaudeDriver {
                     .process
                     .send_control_request(ClaudeControlRequest::GetSettings {})
                     .await?;
-                sandbox_denies(&ClaudeSettingsReply::read(answer.response.as_deref()))
+                let settings = ClaudeSettingsReply::read(answer.response.as_deref());
+                let denies = sandbox_denies(&settings);
+                if let Some(errors) = settings.errors {
+                    reply.state.errors.extend(errors.0);
+                }
+                denies
             } else {
                 Vec::new()
             };
@@ -198,38 +207,29 @@ impl ClaudeDriver {
         };
         let mut ignored = Vec::new();
         for row in state.errors {
-            if let Some(message) = row.message.as_deref().and_then(read_provider_words) {
-                let file = row
-                    .file
-                    .map(|path| {
-                        sidekicks_contracts::free_form_string::FilesystemPath::new(
-                            files.name_as_person(&path),
-                        )
-                    })
-                    .transpose()
-                    .map_err(internal)?;
-                ignored.push(ProviderIgnoredSettings {
-                    account_id: file.is_none().then(|| account.cloned()).flatten(),
-                    open_path: file
-                        .as_ref()
-                        .map(|file| {
-                            guest.as_ref().map_or_else(
-                                || Ok(file.clone()),
-                                |home| {
-                                    let path = home.host_path(std::path::Path::new(file.as_str()));
-                                    sidekicks_contracts::free_form_string::FilesystemPath::new(
-                                        path.to_string_lossy().into_owned(),
-                                    )
-                                },
-                            )
-                        })
-                        .transpose()
-                        .map_err(internal)?,
-                    file,
-                    place: sources.place.clone(),
-                    message,
+            let message = row
+                .message
+                .as_deref()
+                .and_then(read_provider_words)
+                .unwrap_or_else(|| {
+                    read_provider_words("Claude Code could not read this setting.")
+                        .expect("the notice fits a provider failure")
                 });
-            }
+            let file = row
+                .file
+                .filter(|path| !path.trim().is_empty())
+                .map(|path| FilesystemPath::new(files.name_as_person(&path)))
+                .transpose()
+                .map_err(internal)?;
+            ignored.push(ProviderIgnoredSettings {
+                account_id: file.is_none().then(|| account.cloned()).flatten(),
+                open_path: self
+                    .open_settings_file(sources, file.as_ref(), &person, project, rules)
+                    .await,
+                file,
+                place: sources.place.clone(),
+                message,
+            });
         }
         Ok((
             Report {
@@ -242,5 +242,62 @@ impl ClaudeDriver {
             },
             ignored,
         ))
+    }
+
+    // A diagnostic may name an arbitrary path. Only grant editor access to a known file,
+    // using its provider spelling before any translation to a Windows share.
+    async fn open_settings_file(
+        &self,
+        sources: &RuleSources,
+        file: Option<&FilesystemPath>,
+        person: &Path,
+        project: Option<&RuleProject>,
+        rules: PathRules,
+    ) -> Option<FilesystemPath> {
+        let file = file?;
+        if !rules.names_complete_location(file.as_str()) {
+            return None;
+        }
+        let path = Path::new(file.as_str());
+        let matches = |candidate: &Path| {
+            if sources.guest.is_some() {
+                PathRules::NATIVE.posix_form(candidate) == file.as_str()
+            } else {
+                rules.comparable_components(candidate) == rules.comparable_components(path)
+            }
+        };
+        if !matches(person)
+            && !project.is_some_and(|project| {
+                matches(&local_settings_path(&project.project_folder))
+                    || matches(&settings_path(
+                        &project.project_folder,
+                        CLAUDE_SHARED_SETTINGS_FILE,
+                    ))
+            })
+        {
+            return None;
+        }
+        if let Some(guest) = &sources.guest {
+            let translated = guest.host_path(path);
+            let original = distribution_of(&translated)?;
+            if original.distro != guest.place.distro.as_str()
+                || original.linux_path != file.as_str()
+                || guest
+                    .is_managed_profile(&sources.spawner, path)
+                    .await
+                    .ok()?
+            {
+                return None;
+            }
+            FilesystemPath::new(translated.to_str()?.to_owned()).ok()
+        } else if distribution_of(path).is_some()
+            || is_managed_profile(&self.sources.data_folder, path)
+                .await
+                .ok()?
+        {
+            None
+        } else {
+            Some(file.clone())
+        }
     }
 }
