@@ -313,9 +313,15 @@ impl ProviderSessions {
         }
         let mut continued_messages = Vec::new();
         if let Some(continued_words) = continued_words {
-            let continued = self
+            let continued = match self
                 .continued_paused_runs(lead, &continued_runs, &answered_runs, &continued_words.kept)
-                .await?;
+                .await
+            {
+                Ok(runs) => runs,
+                Err(failed) => {
+                    return Err(self.release_marks_after(session_id, claims, failed).await);
+                }
+            };
             for (run_id, subagent_id) in continued {
                 let kept = continued_words.kept.get(&run_id);
                 if let Some(kept) = kept {
