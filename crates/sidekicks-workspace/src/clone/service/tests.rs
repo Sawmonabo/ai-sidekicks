@@ -189,7 +189,7 @@ impl Harness {
 
     // The writes committed so far.
     fn commits(&self) -> u64 {
-        *self.log.writer.follow_commits().borrow()
+        self.log.writer.follow_commits().borrow().writes
     }
 
     fn project_column(&self, project_id: ProjectId, column: &str) -> Option<String> {

@@ -16,8 +16,8 @@ use crate::database::checkpoint::{CheckpointMode, CheckpointResult};
 use crate::database::schema::schema_parts;
 use crate::database::statement::{StatementBindings, WriteStatement};
 use crate::database::writer::messages::{
-    BatchAnswer, BatchFailure, CheckpointReport, CommittedBatch, ThreadExit, ThreadRequest,
-    WriteJob, WriteJobOutcome,
+    BatchAnswer, BatchFailure, CheckpointReport, CommitPosition, CommittedBatch, ThreadExit,
+    ThreadRequest, WriteJob, WriteJobOutcome,
 };
 use crate::database::writer::test_file::{TestDatabase, session_event_row, test_session_id};
 use crate::database::writer::{
@@ -398,6 +398,10 @@ fn commit_each(
     sequences: std::ops::Range<u64>,
     commit_count: u64,
 ) {
+    let position = CommitPosition {
+        batches: commit_count,
+        writes: sequences.end,
+    };
     let outcomes = sequences
         .map(|sequence| WriteJobOutcome::Committed {
             statement_results: Vec::new(),
@@ -407,7 +411,7 @@ fn commit_each(
     reply
         .send(Ok(CommittedBatch {
             outcomes,
-            commit_count,
+            position,
             after_commit_failures: Vec::new(),
         }))
         .expect("the writer waits on the batch");

@@ -125,13 +125,23 @@ pub(crate) struct FailedBatch {
     pub(crate) earlier_write_failures: Vec<WriteJobFailure>,
 }
 
+/// The writer's position immediately after a transaction commits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitPosition {
+    /// Transactions that committed at least one write.
+    pub batches: u64,
+    /// Committed write requests across those transactions. This includes a successful
+    /// request affecting zero rows. Refused and rolled-back requests do not count.
+    pub writes: u64,
+}
+
 /// A batch that committed, as the thread answers it.
 #[derive(Debug)]
 pub(crate) struct CommittedBatch {
     /// Every write's outcome, in the batch's order.
     pub(crate) outcomes: Vec<WriteJobOutcome>,
-    /// The thread's count of the batches that committed a write, this one among them when it did.
-    pub(crate) commit_count: u64,
+    /// The position including this batch's successful writes.
+    pub(crate) position: CommitPosition,
     /// The name of each read run after the batch's commit that failed and why it did, in the
     /// reads' order.
     pub(crate) after_commit_failures: Vec<(&'static str, rusqlite::Error)>,

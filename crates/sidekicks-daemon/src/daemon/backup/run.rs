@@ -232,8 +232,7 @@ pub(crate) enum BackupLastRunError {
     Pool(#[from] DatabaseReadError),
 }
 
-// One written backup, and the writer thread's commit count at the step that finished its copy,
-// every commit up to which it holds.
+// One written backup, and the writer thread's count of writes at the last step of the copy.
 struct WrittenBackup {
     backup_id: BackupId,
     total_bytes: u64,
@@ -252,7 +251,7 @@ pub(crate) struct Backups {
     deps: BackupDeps,
     // The strongest trigger of the run queued, or running and not yet copying, if any.
     pending: Mutex<Option<BackupTrigger>>,
-    // The writer's commit count the last completed copy holds every commit up to.
+    // Committed writes covered by the last completed copy and its recording.
     committed_at_last_copy: Mutex<Option<u64>>,
     listeners: Mutex<LatestValueOutlets<EmptyPayload>>,
 }
@@ -358,7 +357,7 @@ impl Backups {
                 return true;
             }
             let is_unchanged = trigger == BackupTrigger::Daily
-                && *lock(&self.committed_at_last_copy) == Some(*commits.borrow());
+                && *lock(&self.committed_at_last_copy) == Some(commits.borrow().writes);
             if is_unchanged {
                 tracing::info!("the daily backup was skipped: nothing was written since the last");
             }
@@ -400,9 +399,9 @@ impl Backups {
         let Some((copied_through, total_bytes)) = copied else {
             return Ok(None);
         };
-        // The copy holds every commit up to its answer; the record's commit is the one more, so a
-        // later commit in between leaves the next daily run to copy it.
-        let recorded = *commits.borrow();
+        // Ignore only our own completion. Other requests committed in the same
+        // transaction as this event must still trigger the next daily copy.
+        let recorded = commits.borrow().writes;
         let holds = if recorded == copied_through + 1 {
             recorded
         } else {

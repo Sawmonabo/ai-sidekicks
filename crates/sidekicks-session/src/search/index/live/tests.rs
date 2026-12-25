@@ -8,6 +8,7 @@ use rstest::rstest;
 use rusqlite::Connection;
 use sidekicks_search::index::{SearchIndex, SearchQuery};
 use sidekicks_store::database::connection::writer_open::SEARCH_INDEX_FOLDER_NAME;
+use sidekicks_store::database::writer::messages::CommitPosition;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -93,13 +94,17 @@ async fn a_failed_apply_keeps_the_last_commit_served_and_is_tried_again_after_it
             .with(recoveries),
     );
     let connection = database.opener()().expect("the test opens its database");
-    let (commit, mut commits) = watch::channel(0_u64);
+    let position = |count| CommitPosition {
+        batches: count,
+        writes: count,
+    };
+    let (commit, mut commits) = watch::channel(position(0));
     let bounded = Duration::from_secs(5);
 
     let following = follow_commits(&shared, &open, &mut commits, &deletes, &index_commits);
     let driving = async {
         add_titled_session(&connection, "session-2");
-        commit.send_replace(1);
+        commit.send_replace(position(1));
         timeout(bounded, applied.changed())
             .await
             .expect("the commit applies")
@@ -109,7 +114,7 @@ async fn a_failed_apply_keeps_the_last_commit_served_and_is_tried_again_after_it
 
         let waiting_id = add_titled_session(&connection, "session-3");
         move_outbox(&connection, true);
-        commit.send_replace(2);
+        commit.send_replace(position(2));
         timeout(bounded, failed.notified())
             .await
             .expect("the apply fails");
@@ -119,12 +124,12 @@ async fn a_failed_apply_keeps_the_last_commit_served_and_is_tried_again_after_it
 
         // Three commits inside the first wait start no apply; the retry at 1 s fails again.
         for count in 3..=5 {
-            commit.send_replace(count);
+            commit.send_replace(position(count));
             tokio::task::yield_now().await;
         }
         tokio::time::sleep_until(failed_at + Duration::from_millis(1500)).await;
         move_outbox(&connection, false);
-        commit.send_replace(6);
+        commit.send_replace(position(6));
         assert!(
             timeout_at(failed_at + Duration::from_millis(2900), applied.changed())
                 .await

@@ -383,7 +383,7 @@ async fn a_run_s_cards_are_withdrawn_in_one_commit_and_an_answered_one_stays_ans
         )
         .expect("the test answers the second card");
     let commits = fixture.writer.follow_commits();
-    let commits_before = *commits.borrow();
+    let commits_before = commits.borrow().batches;
 
     let withdrawn = fixture
         .service
@@ -391,7 +391,7 @@ async fn a_run_s_cards_are_withdrawn_in_one_commit_and_an_answered_one_stays_ans
         .await
         .expect("the open cards read");
 
-    assert_eq!(*commits.borrow() - commits_before, 1);
+    assert_eq!(commits.borrow().batches - commits_before, 1);
     assert_eq!(withdrawn.len(), 4);
     assert!(
         withdrawn.iter().all(Result::is_ok),

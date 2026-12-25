@@ -28,8 +28,8 @@ use crate::database::checkpoint::{CheckpointMode, CheckpointResult};
 use crate::database::statement::{StatementResult, WriteStatement};
 use crate::database::writer::backup::BackupCopy;
 use crate::database::writer::messages::{
-    BatchFailure, CheckpointReport, MeteredWrite, ThreadExit, ThreadRequest, WriteJob,
-    WriteJobFailure,
+    BatchFailure, CheckpointReport, CommitPosition, MeteredWrite, ThreadExit, ThreadRequest,
+    WriteJob, WriteJobFailure,
 };
 use crate::database::writer::queue::{ThreadLink, WriteQueue};
 use crate::database::writer::repack::RepackEnd;
@@ -227,7 +227,7 @@ pub struct PendingWrite {
 pub struct DatabaseWriter {
     messages: mpsc::UnboundedSender<QueueMessage>,
     shared: Arc<WriterShared>,
-    commits: watch::Receiver<u64>,
+    commits: watch::Receiver<CommitPosition>,
     closed: watch::Receiver<Option<CloseOutcome>>,
     next_hold: AtomicU64,
 }
@@ -407,7 +407,7 @@ impl DatabaseWriter {
             is_thread_released: AtomicBool::new(false),
             failure,
         });
-        let (commit_count, commits) = watch::channel(0);
+        let (position, commits) = watch::channel(CommitPosition::default());
         let (close_outcome, closed) = watch::channel(None);
         let link = ThreadLink {
             requests: thread.requests,
@@ -419,7 +419,7 @@ impl DatabaseWriter {
             link,
             Arc::clone(&shared),
             options,
-            commit_count,
+            position,
             close_outcome,
         );
         tokio::spawn(queue.run());
@@ -508,10 +508,9 @@ impl DatabaseWriter {
         Ok(self.enqueue(job, None)?.await?.sequences)
     }
 
-    /// The writer thread's count of the batches that committed a write, raised once after each; a
-    /// reader that sees it change can read what the batch wrote, and a copy names the count it
-    /// holds every batch up to. Drop the receiver to stop following.
-    pub fn follow_commits(&self) -> watch::Receiver<u64> {
+    /// Follow the writer's position, published once per batch with committed writes.
+    /// A change means readers can see those writes. Drop the receiver to stop following.
+    pub fn follow_commits(&self) -> watch::Receiver<CommitPosition> {
         self.commits.clone()
     }
 

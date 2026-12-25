@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{CommittedBatch, ThreadLink, WriteQueue};
+use super::{CommitPosition, CommittedBatch, ThreadLink, WriteQueue};
 use crate::database::writer::messages::{MeteredWrite, ThreadRequest, WriteJob, WriteJobOutcome};
 use crate::database::writer::{
     DatabaseWriterOptions, ThreadStop, WRITE_QUEUE_CAPACITY, WriteRequest, WriterShared,
@@ -31,7 +31,7 @@ async fn a_write_beyond_the_cap_waits_until_the_in_flight_write_settles() {
         },
         shared,
         DatabaseWriterOptions::default(),
-        watch::Sender::new(0),
+        watch::Sender::new(CommitPosition::default()),
         watch::Sender::new(None),
     );
 
@@ -64,7 +64,10 @@ async fn a_write_beyond_the_cap_waits_until_the_in_flight_write_settles() {
                 statement_results: Vec::new(),
                 sequences: Vec::new(),
             }],
-            commit_count: 1,
+            position: CommitPosition {
+                batches: 1,
+                writes: 1,
+            },
             after_commit_failures: Vec::new(),
         }))
         .expect("the queue waits for the thread");

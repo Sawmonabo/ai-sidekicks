@@ -2,7 +2,7 @@
 //! the write queue sends, one at a time: a batch as one transaction, each write in it under a
 //! savepoint of its own, so a refused or failed write rolls back alone while the batch commits
 //! whole or not at all; or a WAL checkpoint; or the repack; or the online copy, serving the
-//! requests that come while it lives. It counts the batches that committed a write, so a copy
+//! requests that come while it lives. It counts batches and committed writes, so a copy
 //! names exactly the writes it holds. It closes its connection and exits once the queue lets it
 //! go.
 
@@ -20,9 +20,9 @@ use crate::database::connection::writer_open::OPTIMIZE_SQL;
 use crate::database::statement::run_statement;
 use crate::database::writer::backup::{CopyOrder, LOCK_BOUND, ThreadServing, copy_database};
 use crate::database::writer::messages::{
-    BatchAnswer, BatchFailure, CheckpointAnswer, CheckpointReport, CommittedBatch, FailedBatch,
-    MeteredWrite, RequestedCheckpointAnswer, ThreadExit, ThreadRequest, WriteJob, WriteJobFailure,
-    WriteJobOutcome,
+    BatchAnswer, BatchFailure, CheckpointAnswer, CheckpointReport, CommitPosition, CommittedBatch,
+    FailedBatch, MeteredWrite, RequestedCheckpointAnswer, ThreadExit, ThreadRequest, WriteJob,
+    WriteJobFailure, WriteJobOutcome,
 };
 use crate::database::writer::repack::repack;
 use crate::database::writer::{CommitRead, ThreadStop, is_interrupt, sqlite_error_code};
@@ -43,10 +43,10 @@ const CHECKPOINT_OPERATION: &str = "running a WAL checkpoint";
 const OPTIMIZE_OPERATION: &str = "running PRAGMA optimize";
 const CLOSE_OPERATION: &str = "closing the writer's connection";
 
-/// The batches that committed a write: the thread's count of them, and the reads run after each.
+/// The writer's position and the reads run after each batch with committed writes.
 pub(super) struct ThreadCommits {
-    /// The thread's count of the batches that committed a write.
-    pub(super) count: u64,
+    /// All writes committed by this thread so far.
+    pub(super) position: CommitPosition,
     after_commits: Vec<CommitRead>,
 }
 
@@ -85,15 +85,27 @@ impl ThreadCommits {
     /// write.
     pub(super) fn new(after_commits: Vec<CommitRead>) -> Self {
         Self {
-            count: 0,
+            position: CommitPosition::default(),
             after_commits,
         }
     }
 
-    // Counts a batch that committed a write and runs every read after it, a failed one skipping
-    // none after it; answers each failed read's name and failure in order.
-    fn count_commit(&mut self, connection: &Connection) -> Vec<(&'static str, rusqlite::Error)> {
-        self.count += 1;
+    // Count successful writes only after the enclosing transaction commits. Run the reads
+    // once per such batch, collecting each failed read's name and failure in order.
+    fn count_commit(
+        &mut self,
+        connection: &Connection,
+        outcomes: &[WriteJobOutcome],
+    ) -> Vec<(&'static str, rusqlite::Error)> {
+        let writes = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, WriteJobOutcome::Committed { .. }))
+            .count();
+        if writes == 0 {
+            return Vec::new();
+        }
+        self.position.batches += 1;
+        self.position.writes += u64::try_from(writes).expect("a batch fits the writer's queue");
         self.after_commits
             .iter_mut()
             .filter_map(|commit_read| {
@@ -216,7 +228,7 @@ fn close(connection: Connection, skips_checkpoint: bool) -> ThreadExit {
 /// Runs one request and answers it; false once the queue is gone, so no request follows. A copy
 /// serves the requests that come while it lives, each through here. A maintenance request's
 /// statements are measured on its asking run's meter; a batch's and a copy's answers carry the
-/// count of `commits`, the thread's count of the batches that committed a write.
+/// position of `commits` at completion.
 pub(super) fn serve_request(
     connection: &Connection,
     encoder: &mut BodyEncoder,
@@ -336,17 +348,10 @@ fn run_batch(
     let mut outcomes = Vec::with_capacity(jobs.len());
     match run_transaction(connection, encoder, jobs, stop, &mut outcomes) {
         Ok(()) => {
-            let after_commit_failures = if outcomes
-                .iter()
-                .any(|outcome| matches!(outcome, WriteJobOutcome::Committed { .. }))
-            {
-                commits.count_commit(connection)
-            } else {
-                Vec::new()
-            };
+            let after_commit_failures = commits.count_commit(connection, &outcomes);
             Ok(CommittedBatch {
                 outcomes,
-                commit_count: commits.count,
+                position: commits.position,
                 after_commit_failures,
             })
         }

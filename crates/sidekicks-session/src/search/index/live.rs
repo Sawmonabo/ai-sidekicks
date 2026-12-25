@@ -35,6 +35,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::database::writer::messages::CommitPosition;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock, watch};
 use tokio::task::JoinError;
@@ -223,7 +224,7 @@ struct LiveIndexShared {
 /// [`LiveIndex::start`], which returns while the index still opens.
 pub struct LiveIndex {
     find_descriptor: ProviderDescriptorLookup,
-    commits: watch::Receiver<u64>,
+    commits: watch::Receiver<CommitPosition>,
     shared: Arc<LiveIndexShared>,
     // The task that opens, serves and closes the index, settling with the close's answer.
     finished: Shared<BoxFuture<'static, Result<(), Arc<LiveIndexCloseError>>>>,
@@ -357,7 +358,7 @@ impl LiveIndex {
         Output: Send + 'static,
         Failure: Send + 'static,
     {
-        let target = *self.commits.borrow();
+        let target = self.commits.borrow().batches;
         let (open, taken) = self.take_search().await?;
         // A search following a committed change must see it even when the applier is busy.
         // Never hold a read connection while waiting. Closing also ends the apply loop.
@@ -535,7 +536,7 @@ fn let_go_of_expired_searches(expiring: &Weak<LiveIndexShared>) {
 async fn run(
     shared: Arc<LiveIndexShared>,
     options: LiveIndexOptions,
-    mut commits: watch::Receiver<u64>,
+    mut commits: watch::Receiver<CommitPosition>,
 ) -> Result<(), Arc<LiveIndexCloseError>> {
     let (deletes, applied) = watch::channel(None);
     let deleting = tokio::spawn(delete_applied(Arc::clone(&options.writer), applied));
@@ -560,7 +561,7 @@ async fn run(
 async fn serve(
     shared: &LiveIndexShared,
     options: &LiveIndexOptions,
-    commits: &mut watch::Receiver<u64>,
+    commits: &mut watch::Receiver<CommitPosition>,
     deletes: &watch::Sender<Option<AppliedOutbox>>,
 ) -> Vec<LiveIndexError> {
     let (index, rebuild_reason) = match open_or_build(shared, options).await {
@@ -581,7 +582,7 @@ async fn serve(
     let mut merging = None;
     let mut failures = Vec::new();
     if !shared.stop.is_cancelled() {
-        let target = *commits.borrow_and_update();
+        let target = commits.borrow_and_update().batches;
         match catch_up(shared, &open, deletes, &index_commits).await {
             Ok(()) => {
                 shared.applied.send_replace(Some(target));
@@ -701,7 +702,7 @@ async fn catch_up(
 async fn follow_commits(
     shared: &LiveIndexShared,
     open: &OpenIndex,
-    commits: &mut watch::Receiver<u64>,
+    commits: &mut watch::Receiver<CommitPosition>,
     deletes: &watch::Sender<Option<AppliedOutbox>>,
     index_commits: &Notify,
 ) {
@@ -727,7 +728,7 @@ async fn follow_commits(
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
                 if retry_at.is_some() => {}
         }
-        let target = *commits.borrow_and_update();
+        let target = commits.borrow_and_update().batches;
         match apply_waiting(shared, open, deletes, index_commits).await {
             Ok(()) => {
                 shared.applied.send_replace(Some(target));

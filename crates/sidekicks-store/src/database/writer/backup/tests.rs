@@ -1,5 +1,4 @@
-//! The online copy on the writer's thread: writes served between its steps, the commit count it
-//! names, a lock met and waited out, the lock's bound, and the copy's cancel.
+//! Online copies, the number of committed writes at the final step, lock waits and cancellation.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -120,7 +119,7 @@ async fn a_write_made_during_the_copy_lands_in_it_without_restarting_it() {
 // batch. Killed by a count read anywhere but the thread at the finishing step, which takes in
 // the writes served after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_copy_holds_exactly_the_writes_its_commit_count_covers() {
+async fn a_copy_holds_exactly_the_committed_writes_its_count_covers() {
     const WRITE_COUNT: i64 = 200;
     const FIRST_WRITTEN_ID: i64 = 1_000_000;
     let database = filled_database();

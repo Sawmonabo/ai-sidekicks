@@ -51,14 +51,14 @@ pub enum BackupLock {
 pub enum BackupCopy {
     /// Every page was copied: the database's page count when the copy finished, the steps it took,
     /// which a copy restarted by a write through another connection would multiply, and the
-    /// thread's commit count at the step that finished it.
+    /// thread's committed write count at the step that finished it.
     Copied {
         /// The pages copied.
         page_count: i64,
         /// The steps taken.
         step_count: u64,
-        /// The thread's count of the batches that committed a write when the copy finished; the
-        /// copy holds every such batch up to it and none after.
+        /// The number of writes committed when the copy finished, counting each
+        /// successful request in a batch. The copy holds all of them and none after.
         copied_through: u64,
     },
     /// The steps met `lock` for the bound running; the copy is incomplete.
@@ -94,7 +94,7 @@ pub(super) struct ThreadServing<'serving> {
     pub(super) stop: &'serving ThreadStop,
     /// The runtime the thread waits on while a step's lock holds.
     pub(super) runtime: &'serving Handle,
-    /// The batches that committed a write.
+    /// Position of committed writes and their batches.
     pub(super) commits: &'serving mut ThreadCommits,
 }
 
@@ -181,7 +181,7 @@ fn step_until_done(
                     Ok(BackupCopy::Copied {
                         page_count,
                         step_count,
-                        copied_through: serving.commits.count,
+                        copied_through: serving.commits.position.writes,
                     }),
                     false,
                 );

@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::database::checkpoint::CheckpointMode;
 use crate::database::writer::backpressure::BackpressureAlert;
 use crate::database::writer::messages::{
-    BatchAnswer, BatchFailure, CommittedBatch, FailedBatch, MeteredWrite, ThreadExit,
-    ThreadRequest, WriteJobOutcome,
+    BatchAnswer, BatchFailure, CommitPosition, CommittedBatch, FailedBatch, MeteredWrite,
+    ThreadExit, ThreadRequest, WriteJobOutcome,
 };
 use crate::database::writer::queue::maintenance::{
     CancelableWork, MaintenanceAnswered, MaintenanceSlots,
@@ -64,7 +64,7 @@ pub(super) struct WriteQueue {
     thread_outcome: Option<Result<(), CleanupFailures<WriterCloseError, ThreadJoinError>>>,
     shared: Arc<WriterShared>,
     on_write_failed: Option<WriteFailureListener>,
-    commits: watch::Sender<u64>,
+    commits: watch::Sender<CommitPosition>,
     close_outcome: watch::Sender<Option<CloseOutcome>>,
     /// The hold the writer was opened with, until it answers.
     writes_held_until: Option<oneshot::Receiver<Result<(), WritesHeldError>>>,
@@ -148,13 +148,13 @@ struct ThreadStopped;
 
 impl WriteQueue {
     /// A queue over `messages` and the writer's `thread`, publishing on `commits` the thread's
-    /// count of the batches that committed a write and its close on `close_outcome`.
+    /// position once per batch with committed writes and its close on `close_outcome`.
     pub(super) fn new(
         messages: mpsc::UnboundedReceiver<QueueMessage>,
         thread: ThreadLink,
         shared: Arc<WriterShared>,
         options: DatabaseWriterOptions,
-        commits: watch::Sender<u64>,
+        commits: watch::Sender<CommitPosition>,
         close_outcome: watch::Sender<Option<CloseOutcome>>,
     ) -> Self {
         Self {
@@ -492,8 +492,8 @@ impl WriteQueue {
     }
 
     /// Settles a batch from the thread's answer: committed writes run their hooks in order first,
-    /// then the thread's commit count is published, then every caller hears; then waiting writes
-    /// take the room.
+    /// then the queue publishes the thread's position and replies to each caller.
+    /// Waiting writes take the room.
     fn settle_batch(&mut self, waiters: Vec<Waiter>, answer: Result<BatchAnswer, RecvError>) {
         self.depth -= waiters.iter().map(|waiter| waiter.size).sum::<usize>();
         match answer {
@@ -513,7 +513,7 @@ impl WriteQueue {
     fn settle_committed_batch(&mut self, waiters: Vec<Waiter>, committed: CommittedBatch) {
         let CommittedBatch {
             outcomes,
-            commit_count,
+            position,
             after_commit_failures,
         } = committed;
         for (read_name, failure) in &after_commit_failures {
@@ -544,10 +544,10 @@ impl WriteQueue {
                 on_commit(sequences.as_slice());
             }
         }
-        self.commits.send_if_modified(|count| {
-            let is_raised = *count != commit_count;
-            *count = commit_count;
-            is_raised
+        self.commits.send_if_modified(|last| {
+            let advanced = *last != position;
+            *last = position;
+            advanced
         });
         for (waiter, outcome) in settled {
             let result = match outcome {
