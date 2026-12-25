@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -32,6 +32,7 @@ use crate::config_read::{read_codex_config, read_codex_requirements};
 use crate::lifecycle::CodexDriver;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
 use crate::mcp::sandbox_wrap::sandbox_arguments;
+use crate::native_program::CodexNativeCommand;
 use crate::permission_level::{
     CodexPersonalDeny, CodexProfileId, insert_personal_deny, profile_name,
 };
@@ -149,7 +150,10 @@ impl StepCommands for CodexDriver {
             let home = self.registry.homes.terminal_reach_home();
             let dependencies = &self.registry.dependencies;
             let executable = dependencies.program.resolve(&home).await?;
-            wrap(&dependencies.data_folder, &executable, request).await
+            let native =
+                compose_codex_native_launch(&dependencies.data_folder, &executable, Vec::new())
+                    .await?;
+            wrap(native.command, &executable.environment, request)
         })
     }
 }
@@ -189,19 +193,21 @@ impl StepCommands for GuestSteps {
                 environment,
                 &[],
             )
-            .await?
-            .ok_or("Codex was not found in this distribution.")?;
-            wrap(&self.0.data_folder, &executable, request).await
+            .await?;
+            // The distribution's command search already resolved and checked the
+            // native program. Never resolve the configured launcher a second time.
+            let native =
+                CodexNativeCommand::of(executable.start.program.clone(), &executable.start);
+            wrap(native, &executable.environment, request)
         })
     }
 }
 
-async fn wrap(
-    data_folder: &Path,
-    executable: &sidekicks_provider::spawned_version::ResolvedProviderExecutable,
+fn wrap(
+    mut native: CodexNativeCommand,
+    environment: &[(String, String)],
     mut request: SandboxRequest,
 ) -> Result<SandboxCommand, Box<dyn Error + Send + Sync>> {
-    let mut native = compose_codex_native_launch(data_folder, executable, Vec::new()).await?;
     let name = profile_name(PermissionLevel::Sandboxed, &CodexProfileId::new()?);
     let is_server = matches!(request.input, SandboxInput::Stdio { .. });
     let mut profile = json!({
@@ -229,7 +235,7 @@ async fn wrap(
             deny_paths,
             profiles,
         } => {
-            request.environment = sandbox_environment(&executable.environment);
+            request.environment = sandbox_environment(environment);
             // Each layer has a fresh name so the repository cannot extend any of them.
             let mut parent = CODEX_WORKSPACE_PROFILE.to_owned();
             let mut inherited = Vec::new();
@@ -239,7 +245,6 @@ async fn wrap(
                 inherited.push((format!("permissions.{parent}"), layer));
             }
             native
-                .command
                 .leading_arguments
                 .extend(write_exec_overrides(inherited));
             profile["extends"] = Value::String(parent);
@@ -256,14 +261,8 @@ async fn wrap(
         .chain([SPAWN_NONCE_ENVIRONMENT_NAME])
         .chain(TEMPORARY_FOLDER_VARIABLES)
         .collect();
-    let arguments = sandbox_arguments(
-        &native.command,
-        &name,
-        profile,
-        &request.working_folder,
-        &names,
-    );
-    let mut command = Command::new(native.command.program);
+    let arguments = sandbox_arguments(&native, &name, profile, &request.working_folder, &names);
+    let mut command = Command::new(native.program);
     command
         .args(arguments)
         .args(request.argv)

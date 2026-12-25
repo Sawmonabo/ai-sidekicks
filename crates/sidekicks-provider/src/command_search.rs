@@ -35,7 +35,7 @@ use crate::driver::install_table::InstallFolderBase;
 use crate::installation::command_override;
 use crate::program_run::{ProgramRunRequest, run_program_to_end};
 use crate::spawn_environment::{place_folder_first_on_search_path, remove_environment_names};
-use crate::spawned_version::parse_cli_version_report;
+use crate::spawned_version::{parse_cli_version_report, unresolvable};
 
 /// How long one build may take to print its version before it ranks below every build that did.
 pub(crate) const VERSION_READ_DEADLINE: Duration = Duration::from_secs(5);
@@ -48,19 +48,35 @@ pub(crate) const VERSION_OUTPUT_BOUND: usize = 64 * 1024;
 /// at the same path, with another modification time or length, is read again, and so is one whose
 /// read timed out or could not start.
 pub struct ProviderCommandSearch {
+    /// The lookup policy shared by the search path and installation folders.
+    pub(crate) scope: CommandScope,
     settings: Option<Arc<dyn MachineSettingsReader>>,
     spawner: Spawner,
     // Per canonical path, one entry, so a replaced build takes its place.
     versions: Mutex<HashMap<PathBuf, FoundBuildVersion>>,
 }
 
-/// One build the search found: its resolved path and the folder its command was found in.
-pub(crate) struct ProviderCommandSearchHit {
-    /// The build's absolute, symlink-resolved path.
+/// Where this lookup can select a command, including the program behind its launcher.
+#[derive(Clone, Default)]
+pub(crate) struct CommandScope {
+    skipped: Arc<[PathBuf]>,
+    guest: Option<crate::wsl::GuestProgram>,
+}
+
+/// A configured build and the program to run for both version checks and service launches.
+pub(crate) struct SelectedCommand {
+    /// The canonical target of the configured command.
     pub(crate) build: PathBuf,
-    /// The folder the command sits in, never the build's own: a Node manager links its command to
-    /// a script deep in its packages, beside no `node`. Put first on the build's search path.
-    pub(crate) folder: String,
+    /// The program that runs this build.
+    pub(crate) program: PathBuf,
+    /// The launch environment with the build's folder and launcher settings.
+    pub(crate) environment: Vec<(String, String)>,
+}
+
+/// One build the search found and prepared, including its original command's folder.
+pub(crate) struct ProviderCommandSearchHit {
+    /// The command selected by this search.
+    pub(crate) command: SelectedCommand,
     stamp: BuildStamp,
 }
 
@@ -87,10 +103,76 @@ enum VersionReadError {
     Exited(ExitStatus),
 }
 
+impl CommandScope {
+    /// Skips excluded search roots before reading their entries.
+    pub(crate) fn candidates<'a>(
+        &'a self,
+        command: &'a str,
+        environment: &'a [(String, String)],
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        find_executables(command, environment, Path::new(""), &self.skipped)
+    }
+
+    /// Resolves the path and any provider launcher on the blocking pool. Returns
+    /// no command for an excluded path. No version check can run before this.
+    pub(crate) fn select(
+        &self,
+        candidate: &Path,
+        mut environment: Vec<(String, String)>,
+    ) -> io::Result<Option<SelectedCommand>> {
+        let excluded = |path: &Path| self.skipped.iter().any(|root| path.starts_with(root));
+        let build = real_path(candidate)?;
+        if excluded(candidate) || excluded(&build) {
+            return Ok(None);
+        }
+        let program = if let Some(guest) = self.guest {
+            let native = (guest.resolve)(&build, &mut environment)?;
+            let program = real_path(&native)?;
+            if excluded(&native) || excluded(&program) {
+                return Ok(None);
+            }
+            let name = program.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+            if !self
+                .candidates(name, &environment)
+                .any(|path| path == program)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the provider's native command is not executable",
+                ));
+            }
+            program
+        } else {
+            build.clone()
+        };
+        Ok(Some(SelectedCommand {
+            build,
+            program,
+            environment,
+        }))
+    }
+}
+
 impl ProviderCommandSearch {
+    /// A distribution's own search, excluding its Windows mounts even from version checks.
+    pub(crate) fn guest(
+        spawner: Spawner,
+        mounts: Vec<PathBuf>,
+        program: Option<crate::wsl::GuestProgram>,
+    ) -> Self {
+        Self {
+            scope: CommandScope {
+                skipped: mounts.into(),
+                guest: program,
+            },
+            ..Self::new(spawner)
+        }
+    }
+
     /// A search with no version read yet, starting each build's version read on `spawner`.
     pub fn new(spawner: Spawner) -> Self {
         Self {
+            scope: CommandScope::default(),
             spawner,
             versions: Mutex::new(HashMap::new()),
             settings: None,
@@ -156,26 +238,29 @@ impl ProviderCommandSearch {
     /// it. A build whose version cannot be read ranks below every build whose can; among equal
     /// versions the earlier folder wins; the same build found twice keeps its first folder. Builds
     /// run in `spawn_environment`, the provider's own, with `version_arguments`, its driver's,
-    /// before `--version`. Fails only when the blocking search task ends before it answers.
+    /// before `--version`. Fails if the task ends or all the builds found fail to resolve.
     pub(crate) async fn find(
         &self,
+        provider: &ProviderId,
         command: &str,
         folders: Vec<ProgramFolder>,
         spawn_environment: &[(String, String)],
         version_arguments: &[String],
-    ) -> io::Result<Option<ProviderCommandSearchHit>> {
+    ) -> Result<Option<ProviderCommandSearchHit>, DriverError> {
         let (owned_command, owned_environment) = (command.to_owned(), spawn_environment.to_vec());
+        let scope = self.scope.clone();
         let hits = tokio::task::spawn_blocking(move || {
-            list_builds(&owned_command, folders, owned_environment)
+            list_builds(&scope, &owned_command, folders, owned_environment)
         })
         .await
-        .map_err(io::Error::other)?;
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .map_err(|error| unresolvable(provider, command.to_owned(), error, true))?;
         if hits.len() <= 1 {
             return Ok(hits.into_iter().next());
         }
         let versions = futures::future::join_all(
             hits.iter()
-                .map(|hit| self.read_version(hit, spawn_environment, version_arguments)),
+                .map(|hit| self.read_version(hit, version_arguments)),
         )
         .await;
         // Replaced only by a strictly newer version, so equal versions keep the earlier folder.
@@ -195,17 +280,16 @@ impl ProviderCommandSearch {
     async fn read_version(
         &self,
         hit: &ProviderCommandSearchHit,
-        spawn_environment: &[(String, String)],
         version_arguments: &[String],
     ) -> Option<Version> {
         let version = {
             let mut versions = lock(&self.versions);
-            match versions.get(&hit.build) {
+            match versions.get(&hit.command.build) {
                 Some(found) if found.stamp == hit.stamp => Arc::clone(&found.version),
                 Some(_) | None => {
                     let version = Arc::new(OnceCell::new());
                     versions.insert(
-                        hit.build.clone(),
+                        hit.command.build.clone(),
                         FoundBuildVersion {
                             stamp: hit.stamp,
                             version: Arc::clone(&version),
@@ -216,13 +300,13 @@ impl ProviderCommandSearch {
             }
         };
         match version
-            .get_or_try_init(|| self.read_build_version(hit, spawn_environment, version_arguments))
+            .get_or_try_init(|| self.read_build_version(hit, version_arguments))
             .await
         {
             Ok(version) => version.clone(),
             Err(error) => {
                 tracing::warn!(
-                    build = %hit.build.display(),
+                    build = %hit.command.build.display(),
                     error = &error as &(dyn Error + 'static),
                     "a provider build did not print its version, so it runs only where no build \
                      that did is found, and is read again by the next search"
@@ -237,18 +321,15 @@ impl ProviderCommandSearch {
     async fn read_build_version(
         &self,
         hit: &ProviderCommandSearchHit,
-        spawn_environment: &[(String, String)],
         version_arguments: &[String],
     ) -> Result<Option<Version>, VersionReadError> {
-        let output = self
-            .read_version_output(hit, spawn_environment, version_arguments)
-            .await?;
+        let output = self.read_version_output(hit, version_arguments).await?;
         let parsed = parse_cli_version_report(&String::from_utf8_lossy(&output))
             .parsed_version
             .and_then(|parsed| Version::parse(&parsed).ok());
         if parsed.is_none() {
             tracing::warn!(
-                build = %hit.build.display(),
+                build = %hit.command.build.display(),
                 "a provider build printed no version it could be ranked by, so it runs only where \
                  no build that did is found"
             );
@@ -262,20 +343,17 @@ impl ProviderCommandSearch {
     async fn read_version_output(
         &self,
         hit: &ProviderCommandSearchHit,
-        spawn_environment: &[(String, String)],
         version_arguments: &[String],
     ) -> Result<Vec<u8>, VersionReadError> {
-        let mut environment = spawn_environment.to_vec();
-        place_folder_first_on_search_path(&mut environment, &hit.folder, PathRules::NATIVE);
         let arguments = version_arguments
             .iter()
             .map(OsString::from)
             .chain([OsString::from("--version")])
             .collect();
         let request = ProgramRunRequest {
-            program: hit.build.clone(),
+            program: hit.command.program.clone(),
             arguments,
-            environment,
+            environment: hit.command.environment.clone(),
             working_folder: None,
         };
         let output = run_program_to_end(
@@ -363,10 +441,11 @@ pub fn list_command_folders(
 // Every distinct build `command` names in `folders`, in search order, each with the folder it was
 // first found in. Reads the file system, so it runs in `spawn_blocking`.
 fn list_builds(
+    scope: &CommandScope,
     command: &str,
     folders: Vec<ProgramFolder>,
     spawn_environment: Vec<(String, String)>,
-) -> Vec<ProviderCommandSearchHit> {
+) -> io::Result<Vec<ProviderCommandSearchHit>> {
     let rules = PathRules::NATIVE;
     let mut search_folders = Vec::new();
     for folder in folders.into_iter().flat_map(expand_folder) {
@@ -382,47 +461,51 @@ fn list_builds(
     // The folders as a `PATH` of their own, searched the way the shell's is; `PATHEXT` and the
     // rest stay the provider's.
     let separator = rules.search_path_separator().to_string();
-    let mut environment = spawn_environment;
+    let mut environment = spawn_environment.clone();
     remove_environment_names(&mut environment, &["PATH"], rules);
     environment.push(("PATH".to_owned(), search_folders.join(separator.as_str())));
     let mut hits: Vec<ProviderCommandSearchHit> = Vec::new();
-    for candidate in find_executables(command, &environment, Path::new(""), &[]) {
-        let read = real_path(&candidate).and_then(|build| {
-            let facts = file_facts(&build)?;
-            Ok((build, facts))
-        });
-        let (build, facts) = match read {
-            Ok(read) => read,
-            // Gone between the search and the read: the next candidate is tried.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                tracing::warn!(
-                    candidate = %candidate.display(),
-                    error = &error as &(dyn Error + 'static),
-                    "a provider command found in its install folders could not be resolved, so \
-                     it is passed over"
-                );
-                continue;
-            }
-        };
-        if hits.iter().any(|hit| hit.build == build) {
-            continue;
-        }
+    let mut failure = None;
+    for candidate in scope.candidates(command, &environment) {
         let folder = candidate
             .parent()
             .and_then(Path::to_str)
-            .expect("each folder searched is text, so a candidate's folder is too")
-            .to_owned();
+            .expect("each folder searched is text, so a candidate's folder is too");
+        let mut launch = spawn_environment.clone();
+        place_folder_first_on_search_path(&mut launch, folder, rules);
+        let read = scope.select(&candidate, launch).and_then(|selected| {
+            let Some(selected) = selected else {
+                return Ok(None);
+            };
+            let facts = file_facts(&selected.program)?;
+            Ok(Some((selected, facts)))
+        });
+        let (selected, facts) = match read {
+            Ok(Some(read)) => read,
+            Ok(None) => continue,
+            // A broken installation must not hide a working one later in the search.
+            Err(error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
+        };
+        if hits.iter().any(|hit| hit.command.build == selected.build) {
+            continue;
+        }
         hits.push(ProviderCommandSearchHit {
-            build,
-            folder,
+            command: selected,
             stamp: BuildStamp {
                 modified: facts.modified,
                 size: facts.size,
             },
         });
     }
-    hits
+    if hits.is_empty()
+        && let Some(error) = failure
+    {
+        return Err(error);
+    }
+    Ok(hits)
 }
 
 /// The concrete search folders, a version manager’s newest version first.
@@ -488,10 +571,11 @@ mod tests {
 
     use rstest::rstest;
     use sidekicks_platforms::{
-        ProgramFolder, Spawner, StandInAnswer, StandInProgram, write_stand_in_program,
+        PathRules, ProgramFolder, Spawner, StandInAnswer, StandInProgram, write_stand_in_program,
     };
 
     use super::ProviderCommandSearch;
+    use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
 
     // A build's first version read waits this long, past the read's deadline, where a case asks.
     const FIRST_READ_WAIT: Duration = Duration::from_secs(30);
@@ -545,6 +629,7 @@ mod tests {
         for &winner in winners {
             let hit = search
                 .find(
+                    &STAND_IN_PROVIDERS[0].provider_id(),
                     "tool",
                     folders.iter().cloned().map(ProgramFolder::Folder).collect(),
                     &environment,
@@ -554,8 +639,12 @@ mod tests {
                 .expect("the search runs")
                 .expect("a build is found");
 
+            let rules = PathRules::NATIVE;
+            let path = rules
+                .environment_value(&hit.command.environment, "PATH")
+                .expect("the chosen build has a search path");
             assert_eq!(
-                Some(hit.folder.as_str()),
+                path.split(rules.search_path_separator()).next(),
                 folders[winner].to_str(),
                 "{builds:?}"
             );

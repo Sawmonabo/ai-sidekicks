@@ -88,8 +88,14 @@ pub async fn read_build(
 ) -> io::Result<CheckedBuild> {
     let target = CommandTarget::read(build.resolved_executable_path).await?;
     let request = ProgramRunRequest {
-        program: target.resolved_path.clone(),
-        arguments: vec!["--version".into()],
+        program: build.start.program,
+        arguments: build
+            .start
+            .leading_arguments
+            .into_iter()
+            .map(std::path::PathBuf::into_os_string)
+            .chain(["--version".into()])
+            .collect(),
         environment: build.environment.clone(),
         working_folder: None,
     };

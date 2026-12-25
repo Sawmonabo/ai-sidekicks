@@ -121,6 +121,9 @@ const VERSION_TOKEN_MAX_LEN: usize = 256;
     reason = "each flag is one fact the driver declares about itself"
 )]
 pub struct ProviderDescriptor {
+    /// Resolves a service launcher to the process that will own the guest listener. The
+    /// distribution calls this on its blocking pool before returning a launch command.
+    pub guest_program: Option<crate::wsl::GuestProgram>,
     /// Serves a driver's own session inboxes in the distribution that owns their sockets.
     pub guest_inboxes: Option<crate::wsl::GuestInboxes>,
     /// Serves the provider's local calibration endpoint for one measurement inside a distribution.

@@ -201,6 +201,29 @@ pub struct GuestHome {
     pub account: Option<GuestAccount>,
 }
 
+/// The storage paths observed when the host selected this distribution. A replacement
+/// guest must confirm both before the host uses any paths it retained.
+#[derive(Serialize, Deserialize)]
+pub struct GuestRoots {
+    data: PathBuf,
+    mounted_data: PathBuf,
+}
+
+impl GuestRoots {
+    /// Returns the active roots only if they still name this selected home.
+    pub(crate) fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
+        let folders = guest_folders(spawner)?;
+        if self.data.as_os_str() != folders.data.as_os_str()
+            || self.mounted_data.as_os_str() != folders.mounted_data.as_os_str()
+        {
+            return Err(io::Error::other(
+                "the distribution's storage folders changed",
+            ));
+        }
+        Ok(folders)
+    }
+}
+
 /// A provider's local configuration and central sign-in, both in the guest's spelling.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestAccount {
@@ -223,10 +246,19 @@ impl fmt::Debug for GuestHome {
 }
 
 impl GuestHome {
+    /// The original guest roots to verify after a reconnect.
+    pub(crate) fn roots(&self) -> GuestRoots {
+        GuestRoots {
+            data: self.data.clone(),
+            mounted_data: self.mounted_data.clone(),
+        }
+    }
+
     /// Resolves links in Linux before using a personal profile. The private Windows mount
     /// sits inside the distribution's data folder.
     pub async fn is_managed_profile(&self, spawner: &Spawner, folder: &Path) -> io::Result<bool> {
         let request = Request::IsManagedProfile {
+            roots: self.roots(),
             folder: folder.to_owned(),
         };
         wsl::request(spawner, &self.place, &request).await
@@ -241,6 +273,7 @@ impl GuestHome {
         account: &ProviderAccountId,
     ) -> Result<(), DriverError> {
         let request = Request::CheckAccountHome {
+            roots: self.roots(),
             provider: provider.provider_id(),
             account: account.clone(),
         };

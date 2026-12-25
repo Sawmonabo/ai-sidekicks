@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{ProcessRecord, create_private_folder};
+use sidekicks_platforms::{ProcessRecord, check_private_run_folder, create_private_run_folder};
 use sidekicks_provider::driver::ReportedVersionReading;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::output_validation::check_cli_version_report;
@@ -771,6 +771,14 @@ async fn compose_launch(
     Ok((launch, switches.launch))
 }
 
+/// Creates the service's private working folder on the system that runs it.
+pub(crate) fn prepare_service_folder(data: &Path) -> io::Result<PathBuf> {
+    let folder = data.join(CODEX_SERVICE_WORKING_FOLDER);
+    create_private_run_folder(&folder)?;
+    check_private_run_folder(&folder).map_err(io::Error::other)?;
+    Ok(folder)
+}
+
 /// The launch of `executable`'s native Codex program, never the npm launcher, with `arguments`
 /// after the leading arguments the build's own start carries, the launcher's variables set, in the
 /// dedicated empty working folder under `data_folder`, with the native command it runs. Fails with
@@ -780,49 +788,40 @@ pub(crate) async fn compose_codex_native_launch(
     executable: &ResolvedProviderExecutable,
     arguments: Vec<String>,
 ) -> Result<CodexNativeLaunch, CodexError> {
-    if let Some(guest) = &executable.guest {
-        let program = executable.start.program.clone();
-        let working_folder = PathBuf::from(
+    let mut environment = executable.environment.clone();
+    let (program, working_folder) = if let Some(guest) = &executable.guest {
+        // The distribution resolved its own native program and launcher variables.
+        let folder = PathBuf::from(
             sidekicks_platforms::PathRules::NATIVE
                 .posix_form(&guest.data.join(CODEX_SERVICE_WORKING_FOLDER)),
         );
-        tokio::fs::create_dir_all(guest.host_path(&working_folder))
+        (executable.start.program.clone(), folder)
+    } else {
+        let native = resolve_native_program_off_thread(executable)
             .await
+            .map_err(|error| CodexError::Transport {
+                detail: "Codex's program could not be found.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?;
+        native.set_launcher_environment(&mut environment);
+        let data = data_folder.to_owned();
+        let working_folder = tokio::task::spawn_blocking(move || prepare_service_folder(&data))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
             .map_err(|error| CodexError::Transport {
                 detail: "The Codex service's folder could not be made.".to_owned(),
                 cause: Some(Box::new(error)),
             })?;
-        return Ok(CodexNativeLaunch {
-            command: CodexNativeCommand::of(program.clone(), &executable.start),
-            launch: CodexProcessLaunch {
-                distribution: Some(guest.place.clone()),
-                program,
-                arguments,
-                environment: executable.environment.clone(),
-                working_folder,
-            },
-        });
-    }
-    let native = resolve_native_program_off_thread(executable)
-        .await
-        .map_err(|error| CodexError::Transport {
-            detail: "Codex's program could not be found.".to_owned(),
-            cause: Some(Box::new(error)),
-        })?;
-    let command = CodexNativeCommand::of(native.program.clone(), &executable.start);
+        (native.program, working_folder)
+    };
+    let command = CodexNativeCommand::of(program.clone(), &executable.start);
     let mut launch_arguments = command.leading_arguments.clone();
     launch_arguments.extend(arguments);
-    let mut environment = executable.environment.clone();
-    native.set_launcher_environment(&mut environment);
-    let working_folder: PathBuf = data_folder.join(CODEX_SERVICE_WORKING_FOLDER);
-    create_private_folder(&working_folder).map_err(|error| CodexError::Transport {
-        detail: "The Codex service's folder could not be made.".to_owned(),
-        cause: Some(Box::new(error)),
-    })?;
     Ok(CodexNativeLaunch {
         launch: CodexProcessLaunch {
-            distribution: None,
-            program: native.program,
+            distribution: executable.guest.as_ref().map(|guest| guest.place.clone()),
+            program,
             arguments: launch_arguments,
             environment,
             working_folder,

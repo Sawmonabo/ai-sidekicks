@@ -86,6 +86,10 @@ const CODEX_WINDOWS_KINDS: &[InstallKindUpdate] = &[
 
 /// Codex's fixed facts, which the daemon's table of providers lists.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    guest_program: Some(sidekicks_provider::wsl::GuestProgram {
+        resolve: crate::native_program::prepare_guest_program,
+        prepare_folder: crate::service::supervisor::start::prepare_service_folder,
+    }),
     guest_inboxes: None,
     guest_calibration: Some(crate::calibration::serve_endpoint),
     guest_log_expiry: Some(crate::account_home_logs::expire_guest_logs),

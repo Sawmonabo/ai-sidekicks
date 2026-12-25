@@ -119,6 +119,7 @@ const CLAUDE_WINDOWS_KINDS: &[InstallKindUpdate] = &[
 /// Claude Code's fixed facts. Its plan ids read as their own words, and it reads no tool-server
 /// declaration member beyond the shared ones.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    guest_program: None,
     guest_inboxes: Some(crate::inbox::guest::serve),
     guest_calibration: None,
     mcp_connector_group_name: Some("claude.ai"),

@@ -91,9 +91,8 @@ impl CodexNativeCommand {
 }
 
 impl CodexNativeProgram {
-    /// Sets the launcher's variables over `environment` as the launcher does, every
-    /// `CODEX_MANAGED_BY_*` taken off first so one package manager is named; leaves it alone for a
-    /// start that runs the native program already.
+    /// Replaces the previous package root and package manager with the launcher's
+    /// settings. A direct native launch keeps its original environment.
     pub(crate) fn set_launcher_environment(&self, environment: &mut Vec<(String, String)>) {
         if self.launcher_environment.is_empty() {
             return;
@@ -101,9 +100,10 @@ impl CodexNativeProgram {
         let rules = PathRules::NATIVE;
         environment.retain(|(name, _)| {
             let key = rules.environment_name_key(name);
-            !PACKAGE_MANAGER_ENVIRONMENT_NAMES
-                .iter()
-                .any(|managed| rules.environment_name_key(managed) == key)
+            key != rules.environment_name_key(PACKAGE_ROOT_ENVIRONMENT_NAME)
+                && !PACKAGE_MANAGER_ENVIRONMENT_NAMES
+                    .iter()
+                    .any(|managed| rules.environment_name_key(managed) == key)
         });
         environment.extend(self.launcher_environment.iter().cloned());
     }
@@ -178,6 +178,21 @@ pub(crate) fn resolve_codex_native_program(
             ),
         ],
     })
+}
+
+/// Resolves the program in the distribution before the command crosses to Windows.
+/// Keeps the configured executable path for installation and version reporting.
+pub(crate) fn prepare_guest_program(
+    launcher: &Path,
+    environment: &mut Vec<(String, String)>,
+) -> io::Result<PathBuf> {
+    let start = ProgramStart {
+        program: launcher.to_owned(),
+        leading_arguments: Vec::new(),
+    };
+    let native = resolve_codex_native_program(&start, environment)?;
+    native.set_launcher_environment(environment);
+    Ok(native.program)
 }
 
 impl PackageManager {

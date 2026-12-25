@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslStream};
-use sidekicks_platforms::{PathRules, Spawner, windows_drive_mounts};
+use sidekicks_platforms::{PathRules, ProgramStart, Spawner, windows_drive_mounts};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
@@ -15,8 +16,30 @@ use super::{GuestHome, GuestInstall, Request, user_home};
 use crate::command_search::{ProviderCommandSearch, list_command_folders};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
+use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::installation::{self, CheckedBuild, InstallOutcome};
 use crate::spawned_version::{ResolvedProviderExecutable, resolve_provider_executable};
+
+// The configured build identifies the installation. Its launch may use a different executable.
+#[derive(Serialize, Deserialize)]
+pub(super) struct GuestBuild {
+    requested_command: String,
+    resolved_executable_path: PathBuf,
+    program: PathBuf,
+    leading_arguments: Vec<PathBuf>,
+    environment: Vec<(String, String)>,
+}
+
+// A launch failure must retain the distribution's path rules and whether the
+// launcher was found even when its native program could not start.
+#[derive(Serialize, Deserialize)]
+pub(super) struct GuestBuildFailure {
+    requested_command: String,
+    is_typed_path: bool,
+    is_build_found: bool,
+    is_not_found: bool,
+    detail: String,
+}
 
 /// Checks only this distribution. An absent command answers None.
 pub async fn inspect(
@@ -45,46 +68,80 @@ impl GuestHome {
         environment: &[(String, String)],
         version_arguments: Vec<String>,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
-        type Build = (String, PathBuf, Vec<(String, String)>);
         let request = Request::Resolve {
+            roots: self.roots(),
             provider: provider.provider_id(),
             command: self.command.clone(),
             version_arguments,
         };
         let read = async {
             let mut stream = wsl::open(spawner, &self.place, &request).await?;
+            stream.read_reply::<()>().await?;
             stream.reply(environment).await?;
-            stream.read_reply::<Option<Build>>().await
+            stream
+                .read_reply::<Result<GuestBuild, GuestBuildFailure>>()
+                .await
         };
-        let Some((requested_command, path, environment)) = read
+        let build = read
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?
-        else {
-            let name = self.command.clone().unwrap_or_else(|| {
-                provider
-                    .command_lookup(PathRules::Posix)
-                    .and_then(|lookup| lookup.names.first().copied())
-                    .unwrap_or(provider.provider_id().as_str())
-                    .to_owned()
-            });
-            return Err(crate::spawned_version::unresolvable(
-                &provider.provider_id(),
-                name,
-                io::ErrorKind::NotFound.into(),
-                false,
-            ));
-        };
+            .map_err(|failure| ExecutableUnresolvable {
+                provider: provider.provider_id(),
+                requested_command: failure.requested_command,
+                is_typed_path: failure.is_typed_path,
+                is_build_found: failure.is_build_found,
+                cause: if failure.is_not_found {
+                    io::Error::new(io::ErrorKind::NotFound, failure.detail)
+                } else {
+                    io::Error::other(failure.detail)
+                },
+            })?;
         Ok(ResolvedProviderExecutable {
             guest: Some(Arc::clone(self)),
-            requested_command,
-            resolved_executable_path: path.clone(),
-            start: sidekicks_platforms::ProgramStart {
-                program: path,
-                leading_arguments: Vec::new(),
+            requested_command: build.requested_command,
+            resolved_executable_path: build.resolved_executable_path,
+            start: ProgramStart {
+                program: build.program,
+                leading_arguments: build.leading_arguments,
             },
-            environment,
+            environment: build.environment,
         })
     }
+}
+
+/// Prepares the launch in the distribution, checking any program behind the configured
+/// launcher against the same drive policy as the launcher itself.
+pub(super) async fn launch_build(
+    spawner: &Spawner,
+    data: PathBuf,
+    provider: &ProviderDescriptor,
+    command: Option<String>,
+    environment: Vec<(String, String)>,
+    version_arguments: &[String],
+) -> io::Result<Result<GuestBuild, GuestBuildFailure>> {
+    let build = match executable(spawner, provider, command, environment, version_arguments).await {
+        Ok(build) => build,
+        Err(DriverError::ExecutableUnresolvable(error)) => {
+            return Ok(Err(GuestBuildFailure {
+                requested_command: error.requested_command,
+                is_typed_path: error.is_typed_path,
+                is_build_found: error.is_build_found,
+                is_not_found: error.cause.kind() == io::ErrorKind::NotFound,
+                detail: error.cause.to_string(),
+            }));
+        }
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    if let Some(program) = provider.guest_program {
+        tokio::task::spawn_blocking(move || (program.prepare_folder)(&data)).await??;
+    }
+    Ok(Ok(GuestBuild {
+        requested_command: build.requested_command,
+        resolved_executable_path: build.resolved_executable_path,
+        program: build.start.program,
+        leading_arguments: build.start.leading_arguments,
+        environment: build.environment,
+    }))
 }
 
 /// Resolves the distribution's provider executable, excluding programs on Windows drives.
@@ -94,18 +151,32 @@ pub async fn executable(
     command: Option<String>,
     environment: Vec<(String, String)>,
     version_arguments: &[String],
-) -> io::Result<Option<ResolvedProviderExecutable>> {
-    let Some(lookup) = provider.command_lookup(PathRules::Posix) else {
-        return Ok(None);
+) -> Result<ResolvedProviderExecutable, DriverError> {
+    let names = match (
+        provider.command_lookup(PathRules::Posix),
+        command.as_deref(),
+    ) {
+        (None, _) => Vec::new(),
+        (Some(_), Some(name)) if !name.is_empty() => vec![name],
+        (Some(lookup), _) => lookup.names.to_vec(),
     };
-    let search = ProviderCommandSearch::new(spawner.clone());
-    let names = match command.as_deref().filter(|name| !name.is_empty()) {
-        Some(name) => vec![name],
-        None => lookup.names.to_vec(),
-    };
-    let mounts = tokio::task::spawn_blocking(windows_drive_mounts).await??;
+    if names.is_empty() {
+        return Err(crate::spawned_version::unresolvable(
+            &provider.provider_id(),
+            provider.id.to_owned(),
+            io::ErrorKind::NotFound.into(),
+            false,
+        ));
+    }
+    let mounts = tokio::task::spawn_blocking(windows_drive_mounts)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let search = ProviderCommandSearch::guest(spawner.clone(), mounts, provider.guest_program);
+    let home = user_home(&environment).map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let mut failure = None;
     for name in names {
-        let folders = list_command_folders(provider, user_home(&environment)?, &environment);
+        let folders = list_command_folders(provider, home, &environment);
         let resolved = resolve_provider_executable(
             &search,
             &provider.provider_id(),
@@ -116,19 +187,16 @@ pub async fn executable(
         )
         .await;
         match resolved {
-            Ok(build) => {
-                if !mounts
-                    .iter()
-                    .any(|mount| build.resolved_executable_path.starts_with(mount))
-                {
-                    return Ok(Some(build));
+            Ok(build) => return Ok(build),
+            Err(DriverError::ExecutableUnresolvable(error)) => {
+                if failure.is_none() || error.is_build_found {
+                    failure = Some(DriverError::ExecutableUnresolvable(error));
                 }
             }
-            Err(DriverError::ExecutableUnresolvable(_)) => {}
-            Err(error) => return Err(io::Error::other(error)),
+            Err(error) => return Err(error),
         }
     }
-    Ok(None)
+    Err(failure.expect("at least one command failed to resolve"))
 }
 
 /// Reads the provider's installed version using the distribution's own login environment.
@@ -140,8 +208,12 @@ pub async fn read_build(
     let login = wsl::guest_environment(spawner)?.snapshot();
     let data = &wsl::guest_folders(spawner)?.data;
     let environment = installation::installation_environment(&login, provider, data).await?;
-    let Some(build) = executable(spawner, provider, command, environment, &[]).await? else {
-        return Ok(None);
+    let build = match executable(spawner, provider, command, environment, &[]).await {
+        Ok(build) => build,
+        Err(DriverError::ExecutableUnresolvable(error)) if !error.is_build_found => {
+            return Ok(None);
+        }
+        Err(error) => return Err(io::Error::other(error)),
     };
     installation::read_build(spawner, build, provider, user_home(&login)?)
         .await

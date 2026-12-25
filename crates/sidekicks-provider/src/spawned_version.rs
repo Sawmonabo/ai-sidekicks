@@ -10,18 +10,16 @@ use regex::Regex;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::{
-    PathRules, ProgramFolder, ProgramStart, find_executables, is_path_command, program_start,
-    real_path,
+    ProgramFolder, ProgramStart, find_executables, is_path_command, program_start,
 };
 
-use crate::command_search::ProviderCommandSearch;
+use crate::command_search::{CommandScope, ProviderCommandSearch, SelectedCommand};
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::{
     DriverCliVersionReport, SpawnedVersionBindingCarriers,
 };
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::output_validation::{check_cli_version_report, is_canonical_semver};
-use crate::spawn_environment::place_folder_first_on_search_path;
 
 // The first `X.Y.Z` word in prose such as `cli-name 2.1.245 (build 7)`. A partial version such as
 // `v2` is no match, so it stays unparsed.
@@ -119,16 +117,17 @@ pub async fn resolve_provider_executable(
         return Err(unresolvable(provider, requested_command, cause, false));
     }
     let (command, environment) = (requested_command.clone(), spawn_environment);
+    let scope = command_search.scope.clone();
     let (along_search_path, spawn_environment) = tokio::task::spawn_blocking(move || {
         (
-            resolve_along_search_path(&command, &environment),
+            resolve_along_search_path(&scope, &command, &environment),
             environment,
         )
     })
     .await
     .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let (build, environment) = match along_search_path {
-        Ok(build) => (build, spawn_environment),
+    let selected = match along_search_path {
+        Ok(selected) => selected,
         Err(SearchPathMiss {
             cause,
             is_build_found,
@@ -143,13 +142,13 @@ pub async fn resolve_provider_executable(
             }
             let found = command_search
                 .find(
+                    provider,
                     &requested_command,
                     search_folders,
                     &spawn_environment,
                     version_arguments,
                 )
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+                .await?;
             let Some(hit) = found else {
                 return Err(unresolvable(
                     provider,
@@ -158,16 +157,13 @@ pub async fn resolve_provider_executable(
                     is_build_found,
                 ));
             };
-            let mut environment = spawn_environment;
-            place_folder_first_on_search_path(&mut environment, &hit.folder, PathRules::NATIVE);
-            (hit.build, environment)
+            hit.command
         }
     };
-    let (start, build, environment) = tokio::task::spawn_blocking(move || {
+    let (start, selected) = tokio::task::spawn_blocking(move || {
         (
-            start_resolved_build(&build, &environment),
-            build,
-            environment,
+            start_resolved_build(&selected.program, &selected.environment),
+            selected,
         )
     })
     .await
@@ -179,9 +175,9 @@ pub async fn resolve_provider_executable(
     Ok(ResolvedProviderExecutable {
         guest: None,
         requested_command,
-        resolved_executable_path: build,
+        resolved_executable_path: selected.build,
         start,
-        environment,
+        environment: selected.environment,
     })
 }
 
@@ -241,13 +237,15 @@ impl<Handshake> ProviderVersionHandshake for Handshake where
 // with the last candidate's resolve error, or `NotFound` when no candidate is found. Reads the
 // file system, so it runs in `spawn_blocking`.
 fn resolve_along_search_path(
+    scope: &CommandScope,
     command: &str,
     environment: &[(String, String)],
-) -> Result<PathBuf, SearchPathMiss> {
+) -> Result<SelectedCommand, SearchPathMiss> {
     let mut failure = None;
-    for candidate in find_executables(command, environment, Path::new(""), &[]) {
-        match real_path(&candidate) {
-            Ok(build) => return Ok(build),
+    for candidate in scope.candidates(command, environment) {
+        match scope.select(&candidate, environment.to_vec()) {
+            Ok(Some(build)) => return Ok(build),
+            Ok(None) => continue,
             // Gone between the search and the resolve: the next candidate is tried, never the
             // launcher's own path.
             Err(error) => failure = Some(error),

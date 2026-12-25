@@ -26,14 +26,23 @@ pub use watch::wait_for_change;
 pub use crate::command::channel::guest::guest_child_process;
 pub use command::{executable, inspect, read_build, run_installer};
 pub use home::{
-    DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, account_guest, prepare_home,
-    session_distribution, session_guest,
+    DistributionHomes, GuestAccount, GuestAccountRequest, GuestHome, GuestRoots, account_guest,
+    prepare_home, session_distribution, session_guest,
 };
 pub use loopback::ProviderLoopback;
 pub use process::{
     GuestChild, GuestCommand, GuestFile, GuestStart, GuestVacancy, launch, receive_child,
     serve_sandboxed_stdio,
 };
+
+/// How a distribution resolves the service behind a provider launcher.
+#[derive(Clone, Copy)]
+pub struct GuestProgram {
+    /// Selects the native executable and supplies the launcher's variables.
+    pub resolve: fn(&Path, &mut Vec<(String, String)>) -> io::Result<PathBuf>,
+    /// Prepares the service's private working folder in the distribution.
+    pub prepare_folder: fn(&Path) -> io::Result<PathBuf>,
+}
 
 /// Starts a driver-owned loopback endpoint for a local measurement. It lives until the
 /// caller finishes or the private stream closes.
@@ -83,6 +92,8 @@ pub enum Request {
     },
     /// Check the guest and mounted homes without creating either before a credential operation.
     CheckAccountHome {
+        /// The distribution's storage when this home was selected.
+        roots: GuestRoots,
         /// The driver naming the sign-in folder.
         provider: ProviderId,
         /// The account whose home must be under the distribution's own account root.
@@ -90,11 +101,15 @@ pub enum Request {
     },
     /// Check a personal profile against private storage using this distribution's link rules.
     IsManagedProfile {
+        /// The distribution's storage when this home was selected.
+        roots: GuestRoots,
         /// The provider folder as seen by the Linux process.
         folder: PathBuf,
     },
     /// Resolve the actual executable after the driver applied its launch policy.
     Resolve {
+        /// The distribution's storage when this home was selected.
+        roots: GuestRoots,
         /// The provider whose installer paths are searched.
         provider: ProviderId,
         /// The command override, when one is set.
@@ -209,9 +224,13 @@ pub async fn serve(
             let home = home::resolve(spawner, place, descriptor(&provider)?, account).await?;
             stream.reply(&home).await
         }
-        Request::CheckAccountHome { provider, account } => {
+        Request::CheckAccountHome {
+            roots,
+            provider,
+            account,
+        } => {
             let provider = descriptor(&provider)?;
-            let folders = wsl::guest_folders(spawner)?.clone();
+            let folders = roots.checked(spawner)?.clone();
             tokio::task::spawn_blocking(move || {
                 for data in [&folders.data, &folders.mounted_data] {
                     crate::account::credential_home::check_guest_home(data, provider, &account)?;
@@ -221,35 +240,31 @@ pub async fn serve(
             .await??;
             stream.reply(&()).await
         }
-        Request::IsManagedProfile { folder } => {
-            let data = &wsl::guest_folders(spawner)?.data;
+        Request::IsManagedProfile { roots, folder } => {
+            let data = &roots.checked(spawner)?.data;
             let managed =
                 crate::account::credential_home::is_managed_profile(data, &folder).await?;
             stream.reply(&managed).await
         }
         Request::Resolve {
+            roots,
             provider,
             command,
             version_arguments,
         } => {
+            let data = roots.checked(spawner)?.data.clone();
+            stream.reply(&()).await?;
             let environment = stream.read_reply().await?;
-            let resolved = command::executable(
+            let resolved = command::launch_build(
                 spawner,
+                data,
                 descriptor(&provider)?,
                 command,
                 environment,
                 &version_arguments,
             )
             .await?;
-            stream
-                .reply(&resolved.map(|build| {
-                    (
-                        build.requested_command,
-                        build.resolved_executable_path,
-                        build.environment,
-                    )
-                }))
-                .await
+            stream.reply(&resolved).await
         }
         Request::Launch => process::serve(spawner, stream, None).await,
         Request::Calibration { provider } => {
