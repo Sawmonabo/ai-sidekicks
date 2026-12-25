@@ -548,6 +548,7 @@ fn queue_over(
         git,
         mount_health,
         Arc::new(sidekicks_std::keyed_lock::KeyedLock::new()),
+        std::sync::Weak::new(),
     ));
     RunQueue::new(RunQueueDeps {
         pool: Arc::clone(&pool),

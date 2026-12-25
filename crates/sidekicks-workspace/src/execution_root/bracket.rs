@@ -52,10 +52,11 @@ static UNADOPTED_SQL: LazyLock<String> = LazyLock::new(|| {
                     OR json_extract(other.metadata, '{CHECKOUT_ROOT_METADATA_PATH}') = @root))",
         <&'static str>::from(WorkspaceState::Preparing),
         archived = <&'static str>::from(WorkspaceState::Archived),
-        inside = execution_inside_tree("other.fs_root", "@root"),
+        inside = execution_inside_tree("other.fs_root", "@root", "other_mount.place"),
         bound = execution_inside_tree(
             &format!("json_extract(other.metadata, '{BOUND_ROOT_METADATA_PATH}')"),
             "@root",
+            "other_mount.place",
         ),
     )
 });
@@ -86,22 +87,29 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         let execution_mode = materialization.execution_mode();
         // Before the bracket, open or not: an open bracket skips the begin's own check.
         assert_mode_offered(execution_mode, mount)?;
-        // A bind's workspace is born `preparing`, and a failed recording of a failure leaves one
-        // there; the write gate refuses `preparing`, so an open bracket checks the mount alone.
-        match (workspace.state, gate) {
-            (WorkspaceState::Preparing, BracketGate::Gated) => {
+        let selected = match &materialization {
+            RootMaterialization::ExistingWorktree(tree) => {
+                Some((tree.checkout.as_path(), Some(tree.as_ref())))
+            }
+            RootMaterialization::MovedBoundRoot(path, tree) => {
+                Some((path.as_path(), tree.as_deref()))
+            }
+            _ => None,
+        };
+        // A first bind already opened the bracket. A subsequent selection
+        // still records its own checkout before reading a branch or root.
+        let preparing = workspace.state == WorkspaceState::Preparing;
+        if gate == BracketGate::Gated {
+            if preparing {
                 self.workspaces.assert_mount_healthy(workspace_id).await?;
+            } else {
+                self.workspaces.assert_writable(workspace_id).await?;
             }
-            (WorkspaceState::Preparing, BracketGate::Ungated) => {}
-            (WorkspaceState::Ready | WorkspaceState::RootLost | WorkspaceState::Archived, gate) => {
-                // Before any git call, so a workspace that cannot take writes costs no spawn.
-                if gate == BracketGate::Gated {
-                    self.workspaces.assert_writable(workspace_id).await?;
-                }
-                self.workspaces
-                    .begin_root_preparation(workspace_id, execution_mode)
-                    .await?;
-            }
+        }
+        if !preparing || selected.is_some() {
+            self.workspaces
+                .begin_root_preparation(workspace, execution_mode, selected)
+                .await?;
         }
 
         let kept_root = materialization.kept_root_on_failure();
@@ -132,11 +140,16 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             mount,
             rebuild: match &materialized.provenance {
                 RootProvenance::Rebuilt(rebuilt) => Some((&rebuilt.publish, &rebuilt.branch)),
-                RootProvenance::Bound | RootProvenance::Created => None,
+                RootProvenance::Bound | RootProvenance::Created | RootProvenance::InCheckout(_) => {
+                    None
+                }
             },
-            tree: materialized
-                .worktree_id
-                .zip(materialized.registration.as_deref()),
+            tree: match &materialized.provenance {
+                RootProvenance::InCheckout(owner) => Some((owner.id, &owner.registration)),
+                _ => materialized
+                    .worktree_id
+                    .zip(materialized.registration.as_deref()),
+            },
             execution_root: materialized.execution_root.clone(),
             checkout_root: materialized.checkout_root.clone(),
             execution_mode: Some(materialized.execution_mode),

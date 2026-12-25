@@ -36,10 +36,14 @@ pub(crate) const ROOT_COMMIT_METADATA_PATH: &str = "$.rootCommit";
 /// the one metadata key that reaches the wire.
 pub(crate) const LAST_ERROR_METADATA_PATH: &str = "$.lastError";
 
-/// The JSON path in `workspaces.metadata` of the tree a worktree preparation is making, written
-/// before git makes it and cleared when a preparation begins or completes, so a preparation a stop
-/// cut short adopts that tree rather than making another.
+/// A preparation records the selected tree or the one it is about to create.
+/// A restart resumes that choice. Completion clears it.
 pub(crate) const PREPARING_WORKTREE_METADATA_PATH: &str = "$.preparingWorktreeId";
+
+/// The registered checkout, verified at admission. In a bound workspace this
+/// is only the enclosing checkout. The mode determines whether the workspace
+/// owns a provisioned branch context and may rebuild the tree.
+pub(crate) const CHECKOUT_TREE_METADATA_PATH: &str = "$.checkoutWorktreeId";
 
 /// The JSON path in `workspaces.metadata` of the folder the bind admitted, where a `boundRoot` run
 /// works. The bind writes it and nothing clears it.

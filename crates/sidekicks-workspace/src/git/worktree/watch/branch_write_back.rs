@@ -1,16 +1,36 @@
 //! The branch write-back: a branch changed in a working folder outside the app is written to the
 //! record of every session standing there whose recorded branch differs.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use sidekicks_contracts::git::shared::GitRefName;
-use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_contracts::repo::mount::{VcsType, WorkspaceState};
 use sidekicks_contracts::worktree::events::SessionBranchChangedPayload;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::events::session::appender::SessionEventLinkage;
 
+use super::tree_state::{checked_tree, read_standing_tree};
 use super::{WatchTarget, WatcherShared};
+use crate::git::worktree::occupancy::{standing_folder, workspace_tree_id};
 use crate::git::worktree::reads::read_current_branch;
+
+// The session may have switched folders between the Git read and the
+// event append. Even a personal checkout needs the same workspace and path.
+static STILL_WATCHING: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM workspaces AS viewer WHERE viewer.id = @workspace
+            AND viewer.session_id = @session AND viewer.repo_mount_id = @mount
+            AND viewer.state <> '{}' AND {} IS @tree AND {} = @checkout",
+        <&'static str>::from(WorkspaceState::Archived),
+        workspace_tree_id("viewer"),
+        standing_folder("viewer"),
+    )
+});
 
 /// The branch a folder was last seen on, and the check that writes a new one back.
 #[derive(Default)]
@@ -82,6 +102,44 @@ impl BranchWriteBack {
             if session.recorded_branch.as_ref().map(GitRefName::as_str) == branch.as_deref() {
                 continue;
             }
+            let id = session.worktree_id.map(|tree| tree.text());
+            let mut guards = vec![WriteStatement {
+                sql: Cow::Borrowed(STILL_WATCHING.as_str()),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@workspace", session.workspace_id.text().as_str()),
+                    text_binding("@session", session.session_id.text().as_str()),
+                    text_binding("@mount", target.repo_mount_id.text().as_str()),
+                    nullable_text_binding("@tree", id.as_ref().map(|id| id.as_str())),
+                    text_binding("@checkout", &target.folder.to_string_lossy()),
+                ]),
+                expected_row_count: Some(1),
+            }];
+            if let Some(id) = session.worktree_id {
+                let tree = match read_standing_tree(shared, target).await {
+                    Ok(Some(tree)) if tree.row.id == id => tree,
+                    Ok(_) => {
+                        has_failed = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "the watched session's checkout could not be read"
+                        );
+                        has_failed = true;
+                        continue;
+                    }
+                };
+                let Some(guard) = checked_tree(&shared.deps.git, &tree.row).await else {
+                    has_failed = true;
+                    continue;
+                };
+                guards.push(guard);
+            }
+            let linkage = SessionEventLinkage {
+                transactional_prelude: guards,
+                ..SessionEventLinkage::default()
+            };
             let payload = SessionBranchChangedPayload {
                 session_id: session.session_id,
                 repo_mount_id: target.repo_mount_id,
@@ -92,7 +150,7 @@ impl BranchWriteBack {
             if let Err(error) = shared
                 .deps
                 .events
-                .emit_branch_changed(payload, SessionEventLinkage::default())
+                .emit_branch_changed(payload, linkage)
                 .await
             {
                 has_failed = true;

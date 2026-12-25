@@ -526,7 +526,7 @@ fn live_folder_of(working: SessionWorkingFolder) -> Option<LiveFolder> {
     let (folder, repository) = working.working_folder.zip(working.repository)?;
     Some(LiveFolder {
         target: WatchTarget {
-            folder,
+            folder: repository.watch_folder(folder),
             repo_mount_id: repository.repo_mount_id,
             vcs_type: repository.vcs_type,
             place: working.place,

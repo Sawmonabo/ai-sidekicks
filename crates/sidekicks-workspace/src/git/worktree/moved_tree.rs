@@ -16,15 +16,12 @@
 //! - A move not followed, left apart or failed before the tree's row moved, has the old folder's
 //!   watch armed again, so a tree standing there is watched and one that is gone goes on as a root
 //!   that went.
-//! - git's record of the tree is repaired in its new folder, then the tree's row moves in one
-//!   write that reads, in the same transaction, its runs still under way.
-//! - Each such run's folders move with it, so its end captures, releases and reprobes the tree
-//!   where it stands; the run's provider goes on in the folder it has open, which moved with it.
-//! - Every session's pending move into the old folder is rewritten to the new one.
-//! - Each held workspace still in the old folder moves into the tree through the one move every
-//!   caller takes, which appends its preparation's events, so its session's folder and watch
-//!   follow.
-//! - A failure is logged and the rest goes on; a workspace left behind reads its folder as lost.
+//! - Git's record is repaired first. The tree, its active run paths and its
+//!   workspaces move in one transaction. A workspace with a moved execution
+//!   root waits for admission under its hold or by the next setup after a stop.
+//! - A bound workspace keeps its mode and any subfolder below the checkout.
+//!   Runs that outlive a workspace change keep following their own checkout.
+//! - Pending moves into the old folder follow the tree to its new folder.
 
 use std::borrow::Cow;
 use std::error::Error;
@@ -35,10 +32,9 @@ use std::sync::{Arc, LazyLock};
 use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
 use rusqlite::named_params;
-use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
@@ -47,49 +43,66 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, place_value, text_binding,
+    StatementBindings, StatementResult, WriteStatement, json_list_binding, nullable_text_binding,
+    place_value, text_binding,
 };
-use sidekicks_store::database::stored_column::{returned_parsed, returned_text, text_column};
+use sidekicks_store::database::stored_column::{
+    optional_text_column, returned_parsed, text_column,
+};
 use sidekicks_store::database::writer::DatabaseWriter;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
 use crate::execution_root::{ExecutionRootService, WorkspacePreparationHold};
 use crate::folder::absence::is_folder_gone;
-use crate::folder::canonical_path::folder_key;
-use crate::folder::moved_path::rebased_path;
+use crate::folder::moved_path::{RebasedWorkspace, WORKSPACE_PATH_COLUMNS, WorkspacePaths};
 use crate::git::process::GitRunner;
 use crate::git::worktree::branch_standing::{BranchStanding, DaemonTree, read_branch_standing};
 use crate::git::worktree::occupancy::repository_mounts_of;
-use crate::git::worktree::rows::standing_worktree_state_predicate;
+use crate::git::worktree::rows::{available_move_target, made_worktree_state_predicate};
 use crate::git::worktree::tree_records::hold_records_in;
-use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, TreeRegistration};
+use crate::git::worktree::tree_records::ownership::{
+    RegisteredWorktree, RegistrationRead, TreeRegistration, read_registration,
+};
+use crate::git::worktree::tree_records::publication::IssuedLink;
 use crate::git::worktree::watch::{MovedTree, WorkingFolderWatcher};
 use crate::project::list_feed::ProjectListFeed;
-use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
-use crate::trust_envelope::is_contained_within;
+use crate::repo::mount::reattach::RepoMountReattachService;
+use crate::row_guards::{CHECKOUT_TREE_METADATA_PATH, COMMON_DIR_METADATA_PATH};
+use crate::run_setup_gates::execution_root::run_workspace::RunWorkspace;
+use crate::service::checkout::CheckoutOwner;
+use crate::service::{WorkspaceService, WorkspaceServiceError};
+use crate::trust_envelope::same_location;
 
-/// The statements the tree-move follower keeps prepared on each read connection: its repository's
-/// live workspaces, and whether a tree's row still stands at its old folder.
-pub const MOVED_TREE_STATEMENT_CAPACITY: usize = 2;
+mod recovery;
+mod runs;
+
+pub use recovery::CheckoutRecovery;
+
+/// Statements for the live workspaces, active runs, original registration
+/// and moves whose reciprocal Git links were being written at a stop.
+pub const MOVED_TREE_STATEMENT_CAPACITY: usize = 4;
 
 // Reused before repair and at publication. A rebuild or discard takes
 // precedence over a late notification about its old checkout.
 static MOVABLE: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "tree.id = @worktree_id AND tree.repo_mount_id = @mount AND tree.fs_root = @old_root
+        "tree.id = @worktree_id AND tree.repo_mount_id = @repo_mount_id AND tree.fs_root = @old_root
          AND tree.git_registration IS NOT NULL AND tree.pending_rebuild IS NULL AND {}
+         AND (tree.pending_link IS NULL OR
+              json_extract(tree.pending_link, '$.checkout_move') = @checkout_root)
          AND mount.id = tree.repo_mount_id AND mount.state = '{}' AND mount.place IS @place
          AND NOT EXISTS (SELECT 1 FROM removed_worktrees
                           WHERE original_worktree_id = tree.id AND removed_at IS NULL)",
-        standing_worktree_state_predicate("tree"),
+        made_worktree_state_predicate("tree"),
         <&'static str>::from(RepoMountState::Attached),
     )
 });
 
 static SELECT_TREE_AT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'), tree.git_registration
+        "SELECT json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'), tree.git_registration,
+                tree.pending_link
            FROM worktrees AS tree JOIN repo_mounts AS mount ON mount.id = tree.repo_mount_id
           WHERE {}",
         MOVABLE.as_str()
@@ -98,67 +111,79 @@ static SELECT_TREE_AT_SQL: LazyLock<String> = LazyLock::new(|| {
 
 static MOVE_TREE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE worktrees AS tree SET fs_root = @new_root, updated_at = @now,
-            git_registration = @next
+        "UPDATE worktrees AS tree SET fs_root = @checkout_root, updated_at = @now,
+            git_registration = @next, pending_link = NULL
            FROM repo_mounts AS mount WHERE {}
-            AND tree.git_registration = @registration
-            AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') = @common",
-        MOVABLE.as_str()
+            AND tree.git_registration = @registration AND tree.pending_link IS @issued
+            AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') = @common
+            AND {available}",
+        MOVABLE.as_str(),
+        available = available_move_target(),
     )
 });
 
-// The tree's runs still under way, with the folders each works in.
-const SELECT_LIVE_TREE_RUNS_SQL: &str = "SELECT run_id, session_id, execution_root, checkout_root
-   FROM run_execution_contexts
-  WHERE worktree_id = @worktree_id AND released_at IS NULL
-  ORDER BY created_at ASC, run_id ASC";
+// Only the current checkout owns these paths. A proposed creation can
+// already have a preparing id while the stored path belongs to its source.
+static SELECTED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "repo_mount_id IN ({}) AND state <> '{}'
+           AND json_extract(metadata, '{CHECKOUT_TREE_METADATA_PATH}') IS @tree",
+        repository_mounts_of("@repo_mount_id"),
+        <&'static str>::from(WorkspaceState::Archived),
+    )
+});
 
-// The stored folders of the live workspaces on every mount of the mount's repository, in the
-// order their holds are taken.
 static SELECT_REPOSITORY_WORKSPACES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, fs_root, json_extract(metadata, '{CHECKOUT_ROOT_METADATA_PATH}')
-   FROM workspaces
-  WHERE repo_mount_id IN ({mounts}) AND state <> '{archived}'
-  ORDER BY id",
-        mounts = repository_mounts_of("@repo_mount_id"),
-        archived = <&'static str>::from(WorkspaceState::Archived),
+        "SELECT {} FROM workspaces WHERE {} ORDER BY id",
+        WORKSPACE_PATH_COLUMNS.as_str(),
+        SELECTED.as_str(),
     )
 });
 
-// One run's folders carried to the tree's new folder, while the run is under way and its folders
-// are still the ones read.
-const MOVE_RUN_SQL: &str = "UPDATE run_execution_contexts
-    SET execution_root = @execution_root, checkout_root = @checkout_root
-  WHERE run_id = @run_id AND released_at IS NULL AND execution_root = @read_execution_root
-    AND checkout_root = @read_checkout_root";
+// An arriving or departing workspace invalidates this move even when its
+// path is spelled differently. An unrelated checkout can reuse the old name.
+static LEFT_BEHIND_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM workspaces WHERE ({}) <> (id IN (SELECT value FROM json_each(@ids)))
+         LIMIT 1",
+        SELECTED.as_str(),
+    )
+});
 
-// The position of the runs' read in the row's write.
-const TREE_RUNS_STATEMENT: usize = 1;
+const MOVED_RUNS_STATEMENT: usize = 1;
 
-/// The sessions' pending working-folder moves a tree's move carries, which the session crate
-/// implements. Fails with the implementation's own failure.
+/// A checkout's guarded transfer and the remaining session notices to commit with it.
+pub struct TreeMoveWrite<'a> {
+    /// The verified worktree whose name changed.
+    pub tree: WorktreeId,
+    /// The verified new name.
+    pub new_root: &'a Path,
+    /// Move the tree, workspaces and live runs before any pending move events.
+    pub statements: Vec<WriteStatement>,
+}
+
+/// Results from the checkout move prelude, in statement order.
+pub type TreeMoveResult = Result<Vec<StatementResult>, Box<dyn Error + Send + Sync>>;
+
+/// The session owner adds the guarded pending moves and their notices.
 pub trait PendingFolderMoves: Send + Sync {
-    /// Rewrites every session's pending move into `old_root`, the whole tree, to `new_root`, each
-    /// with the event saying so.
-    fn follow_tree_move<'a>(
-        &'a self,
-        place: Option<&'a Place>,
-        old_root: &'a Path,
-        new_root: &'a Path,
-    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
+    /// Commit the entire transfer or fail without publishing any of its rows.
+    fn commit_tree_move<'a>(&'a self, change: TreeMoveWrite<'a>) -> BoxFuture<'a, TreeMoveResult>;
 }
 
 /// What the tree-move follower runs with; `W` is the worktree setup card's file watch.
 pub struct MovedTreeFollowerDeps<W = RecommendedWatcher> {
+    /// The writer that records each Git link before its rename.
+    pub writer: Arc<DatabaseWriter>,
     /// The read pool, sized with [`MOVED_TREE_STATEMENT_CAPACITY`].
     pub reads: Arc<DatabaseReadPool>,
-    /// The writer the rows move through.
-    pub writer: Arc<DatabaseWriter>,
     /// The git that repairs the moved tree's record.
     pub git: GitRunner,
-    /// The one move a workspace takes into a tree its repository has.
+    /// The owner of workspace preparation holds.
     pub execution_roots: Arc<ExecutionRootService<W>>,
+    /// The same admission used for workspaces following a moved repository.
+    pub reattach: Arc<RepoMountReattachService<W>>,
     /// The live projects list, told when a run's folder moved without an event.
     pub list_feed: Arc<ProjectListFeed>,
     /// The sessions' pending moves the tree's move carries.
@@ -171,10 +196,11 @@ pub struct MovedTreeFollowerDeps<W = RecommendedWatcher> {
 /// Follows each worktree moved while the service runs, as the working-folder watch or a run's
 /// setup finds it.
 pub struct MovedTreeFollower<W = RecommendedWatcher> {
-    reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
+    reads: Arc<DatabaseReadPool>,
     git: GitRunner,
     execution_roots: Arc<ExecutionRootService<W>>,
+    reattach: Arc<RepoMountReattachService<W>>,
     list_feed: Arc<ProjectListFeed>,
     pending_moves: Arc<dyn PendingFolderMoves>,
     folder_watch: Arc<WorkingFolderWatcher<W>>,
@@ -200,6 +226,86 @@ pub(crate) struct GoneTree {
     pub(crate) place: Option<Place>,
 }
 
+impl GoneTree {
+    /// The exact tree a session was using or requested, including through another mount.
+    pub(crate) fn registered(owner: CheckoutOwner, place: Option<Place>) -> Self {
+        Self {
+            worktree_id: owner.id,
+            repo_mount_id: owner.mount,
+            repository: owner.repository,
+            old_root: owner.checkout,
+            registration: Some(owner.registration),
+            branch: owner.head_branch,
+            place,
+        }
+    }
+
+    /// Prefer a handle opened for this registration. A Git move can
+    /// rewrite both links while still preserving the held checkout.
+    pub(crate) async fn standing<W: Watcher + Send + 'static>(
+        &self,
+        git: &GitRunner,
+        watcher: Option<&WorkingFolderWatcher<W>>,
+    ) -> io::Result<BranchStanding> {
+        let place = self.place.as_ref();
+        if let (Some(watcher), Some(owner)) = (watcher, self.registration.as_ref())
+            && let Some(moved) = watcher
+                .locate_held_tree(
+                    place,
+                    &self.old_root,
+                    self.repo_mount_id,
+                    self.worktree_id,
+                    owner,
+                )
+                .await
+                .map_err(io::Error::other)?
+        {
+            return Ok(BranchStanding::InTree(moved.new_root));
+        }
+        read_branch_standing(
+            git,
+            place,
+            &self.repository,
+            DaemonTree {
+                branch: &self.branch,
+                folder: &self.old_root,
+                registration: self.registration.as_ref(),
+            },
+        )
+        .await
+        .map_err(io::Error::other)
+    }
+
+    /// Locate the verified checkout elsewhere. A failed read is not proof
+    /// of deletion.
+    pub(crate) async fn locate<W: Watcher + Send + 'static>(
+        &self,
+        git: &GitRunner,
+        watcher: &WorkingFolderWatcher<W>,
+    ) -> io::Result<Option<MovedTree>> {
+        let place = self.place.as_ref();
+        let holder = self.standing(git, Some(watcher)).await?;
+        let BranchStanding::InTree(holder) = holder else {
+            return Ok(None);
+        };
+        let new_root = match crate::wsl::real_path(git, place, &holder).await {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if same_location(place, &self.old_root, &new_root) {
+            return Ok(None);
+        }
+        Ok(Some(MovedTree {
+            worktree_id: self.worktree_id,
+            repo_mount_id: self.repo_mount_id,
+            old_root: self.old_root.clone(),
+            new_root,
+            place: self.place.clone(),
+        }))
+    }
+}
+
 /// Why a moved tree's row or the live workspaces in it could not be read.
 #[derive(Debug, thiserror::Error)]
 enum MovedTreeReadError {
@@ -211,22 +317,15 @@ enum MovedTreeReadError {
     Row(#[from] rusqlite::Error),
 }
 
-// One run under way in the moved tree, as read.
-struct LiveTreeRun {
-    run_id: String,
-    session_id: SessionId,
-    execution_root: String,
-    checkout_root: String,
-}
-
 impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
     /// The follower over `deps`.
     pub fn new(deps: MovedTreeFollowerDeps<W>) -> Self {
         Self {
-            reads: deps.reads,
             writer: deps.writer,
+            reads: deps.reads,
             git: deps.git,
             execution_roots: deps.execution_roots,
+            reattach: deps.reattach,
             list_feed: deps.list_feed,
             pending_moves: deps.pending_moves,
             folder_watch: deps.folder_watch,
@@ -259,34 +358,46 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         }
     }
 
+    /// Locate a selected or bound checkout by its recorded owner. Its mount
+    /// can differ from the session's mount of the same repository.
+    pub(crate) async fn follow_recorded_checkout(
+        &self,
+        service: &WorkspaceService,
+        workspace: &RunWorkspace,
+        tree: WorktreeId,
+    ) -> Result<(), WorkspaceServiceError> {
+        if let Some(owner) = service
+            .recorded_checkout(workspace.repo_mount_id, tree)
+            .await?
+            && is_folder_gone(&self.git, workspace.place.as_ref(), &owner.checkout)
+                .await
+                .map_err(WorkspaceServiceError::Folder)?
+        {
+            service.assert_mount_healthy(workspace.id).await?;
+            self.follow_gone_tree(&GoneTree::registered(owner, workspace.place.clone()))
+                .await;
+        }
+        Ok(())
+    }
+
     /// Follows `gone`, a tree whose folder a run's setup found gone, to where it stands now, and
     /// returns once that follow ends: where the working-folder watch's open handle on it reads it,
     /// else the folder git lists its branch checked out in, which stands. A follow of the old
     /// folder already under way is waited for first. A tree found nowhere is left as it is, and
     /// every failure is logged, so the run's setup goes on as it would have.
-    pub(crate) async fn follow_gone_tree(&self, gone: &GoneTree) {
+    async fn follow_gone_tree(&self, gone: &GoneTree) {
         let follow_hold = self.follow_lock.acquire(gone.old_root.clone()).await;
-        let held = match self
-            .folder_watch
-            .locate_held_tree(gone.place.as_ref(), &gone.old_root, gone.repo_mount_id)
-            .await
-        {
-            Ok(held) => held,
+        let moved = match gone.locate(&self.git, &self.folder_watch).await {
+            Ok(Some(moved)) => moved,
+            Ok(None) => return,
             Err(error) => {
                 tracing::warn!(
                     worktree_id = %gone.worktree_id,
                     error = &error as &(dyn Error + 'static),
-                    "where the watch holds a gone worktree could not be read"
+                    "the moved worktree could not be located"
                 );
-                None
+                return;
             }
-        };
-        let moved = match held {
-            Some(moved) => moved,
-            None => match self.find_branch_tree(gone).await {
-                Some(moved) => moved,
-                None => return,
-            },
         };
         self.follow_unfollowed(&follow_hold, &moved).await;
     }
@@ -301,7 +412,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
     // row left the old folder meanwhile, which a follow of it did.
     async fn follow_unfollowed(&self, _follow_hold: &KeyHold<'_, PathBuf>, moved: &MovedTree) {
         match self.registration(moved).await {
-            Ok(Some(owner)) => self.follow(moved, &owner).await,
+            Ok(Some((owner, _))) => self.follow(moved, &owner).await,
             Ok(None) => {}
             Err(error) => tracing::warn!(
                 worktree_id = %moved.worktree_id,
@@ -314,80 +425,13 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
     async fn registration(
         &self,
         moved: &MovedTree,
-    ) -> Result<Option<RegisteredWorktree>, MovedTreeReadError> {
+    ) -> Result<Option<(RegisteredWorktree, Option<IssuedLink>)>, MovedTreeReadError> {
         let moved = moved.clone();
         self.reads
             .read(ReadLength::Short, move |connection| {
                 read_registration_at(connection, &moved)
             })
             .await
-    }
-
-    // The move of `gone` to the folder git lists its branch checked out in, where the tree git
-    // reads there is `gone` itself by git's id for it; `None` when the branch stands anywhere else,
-    // and on a failure, which is logged.
-    async fn find_branch_tree(&self, gone: &GoneTree) -> Option<MovedTree> {
-        let standing = read_branch_standing(
-            &self.git,
-            gone.place.as_ref(),
-            &gone.repository,
-            DaemonTree {
-                branch: &gone.branch,
-                folder: &gone.old_root,
-                registration: gone.registration.as_ref(),
-            },
-        )
-        .await;
-        let holder = match standing {
-            Ok(BranchStanding::InTree(holder)) => holder,
-            Ok(BranchStanding::Gone | BranchStanding::Free | BranchStanding::Elsewhere(_)) => {
-                return None;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    worktree_id = %gone.worktree_id,
-                    error = &error as &(dyn Error + 'static),
-                    "where a gone worktree's branch stands could not be read to find the worktree"
-                );
-                return None;
-            }
-        };
-        // A folder gone since git named it does not stand; any other failure to resolve it is
-        // logged.
-        let new_root = match crate::wsl::real_path(&self.git, gone.place.as_ref(), &holder).await {
-            Ok(new_root) => new_root,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                tracing::warn!(
-                    worktree_id = %gone.worktree_id,
-                    error = &error as &(dyn Error + 'static),
-                    "the folder a gone worktree's branch is checked out in could not be resolved"
-                );
-                return None;
-            }
-        };
-        let (old_key, new_key) = (
-            folder_key(&self.git, gone.place.as_ref(), &gone.old_root).await,
-            folder_key(&self.git, gone.place.as_ref(), &new_root).await,
-        );
-        match (old_key, new_key) {
-            (Ok(old_key), Ok(new_key)) if old_key != new_key => Some(MovedTree {
-                worktree_id: gone.worktree_id,
-                repo_mount_id: gone.repo_mount_id,
-                old_root: gone.old_root.clone(),
-                new_root,
-                place: gone.place.clone(),
-            }),
-            (Ok(_), Ok(_)) => None,
-            (Err(error), _) | (_, Err(error)) => {
-                tracing::warn!(
-                    worktree_id = %gone.worktree_id,
-                    error = &error as &(dyn Error + 'static),
-                    "a gone worktree's folders could not be resolved to compare them"
-                );
-                None
-            }
-        }
     }
 
     // Follows the tree as `follow_held` does, then arms the old folder's watch again where the
@@ -418,31 +462,30 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         // holds, either ran first and is seen below or waits until every workspace has moved.
         // Each other holder takes one hold at a time, so the id order cannot wait on itself.
         let mut holds = Vec::with_capacity(read.len());
-        for workspace_id in read {
-            holds.push(self.execution_roots.hold_preparation(workspace_id).await);
+        for workspace in read {
+            holds.push(self.execution_roots.hold_preparation(workspace.id()).await);
         }
-        // One standing there again was rebuilt before the holds were taken, so the moved copy is
-        // left apart, as is everything when the folder cannot be read within the read ceiling.
-        match is_folder_gone(&self.git, moved.place.as_ref(), &moved.old_root).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(
-                    worktree_id = %moved.worktree_id,
-                    "a moved worktree's old folder was made again first, so the moved copy is \
-                     left apart"
-                );
-                return false;
+        // A workspace may have moved out while its hold was awaited. Never
+        // overwrite its newer choice or pick up a new arrival without a hold.
+        let workspaces = match self.read_workspaces_in(moved).await {
+            Ok(current)
+                if current.iter().all(|row| {
+                    holds
+                        .binary_search_by_key(&row.id(), WorkspacePreparationHold::workspace_id)
+                        .is_ok()
+                }) =>
+            {
+                current
             }
+            Ok(_) => return false,
             Err(error) => {
                 tracing::warn!(
-                    worktree_id = %moved.worktree_id,
                     error = &error as &(dyn Error + 'static),
-                    "a moved worktree's old folder could not be read, so the moved copy is left \
-                     apart"
+                    "the workspaces in a moved checkout could not be rechecked"
                 );
                 return false;
             }
-        }
+        };
         let records = match hold_records_in(&self.git, moved.place.as_ref(), &owner.common).await {
             Ok(hold) => hold,
             Err(error) => {
@@ -453,58 +496,44 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
                 return false;
             }
         };
-        let held = match self
-            .folder_watch
-            .move_proof(moved, &owner.registration)
-            .await
-        {
-            Ok(held) => held,
+        let Some((next, issued)) = self.repair_move(moved, owner).await else {
+            return false;
+        };
+        let live = match runs::checked_moves(&self.git, &self.reads, moved, &owner.common).await {
+            Ok(live) => live,
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
-                    "the moved worktree's handle could not be located"
+                    "a run could not follow the moved worktree"
                 );
                 return false;
             }
         };
-        match self.registration(moved).await {
-            Ok(Some(now)) if &now == owner => {}
-            Ok(_) => return false,
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the moved worktree's registration could not be rechecked"
-                );
-                return false;
-            }
+        let place = moved.place.as_ref();
+        let (old, current) = tokio::join!(
+            crate::wsl::entry_kind(&self.git, place, &moved.old_root),
+            read_registration(&self.git, place, &moved.new_root, RegistrationRead::Check)
+        );
+        if !matches!(old, Ok(None)) || !matches!(current, Ok(Some(ref pair)) if pair == &next) {
+            tracing::warn!(
+                worktree_id = %moved.worktree_id,
+                "the moved checkout could not be verified after checking its live runs"
+            );
+            return false;
         }
-        let next = match owner
-            .follow(
-                &self.git,
-                moved.place.as_ref(),
-                &moved.old_root,
-                &moved.new_root,
-                held.as_deref(),
-            )
-            .await
-        {
-            Ok(next) => next,
-            Err(error) => {
-                tracing::warn!(
-                    worktree_id = %moved.worktree_id,
-                    error = &error as &(dyn Error + 'static),
-                    "the moved worktree could not be verified or repaired"
-                );
-                return false;
-            }
+        let statements =
+            tree_move_statements(moved, owner, &next, issued.as_ref(), &workspaces, live);
+        let change = TreeMoveWrite {
+            tree: moved.worktree_id,
+            new_root: &moved.new_root,
+            statements,
         };
-        let statements = tree_move_statements(moved, owner, &next);
-        let results = match self.writer.write(statements).await {
+        let results = match self.pending_moves.commit_tree_move(change).await {
             Ok(results) => results,
             Err(error) => {
                 tracing::warn!(
                     worktree_id = %moved.worktree_id,
-                    error = &error as &(dyn Error + 'static),
+                    error = &*error as &(dyn Error + 'static),
                     "a moved worktree's row could not follow it, so its workspaces read their \
                      folder as lost"
                 );
@@ -512,28 +541,21 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
             }
         };
         drop(records);
-        let rows = results
-            .get(TREE_RUNS_STATEMENT)
-            .map_or(&[][..], |result| result.rows.as_slice());
-        match read_live_tree_runs(rows) {
-            Ok(runs) => self.move_runs(moved, runs).await,
+        let sessions = results
+            .get(MOVED_RUNS_STATEMENT)
+            .into_iter()
+            .flat_map(|result| &result.rows)
+            .map(|row| returned_parsed(row, 0, SessionId::new))
+            .collect::<rusqlite::Result<Vec<_>>>();
+        match sessions {
+            Ok(ids) if !ids.is_empty() => self.list_feed.refresh_sessions(&ids),
+            Ok(_) => {}
             Err(error) => tracing::warn!(
                 error = &error as &(dyn Error + 'static),
-                "a moved worktree's runs could not be read, so their folders are not moved"
+                "the sessions of runs in a moved worktree could not be read"
             ),
         }
-        if let Err(error) = self
-            .pending_moves
-            .follow_tree_move(moved.place.as_ref(), &moved.old_root, &moved.new_root)
-            .await
-        {
-            tracing::warn!(
-                worktree_id = %moved.worktree_id,
-                error = &*error as &(dyn Error + 'static),
-                "the pending moves into a moved worktree could not follow it"
-            );
-        }
-        self.move_workspaces(moved, &holds).await;
+        self.admit_workspaces(&holds, &workspaces).await;
         true
     }
 
@@ -553,31 +575,22 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         }
     }
 
-    // Moves each held workspace still in the old folder into the tree, read again under the holds,
-    // so one that moved out before its hold was taken stays where it went.
-    async fn move_workspaces(&self, moved: &MovedTree, holds: &[WorkspacePreparationHold<'_>]) {
-        let standing = match self.read_workspaces_in(moved).await {
-            Ok(standing) => standing,
-            Err(error) => {
-                tracing::warn!(
-                    worktree_id = %moved.worktree_id,
-                    error = &error as &(dyn Error + 'static),
-                    "a moved worktree's workspaces could not be read, so they read their folder \
-                     as lost"
-                );
-                return;
-            }
-        };
+    // Each workspace keeps the rebased paths and mode in its own row. Its
+    // setup gate can complete the same admission after a service restart.
+    async fn admit_workspaces(
+        &self,
+        holds: &[WorkspacePreparationHold<'_>],
+        moved: &[RebasedWorkspace],
+    ) {
         for hold in holds {
             let workspace_id = hold.workspace_id();
-            if !standing.contains(&workspace_id) {
+            if moved
+                .binary_search_by_key(&workspace_id, RebasedWorkspace::id)
+                .is_err()
+            {
                 continue;
             }
-            if let Err(error) = self
-                .execution_roots
-                .move_to_folder_held(hold, &moved.new_root)
-                .await
-            {
+            if let Err(error) = self.reattach.prepare_moved_workspace_held(hold).await {
                 tracing::warn!(
                     %workspace_id,
                     error = &error as &(dyn Error + 'static),
@@ -587,173 +600,106 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         }
     }
 
-    // The live workspaces on any mount of the tree's repository whose root or checkout sits in its
-    // old folder, by id.
     async fn read_workspaces_in(
         &self,
         moved: &MovedTree,
-    ) -> Result<Vec<WorkspaceId>, MovedTreeReadError> {
-        let repo_mount_id = moved.repo_mount_id;
-        let old_root = moved.old_root.clone();
-        let place = moved.place.clone();
+    ) -> Result<Vec<RebasedWorkspace>, MovedTreeReadError> {
+        let moved = moved.clone();
         self.reads
             .read(ReadLength::Short, move |connection| {
                 let mut statement = connection.prepare_cached(&SELECT_REPOSITORY_WORKSPACES_SQL)?;
                 let rows = statement.query_map(
-                    named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
-                    |row| {
-                        Ok((
-                            text_column(row, 0, |text| WorkspaceId::new(&text))?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
+                    named_params! {
+                        "@repo_mount_id": moved.repo_mount_id.text().as_str(),
+                        "@tree": moved.worktree_id.text().as_str(),
                     },
+                    WorkspacePaths::read,
                 )?;
-                let is_in_tree = |folder: Option<&String>| {
-                    folder.is_some_and(|folder| match place.as_ref() {
-                        Some(Place::Wsl(_)) => {
-                            crate::trust_envelope::linux_suffix(folder, &old_root.to_string_lossy())
-                                .is_some()
-                        }
-                        _ => is_contained_within(Path::new(folder), &old_root),
-                    })
-                };
                 let mut workspaces = Vec::new();
                 for row in rows {
-                    let (workspace_id, root, checkout) = row?;
-                    if is_in_tree(root.as_ref()) || is_in_tree(checkout.as_ref()) {
-                        workspaces.push(workspace_id);
+                    let paths = row?;
+                    let place = moved.place.as_ref();
+                    if paths.has_checkout(place, &moved.old_root) {
+                        workspaces.push(paths.rebase(place, &moved.old_root, &moved.new_root));
                     }
                 }
                 Ok(workspaces)
             })
             .await
     }
-
-    // Carries each run's folders into the new folder, then tells the projects list of the
-    // sessions whose run moved.
-    async fn move_runs(&self, moved: &MovedTree, runs: Vec<LiveTreeRun>) {
-        let rebase = |path: &str| {
-            rebased_path(
-                moved.place.as_ref(),
-                Path::new(path),
-                &moved.old_root,
-                &moved.new_root,
-            )
-        };
-        let mut statements = Vec::with_capacity(runs.len());
-        let mut sessions = Vec::with_capacity(runs.len());
-        for run in runs {
-            let (Some(execution_root), Some(checkout_root)) =
-                (rebase(&run.execution_root), rebase(&run.checkout_root))
-            else {
-                continue;
-            };
-            statements.push(WriteStatement {
-                sql: Cow::Borrowed(MOVE_RUN_SQL),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@run_id", &run.run_id),
-                    text_binding("@execution_root", &execution_root),
-                    text_binding("@checkout_root", &checkout_root),
-                    text_binding("@read_execution_root", &run.execution_root),
-                    text_binding("@read_checkout_root", &run.checkout_root),
-                ]),
-                // A run that ended meanwhile is passed over.
-                expected_row_count: None,
-            });
-            sessions.push(run.session_id);
-        }
-        if statements.is_empty() {
-            return;
-        }
-        match self.writer.write(statements).await {
-            Ok(results) => {
-                let moved_sessions: Vec<SessionId> = results
-                    .iter()
-                    .zip(sessions)
-                    .filter(|(result, _)| result.row_count > 0)
-                    .map(|(_, session_id)| session_id)
-                    .collect();
-                self.list_feed.refresh_sessions(&moved_sessions);
-            }
-            Err(error) => tracing::warn!(
-                worktree_id = %moved.worktree_id,
-                error = &error as &(dyn Error + 'static),
-                "the folders of a moved worktree's runs could not follow it"
-            ),
-        }
-    }
 }
 
-// The row's write: the tree's row moved, then its runs read.
+// Recheck the selected workspaces in the transfer's transaction.
 fn tree_move_statements(
     moved: &MovedTree,
     owner: &RegisteredWorktree,
     next: &TreeRegistration,
+    issued: Option<&IssuedLink>,
+    workspaces: &[RebasedWorkspace],
+    live: [WriteStatement; 2],
 ) -> Vec<WriteStatement> {
-    let worktree_id = text_binding("@worktree_id", moved.worktree_id.text().as_str());
-    let statement = |sql: Cow<'static, str>, bindings, expected_row_count| WriteStatement {
-        sql,
-        bindings: StatementBindings::Named(bindings),
-        expected_row_count,
-    };
-    vec![
-        statement(
-            Cow::Borrowed(MOVE_TREE_SQL.as_str()),
-            vec![
-                worktree_id.clone(),
-                text_binding("@mount", moved.repo_mount_id.text().as_str()),
-                (Cow::Borrowed("@place"), place_value(moved.place.as_ref())),
-                text_binding("@common", &owner.common.to_string_lossy()),
-                text_binding("@registration", &owner.registration.text()),
-                text_binding("@next", &next.text()),
-                text_binding("@old_root", &moved.old_root.to_string_lossy()),
-                text_binding("@new_root", &moved.new_root.to_string_lossy()),
-                text_binding("@now", WireInstant::now().as_str()),
-            ],
-            Some(1),
-        ),
-        statement(
-            Cow::Borrowed(SELECT_LIVE_TREE_RUNS_SQL),
-            vec![worktree_id],
-            None,
-        ),
-    ]
+    let ids = workspaces
+        .iter()
+        .map(RebasedWorkspace::id)
+        .collect::<Vec<_>>();
+    let now = WireInstant::now();
+    let mount = text_binding("@repo_mount_id", moved.repo_mount_id.text().as_str());
+    let worktree = text_binding("@worktree_id", moved.worktree_id.text().as_str());
+    let common = text_binding("@common", &owner.common.to_string_lossy());
+    let mut statements = vec![WriteStatement {
+        sql: Cow::Borrowed(MOVE_TREE_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![
+            worktree,
+            mount.clone(),
+            (Cow::Borrowed("@place"), place_value(moved.place.as_ref())),
+            common,
+            text_binding("@registration", &owner.registration.text()),
+            text_binding("@next", &next.text()),
+            nullable_text_binding("@issued", issued.map(IssuedLink::text).as_deref()),
+            text_binding("@old_root", &moved.old_root.to_string_lossy()),
+            text_binding("@checkout_root", &moved.new_root.to_string_lossy()),
+            text_binding("@now", now.as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }];
+    statements.extend(live);
+    statements.extend(workspaces.iter().map(|row| row.statement(None, &now)));
+    statements.push(WriteStatement {
+        sql: Cow::Borrowed(LEFT_BEHIND_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![
+            mount,
+            text_binding("@tree", moved.worktree_id.text().as_str()),
+            json_list_binding("@ids", &ids),
+        ]),
+        expected_row_count: Some(0),
+    });
+    statements
 }
 
 // The registration only while its row and mount still stand at the original place.
 fn read_registration_at(
     connection: &Connection,
     moved: &MovedTree,
-) -> Result<Option<RegisteredWorktree>, MovedTreeReadError> {
+) -> Result<Option<(RegisteredWorktree, Option<IssuedLink>)>, MovedTreeReadError> {
     Ok(connection
         .prepare_cached(&SELECT_TREE_AT_SQL)?
         .query_row(
             named_params! {
                 "@worktree_id": moved.worktree_id.text().as_str(),
-                "@mount": moved.repo_mount_id.text().as_str(),
+                "@repo_mount_id": moved.repo_mount_id.text().as_str(),
                 "@place": place_value(moved.place.as_ref()),
                 "@old_root": moved.old_root.to_string_lossy().as_ref(),
+                "@checkout_root": moved.new_root.to_string_lossy().as_ref(),
             },
             |row| {
-                Ok(RegisteredWorktree {
-                    common: PathBuf::from(row.get::<_, String>(0)?),
-                    registration: text_column(row, 1, TreeRegistration::parse)?,
-                })
+                Ok((
+                    RegisteredWorktree {
+                        common: PathBuf::from(row.get::<_, String>(0)?),
+                        registration: text_column(row, 1, TreeRegistration::parse)?,
+                    },
+                    optional_text_column(row, 2, IssuedLink::parse)?,
+                ))
             },
         )
         .optional()?)
-}
-
-fn read_live_tree_runs(rows: &[Vec<Value>]) -> rusqlite::Result<Vec<LiveTreeRun>> {
-    rows.iter()
-        .map(|row| {
-            Ok(LiveTreeRun {
-                run_id: returned_text(row, 0)?.to_owned(),
-                session_id: returned_parsed(row, 1, SessionId::new)?,
-                execution_root: returned_text(row, 2)?.to_owned(),
-                checkout_root: returned_text(row, 3)?.to_owned(),
-            })
-        })
-        .collect()
 }

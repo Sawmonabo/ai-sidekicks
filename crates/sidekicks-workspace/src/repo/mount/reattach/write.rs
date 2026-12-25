@@ -23,6 +23,7 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::returned_parsed;
 
 use super::moved_captures::CAPTURES_MOVED_FROM_METADATA_PATH;
+use crate::folder::moved_path::RebasedWorkspace;
 use crate::git::turn_snapshot::capture_folder::carry::CaptureMove;
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
 use crate::repo::mount::SELECT_IDENTITY_HOLDER_SQL;
@@ -33,8 +34,9 @@ use crate::repo::mount::health::first_verdict::{
 use crate::repo::mount::service::detach::{MOUNT_CAN_TRANSFER, SELECT_NEWEST_RUN_SQL};
 use crate::repo::root_resolver::vcs_type_of;
 use crate::row_guards::{
-    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
-    LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH, ROOT_COMMIT_METADATA_PATH,
+    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
+    COMMON_DIR_METADATA_PATH, LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
+    ROOT_COMMIT_METADATA_PATH,
 };
 
 /// The position of the write's running check, whose refusal names the run that holds the project.
@@ -145,7 +147,8 @@ static BIND_PLAIN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE workspaces
     SET execution_mode = '{}',
         fs_root = CASE WHEN fs_root IS NOT NULL THEN @canonical_root END,
-        metadata = json_set(json_remove(metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
+        metadata = json_set(json_remove(metadata, '{PREPARING_WORKTREE_METADATA_PATH}',
+                                        '{CHECKOUT_TREE_METADATA_PATH}'),
                             '{BOUND_ROOT_METADATA_PATH}', @canonical_root,
                             '{CHECKOUT_ROOT_METADATA_PATH}', @canonical_root)
   WHERE repo_mount_id = @new_repo_mount_id AND state <> '{}'",
@@ -163,6 +166,7 @@ static BEGIN_MOVED_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
     SET state = CASE WHEN execution_mode = '{provisioned}' AND EXISTS (
             SELECT 1 FROM worktrees AS tree
             WHERE tree.repo_mount_id = @repo_mount_id AND tree.fs_root = workspaces.fs_root
+              AND tree.id = json_extract(workspaces.metadata, '{CHECKOUT_TREE_METADATA_PATH}')
               AND tree.pending_rebuild IS NOT NULL)
           THEN '{lost}' ELSE '{}' END,
         metadata = json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'),
@@ -243,26 +247,6 @@ static CLEAR_TAKEN_CARRY_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A moved workspace's paths inside the old root, carried to the new one; the root guard leaves a
-// row whose root changed since it was read to its admission.
-const REBASE_WORKSPACE_SQL: &str = "UPDATE workspaces
-    SET fs_root = coalesce(@fs_root, fs_root), metadata = json_patch(metadata, @metadata_patch),
-        updated_at = @now
-  WHERE id = @workspace_id AND repo_mount_id = @new_repo_mount_id AND fs_root IS @read_fs_root";
-
-/// One moved workspace whose stored paths sit inside the old root, with those paths in the new
-/// root.
-pub(super) struct RebasedWorkspace {
-    /// The workspace.
-    pub(super) workspace_id: WorkspaceId,
-    /// Its root as read before the write.
-    pub(super) read_fs_root: Option<String>,
-    /// Its root in the new folder; `None` keeps the stored one.
-    pub(super) fs_root: Option<String>,
-    /// The metadata members that move, as the JSON object `json_patch` merges.
-    pub(super) metadata_patch: String,
-}
-
 /// What the write's statements bind: each binds only the names its SQL holds.
 pub(super) struct ReattachBindings {
     /// The mount re-attached.
@@ -282,7 +266,7 @@ pub(super) struct ReattachBindings {
     /// The first commit of the repository there now, `None` while it has none.
     pub(super) root_commit: Option<String>,
     /// The workspaces whose paths move with the root; none for a re-attach in place.
-    pub(super) rebased_workspaces: Vec<RebasedWorkspace>,
+    pub(super) rebased_workspaces: Option<Vec<RebasedWorkspace>>,
     /// The full set read before the move, including trees that will be retired.
     pub(super) live_worktrees: String,
     /// The paths and registrations that move.
@@ -327,7 +311,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
         statement(
             SELECT_MOVED_WORKSPACES_SQL.as_str(),
             vec![mount.clone()],
-            None,
+            bindings.rebased_workspaces.as_ref().map(Vec::len),
         ),
         statement(
             DETACH_OLD_MOUNT_SQL.as_str(),
@@ -416,20 +400,13 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
         statements.push(statement(CLEAR_TAKEN_CARRY_SQL.as_str(), vec![mount], None));
     }
     // Last, so every statement position named above holds.
-    statements.extend(bindings.rebased_workspaces.iter().map(|rebased| {
-        statement(
-            REBASE_WORKSPACE_SQL,
-            vec![
-                nullable_text_binding("@fs_root", rebased.fs_root.as_deref()),
-                text_binding("@metadata_patch", &rebased.metadata_patch),
-                now.clone(),
-                text_binding("@workspace_id", rebased.workspace_id.text().as_str()),
-                new_mount.clone(),
-                nullable_text_binding("@read_fs_root", rebased.read_fs_root.as_deref()),
-            ],
-            None,
-        )
-    }));
+    statements.extend(
+        bindings
+            .rebased_workspaces
+            .iter()
+            .flatten()
+            .map(|rebased| rebased.statement(Some(bindings.new_repo_mount_id), &bindings.now)),
+    );
     statements
 }
 

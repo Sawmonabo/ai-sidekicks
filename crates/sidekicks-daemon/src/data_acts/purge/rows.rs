@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_artifact::payload_store::{ContentHash, NotAContentHash};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plan::{PlanHandOffFailedPayload, PlanHandOffStep};
+use sidekicks_contracts::repo::mount::WorkspaceState;
 use sidekicks_contracts::run::queue::PlanMessageKind;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -48,6 +49,7 @@ use sidekicks_workflow::runs::deletion::workflow_run_deletion_statements;
 use sidekicks_workspace::folder::canonical_path::folder_key;
 use sidekicks_workspace::folder::usage::earliest_live_holder_sql;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::worktree::occupancy::workspace_tree_id;
 use sidekicks_workspace::repo::mount::service::held_folders::{
     HeldManagedFolder, held_managed_folder_guard, held_managed_folder_release_statements,
     read_held_managed_folders,
@@ -225,13 +227,12 @@ const LINKED_SESSIONS_SQL: &str = "
   SELECT source_session_id FROM session_links WHERE target_session_id = @sessionId";
 
 // The session's worktrees that may go once their folders are checked: retired and cleaned off
-// disk, or failed at creation, while no branch context or run names them.
+// disk, or failed at creation. Check references after deleting the purged
+// session’s own runs and branches in the write.
 static GONE_WORKTREE_PREDICATE: LazyLock<String> = LazyLock::new(|| {
     format!(
         "created_by_session_id = @sessionId
-       AND ((state = '{retired}' AND cleaned_at IS NOT NULL) OR state = '{failed}')
-       AND NOT EXISTS (SELECT 1 FROM branch_contexts WHERE worktree_id = worktrees.id)
-       AND NOT EXISTS (SELECT 1 FROM run_execution_contexts WHERE worktree_id = worktrees.id)",
+       AND ((state = '{retired}' AND cleaned_at IS NOT NULL) OR state = '{failed}')",
         retired = <&'static str>::from(WorktreeState::Retired),
         failed = <&'static str>::from(WorktreeState::Failed),
     )
@@ -245,8 +246,9 @@ static GONE_WORKTREE_CANDIDATES_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const PENDING_WORKING_FOLDERS_SQL: &str =
-    "SELECT pending_working_folder, place FROM sessions WHERE pending_working_folder IS NOT NULL";
+// Only a personal checkout has no recorded id to compare in the purge write.
+const PENDING_WORKING_FOLDERS_SQL: &str = "SELECT pending_working_folder, place FROM sessions
+  WHERE id <> @sessionId AND pending_working_folder IS NOT NULL AND pending_worktree_id IS NULL";
 
 static MARKED_GUARD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -378,8 +380,19 @@ const DELETES_BEFORE_WORKTREES: [&str; 7] = [
 // The candidates the folder checks let go, the predicate tested again inside the write.
 static GONE_WORKTREES_DELETE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "DELETE FROM worktrees WHERE id IN (SELECT value FROM json_each(@worktreeIds)) AND {}",
-        *GONE_WORKTREE_PREDICATE
+        "DELETE FROM worktrees WHERE id IN (SELECT value FROM json_each(@worktreeIds)) AND {}
+       AND NOT EXISTS (SELECT 1 FROM branch_contexts WHERE worktree_id = worktrees.id)
+       AND NOT EXISTS (SELECT 1 FROM run_execution_contexts
+                        WHERE worktree_id = worktrees.id
+                           OR (bound_worktree_id = worktrees.id AND released_at IS NULL))
+       AND NOT EXISTS (SELECT 1 FROM sessions WHERE id <> @sessionId
+                        AND pending_worktree_id = worktrees.id)
+       AND NOT EXISTS (SELECT 1 FROM workspaces AS current
+                        WHERE current.session_id <> @sessionId AND current.state <> '{}'
+                          AND {} = worktrees.id)",
+        *GONE_WORKTREE_PREDICATE,
+        <&'static str>::from(WorkspaceState::Archived),
+        workspace_tree_id("current"),
     )
 });
 
@@ -577,12 +590,15 @@ pub(super) fn read_gone_worktree_candidates(
         .collect::<rusqlite::Result<_>>()?;
     let pending = connection
         .prepare_cached(PENDING_WORKING_FOLDERS_SQL)?
-        .query_map([], |row| {
-            Ok(PendingFolder {
-                path: PathBuf::from(row.get::<_, String>(0)?),
-                place: place_column(row, 1)?,
-            })
-        })?
+        .query_map(
+            named_params! { "@sessionId": session_id.text().as_str() },
+            |row| {
+                Ok(PendingFolder {
+                    path: PathBuf::from(row.get::<_, String>(0)?),
+                    place: place_column(row, 1)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
     Ok((candidates, pending))
 }

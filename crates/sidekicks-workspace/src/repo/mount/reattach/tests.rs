@@ -477,14 +477,16 @@ async fn a_lost_mount_follows_its_repository_keeping_every_id_and_refuses_anothe
         .rows
         .execute(
             "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, state, fs_root,
-                                 created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'provisionedWorktree', 'ready', ?4, ?5, ?5)",
+                                 created_at, updated_at, metadata)
+         VALUES (?1, ?2, ?3, 'provisionedWorktree', 'ready', ?4, ?5, ?5,
+                 json_object('checkoutRoot', ?4, 'checkoutWorktreeId', ?6))",
             params![
                 "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e98",
                 SECOND_SESSION_ID,
                 mount,
                 tree.to_string_lossy(),
-                PARENT_ROWS_AT
+                PARENT_ROWS_AT,
+                LISTED_TREE_ID
             ],
         )
         .expect("a second session works in the tree");
@@ -523,6 +525,7 @@ async fn a_lost_mount_follows_its_repository_keeping_every_id_and_refuses_anothe
         git.clone(),
         Arc::clone(&fixture.service.health),
         Arc::new(KeyedLock::new()),
+        std::sync::Weak::new(),
     );
     let session_id = SessionId::new(SECOND_SESSION_ID).expect("the id is a UUID");
     let failed = check

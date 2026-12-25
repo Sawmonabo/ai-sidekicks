@@ -443,7 +443,7 @@ pub(crate) static UNRELEASED_RUN_IN_WORKTREE_SQL: LazyLock<String> = LazyLock::n
         "SELECT run.session_id
     FROM worktrees
     JOIN repo_mounts AS tree_mount ON tree_mount.id = worktrees.repo_mount_id
-    JOIN run_execution_contexts AS run ON run.worktree_id = worktrees.id OR {inside}
+    JOIN run_execution_contexts AS run ON coalesce(run.worktree_id, run.bound_worktree_id) = worktrees.id OR {inside}
     JOIN workspaces AS workspace ON workspace.id = run.workspace_id
     JOIN repo_mounts AS running_mount ON running_mount.id = workspace.repo_mount_id
    WHERE worktrees.id = @worktree_id
@@ -451,7 +451,7 @@ pub(crate) static UNRELEASED_RUN_IN_WORKTREE_SQL: LazyLock<String> = LazyLock::n
      AND run.released_at IS NULL
    ORDER BY run.created_at ASC
    LIMIT 1",
-        inside = execution_inside_tree("run.execution_root", "worktrees.fs_root"),
+        inside = execution_inside_tree("run.execution_root", "worktrees.fs_root", "tree_mount.place"),
     )
 });
 
@@ -459,17 +459,20 @@ pub(crate) static UNRELEASED_RUN_IN_WORKTREE_SQL: LazyLock<String> = LazyLock::n
 // workspace with no worktree id, and covers the hidden slot during a rebuild.
 static RESERVED_TREE_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT slot.root FROM (
-           SELECT repo_mount_id AS mount, fs_root AS root FROM worktrees
+        "SELECT slot.root, owner.place, slot.moving FROM (
+           SELECT repo_mount_id AS mount, fs_root AS root, NULL AS moving FROM worktrees
             WHERE state = '{creating}' OR pending_rebuild IS NOT NULL OR pending_link IS NOT NULL
                OR (state = '{retired}' AND cleaned_at IS NULL)
            UNION ALL
-           SELECT repo_mount_id, json_extract(pending_rebuild, '$.beside') FROM worktrees
+           SELECT repo_mount_id, json_extract(pending_link, '$.checkout_move'), id FROM worktrees
+            WHERE json_extract(pending_link, '$.checkout_move') IS NOT NULL
+           UNION ALL
+           SELECT repo_mount_id, json_extract(pending_rebuild, '$.beside'), NULL FROM worktrees
             WHERE pending_rebuild IS NOT NULL
            UNION ALL
-           SELECT mount_id, original_path FROM removed_worktrees WHERE removed_at IS NULL
+           SELECT mount_id, original_path, NULL FROM removed_worktrees WHERE removed_at IS NULL
            UNION ALL
-           SELECT mount_id, restoring_to FROM removed_worktrees WHERE restoring_to IS NOT NULL
+           SELECT mount_id, restoring_to, NULL FROM removed_worktrees WHERE restoring_to IS NOT NULL
          ) AS slot JOIN repo_mounts AS owner ON owner.id = slot.mount
          WHERE owner.place IS (SELECT place FROM repo_mounts WHERE id = @repo_mount_id)",
         creating = <&'static str>::from(WorktreeState::Creating),
@@ -503,20 +506,39 @@ pub(super) fn available_add_folder() -> String {
 /// Admission inside a write for the same place and the execution root or its
 /// checkout. The caller binds `@repo_mount_id` and `@checkout_root`.
 pub(crate) fn outside_reserved_trees(root: &str) -> String {
+    outside_reservations(root, "1")
+}
+
+/// Only the checkout moving to its reserved destination may finish there.
+pub(super) fn available_move_target() -> String {
+    format!(
+        "{} AND NOT EXISTS (
+            SELECT 1 FROM worktrees AS other
+            JOIN repo_mounts AS host ON host.id = other.repo_mount_id
+            WHERE other.id <> @worktree_id AND other.fs_root = @checkout_root AND {}
+              AND host.place IS (SELECT place FROM repo_mounts WHERE id = @repo_mount_id))",
+        outside_reservations("@checkout_root", "blocked.moving IS NOT @worktree_id"),
+        live_worktree_state_predicate("other"),
+    )
+}
+
+fn outside_reservations(root: &str, include: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM ({}) AS blocked
-                     WHERE blocked.root = @checkout_root OR {})",
+                     WHERE {include} AND (blocked.root = @checkout_root OR {}))",
         RESERVED_TREE_ROOTS_SQL.as_str(),
-        execution_inside_tree(root, "blocked.root"),
+        execution_inside_tree(root, "blocked.root", "blocked.place"),
     )
 }
 
 /// Matches the stored root itself and component descendants. Use for both
 /// reservations so a nested checkout cannot start its run during a removal.
-pub(crate) fn execution_inside_tree(root: &str, tree: &str) -> String {
+pub(crate) fn execution_inside_tree(root: &str, tree: &str, place: &str) -> String {
+    // Backslash is a filename character on Linux, including inside WSL.
+    let prefix = format!("substr({root}, 1, length({tree}) + 1)");
     format!(
-        "({root} = {tree} OR substr({root}, 1, length({tree}) + 1)
-          IN ({tree} || '/', {tree} || '\\'))"
+        "({root} = {tree} OR {prefix} = {tree} || '/'
+          OR ({place} = '\"windows\"' AND {prefix} = {tree} || '\\'))"
     )
 }
 
@@ -527,7 +549,8 @@ pub const UNRELEASED_RUNS_STATEMENT_CAPACITY: usize = 1;
 // Every run context whose run has not ended, oldest first, for a resolved-path comparison; its
 // columns are `UnreleasedRunRow`'s, in order.
 const UNRELEASED_RUNS_SQL: &str =
-    "SELECT run.session_id, run.workspace_id, run.worktree_id, run.execution_root,mount.place
+    "SELECT run.session_id, run.workspace_id, coalesce(run.worktree_id, run.bound_worktree_id),
+           run.execution_root, mount.place
     FROM run_execution_contexts AS run
     JOIN workspaces AS workspace ON workspace.id = run.workspace_id
     JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id

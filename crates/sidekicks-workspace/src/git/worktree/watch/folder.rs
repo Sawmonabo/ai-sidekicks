@@ -174,7 +174,7 @@ impl Drop for SlowTick {
 enum FolderEvent {
     Tree(Option<FileWatchNotice>),
     GitFolder(Option<FileWatchNotice>),
-    GitAdded,
+    GitAttached,
     Raise,
     Rearm,
     Tick,
@@ -195,9 +195,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         if self.target.vcs_type == VcsType::None {
             self.coverage = Some((IgnoredPaths::default(), TreeCoverage::plain()));
             self.start_tree_watch().await;
-            self.branch
-                .check(&self.shared, &self.folder.key, &self.target)
-                .await;
+            self.check_branch().await;
             // Close the gap between the mount read and the watch's first notice.
             match entry_kind(
                 &self.shared.deps.git,
@@ -276,9 +274,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         let coverage = TreeCoverage::new(ignored.clone(), is_linked_tree, &self.shared);
         self.coverage = Some((ignored, coverage));
         self.start_tree_watch().await;
-        self.branch
-            .check(&self.shared, &self.folder.key, &self.target)
-            .await;
+        self.check_branch().await;
         Ok(self.check_uncommitted_work().await)
     }
 
@@ -294,7 +290,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 biased;
                 notice = next_notice(self.tree_watch.watch_mut()) => FolderEvent::Tree(notice),
                 notice = next_notice(self.git_watch.as_mut()) => FolderEvent::GitFolder(notice),
-                () = self.signals.git_added.notified(), if self.target.vcs_type == VcsType::None => FolderEvent::GitAdded,
+                () = self.signals.git_attached.notified() => FolderEvent::GitAttached,
                 () = self.signals.raise.notified() => FolderEvent::Raise,
                 () = self.signals.rearm.notified() => FolderEvent::Rearm,
                 // A pending change goes out before the next tick is taken; its wake-up waits.
@@ -305,10 +301,17 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             match event {
                 FolderEvent::Tree(notice) => self.take_tree_notice(notice).await,
                 FolderEvent::GitFolder(notice) => self.take_git_folder_notice(notice).await,
-                FolderEvent::GitAdded => {
-                    self.target.vcs_type = VcsType::Git;
-                    self.stop_tree_watch();
-                    self.rearm().await;
+                FolderEvent::GitAttached => {
+                    // The branch may be unchanged while the session is new.
+                    // Reuse this task but include every current occupant.
+                    self.branch = BranchWriteBack::default();
+                    if self.target.vcs_type == VcsType::None {
+                        self.target.vcs_type = VcsType::Git;
+                        self.stop_tree_watch();
+                        self.rearm().await;
+                    } else {
+                        self.check_branch().await;
+                    }
                 }
                 FolderEvent::Raise => self.is_raise_pending = true,
                 FolderEvent::Rearm => self.rearm().await,
@@ -434,9 +437,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                         .any(|path| path.strip_prefix(&own_git_folder).is_ok_and(may_move_head))
                 });
                 if is_branch_check_due {
-                    self.branch
-                        .check(&self.shared, &self.folder.key, &self.target)
-                        .await;
+                    self.check_branch().await;
                 }
                 self.is_raise_pending |= !paths.is_empty();
                 self.is_merged_check_due |= !paths.is_empty();
@@ -799,7 +800,12 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         self.held = held;
     }
 
-    // Takes the folder exclusively, since what it keeps is not shared across threads.
+    async fn check_branch(&mut self) {
+        self.branch
+            .check(&self.shared, &self.folder.key, &self.target)
+            .await;
+    }
+
     async fn check_uncommitted_work(&mut self) -> Option<CleanTree> {
         if self.target.vcs_type == VcsType::None {
             return None;

@@ -44,6 +44,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use self::bind::{NewWorktree, RootMaterialization};
@@ -58,6 +59,7 @@ use crate::git::worktree::creation::{
     NameCollision, WorktreeCreationError, WorktreeCreator, WorktreeNameRequest,
 };
 use crate::git::worktree::errors::WorktreeRefusal;
+use crate::git::worktree::moved_tree::GoneTree;
 use crate::git::worktree::occupancy::repository_mounts_of;
 use crate::git::worktree::reads::{LinkedTreeRecordError, read_listed_worktrees};
 use crate::git::worktree::rows::reserved_tree_roots;
@@ -66,6 +68,7 @@ use crate::git::worktree::setup::WorktreeSetupRunner;
 use crate::git::worktree::watch::WorkingFolderWatcher;
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::RepoRootResolver;
+use crate::service::checkout::{BOUND_OWNER_GUARD, CheckoutOwner, owner_bindings};
 use crate::service::{
     AttachedMount, WorkspaceRow, WorkspaceService, WorkspaceServiceError, wire_path,
 };
@@ -81,10 +84,8 @@ pub mod test_fixture;
 pub use self::bind::SessionStartCapture;
 pub(crate) use self::bind::last_error_detail;
 
-/// The statements the execution roots' reads keep prepared on each read connection: the mount's
-/// live trees, its repository's retired trees whose folders still stand, its repository's trees of
-/// any state, and a rebuilt tree's base and the runs that worked in it.
-pub const EXECUTION_ROOT_SERVICE_STATEMENT_CAPACITY: usize = 5;
+/// The reservation and repository tree reads, and the base and prior runs of a rebuilt tree.
+pub const EXECUTION_ROOT_SERVICE_STATEMENT_CAPACITY: usize = 4;
 
 // The folder of every tree the daemon made on any mount of the mount's repository, in any state.
 static SELECT_REPOSITORY_TREE_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -194,6 +195,41 @@ pub struct AdmittedMove<'hold> {
     materialization: RootMaterialization,
     // Borrows the hold for as long as the admission stands, so the move runs under it.
     hold: PhantomData<&'hold ()>,
+}
+
+impl AdmittedMove<'_> {
+    fn owner(&self) -> Option<&CheckoutOwner> {
+        match &self.materialization {
+            RootMaterialization::ExistingWorktree(owner)
+            | RootMaterialization::MovedBoundRoot(_, Some(owner)) => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// The checkout named by this request, even across another mount of this repository.
+    pub fn worktree_id(&self) -> Option<WorktreeId> {
+        self.owner().map(|owner| owner.id)
+    }
+
+    /// A delayed request must still target the registered checkout at the time it is stored.
+    pub fn pending_guard(&self) -> WriteStatement {
+        let mut bindings = Vec::from(owner_bindings(self.owner()));
+        bindings.extend([
+            text_binding("@repo_mount_id", self.mount.id.text().as_str()),
+            text_binding("@workspace_id", self.workspace.id.text().as_str()),
+        ]);
+        WriteStatement {
+            sql: format!(
+                "SELECT 1 FROM workspaces WHERE id = @workspace_id
+                   AND repo_mount_id = @repo_mount_id AND state <> '{}' AND {}",
+                <&'static str>::from(WorkspaceState::Archived),
+                BOUND_OWNER_GUARD.as_str(),
+            )
+            .into(),
+            bindings: StatementBindings::Named(bindings),
+            expected_row_count: Some(1),
+        }
+    }
 }
 
 /// What the execution roots run with; `W` is the worktree setup card's file watch.
@@ -370,8 +406,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
     /// Admits `folder`, any tree git lists for the held workspace's repository, as the move's
     /// target: a tree the daemon made becomes its `provisionedWorktree` root and keeps that tree's
     /// branches; any other, the repository's own checkout and a tree the person made included,
-    /// binds as a `boundRoot` checkout. Refuses as [`ExecutionRootService::require_listed_tree`]
-    /// does, and `repoMount.notFound`.
+    /// binds as a `boundRoot` checkout. Refuses a missing or unavailable mount,
+    /// a folder outside its repository or a removed or reserved checkout.
     pub async fn admit_move_held<'hold>(
         &self,
         hold: &'hold WorkspacePreparationHold<'_>,
@@ -386,16 +422,14 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .require_attached_mount(workspace.repo_mount_id)
             .await?;
         let tree_root = self.require_listed_tree_of(&workspace, folder).await?;
-        let materialization = match self
-            .find_standing_worktree_at(
-                workspace.repo_mount_id,
-                workspace.place.as_ref(),
-                &tree_root,
-            )
+        let owner = self
+            .workspaces
+            .bound_checkout(mount.id, workspace.place.as_ref(), &tree_root, None)
             .await?
-        {
-            Some(tree) => RootMaterialization::ExistingWorktree(tree),
-            None => RootMaterialization::MovedBoundRoot(tree_root),
+            .map(Box::new);
+        let materialization = match owner {
+            Some(tree) if tree.mount == mount.id => RootMaterialization::ExistingWorktree(tree),
+            other => RootMaterialization::MovedBoundRoot(tree_root, other),
         };
         Ok(AdmittedMove {
             workspace,
@@ -421,24 +455,79 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         .await
     }
 
-    /// Admits `folder` as a move target of `workspace_id`, so a move held for a run's end names a
-    /// folder the move will take: the top level of a tree of the workspace's repository, admitted
-    /// as a bind admits its pick. Refuses `workspace.notFound`, `repoMount.notFound`,
-    /// `workspace.rootUnavailable` when the mount's folder is out of reach,
-    /// `repoMount.rootResolutionFailed` when it holds another repository, and
-    /// `repoMount.outsideTrustEnvelope` for any other folder, a tree a rebuild cut short left half
-    /// made among them, with reason `worktreeRemoved` for a retired tree of any mount of the
-    /// repository whose folder the sweep has not yet removed, and for a gone folder a tree of the
-    /// repository's mounts had or git still lists.
-    pub async fn require_listed_tree(
+    /// A registered pending move continues to name the selected checkout even
+    /// if the requested alias has disappeared. An unfinished transfer holds
+    /// both names and leaves the request available for a retry.
+    pub async fn pending_checkout(
         &self,
-        workspace_id: WorkspaceId,
-        folder: &Path,
+        hold: &WorkspacePreparationHold<'_>,
+        tree: WorktreeId,
+    ) -> Result<PathBuf, ExecutionRootError> {
+        self.pending_owner(hold, tree)
+            .await?
+            .map(|owner| owner.checkout)
+            .ok_or_else(|| {
+                outside_trust_envelope(RepoMountOutsideTrustEnvelopeReason::WorktreeRemoved)
+            })
+    }
+
+    async fn pending_owner(
+        &self,
+        hold: &WorkspacePreparationHold<'_>,
+        tree: WorktreeId,
+    ) -> Result<Option<CheckoutOwner>, ExecutionRootError> {
+        let workspace_id = hold.workspace_id();
+        let row = self.workspaces.require_workspace_row(workspace_id).await?;
+        let owner = self
+            .workspaces
+            .recorded_checkout(row.repo_mount_id, tree)
+            .await?;
+        if owner.is_none() {
+            let pending = self
+                .reads
+                .read(ReadLength::Short, move |connection| {
+                    connection
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM worktrees WHERE id = ? AND
+                                      (pending_link IS NOT NULL OR pending_rebuild IS NOT NULL))",
+                            [tree.text().as_str()],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(ExecutionRootError::from)
+                })
+                .await?;
+            if pending {
+                return Err(ExecutionRootError::unavailable(workspace_id));
+            }
+        }
+        Ok(owner)
+    }
+
+    /// Before dropping a request whose folder is gone, distinguish a deleted
+    /// checkout from one that moved or was reoccupied during admission.
+    /// A failed lookup or a detected move preserves the request.
+    pub async fn confirm_removal(
+        &self,
+        hold: &WorkspacePreparationHold<'_>,
+        tree: WorktreeId,
     ) -> Result<(), ExecutionRootError> {
-        let workspace = self.workspaces.require_workspace_row(workspace_id).await?;
-        self.require_listed_tree_of(&workspace, folder)
+        let Some(owner) = self.pending_owner(hold, tree).await? else {
+            return Ok(());
+        };
+        let workspace_id = hold.workspace_id();
+        let row = self.workspaces.require_workspace_row(workspace_id).await?;
+        if !is_folder_gone(&self.git, row.place.as_ref(), &owner.checkout)
             .await
-            .map(drop)
+            .map_err(ExecutionRootError::Folder)?
+            || GoneTree::registered(owner, row.place)
+                .locate(&self.git, &self.folder_watch)
+                .await
+                .map_err(ExecutionRootError::Folder)?
+                .is_some()
+        {
+            return Err(ExecutionRootError::unavailable(workspace_id));
+        }
+        Ok(())
     }
 
     /// The Git runner used when resolving folders in this execution root's place.
@@ -614,6 +703,15 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
 }
 
 impl ExecutionRootError {
+    /// A pending move cannot prove the checkout still matches the original
+    /// request. Preserve it for a later attempt at the same workspace.
+    pub fn unavailable(workspace_id: WorkspaceId) -> Self {
+        WorkspaceRefusal::RootUnavailable {
+            workspace_id: Some(workspace_id),
+        }
+        .into()
+    }
+
     /// Whether this is a move's refusal, before any preparation began, of a tree that was removed
     /// or deleted since: the `worktreeRemoved` reason of `repoMount.outsideTrustEnvelope`. A
     /// failure inside a preparation, which parks its workspace, never reads so.

@@ -8,10 +8,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
+use super::checkout::owner_bindings;
 use super::{
     AttachedMount, BIND_WORKSPACE_SQL, WorkspaceBindTarget, WorkspaceService,
     WorkspaceServiceError, new_workspace_id, prelude,
@@ -19,6 +20,7 @@ use super::{
 use crate::event_emitter::{EmitWorkspaceEventInput, preparing_draft};
 use crate::git::worktree::occupancy::FolderWriteHold;
 use crate::repo::errors::RepoRefusal;
+use crate::trust_envelope::same_location;
 
 /// A workspace ready to enter the same transaction as its imported session.
 /// Keep the folder hold alive until the append settles.
@@ -94,30 +96,37 @@ impl WorkspaceService {
         // A bind that names no folder roots at the working tree the person attached, never at the
         // repository's main checkout.
         let picked = named_folder.unwrap_or(&mount.local_path);
-        let mut admitted = self.admit_on_healthy_mount(mount, picked, None).await?;
-        // Held until the insert commits, so the cleanup never deletes the checkout under it; a
-        // bind that waited out a deletion there is admitted again, and holds again where its
-        // checkout now is.
-        let written = loop {
-            let written = self
-                .occupancy
-                .hold_folder_for_write(
-                    &self.resolver.git,
-                    mount.place.as_ref(),
-                    &admitted.checkout_root,
-                )
-                .await
-                .map_err(WorkspaceServiceError::Folder)?;
-            if !written.has_waited {
-                break written;
-            }
-            let readmitted = self.admit_on_healthy_mount(mount, picked, None).await?;
-            let is_same_checkout = readmitted.checkout_root == admitted.checkout_root;
-            admitted = readmitted;
-            if is_same_checkout {
-                break written;
-            }
-        };
+        let admitted = self.admit_on_healthy_mount(mount, picked, None).await?;
+        let place = mount.place.as_ref();
+        let owner = self
+            .bound_checkout(mount.id, place, &admitted.checkout_root, None)
+            .await?;
+        // A wait must not turn the chosen folder into a different checkout.
+        // The insert compares the same owner again in the write transaction.
+        let written = self
+            .occupancy
+            .hold_folder_for_write(&self.resolver.git, place, &admitted.checkout_root)
+            .await
+            .map_err(WorkspaceServiceError::Folder)?;
+        let current = self.admit_on_healthy_mount(mount, picked, None).await?;
+        if !same_location(place, &current.checkout_root, &admitted.checkout_root)
+            || !same_location(place, &current.execution_root, &admitted.execution_root)
+        {
+            return Err(super::root_mismatch().into());
+        }
+        let verified = self
+            .bound_checkout(
+                mount.id,
+                place,
+                &current.checkout_root,
+                owner.as_ref().map(|item| item.id),
+            )
+            .await?;
+        if owner.as_ref().map(|item| &item.registration)
+            != verified.as_ref().map(|item| &item.registration)
+        {
+            return Err(super::root_mismatch().into());
+        }
         let bound_root = if named_folder.is_some() {
             &admitted.execution_root
         } else {
@@ -125,21 +134,33 @@ impl WorkspaceService {
         };
         let workspace_id = new_workspace_id();
         let workflow_run_text = workflow_run_id.map(|workflow_run_id| workflow_run_id.text());
+        let mut bindings = Vec::from(owner_bindings(owner.as_ref()));
+        bindings.extend([
+            text_binding("@mount_root", &mount.canonical_root.to_string_lossy()),
+            (Cow::Borrowed("@place"), place_value(place)),
+            nullable_text_binding(
+                "@common",
+                mount
+                    .common_folder_anchor
+                    .as_deref()
+                    .map(Path::to_string_lossy)
+                    .as_deref(),
+            ),
+            text_binding("@id", workspace_id.text().as_str()),
+            text_binding("@session_id", session_id.text().as_str()),
+            text_binding("@repo_mount_id", repo_mount_id.text().as_str()),
+            text_binding("@execution_mode", <&'static str>::from(execution_mode)),
+            text_binding("@bound_root", &bound_root.to_string_lossy()),
+            text_binding("@checkout_root", &admitted.checkout_root.to_string_lossy()),
+            nullable_text_binding(
+                "@workflow_run_id",
+                workflow_run_text.as_ref().map(UuidText::as_str),
+            ),
+            text_binding("@now", WireInstant::now().as_str()),
+        ]);
         let insert = WriteStatement {
             sql: Cow::Borrowed(BIND_WORKSPACE_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@id", workspace_id.text().as_str()),
-                text_binding("@session_id", session_id.text().as_str()),
-                text_binding("@repo_mount_id", repo_mount_id.text().as_str()),
-                text_binding("@execution_mode", <&'static str>::from(execution_mode)),
-                text_binding("@bound_root", &bound_root.to_string_lossy()),
-                text_binding("@checkout_root", &admitted.checkout_root.to_string_lossy()),
-                nullable_text_binding(
-                    "@workflow_run_id",
-                    workflow_run_text.as_ref().map(UuidText::as_str),
-                ),
-                text_binding("@now", WireInstant::now().as_str()),
-            ]),
+            bindings: StatementBindings::Named(bindings),
             expected_row_count: Some(1),
         };
         Ok(PendingBinding {

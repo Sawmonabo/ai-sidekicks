@@ -28,9 +28,9 @@
 //!   hold, never the lock. The context write also holds the checkout's lock, taken second, so a
 //!   carry out of that checkout never stashes between its last check and its stash while a run is
 //!   bound there.
-//! - The context is written only while the workspace is `ready` on the attached mount the binding
-//!   read and its checkout is no retired tree still to be cleaned, so a detach, re-attach or
-//!   removal that commits meanwhile refuses the run.
+//! - A new run binds a ready workspace on its attached mount. A child stays in its live
+//!   parent's checked context even if the session chose a different folder. Both writes
+//!   refuse a detached mount, a changed registration or a checkout reserved for removal.
 //! - A run folder whose git folder is not the mount's repository is refused, so a run never works
 //!   in another repository's checkout. A chat's run writes no context: its folder is no project's
 //!   checkout.
@@ -77,17 +77,16 @@ use crate::errors::{
 use crate::execution_root::{
     ExecutionRootError, ExecutionRootService, SessionStartCapture, WorkspacePreparationHold,
 };
-use crate::folder::absence::is_folder_gone;
 use crate::git::process::GitRunner;
 use crate::git::worktree::errors::WorktreeRefusal;
-use crate::git::worktree::moved_tree::{GoneTree, MovedTreeFollower};
+use crate::git::worktree::moved_tree::MovedTreeFollower;
 use crate::git::worktree::naming::{derive_run_tail, suggest_tail_for};
 use crate::git::worktree::rows::standing_worktree_state_predicate;
 use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::project::list_feed::ProjectListFeed;
 use crate::repo::mount::reattach::RepoMountReattachService;
 use crate::service::list::RootCheck;
-use crate::service::{WorkspaceService, WorkspaceServiceError, root_mismatch};
+use crate::service::{WorkspaceService, root_mismatch};
 use crate::trust_envelope::same_location;
 
 pub mod context;
@@ -121,7 +120,7 @@ static SELECT_RUN_ROOT_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
    FROM (SELECT 1) AS anchor
    LEFT JOIN worktrees AS tree
      ON @execution_mode = '{provisioned}' AND tree.fs_root = @execution_root
-    AND tree.repo_mount_id = @mount AND tree.git_registration IS NOT NULL
+    AND tree.id = @tree AND tree.repo_mount_id = @mount AND tree.git_registration IS NOT NULL
     AND tree.pending_rebuild IS NULL AND {standing}
     AND NOT EXISTS (SELECT 1 FROM worktrees AS other
                      WHERE other.repo_mount_id = @mount AND other.fs_root = @execution_root
@@ -134,7 +133,7 @@ static SELECT_RUN_ROOT_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 // A helper's parent run's live context in the workspace, whose root the helper binds at.
 const SELECT_PARENT_CONTEXT_SQL: &str = "SELECT execution_mode, execution_root, checkout_root,
-        git_common_dir, worktree_id, branch_context_id,
+        git_common_dir, worktree_id, branch_context_id, bound_worktree_id,
         (SELECT git_registration FROM worktrees WHERE id = run_execution_contexts.worktree_id)
    FROM run_execution_contexts
   WHERE run_id = @parent_run_id AND session_id = @session_id AND workspace_id = @workspace_id
@@ -250,6 +249,7 @@ struct RootFacts {
     checkout_root: PathBuf,
     common_folder: Option<PathBuf>,
     worktree_id: Option<WorktreeId>,
+    bound_tree: Option<WorktreeId>,
     registration: Option<TreeRegistration>,
     branch_context_id: BranchContextId,
 }
@@ -288,21 +288,21 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             .sweep_from_removed_tree(&run.session_id)
             .await
             .map_err(RunSetupGateError::Failed)?;
-        // Before the follow, which reads the root the settling puts back.
-        let settled;
-        let before = if self.settle_cut_preparation(run, before).await? {
-            settled = self.require_workspace(run).await?;
-            &settled
-        } else {
-            before
-        };
+        let mut before = self.settle_cut_preparation(run, before).await?;
+        // A workflow keeps the current folder even while an active agent
+        // has a move waiting for the end of its turn.
+        if run.agent_run_id.is_none() {
+            before.pending_target = None;
+        }
         // Before the hold too: the follow takes the hold of every workspace in the old folder.
-        self.follow_moved_tree(before).await?;
+        self.follow_moved_tree(&before).await?;
         let hold = self.execution_roots.hold_preparation(before.id).await;
-        self.moves
-            .apply_pending_held(&run.session_id, &hold)
-            .await
-            .map_err(RunSetupGateError::Failed)?;
+        if run.agent_run_id.is_some() {
+            self.moves
+                .apply_pending_held(&run.session_id, &hold)
+                .await
+                .map_err(RunSetupGateError::Failed)?;
+        }
         let binding = self.bind_held(run, &hold).await?;
         Ok((binding, hold))
     }
@@ -321,7 +321,10 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             workspace = self.require_workspace(run).await?;
         }
         // A re-attach moved it with its root kept: admitted again before anything binds there.
-        if workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some() {
+        if (workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some())
+            || (workspace.state == WorkspaceState::RootLost
+                && workspace.execution_mode == ExecutionMode::BoundRoot)
+        {
             self.reattach
                 .prepare_moved_workspace_held(hold)
                 .await
@@ -375,64 +378,18 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         Ok(Some(binding))
     }
 
-    // Follows `workspace`'s tree to where it stands now when its root is gone and its mount reads
-    // healthy, waiting for the follow to end; a tree found nowhere is left for the binding to
-    // rebuild or refuse. A root that stands costs one read.
+    // A bound subfolder, provisioned tree and pending target all follow
+    // the same registration before this gate takes the workspace hold.
     async fn follow_moved_tree(&self, workspace: &RunWorkspace) -> Result<(), RunSetupGateError> {
-        let (ExecutionMode::ProvisionedWorktree, Some(old_root)) =
-            (workspace.execution_mode, &workspace.fs_root)
-        else {
-            return Ok(());
-        };
-        match is_folder_gone(&self.git, workspace.place.as_ref(), old_root).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            // Not known gone, so not looked for elsewhere; the binding reads the root again.
-            Err(error) => {
-                tracing::warn!(
-                    workspace_id = %workspace.id,
-                    error = &error as &(dyn Error + 'static),
-                    "a worktree workspace's folder could not be read, so its tree is not looked \
-                     for elsewhere"
-                );
-                return Ok(());
-            }
-        }
-        // A mount out of reach or holding another repository lists no tree to follow; the binding
-        // refuses it under the hold.
-        let healthy_mount = async {
-            self.workspaces.assert_mount_healthy(workspace.id).await?;
-            self.workspaces
-                .require_attached_mount(workspace.repo_mount_id)
+        for tree in [workspace.checkout_tree, workspace.pending_target]
+            .into_iter()
+            .flatten()
+        {
+            self.tree_moves
+                .follow_recorded_checkout(&self.workspaces, workspace, tree)
                 .await
-        };
-        let mount = match healthy_mount.await {
-            Ok(mount) => mount,
-            Err(WorkspaceServiceError::Refused(_)) => return Ok(()),
-            Err(fault) => return Err(cause_of_root(fault.into())),
-        };
-        let read_workspace = workspace.clone();
-        let Some(tree) = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                read_tree_branch(connection, &read_workspace)
-            })
-            .await
-            .map_err(failed)?
-        else {
-            return Ok(());
-        };
-        self.tree_moves
-            .follow_gone_tree(&GoneTree {
-                worktree_id: tree.worktree_id,
-                branch: tree.branch.as_str().to_owned(),
-                registration: tree.registration,
-                repo_mount_id: workspace.repo_mount_id,
-                old_root: old_root.clone(),
-                repository: mount.canonical_root,
-                place: workspace.place.clone(),
-            })
-            .await;
+                .map_err(|error| cause_of_root(error.into()))?;
+        }
         Ok(())
     }
 
@@ -538,10 +495,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         };
         run_context_binding(
             &self.git,
+            &self.workspaces,
             run,
             workspace,
             RootFacts {
                 parent_run_id: None,
+                bound_tree: workspace.bound_tree(),
                 execution_mode: workspace.execution_mode,
                 execution_root: execution_root.clone(),
                 checkout_root: checkout_root.clone(),
@@ -565,7 +524,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         let parent = self
             .read_parent_context(run.session_id, parent_run_id, workspace.id)
             .await?;
-        run_context_binding(&self.git, run, workspace, parent).await
+        run_context_binding(&self.git, &self.workspaces, run, workspace, parent).await
     }
 
     // The upsert under the checkout's lock with its in-write guards.
@@ -617,9 +576,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                                     worktree_id: optional_text_column(row, 4, |text| {
                                         WorktreeId::new(&text)
                                     })?,
+                                    bound_tree: optional_text_column(row, 6, |text| {
+                                        WorktreeId::new(&text)
+                                    })?,
                                     registration: optional_text_column(
                                         row,
-                                        6,
+                                        7,
                                         TreeRegistration::parse,
                                     )?,
                                     branch_context_id: text_column(row, 5, |text| {
@@ -657,6 +619,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         let workspace_id = workspace.id;
         let execution_mode = workspace.execution_mode;
         let mount_id = workspace.repo_mount_id;
+        let owner = workspace.checkout_tree.map(|id| id.text());
         let execution_root = execution_root.to_string_lossy().into_owned();
         self.reads
             .read(ReadLength::Short, move |connection| {
@@ -667,6 +630,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                             named_params! {
                                 "@workspace_id": workspace_id.text().as_str(),
                                 "@mount": mount_id.text().as_str(),
+                                "@tree": owner.as_ref().map(|id| id.as_str()),
                                 "@execution_mode": <&'static str>::from(execution_mode),
                                 "@execution_root": execution_root,
                             },
@@ -843,8 +807,8 @@ fn cause_of_root(error: ExecutionRootError) -> RunSetupGateError {
     }
 }
 
-// A refused context write: the workspace left `ready`, its mount was detached or its checkout's
-// removal committed since the binding read them.
+// The workspace or parent context changed, or the mount or checkout became
+// unavailable after the binding read them.
 fn root_unavailable(
     workspace_id: WorkspaceId,
     source: impl Error + Send + Sync + 'static,

@@ -53,7 +53,7 @@ CREATE TABLE repo_mounts (
   canonical_root      TEXT NOT NULL,          -- resolver output: absolute, symlink-resolved (envelope/dedupe key)
   place               TEXT,                   -- where the root is, fixed at attach, stored as projects.place stores it; both paths are in its form
   vcs_type            TEXT NOT NULL DEFAULT 'git'
-                      CHECK(vcs_type IN ('git')),
+                      CHECK(vcs_type IN ('git', 'none')),
   origin              TEXT NOT NULL DEFAULT 'attached'
                       CHECK(origin IN ('attached', 'managed')),
                                               -- 'attached' = a project's folder the person attached or cloned; 'managed' = a chat's
@@ -115,12 +115,19 @@ CREATE TABLE workspaces (
   id              TEXT PRIMARY KEY,
   session_id      TEXT NOT NULL,
   repo_mount_id   TEXT NOT NULL REFERENCES repo_mounts(id),
-  execution_mode  TEXT NOT NULL               -- where the session works, chosen at bind (session.create or workspace.bind): 'boundRoot' = the project's own checkout; 'provisionedWorktree' = a worktree of its own. A chat's managed workspace is always 'boundRoot'
+  execution_mode  TEXT NOT NULL               -- where the session works, chosen at bind (session.create or workspace.bind): 'boundRoot' = an admitted folder or checkout; 'provisionedWorktree' = a worktree of its own. A chat's managed workspace is always 'boundRoot'
                   CHECK(execution_mode IN ('boundRoot', 'provisionedWorktree')),
   fs_root         TEXT,                       -- resolved filesystem root
   state           TEXT NOT NULL DEFAULT 'preparing'
                   CHECK(state IN ('preparing', 'ready', 'rootLost', 'archived')),  -- no run holds a workspace: an agent runs where its run's execution context is unreleased
-  metadata        TEXT NOT NULL DEFAULT '{}', -- JSON; lastError detail on a failed mode switch (Spec-007); boundRoot: admitted bind origin — the `boundRoot` mode's execution-root carrier, never cleared by a new preparation (Spec-007/Spec-008); checkoutRoot: the top level of the working tree boundRoot sits in, rewritten by every completed preparation, which a run's checkout_root and a worktree's occupancy read
+  -- boundRoot records the selected folder. checkoutRoot records the whole checkout.
+  -- checkoutWorktreeId names the registered checkout after admission, including
+  -- one enclosing a bound folder on a second mount of the same repository.
+  -- Only a provisioned workspace can rebuild that checkout. Personal folders
+  -- omit this key. Historical branch contexts cannot grant checkout ownership.
+  -- preparingWorktreeId identifies the selected or newly requested provisioned
+  -- tree across a stopped preparation. lastError retains a failure detail.
+  metadata        TEXT NOT NULL DEFAULT '{}',
   workflow_run_id TEXT,                       -- the workflow run a run-owned workspace serves: a run started on a named project works in a 'boundRoot' workspace of its own at that project's root, which its session's working-folder read and every read of which workspace a session works in or which sessions a mount holds leave out; archived in the write that ends the run and deleted, with its branch contexts, with the run's record. NULL for a session's own workspace. Run ids are event-sourced, so no FK
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
@@ -145,8 +152,19 @@ CREATE TABLE worktrees (
   created_by_run_id     TEXT,                       -- creating-run provenance; NULL = pre-run explicit prepare (run ids are event-sourced, not FK-constrained)
   branch_name           TEXT NOT NULL,
   base_ref              TEXT NOT NULL,              -- the base the branch was cut from, as given
-  fs_root               TEXT NOT NULL,              -- filesystem path to worktree (under the daemon execution-roots dir, D-007-6)
-  git_worktree_id       TEXT,                       -- git's own id for the tree, its folder name under <common dir>/worktrees/, which a move and a repair keep, so a tree that moved is told from one the person made on the same branch while git keeps that record; once it is pruned, git gives the name to the next tree added at a folder of the same name; stamped once the daemon's add has made the tree, after the `creating` row was written, and at a put-back with the row, again by a rebuild, which gives the tree a record of its own, and by a bind of the tree standing at its folder again; NULL matches no tree
+  fs_root               TEXT NOT NULL,              -- the checkout's current location
+  -- Git can reuse a record name after pruning. Registration ties that name to
+  -- the checkout, repository and record on their own disk. A personal checkout
+  -- never receives a registration through a read or a bind.
+  git_registration      TEXT CHECK (git_registration IS NULL OR json_valid(git_registration)),
+  creation_base         TEXT CHECK (creation_base IS NULL OR json_valid(creation_base)),
+  -- The last pair of Git links and staged replacement survive interrupted
+  -- publication. A single checkout move also reserves its destination until
+  -- the tree follows or the original checkout returns.
+  pending_link          TEXT CHECK (pending_link IS NULL OR json_valid(pending_link)),
+  -- A rebuild records its staging name before Git starts and its new
+  -- registration before moving the checkout into place.
+  pending_rebuild       TEXT CHECK (pending_rebuild IS NULL OR json_valid(pending_rebuild)),
   state                 TEXT NOT NULL DEFAULT 'creating'
                         CHECK(state IN ('creating', 'ready', 'dirty', 'merged', 'retired', 'failed')),
   created_at            TEXT NOT NULL,
@@ -210,17 +228,19 @@ CREATE TABLE removed_worktrees (
 CREATE INDEX idx_removed_worktrees_project ON removed_worktrees(project_id);
 
 -- Owner: Plan-007 | Extended by: Plan-008
--- Root carrier (D-007-5): provisionedWorktree rows reference the worktree; boundRoot rows
--- reference none (the project's own checkout carries no Plan-007 root row).
+-- Only provisioned worktrees carry a worktree id in their branch context.
+-- Both branch names are absent on a plain project.
 CREATE TABLE branch_contexts (
   id                 TEXT PRIMARY KEY,
   workspace_id       TEXT NOT NULL REFERENCES workspaces(id),
   worktree_id        TEXT REFERENCES worktrees(id),
-  base_branch        TEXT NOT NULL,
-  head_branch        TEXT NOT NULL,
+  base_branch        TEXT,
+  head_branch        TEXT,
   upstream_ref       TEXT,
   created_at         TEXT NOT NULL,
-  updated_at         TEXT NOT NULL
+  updated_at         TEXT NOT NULL,
+  CHECK ((base_branch IS NULL) = (head_branch IS NULL)),
+  CHECK (worktree_id IS NULL OR head_branch IS NOT NULL)
 ) STRICT;
 
 CREATE INDEX idx_branch_contexts_workspace ON branch_contexts(workspace_id);
@@ -241,19 +261,29 @@ CREATE TABLE run_execution_contexts (
   execution_mode     TEXT NOT NULL
                      CHECK(execution_mode IN ('boundRoot', 'provisionedWorktree')),
   execution_root     TEXT NOT NULL,
-  checkout_root      TEXT NOT NULL,                  -- the top level of the working tree the run works in, from workspaces.metadata.checkoutRoot, written while the tree exists: the caller-supplied checkoutRoot a turn snapshot captures from, so a nested execution_root still captures the whole tree
-  git_common_dir     TEXT NOT NULL,                  -- `git rev-parse --git-common-dir` (absolute) captured at context creation: the surviving canonical git dir: the alternate a capture is read through and the refs the sweep reads a base commit's reach from, so both outlive a worktree retirement of execution_root (`provisionedWorktree` → the main repository's git dir; `boundRoot` → <root>/.git)
+  -- A verified move updates both roots of an unreleased run and preserves
+  -- the execution folder's suffix below the checkout.
+  checkout_root      TEXT NOT NULL,
+  -- Canonical common Git directory at binding, retained to prune snapshot
+  -- refs after retirement. A plain project has no Git directory.
+  git_common_dir     TEXT,
   worktree_id        TEXT REFERENCES worktrees(id),
+  -- A bound run can follow a registered checkout independently of a later
+  -- session move. Its branch context remains bound. An active run blocks
+  -- collection. A released run retains its recorded paths after collection.
+  bound_worktree_id  TEXT REFERENCES worktrees(id) ON DELETE SET NULL
+                     CHECK (bound_worktree_id IS NULL OR
+                            (worktree_id IS NULL AND git_common_dir IS NOT NULL)),
   branch_context_id  TEXT REFERENCES branch_contexts(id),
-  point_capture_error TEXT,                          -- workflow runs: why a snapshot point after the start failed to capture; NULL while every point captured. A fault at the start fails the run before its first step instead
   created_at         TEXT NOT NULL,
   released_at        TEXT,
-  -- Mode-conditional identity: a provisionedWorktree row names its worktree, a boundRoot row
-  -- names none, and both carry their branch context (Spec-008 §State And Data Implications).
+  point_capture_error TEXT, -- the first failure of review capture
+  review_pauses_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(review_pauses_json)),
   CHECK (
     (execution_mode = 'boundRoot' AND worktree_id IS NULL AND branch_context_id IS NOT NULL)
     OR (execution_mode = 'provisionedWorktree'
-        AND worktree_id IS NOT NULL AND branch_context_id IS NOT NULL)
+        AND worktree_id IS NOT NULL AND git_common_dir IS NOT NULL
+        AND branch_context_id IS NOT NULL)
   )
 ) STRICT;
 

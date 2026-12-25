@@ -335,13 +335,24 @@ impl RegisteredWorktree {
         old: &Path,
         new: &Path,
         held: Option<&HeldDirectory>,
+        publication: Option<super::publication::Publication<'_>>,
     ) -> io::Result<TreeRegistration> {
-        let (current, repaired) = if let Some(distribution) = distribution_place(place) {
-            let task = Task::Follow(old.into(), new.into(), Box::new(self.clone()));
-            copies::request(git, distribution, task).await?
-        } else {
-            self.follow_here(git, old, new).await?
-        };
+        let repaired = super::links::Transfer {
+            old: old.into(),
+            tree: new.into(),
+            common: self.common.clone(),
+            owner: self.clone(),
+            lock: None,
+        }
+        .relink(git, place, publication)
+        .await?;
+        let current = read_registration(git, place, new, RegistrationRead::Register)
+            .await
+            .map_err(io::Error::other)?
+            .ok_or_else(changed)?;
+        if crate::wsl::entry_kind(git, place, old).await?.is_some() {
+            return Err(changed());
+        }
         if !self
             .registration
             .matches_after_repair(&current, repaired.as_ref())
@@ -352,40 +363,13 @@ impl RegisteredWorktree {
                 return Err(changed());
             }
             match held.ok_or_else(changed)?.location().await {
-                sidekicks_platforms::HeldFolderPlace::Standing(path) if path == new => {}
+                sidekicks_platforms::HeldFolderPlace::Standing(path)
+                    if crate::trust_envelope::same_location(place, &path, new) => {}
                 sidekicks_platforms::HeldFolderPlace::Unreadable(error) => return Err(error),
                 _ => return Err(changed()),
             }
         }
         Ok(current)
-    }
-
-    /// Reads the new registration on the disk that owns it. The caller
-    /// checks continuity against its original handle before accepting it.
-    /// Fails on a claimed old slot or a mismatched record.
-    pub(crate) async fn follow_here(
-        &self,
-        git: &GitRunner,
-        old: &Path,
-        new: &Path,
-    ) -> io::Result<(TreeRegistration, Option<FileFacts>)> {
-        if crate::wsl::entry_kind(git, None, old).await?.is_some() {
-            return Err(changed());
-        }
-        let record = self.registration.record_path(&self.common)?;
-        self.require_record(&record).await?;
-        let repaired = self
-            .repair_links(old, new, &self.common, None, None)
-            .await?;
-        let after = read_registration(git, None, new, RegistrationRead::Register)
-            .await
-            .map_err(io::Error::other)?
-            .filter(|current| self.registration.same_moved_tree(current))
-            .ok_or_else(changed)?;
-        if crate::wsl::entry_kind(git, None, old).await?.is_some() {
-            return Err(changed());
-        }
-        Ok((after, repaired))
     }
 
     /// Checks the record against the stored mount, without resolving a new link at the

@@ -17,6 +17,7 @@ use sidekicks_contracts::repo::methods::{
 use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType};
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_workspace::folder::usage::{RepoFolderUsage, RepoFolderUsageError};
+use sidekicks_workspace::git::worktree::moved_tree::CheckoutRecovery;
 
 use crate::daemon::process::workspace_services::RepoMountMethods;
 
@@ -30,6 +31,8 @@ pub(crate) fn register_repo_mounts(
     methods: RepoMountMethods,
 ) -> Result<(), RegistrationError> {
     let RepoMountMethods {
+        tree_moves,
+        workspaces,
         projects,
         mounts,
         health,
@@ -114,12 +117,19 @@ pub(crate) fn register_repo_mounts(
             .boxed()
         },
     )?;
+    let detaching = Arc::clone(&tree_moves);
+    let detach_workspaces = Arc::clone(&workspaces);
     registry.register::<RepoMountDetach, _>(
         move |request: RepoMountRequest, _context: HandlerContext| {
             let projects = Arc::clone(&projects);
             let cleanup = cleanup.clone();
+            let tree_moves = Arc::clone(&detaching);
+            let workspaces = Arc::clone(&detach_workspaces);
             async move {
                 let repo_mount_id = request.repo_mount_id;
+                tree_moves
+                    .resume_issued(&workspaces, CheckoutRecovery::NativeDetach(repo_mount_id))
+                    .await?;
                 // The request names no actor and no correlation, so the detach records none.
                 let detached = projects.detach(repo_mount_id, None, None).await;
                 cleanup.request();
@@ -133,16 +143,23 @@ pub(crate) fn register_repo_mounts(
         let reattach = Arc::clone(&reattach);
         let setup = Arc::clone(&setup);
         let list_feed = Arc::clone(&list_feed);
+        let tree_moves = Arc::clone(&tree_moves);
+        let workspaces = Arc::clone(&workspaces);
         registry.register::<RepoMountReattach, _>(
             move |request: RepoMountRequest, _context: HandlerContext| {
                 let usage = Arc::clone(&usage);
                 let reattach = Arc::clone(&reattach);
                 let setup = Arc::clone(&setup);
+                let tree_moves = Arc::clone(&tree_moves);
+                let workspaces = Arc::clone(&workspaces);
                 let list_feed = Arc::clone(&list_feed);
                 async move {
                     // Read first: the re-attach moves the project onto a new mount without an
                     // event.
                     let project_id = read_project_of(&usage, &request.repo_mount_id).await?;
+                    tree_moves
+                        .resume_issued(&workspaces, CheckoutRecovery::Mount(request.repo_mount_id))
+                        .await?;
                     let reattached = reattach.reattach(&request).await;
                     setup.forget_retired().await;
                     if let Some(project_id) = project_id {
@@ -159,10 +176,15 @@ pub(crate) fn register_repo_mounts(
             let usage = Arc::clone(&usage);
             let reattach = Arc::clone(&reattach);
             let setup = Arc::clone(&setup);
+            let tree_moves = Arc::clone(&tree_moves);
+            let workspaces = Arc::clone(&workspaces);
             let list_feed = Arc::clone(&list_feed);
             async move {
                 // Read first: the move puts the project on a new mount and folder without an event.
                 let project_id = read_project_of(&usage, &request.repo_mount_id).await?;
+                tree_moves
+                    .resume_issued(&workspaces, CheckoutRecovery::Mount(request.repo_mount_id))
+                    .await?;
                 let moved = reattach.move_to_folder(&request).await;
                 setup.forget_retired().await;
                 if let Some(project_id) = project_id {

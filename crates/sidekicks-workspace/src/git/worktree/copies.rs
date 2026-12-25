@@ -61,9 +61,9 @@ pub(crate) enum Task {
     Leftovers,
     RemoveLeftover(PathBuf),
     Registration(PathBuf, RegistrationRead),
-    Follow(PathBuf, PathBuf, Box<RegisteredWorktree>),
     LockedPair(PathBuf, PathBuf, PathBuf, String),
-    MoveRepository(Box<Transfer>, Option<Box<IssuedLink>>),
+    RebuildLink(Box<Transfer>),
+    Relink(Box<Transfer>, Option<Box<IssuedLink>>),
     Identify(PathBuf, RegisteredWorktree),
     Keep(
         PathBuf,
@@ -325,7 +325,15 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             let owner = locked_pair(git, None, &tree, &old, &common, &reason).await?;
             stream.reply(&owner).await
         }
-        Task::MoveRepository(transfer, prior) => {
+        Task::RebuildLink(transfer) => {
+            require_absolute(&transfer.old)?;
+            require_absolute(&transfer.tree)?;
+            require_absolute(&transfer.common)?;
+            let _records = super::tree_records::hold_records(&transfer.common).await?;
+            let result = transfer.relink_here(Permit::Rebuilding).await?;
+            stream.reply(&result).await
+        }
+        Task::Relink(transfer, prior) => {
             require_absolute(&transfer.old)?;
             require_absolute(&transfer.tree)?;
             require_absolute(&transfer.common)?;
@@ -335,14 +343,6 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 .relink_here(Permit::Guest(&mut stream, prior))
                 .await?;
             Permit::finished(&mut stream, updated).await
-        }
-        Task::Follow(old, new, registered) => {
-            require_absolute(&old)?;
-            require_absolute(&new)?;
-            require_absolute(&registered.common)?;
-            let _records = super::tree_records::hold_records(&registered.common).await?;
-            let owner = registered.follow_here(git, &old, &new).await?;
-            stream.reply(&owner).await
         }
         Task::Registration(tree, purpose) => {
             require_absolute(&tree)?;

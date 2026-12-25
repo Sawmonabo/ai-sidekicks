@@ -23,6 +23,7 @@ use crate::folder::canonical_path::folder_key;
 use crate::git::worktree::tree_records::ownership::{
     RegistrationRead, TreeRegistration, read_registration,
 };
+use crate::trust_envelope::same_location;
 
 /// The daemon's standing tree at a watched folder, held open; a copy shares the one handle, which
 /// a read that finds the tree gone closes for every copy.
@@ -42,6 +43,23 @@ pub(super) struct HeldTree {
 }
 
 impl HeldTree {
+    /// A second mount may be watching the same checkout. Only its original
+    /// id, owner, registration and exact path can use the open handle.
+    pub(super) fn belongs_to(
+        &self,
+        place: Option<&Place>,
+        folder: &Path,
+        mount: RepoMountId,
+        id: WorktreeId,
+        owner: &TreeRegistration,
+    ) -> bool {
+        self.worktree_id == id
+            && self.repo_mount_id == mount
+            && self.registration == *owner
+            && self.place.as_ref() == place
+            && same_location(place, &self.root, folder)
+    }
+
     /// Keeps the original handle open through the move. A registration
     /// replaced after the watch started cannot inherit the handle.
     pub(super) fn proof(
@@ -49,11 +67,13 @@ impl HeldTree {
         moved: &MovedTree,
         owner: &TreeRegistration,
     ) -> Option<Arc<HeldDirectory>> {
-        if self.worktree_id != moved.worktree_id
-            || self.registration != *owner
-            || self.root != moved.old_root
-            || self.place != moved.place
-        {
+        if !self.belongs_to(
+            moved.place.as_ref(),
+            &moved.old_root,
+            moved.repo_mount_id,
+            moved.worktree_id,
+            owner,
+        ) {
             return None;
         }
         lock(&self.folder).clone()
@@ -105,24 +125,22 @@ pub(super) async fn hold_tree(
         Ok(folder) => {
             // Hold the directory first. A new occupant of this name cannot
             // inherit the ability to refresh an older checkout's Git pointer.
-            if registration.needs_handle() {
-                match read_registration(
-                    &shared.deps.git,
-                    target.place.as_ref(),
-                    key,
-                    RegistrationRead::Check,
-                )
-                .await
-                {
-                    Ok(Some(current)) if current == registration => {}
-                    Ok(_) => return None,
-                    Err(error) => {
-                        tracing::warn!(
-                            error = &error as &(dyn Error + 'static),
-                            "the held checkout could not be verified"
-                        );
-                        return None;
-                    }
+            match read_registration(
+                &shared.deps.git,
+                target.place.as_ref(),
+                key,
+                RegistrationRead::Check,
+            )
+            .await
+            {
+                Ok(Some(current)) if current == registration => {}
+                Ok(_) => return None,
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the held checkout could not be verified"
+                    );
+                    return None;
                 }
             }
             Some(HeldTree {
@@ -194,7 +212,11 @@ async fn read_location(key: &Path, held: &HeldTree) -> TreeLocation {
         }
     };
     match folder_key(&held.git, held.place.as_ref(), &new_root).await {
-        Ok(new_key) if new_key == key => return TreeLocation::InPlace,
+        Ok(new_key)
+            if new_key == key && same_location(held.place.as_ref(), &held.root, &new_root) =>
+        {
+            return TreeLocation::InPlace;
+        }
         Ok(_) => {}
         Err(error) => {
             tracing::warn!(

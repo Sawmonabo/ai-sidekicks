@@ -49,7 +49,7 @@ pub(crate) enum RootCheck {
 /// A workspace whose root the write gate could not reach: a `ready` one whose probe failed, or one
 /// already `rootLost`.
 pub(crate) struct UnreachedRoot {
-    workspace_id: WorkspaceId,
+    row: WorkspaceRow,
     // A `ready` workspace whose probe failed, which parking moves to `rootLost`.
     is_root_lost_move_owed: bool,
 }
@@ -126,7 +126,7 @@ impl WorkspaceService {
                 .await
                 .map(|()| RootCheck::Writable),
             WorkspaceState::RootLost => Ok(RootCheck::Unreached(UnreachedRoot {
-                workspace_id,
+                row,
                 is_root_lost_move_owed: projection.is_root_lost_transition_required,
             })),
             state @ (WorkspaceState::Preparing | WorkspaceState::Archived) => {
@@ -152,13 +152,13 @@ impl WorkspaceService {
         unreached: UnreachedRoot,
         cause: Option<&io::Error>,
     ) -> WorkspaceServiceError {
-        let workspace_id = unreached.workspace_id;
+        let workspace_id = unreached.row.id;
         let detail = match cause {
             Some(cause) => Cow::Owned(format!("{ROOT_UNREACHABLE_DETAIL}: {cause}")),
             None => Cow::Borrowed(ROOT_UNREACHABLE_DETAIL),
         };
         if unreached.is_root_lost_move_owed
-            && let Err(error) = self.mark_root_lost(workspace_id, &detail).await
+            && let Err(error) = self.mark_root_lost(&unreached.row, &detail).await
         {
             return root_lost_not_kept(workspace_id, error);
         }
@@ -173,7 +173,17 @@ impl WorkspaceService {
         &self,
         row: WorkspaceRow,
     ) -> Result<WorkspaceListEntry, WorkspaceServiceError> {
-        let state = self.observe_state(&row).await?;
+        let projection = self.project_health(&row).await?;
+        let row = if projection.is_root_lost_transition_required {
+            self.mark_root_lost(&row, ROOT_UNREACHABLE_DETAIL)
+                .await
+                .map_err(|error| root_lost_not_kept(row.id, error))?;
+            // The probe may have lost to a move. Return a single snapshot,
+            // including its current paths and last error.
+            self.require_workspace_row(row.id).await?
+        } else {
+            row
+        };
         let unprojectable = |source: Box<dyn std::error::Error + Send + Sync>| {
             unprojectable_row(row.id, "its stored root or last error", source)
         };
@@ -183,15 +193,7 @@ impl WorkspaceService {
             .map(wire_path)
             .transpose()
             .map_err(|error| unprojectable(Box::new(error)))?;
-        // A `rootLost` move this read made is in the row now; read it back for its `lastError`.
-        let metadata = if state == row.state {
-            row.metadata.clone()
-        } else {
-            self.find_workspace_row(row.id)
-                .await?
-                .map_or_else(|| row.metadata.clone(), |current| current.metadata)
-        };
-        let last_error = read_last_error(&metadata)
+        let last_error = read_last_error(&row.metadata)
             .map_err(|error| unprojectable(Box::new(error)))?
             .map(FreeFormText::<WORKSPACE_LAST_ERROR_MAX_LEN>::new)
             .transpose()
@@ -200,25 +202,10 @@ impl WorkspaceService {
             id: row.id,
             repo_mount_id: row.repo_mount_id,
             execution_mode: row.execution_mode,
-            state,
+            state: row.state,
             fs_root,
             last_error,
         })
-    }
-
-    // Probes a row whose state owes a probe, makes a derived `rootLost` move durable, and answers
-    // the state to report: the one place the read floor is, so the list and the gate agree.
-    async fn observe_state(
-        &self,
-        row: &WorkspaceRow,
-    ) -> Result<WorkspaceState, WorkspaceServiceError> {
-        let projection = self.project_health(row).await?;
-        if projection.is_root_lost_transition_required {
-            self.mark_root_lost(row.id, ROOT_UNREACHABLE_DETAIL)
-                .await
-                .map_err(|error| root_lost_not_kept(row.id, error))?;
-        }
-        Ok(projection.observed_state)
     }
 
     // The row's health from a probe of its root where its state owes one; nothing is written.
@@ -254,7 +241,7 @@ impl WorkspaceService {
             }
             .into()),
             RepoMountHealth::IdentityMismatch { .. } => {
-                self.mark_root_lost(row.id, &root_mismatch().to_string())
+                self.mark_root_lost(row, &root_mismatch().to_string())
                     .await
                     .map_err(|error| root_lost_not_kept(row.id, error))?;
                 Err(WorkspaceRefusal::RootUnavailable {

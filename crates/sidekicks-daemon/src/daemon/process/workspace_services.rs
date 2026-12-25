@@ -258,6 +258,10 @@ pub(crate) struct WorkspaceServiceStart<'start> {
 
 /// The repository mount methods' inputs.
 pub(crate) struct RepoMountMethods {
+    /// Recover previously issued checkout moves before transferring the mount.
+    pub(crate) tree_moves: Arc<MovedTreeFollower>,
+    /// Checks the recorded owner of each interrupted move.
+    pub(crate) workspaces: Arc<WorkspaceService>,
     /// The projects' edits, which attach and detach a mount.
     pub(crate) projects: Arc<ProjectService>,
     /// The repository mounts.
@@ -374,10 +378,11 @@ pub(crate) fn build_execution_root_services(
         worktree_events: Arc::clone(&repo.worktree_events),
     }));
     let tree_moves = Arc::new(MovedTreeFollower::new(MovedTreeFollowerDeps {
-        reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
+        reads: Arc::clone(&reads),
         git: git.clone(),
         execution_roots: Arc::clone(&execution_roots),
+        reattach: Arc::clone(&reattach),
         list_feed: Arc::clone(&project_list_feed),
         pending_moves: Arc::clone(&session_working_folders) as _,
         folder_watch: Arc::clone(&repo.folder_watch),
@@ -486,6 +491,8 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
     }));
     WorkspaceServices {
         repo_mounts: RepoMountMethods {
+            tree_moves: Arc::clone(&roots.tree_moves),
+            workspaces: Arc::clone(&roots.workspaces),
             projects,
             mounts: Arc::clone(&repo.mounts),
             health: Arc::clone(&repo.mount_health),

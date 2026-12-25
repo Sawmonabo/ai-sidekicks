@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work};
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::{DistributionPath, PathRules};
 use sidekicks_std::file::real_location::resolve_real_location;
 
@@ -23,6 +23,25 @@ pub async fn canonical_folder_path(folder: &Path) -> io::Result<PathBuf> {
         .comparable_components(&resolved)
         .into_iter()
         .collect())
+}
+
+// Escape Linux name components before a Windows path operation, including
+// an ancestor walk on a path that cannot currently be resolved.
+fn distribution_key(place: &WslPlace, linux_path: String) -> PathBuf {
+    DistributionPath {
+        distro: place.distro.as_str().to_owned(),
+        linux_path,
+    }
+    .windows_path()
+}
+
+/// Produce the unresolved path in the same representation as a folder key.
+/// Never open the returned Windows spelling of a distribution path.
+pub(crate) fn stored_folder_key(place: Option<&Place>, folder: &Path) -> PathBuf {
+    match place {
+        Some(Place::Wsl(place)) => distribution_key(place, folder.to_string_lossy().into_owned()),
+        _ => folder.to_owned(),
+    }
 }
 
 /// Computes the key of a resolved folder without starting an idle distribution.
@@ -41,11 +60,10 @@ pub async fn listed_folder_key(
         &Request(Work::Key(folder.into())),
     )
     .await?;
-    Ok(DistributionPath {
-        distro: place.distro.as_str().to_owned(),
-        linux_path: path.unwrap_or_else(|| folder.to_string_lossy().into_owned()),
-    }
-    .windows_path())
+    Ok(distribution_key(
+        place,
+        path.unwrap_or_else(|| folder.to_string_lossy().into_owned()),
+    ))
 }
 
 /// A key for locks and caches shared across places. Never open the Windows form of a Linux key.
@@ -69,9 +87,5 @@ pub async fn folder_key_with_spawner(
     let linux_path =
         sidekicks_platforms::wsl::request(spawner, place, &Request(Work::Key(folder.to_owned())))
             .await?;
-    Ok(DistributionPath {
-        distro: place.distro.as_str().to_owned(),
-        linux_path,
-    }
-    .windows_path())
+    Ok(distribution_key(place, linux_path))
 }

@@ -57,10 +57,11 @@ use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionE
 use self::moved_captures::{CaptureCarryError, CheckpointRelocation};
 use self::write::{
     DETACH_OLD_MOUNT_STATEMENT, IDENTITY_HOLDER_STATEMENT, RUNNING_RUN_STATEMENT, ReattachBindings,
-    ReattachWritten, RebasedWorkspace, read_written,
+    ReattachWritten, read_written,
 };
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::execution_root::{ExecutionRootError, ExecutionRootService};
+use crate::folder::moved_path::RebasedWorkspace;
 use crate::git::turn_snapshot::capture_folder::carry::{CaptureCarry, CaptureMove};
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
@@ -83,6 +84,10 @@ mod moved_folder;
 mod moved_workspace;
 mod trees;
 mod write;
+
+/// Recovery for an interrupted link update whose two locations no longer match.
+pub(crate) const RESTORE_LINK_ENDPOINTS: &str =
+    "The worktree could not be verified. Restore the original repository and checkout, then retry.";
 
 /// The statements the re-attach's reads keep prepared on each read connection: the running run,
 /// the holder of the repository, the mount's live trees, a move's recorded first commit and
@@ -223,7 +228,7 @@ struct ReattachTarget {
     canonical_root: PathBuf,
     common_folder: Option<PathBuf>,
     root_commit: Option<String>,
-    rebased_workspaces: Vec<RebasedWorkspace>,
+    rebased_workspaces: Option<Vec<RebasedWorkspace>>,
 }
 
 /// Re-attaches a mount whose folder holds another repository now, or moves a lost one to a picked
@@ -316,7 +321,11 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             .resolver
             .resolve_canonical_root(mount.place.as_ref(), &mount.canonical_root)
             .await?;
-        if resolution.canonical_root != mount.canonical_root {
+        if !same_location(
+            mount.place.as_ref(),
+            &resolution.canonical_root,
+            &mount.canonical_root,
+        ) {
             return Err(root_mismatch().into());
         }
         let root_commit = self
@@ -328,7 +337,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             canonical_root: resolution.canonical_root,
             common_folder: Some(resolution.common_folder),
             root_commit,
-            rebased_workspaces: Vec::new(),
+            rebased_workspaces: None,
         };
         self.commit(&mount, target).await
     }

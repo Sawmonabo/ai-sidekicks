@@ -105,6 +105,16 @@ impl WorkingFolderRepository {
         self.managed_session_id.is_none()
     }
 
+    /// Watch Git at the checkout top, where branch changes and registered
+    /// moves are observed. Shells and searches keep their execution folder.
+    pub fn watch_folder(&self, folder: PathBuf) -> PathBuf {
+        if self.vcs_type == VcsType::Git {
+            self.checkout_root.clone().unwrap_or(folder)
+        } else {
+            folder
+        }
+    }
+
     /// The session's own checkout, falling back to the mount for an in-place workspace.
     pub fn checkout(&self) -> &std::path::Path {
         self.checkout_root

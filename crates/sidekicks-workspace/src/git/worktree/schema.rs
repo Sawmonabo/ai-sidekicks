@@ -91,6 +91,8 @@ CREATE TABLE worktrees (
   -- creates a registration. An unfinished creation may not have one yet.
   git_registration      TEXT CHECK (git_registration IS NULL OR json_valid(git_registration)),
   creation_base         TEXT CHECK (creation_base IS NULL OR json_valid(creation_base)),
+  -- The exact pair and last staged link across an interrupted checkout or
+  -- repository move. A checkout move also reserves its destination.
   pending_link          TEXT CHECK (pending_link IS NULL OR json_valid(pending_link)),
   pending_rebuild       TEXT CHECK (pending_rebuild IS NULL OR json_valid(pending_rebuild)),
   state                 TEXT NOT NULL DEFAULT '{creating}'
@@ -203,6 +205,13 @@ CREATE TABLE run_execution_contexts (
   -- outlives a retired worktree, so snapshot refs can still be pruned.
   git_common_dir     TEXT, -- NULL on a plain project
   worktree_id        TEXT REFERENCES worktrees(id),
+  -- A bound run may sit inside a registered checkout. Follow that checkout
+  -- even after the session changes folders, without claiming its history.
+  -- The purge guard protects active runs. Released runs keep their paths
+  -- when the enclosing checkout's own row is eventually collected.
+  bound_worktree_id  TEXT REFERENCES worktrees(id) ON DELETE SET NULL
+                     CHECK (bound_worktree_id IS NULL OR
+                            (worktree_id IS NULL AND git_common_dir IS NOT NULL)),
   branch_context_id  TEXT REFERENCES branch_contexts(id),
   created_at         TEXT NOT NULL,
   released_at        TEXT,

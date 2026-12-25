@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -29,11 +30,14 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
-use crate::folder::canonical_path::folder_key;
+use crate::folder::canonical_path::{folder_key, stored_folder_key};
 use crate::git::process::GitRunner;
 use crate::git::worktree::path_holds::{PathHold, PathHolds};
 use crate::git::worktree::rows::live_worktree_state_predicate;
-use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
+use crate::row_guards::{
+    CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH, COMMON_DIR_METADATA_PATH,
+    PREPARING_WORKTREE_METADATA_PATH,
+};
 use crate::service::{SELECT_ATTACHED_MOUNT_ROOTS_SQL, read_paths};
 use crate::trust_envelope::is_contained_within;
 use sidekicks_contracts::place::Place;
@@ -43,7 +47,7 @@ use sidekicks_contracts::place::Place;
 /// root.
 pub const MOUNT_OCCUPANCY_STATEMENT_CAPACITY: usize = 4;
 
-/// The statements [`read_standing_in_repository`] and [`read_standing_folder_of`] prepare on a
+/// The statements [`read_standing_in_repository`] and [`read_sweep_checkout`] prepare on a
 /// pooled connection, which the occupancy reader never prepares.
 pub const REPOSITORY_STANDING_STATEMENT_CAPACITY: usize = 2;
 
@@ -63,10 +67,13 @@ static STANDING_EVERYWHERE_SQL: LazyLock<String> = LazyLock::new(|| {
     standing_workspaces_sql("w.repo_mount_id IN (SELECT id FROM repo_mounts WHERE place IS @place)")
 });
 
-static STANDING_FOLDER_OF_SQL: LazyLock<String> = LazyLock::new(|| {
+static SWEEP_CHECKOUT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {} FROM workspaces AS w WHERE w.id = :workspace_id AND w.state <> '{}'",
-        standing_folder("w"),
+        "SELECT mount.canonical_root FROM workspaces AS w
+          JOIN repo_mounts AS mount ON mount.id = w.repo_mount_id
+         WHERE w.id = :workspace_id AND w.repo_mount_id = :repo_mount_id
+           AND {} = :tree AND w.state <> '{}'",
+        workspace_tree_id("w"),
         <&'static str>::from(WorkspaceState::Archived)
     )
 });
@@ -90,6 +97,16 @@ pub fn standing_folder(table: &str) -> String {
     )
 }
 
+/// The checkout a workspace has selected, including a preparation that
+/// stopped before adoption. Paths and historical branch contexts cannot
+/// grant ownership of a different checkout now standing at that path.
+pub fn workspace_tree_id(table: &str) -> String {
+    format!(
+        "coalesce(json_extract({table}.metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
+                  json_extract({table}.metadata, '{CHECKOUT_TREE_METADATA_PATH}'))"
+    )
+}
+
 /// The linked checkout and its original base as a JSON pair, absent in the project's
 /// own folder. The base is absent for a tree the person made.
 pub fn session_worktree_sql(session_id: &str) -> String {
@@ -97,13 +114,16 @@ pub fn session_worktree_sql(session_id: &str) -> String {
         "(SELECT json_array({folder}, (
              SELECT context.base_branch FROM worktrees AS wt
              JOIN branch_contexts AS context ON context.worktree_id = wt.id
-             WHERE wt.repo_mount_id = w.repo_mount_id AND wt.fs_root = {folder} AND {live}
+             WHERE wt.id = {id} AND wt.repo_mount_id IN ({mounts})
+               AND wt.fs_root = {folder} AND {live}
              ORDER BY context.created_at LIMIT 1
          ))
          FROM workspaces AS w JOIN repo_mounts AS mount ON mount.id = w.repo_mount_id
         WHERE w.session_id = {session_id} AND w.workflow_run_id IS NULL
           AND w.state <> '{archived}' AND {folder} <> mount.canonical_root
         ORDER BY w.created_at DESC, w.id DESC LIMIT 1)",
+        id = workspace_tree_id("w"),
+        mounts = repository_mounts_of("w.repo_mount_id"),
         live = live_worktree_state_predicate("wt"),
         folder = standing_folder("w"),
         archived = <&'static str>::from(WorkspaceState::Archived)
@@ -125,25 +145,21 @@ pub fn repository_mounts_of(mount: &str) -> String {
 }
 
 // Every live workspace with a folder among those `scope` keeps, oldest first, with its session's
-// recorded branch, the live tree the daemon made at its folder, its mount's root and its mount.
+// recorded branch, the selected checkout, its mount's root and its mount.
 fn standing_workspaces_sql(scope: &str) -> String {
     format!(
         "SELECT standing.id, standing.session_id, standing.folder, s.branch,
-       (SELECT wt.id FROM worktrees AS wt
-         WHERE wt.repo_mount_id = standing.repo_mount_id
-           AND wt.fs_root = standing.folder
-           AND {live_worktree}
-         LIMIT 1),
-       standing.is_run_owned, mount.canonical_root, standing.repo_mount_id
+       standing.tree_id, standing.is_run_owned, mount.canonical_root, standing.repo_mount_id
   FROM (SELECT w.id, w.session_id, w.repo_mount_id, w.created_at,
-               w.workflow_run_id IS NOT NULL AS is_run_owned, {folder} AS folder
+               w.workflow_run_id IS NOT NULL AS is_run_owned,
+               {folder} AS folder, {id} AS tree_id
           FROM workspaces AS w
          WHERE {scope} AND w.state <> '{archived}') AS standing
   JOIN repo_mounts AS mount ON mount.id = standing.repo_mount_id
   LEFT JOIN sessions AS s ON s.id = standing.session_id
  WHERE standing.folder IS NOT NULL
  ORDER BY standing.created_at, standing.id",
-        live_worktree = live_worktree_state_predicate("wt"),
+        id = workspace_tree_id("w"),
         folder = standing_folder("w"),
         archived = <&'static str>::from(WorkspaceState::Archived),
     )
@@ -166,18 +182,21 @@ pub struct StandingWorkspace {
     pub repository_root: PathBuf,
     /// The branch its session's record holds, `None` until one is written.
     pub(crate) recorded_branch: Option<GitRefName>,
-    /// The live tree this daemon made at its folder, `None` for one it did not make.
-    pub(crate) worktree_id: Option<WorktreeId>,
+    /// The selected checkout, including a preparing or retired tree. A
+    /// replacement at its old path never inherits this association.
+    pub worktree_id: Option<WorktreeId>,
 }
 
 /// One session standing in a folder of the repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StandingSession {
+    /// The live workspace that links this session to the watched checkout.
+    pub(crate) workspace_id: WorkspaceId,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The branch the session's record holds, `None` until one is written.
     pub(crate) recorded_branch: Option<GitRefName>,
-    /// The live tree this daemon made at that folder, `None` for one it did not make.
+    /// The checkout currently selected by the workspace, if registered.
     pub(crate) worktree_id: Option<WorktreeId>,
 }
 
@@ -280,6 +299,7 @@ impl MountOccupancyReader {
                 .entry(folder)
                 .or_default()
                 .push(StandingSession {
+                    workspace_id: standing.workspace_id,
                     session_id: standing.session_id,
                     recorded_branch: standing.recorded_branch,
                     worktree_id: standing.worktree_id,
@@ -406,16 +426,23 @@ pub fn read_standing_in_repository(
     )
 }
 
-/// The folder the live workspace `workspace_id` stands in now, as stored; `None` for one archived
-/// or gone, or with no folder. Fails when the row cannot be read.
-pub fn read_standing_folder_of(
+/// The mount checkout to sweep this workspace to, only if it still has the
+/// same mount and selected tree under its preparation hold. Fails if the
+/// workspace or mount could not be read.
+pub fn read_sweep_checkout(
     connection: &Connection,
     workspace_id: WorkspaceId,
+    mount: RepoMountId,
+    tree: WorktreeId,
 ) -> rusqlite::Result<Option<PathBuf>> {
     Ok(connection
-        .prepare_cached(&STANDING_FOLDER_OF_SQL)?
+        .prepare_cached(&SWEEP_CHECKOUT_SQL)?
         .query_row(
-            named_params! { ":workspace_id": workspace_id.text().as_str() },
+            named_params! {
+                ":workspace_id": workspace_id.text().as_str(),
+                ":repo_mount_id": mount.text().as_str(),
+                ":tree": tree.text().as_str(),
+            },
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
@@ -449,7 +476,8 @@ fn read_standing(
 /// for a whole pass, so each folder is resolved once across the pass's trees.
 #[derive(Default)]
 pub(crate) struct FolderKeys {
-    by_stored: HashMap<(Option<Place>, PathBuf), FolderKey>,
+    // Raw Linux backslashes are names on a Windows host, not separators.
+    by_stored: HashMap<(Option<Place>, OsString), FolderKey>,
 }
 
 // A stored folder's key, or for one whose resolve failed, the deepest folder of its path that
@@ -468,16 +496,19 @@ impl FolderKeys {
         place: Option<&Place>,
         stored: PathBuf,
     ) -> Result<PathBuf, OccupancyReadError> {
-        if let Some(FolderKey::Resolved(key)) =
-            self.by_stored.get(&(place.cloned(), stored.clone()))
+        if let Some(FolderKey::Resolved(key)) = self
+            .by_stored
+            .get(&(place.cloned(), stored.as_os_str().to_owned()))
         {
             return Ok(key.clone());
         }
         let key = crate::folder::canonical_path::listed_folder_key(git, place, &stored)
             .await
             .map_err(OccupancyReadError::Folder)?;
-        self.by_stored
-            .insert((place.cloned(), stored), FolderKey::Resolved(key.clone()));
+        self.by_stored.insert(
+            (place.cloned(), stored.into_os_string()),
+            FolderKey::Resolved(key.clone()),
+        );
         Ok(key)
     }
 
@@ -492,19 +523,24 @@ impl FolderKeys {
         tree_folder: &Path,
         tree_key: &Path,
     ) -> bool {
-        let key = if let Some(key) = self.by_stored.get(&(place.cloned(), stored.clone())) {
+        let key = if let Some(key) = self
+            .by_stored
+            .get(&(place.cloned(), stored.as_os_str().to_owned()))
+        {
             key.clone()
         } else {
             let key = lenient_key_of(git, place, &stored).await;
             self.by_stored
-                .insert((place.cloned(), stored.clone()), key.clone());
+                .insert((place.cloned(), stored.as_os_str().to_owned()), key.clone());
             key
         };
         match key {
             FolderKey::Resolved(key) => is_contained_within(&key, tree_key),
             FolderKey::Unresolved(nearest) => {
+                let stored = stored_folder_key(place, &stored);
+                let tree_folder = stored_folder_key(place, tree_folder);
                 [stored.as_path(), nearest.as_path()].iter().any(|folder| {
-                    is_contained_within(folder, tree_folder)
+                    is_contained_within(folder, &tree_folder)
                         || is_contained_within(folder, tree_key)
                 })
             }
@@ -525,14 +561,24 @@ async fn lenient_key_of(git: &GitRunner, place: Option<&Place>, stored: &Path) -
         "a folder a live workspace or an attached mount stands in could not be resolved; the \
          cleanup compares it by its path"
     );
+    let stored = stored_folder_key(place, stored);
     for parent in stored.ancestors().skip(1) {
-        // A parent that fails too is passed over for the next one up.
-        if let Ok(key) = folder_key(git, place, parent).await {
+        let guest_parent;
+        let on_disk = if matches!(place, Some(Place::Wsl(_))) {
+            let Some(path) = sidekicks_platforms::distribution_of(parent) else {
+                break;
+            };
+            guest_parent = path.linux_path;
+            Path::new(&guest_parent)
+        } else {
+            parent
+        };
+        if let Ok(key) = folder_key(git, place, on_disk).await {
             let rest = stored
                 .strip_prefix(parent)
                 .expect("a path's ancestor is a prefix of it");
             return FolderKey::Unresolved(key.join(rest));
         }
     }
-    FolderKey::Unresolved(stored.to_path_buf())
+    FolderKey::Unresolved(stored)
 }

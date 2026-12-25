@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use futures::FutureExt as _;
@@ -30,13 +30,11 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
 use sidekicks_workspace::execution_root::WorkspacePreparationHold;
 use sidekicks_workspace::git::worktree::occupancy::{
-    StandingWorkspace, read_standing_folder_of, read_standing_in_repository, repository_mounts_of,
-    standing_folder,
+    StandingWorkspace, read_standing_in_repository, read_sweep_checkout, repository_mounts_of,
+    workspace_tree_id,
 };
 use sidekicks_workspace::git::worktree::removal::{WorktreeSessionSweep, WorktreeSweep};
-use sidekicks_workspace::git::worktree::rows::{
-    live_worktree_state_predicate, read_unreleased_runs,
-};
+use sidekicks_workspace::git::worktree::rows::read_unreleased_runs;
 
 use super::pending::{CLEAR_INDEX, PendingClear, PendingClearCause};
 use super::{SessionSweepFailure, SessionWorkingFolderError, SessionWorkingFolders, canonical};
@@ -46,34 +44,30 @@ use sidekicks_store::database::stored_column::place_column;
 
 // Every pending move, with the mount of the session's own workspace it moves, whose row goes only
 // with its session or its managed mount's last holder.
-const SELECT_EVERY_PENDING_SQL: &str =
-    "SELECT session.id, session.pending_working_folder, workspace.repo_mount_id
+const SELECT_EVERY_PENDING_SQL: &str = "SELECT session.id, workspace.repo_mount_id
    FROM sessions AS session
    JOIN workspaces AS workspace ON workspace.id = session.pending_working_folder_workspace_id
-  WHERE session.pending_working_folder IS NOT NULL AND session.place IS @place";
+  WHERE session.pending_working_folder IS NOT NULL AND session.place IS @place
+    AND session.pending_worktree_id = @tree";
 
-// The removed tree the session's own live workspace stands in, if any: a retired tree of its own
-// mount, or one not yet cleaned of another mount of its repository, which a detached project
-// left. A live tree at the same folder, one put back there, owns the folder now.
+// Follow the exact registered selection. An unrelated personal checkout or
+// a put-back of the tree under a fresh id can reuse its path immediately.
 static SELECT_REMOVED_TREE_OF_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT tree.id, tree.repo_mount_id, tree.fs_root
    FROM workspaces AS workspace
    JOIN worktrees AS tree
      ON tree.state = '{retired}'
-    AND tree.fs_root = {folder}
-    AND (tree.repo_mount_id = workspace.repo_mount_id
-         OR (tree.cleaned_at IS NULL AND tree.repo_mount_id IN ({repository})))
+    AND tree.id = {tree}
+    AND tree.repo_mount_id IN ({repository})
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
     AND workspace.workflow_run_id IS NULL
-    AND NOT EXISTS (SELECT 1 FROM worktrees AS live WHERE live.fs_root = tree.fs_root AND live.repo_mount_id IN ({repository}) AND {live})
   ORDER BY tree.updated_at DESC, tree.id DESC
   LIMIT 1",
         retired = <&'static str>::from(WorktreeState::Retired),
-        folder = standing_folder("workspace"),
+        tree = workspace_tree_id("workspace"),
         repository = repository_mounts_of("workspace.repo_mount_id"),
         archived = <&'static str>::from(WorkspaceState::Archived),
-        live = live_worktree_state_predicate("live"),
     )
 });
 
@@ -102,12 +96,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         let place = location.as_ref();
         let git = self.execution_roots.git();
         let folder = canonical(git, place, Path::new(sweep.folder.as_str())).await?;
-        let mut pending_sessions = BTreeMap::new();
-        for (session_id, pending, repo_mount_id) in self.read_every_pending(place).await? {
-            if canonical(git, place, &pending).await? == folder {
-                pending_sessions.insert(session_id, repo_mount_id);
-            }
-        }
+        let mut pending_sessions = self.pending_into(place, sweep.worktree_id).await?;
         let mut standing = Vec::new();
         for workspace in self.read_standing(sweep.repo_mount_id).await? {
             // A workflow run's own workspace stays on the root its run recorded.
@@ -116,7 +105,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             {
                 continue;
             }
-            if canonical(git, place, &workspace.folder).await? == folder {
+            if workspace.worktree_id == Some(sweep.worktree_id) {
                 standing.push(workspace);
             }
         }
@@ -136,15 +125,12 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             let swept = self
                 .sweep_session(
                     sweep,
-                    place,
-                    &folder,
                     SweptOn {
                         session_id,
                         repo_mount_id: workspace.repo_mount_id,
                     },
                     Some(SweptMove {
                         workspace_id: workspace.workspace_id,
-                        checkout: &workspace.repository_root,
                         held,
                     }),
                     is_pending_cleared,
@@ -156,8 +142,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             let swept = self
                 .sweep_session(
                     sweep,
-                    place,
-                    &folder,
                     SweptOn {
                         session_id,
                         repo_mount_id,
@@ -210,15 +194,13 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     }
 
     // Moves the session's workspace to the checkout `moved` names, when it still stands in the
-    // tree whose key is `folder` under its hold, then records its sweep as `swept_on` names it,
+    // exact tree under its hold, then records its sweep as `swept_on` names it,
     // clearing its pending move into the tree when `is_pending_cleared` and the move still waits
     // there; a move a request replaced since the sweep read it is left to that request, and so is a
     // session that moved out.
     async fn sweep_session(
         &self,
         sweep: &WorktreeSweep,
-        place: Option<&Place>,
-        folder: &Path,
         swept_on: SweptOn,
         moved: Option<SweptMove<'_, '_>>,
         is_pending_cleared: bool,
@@ -226,14 +208,14 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         let is_moved = match moved {
             Some(moved) => {
                 if let Some(held) = moved.held {
-                    self.move_if_standing(held, place, moved.checkout, folder)
+                    self.move_if_standing(held, swept_on.repo_mount_id, sweep.worktree_id)
                         .await?
                 } else {
                     let hold = self
                         .execution_roots
                         .hold_preparation(moved.workspace_id)
                         .await;
-                    self.move_if_standing(&hold, place, moved.checkout, folder)
+                    self.move_if_standing(&hold, swept_on.repo_mount_id, sweep.worktree_id)
                         .await?
                 }
             }
@@ -241,16 +223,10 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         };
         let mut clear = None;
         if is_pending_cleared {
-            // The clear names the stored spelling, which the sweep matched by its resolved form.
+            // A requested alias may be gone or point elsewhere now. The guarded
+            // clear still names the exact original checkout and request.
             if let Some(Some(pending)) = self.read_pending(swept_on.session_id).await?
-                && canonical(
-                    self.execution_roots.git(),
-                    place,
-                    Path::new(pending.path.as_str()),
-                )
-                .await?
-                .as_path()
-                    == folder
+                && pending.tree == Some(sweep.worktree_id)
             {
                 clear = Some(PendingClear::of(
                     swept_on.session_id,
@@ -335,25 +311,30 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         Ok(bound)
     }
 
-    /// Every session's pending move: the session, its folder as stored, and the mount of the
-    /// workspace it moves.
-    pub(super) async fn read_every_pending(
+    // A newer request to another registered tree at this path must survive the sweep.
+    async fn pending_into(
         &self,
         place: Option<&Place>,
-    ) -> Result<Vec<(SessionId, PathBuf, RepoMountId)>, SessionWorkingFolderError> {
+        tree: WorktreeId,
+    ) -> Result<BTreeMap<SessionId, RepoMountId>, SessionWorkingFolderError> {
         let place = place_value(place);
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
                     .prepare_cached(SELECT_EVERY_PENDING_SQL)?
-                    .query_map(named_params! {"@place":place}, |row| {
-                        Ok((
-                            text_column(row, 0, |text| SessionId::new(&text))?,
-                            PathBuf::from(row.get::<_, String>(1)?),
-                            text_column(row, 2, |text| RepoMountId::new(&text))?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
+                    .query_map(
+                        named_params! {
+                            "@place": place,
+                            "@tree": tree.text().as_str(),
+                        },
+                        |row| {
+                            Ok((
+                                text_column(row, 0, |text| SessionId::new(&text))?,
+                                text_column(row, 1, |text| RepoMountId::new(&text))?,
+                            ))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
             })
             .await
     }
@@ -371,33 +352,30 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             .await
     }
 
-    // Moves the workspace `hold` holds to `checkout` when, read again under the hold, it still
-    // stands in the folder whose key is `folder`; answers whether it moved.
+    // Recheck the original id and mount after acquiring the workspace.
     async fn move_if_standing(
         &self,
         hold: &WorkspacePreparationHold<'_>,
-        place: Option<&Place>,
-        checkout: &Path,
-        folder: &Path,
+        mount: RepoMountId,
+        tree: WorktreeId,
     ) -> Result<bool, SessionWorkingFolderError> {
         let workspace_id = hold.workspace_id();
-        let standing = self
+        let checkout = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, SessionWorkingFolderError>(read_standing_folder_of(
+                Ok::<_, SessionWorkingFolderError>(read_sweep_checkout(
                     connection,
                     workspace_id,
+                    mount,
+                    tree,
                 )?)
             })
             .await?;
-        let Some(standing) = standing else {
+        let Some(checkout) = checkout else {
             return Ok(false);
         };
-        if canonical(self.execution_roots.git(), place, &standing).await? != folder {
-            return Ok(false);
-        }
         self.execution_roots
-            .move_to_folder_held(hold, checkout)
+            .move_to_folder_held(hold, &checkout)
             .await?;
         Ok(true)
     }
@@ -414,7 +392,6 @@ struct SweptOn {
 /// workspace's hold, else under the sweep's own.
 struct SweptMove<'a, 'lock> {
     workspace_id: WorkspaceId,
-    checkout: &'a Path,
     held: Option<&'a WorkspacePreparationHold<'lock>>,
 }
 

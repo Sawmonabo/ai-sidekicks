@@ -31,7 +31,7 @@
 //!   its own mount's, which neither move takes.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rusqlite::Connection;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -49,8 +49,12 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 
+use crate::folder::absence::is_folder_gone;
+use crate::folder::moved_path::rebased_path;
 use crate::git::process::GitRunner;
-use crate::git::worktree::branch_standing::{BranchStanding, DaemonTree, read_branch_standing};
+use crate::git::worktree::branch_standing::BranchStanding;
+use crate::git::worktree::moved_tree::GoneTree;
+use crate::git::worktree::watch::WorkingFolderWatcher;
 use crate::repo::mount::health::current_verdict::RootVerdict;
 use crate::repo::mount::health::{MountHealthReadError, RepoMountHealthReprobe};
 use crate::row_guards::probe_filesystem_path;
@@ -58,7 +62,9 @@ use crate::run_setup_gates::execution_root::run_workspace::{
     RunBindingReadError, RunWorkspace, TreeBranch, read_preparing_tree, read_run_workspace,
     read_tree_at,
 };
+use crate::service::checkout::read_checkout_owners;
 use crate::service::{read_paths, wire_path};
+use crate::trust_envelope::same_location;
 
 /// The statements the check's reads prepare that no other reading service's set holds: the
 /// mount's own folder. The run's workspace and the tree at its root are the run setup gate's, and
@@ -119,6 +125,7 @@ pub struct LostFolderCheck {
     git: GitRunner,
     health: Arc<RepoMountHealthReprobe>,
     preparation_lock: Arc<KeyedLock<WorkspaceId>>,
+    watches: Weak<WorkingFolderWatcher>,
 }
 
 impl LostFolderCheck {
@@ -130,12 +137,14 @@ impl LostFolderCheck {
         git: GitRunner,
         health: Arc<RepoMountHealthReprobe>,
         preparation_lock: Arc<KeyedLock<WorkspaceId>>,
+        watches: Weak<WorkingFolderWatcher>,
     ) -> Self {
         Self {
             reads,
             git,
             health,
             preparation_lock,
+            watches,
         }
     }
 
@@ -159,7 +168,13 @@ impl LostFolderCheck {
         let Some(workspace) = workspace else {
             return Ok(());
         };
-        match workspace.fs_root.clone() {
+        let parked = workspace.state == WorkspaceState::RootLost
+            && workspace.execution_mode == ExecutionMode::BoundRoot;
+        let root = workspace
+            .fs_root
+            .as_ref()
+            .or(workspace.bound_root.as_ref().filter(|_| parked));
+        match root.cloned() {
             Some(root) => self.refuse_lost_root(session_id, workspace, root).await,
             None => self.refuse_cut_tree(session_id, workspace).await,
         }
@@ -243,8 +258,29 @@ impl LostFolderCheck {
             }
         }
         // A root being made by a preparation under way is not read; a cut one has none.
-        if workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some() {
+        // An issued link hides this exact tree from standing reads until
+        // active setup settles it under the owner's hold.
+        if workspace.pending_link.is_some()
+            || (workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some())
+        {
             return Ok(());
+        }
+        // A move can retire an unlisted checkout while leaving all of its
+        // files on disk. The bound folder cannot be readmitted as personal.
+        if workspace.state == WorkspaceState::RootLost
+            && workspace.bound_tree().is_some()
+            && !workspace
+                .checkout_root
+                .as_deref()
+                .zip(workspace.registered_root.as_deref())
+                .is_some_and(|(picked, live)| same_location(workspace.place.as_ref(), picked, live))
+        {
+            return Err(folder_gone(
+                session_id,
+                Some(&workspace.canonical_root),
+                "The session's worktree is no longer available, so the message was not sent.",
+            )?
+            .into());
         }
         if probe_filesystem_path(&self.git, &root, workspace.place.as_ref())
             .await
@@ -254,10 +290,7 @@ impl LostFolderCheck {
             // standing tree means setup cannot rebuild this workspace on its branch.
             if workspace.state == WorkspaceState::RootLost
                 && workspace.execution_mode == ExecutionMode::ProvisionedWorktree
-                && self
-                    .standing_tree(workspace.repo_mount_id, &root)
-                    .await?
-                    .is_none()
+                && self.standing_tree(&workspace, &root).await?.is_none()
             {
                 return Err(folder_gone(
                     session_id,
@@ -279,7 +312,7 @@ impl LostFolderCheck {
         // that is the root itself was just probed, so a hung one costs one probe's ceiling.
         let project_folder = match project_folder {
             Some(folder) => {
-                if folder == root
+                if same_location(workspace.place.as_ref(), &folder, &root)
                     || !probe_filesystem_path(&self.git, &folder, workspace.place.as_ref())
                         .await
                         .is_reachable
@@ -295,6 +328,7 @@ impl LostFolderCheck {
                 self.refuse_lost_tree(session_id, &workspace, &root, project_folder)
                     .await
             }
+            ExecutionMode::BoundRoot if self.can_follow(&workspace, &root).await? => Ok(()),
             // A chat's folder is its own mount's, which no move of the session takes.
             ExecutionMode::BoundRoot => Err(folder_gone(
                 session_id,
@@ -305,15 +339,59 @@ impl LostFolderCheck {
         }
     }
 
+    // The gate follows a bound session only with its enclosing checkout.
+    // A missing child in a checkout still in place is a missing folder.
+    async fn can_follow(
+        &self,
+        workspace: &RunWorkspace,
+        root: &Path,
+    ) -> Result<bool, LostFolderError> {
+        let (Some(id), Some(checkout)) =
+            (workspace.bound_tree(), workspace.checkout_root.as_deref())
+        else {
+            return Ok(false);
+        };
+        let place = workspace.place.as_ref();
+        if !matches!(is_folder_gone(&self.git, place, checkout).await, Ok(true)) {
+            return Ok(false);
+        }
+        let mount = workspace.repo_mount_id;
+        let owner = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                Ok::<_, LostFolderError>(read_checkout_owners(connection, mount, Some(id))?.pop())
+            })
+            .await?;
+        let Some(owner) = owner.filter(|owner| same_location(place, &owner.checkout, checkout))
+        else {
+            return Ok(false);
+        };
+        let gone = GoneTree::registered(owner, workspace.place.clone());
+        let Ok(BranchStanding::InTree(new)) = gone
+            .standing(&self.git, self.watches.upgrade().as_deref())
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(expected) = rebased_path(place, root, checkout, &new).map(PathBuf::from) else {
+            return Ok(false);
+        };
+        Ok(crate::wsl::real_path(&self.git, place, &expected)
+            .await
+            .is_ok_and(|path| same_location(place, &expected, &path)))
+    }
+
     async fn standing_tree(
         &self,
-        mount: RepoMountId,
+        workspace: &RunWorkspace,
         root: &Path,
     ) -> Result<Option<TreeBranch>, LostFolderError> {
         let folder = root.to_path_buf();
+        let mount = workspace.repo_mount_id;
+        let expected = workspace.preparing_worktree_id.or(workspace.checkout_tree);
         self.reads
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, LostFolderError>(read_tree_at(connection, mount, &folder)?)
+                Ok::<_, LostFolderError>(read_tree_at(connection, mount, &folder, expected)?)
             })
             .await
     }
@@ -332,24 +410,26 @@ impl LostFolderCheck {
             return Err(folder_gone(session_id, None, TREE_GONE_MESSAGE)?.into());
         };
         let Some(TreeBranch {
+            worktree_id,
             branch,
             registration,
             ..
-        }) = self.standing_tree(workspace.repo_mount_id, root).await?
+        }) = self.standing_tree(workspace, root).await?
         else {
             return Err(folder_gone(session_id, Some(&project_folder), TREE_GONE_MESSAGE)?.into());
         };
-        let standing = read_branch_standing(
-            &self.git,
-            workspace.place.as_ref(),
-            &project_folder,
-            DaemonTree {
-                branch: branch.as_str(),
-                folder: root,
-                registration: registration.as_ref(),
-            },
-        )
-        .await;
+        let gone = GoneTree {
+            worktree_id,
+            repo_mount_id: workspace.repo_mount_id,
+            repository: project_folder.clone(),
+            old_root: root.to_owned(),
+            registration,
+            branch: branch.as_str().to_owned(),
+            place: workspace.place.clone(),
+        };
+        let standing = gone
+            .standing(&self.git, self.watches.upgrade().as_deref())
+            .await;
         match standing {
             Ok(BranchStanding::Free | BranchStanding::InTree(_)) => Ok(()),
             Ok(BranchStanding::Elsewhere(_)) => Err(folder_gone(

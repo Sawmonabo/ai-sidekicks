@@ -36,7 +36,6 @@ use super::{
     WorkspacePreparationHold,
 };
 use crate::event_emitter::WorkspaceEventEmitter;
-use crate::folder::moved_path::rebased_path;
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{GitRunner, test_git_runner};
 use crate::git::turn_snapshot::capture::GitFloorReports;
@@ -46,7 +45,7 @@ use crate::git::worktree::creation::test_sources::{FixedNaming, NoSetupSteps, Sc
 use crate::git::worktree::creation::{WorktreeCreator, WorktreeCreatorDeps};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::git::worktree::moved_tree::{
-    MovedTreeFollower, MovedTreeFollowerDeps, PendingFolderMoves,
+    MovedTreeFollower, MovedTreeFollowerDeps, PendingFolderMoves, TreeMoveResult, TreeMoveWrite,
 };
 use crate::git::worktree::naming::WorktreeNaming;
 use crate::git::worktree::occupancy::MountOccupancyReader;
@@ -361,10 +360,11 @@ impl ExecutionRootFixture {
         ));
         let list_feed = Arc::new(ProjectListFeed::new(records, &self.log.followers));
         let tree_moves = Arc::new(MovedTreeFollower::new(MovedTreeFollowerDeps {
-            reads: Arc::clone(&self.reads),
             writer: Arc::clone(&self.log.writer),
+            reads: Arc::clone(&self.reads),
             git: test_git_runner(),
             execution_roots: Arc::clone(&self.service),
+            reattach: Arc::clone(&reattach),
             list_feed: Arc::clone(&list_feed),
             pending_moves: Arc::clone(&moves) as _,
             folder_watch: Arc::clone(&self.folder_watch),
@@ -489,8 +489,8 @@ impl RunningHolderLookup for RunsTableHolders {
 }
 
 /// Stands in for the session's working-folder moves: a pending move is applied under the gate's
-/// hold through the execution roots' held move, and follows a moved tree, as the session crate's
-/// do; sweeps are counted.
+/// hold through the execution roots' held move. These requests name personal
+/// checkouts, so no registered tree move carries them. Sweeps are counted.
 pub struct StandInMoves {
     execution_roots: Arc<ExecutionRootService<NullWatcher>>,
     /// The folder the next held move applies, taken when it is applied.
@@ -534,19 +534,11 @@ impl SessionFolderMoves for StandInMoves {
 }
 
 impl PendingFolderMoves for StandInMoves {
-    fn follow_tree_move<'a>(
-        &'a self,
-        place: Option<&'a sidekicks_contracts::place::Place>,
-        old_root: &'a Path,
-        new_root: &'a Path,
-    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
-        let mut pending = lock(&self.pending);
-        if let Some(moved) = pending
-            .as_deref()
-            .and_then(|folder| rebased_path(place, folder, old_root, new_root))
-        {
-            *pending = Some(PathBuf::from(moved));
+    fn commit_tree_move<'a>(&'a self, change: TreeMoveWrite<'a>) -> BoxFuture<'a, TreeMoveResult> {
+        async move {
+            let results = self.execution_roots.writer.write(change.statements).await?;
+            Ok(results)
         }
-        async { Ok(()) }.boxed()
+        .boxed()
     }
 }

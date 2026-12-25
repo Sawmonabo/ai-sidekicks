@@ -214,7 +214,7 @@ impl PendingRebuild {
             registration: self.registered()?.clone(),
         };
         let current = owner
-            .follow(git, place, &self.beside, folder, None)
+            .follow(git, place, &self.beside, folder, None, None)
             .await
             .map_err(TreeRebuildError::Records)?;
         if &current != self.registered()? {

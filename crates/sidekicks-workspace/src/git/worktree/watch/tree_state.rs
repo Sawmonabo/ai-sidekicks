@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension, named_params};
-use sidekicks_contracts::repo::mount::RepoMountState;
+use sidekicks_contracts::repo::mount::{RepoMountState, WorkspaceState};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeState;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
@@ -31,6 +31,7 @@ use super::merged::{MergedCheck, own_work_commit_statement};
 use super::{WatchTarget, WatcherShared};
 use crate::git::process::GitRunner;
 use crate::git::worktree::event_emitter::EmitWorktreeEventInput;
+use crate::git::worktree::occupancy::{repository_mounts_of, workspace_tree_id};
 use crate::git::worktree::reads::read_current_branch;
 use crate::git::worktree::rows::{
     WorktreeRow, newest_branch_context_join, standing_worktree_state_predicate,
@@ -43,7 +44,7 @@ use crate::git::worktree::uncommitted::has_uncommitted_work;
 // Watch reads and guarded writes agree about which checkout can receive a state change.
 static WATCHED: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "wt.fs_root = @fs_root AND wt.repo_mount_id = @mount AND mount.place IS @place
+        "wt.fs_root = @fs_root AND mount.place IS @place
          AND mount.state = '{}' AND {} AND wt.git_registration IS NOT NULL
          AND wt.pending_rebuild IS NULL AND NOT EXISTS (
              SELECT 1 FROM removed_worktrees AS pending
@@ -56,22 +57,27 @@ static WATCHED: LazyLock<String> = LazyLock::new(|| {
 static CHECK_WATCHED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1 FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
-          WHERE wt.id = @id AND wt.git_registration = @registration AND {}",
+          WHERE wt.id = @id AND wt.repo_mount_id = @mount AND wt.git_registration = @registration AND {}",
         WATCHED.as_str()
     )
 });
 
-// The newest standing tree the daemon made at a folder, with the base its newest branch context
+// The unique standing tree the daemon made at a folder, with the base its newest branch context
 // names, else its own, and the commit that holds its branch's own work.
 static SELECT_STANDING_TREE_AT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {WORKTREE_ROW_COLUMNS}, COALESCE(newest.base_branch, wt.base_ref),
-        wt.own_work_commit
+        wt.own_work_commit, count(*) OVER ()
    FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
    {newest}
   WHERE {watched}
-  ORDER BY wt.created_at DESC, wt.id DESC
-  LIMIT 1",
+    AND (wt.repo_mount_id = @mount OR (
+          wt.repo_mount_id IN ({mounts}) AND EXISTS (
+              SELECT 1 FROM workspaces AS viewer WHERE viewer.repo_mount_id = @mount
+                AND viewer.state <> '{archived}' AND {owner} = wt.id)))",
+        mounts = repository_mounts_of("@mount"),
+        owner = workspace_tree_id("viewer"),
+        archived = <&'static str>::from(WorkspaceState::Archived),
         newest = newest_branch_context_join("wt"),
         watched = WATCHED.as_str(),
     )
@@ -272,14 +278,18 @@ pub(super) async fn read_standing_tree(
                         "@fs_root": fs_root, "@mount": mount.as_str(), "@place": place,
                     },
                     |row| {
-                        Ok(StandingTree {
+                        if row.get::<_, i64>(11)? != 1 {
+                            return Ok(None);
+                        }
+                        Ok(Some(StandingTree {
                             row: worktree_row_of(row)?,
                             base: row.get(9)?,
                             own_work_commit: row.get(10)?,
-                        })
+                        }))
                     },
                 )
-                .optional()?)
+                .optional()?
+                .flatten())
         })
         .await
 }
@@ -303,9 +313,9 @@ pub(super) async fn checked_branch(git: &GitRunner, tree: &WorktreeRow) -> Optio
     }
 }
 
-// Recheck disk ownership after the Git reads. The write must still find
-// that same registered checkout on its original mount.
-async fn checked_tree(git: &GitRunner, tree: &WorktreeRow) -> Option<WriteStatement> {
+/// Recheck disk ownership after the Git reads. The write must still find
+/// that same registered checkout on its original mount.
+pub(super) async fn checked_tree(git: &GitRunner, tree: &WorktreeRow) -> Option<WriteStatement> {
     let registration = tree.registration.as_ref()?;
     let place = tree.place.as_ref();
     let folder = Path::new(tree.fs_root.as_str());

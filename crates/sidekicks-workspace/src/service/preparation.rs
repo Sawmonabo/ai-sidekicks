@@ -18,6 +18,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
 
+use super::checkout::{BOUND_OWNER_GUARD, CheckoutOwner, owner_bindings};
 use super::{
     AttachedMount, WorkspaceRow, WorkspaceService, WorkspaceServiceError, prelude, root_mismatch,
     row_write_failure,
@@ -30,27 +31,45 @@ use crate::git::worktree::tree_records::ownership::{
 };
 use crate::last_error::normalize_workspace_last_error;
 use crate::row_guards::{
-    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
-    LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH, assert_absolute_execution_root,
-    assert_mode_offered, expect_single_row_changed,
+    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
+    COMMON_DIR_METADATA_PATH, LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
+    assert_absolute_execution_root, assert_mode_offered, expect_single_row_changed,
 };
 use crate::trust_envelope::same_location;
 
-// `rootLost` is a legal predecessor so a failed preparation can be retried. The root is cleared,
-// since a lost root would keep matching approvals, and so is `lastError`, so the retried row does
-// not show the last failure, and the tree an earlier preparation was making; the mode is written
-// here because completion takes none.
+// An idle selection must replace the prior checkout even when preparation
+// is interrupted before the branch context is written. A bind or rebuild
+// with no new selection keeps its previously admitted checkout.
 static BEGIN_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workspaces
       SET execution_mode = @execution_mode, fs_root = NULL, state = '{preparing}',
-          metadata = json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
-                                 '{PREPARING_WORKTREE_METADATA_PATH}'),
+          metadata = CASE
+            WHEN @checkout_root IS NULL
+              THEN json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                               '{PREPARING_WORKTREE_METADATA_PATH}')
+            WHEN @execution_mode = '{provisioned}'
+              THEN json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}'),
+                            '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root,
+                            '{CHECKOUT_TREE_METADATA_PATH}', @bound_tree,
+                            '{PREPARING_WORKTREE_METADATA_PATH}', @bound_tree)
+            ELSE json_patch(json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
+                                                 '{PREPARING_WORKTREE_METADATA_PATH}'),
+                                     '{BOUND_ROOT_METADATA_PATH}', @checkout_root,
+                                     '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root),
+                            json_object('{owner}', @bound_tree))
+          END,
           updated_at = @now
-    WHERE id = @workspace_id AND state IN ('{ready}', '{root_lost}')",
+    WHERE id = @workspace_id AND repo_mount_id = @repo_mount_id AND state = @state
+      AND fs_root IS @previous AND metadata = @before AND execution_mode = @mode
+      AND EXISTS (SELECT 1 FROM repo_mounts WHERE id = @repo_mount_id AND state = '{attached}')
+      AND (@checkout_root IS NULL OR ({available} AND {verified}))",
+        attached = <&'static str>::from(RepoMountState::Attached),
         preparing = <&'static str>::from(WorkspaceState::Preparing),
-        ready = <&'static str>::from(WorkspaceState::Ready),
-        root_lost = <&'static str>::from(WorkspaceState::RootLost),
+        provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
+        owner = CHECKOUT_TREE_METADATA_PATH.split_at(2).1,
+        available = outside_reserved_trees("@checkout_root"),
+        verified = BOUND_OWNER_GUARD.as_str(),
     )
 });
 
@@ -63,7 +82,7 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
       SET fs_root = @fs_root,
           execution_mode = coalesce(@execution_mode, execution_mode),
           state = '{ready}',
-          metadata = CASE
+          metadata = json_patch(CASE
             WHEN @bound_root IS NULL
               THEN json_set(json_remove(metadata, '{LAST_ERROR_METADATA_PATH}',
                                         '{PREPARING_WORKTREE_METADATA_PATH}'),
@@ -72,7 +91,7 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
                                       '{PREPARING_WORKTREE_METADATA_PATH}'),
                           '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root,
                           '{BOUND_ROOT_METADATA_PATH}', @bound_root)
-          END,
+          END, json_object('{owner}', coalesce(@bound_tree, @worktree_id))),
           updated_at = @now
     WHERE id = @workspace_id AND state = '{preparing}'
       AND repo_mount_id = @repo_mount_id AND execution_mode = @mode
@@ -80,7 +99,11 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
                    WHERE mount.id = @repo_mount_id AND mount.state = '{attached}'
                      AND mount.place IS @place AND mount.canonical_root = @mount_root
                      AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') IS @common)
-      AND {admitted}
+      AND {admitted} AND {verified}
+      AND metadata = @before AND fs_root IS @previous
+      AND (coalesce(@execution_mode, execution_mode) = '{provisioned}'
+           OR @bound_root IS NOT NULL
+           OR json_extract(metadata, '{CHECKOUT_ROOT_METADATA_PATH}') = @checkout_root)
       AND (coalesce(@execution_mode, execution_mode) <> '{provisioned}' OR EXISTS (
            SELECT 1 FROM worktrees AS tree
             WHERE tree.repo_mount_id = @repo_mount_id AND tree.fs_root = @checkout_root
@@ -92,6 +115,8 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
         attached = <&'static str>::from(RepoMountState::Attached),
         provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
         admitted = outside_reserved_trees("@fs_root"),
+        verified = BOUND_OWNER_GUARD.as_str(),
+        owner = CHECKOUT_TREE_METADATA_PATH.split_at(2).1,
         standing = standing_worktree_state_predicate("tree"),
         ready = <&'static str>::from(WorkspaceState::Ready),
         preparing = <&'static str>::from(WorkspaceState::Preparing),
@@ -102,7 +127,8 @@ static COMPLETE_ROOT_PREPARATION_SQL: LazyLock<String> = LazyLock::new(|| {
 static RECORD_PREPARING_WORKTREE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workspaces
-      SET metadata = json_set(metadata, '{PREPARING_WORKTREE_METADATA_PATH}', @worktree_id),
+      SET metadata = json_set(json_remove(metadata, '{CHECKOUT_TREE_METADATA_PATH}'),
+                              '{PREPARING_WORKTREE_METADATA_PATH}', @worktree_id),
           updated_at = @now
     WHERE id = @workspace_id AND state = '{preparing}'",
         preparing = <&'static str>::from(WorkspaceState::Preparing),
@@ -144,39 +170,59 @@ pub(crate) struct CompletedRootPreparation<'a> {
 }
 
 impl WorkspaceService {
-    /// Enters the preparation, `ready` or `rootLost` to `preparing`, in `target_mode`, with
-    /// `workspace.preparing`. Refuses `workspace.notFound`, `repoMount.notFound` for a mount no
-    /// longer attached and `workspace.modeUnsupported`; fails with an illegal-transition invariant
-    /// from any other state, or when the row moved before the write committed.
+    /// Enter preparation at a new mode or select a checkout in an open
+    /// preparation. Only a state transition emits `workspace.preparing`.
+    /// Fails if the workspace, mount or selected tree changed since admission.
     pub(crate) async fn begin_root_preparation(
         &self,
-        workspace_id: WorkspaceId,
+        row: &WorkspaceRow,
         target_mode: ExecutionMode,
+        selected: Option<(&Path, Option<&CheckoutOwner>)>,
     ) -> Result<(), WorkspaceServiceError> {
-        let row = self.require_workspace_row(workspace_id).await?;
+        let workspace_id = row.id;
         let mount = self.require_attached_mount(row.repo_mount_id).await?;
         assert_mode_offered(target_mode, &mount)?;
-        // The precise refusal before the compare-and-swap, which can only say the row moved.
-        refuse_illegal_predecessor(
-            &row,
-            &[WorkspaceState::Ready, WorkspaceState::RootLost],
-            "begin preparing",
-        )?;
+        let continuing = row.state == WorkspaceState::Preparing && selected.is_some();
+        if !continuing {
+            refuse_illegal_predecessor(
+                row,
+                &[WorkspaceState::Ready, WorkspaceState::RootLost],
+                "begin preparing",
+            )?;
+        }
+        let mut bindings = Vec::from(owner_bindings(selected.and_then(|(_, owner)| owner)));
+        bindings.extend([
+            text_binding("@workspace_id", workspace_id.text().as_str()),
+            text_binding("@repo_mount_id", row.repo_mount_id.text().as_str()),
+            text_binding("@state", <&'static str>::from(row.state)),
+            text_binding("@mode", <&'static str>::from(row.execution_mode)),
+            text_binding("@before", &row.metadata),
+            nullable_text_binding(
+                "@previous",
+                row.fs_root.as_deref().map(Path::to_string_lossy).as_deref(),
+            ),
+            nullable_text_binding(
+                "@checkout_root",
+                selected.map(|(root, _)| root.to_string_lossy()).as_deref(),
+            ),
+            text_binding("@execution_mode", <&'static str>::from(target_mode)),
+            text_binding("@now", WireInstant::now().as_str()),
+        ]);
         let statement = WriteStatement {
             sql: Cow::Borrowed(BEGIN_ROOT_PREPARATION_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@workspace_id", workspace_id.text().as_str()),
-                text_binding("@execution_mode", <&'static str>::from(target_mode)),
-                text_binding("@now", WireInstant::now().as_str()),
-            ]),
+            bindings: StatementBindings::Named(bindings),
             expected_row_count: Some(1),
         };
         let appended = self
-            .write_transition(row.is_run_owned, prelude(statement), async |linkage| {
-                self.events
-                    .emit_workspace_preparing(event_input(&row), linkage)
-                    .await
-            })
+            .write_transition(
+                row.is_run_owned || continuing,
+                prelude(statement),
+                async |linkage| {
+                    self.events
+                        .emit_workspace_preparing(event_input(row), linkage)
+                        .await
+                },
+            )
             .await;
         expect_single_row_changed(appended, workspace_id, "begin preparing", "it")?;
         Ok(())
@@ -279,47 +325,79 @@ impl WorkspaceService {
         } else {
             None
         };
+        // Explicitly moving into a personal checkout relinquishes any earlier
+        // association. A retry of the same bound folder must keep its owner.
+        let bound = match (mode, completed.bound_root.as_ref(), completed.tree) {
+            (ExecutionMode::BoundRoot, Some(_), Some((id, registration))) => {
+                let owner = self
+                    .bound_checkout(mount.id, place, &completed.checkout_root, Some(id))
+                    .await?
+                    .ok_or_else(root_mismatch)?;
+                if &owner.registration != registration {
+                    return Err(root_mismatch().into());
+                }
+                Some(owner)
+            }
+            (ExecutionMode::BoundRoot, None, _) => {
+                let expected = row.checkout_tree()?;
+                let owner = self
+                    .bound_checkout(mount.id, place, &completed.checkout_root, expected)
+                    .await?;
+                if owner.as_ref().map(|item| item.id) != expected {
+                    return Err(root_mismatch().into());
+                }
+                owner
+            }
+            _ => None,
+        };
+        let mut bindings = Vec::from(owner_bindings(bound.as_ref()));
+        bindings.extend([
+            text_binding("@before", &row.metadata),
+            nullable_text_binding(
+                "@previous",
+                row.fs_root.as_deref().map(Path::to_string_lossy).as_deref(),
+            ),
+            text_binding("@workspace_id", workspace_id.text().as_str()),
+            text_binding("@fs_root", &completed.execution_root.to_string_lossy()),
+            text_binding("@repo_mount_id", mount.id.text().as_str()),
+            text_binding("@mount_root", &mount.canonical_root.to_string_lossy()),
+            (Cow::Borrowed("@place"), place_value(place)),
+            text_binding("@mode", <&'static str>::from(row.execution_mode)),
+            nullable_text_binding(
+                "@common",
+                mount
+                    .common_folder_anchor
+                    .as_deref()
+                    .map(Path::to_string_lossy)
+                    .as_deref(),
+            ),
+            nullable_text_binding("@registration", registration.as_deref()),
+            nullable_text_binding(
+                "@worktree_id",
+                completed
+                    .tree
+                    .map(|(id, _)| id.text())
+                    .as_ref()
+                    .map(|text| text.as_str()),
+            ),
+            nullable_text_binding(
+                "@execution_mode",
+                completed.execution_mode.map(<&'static str>::from),
+            ),
+            text_binding("@checkout_root", &completed.checkout_root.to_string_lossy()),
+            nullable_text_binding(
+                "@bound_root",
+                completed
+                    .bound_root
+                    .as_ref()
+                    .map(|bound_root| bound_root.to_string_lossy())
+                    .as_deref(),
+            ),
+            text_binding("@now", WireInstant::now().as_str()),
+        ]);
         let statement = WriteStatement {
             sql: Cow::Borrowed(COMPLETE_ROOT_PREPARATION_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@workspace_id", workspace_id.text().as_str()),
-                text_binding("@fs_root", &completed.execution_root.to_string_lossy()),
-                text_binding("@repo_mount_id", mount.id.text().as_str()),
-                text_binding("@mount_root", &mount.canonical_root.to_string_lossy()),
-                (Cow::Borrowed("@place"), place_value(place)),
-                text_binding("@mode", <&'static str>::from(row.execution_mode)),
-                nullable_text_binding(
-                    "@common",
-                    mount
-                        .common_folder_anchor
-                        .as_deref()
-                        .map(Path::to_string_lossy)
-                        .as_deref(),
-                ),
-                nullable_text_binding("@registration", registration.as_deref()),
-                nullable_text_binding(
-                    "@worktree_id",
-                    completed
-                        .tree
-                        .map(|(id, _)| id.text())
-                        .as_ref()
-                        .map(|text| text.as_str()),
-                ),
-                nullable_text_binding(
-                    "@execution_mode",
-                    completed.execution_mode.map(<&'static str>::from),
-                ),
-                text_binding("@checkout_root", &completed.checkout_root.to_string_lossy()),
-                nullable_text_binding(
-                    "@bound_root",
-                    completed
-                        .bound_root
-                        .as_ref()
-                        .map(|bound_root| bound_root.to_string_lossy())
-                        .as_deref(),
-                ),
-                text_binding("@now", WireInstant::now().as_str()),
-            ]),
+            bindings: StatementBindings::Named(bindings),
             expected_row_count: Some(1),
         };
         let mut linkage = prelude(statement);
@@ -364,7 +442,7 @@ impl WorkspaceService {
         )?;
         let last_error = normalize_workspace_last_error(failure_detail);
         let statement = root_lost_statement(
-            workspace_id,
+            &row,
             last_error.as_ref().map(AsRef::as_ref),
             kept_root,
             &FAIL_ROOT_PREPARATION_WITH_DETAIL_SQL,
@@ -389,17 +467,14 @@ impl WorkspaceService {
 
 impl WorkspaceService {
     /// Moves a `preparing` or `ready` workspace to `rootLost` with `workspace.rootLost`, keeping
-    /// `last_error` scrubbed and cut as why. Answers `false`, writing nothing, when the workspace
-    /// does not exist, is already `rootLost` or archived, or another reader moved it first, so
-    /// every read path can call it; fails as the read or the append fails otherwise.
+    /// `last_error` scrubbed and cut as why. Compare the row whose paths were
+    /// actually probed, so a delayed refusal cannot park a different root.
+    /// Answers false for an older probe, an archived row or an earlier refusal.
     pub(crate) async fn mark_root_lost(
         &self,
-        workspace_id: WorkspaceId,
+        row: &WorkspaceRow,
         last_error: &str,
     ) -> Result<bool, WorkspaceServiceError> {
-        let Some(row) = self.find_workspace_row(workspace_id).await? else {
-            return Ok(false);
-        };
         match row.state {
             WorkspaceState::Preparing | WorkspaceState::Ready => {}
             WorkspaceState::RootLost | WorkspaceState::Archived => return Ok(false),
@@ -408,7 +483,7 @@ impl WorkspaceService {
         self.root_lost_pause.pass().await;
         let last_error = normalize_workspace_last_error(last_error);
         let statement = root_lost_statement(
-            workspace_id,
+            row,
             last_error.as_ref().map(AsRef::as_ref),
             None,
             &MARK_ROOT_LOST_WITH_DETAIL_SQL,
@@ -417,7 +492,7 @@ impl WorkspaceService {
         match self
             .write_transition(row.is_run_owned, prelude(statement), async |linkage| {
                 self.events
-                    .emit_workspace_root_lost(event_input(&row), linkage)
+                    .emit_workspace_root_lost(event_input(row), linkage)
                     .await
             })
             .await
@@ -445,23 +520,40 @@ fn move_to_root_lost(predecessors: &[WorkspaceState], with_detail: bool) -> Stri
     };
     format!(
         "UPDATE workspaces
-      SET state = '{}', fs_root = coalesce(@kept_root, fs_root), metadata = {metadata},
+      SET state = '{}', fs_root = coalesce(@kept_root, fs_root),
+          metadata = CASE WHEN @kept_root IS NULL THEN {metadata}
+                          ELSE json_set({metadata},
+                               '{CHECKOUT_ROOT_METADATA_PATH}', @kept_root,
+                               '{CHECKOUT_TREE_METADATA_PATH}', coalesce(
+                                    json_extract(metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
+                                    json_extract(metadata, '{CHECKOUT_TREE_METADATA_PATH}')))
+                     END,
           updated_at = @now
-    WHERE id = @workspace_id AND state IN ({predecessors})",
+    WHERE id = @workspace_id AND state IN ({predecessors}) AND state = @before
+      AND repo_mount_id = @mount AND execution_mode = @mode
+      AND fs_root IS @root AND metadata = @metadata",
         <&'static str>::from(WorkspaceState::RootLost)
     )
 }
 
 // The move's statement, with the detail when one is left after scrubbing and the root it keeps.
 fn root_lost_statement(
-    workspace_id: WorkspaceId,
+    row: &WorkspaceRow,
     last_error: Option<&str>,
     kept_root: Option<&Path>,
     with_detail_sql: &'static str,
     without_detail_sql: &'static str,
 ) -> WriteStatement {
     let mut bindings = vec![
-        text_binding("@workspace_id", workspace_id.text().as_str()),
+        text_binding("@workspace_id", row.id.text().as_str()),
+        text_binding("@mount", row.repo_mount_id.text().as_str()),
+        text_binding("@mode", <&'static str>::from(row.execution_mode)),
+        text_binding("@before", <&'static str>::from(row.state)),
+        text_binding("@metadata", &row.metadata),
+        nullable_text_binding(
+            "@root",
+            row.fs_root.as_deref().map(Path::to_string_lossy).as_deref(),
+        ),
         text_binding("@now", WireInstant::now().as_str()),
         nullable_text_binding(
             "@kept_root",

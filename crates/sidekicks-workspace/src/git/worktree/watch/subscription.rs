@@ -234,6 +234,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 return Ok(None);
             }
         }
+        let folder = repository.watch_folder(folder);
         let key = folder_key(&self.shared.deps.git, place.as_ref(), &folder)
             .await
             .map_err(WorkingFolderError::Folder)?;

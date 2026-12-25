@@ -25,7 +25,9 @@ use crate::git::process::GitRunner;
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::copies::Task;
 use crate::git::worktree::creation::rebuild::PendingRebuild;
-use crate::git::worktree::rows::{UNRELEASED_RUN_IN_WORKTREE_SQL, made_worktree_state_predicate};
+use crate::git::worktree::rows::{
+    UNRELEASED_RUN_IN_WORKTREE_SQL, available_move_target, made_worktree_state_predicate,
+};
 use crate::wsl::{Request, Work};
 
 /// Which half of the reciprocal pair is being replaced.
@@ -41,6 +43,9 @@ pub(super) enum Link {
 /// reused directory nor the link text alone suffice.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct IssuedLink {
+    /// A single checkout move reserves its original destination even when
+    /// replaying the reciprocal links after the checkout has returned.
+    pub(crate) checkout_move: Option<PathBuf>,
     /// The pair holding the original checkout.
     pub(crate) owner: TreeRegistration,
     /// The requested checkout path on its own machine.
@@ -73,12 +78,18 @@ impl IssuedLink {
     pub(crate) fn belongs_to(
         &self,
         owner: &TreeRegistration,
+        old: &Path,
         tree: &Path,
         lock: Option<&str>,
     ) -> bool {
-        self.tree.as_os_str() == tree.as_os_str()
-            && self.lock.as_deref() == lock
-            && self.owner.same_moved_tree(owner)
+        let endpoint = |path: &Path| {
+            path.as_os_str() == old.as_os_str() || path.as_os_str() == tree.as_os_str()
+        };
+        let same_move = match &self.checkout_move {
+            Some(destination) => endpoint(destination) && endpoint(&self.tree),
+            None => self.tree.as_os_str() == tree.as_os_str(),
+        };
+        same_move && self.lock.as_deref() == lock && self.owner.same_moved_tree(owner)
     }
 
     /// A rename can advance change time. It preserves the file's identity,
@@ -103,7 +114,9 @@ enum Response {
 pub(crate) struct Publication<'a> {
     /// The service writer that holds the mount and its worktree rows.
     pub(crate) writer: &'a DatabaseWriter,
-    /// The mount being moved.
+    /// A single checkout move leaves its repository in place.
+    pub(crate) checkout_move: Option<&'a Path>,
+    /// The mount containing the checkout.
     pub(crate) mount: RepoMountId,
     /// The existing tree row.
     pub(crate) id: WorktreeId,
@@ -131,7 +144,8 @@ impl Publication<'_> {
         self.write(None, owner, pending).await
     }
 
-    async fn save(&mut self, stage: IssuedLink) -> io::Result<()> {
+    async fn save(&mut self, mut stage: IssuedLink) -> io::Result<()> {
+        stage.checkout_move = self.checkout_move.map(Path::to_owned);
         self.write(Some(stage), self.registration, self.pending)
             .await
     }
@@ -147,25 +161,32 @@ impl Publication<'_> {
                 "UPDATE worktrees
                     SET pending_link = @next, git_registration = @after,
                         pending_rebuild = @next_pending
-                  WHERE id = @worktree_id AND fs_root = @folder AND repo_mount_id = @mount
-                    AND NOT EXISTS ({running})
+                  WHERE id = @worktree_id AND fs_root = @folder AND repo_mount_id = @repo_mount_id
+                    AND CASE WHEN {moving_checkout} THEN {available}
+                             ELSE NOT EXISTS ({running}) END
                     AND NOT EXISTS (SELECT 1 FROM removed_worktrees
                                      WHERE original_worktree_id = @worktree_id
                                        AND removed_at IS NULL)
                     AND git_registration = @owner AND pending_rebuild IS @pending
                     AND pending_link IS @previous AND {}
                     AND EXISTS (SELECT 1 FROM repo_mounts
-                                 WHERE id = @mount AND state = '{}')",
+                                 WHERE id = @repo_mount_id AND state = '{}')",
                 made_worktree_state_predicate("worktrees"),
                 <&'static str>::from(RepoMountState::Attached),
+                available = available_move_target(),
+                moving_checkout = self.checkout_move.is_some(),
                 running = UNRELEASED_RUN_IN_WORKTREE_SQL.as_str(),
             )
             .into(),
             bindings: StatementBindings::Named(vec![
                 nullable_text_binding("@next", stage.as_ref().map(IssuedLink::text).as_deref()),
                 text_binding("@worktree_id", self.id.text().as_str()),
+                nullable_text_binding(
+                    "@checkout_root",
+                    self.checkout_move.map(Path::to_string_lossy).as_deref(),
+                ),
                 text_binding("@folder", &self.folder.to_string_lossy()),
-                text_binding("@mount", self.mount.text().as_str()),
+                text_binding("@repo_mount_id", self.mount.text().as_str()),
                 text_binding("@owner", &self.registration.text()),
                 text_binding("@after", &owner.text()),
                 nullable_text_binding(
@@ -200,7 +221,7 @@ impl Publication<'_> {
         transfer: Transfer,
     ) -> io::Result<Option<FileFacts>> {
         let prior = self.prior.clone().map(Box::new);
-        let task = Task::MoveRepository(Box::new(transfer.clone()), prior);
+        let task = Task::Relink(Box::new(transfer.clone()), prior);
         let mut stream = wsl::open(git.spawner(), place, &Request(Work::Copies(task))).await?;
         let mut published = false;
         loop {
@@ -221,6 +242,9 @@ impl Publication<'_> {
 
 /// The disk owner can request one publication. Only the host can authorize it.
 pub(crate) enum Permit<'a, 'b> {
+    /// The pending rebuild already identifies this sibling and its unchanged
+    /// checkout pointer. Only a backlink can be repaired under this claim.
+    Rebuilding,
     /// One native disk and database.
     Local(&'a mut Publication<'b>),
     /// Guest disk, host database.
@@ -231,6 +255,7 @@ impl Permit<'_, '_> {
     /// The preceding attempt's durable proof, if it stopped before updating the mount.
     pub(super) fn prior(&self) -> Option<&IssuedLink> {
         match self {
+            Self::Rebuilding => None,
             Self::Local(row) => row.prior.as_ref(),
             Self::Guest(_, prior) => prior.as_deref(),
         }
@@ -238,6 +263,10 @@ impl Permit<'_, '_> {
 
     async fn record(&mut self, stage: IssuedLink) -> io::Result<()> {
         match self {
+            Self::Rebuilding => match stage.link {
+                Link::Backlink => Ok(()),
+                Link::Pointer => Err(changed()),
+            },
             Self::Local(row) => row.save(stage).await,
             Self::Guest(stream, _) => {
                 stream.reply(&Response::Staged(Box::new(stage))).await?;
@@ -273,14 +302,11 @@ impl Staged {
 /// Runs the checked rename on a blocking thread. A failed or unnecessary
 /// write closes the channel and leaves the prior claim in place.
 pub(super) async fn publish(
-    permit: Option<Permit<'_, '_>>,
-    work: impl FnOnce(Option<Staged>) -> io::Result<Option<FileFacts>> + Send + 'static,
+    mut permit: Permit<'_, '_>,
+    work: impl FnOnce(Staged) -> io::Result<Option<FileFacts>> + Send + 'static,
 ) -> io::Result<Option<FileFacts>> {
-    let Some(mut permit) = permit else {
-        return joined(tokio::task::spawn_blocking(move || work(None)).await);
-    };
     let (send, mut receive) = mpsc::channel(1);
-    let writing = tokio::task::spawn_blocking(move || work(Some(Staged(send))));
+    let writing = tokio::task::spawn_blocking(move || work(Staged(send)));
     while let Some((stage, reply)) = receive.recv().await {
         permit.record(stage).await?;
         reply.send(()).map_err(|_| changed())?;

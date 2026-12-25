@@ -83,7 +83,7 @@ const SELECT_TREE_RUNS_SQL: &str = "SELECT context.run_id, context.session_id,
    FROM run_execution_contexts AS context
    JOIN workspaces AS workspace ON workspace.id = context.workspace_id
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
-  WHERE context.worktree_id = @worktree_id
+  WHERE coalesce(context.worktree_id, context.bound_worktree_id) = @worktree_id
   ORDER BY context.created_at DESC, context.run_id DESC";
 
 /// A deleted tree to make again, or one standing at its folder again to finish or bind as it
@@ -222,19 +222,19 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         };
         let _rebuild = REBUILDS.acquire(tree.worktree_id).await;
         let prior = tree;
+        let expected = prior.worktree_id;
         let mount_id = workspace.repo_mount_id;
         let folder = fs_root.clone();
         let tree = self
             .reads
             .read(ReadLength::Short, move |connection| {
-                read_tree_at(connection, mount_id, &folder)
+                read_tree_at(connection, mount_id, &folder, Some(expected))
             })
             .await
             .map_err(|error| match error {
                 RunBindingReadError::Read(error) => ExecutionRootError::Read(error),
                 RunBindingReadError::Row(error) => ExecutionRootError::Row(error),
             })?
-            .filter(|current| current.worktree_id == prior.worktree_id)
             .ok_or_else(unverified)?;
         let adopted = tree.pending.is_none() && tree.registration != prior.registration;
         // A mount out of reach or holding another repository is no place to make a tree.
@@ -347,7 +347,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 &workspace,
                 &mount,
                 BracketGate::Ungated,
-                RootMaterialization::MovedBoundRoot(fs_root),
+                RootMaterialization::MovedBoundRoot(fs_root, None),
             )
             .await?;
             return Ok(());

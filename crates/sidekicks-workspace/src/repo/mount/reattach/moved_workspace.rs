@@ -1,5 +1,5 @@
-//! A moved workspace admitted again on its new mount: the root it kept, its bound folder after a
-//! lost root, or the bound folder of its first preparation, each checked as a bind checks its pick.
+//! A workspace follows a moved repository or linked checkout. Admission
+//! checks the same paths a bind checked, preserving the exact picked folder.
 
 use std::path::{Path, PathBuf};
 
@@ -15,16 +15,14 @@ use super::RepoMountReattachService;
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
 use crate::event_emitter::EmitWorkspaceEventInput;
 use crate::execution_root::{ExecutionRootError, WorkspacePreparationHold, last_error_detail};
-use crate::row_guards::BOUND_ROOT_METADATA_PATH;
+use crate::row_guards::{BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH};
 use crate::run_setup_gates::execution_root::run_workspace::read_tree_at;
 use crate::service::preparation::CompletedRootPreparation;
-use crate::service::{WorkspaceRow, WorkspaceServiceError};
+use crate::service::{WorkspaceRow, WorkspaceServiceError, root_mismatch};
+use crate::trust_envelope::same_location;
 
 // What a log line names the failed recording beside a failed admission as.
 const ADMISSION_OPERATION: &str = "a moved workspace's admission";
-
-// The member name under the path's `$.`, so the key and its path are one fact.
-const BOUND_ROOT_METADATA_KEY: &str = BOUND_ROOT_METADATA_PATH.split_at(2).1;
 
 /// Whether an admitted root finishes the workspace's preparation, or leaves its first preparation
 /// to run.
@@ -37,13 +35,8 @@ enum Admission {
 }
 
 impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
-    /// Admits the held workspace again on the mount a re-attach moved it to: one left `preparing`
-    /// with its root kept turns `ready` there, or `rootLost` with why when the new repository does
-    /// not hold that root; a `rootLost` `boundRoot` one with only its bound folder is prepared from
-    /// that folder; one still in its first preparation has its bound folder checked, turning
-    /// `rootLost` when it is refused. Any other workspace, or none, is left as it is. A refused
-    /// folder is recorded and answers `Ok`; any other failure once the root was dropped is
-    /// recorded too and answers [`ExecutionRootError::Preparation`].
+    /// Admit a held workspace after its mount or checkout moved. Record
+    /// a refusal as a lost root, and report other preparation failures.
     pub(crate) async fn prepare_moved_workspace_held(
         &self,
         hold: &WorkspacePreparationHold<'_>,
@@ -55,37 +48,64 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         else {
             return Ok(());
         };
-        let bound_root = read_bound_root(&workspace)?;
+        let (bound_root, checkout) = read_roots(&workspace)?;
         match (workspace.state, workspace.fs_root.clone(), bound_root) {
             (WorkspaceState::Preparing, Some(root), _) => {
-                // The mount write moved the row to `preparing`; an event could not share it.
-                self.events
-                    .emit_workspace_preparing(
-                        EmitWorkspaceEventInput {
-                            session_id: workspace.session_id,
-                            workspace_id: workspace.id,
-                            repo_mount_id: Some(workspace.repo_mount_id),
-                            actor: None,
-                        },
-                        SessionEventLinkage::default(),
-                    )
-                    .await
-                    .map_err(WorkspaceServiceError::Append)?;
-                self.admit_root(&workspace, &root, Admission::Completing)
-                    .await
+                // The move already wrote the new paths. A workflow-owned
+                // workspace contributes no event to the session's own log.
+                if !workspace.is_run_owned {
+                    self.events
+                        .emit_workspace_preparing(
+                            EmitWorkspaceEventInput {
+                                session_id: workspace.session_id,
+                                workspace_id: workspace.id,
+                                repo_mount_id: Some(workspace.repo_mount_id),
+                                actor: None,
+                            },
+                            SessionEventLinkage::default(),
+                        )
+                        .await
+                        .map_err(WorkspaceServiceError::Append)?;
+                }
+                self.admit_root(
+                    &workspace,
+                    &root,
+                    checkout.as_deref(),
+                    Admission::Completing,
+                )
+                .await
             }
-            (WorkspaceState::RootLost, None, Some(bound_root))
-                if workspace.execution_mode == ExecutionMode::BoundRoot =>
+            // A probe can park a bound subfolder with its old root intact.
+            // Retry only that same binding when the folder becomes available.
+            (WorkspaceState::RootLost, root, Some(bound_root))
+                if workspace.execution_mode == ExecutionMode::BoundRoot
+                    && root.as_deref().is_none_or(|old| {
+                        same_location(workspace.place.as_ref(), old, &bound_root)
+                    }) =>
             {
                 self.workspaces
-                    .begin_root_preparation(workspace.id, ExecutionMode::BoundRoot)
+                    .begin_root_preparation(&workspace, ExecutionMode::BoundRoot, None)
                     .await?;
-                self.admit_root(&workspace, &bound_root, Admission::Completing)
-                    .await
+                self.admit_root(
+                    &workspace,
+                    &bound_root,
+                    checkout.as_deref(),
+                    Admission::FirstPreparation,
+                )
+                .await
             }
-            (WorkspaceState::Preparing, None, Some(bound_root)) => {
-                self.admit_root(&workspace, &bound_root, Admission::FirstPreparation)
-                    .await
+            // A stopped provisioned preparation is settled by its tree id.
+            // Its stored bound folder can still name an earlier selection.
+            (WorkspaceState::Preparing, None, Some(bound_root))
+                if workspace.execution_mode == ExecutionMode::BoundRoot =>
+            {
+                self.admit_root(
+                    &workspace,
+                    &bound_root,
+                    checkout.as_deref(),
+                    Admission::FirstPreparation,
+                )
+                .await
             }
             (
                 WorkspaceState::Preparing
@@ -106,10 +126,19 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         &self,
         workspace: &WorkspaceRow,
         root: &Path,
+        checkout: Option<&Path>,
         admission: Admission,
     ) -> Result<(), ExecutionRootError> {
         let admitted = async {
             let admitted = self.workspaces.admit_folder(workspace.id, root).await?;
+            // A link substituted for a subfolder must not broaden a bound
+            // session to its checkout root or redirect it to another tree.
+            let place = workspace.place.as_ref();
+            if !same_location(place, root, &admitted.execution_root)
+                || checkout.is_some_and(|path| !same_location(place, path, &admitted.checkout_root))
+            {
+                return Err(WorkspaceServiceError::from(root_mismatch()));
+            }
             if admission == Admission::Completing {
                 let mount = self
                     .workspaces
@@ -119,9 +148,10 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 {
                     let target = admitted.checkout_root.clone();
                     let mount_id = mount.id;
+                    let expected = workspace.checkout_tree()?;
                     self.reads
                         .read(ReadLength::Short, move |connection| {
-                            read_tree_at(connection, mount_id, &target)
+                            read_tree_at(connection, mount_id, &target, expected)
                         })
                         .await
                         .map_err(|error| {
@@ -180,8 +210,9 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     }
 }
 
-// The folder the workspace's bind admitted, `None` when its metadata records none.
-fn read_bound_root(workspace: &WorkspaceRow) -> Result<Option<PathBuf>, ExecutionRootError> {
+fn read_roots(
+    workspace: &WorkspaceRow,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), ExecutionRootError> {
     let members = parse_stored_json_object(&workspace.metadata).map_err(|fault| {
         ExecutionRootError::from(WorkspaceServiceInvariantError {
             message: format!(
@@ -193,8 +224,14 @@ fn read_bound_root(workspace: &WorkspaceRow) -> Result<Option<PathBuf>, Executio
             source: Some(Box::new(fault)),
         })
     })?;
-    Ok(members
-        .get(BOUND_ROOT_METADATA_KEY)
-        .and_then(Value::as_str)
-        .map(PathBuf::from))
+    let path = |key: &str| {
+        members
+            .get(key.split_at(2).1)
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    };
+    Ok((
+        path(BOUND_ROOT_METADATA_PATH),
+        path(CHECKOUT_ROOT_METADATA_PATH),
+    ))
 }

@@ -119,6 +119,15 @@ pub(crate) async fn hold_checkout<'lock>(
         )
     })?;
     let hold = checkout_lock.acquire(checkout_key).await;
+    let current = verify_checkout_root(git, place, roots, lineage_id)
+        .await
+        .map_err(|failure| CaptureStartFailure::Failed(Step::VerifyCheckoutRoot, failure))?;
+    if current.0 != root || current.1 != git_common_folder {
+        return Err(CaptureStartFailure::Failed(
+            Step::VerifyCheckoutRoot,
+            CaptureStepError::CheckoutMismatch,
+        ));
+    }
     let capture_folder = CaptureFolder::open_or_create(
         git,
         place,
@@ -177,7 +186,8 @@ async fn verify_checkout_root(
         }
         return Ok((root, plain_capture_folder(roots.owner_folder, lineage_id)));
     }
-    let (supplied, live, git_common_folder) = tokio::try_join!(
+    let (working, supplied, live, git_common_folder) = tokio::try_join!(
+        resolve_symlinks(roots.execution_root.to_path_buf()),
         resolve_symlinks(roots.checkout_root.to_path_buf()),
         read_live_top_level(git, place, roots.execution_root),
         async {
@@ -186,7 +196,7 @@ async fn verify_checkout_root(
                 .map_err(CaptureStepError::from)
         }
     )?;
-    if supplied != live {
+    if working != roots.execution_root || supplied != roots.checkout_root || supplied != live {
         return Err(CaptureStepError::CheckoutMismatch);
     }
     Ok((supplied, git_common_folder))

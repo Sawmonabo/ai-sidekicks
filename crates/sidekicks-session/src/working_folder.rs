@@ -39,33 +39,38 @@ use sidekicks_contracts::session::directory::{
     SessionWorkingFolderUpdateResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
-use sidekicks_std::settle_all::{SettleFailures, settle_all};
+use sidekicks_std::settle_all::SettleFailures;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventEmitError};
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::execution_root::{
-    AdmittedMove, ExecutionRootError, ExecutionRootService, WorkspacePreparationHold,
+    ExecutionRootError, ExecutionRootService, WorkspacePreparationHold,
 };
 use sidekicks_workspace::folder::canonical_path::folder_key;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::event_emitter::WorktreeEventEmitter;
-use sidekicks_workspace::git::worktree::moved_tree::PendingFolderMoves;
-use sidekicks_workspace::git::worktree::occupancy::REPOSITORY_STANDING_STATEMENT_CAPACITY;
+use sidekicks_workspace::git::worktree::moved_tree::{
+    PendingFolderMoves, TreeMoveResult, TreeMoveWrite,
+};
+use sidekicks_workspace::git::worktree::occupancy::{
+    REPOSITORY_STANDING_STATEMENT_CAPACITY, standing_folder, workspace_tree_id,
+};
 use sidekicks_workspace::git::worktree::rows::UNRELEASED_RUNS_STATEMENT_CAPACITY;
 use sidekicks_workspace::repo::errors::RepoRefusal;
-use sidekicks_workspace::row_guards::{
-    CHECKOUT_ROOT_METADATA_PATH, assert_absolute_execution_root,
-};
+use sidekicks_workspace::row_guards::assert_absolute_execution_root;
 use sidekicks_workspace::run_setup_gates::execution_root::SessionFolderMoves;
 use sidekicks_workspace::schema::MountOrigin;
 
@@ -81,28 +86,25 @@ mod sweep;
 /// it works in, its mount’s place, the standing reads a sweep makes through the occupancy's statements, and the
 /// unreleased runs a sweep reads, a read the worktree service shares.
 pub const SESSION_WORKING_FOLDERS_STATEMENT_CAPACITY: usize =
-    6 + REPOSITORY_STANDING_STATEMENT_CAPACITY + UNRELEASED_RUNS_STATEMENT_CAPACITY;
-
-// Names the rewrite of the pending moves into a moved tree when more than one fails.
-const TREE_MOVE_OPERATION: &str = "the pending moves into a moved worktree";
+    7 + REPOSITORY_STANDING_STATEMENT_CAPACITY + UNRELEASED_RUNS_STATEMENT_CAPACITY;
 
 // Why a session with no working folder cannot move.
 const CANNOT_MOVE: &str = "The session works in no folder any more, so it cannot move.";
 
-// The session's own live workspace by where it works now: its execution root, else the checkout it
-// last had. Only one on a project's mount moves; a chat's managed workspace never does.
+// A move selects a checkout. A bound session in a subfolder can cancel
+// a pending move by choosing that checkout without losing its subfolder.
 static SELECT_SESSION_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT workspace.id, workspace.state, workspace.repo_mount_id,
-        mount.origin = '{attached}',
-        coalesce(workspace.fs_root,
-                 json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')),mount.place
+        mount.origin = '{attached}', {checkout}, mount.place, {owner}
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
     AND workspace.workflow_run_id IS NULL
   ORDER BY workspace.created_at DESC, workspace.id DESC
   LIMIT 1",
+        checkout = standing_folder("workspace"),
+        owner = workspace_tree_id("workspace"),
         attached = <&'static str>::from(MountOrigin::Attached),
         archived = <&'static str>::from(WorkspaceState::Archived),
     )
@@ -219,14 +221,14 @@ struct SessionWorkspace {
     place: Option<Place>,
     id: WorkspaceId,
     state: WorkspaceState,
-    // Where it works now: its root, else the checkout it last had.
     folder: Option<PathBuf>,
+    tree: Option<WorktreeId>,
 }
 
 /// What taking a pending move found.
-enum PendingTake<'hold> {
-    /// The move to make, its target admitted under the hold.
-    Move(Box<AdmittedMove<'hold>>),
+enum PendingTake {
+    /// The move was admitted and adopted under the hold.
+    Moved,
     /// Nothing left to make: another caller took or replaced it first, or the session already
     /// works in its folder.
     Done,
@@ -279,29 +281,45 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             disposition,
             path: request.path.clone(),
         };
-        if is_working_in(self.execution_roots.git(), &workspace, folder).await? {
+        // Serialize every change, including canceling a move by choosing
+        // the current folder, with adoption at a run boundary.
+        let hold = self.execution_roots.hold_preparation(workspace.id).await;
+        let workspace = self.require_project_workspace(session_id).await?;
+        if workspace.id != hold.workspace_id() {
+            return Ok(response(SessionWorkingFolderDisposition::Dropped));
+        }
+        let target = self.execution_roots.admit_move_held(&hold, folder).await?;
+        if is_working_in(
+            self.execution_roots.git(),
+            &workspace,
+            folder,
+            target.worktree_id(),
+        )
+        .await?
+        {
             self.store_pending(session_id, None).await?;
             return Ok(response(SessionWorkingFolderDisposition::Applied));
         }
-        // Read under the hold, which a run's gate holds while it binds the run, so no run is bound
-        // between the read and the move.
-        let hold = self.execution_roots.hold_preparation(workspace.id).await;
         if !self.is_run_live(session_id).await? {
-            self.execution_roots
-                .move_to_folder_held(&hold, folder)
-                .await?;
+            // Replace an older intent before changing the workspace. An
+            // interruption after preparation can then only replay this choice.
+            let replacing = self.read_pending(session_id).await?.flatten().is_some();
+            if replacing {
+                self.store_pending(session_id, Some((&request.path, workspace.id, &target)))
+                    .await?;
+            }
+            self.execution_roots.move_admitted(target).await?;
+            if replacing {
+                self.store_pending(session_id, None).await?;
+            }
             drop(hold);
-            self.store_pending(session_id, None).await?;
             self.sweep_session_from_removed_tree(session_id, None)
                 .await?;
             return Ok(response(SessionWorkingFolderDisposition::Applied));
         }
+        self.store_pending(session_id, Some((&request.path, workspace.id, &target)))
+            .await?;
         drop(hold);
-        self.execution_roots
-            .require_listed_tree(workspace.id, folder)
-            .await?;
-        self.store_pending(session_id, Some((&request.path, workspace.id)))
-            .await?;
         // A run that ended while the tree was checked found no move to apply, so it is made now;
         // a tree removed meanwhile is told by the refusal alone.
         Ok(response(
@@ -335,8 +353,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             .take_pending(session_id, pending, &hold, removed_tree_cause)
             .await?
         {
-            PendingTake::Move(admitted) => {
-                self.execution_roots.move_admitted(*admitted).await?;
+            PendingTake::Moved => {
                 // The sweep takes the hold itself.
                 drop(hold);
                 self.sweep_session_from_removed_tree(session_id, None)
@@ -348,42 +365,65 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         }
     }
 
-    // Takes `pending`, the session's pending move as read, under `hold`: its target is admitted,
-    // then the move is cleared before it is made, so a move that fails surfaces once and never
-    // wedges every later run; a clear because its tree was removed or deleted since gives
-    // `removed_tree_cause`, which a run's boundary names in the clear's one event. Only the caller
-    // whose clear removed the row takes it, so two appliers never both make one move.
-    async fn take_pending<'hold>(
+    // Keep the durable request until adoption. Another applier may have
+    // finished while this caller waited, or the same tree may have been
+    // transferred, with the new name and its notice already committed.
+    async fn take_pending(
         &self,
         session_id: SessionId,
-        pending: PendingMove,
-        hold: &'hold WorkspacePreparationHold<'_>,
+        original: PendingMove,
+        hold: &WorkspacePreparationHold<'_>,
         removed_tree_cause: PendingClearCause,
-    ) -> Result<PendingTake<'hold>, SessionWorkingFolderError> {
+    ) -> Result<PendingTake, SessionWorkingFolderError> {
         #[cfg(test)]
         self.pending_take_pause.pass().await;
-        let take = self.admit_pending(session_id, &pending, hold).await;
+        let Some(Some(pending)) = self.read_pending(session_id).await? else {
+            return Ok(PendingTake::Done);
+        };
+        if pending.workspace_id != hold.workspace_id()
+            || pending.workspace_id != original.workspace_id
+            || pending.tree != original.tree
+            || (pending.tree.is_none() && pending.path != original.path)
+        {
+            return Ok(PendingTake::Dropped);
+        }
+        let take = self.adopt_pending(session_id, &pending, hold).await;
         let cause = match &take {
             Err(SessionWorkingFolderError::Root(refused)) if refused.is_tree_removed() => {
+                if let Some(id) = pending.tree {
+                    self.execution_roots.confirm_removal(hold, id).await?;
+                }
                 removed_tree_cause
             }
+            // A registered tree can move between admission and the write.
+            // Keep its intent on any inconclusive failure, even after restart.
+            Err(_) if pending.tree.is_some() => return take,
             Ok(_) | Err(_) => PendingClearCause::Unnamed,
         };
         if !self.clear_pending(session_id, &pending, cause).await? {
+            // Never start a run in the previous folder after a concurrent
+            // transfer of the same request. Setup will retry its new name.
+            if pending.tree.is_some()
+                && let Some(Some(current)) = self.read_pending(session_id).await?
+                && current.tree == pending.tree
+                && current.workspace_id == pending.workspace_id
+            {
+                return Err(ExecutionRootError::unavailable(hold.workspace_id()).into());
+            }
             return Ok(PendingTake::Done);
         }
         take
     }
 
-    // What `pending` comes to under `hold`: dropped when the session works in another workspace now
-    // or the hold is another workspace's, done when it already works in the folder, else the move
+    // What `pending` comes to under `hold`: dropped when the session works in another workspace now,
+    // done when it already works in the folder, else the move
     // with its target admitted.
-    async fn admit_pending<'hold>(
+    async fn adopt_pending(
         &self,
         session_id: SessionId,
         pending: &PendingMove,
-        hold: &'hold WorkspacePreparationHold<'_>,
-    ) -> Result<PendingTake<'hold>, SessionWorkingFolderError> {
+        hold: &WorkspacePreparationHold<'_>,
+    ) -> Result<PendingTake, SessionWorkingFolderError> {
         let workspace = self.require_project_workspace(session_id).await?;
         if workspace.id != pending.workspace_id {
             tracing::info!(
@@ -394,22 +434,30 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             );
             return Ok(PendingTake::Dropped);
         }
-        if workspace.id != hold.workspace_id() {
-            tracing::info!(
-                session_id = session_id.text().as_str(),
-                pending_workspace_id = %workspace.id,
-                held_workspace_id = %hold.workspace_id(),
-                "a pending move for a workspace the run does not hold was dropped"
-            );
-            return Ok(PendingTake::Dropped);
+        let checkout;
+        let folder = match pending.tree {
+            Some(id) => {
+                checkout = self.execution_roots.pending_checkout(hold, id).await?;
+                checkout.as_path()
+            }
+            None => Path::new(pending.path.as_str()),
+        };
+        let target = self.execution_roots.admit_move_held(hold, folder).await?;
+        if pending.tree != target.worktree_id() {
+            return Err(ExecutionRootError::unavailable(hold.workspace_id()).into());
         }
-        let folder = Path::new(pending.path.as_str());
-        if is_working_in(self.execution_roots.git(), &workspace, folder).await? {
+        if is_working_in(
+            self.execution_roots.git(),
+            &workspace,
+            folder,
+            target.worktree_id(),
+        )
+        .await?
+        {
             return Ok(PendingTake::Done);
         }
-        Ok(PendingTake::Move(Box::new(
-            self.execution_roots.admit_move_held(hold, folder).await?,
-        )))
+        self.execution_roots.move_admitted(target).await?;
+        Ok(PendingTake::Moved)
     }
 
     async fn require_project_workspace(
@@ -461,8 +509,8 @@ impl<W: Watcher + Send + Sync + 'static> SessionFolderMoves for SessionWorkingFo
             let take = self
                 .take_pending(*session_id, pending, hold, PendingClearCause::TreeRemoved)
                 .await;
-            let admitted = match take {
-                Ok(PendingTake::Move(admitted)) => *admitted,
+            match take {
+                Ok(PendingTake::Moved) => {}
                 Ok(PendingTake::Done | PendingTake::Dropped) => return Ok(()),
                 // Taking the move cleared it, naming the move, so the session stays where it works.
                 Err(SessionWorkingFolderError::Root(refused)) if refused.is_tree_removed() => {
@@ -474,7 +522,6 @@ impl<W: Watcher + Send + Sync + 'static> SessionFolderMoves for SessionWorkingFo
                 }
                 Err(failure) => return Err(failure.into()),
             };
-            self.execution_roots.move_admitted(admitted).await?;
             self.sweep_session_from_removed_tree(*session_id, Some(hold))
                 .await?;
             Ok(())
@@ -524,37 +571,12 @@ impl<W: Watcher + Send + Sync + 'static> SessionFolderMoves for SessionWorkingFo
 }
 
 impl<W: Watcher + Send + Sync + 'static> PendingFolderMoves for SessionWorkingFolders<W> {
-    /// Rewrites every pending move into the moved tree's old folder to its new one; a move replaced
-    /// meanwhile is left to the request that replaced it. Each session is tried, and the failures
-    /// answered together.
-    fn follow_tree_move<'a>(
-        &'a self,
-        place: Option<&'a Place>,
-        old_root: &'a Path,
-        new_root: &'a Path,
-    ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
+    fn commit_tree_move<'a>(&'a self, change: TreeMoveWrite<'a>) -> BoxFuture<'a, TreeMoveResult> {
         async move {
-            let new_path = FilesystemPath::new(new_root.to_string_lossy().into_owned())?;
-            let git = self.execution_roots.git();
-            let old_folder = canonical(git, place, old_root).await?;
-            let mut outcomes = Vec::new();
-            for (session_id, pending, _) in self.read_every_pending(place).await? {
-                // A move names a whole tree, so only a move into the tree's own folder follows it.
-                match canonical(git, place, &pending).await {
-                    Ok(folder) if folder == old_folder => {}
-                    Ok(_) => continue,
-                    Err(failure) => {
-                        outcomes.push(Err(failure));
-                        continue;
-                    }
-                }
-                let rebased = self
-                    .rebase_pending(session_id, &pending.to_string_lossy(), &new_path)
-                    .await;
-                outcomes.push(rebased.map(drop));
-            }
-            settle_all(outcomes, TREE_MOVE_OPERATION)?;
-            Ok(())
+            let path = FilesystemPath::new(change.new_root.to_string_lossy().into_owned())?;
+            Ok(self
+                .commit_move(change.tree, &path, change.statements)
+                .await?)
         }
         .boxed()
     }
@@ -576,6 +598,7 @@ fn read_session_workspace(
                         id: text_column(row, 0, |text| WorkspaceId::new(&text))?,
                         state: text_column(row, 1, closed_word)?,
                         folder: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                        tree: optional_text_column(row, 6, |text| WorktreeId::new(&text))?,
                     },
                     text_column(row, 2, |text| RepoMountId::new(&text))?,
                     row.get::<_, bool>(3)?,
@@ -591,11 +614,13 @@ async fn is_working_in(
     git: &GitRunner,
     workspace: &SessionWorkspace,
     requested: &Path,
+    tree: Option<WorktreeId>,
 ) -> Result<bool, SessionWorkingFolderError> {
     let Some(folder) = &workspace.folder else {
         return Ok(false);
     };
     Ok(workspace.state == WorkspaceState::Ready
+        && workspace.tree == tree
         && canonical(git, workspace.place.as_ref(), folder).await?
             == canonical(git, workspace.place.as_ref(), requested).await?)
 }

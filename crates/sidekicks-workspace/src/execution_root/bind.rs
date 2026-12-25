@@ -9,10 +9,8 @@ use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
 use notify::Watcher;
-use rusqlite::named_params;
 use rusqlite::types::Value;
 use sidekicks_contracts::git::shared::GitRefName;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType, WorkspaceId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -20,48 +18,29 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId};
 use sidekicks_store::data_folder::session_storage_folder;
-use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{parse_stored_json_object, text_column};
+use sidekicks_store::database::stored_column::parse_stored_json_object;
 
 use super::rebuild::{RebuildAdoption, RebuiltWorktree};
 use super::{ExecutionRootError, ExecutionRootService};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
-use crate::folder::canonical_path::folder_key;
 use crate::git::turn_snapshot::capture::CheckoutCaptureInput;
 use crate::git::worktree::carry::CarriedStash;
 use crate::git::worktree::creation::{CreateWorktreeInput, NameCollision, WorktreeNameRequest};
 use crate::git::worktree::reads::read_current_branch;
-use crate::git::worktree::rows::{
-    newest_branch_context_join, outside_reserved_trees, standing_worktree_state_predicate,
-};
+use crate::git::worktree::rows::{outside_reserved_trees, standing_worktree_state_predicate};
 use crate::git::worktree::tree_records::ownership::{
     RegistrationRead, TreeRegistration, read_registration,
 };
 use crate::row_guards::{BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH};
+use crate::service::checkout::CheckoutOwner;
 use crate::service::{AttachedMount, WorkspaceRow};
 
 // What `branch_contexts.head_branch` records while the bound checkout's HEAD is detached: git's
 // own name for it, which no branch can take.
 const DETACHED_HEAD_NAME: &str = "HEAD";
-
-// The daemon's trees on the mount that stand ready to work in, each with the branches its newest
-// context recorded, which a workspace moving in carries over; the tree's own stand in before any.
-static SELECT_STANDING_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT tree.id, tree.fs_root,
-        COALESCE(newest.base_branch, tree.base_ref),
-        COALESCE(newest.head_branch, tree.branch_name), tree.git_registration
-   FROM worktrees AS tree
-   {newest}
-  WHERE tree.repo_mount_id = @repo_mount_id AND {standing}
-    AND tree.git_registration IS NOT NULL AND tree.pending_rebuild IS NULL",
-        newest = newest_branch_context_join("tree"),
-        standing = standing_worktree_state_predicate("tree"),
-    )
-});
 
 // One row per (worktree, workspace): a workspace binding a tree again refreshes its own row, and a
 // first binding inserts one beside the tree's rows for other workspaces. The conflict target
@@ -109,11 +88,11 @@ pub(super) enum RootMaterialization {
     /// The folder the bind admitted, as the workspace's metadata records it.
     StoredBoundRoot,
     /// A folder a move binds from now on as a `boundRoot` checkout.
-    MovedBoundRoot(PathBuf),
+    MovedBoundRoot(PathBuf, Option<Box<CheckoutOwner>>),
     /// A new worktree cut for the workspace.
     NewWorktree(NewWorktree),
     /// A standing tree the daemon made, which a move roots in.
-    ExistingWorktree(ExistingWorktree),
+    ExistingWorktree(Box<CheckoutOwner>),
     /// A tree the daemon made whose folder was deleted, made again at its folder.
     RebuiltWorktree(RebuiltWorktree),
 }
@@ -122,22 +101,20 @@ impl RootMaterialization {
     /// The mode the root is made in.
     pub(super) fn execution_mode(&self) -> ExecutionMode {
         match self {
-            Self::StoredBoundRoot | Self::MovedBoundRoot(_) => ExecutionMode::BoundRoot,
+            Self::StoredBoundRoot | Self::MovedBoundRoot(..) => ExecutionMode::BoundRoot,
             Self::NewWorktree(_) | Self::ExistingWorktree(_) | Self::RebuiltWorktree(_) => {
                 ExecutionMode::ProvisionedWorktree
             }
         }
     }
 
-    /// The root a failure parks the workspace on: a rebuilt tree's folder, the workspace's own, so
-    /// its next run's setup rebuilds it again; `None` for every other root, which a failure clears.
+    /// Keep the exact selected or rebuilt tree for a retry. A new
+    /// creation may have been undone and cannot supply a standing root.
     pub(super) fn kept_root_on_failure(&self) -> Option<PathBuf> {
         match self {
             Self::RebuiltWorktree(rebuilt) => Some(rebuilt.fs_root.clone()),
-            Self::StoredBoundRoot
-            | Self::MovedBoundRoot(_)
-            | Self::NewWorktree(_)
-            | Self::ExistingWorktree(_) => None,
+            Self::ExistingWorktree(tree) => Some(tree.checkout.clone()),
+            Self::StoredBoundRoot | Self::MovedBoundRoot(..) | Self::NewWorktree(_) => None,
         }
     }
 }
@@ -156,20 +133,6 @@ pub(super) struct NewWorktree {
     pub(super) carry_uncommitted: bool,
 }
 
-/// A standing tree the daemon made, with the branches its newest context recorded.
-pub(super) struct ExistingWorktree {
-    /// Verified when the move was admitted and again before adoption.
-    pub(super) registration: Box<TreeRegistration>,
-    /// The tree.
-    pub(super) worktree_id: WorktreeId,
-    /// Its folder.
-    pub(super) fs_root: PathBuf,
-    /// The base its newest context recorded, else the tree's own.
-    pub(super) base_branch: String,
-    /// The branch its newest context recorded, else the tree's own.
-    pub(super) head_branch: String,
-}
-
 /// How a root came to be. Only a created one is undone: a bound root is the person's own checkout,
 /// and a tree moved into already had its owner.
 pub(super) enum RootProvenance {
@@ -177,6 +140,8 @@ pub(super) enum RootProvenance {
     Created,
     /// Its registration and notice commit when the workspace adopts it.
     Rebuilt(Box<RebuildAdoption>),
+    /// A bound folder inside another mount’s registered checkout.
+    InCheckout(Box<CheckoutOwner>),
     /// It stood before this preparation.
     Bound,
 }
@@ -251,64 +216,6 @@ impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W
 }
 
 impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
-    /// The registered tree at this folder. Returns none for a personal checkout.
-    /// Fails on conflicting claims or an unreadable registration.
-    pub(super) async fn find_standing_worktree_at(
-        &self,
-        repo_mount_id: RepoMountId,
-        place: Option<&Place>,
-        folder: &Path,
-    ) -> Result<Option<ExistingWorktree>, ExecutionRootError> {
-        let target = folder_key(&self.git, place, folder)
-            .await
-            .map_err(ExecutionRootError::Folder)?;
-        let trees = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                connection
-                    .prepare_cached(&SELECT_STANDING_WORKTREES_SQL)?
-                    .query_map(
-                        named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
-                        |row| {
-                            Ok(ExistingWorktree {
-                                worktree_id: text_column(row, 0, |text| WorktreeId::new(&text))?,
-                                fs_root: PathBuf::from(row.get::<_, String>(1)?),
-                                base_branch: row.get(2)?,
-                                head_branch: row.get(3)?,
-                                registration: Box::new(text_column(
-                                    row,
-                                    4,
-                                    TreeRegistration::parse,
-                                )?),
-                            })
-                        },
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(ExecutionRootError::from)
-            })
-            .await?;
-        let mut candidate = None;
-        for tree in trees {
-            if folder_key(&self.git, place, &tree.fs_root)
-                .await
-                .map_err(ExecutionRootError::Folder)?
-                == target
-                && candidate.replace(tree).is_some()
-            {
-                return Err(ExecutionRootError::Folder(std::io::Error::other(
-                    "more than one worktree is recorded at the same folder",
-                )));
-            }
-        }
-        let Some(tree) = candidate else {
-            return Ok(None);
-        };
-        let current = read_registration(&self.git, place, folder, RegistrationRead::Check)
-            .await
-            .map_err(ExecutionRootError::TreeRecord)?;
-        Ok((current.as_ref() == Some(tree.registration.as_ref())).then_some(tree))
-    }
-
     /// Makes or reads `materialization`'s root for `workspace` on `mount`. Fails with an
     /// unreadable-row invariant for a folder the workspace's metadata does not record, a
     /// bound-root invariant when git cannot name a bound folder's branch or working tree, and as
@@ -325,21 +232,26 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 self.read_bound_root(workspace, mount.vcs_type, folder, None)
                     .await
             }
-            RootMaterialization::MovedBoundRoot(folder) => {
-                self.read_bound_root(workspace, mount.vcs_type, folder.clone(), Some(folder))
-                    .await
+            RootMaterialization::MovedBoundRoot(folder, owner) => {
+                let mut root = self
+                    .read_bound_root(workspace, mount.vcs_type, folder.clone(), Some(folder))
+                    .await?;
+                if let Some(owner) = owner {
+                    root.provenance = RootProvenance::InCheckout(owner);
+                }
+                Ok(root)
             }
             RootMaterialization::NewWorktree(new) => {
                 self.create_worktree_root(workspace, mount, new).await
             }
             RootMaterialization::ExistingWorktree(tree) => Ok(MaterializedRoot {
-                registration: Some(tree.registration),
+                registration: Some(Box::new(tree.registration)),
                 execution_mode: ExecutionMode::ProvisionedWorktree,
-                execution_root: tree.fs_root.clone(),
-                checkout_root: tree.fs_root,
+                execution_root: tree.checkout.clone(),
+                checkout_root: tree.checkout,
                 head_branch: Some(tree.head_branch),
                 base_branch: Some(tree.base_branch),
-                worktree_id: Some(tree.worktree_id),
+                worktree_id: Some(tree.id),
                 provenance: RootProvenance::Bound,
                 bound_root: None,
                 carried_stash: None,
@@ -506,7 +418,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .ok_or_else(super::rebuild::unverified)?;
         let (prior, pending) = match &materialized.provenance {
             RootProvenance::Rebuilt(rebuilt) => (&rebuilt.original, Some(rebuilt.pending.text())),
-            RootProvenance::Created | RootProvenance::Bound => (registration, None),
+            RootProvenance::Created | RootProvenance::Bound | RootProvenance::InCheckout(_) => {
+                (registration, None)
+            }
         };
         bindings.push(text_binding("@registration", &prior.text()));
         bindings.push(nullable_text_binding("@pending", pending.as_deref()));

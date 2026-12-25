@@ -55,15 +55,18 @@ async fn a_send_to_a_tree_whose_folder_and_branch_are_gone_is_refused_writing_no
         ],
     )
     .expect("the mount points at the repository");
+    let tree_id = mint_uuid_v7().to_string();
     rows.execute(
-        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, state, \
-         created_at, updated_at) VALUES (?1, ?2, ?3, 'provisionedWorktree', ?4, 'ready', \
+        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, state,
+         metadata, created_at, updated_at) VALUES (?1, ?2, ?3, 'provisionedWorktree', ?4, 'ready',
+         json_object('checkoutRoot', ?4, 'checkoutWorktreeId', ?5),
          '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
         params![
             mint_uuid_v7().to_string(),
             fixture.session_id.text().as_str(),
             mount_id,
             tree_folder.to_string_lossy(),
+            tree_id,
         ],
     )
     .expect("the session's workspace is stored");
@@ -73,7 +76,7 @@ async fn a_send_to_a_tree_whose_folder_and_branch_are_gone_is_refused_writing_no
          VALUES (?1, ?2, ?3, 'fix-parser', 'main', ?4, 'ready',
          '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?5)",
         params![
-            mint_uuid_v7().to_string(),
+            tree_id,
             mount_id,
             fixture.session_id.text().as_str(),
             tree_folder.to_string_lossy(),

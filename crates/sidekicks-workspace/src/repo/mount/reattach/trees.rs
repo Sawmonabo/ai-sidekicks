@@ -38,7 +38,8 @@ static SELECT_LIVE_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT id, fs_root, git_registration, pending_rebuild, pending_link, {transferable}
            FROM worktrees
           WHERE repo_mount_id = @repo_mount_id AND {}
-            AND (@all OR (pending_link IS NOT NULL AND (@tree IS NULL OR id = @tree)))
+            AND (@all OR (pending_link IS NOT NULL AND (@tree IS NULL OR id = @tree)
+                     AND (@tree IS NOT NULL OR json_extract(pending_link, '$.checkout_move') IS NULL)))
           UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, 0 WHERE @all AND NOT ({settled})",
         *LIVE_WORKTREE_STATE_PREDICATE,
         transferable = transferable_tree(),
@@ -127,12 +128,19 @@ pub(super) fn read_live_worktrees(
                 if !row.get::<_, bool>(5)? {
                     return Ok(None);
                 }
+                let issued = optional_text_column(row, 4, IssuedLink::parse)?;
+                if issued
+                    .as_ref()
+                    .is_some_and(|link| link.checkout_move.is_some())
+                {
+                    return Ok(None);
+                }
                 Ok(Some(LiveTree {
                     id: text_column(row, 0, |text| WorktreeId::new(&text))?,
                     root: PathBuf::from(row.get::<_, String>(1)?),
                     registration: text_column(row, 2, TreeRegistration::parse)?,
                     pending: optional_text_column(row, 3, PendingRebuild::parse)?,
-                    issued: optional_text_column(row, 4, IssuedLink::parse)?,
+                    issued,
                 }))
             },
         )?
@@ -145,10 +153,7 @@ pub(super) fn read_live_worktrees(
 }
 
 fn unresolved() -> RepoMountReattachError {
-    RepoMountReattachError::Folder(io::Error::other(
-        "The worktree could not be verified. Restore the original repository and checkout, \
-         then retry.",
-    ))
+    RepoMountReattachError::Folder(io::Error::other(super::RESTORE_LINK_ENDPOINTS))
 }
 
 impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
@@ -311,7 +316,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 None => (&tree.registration, &tree.root, &tree.root),
             };
             if let Some(issued) = &tree.issued
-                && !issued.belongs_to(owner, path, lock.as_deref())
+                && !issued.belongs_to(owner, prior, path, lock.as_deref())
             {
                 return Err(unresolved());
             }
@@ -329,6 +334,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                     lock,
                 };
                 let row = Publication {
+                    checkout_move: None,
                     writer: &self.writer,
                     mount: mount.id,
                     id: tree.id,
@@ -338,7 +344,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                     prior: &mut tree.issued,
                 };
                 transfer
-                    .relink(git, place, row)
+                    .relink(git, place, Some(row))
                     .await
                     .map_err(RepoMountReattachError::Folder)?
             } else {
@@ -411,6 +417,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             };
             if direction == Direction::Return {
                 Publication {
+                    checkout_move: None,
                     writer: &self.writer,
                     mount: mount.id,
                     id: tree.id,

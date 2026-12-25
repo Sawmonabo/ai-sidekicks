@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{
-    ExecutionMode, RepoMountId, VcsType, WorkspaceId, WorkspaceState,
+    ExecutionMode, RepoMountId, RepoMountState, VcsType, WorkspaceId, WorkspaceState,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
@@ -20,10 +20,14 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::git::worktree::creation::rebuild::PendingRebuild;
-use crate::git::worktree::rows::{newest_branch_context_join, standing_worktree_state_predicate};
+use crate::git::worktree::occupancy::{repository_mounts_of, workspace_tree_id};
+use crate::git::worktree::rows::{
+    made_worktree_state_predicate, newest_branch_context_join, standing_worktree_state_predicate,
+};
 use crate::git::worktree::tree_records::ownership::TreeRegistration;
 use crate::row_guards::{
-    CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
+    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
+    COMMON_DIR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH,
 };
 
 /// The session's live workspace the run names, else its newest, when a detach left an older one
@@ -37,24 +41,18 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
         mount.managed_session_id IS NOT NULL,
         json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
         mount.vcs_type, mount.canonical_root,
-        (SELECT CASE WHEN count(*) = 1 THEN min(tree.id) END FROM worktrees AS tree
-          WHERE tree.repo_mount_id = mount.id AND tree.pending_link IS NOT NULL
-            AND CASE
-                WHEN json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}')
-                     IS NOT NULL
-                THEN tree.id = json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}')
-                WHEN workspace.execution_mode = '{provisioned}'
-                THEN tree.fs_root = coalesce(workspace.fs_root,
-                         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'))
-                  AND EXISTS (SELECT 1 FROM branch_contexts AS context
-                               WHERE context.workspace_id = workspace.id
-                                 AND context.worktree_id = tree.id)
-                ELSE tree.fs_root = coalesce(
-                     json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
-                     workspace.fs_root)
-                END)
+        CASE WHEN selected.pending_link IS NOT NULL THEN selected.repo_mount_id END,
+        json_extract(workspace.metadata, '{CHECKOUT_TREE_METADATA_PATH}'),
+        (SELECT pending_worktree_id FROM sessions
+          WHERE id = workspace.session_id AND pending_working_folder_workspace_id = workspace.id),
+        json_extract(workspace.metadata, '{BOUND_ROOT_METADATA_PATH}'),
+        CASE WHEN home.id IS NOT NULL AND {made} AND selected.git_registration IS NOT NULL
+             THEN selected.fs_root END
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+   LEFT JOIN worktrees AS selected ON selected.id = {owner}
+    AND selected.repo_mount_id IN ({mounts})
+   LEFT JOIN repo_mounts AS home ON home.id = selected.repo_mount_id AND home.state = '{attached}'
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
     AND (workspace.workflow_run_id IS @workflow_run_id
       OR (@workspace_id IS NOT NULL AND workspace.workflow_run_id IS NULL))
@@ -62,7 +60,10 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
   ORDER BY workspace.created_at DESC, workspace.id DESC
   LIMIT 1",
         archived = <&'static str>::from(WorkspaceState::Archived),
-        provisioned = <&'static str>::from(ExecutionMode::ProvisionedWorktree),
+        owner = workspace_tree_id("workspace"),
+        made = made_worktree_state_predicate("selected"),
+        attached = <&'static str>::from(RepoMountState::Attached),
+        mounts = repository_mounts_of("workspace.repo_mount_id"),
     )
 });
 
@@ -104,12 +105,21 @@ pub(crate) struct RunWorkspace {
     pub(crate) state: WorkspaceState,
     /// The root folder it records, `None` before its first root.
     pub(crate) fs_root: Option<PathBuf>,
+    /// The bound folder survives a failed preparation even if it cleared the root.
+    pub(crate) bound_root: Option<PathBuf>,
+    /// The selected checkout's registered location on a live mount. A rebuild
+    /// or link repair keeps the selection until setup can settle it.
+    pub(crate) registered_root: Option<PathBuf>,
     /// The checkout around that root, `None` before its first root.
     pub(crate) checkout_root: Option<PathBuf>,
     /// The repository the mount was attached as; `None` on a mount that records none.
     pub(crate) mount_common_folder: Option<PathBuf>,
-    /// The one checkout whose link write this binding can settle.
-    pub(crate) pending_link: Option<WorktreeId>,
+    /// The selected checkout whose pending move is taken under the workspace hold.
+    pub(crate) pending_target: Option<WorktreeId>,
+    /// The registered checkout selected by this workspace, in either mode.
+    pub(crate) checkout_tree: Option<WorktreeId>,
+    /// The issuing mount and checkout whose link write this binding can settle.
+    pub(crate) pending_link: Option<(RepoMountId, WorktreeId)>,
     /// The mount's version control at the start of this run.
     pub(crate) vcs_type: VcsType,
     /// The only execution root of a plain project.
@@ -124,6 +134,12 @@ pub(crate) struct RunWorkspace {
 }
 
 impl RunWorkspace {
+    /// A bound session follows a registered checkout without claiming its history.
+    pub(crate) fn bound_tree(&self) -> Option<WorktreeId> {
+        self.checkout_tree
+            .filter(|_| self.execution_mode == ExecutionMode::BoundRoot)
+    }
+
     /// The checkout a worktree workspace records while it reads `preparing` with no root: the
     /// project's own checkout for a bind's first preparation, or the tree a bracket cut short
     /// between its begin and its end worked in; `None` for any other workspace.
@@ -179,6 +195,10 @@ pub(crate) fn read_run_workspace(
                 "@workflow_run_id": workflow_run_id.as_ref().map(UuidText::as_str),
             },
             |row| {
+                let checkout_tree = optional_text_column(row, 13, |text| WorktreeId::new(&text))?;
+                let preparing_worktree_id =
+                    optional_text_column(row, 9, |text| WorktreeId::new(&text))?;
+                let owner = optional_text_column(row, 12, |text| RepoMountId::new(&text))?;
                 Ok(RunWorkspace {
                     id: text_column(row, 0, |text| WorkspaceId::new(&text))?,
                     repo_mount_id: text_column(row, 1, |text| RepoMountId::new(&text))?,
@@ -189,12 +209,14 @@ pub(crate) fn read_run_workspace(
                     mount_common_folder: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
                     place: place_column(row, 7)?,
                     is_managed: row.get(8)?,
-                    pending_link: optional_text_column(row, 12, |text| WorktreeId::new(&text))?,
+                    pending_target: optional_text_column(row, 14, |text| WorktreeId::new(&text))?,
+                    checkout_tree,
+                    bound_root: row.get::<_, Option<String>>(15)?.map(PathBuf::from),
+                    registered_root: row.get::<_, Option<String>>(16)?.map(PathBuf::from),
+                    pending_link: owner.zip(preparing_worktree_id.or(checkout_tree)),
                     vcs_type: text_column(row, 10, closed_word)?,
                     canonical_root: PathBuf::from(row.get::<_, String>(11)?),
-                    preparing_worktree_id: optional_text_column(row, 9, |text| {
-                        WorktreeId::new(&text)
-                    })?,
+                    preparing_worktree_id,
                 })
             },
         )
@@ -213,7 +235,12 @@ pub(crate) fn read_tree_branch(
     else {
         return Ok(None);
     };
-    read_tree_at(connection, workspace.repo_mount_id, fs_root)
+    read_tree_at(
+        connection,
+        workspace.repo_mount_id,
+        fs_root,
+        workspace.checkout_tree,
+    )
 }
 
 /// A stopped preparation names the proposed tree before it is made. Only
@@ -229,7 +256,23 @@ pub(crate) fn read_preparing_tree(
     let mount = workspace.repo_mount_id;
     match workspace.preparing_worktree_id {
         Some(id) => read_standing_tree_root(connection, mount, id),
-        None => Ok(read_tree_at(connection, mount, root)?.map(|_| root.to_owned())),
+        None => {
+            // A newly bound provisioned workspace records its source checkout
+            // too. It has no right to adopt that tree without an earlier bind.
+            let Some(tree) = read_tree_at(connection, mount, root, workspace.checkout_tree)? else {
+                return Ok(None);
+            };
+            let adopted: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM branch_contexts
+                                 WHERE workspace_id = ? AND worktree_id = ?)",
+                [
+                    workspace.id.text().as_str(),
+                    tree.worktree_id.text().as_str(),
+                ],
+                |row| row.get(0),
+            )?;
+            Ok(adopted.then(|| root.to_owned()))
+        }
     }
 }
 
@@ -259,7 +302,11 @@ pub(crate) fn read_tree_at(
     connection: &Connection,
     mount: RepoMountId,
     folder: &Path,
+    expected: Option<WorktreeId>,
 ) -> Result<Option<TreeBranch>, RunBindingReadError> {
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
     let execution_root = folder.to_string_lossy().into_owned();
     Ok(connection
         .prepare_cached(&SELECT_TREE_BRANCH_SQL)?
@@ -281,5 +328,6 @@ pub(crate) fn read_tree_at(
             },
         )
         .optional()?
-        .flatten())
+        .flatten()
+        .filter(|tree| tree.worktree_id == expected))
 }

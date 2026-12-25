@@ -67,14 +67,14 @@ use sidekicks_store::events::session::appender::{
 use crate::errors::{WorkspaceRefusal, WorkspaceServiceInvariantError};
 use crate::event_emitter::{EmitWorkspaceEventInput, WorkspaceEventEmitter};
 use crate::git::worktree::occupancy::MountOccupancyReader;
-use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
+use crate::git::worktree::rows::{LIVE_WORKTREE_STATE_PREDICATE, outside_reserved_trees};
 use crate::projector::{HealthProjectionError, RepoMountHealthRow};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::health::{MountHealthProbeError, probe_repo_mount_health};
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::row_guards::{
-    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
-    assert_mode_offered, expect_single_row_changed,
+    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH,
+    COMMON_DIR_METADATA_PATH, assert_mode_offered, expect_single_row_changed,
 };
 use crate::run_setup_gates::execution_root::context::run_workspace_delete_sql;
 use crate::trust_envelope::{
@@ -82,14 +82,15 @@ use crate::trust_envelope::{
 };
 
 pub mod binding;
+pub(crate) mod checkout;
 pub(crate) mod list;
 pub(crate) mod preparation;
 
 /// The statements the service's reads keep prepared on each read connection: a session's live
 /// workspace, the attached mount, the managed folder hold, the attached roots, the mount's live
 /// trees, a workspace, a run's workspace (`SELECT_WORKFLOW_RUN_WORKSPACE_SQL`), the workspace
-/// list and the session state read.
-pub const WORKSPACE_SERVICE_STATEMENT_CAPACITY: usize = 9;
+/// list, any bound checkout's owner and the session state read.
+pub const WORKSPACE_SERVICE_STATEMENT_CAPACITY: usize = 10;
 
 // A session's own live workspace on one mount; `idx_workspaces_live_session_mount` holds it to one
 // row, and an archived workspace is history and a run-owned one its run's, so neither counts.
@@ -119,16 +120,24 @@ static BIND_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
     created_at, updated_at
   )
   SELECT @id, @session_id, @repo_mount_id, @execution_mode, NULL, '{preparing}',
-         json_set('{{}}', '{BOUND_ROOT_METADATA_PATH}', @bound_root,
-                          '{CHECKOUT_ROOT_METADATA_PATH}', @checkout_root),
+         json_patch(json_object('{bound}', @bound_root, '{checkout}', @checkout_root),
+                    json_object('{owner}', @bound_tree)),
          @workflow_run_id, @now, @now
     FROM repo_mounts
    WHERE id = @repo_mount_id AND state = '{attached}'
+     AND canonical_root = @mount_root AND place IS @place
+     AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS @common
+     AND {admitted} AND {verified}
      AND EXISTS (SELECT 1 FROM sessions WHERE id = @session_id)
      AND (@workflow_run_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM workspaces WHERE {live}))",
         preparing = <&'static str>::from(WorkspaceState::Preparing),
         attached = <&'static str>::from(RepoMountState::Attached),
         live = *LIVE_WORKSPACE_OF_SESSION_ON_MOUNT,
+        admitted = outside_reserved_trees("@bound_root"),
+        verified = checkout::BOUND_OWNER_GUARD.as_str(),
+        bound = BOUND_ROOT_METADATA_PATH.split_at(2).1,
+        checkout = CHECKOUT_ROOT_METADATA_PATH.split_at(2).1,
+        owner = CHECKOUT_TREE_METADATA_PATH.split_at(2).1,
     )
 });
 
@@ -711,19 +720,18 @@ impl WorkspaceService {
             .await
     }
 
-    /// Writes the transition `linkage`'s statements make, of a run-owned workspace when
-    /// `is_run_owned`: a session's own workspace appends its event through `emit`, and a run-owned
-    /// one writes its rows alone, its moves staying out of its chat's log. Fails as the append or
-    /// the write fails, a refused row count read alike either way.
+    /// Write the transition, including its event unless it belongs to a
+    /// workflow run or continues an open preparation. Propagate a failed
+    /// append or write, including refusal of a guarded row count.
     pub(crate) async fn write_transition(
         &self,
-        is_run_owned: bool,
+        without_event: bool,
         linkage: SessionEventLinkage,
         emit: impl AsyncFnOnce(
             SessionEventLinkage,
         ) -> Result<EventLogAppendReceipt, SessionEventEmitError>,
     ) -> Result<(), SessionEventEmitError> {
-        if !is_run_owned {
+        if !without_event {
             return emit(linkage).await.map(drop);
         }
         self.writer

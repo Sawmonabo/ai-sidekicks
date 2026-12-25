@@ -609,6 +609,7 @@ pub(crate) fn build_session_services(
             git.clone(),
             mount_health,
             preparation_lock,
+            Weak::clone(&chat_changes),
         )),
     });
     engine

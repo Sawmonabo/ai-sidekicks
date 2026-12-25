@@ -80,6 +80,16 @@ impl GateFixture {
             .expect("the binding never waits on its own hold")
     }
 
+    async fn release(&self, run: RunId) {
+        let now = super::WireInstant::now();
+        let release = super::release_run_context_statement(run.text().as_str(), &now);
+        self.gate
+            .writer
+            .write(vec![release])
+            .await
+            .expect("the run ends");
+    }
+
     /// Mounts a second repository beside the first as [`OTHER_MOUNT_ID`], its anchor recorded,
     /// with two trees on new branches `trees`, and answers the repository and the trees.
     async fn mount_second_repository(&self, trees: [&str; 2]) -> (PathBuf, [PathBuf; 2]) {
@@ -437,15 +447,8 @@ async fn a_preparing_workspace_with_a_pending_move_binds_under_the_gates_one_hol
 
 #[tokio::test]
 async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_never_written() {
-    // Catches the rebuild dropped, which refuses the run on a tree deleted outside the app, its
-    // put-back of the newest capture dropped, which loses the session's uncommitted work, and
-    // `rebuild_or_refuse_held`'s gone-folder check dropped, which would make a tree in a folder
-    // that stands at the root, its check for the tree a stopped rebuild left at the folder
-    // dropped, which refuses every later run until the person deletes that folder, the settling of
-    // the preparation that stop left open dropped, which makes the session a new tree, and the
-    // finish of a rebuild a stop cut short after its checkout dropped, which loses the session's
-    // uncommitted work, and the finish's paths left as they stand dropped, which writes over what
-    // the person changed in the tree since its checkout.
+    // Rebuild and resume the selected checkout, restoring its last capture
+    // without overwriting subsequent edits or an unrelated occupant.
     let fixture = GateFixture::new().await;
     let workspace_id = fixture.bind(ExecutionMode::ProvisionedWorktree).await;
     let first_run = test_run_id();
@@ -482,6 +485,7 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         matches!(captured, TurnSnapshotCaptureOutcome::Captured { .. }),
         "the turn's end captures the tree: {captured:?}"
     );
+    fixture.release(first_run).await;
     std::fs::remove_dir_all(&tree).expect("the tree's folder is deleted outside the app");
     let notices = || {
         fixture.roots.count(
@@ -528,6 +532,7 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         Some(tree.to_string_lossy().as_ref())
     );
 
+    fixture.release(second_run).await;
     // A rebuild stopped after moving its tree into the folder, before the checkout finished, left
     // it there on a branch of its own spelling that no ref holds, beside a file the cut checkout
     // wrote, and its workspace `preparing` with no root, its checkout still the tree's folder.
@@ -633,6 +638,7 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         Some(tree_text.as_str())
     );
 
+    fixture.release(third_run).await;
     // A rebuild stopped after its checkout, before its work went back: the tree stands on its
     // branch under the rebuild's own record name, which its row was never stamped with.
     git_in(
@@ -701,15 +707,22 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
     // The person changed the tree since: a file the capture changed, and one where it adds a file.
     std::fs::write(tree.join("tracked.txt"), "the person's edit").expect("the file is changed");
     std::fs::write(tree.join("notes.txt"), "the person's notes").expect("the file is written");
-    fixture
-        .roots
-        .workspaces
-        .mark_root_lost(workspace_id, "the rebuild stopped")
-        .await
-        .expect("the workspace is parked");
+    let park = async |reason: &str| {
+        let service = &fixture.roots.workspaces;
+        let row = service
+            .require_workspace_row(workspace_id)
+            .await
+            .expect("the workspace exists");
+        service
+            .mark_root_lost(&row, reason)
+            .await
+            .expect("the workspace is parked");
+    };
+    park("the rebuild stopped").await;
 
+    let fourth_run = test_run_id();
     fixture
-        .assert_ready(&run_context(test_run_id(), None))
+        .assert_ready(&run_context(fourth_run, None))
         .await
         .expect("the cut rebuild is finished and the run bound in it");
 
@@ -737,13 +750,9 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
         Some(record_name.as_str())
     );
 
+    fixture.release(fourth_run).await;
     std::fs::remove_dir_all(&tree).expect("the tree's folder is deleted again");
-    fixture
-        .roots
-        .workspaces
-        .mark_root_lost(workspace_id, "the folder is gone")
-        .await
-        .expect("the workspace is parked");
+    park("the folder is gone").await;
     std::fs::create_dir(&tree).expect("a folder of the person's stands at the root");
     std::fs::write(tree.join("mine.txt"), "the person's").expect("the file is written");
 
@@ -773,18 +782,15 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
 
 #[tokio::test]
 async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
-    // Catches the tree a preparation is making left unnamed on its workspace, or not read back by
-    // the settling of a cut preparation: a stop after the creator made the tree, before the
-    // bracket completed, leaves the workspace `preparing` at the project's own checkout, and the
-    // next run makes a second tree beside the first. Catches too the carry's stash that stop left
-    // in the person's repository kept after the tree holding its work is adopted, or another
-    // stash dropped in its place.
+    // Adopt the recorded tree at restart. Drop only its own carry stash.
     let fixture = GateFixture::new().await;
     fixture.bind(ExecutionMode::ProvisionedWorktree).await;
+    let first_run = test_run_id();
     fixture
-        .assert_ready(&run_context(test_run_id(), None))
+        .assert_ready(&run_context(first_run, None))
         .await
         .expect("the first run makes the tree");
+    fixture.release(first_run).await;
     let tree = fixture
         .text("SELECT fs_root FROM worktrees")
         .expect("a tree");
@@ -799,8 +805,8 @@ async fn a_first_creation_a_stop_cut_short_is_adopted_not_made_again() {
         .rows
         .execute(
             "UPDATE workspaces SET state = 'preparing', fs_root = NULL, \
-             metadata = json_set(metadata, '$.checkoutRoot', ?1, \
-             '$.preparingWorktreeId', (SELECT id FROM worktrees))",
+             metadata = json_set(json_remove(metadata, '$.checkoutWorktreeId'), \
+               '$.checkoutRoot', ?1, '$.preparingWorktreeId', (SELECT id FROM worktrees))",
             [fixture.roots.repository.to_string_lossy()],
         )
         .expect("the workspace is left as a stop after the tree's creation leaves it");

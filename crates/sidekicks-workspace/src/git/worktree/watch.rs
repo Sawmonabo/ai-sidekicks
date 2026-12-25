@@ -291,7 +291,7 @@ struct FolderEntry {
 
 // What the watcher tells a folder's task.
 struct FolderSignals {
-    git_added: Notify,
+    git_attached: Notify,
     raise: Notify,
     rearm: Notify,
     close: CancellationToken,
@@ -393,17 +393,19 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         place: Option<&Place>,
         folder: &Path,
         repo_mount_id: RepoMountId,
+        tree: WorktreeId,
+        registration: &TreeRegistration,
     ) -> Result<Option<MovedTree>, WorkingFolderError> {
         let key = folder_key(&self.shared.deps.git, place, folder)
             .await
             .map_err(WorkingFolderError::Folder)?;
-        let held = self
-            .shared
-            .lock_state()
-            .folders
-            .get(&key)
-            .and_then(|root| root.mounts.get(&repo_mount_id))
-            .and_then(|entry| entry.held.clone());
+        let held = self.shared.lock_state().folders.get(&key).and_then(|root| {
+            root.mounts
+                .values()
+                .filter_map(|entry| entry.held.as_ref())
+                .find(|held| held.belongs_to(place, folder, repo_mount_id, tree, registration))
+                .cloned()
+        });
         let Some(held) = held else {
             return Ok(None);
         };
@@ -424,14 +426,12 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             return Ok(None);
         }
         let key = folder_key(&self.shared.deps.git, moved.place.as_ref(), &moved.old_root).await?;
-        Ok(self
-            .shared
-            .lock_state()
-            .folders
-            .get(&key)
-            .and_then(|root| root.mounts.get(&moved.repo_mount_id))
-            .and_then(|entry| entry.held.as_ref())
-            .and_then(|held| held.proof(moved, owner)))
+        Ok(self.shared.lock_state().folders.get(&key).and_then(|root| {
+            root.mounts
+                .values()
+                .filter_map(|entry| entry.held.as_ref())
+                .find_map(|held| held.proof(moved, owner))
+        }))
     }
 
     /// Paths touched beneath any held tree, before the status view merges bursts. A lag
@@ -509,7 +509,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             .and_then(|root| root.mounts.get_mut(&repo_mount_id))
         {
             if target.vcs_type == VcsType::Git {
-                entry.signals.git_added.notify_one();
+                entry.signals.git_attached.notify_one();
             }
             entry.hold_count += 1;
             let folder = FolderKey {
@@ -522,7 +522,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         let id = state.take_id();
         let (started_sender, started) = watch::channel(None);
         let signals = Arc::new(FolderSignals {
-            git_added: Notify::new(),
+            git_attached: Notify::new(),
             raise: Notify::new(),
             rearm: Notify::new(),
             close: CancellationToken::new(),

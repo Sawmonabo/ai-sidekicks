@@ -10,6 +10,7 @@ use super::run_workspace::{RunWorkspace, read_preparing_tree};
 use super::{ExecutionRootSetupGate, RunToBind, cause_of_root, failed};
 use crate::errors::WorkspaceRefusal;
 use crate::execution_root::WorkspacePreparationHold;
+use crate::git::worktree::moved_tree::CheckoutRecovery;
 use crate::repo::mount::reattach::RepoMountReattachError;
 use crate::run_setup_gates::RunSetupGateError;
 
@@ -19,18 +20,36 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
     /// making, a first creation's or a move's into a tree: `rootLost` at that tree's folder with
     /// no detail, so the binding binds or rebuilds that tree rather than making a new one. Read
     /// again under the workspace's hold, which no open bracket holds, and dropped before the
-    /// follow. Answers whether it settled; fails as the reads and the move fail.
+    /// follow. Returns the current workspace, including any changes made
+    /// by the sweep or by recovery. Fails as the reads and move fail.
     pub(super) async fn settle_cut_preparation(
         &self,
         run: &RunToBind<'_>,
         before: &RunWorkspace,
-    ) -> Result<bool, RunSetupGateError> {
-        if before.cut_tree_preparation().is_none() {
-            return Ok(false);
+    ) -> Result<RunWorkspace, RunSetupGateError> {
+        // Checkout recovery takes all relevant workspace holds in order.
+        // A link may be hiding the standing tree this preparation needs.
+        self.tree_moves
+            .resume_issued(
+                &self.workspaces,
+                CheckoutRecovery::Workspace {
+                    id: before.id,
+                    take_pending: run.agent_run_id.is_some(),
+                },
+            )
+            .await
+            .map_err(|error| cause_of_root(error.into()))?;
+        let current = self.require_workspace(run).await?;
+        if current.cut_tree_preparation().is_none() {
+            return Ok(current);
         }
-        let hold = self.execution_roots.hold_preparation(before.id).await;
+        let hold = self.execution_roots.hold_preparation(current.id).await;
         let workspace = self.require_workspace(run).await?;
-        self.settle_held(&hold, &workspace).await
+        if self.settle_held(&hold, &workspace).await? {
+            self.require_workspace(run).await
+        } else {
+            Ok(workspace)
+        }
     }
 
     /// Settle a recovered link before deciding if a preparation has a
@@ -53,9 +72,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             return Err(unavailable());
         }
         let pending = workspace.pending_link;
-        if let Some(tree) = pending {
+        if let Some((owner, tree)) = pending {
             self.reattach
-                .check_pending_links(workspace.repo_mount_id, workspace_id, tree)
+                .check_pending_links(owner, workspace_id, tree)
                 .await
                 .map_err(|error| match error {
                     RepoMountReattachError::Refused(reason) => RunSetupGateError::Refused(reason),
@@ -65,6 +84,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         if workspace.cut_tree_preparation().is_none() {
             return Ok(false);
         }
+        let selected = workspace.preparing_worktree_id.is_some()
+            && workspace.preparing_worktree_id == workspace.checkout_tree;
         let workspace = workspace.clone();
         let tree_root = self
             .reads
@@ -74,7 +95,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             .await
             .map_err(failed)?;
         let Some(tree_root) = tree_root else {
-            return if pending.is_some() {
+            return if pending.is_some() || selected {
                 Err(unavailable())
             } else {
                 Ok(false)

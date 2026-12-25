@@ -31,47 +31,57 @@ use super::{
 };
 use crate::errors::WorkspaceRefusal;
 use crate::folder::canonical_path::folder_key;
-use crate::git::process::{GitRunner, read_git_common_folder};
+use crate::git::process::GitRunner;
 use crate::git::worktree::rows::{outside_reserved_trees, standing_worktree_state_predicate};
 use crate::git::worktree::tree_records::ownership::{
     RegistrationRead, TreeRegistration, read_registration,
 };
 use crate::project::records::AttachedProjectRoot;
-use crate::repo::root_resolver::RepoRootResolver;
-use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
+use crate::row_guards::{
+    CHECKOUT_ROOT_METADATA_PATH, CHECKOUT_TREE_METADATA_PATH, COMMON_DIR_METADATA_PATH,
+};
 use crate::run_setup_gates::RunSetupGateError;
-use crate::service::root_mismatch;
-use crate::trust_envelope::same_location;
+use crate::service::checkout::{
+    BOUND_OWNER_GUARD, CheckoutOwner, owner_bindings, verify_checkout_path,
+};
+use crate::service::{WorkspaceService, root_mismatch};
 
-// Writes only while the workspace is `ready` on the attached mount the binding read and its
-// checkout is no retired tree still to be cleaned; zero rows refuses the write. A run version that
-// starts again rebinds its context and is live again.
+// Root starts take the workspace's current checkout. A child follows the
+// live parent, even when the session has since selected another checkout.
+// Both must still find the verified owner and the same attached repository.
 static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO run_execution_contexts (
     run_id, session_id, workspace_id, execution_mode, execution_root, checkout_root,
-    git_common_dir, worktree_id, branch_context_id, created_at, released_at
+    git_common_dir, worktree_id, bound_worktree_id, branch_context_id, created_at, released_at
   )
   SELECT @run_id, @session_id, workspace.id, @execution_mode, @execution_root, @checkout_root,
-         @git_common_dir, @worktree_id, @branch_context_id, @now, NULL
+         @git_common_dir, @worktree_id, @bound_tree, @branch_context_id, @now, NULL
     FROM workspaces AS workspace
     JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
    WHERE workspace.id = @workspace_id
-     AND workspace.state = '{ready}'
+     AND workspace.session_id = @session_id AND workspace.state <> '{archived}'
      AND workspace.repo_mount_id = @repo_mount_id
      AND mount.state = '{attached}'
      AND mount.place IS @place
      AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') IS @git_common_dir
-     AND json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}') = @checkout_root
-     AND workspace.fs_root = @execution_root AND workspace.execution_mode = @execution_mode
-     AND (@parent IS NULL OR EXISTS (
+     AND CASE WHEN @parent IS NULL THEN
+          workspace.state = '{ready}' AND workspace.execution_mode = @execution_mode
+          AND workspace.fs_root = @execution_root
+          AND json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}') = @checkout_root
+          AND json_extract(workspace.metadata, '{CHECKOUT_TREE_METADATA_PATH}')
+              IS coalesce(@bound_tree, @worktree_id)
+         ELSE EXISTS (
           SELECT 1 FROM run_execution_contexts AS parent
            WHERE parent.run_id = @parent AND parent.workspace_id = @workspace_id
              AND parent.session_id = @session_id AND parent.released_at IS NULL
-             AND parent.worktree_id IS @worktree_id AND parent.checkout_root = @checkout_root
+             AND parent.execution_mode = @execution_mode
+             AND parent.git_common_dir IS @git_common_dir
+             AND parent.worktree_id IS @worktree_id AND parent.bound_worktree_id IS @bound_tree
+             AND parent.checkout_root = @checkout_root
              AND parent.execution_root = @execution_root
-             AND parent.branch_context_id = @branch_context_id))
-     AND {admitted}
+             AND parent.branch_context_id = @branch_context_id) END
+     AND {admitted} AND {verified}
      AND EXISTS (SELECT 1 FROM branch_contexts
                   WHERE id = @branch_context_id AND workspace_id = @workspace_id
                     AND worktree_id IS @worktree_id)
@@ -87,11 +97,14 @@ static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
     checkout_root = excluded.checkout_root,
     git_common_dir = excluded.git_common_dir,
     worktree_id = excluded.worktree_id,
+    bound_worktree_id = excluded.bound_worktree_id,
     branch_context_id = excluded.branch_context_id,
     released_at = NULL",
         ready = <&'static str>::from(WorkspaceState::Ready),
+        archived = <&'static str>::from(WorkspaceState::Archived),
         attached = <&'static str>::from(RepoMountState::Attached),
         standing = standing_worktree_state_predicate("tree"),
+        verified = BOUND_OWNER_GUARD.as_str(),
         admitted = outside_reserved_trees("@execution_root"),
     )
 });
@@ -185,6 +198,8 @@ pub struct RunContextBinding {
     pub(super) worktree_id: Option<WorktreeId>,
     /// The machine that owns this checkout.
     pub(super) place: Option<Place>,
+    /// The registered checkout surrounding a bound folder.
+    bound: Option<CheckoutOwner>,
     /// The worktree the setup gate verified before binding.
     pub(super) registration: Option<TreeRegistration>,
     /// The workspace's branch context for the root.
@@ -197,6 +212,7 @@ pub struct RunContextBinding {
 /// checkout's lock. Fails when the checkout cannot be verified.
 pub(super) async fn run_context_binding(
     git: &GitRunner,
+    service: &WorkspaceService,
     run: &RunToBind<'_>,
     workspace: &RunWorkspace,
     facts: RootFacts,
@@ -207,7 +223,20 @@ pub(super) async fn run_context_binding(
     if facts.common_folder != workspace.mount_common_folder {
         return Err(RunSetupGateError::Refused(root_mismatch().into()));
     }
+    let bound = match facts.bound_tree {
+        Some(id) => service
+            .bound_checkout(
+                workspace.repo_mount_id,
+                workspace.place.as_ref(),
+                &facts.checkout_root,
+                Some(id),
+            )
+            .await
+            .map_err(|error| cause_of_root(error.into()))?,
+        None => None,
+    };
     let binding = RunContextBinding {
+        bound,
         run_id: run.run_id.to_owned(),
         parent_run_id: facts.parent_run_id,
         session_id: run.session_id,
@@ -256,29 +285,20 @@ impl RunContextBinding {
         {
             return Err(mismatch());
         }
-        let root = crate::wsl::real_path(git, place, &self.execution_root)
-            .await
-            .map_err(failed)?;
-        if !same_location(place, &root, &self.execution_root) {
-            return Err(mismatch());
-        }
-        if let Some(expected) = &self.common_folder {
-            let resolver = RepoRootResolver::new(git.clone());
-            let (top, common) = tokio::join!(
-                resolver.read_working_tree_root(place, &root),
-                read_git_common_folder(git, place, &root, None)
-            );
-            let top = top.map_err(|_| mismatch())?.ok_or_else(mismatch)?;
-            let common = crate::wsl::real_path(git, place, &common.map_err(failed)?)
-                .await
-                .map_err(failed)?;
-            if !same_location(place, &common, expected)
-                || !same_location(place, &top, &self.checkout_root)
-            {
-                return Err(mismatch());
-            }
-        }
-        if self.worktree_id.is_none() {
+        verify_checkout_path(
+            git,
+            place,
+            &self.execution_root,
+            &self.checkout_root,
+            self.common_folder.as_deref(),
+        )
+        .await
+        .map_err(|error| cause_of_root(error.into()))?;
+        let expected = self
+            .registration
+            .as_ref()
+            .or_else(|| self.bound.as_ref().map(|bound| &bound.registration));
+        if self.worktree_id.is_none() && expected.is_none() {
             return Ok(());
         }
         let current = read_registration(
@@ -289,7 +309,7 @@ impl RunContextBinding {
         )
         .await
         .map_err(failed)?;
-        if current.is_none() || self.registration != current {
+        if current.is_none() || expected != current.as_ref() {
             return Err(RunSetupGateError::Refused(
                 WorkspaceRefusal::RootUnavailable {
                     workspace_id: Some(self.workspace_id),
@@ -311,56 +331,57 @@ impl RunContextBinding {
     }
 }
 
-/// The guarded upsert of `binding`'s context row, created at `now`: it writes one row only while
-/// the workspace is `ready` on the attached mount the binding read and its checkout is no retired
-/// tree still to be cleaned, so a write it is refused at has changed nothing.
+/// The guarded upsert of `binding`'s context row, created at `now`. The
+/// root's workspace or child's parent must still own its checkout at commit.
 pub fn context_statement(binding: &RunContextBinding, now: &WireInstant) -> WriteStatement {
     let worktree_id = binding.worktree_id.map(|worktree_id| worktree_id.text());
+    let mut bindings = Vec::from(owner_bindings(binding.bound.as_ref()));
+    bindings.extend([
+        text_binding("@run_id", &binding.run_id),
+        nullable_text_binding(
+            "@parent",
+            binding
+                .parent_run_id
+                .map(|id| id.text())
+                .as_ref()
+                .map(UuidText::as_str),
+        ),
+        text_binding("@session_id", binding.session_id.text().as_str()),
+        text_binding("@workspace_id", binding.workspace_id.text().as_str()),
+        text_binding("@repo_mount_id", binding.repo_mount_id.text().as_str()),
+        text_binding(
+            "@execution_mode",
+            <&'static str>::from(binding.execution_mode),
+        ),
+        text_binding("@execution_root", &binding.execution_root.to_string_lossy()),
+        text_binding("@checkout_root", &binding.checkout_root.to_string_lossy()),
+        nullable_text_binding(
+            "@git_common_dir",
+            binding
+                .common_folder
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .as_deref(),
+        ),
+        (Cow::Borrowed("@place"), place_value(binding.place.as_ref())),
+        nullable_text_binding(
+            "@registration",
+            binding
+                .registration
+                .as_ref()
+                .map(TreeRegistration::text)
+                .as_deref(),
+        ),
+        nullable_text_binding("@worktree_id", worktree_id.as_ref().map(UuidText::as_str)),
+        text_binding(
+            "@branch_context_id",
+            binding.branch_context_id.text().as_str(),
+        ),
+        text_binding("@now", now.as_str()),
+    ]);
     WriteStatement {
         sql: Cow::Borrowed(UPSERT_RUN_CONTEXT_SQL.as_str()),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@run_id", &binding.run_id),
-            nullable_text_binding(
-                "@parent",
-                binding
-                    .parent_run_id
-                    .map(|id| id.text())
-                    .as_ref()
-                    .map(UuidText::as_str),
-            ),
-            text_binding("@session_id", binding.session_id.text().as_str()),
-            text_binding("@workspace_id", binding.workspace_id.text().as_str()),
-            text_binding("@repo_mount_id", binding.repo_mount_id.text().as_str()),
-            text_binding(
-                "@execution_mode",
-                <&'static str>::from(binding.execution_mode),
-            ),
-            text_binding("@execution_root", &binding.execution_root.to_string_lossy()),
-            text_binding("@checkout_root", &binding.checkout_root.to_string_lossy()),
-            nullable_text_binding(
-                "@git_common_dir",
-                binding
-                    .common_folder
-                    .as_deref()
-                    .map(Path::to_string_lossy)
-                    .as_deref(),
-            ),
-            (Cow::Borrowed("@place"), place_value(binding.place.as_ref())),
-            nullable_text_binding(
-                "@registration",
-                binding
-                    .registration
-                    .as_ref()
-                    .map(TreeRegistration::text)
-                    .as_deref(),
-            ),
-            nullable_text_binding("@worktree_id", worktree_id.as_ref().map(UuidText::as_str)),
-            text_binding(
-                "@branch_context_id",
-                binding.branch_context_id.text().as_str(),
-            ),
-            text_binding("@now", now.as_str()),
-        ]),
+        bindings: StatementBindings::Named(bindings),
         expected_row_count: Some(1),
     }
 }

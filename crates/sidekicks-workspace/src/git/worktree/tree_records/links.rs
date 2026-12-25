@@ -160,8 +160,12 @@ impl IssuedLink {
     ) -> io::Result<()> {
         let requested = &transfer.owner.registration;
         let expected = if let Some(previous) = prior {
-            if !previous.belongs_to(requested, &transfer.tree, transfer.lock.as_deref())
-                || !previous.authorizes(&self.before)
+            if !previous.belongs_to(
+                requested,
+                &transfer.old,
+                &transfer.tree,
+                transfer.lock.as_deref(),
+            ) || !previous.authorizes(&self.before)
                 || (published
                     && (!matches!(previous.link, Link::Backlink)
                         || !matches!(self.link, Link::Pointer)
@@ -332,8 +336,14 @@ impl Transfer {
         self,
         git: &GitRunner,
         place: Option<&Place>,
-        mut row: Publication<'_>,
+        row: Option<Publication<'_>>,
     ) -> io::Result<Option<FileFacts>> {
+        let Some(mut row) = row else {
+            if let Some(distribution) = distribution_place(place) {
+                return copies::request(git, distribution, Task::RebuildLink(Box::new(self))).await;
+            }
+            return self.relink_here(Permit::Rebuilding).await;
+        };
         if let Some(distribution) = distribution_place(place) {
             return row.exchange(git, distribution, self).await;
         }
@@ -350,6 +360,11 @@ impl Transfer {
             common,
             lock,
         } = self;
+        if matches!(&permit, Permit::Rebuilding)
+            && (old.parent() != tree.parent() || owner.common != common || lock.is_some())
+        {
+            return Err(changed());
+        }
         let record = owner.registration.record_path(&common)?;
         let expected = owner.registration.clone();
         if !read_within_ceiling(&record, move |path| expected.owns_record(path))
@@ -374,9 +389,7 @@ impl Transfer {
         {
             return Err(changed());
         }
-        owner
-            .repair_links(&old, &tree, &common, Some(permit), lock)
-            .await
+        owner.repair_links(&old, &tree, &common, permit, lock).await
     }
 }
 
@@ -384,12 +397,12 @@ impl RegisteredWorktree {
     /// Repairs a pair after a checkout or its repository moved. Verifies the
     /// original destinations before replacing a link, including on retry.
     /// Fails on ambiguous names, changed identities or a write failure.
-    pub(super) async fn repair_links(
+    async fn repair_links(
         &self,
         old: &Path,
         new: &Path,
         common: &Path,
-        permit: Option<Permit<'_, '_>>,
+        permit: Permit<'_, '_>,
         lock: Option<String>,
     ) -> io::Result<Option<FileFacts>> {
         let writing = self.registration.hold_link_write().await;
@@ -413,14 +426,19 @@ impl RegisteredWorktree {
             Ok(components_equal(Path::new(&resolved), to))
         };
         let rewrite_pointer = !points_to(&tree, &record)?;
+        if rewrite_pointer && matches!(&permit, Permit::Rebuilding) {
+            // The pending rebuild names an exact sibling. Its checkout link
+            // must survive the rename, even when relative paths are enabled.
+            return Err(changed());
+        }
         let rewrite_back = parse_gitdir(&record, back)?
             .is_none_or(|path| !components_equal(&path, &tree.join(GIT_ENTRY_NAME)));
-        let prior_write = permit.as_ref().and_then(Permit::prior);
+        let prior_write = permit.prior();
         let owner = if let Some(issued) = prior_write {
             // Reversing the repository move can leave either link pointing
             // at the former destination. The exact saved pair authorizes
             // only its own retry. Never read a destination from those links.
-            if !issued.belongs_to(&self.registration, &tree, lock.as_deref())
+            if !issued.belongs_to(&self.registration, old, &tree, lock.as_deref())
                 || !issued.authorizes(&pair)
             {
                 return Err(changed());
@@ -445,33 +463,39 @@ impl RegisteredWorktree {
         let forward = LinkingFiles::new(PathRules::NATIVE, tree_text, record_text, relative);
         let relative_back = !path_from_program_output(back.trim_ascii().to_vec())?.has_root();
         let reverse = LinkingFiles::new(PathRules::NATIVE, tree_text, record_text, relative_back);
+        let old = old.to_owned();
         publish(permit, move |staged| {
             let _writing = writing;
-            let authorize = |pair: &Pair, link, file| {
-                if let Some(permit) = &staged {
-                    permit.authorize(IssuedLink {
-                        owner: owner.clone(),
-                        tree: tree.clone(),
-                        lock: lock.clone(),
-                        link,
-                        staged: file,
-                        target: match link {
-                            Link::Backlink => reverse.record_gitdir.clone(),
-                            Link::Pointer => forward.tree_git_file.clone(),
-                        },
-                        before: pair.clone(),
-                    })?;
+            let require_current = |pair: &Pair| {
+                if old != tree && std::fs::symlink_metadata(&old).none_if_missing()?.is_some() {
+                    return Err(changed());
                 }
-                Ok(())
+                pair.require(&owner, &tree, &record, lock.as_deref())
             };
-            pair.require(&owner, &tree, &record, lock.as_deref())?;
+            let authorize = |pair: &Pair, link, file| {
+                staged.authorize(IssuedLink {
+                    // Only the host assigns the scope at the guarded write.
+                    checkout_move: None,
+                    owner: owner.clone(),
+                    tree: tree.clone(),
+                    lock: lock.clone(),
+                    link,
+                    staged: file,
+                    target: match link {
+                        Link::Backlink => reverse.record_gitdir.clone(),
+                        Link::Pointer => forward.tree_git_file.clone(),
+                    },
+                    before: pair.clone(),
+                })
+            };
+            require_current(&pair)?;
             if rewrite_back {
                 pair.backlink = replace_link(
                     &record,
                     RECORD_GITDIR_FILE_NAME,
                     &reverse.record_gitdir,
                     |file| authorize(&pair, Link::Backlink, file),
-                    || pair.require(&owner, &tree, &record, lock.as_deref()),
+                    || require_current(&pair),
                 )?;
                 pair.back = reverse.record_gitdir.as_bytes().to_vec();
             }
@@ -481,11 +505,11 @@ impl RegisteredWorktree {
                     GIT_ENTRY_NAME,
                     &forward.tree_git_file,
                     |file| authorize(&pair, Link::Pointer, file),
-                    || pair.require(&owner, &tree, &record, lock.as_deref()),
+                    || require_current(&pair),
                 )
                 .map(Some);
             }
-            pair.require(&owner, &tree, &record, lock.as_deref())?;
+            require_current(&pair)?;
             Ok(recovered)
         })
         .await

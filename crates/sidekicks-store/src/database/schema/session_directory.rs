@@ -215,6 +215,10 @@ CREATE TABLE sessions (
   pending_working_folder_workspace_id TEXT
                              CHECK((pending_working_folder IS NULL)
                                    = (pending_working_folder_workspace_id IS NULL)),
+  -- The registered worktree the request named. A reused path cannot inherit
+  -- a pending move. A personal checkout carries no daemon worktree id.
+  pending_worktree_id        TEXT CHECK(pending_worktree_id IS NULL
+                                        OR pending_working_folder IS NOT NULL),
   -- The level every process the session opens or resumes starts at, which the run queue's
   -- admission reads.
   permission_level           TEXT NOT NULL DEFAULT '{yolo}'
