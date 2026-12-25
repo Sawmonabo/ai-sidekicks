@@ -573,14 +573,17 @@ async fn the_started_daemon_takes_file_tool_writes_into_the_chats_versions() {
         .expect("the call opens");
     std::fs::write(&path, disk).expect("the tool writes the file");
     intake
-        .settle_file_tool_write(FileToolWriteSettled {
-            session_id,
-            call_id: "edit".to_owned(),
-            path,
-            outcome: FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(
-                "alpha\nbeta\n".to_owned(),
-            )),
-        })
+        .settle_file_tool_write(
+            FileToolWriteSettled {
+                session_id,
+                call_id: "edit".to_owned(),
+                path,
+                outcome: FileToolWriteOutcome::Claimed(FileToolWriteClaim::Text(
+                    "alpha\nbeta\n".to_owned(),
+                )),
+            },
+            None,
+        )
         .await
         .expect("the call settles");
 

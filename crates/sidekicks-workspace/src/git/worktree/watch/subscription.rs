@@ -169,8 +169,8 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         Ok(())
     }
 
-    /// Invalidate all holders of this managed mount, including chats started from a plan.
-    pub(crate) fn managed_change(&self, owner: SessionId, place: Option<&Place>) {
+    /// Invalidate every holder after a disk change or a version committed on this managed mount.
+    pub fn managed_change(&self, owner: SessionId, place: Option<&Place>) {
         let listeners = self.shared.lock_state().listeners(|source| {
             matches!(source, Source::Managed(current)
                 if owner == current.owner && place == current.place.as_ref())

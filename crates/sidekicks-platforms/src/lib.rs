@@ -410,6 +410,8 @@ pub use posix::file_facts::{
 };
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::file_system::DOES_HELD_FILE_REFUSE_RENAME;
+#[cfg(unix)]
+pub use posix::file_system::is_folder_beneath;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::file_system::{
     CAN_OPEN_INSIDE_UNREADABLE_FOLDER, UnreadableEntry, UnremovableFile, UnwritableEntry,
@@ -692,6 +694,8 @@ pub use windows::file_facts::{
 };
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::file_system::DOES_HELD_FILE_REFUSE_RENAME;
+#[cfg(target_os = "windows")]
+pub use windows::file_system::is_folder_beneath;
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::file_system::{
     CAN_OPEN_INSIDE_UNREADABLE_FOLDER, UnreadableEntry, UnremovableFile, UnwritableEntry,

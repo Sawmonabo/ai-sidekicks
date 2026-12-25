@@ -3,12 +3,14 @@
 use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{OptionalExtension as _, Row, named_params};
-use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
+use sidekicks_platforms::PathRules;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{place_column, text_column};
+use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use sidekicks_workspace::managed::write_watcher::ManagedWorkspaceWrite;
 use sidekicks_workspace::wsl::distribution_place;
 
@@ -28,7 +30,7 @@ const HELD_FOLDER_MOUNTS_SQL: &str =
 pub(super) struct ChatFolder {
     pub(super) repo_mount_id: RepoMountId,
     pub(super) name: SessionId,
-    pub(super) distribution: Option<WslPlace>,
+    pub(super) place: Option<Place>,
     pub(super) root: PathBuf,
 }
 
@@ -38,34 +40,47 @@ impl ChatFolder {
             repo_mount_id: text_column(row, 0, |id| RepoMountId::new(&id))?,
             name: text_column(row, 1, |id| SessionId::new(&id))?,
             root: PathBuf::from(row.get::<_, String>(2)?),
-            distribution: distribution_place(place_column(row, 3)?.as_ref()).cloned(),
+            place: place_column(row, 3)?,
         })
     }
 
     fn relative_path(&self, path: &Path) -> Option<ComposedText> {
-        if self.distribution.is_some() {
+        if distribution_place(self.place.as_ref()).is_some() {
             // Linux treats a backslash as a filename character, even on a Windows connection.
             let relative = path
                 .to_str()?
                 .strip_prefix(self.root.to_str()?)?
                 .strip_prefix('/')?;
-            if relative
-                .split('/')
-                .any(|name| matches!(name, "" | "." | ".."))
-            {
-                return None;
-            }
-            return ComposedText::new(relative.to_owned());
+            return managed_name(relative.to_owned());
         }
-        let relative = path.strip_prefix(&self.root).ok()?;
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return None;
-        }
-        ComposedText::new(relative.to_string_lossy().into_owned())
+        native_path_name(path.strip_prefix(&self.root).ok()?)
     }
+}
+
+// Tool paths and watch paths use the same spelling as Markdown and the file pane.
+// Check the native spelling before converting separators to avoid a lossy replacement.
+fn native_path_name(relative: &Path) -> Option<ComposedText> {
+    relative.to_str()?;
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let name: PathBuf = relative.components().collect();
+    managed_name(PathRules::NATIVE.posix_form(&name))
+}
+
+// Validate both files and folder-only reports, including those received from a distribution.
+fn managed_name(path: String) -> Option<ComposedText> {
+    if path.contains('\0')
+        || path.split('/').any(|part| {
+            matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(GIT_ENTRY_NAME)
+        })
+    {
+        return None;
+    }
+    ComposedText::new(path)
 }
 
 impl ChatFileVersions {
@@ -74,8 +89,16 @@ impl ChatFileVersions {
         &self,
         write: &ManagedWorkspaceWrite,
     ) -> Result<Option<WorkspacePath>, ArtifactError> {
-        let Some(path) = ComposedText::new(write.relative_path.to_string_lossy().into_owned())
-        else {
+        let path = if write.distribution.is_some() {
+            // The guest already sent Linux names. A Windows host must keep backslashes.
+            write
+                .relative_path
+                .to_str()
+                .and_then(|name| managed_name(name.to_owned()))
+        } else {
+            native_path_name(&write.relative_path)
+        };
+        let Some(path) = path else {
             return Ok(None);
         };
         let session_id = write.session_id;
@@ -94,7 +117,9 @@ impl ChatFileVersions {
             })
             .await?;
         Ok(folder
-            .filter(|folder| folder.distribution == write.distribution)
+            .filter(|folder| {
+                distribution_place(folder.place.as_ref()) == write.distribution.as_ref()
+            })
             .map(|folder| (folder, path)))
     }
 

@@ -18,7 +18,7 @@ use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::path::{
     SavedPathAction, SavedPathPresence, TranscriptFile, TranscriptPath,
-    TranscriptPathResolveRequest, TranscriptPathResolveResponse,
+    TranscriptPathResolveRequest,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::wsl::{self, WslStream};
@@ -33,6 +33,7 @@ use super::editor::{
 };
 use crate::git::is_checkout_path;
 use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
+use crate::managed::ManagedFile;
 use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
 use crate::wsl::{Request, Work, distribution_place};
 
@@ -46,7 +47,7 @@ pub async fn resolve_paths(
     repository: &WorkingFolderRepository,
     folder: PathBuf,
     request: Option<TranscriptPathResolveRequest>,
-) -> io::Result<Option<TranscriptPathResolveResponse>> {
+) -> io::Result<Option<(ReviewCheckout, Vec<TranscriptPath>)>> {
     let root = repository.checkout();
     let checked = if let Some(distribution) = distribution_place(place) {
         let passive = matches!(
@@ -77,7 +78,7 @@ pub async fn resolve_paths(
         workspace_id: repository.workspace_id,
         version: checkout_version(&revision, &disk)?,
     };
-    Ok(Some(TranscriptPathResolveResponse { checkout, paths }))
+    Ok(Some((checkout, paths)))
 }
 
 // Only the service owns the session records. A distribution can check their digest against the
@@ -109,6 +110,7 @@ fn checkout_version(revision: &Sha256Hex, disk: &Sha256Hex) -> io::Result<Sha256
 pub(crate) struct ReviewTarget {
     root: PathBuf,
     folder: PathBuf,
+    is_managed: bool,
     revision: Sha256Hex,
     expected: ReviewFileOrigin,
 }
@@ -133,6 +135,7 @@ impl ReviewTarget {
         Ok(Self {
             root: repository.checkout().to_owned(),
             folder: working.working_folder.clone().ok_or_else(stale_target)?,
+            is_managed: !repository.is_project(),
             revision: workspace_revision(session, working.place.as_ref(), repository)?,
             expected,
         })
@@ -145,11 +148,15 @@ impl ReviewTarget {
             return Err(stale_target());
         }
         let folder = self.folder.clone();
+        let is_managed = self.is_managed;
         let path = path.clone();
         let (disk, file) = read_within_ceiling(&self.root, move |root| {
             let disk = checkout_identity(root, &folder)?;
             let file =
                 open_checkout_file(root, Path::new(path.as_str()))?.ok_or_else(stale_target)?;
+            if is_managed && ManagedFile::checked_facts(&file)?.is_none() {
+                return Err(stale_target());
+            }
             Ok((disk, file_offer(path, &file)?))
         })
         .await?;
@@ -302,6 +309,9 @@ fn resolve_one(
         match checkout_entry(root, &joined) {
             Ok(CheckoutEntry::Missing) => target.presence = Some(SavedPathPresence::Deleted),
             Ok(CheckoutEntry::File(file)) => {
+                if ManagedFile::checked_facts(&file)?.is_none() {
+                    return Ok(target);
+                }
                 let Some(path) = checkout_name(relative) else {
                     return Ok(target);
                 };

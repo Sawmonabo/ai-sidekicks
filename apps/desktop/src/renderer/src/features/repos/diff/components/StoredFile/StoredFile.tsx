@@ -38,6 +38,7 @@ export function StoredFile({
     count: number;
     name: string | undefined;
   }>();
+  const [latestCount, setLatestCount] = useState(0);
   const [compare, setCompare] = useState(false);
   const read = useCallback(
     (signal: AbortSignal) => readVersion({ bridge, artifactId }, selection?.number, signal),
@@ -46,12 +47,14 @@ export function StoredFile({
   const { reply, retry } = useDaemonRead(read);
   const file = reply?.status === "served" ? reply.value : undefined;
   const version = file ?? selection;
+  // The file and its controls share one artifact group. New writes advance only its count.
+  const count = Math.max(version?.count ?? 0, latestCount);
   const title = file?.path ?? name ?? version?.name;
   const locale = useClockLocale();
   const clock = useClock();
   function step(direction: number): void {
     if (version === undefined) return;
-    setSelection({ number: version.number + direction, count: version.count, name: version.name });
+    setSelection({ number: version.number + direction, count, name: version.name });
     setCompare(false);
   }
   return (
@@ -67,6 +70,7 @@ export function StoredFile({
               path={file.path}
               id={file.id}
               line={line}
+              onVersionCount={setLatestCount}
             />
           ) : (
             <FileActions path={file.path} />
@@ -83,12 +87,12 @@ export function StoredFile({
             ‹
           </button>
           <span>
-            Version {formatCount(version.number)} of {formatCount(version.count)}
+            Version {formatCount(version.number)} of {formatCount(count)}
           </span>
           <button
             type="button"
             aria-label="Next version"
-            disabled={version.number >= version.count}
+            disabled={version.number >= count}
             onClick={() => step(1)}
           >
             ›
@@ -154,12 +158,14 @@ function SavedPathActions({
   path,
   id,
   line,
+  onVersionCount,
 }: Pick<StoredFileProps, "bridge" | "line"> & {
   readonly session: SessionStore;
   readonly path: string;
   readonly id: ArtifactId;
+  readonly onVersionCount: (count: number) => void;
 }): React.JSX.Element {
-  const { current, retry } = useSavedFilePresence(bridge, session, id, path);
+  const { current, retry } = useSavedFilePresence(bridge, session, id, path, onVersionCount);
   const fileRef = current?.kind === "current" ? current.fileRef : undefined;
   const status = current === undefined ? undefined : current.kind === "deleted" ? "Deleted" : null;
   useAnnounceWhenChanged(status, "polite", { isReadSettlement: true });

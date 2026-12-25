@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{make_file_link, real_path};
 use sidekicks_provider::driver::test_registry::new_session_id;
@@ -187,10 +188,11 @@ async fn a_copy_past_its_bound_lets_the_write_go_on_uncovered() {
     let file = folder.path().join("notes.txt");
     std::fs::write(&file, "old").expect("the file is written");
     let mut held = FileRelay::new(folder.path()).await;
-    let _change = held
-        .relay
-        .track_file_change(held.session_id, "patch", vec![file.clone()])
-        .expect("the file change is open");
+    let _change = held.relay.track_file_change(
+        held.session_id,
+        ToolCallId::new("patch".to_owned()).expect("a file change id"),
+        vec![file.clone()],
+    );
 
     held.send(&write_file(2, &file)).await;
     tokio::time::timeout(LINE_WAIT, held.checkpoint.entered.notified())

@@ -5,6 +5,7 @@ import type {
   TranscriptPathResolveResponse,
 } from "@ai-sidekicks/contracts/transcript/path";
 import type { FilePathRef } from "#shared/preload-api.js";
+import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { watchWorkingFolder } from "#renderer/services/daemon/session/workspace.js";
@@ -37,6 +38,7 @@ export function useSavedFilePresence(
   session: SessionStore,
   artifactId: ArtifactId,
   path: string,
+  onVersionCount: (count: number) => void,
 ): { readonly current: SavedPath | undefined; readonly retry: () => void } {
   const clock = useClock();
   const shape = useSessionStore(session, selectSessionShape);
@@ -65,7 +67,22 @@ export function useSavedFilePresence(
             { sessionId, artifactId, path, action },
             { signal },
           );
-          if (!signal.aborted) previous = savedPathAfter(previous, action, reply);
+          if (isReadAbandoned(signal)) return previous;
+          if (reply.status === "served") {
+            if (reply.value.versionCount !== undefined) onVersionCount(reply.value.versionCount);
+          } else {
+            // The guest can stop between a commit and this read. The local store can
+            // still answer for the saved group without its bytes or a live-file grant.
+            const stored = await callDaemon(
+              bridge,
+              "artifact.read",
+              { artifactId, payloadSelection: { kind: "none" } },
+              { signal },
+            );
+            if (isReadAbandoned(signal)) return previous;
+            if (stored.status === "served") onVersionCount(stored.value.versionCount);
+          }
+          previous = savedPathAfter(previous, action, reply);
           return previous;
         },
       });

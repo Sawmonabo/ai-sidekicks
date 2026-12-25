@@ -4,9 +4,8 @@
 //!
 //! - The feed names a path and not what happened to it, and a removal reads like a write, so each
 //!   change is read on disk, off the system's thread: a path that names nothing was removed.
-//! - The feed can name one write twice and names a mode change too, so an entry whose signature is
-//!   unchanged since its last report is not reported again; the last signatures are kept for a
-//!   bounded number of recent paths.
+//! - Repeated folder notices are coalesced by identity. A file can change without a new
+//!   timestamp or size, so only the version store compares its content.
 //! - A workspace's own `.git` folder and the workspace folder itself are the daemon's, not the
 //!   chat's, so neither is reported.
 //! - A watch started again once ready walks for what landed before it was armed, from the instant
@@ -38,6 +37,7 @@ use sidekicks_platforms::{EntryIdentity, entry_identity};
 use sidekicks_std::file::bounded_read::run_on_own_thread;
 use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::events::session::pending::PendingSessions;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
@@ -46,10 +46,9 @@ use tokio_util::sync::CancellationToken;
 use crate::file_watch::{
     ChangeFeed, FileWatch, FileWatchError, FileWatchNotice, WalkFilter, WatchedRoot,
 };
-use crate::git::GIT_ENTRY_NAME;
+use crate::git::{GIT_ENTRY_NAME, is_checkout_path};
 
-// The recent paths whose last reported signature is kept, to tell a repeated notice from a new
-// write; a path pushed out is reported once more on its next notice, which costs one extra version.
+// An evicted folder costs another lookup in the version store on its next notice.
 const RECENT_REPORTED_PATH_LIMIT: NonZeroUsize =
     NonZeroUsize::new(10_000).expect("the recent-path limit is not zero");
 
@@ -64,6 +63,8 @@ pub trait ManagedWritesWatermark: Send + Sync {
 /// What the managed workspaces watch sends its reader, in the order it found them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManagedWorkspaceReport {
+    /// A distribution has resumed its walk from the last persisted watermark.
+    Replaying(WslPlace),
     /// A write a chat made.
     Write(ManagedWorkspaceWrite),
     /// The watch's walk for the writes it had missed has sent every write changed before this
@@ -152,7 +153,7 @@ impl ManagedWorkspaceWriteWatcher {
                             missed_since,
                         )
                         .await;
-                        (outcome, watch.whole_since())
+                        (outcome, *lock(&whole_since))
                     }
                     Err(error) => (Err(error), missed_since),
                 };
@@ -233,6 +234,7 @@ async fn report_writes<W: Watcher + Send + 'static>(
         recent: LruCache::new(RECENT_REPORTED_PATH_LIMIT),
     };
     let mut is_caught_up = false;
+    let mut incomplete = false;
     loop {
         let notice = tokio::select! {
             biased;
@@ -244,8 +246,13 @@ async fn report_writes<W: Watcher + Send + 'static>(
         };
         match notice {
             FileWatchNotice::Changed(paths) => {
-                if !reporter.report(paths, reports, changed_folders).await? {
-                    return Ok(());
+                match reporter.report(paths, reports, changed_folders).await? {
+                    Batch::Closed => return Ok(()),
+                    Batch::Missed => incomplete = true,
+                    Batch::Sent => {}
+                }
+                if incomplete {
+                    continue;
                 }
                 let sent_before = watch.whole_since();
                 *lock(whole_since) = sent_before;
@@ -260,10 +267,12 @@ async fn report_writes<W: Watcher + Send + 'static>(
                     }
                 }
             }
-            FileWatchNotice::Incomplete => tracing::warn!(
-                "some managed workspace folders are not watched, so writes in them are not \
-                 reported"
-            ),
+            FileWatchNotice::Incomplete => {
+                incomplete = true;
+                tracing::warn!(
+                    "some managed workspace folders are unwatched and need another walk"
+                );
+            }
             FileWatchNotice::Failed(error) => {
                 return Err(ManagedWorkspaceWatchError::Failed(error));
             }
@@ -282,74 +291,72 @@ struct Candidate {
 enum EntryReading {
     Missing,
     Neither,
-    Written {
-        kind: ManagedWorkspaceWriteKind,
-        signature: EntrySignature,
-    },
+    File,
+    Folder(FolderSignature),
 }
 
-// What tells one write of an entry from the next: a file's content moves its length or modified
-// time, while a mode or owner change moves neither; a folder is written once, when it is made.
 #[derive(Debug, PartialEq, Eq)]
-enum EntrySignature {
-    File {
-        identity: EntryIdentity,
-        length: u64,
-        modified: SystemTime,
-    },
-    Folder {
-        identity: EntryIdentity,
-        created: Option<SystemTime>,
-    },
+struct FolderSignature {
+    identity: EntryIdentity,
+    created: Option<SystemTime>,
 }
 
 struct WriteReporter {
     root: PathBuf,
-    recent: LruCache<PathBuf, EntrySignature>,
+    recent: LruCache<PathBuf, FolderSignature>,
+}
+
+enum Batch {
+    Sent,
+    Missed,
+    Closed,
 }
 
 impl WriteReporter {
     // Reads every changed path in one batch on a thread of its own and sends each new write, then
-    // names each session the batch changed to `changed_folders`; answers false once the reader of
-    // `reports` is gone.
+    // names each session the batch changed to `changed_folders`.
     async fn report(
         &mut self,
         paths: Vec<PathBuf>,
         reports: &mpsc::Sender<ManagedWorkspaceReport>,
         changed_folders: &PendingSessions,
-    ) -> Result<bool, ManagedWorkspaceWatchError> {
+    ) -> Result<Batch, ManagedWorkspaceWatchError> {
         let candidates: Vec<Candidate> = paths
             .into_iter()
             .filter_map(|path| self.candidate(path))
             .collect();
         if candidates.is_empty() {
-            return Ok(true);
+            return Ok(Batch::Sent);
         }
         let changed_sessions: HashSet<SessionId> = candidates
             .iter()
             .map(|candidate| candidate.session_id)
             .collect();
-        let readings = run_on_own_thread("managed workspace write read", move || {
-            candidates
-                .into_iter()
-                .map(|candidate| {
-                    let reading = read_entry(&candidate.path);
-                    (candidate, reading)
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(ManagedWorkspaceWatchError::Interrupted)?;
-        for (candidate, reading) in readings {
-            let (kind, signature) = match reading {
-                Ok(EntryReading::Written { kind, signature }) => (kind, signature),
-                Ok(EntryReading::Missing) => {
+        let candidates = Arc::new(candidates);
+        let readings = read_entries(&candidates)
+            .await
+            .map_err(ManagedWorkspaceWatchError::Interrupted)?;
+        let mut batch = Batch::Sent;
+        for (candidate, reading) in candidates.iter().zip(readings) {
+            let kind = match reading {
+                Ok(EntryReading::Folder(signature)) => {
+                    if self.recent.get(&candidate.path) == Some(&signature) {
+                        continue;
+                    }
+                    self.recent.put(candidate.path.clone(), signature);
+                    ManagedWorkspaceWriteKind::Folder
+                }
+                Ok(EntryReading::File) => {
+                    self.recent.pop(&candidate.path);
+                    ManagedWorkspaceWriteKind::File
+                }
+                Ok(EntryReading::Missing | EntryReading::Neither) => {
                     self.recent.pop(&candidate.path);
                     continue;
                 }
-                // A link is neither a file nor a folder a chat's versions can keep.
-                Ok(EntryReading::Neither) => continue,
                 Err(error) => {
+                    batch = Batch::Missed;
+                    self.recent.pop(&candidate.path);
                     tracing::warn!(
                         error = &error as &(dyn Error + 'static),
                         "a managed workspace's written entry could not be read, so its write is \
@@ -358,14 +365,10 @@ impl WriteReporter {
                     continue;
                 }
             };
-            if self.recent.get(&candidate.path) == Some(&signature) {
-                continue;
-            }
-            self.recent.put(candidate.path, signature);
             let write = ManagedWorkspaceWrite {
                 distribution: None,
                 session_id: candidate.session_id,
-                relative_path: candidate.relative_path,
+                relative_path: candidate.relative_path.clone(),
                 kind,
             };
             if reports
@@ -373,13 +376,13 @@ impl WriteReporter {
                 .await
                 .is_err()
             {
-                return Ok(false);
+                return Ok(Batch::Closed);
             }
         }
         for session_id in changed_sessions {
             changed_folders.add(session_id);
         }
-        Ok(true)
+        Ok(batch)
     }
 
     // The session and the entry inside its workspace a changed path names; none for the workspace
@@ -390,7 +393,9 @@ impl WriteReporter {
             return None;
         };
         let relative_path = components.as_path().to_path_buf();
-        if relative_path.as_os_str().is_empty() {
+        // A non-UTF-8 entry cannot name an artifact. Skip it before serializing the
+        // report so the next write still reaches the host over this connection.
+        if !is_checkout_path(&relative_path) || relative_path.to_str().is_none() {
             return None;
         }
         let Some(session_text) = session_folder.to_str() else {
@@ -419,8 +424,38 @@ impl WriteReporter {
     }
 }
 
-// One read that follows no link, so a link never leads out of the workspace; a path that names
-// nothing was removed, which is no write.
+// Retry a missed batch independently of previous losses. On the final read keep every
+// result so one lasting failure cannot prevent other writes reaching the store.
+async fn read_entries(
+    candidates: &Arc<Vec<Candidate>>,
+) -> io::Result<Vec<io::Result<EntryReading>>> {
+    let mut attempted = false;
+    read_with_one_retry(
+        || {
+            let retry = std::mem::replace(&mut attempted, true);
+            let candidates = Arc::clone(candidates);
+            async move {
+                run_on_own_thread("managed workspace write read", move || {
+                    let mut readings = Vec::with_capacity(candidates.len());
+                    for candidate in candidates.iter() {
+                        let reading = read_entry(&candidate.path);
+                        if !retry && let Err(error) = reading {
+                            return Err(error);
+                        }
+                        readings.push(reading);
+                    }
+                    Ok(readings)
+                })
+                .await?
+            }
+        },
+        |_| true,
+    )
+    .await
+}
+
+// The leaf determines the type of report. The version store rechecks the whole path
+// without following links before accepting a folder or copying a file.
 fn read_entry(path: &Path) -> io::Result<EntryReading> {
     let entry = match entry_identity(path) {
         Ok(entry) => entry,
@@ -434,25 +469,15 @@ fn read_entry(path: &Path) -> io::Result<EntryReading> {
             Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
             Err(error) => return Err(error),
         };
-        return Ok(EntryReading::Written {
-            kind: ManagedWorkspaceWriteKind::Folder,
-            signature: EntrySignature::Folder {
-                identity: entry.identity,
-                created,
-            },
-        });
+        return Ok(EntryReading::Folder(FolderSignature {
+            identity: entry.identity,
+            created,
+        }));
     }
     if !entry.metadata.is_file() {
         return Ok(EntryReading::Neither);
     }
-    Ok(EntryReading::Written {
-        kind: ManagedWorkspaceWriteKind::File,
-        signature: EntrySignature::File {
-            identity: entry.identity,
-            length: entry.metadata.len(),
-            modified: entry.metadata.modified()?,
-        },
-    })
+    Ok(EntryReading::File)
 }
 
 #[cfg(test)]
@@ -490,7 +515,7 @@ mod tests {
         loop {
             match reports.recv().await? {
                 ManagedWorkspaceReport::Write(write) => return Some(write),
-                ManagedWorkspaceReport::CaughtUp(..) => {}
+                ManagedWorkspaceReport::CaughtUp(..) | ManagedWorkspaceReport::Replaying(_) => {}
             }
         }
     }

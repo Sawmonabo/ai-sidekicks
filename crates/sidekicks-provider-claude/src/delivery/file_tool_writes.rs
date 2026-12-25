@@ -15,10 +15,11 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::lenient_json::read_lenient;
-use sidekicks_provider::port::file_tool_write::settle_queue::FileToolSettleQueue;
+use sidekicks_provider::port::file_tool_write::settle_queue::{
+    FileToolCall, FileToolSettleQueue, PendingFileToolWrite,
+};
 use sidekicks_provider::port::file_tool_write::{
-    FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWritePort,
-    FileToolWriteSettled,
+    FileToolWriteClaim, FileToolWriteOutcome, FileToolWritePort,
 };
 use sidekicks_provider::record_readers::filter_non_empty;
 use sidekicks_std::mutex_lock::lock;
@@ -56,14 +57,17 @@ struct ClaudeFileToolInput {
 // A call the session opened, from its `tool_use` until the intake has recorded its settle.
 enum ClaudeOpenFileToolWrite {
     // Opened on its path, awaiting its result.
-    AwaitingResult { tool: ClaudeFileTool, path: PathBuf },
+    AwaitingResult {
+        tool: ClaudeFileTool,
+        call: FileToolCall,
+    },
     // Settled and handed to the intake, which has not yet recorded it.
     Recording,
 }
 
 /// The file-tool calls of one session's process by `tool_use_id`, each open until the chat
 /// versions' intake has recorded its settle through the session's settle queue, which holds at
-/// most [`SETTLE_QUEUE_CLAIM_BYTES_BUDGET`] of claimed text, or one larger claim alone.
+/// most [`SETTLE_QUEUE_CLAIM_BYTES_BUDGET`] of claimed text.
 pub(crate) struct ClaudeFileToolWrites {
     open: Arc<Mutex<HashMap<String, ClaudeOpenFileToolWrite>>>,
     settles: FileToolSettleQueue,
@@ -76,12 +80,14 @@ impl ClaudeFileToolWrites {
         file_tool_writes: Arc<PortRegistration<Arc<dyn FileToolWritePort>>>,
     ) -> Self {
         let open = Arc::new(Mutex::new(HashMap::new()));
-        let recorded_open = Arc::clone(&open);
+        let recorded_open = Arc::downgrade(&open);
         let settles = FileToolSettleQueue::start(
             file_tool_writes,
             SETTLE_QUEUE_CLAIM_BYTES_BUDGET,
             move |call_id| {
-                lock(&recorded_open).remove(call_id);
+                if let Some(open) = recorded_open.upgrade() {
+                    lock(&open).remove(call_id);
+                }
             },
         );
         Self { open, settles }
@@ -94,7 +100,7 @@ impl ClaudeFileToolWrites {
         &self,
         frame: &ClaudeMessageFrame,
         session_id: SessionId,
-    ) -> Vec<FileToolWriteOpened> {
+    ) -> Vec<PendingFileToolWrite> {
         let mut open = lock(&self.open);
         let mut opened = Vec::new();
         for (call_id, tool_name, input) in frame.tool_uses() {
@@ -107,18 +113,14 @@ impl ClaudeFileToolWrites {
             let Some(path) = input.and_then(|input| tool.read_path(input)) else {
                 continue;
             };
+            let Some((pending, call)) = self.settles.admit(session_id, &[call_id], &path) else {
+                continue;
+            };
             open.insert(
                 call_id.to_owned(),
-                ClaudeOpenFileToolWrite::AwaitingResult {
-                    tool,
-                    path: path.clone(),
-                },
+                ClaudeOpenFileToolWrite::AwaitingResult { tool, call },
             );
-            opened.push(FileToolWriteOpened {
-                session_id,
-                call_id: call_id.to_owned(),
-                path,
-            });
+            opened.push(pending);
         }
         opened
     }
@@ -132,13 +134,13 @@ impl ClaudeFileToolWrites {
         )
     }
 
-    // The call `call_id`'s tool and path, the call now awaiting its record; `None` for a call
+    // The call `call_id`'s tool and permit, the call now awaiting its record; `None` for a call
     // not awaiting its result.
-    fn take_awaiting(&self, call_id: &str) -> Option<(ClaudeFileTool, PathBuf)> {
+    fn take_awaiting(&self, call_id: &str) -> Option<(ClaudeFileTool, FileToolCall)> {
         let mut open = lock(&self.open);
         let entry = open.get_mut(call_id)?;
         match std::mem::replace(entry, ClaudeOpenFileToolWrite::Recording) {
-            ClaudeOpenFileToolWrite::AwaitingResult { tool, path } => Some((tool, path)),
+            ClaudeOpenFileToolWrite::AwaitingResult { tool, call } => Some((tool, call)),
             ClaudeOpenFileToolWrite::Recording => None,
         }
     }
@@ -155,7 +157,7 @@ impl ClaudeFileToolWrites {
         is_lone_result: bool,
         tool_use_result: Option<&Value>,
     ) {
-        let Some((tool, path)) = self.take_awaiting(call_id) else {
+        let Some((tool, call)) = self.take_awaiting(call_id) else {
             return;
         };
         let outcome = if is_error {
@@ -178,12 +180,9 @@ impl ClaudeFileToolWrites {
                     FileToolWriteOutcome::Unread
                 })
         };
-        self.hand(FileToolWriteSettled {
-            session_id,
-            call_id: call_id.to_owned(),
-            path,
-            outcome,
-        });
+        if !self.settles.hand(session_id, call, outcome) {
+            lock(&self.open).remove(call_id);
+        }
     }
 
     /// Settles each open call `frame`, a `user` frame of a helper's, answers, as
@@ -212,35 +211,26 @@ impl ClaudeFileToolWrites {
     /// Settles every call on `session_id` still awaiting its result `Unread`, as no result will
     /// come for it.
     pub(crate) fn settle_all_unread(&self, session_id: SessionId) {
-        let awaiting: Vec<(String, PathBuf)> = {
+        let awaiting: Vec<(String, FileToolCall)> = {
             let mut open = lock(&self.open);
             open.iter_mut()
                 .filter_map(|(call_id, entry)| {
                     match std::mem::replace(entry, ClaudeOpenFileToolWrite::Recording) {
-                        ClaudeOpenFileToolWrite::AwaitingResult { path, .. } => {
-                            Some((call_id.clone(), path))
+                        ClaudeOpenFileToolWrite::AwaitingResult { call, .. } => {
+                            Some((call_id.clone(), call))
                         }
                         ClaudeOpenFileToolWrite::Recording => None,
                     }
                 })
                 .collect()
         };
-        for (call_id, path) in awaiting {
-            self.hand(FileToolWriteSettled {
-                session_id,
-                call_id,
-                path,
-                outcome: FileToolWriteOutcome::Unread,
-            });
-        }
-    }
-
-    // Hands `settled` to the settle queue, which never makes the frame wait; a hand-off the ended
-    // queue cannot take gives back its call.
-    fn hand(&self, settled: FileToolWriteSettled) {
-        let call_id = settled.call_id.clone();
-        if !self.settles.hand(settled) {
-            lock(&self.open).remove(&call_id);
+        for (call_id, call) in awaiting {
+            if !self
+                .settles
+                .hand(session_id, call, FileToolWriteOutcome::Unread)
+            {
+                lock(&self.open).remove(&call_id);
+            }
         }
     }
 
@@ -325,11 +315,27 @@ impl ClaudeFileTool {
                 }
                 let is_replace_all =
                     result.get("replaceAll").and_then(Value::as_bool) == Some(true);
-                Some(claimed(if is_replace_all {
-                    original.replace(old, new)
+                // A short result can describe an arbitrarily large expansion. Check
+                // the complete replacement before allocating its text.
+                let count = if is_replace_all {
+                    original.matches(old).count()
                 } else {
-                    original.replacen(old, new, 1)
-                }))
+                    usize::from(original.contains(old))
+                };
+                let size = original.len() - count * old.len();
+                let size = size.saturating_add(count.saturating_mul(new.len()));
+                if size > SETTLE_QUEUE_CLAIM_BYTES_BUDGET {
+                    return Some(FileToolWriteOutcome::Unread);
+                }
+                let mut result = String::with_capacity(size);
+                let mut offset = 0;
+                for (start, _) in original.match_indices(old).take(count) {
+                    result.push_str(&original[offset..start]);
+                    result.push_str(new);
+                    offset = start + old.len();
+                }
+                result.push_str(&original[offset..]);
+                Some(claimed(result))
             }
             Self::NotebookEdit => {
                 // A failed edit leaves both files empty.

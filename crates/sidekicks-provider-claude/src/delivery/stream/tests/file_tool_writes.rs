@@ -11,6 +11,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
+use sidekicks_provider::port::file_tool_write::settle_queue::ClaimHold;
 use sidekicks_provider::port::file_tool_write::{
     FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWritePort,
     FileToolWriteSettled,
@@ -121,6 +122,7 @@ impl FileToolWritePort for KeptFileToolWrites {
     fn settle_file_tool_write(
         &self,
         settled: FileToolWriteSettled,
+        hold: Option<ClaimHold>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
             if let Some(gate) = &self.settle_gate {
@@ -130,6 +132,7 @@ impl FileToolWritePort for KeptFileToolWrites {
                     .forget();
             }
             lock(&self.settled).push((settled.call_id, settled.outcome));
+            drop(hold);
             Ok(())
         }
         .boxed()

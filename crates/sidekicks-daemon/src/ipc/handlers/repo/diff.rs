@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
-use sidekicks_artifact::read::owns_workspace_path;
+use sidekicks_artifact::read::workspace_version_count;
 use sidekicks_contracts::git::local::summary::{GitDiffSummaryRequest, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{
     DiffCommit, DiffCommitAgent, GitDiffReadRequest, GitDiffReadResponse, WorkflowRunSnapshotPoint,
@@ -251,32 +251,33 @@ impl Review {
         request: Option<TranscriptPathResolveRequest>,
     ) -> Result<TranscriptPathResolveResponse, ReviewError> {
         let repository = folder.repository.as_ref().ok_or(ReviewError::Unavailable)?;
-        if let Some(TranscriptPathResolveRequest::Artifact {
-            artifact_id, path, ..
-        }) = &request
-        {
-            if repository.is_project() {
-                return Err(ReviewError::Unavailable);
-            }
-            let artifact_id = *artifact_id;
-            let path = path.clone();
-            let mount = repository.repo_mount_id;
-            let owns_path = self
-                .reads
-                .read(ReadLength::Short, move |reader| {
-                    owns_workspace_path(reader, artifact_id, mount, path.as_str())
-                        .map_err(ReviewError::from)
-                })
-                .await?;
-            if !owns_path {
-                return Err(ReviewError::Unavailable);
-            }
-        }
+        let version_count =
+            if let Some(TranscriptPathResolveRequest::Artifact {
+                artifact_id, path, ..
+            }) = &request
+            {
+                if repository.is_project() {
+                    return Err(ReviewError::Unavailable);
+                }
+                let artifact_id = *artifact_id;
+                let path = path.clone();
+                let mount = repository.repo_mount_id;
+                let count = self
+                    .reads
+                    .read(ReadLength::Short, move |reader| {
+                        workspace_version_count(reader, artifact_id, mount, path.as_str())
+                            .map_err(ReviewError::from)
+                    })
+                    .await?;
+                Some(count.ok_or(ReviewError::Unavailable)?)
+            } else {
+                None
+            };
         let directory = folder
             .working_folder
             .clone()
             .ok_or(ReviewError::Unavailable)?;
-        let resolution = resolve_paths(
+        let (checkout, paths) = resolve_paths(
             &self.git,
             session_id,
             folder.place.as_ref(),
@@ -290,7 +291,11 @@ impl Review {
         if self.folder(session_id).await? != *folder {
             return Err(ReviewError::Unavailable);
         }
-        Ok(resolution)
+        Ok(TranscriptPathResolveResponse {
+            checkout,
+            paths,
+            version_count,
+        })
     }
 
     async fn require_checkout(

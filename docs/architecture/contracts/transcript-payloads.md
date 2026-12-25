@@ -504,6 +504,9 @@ type TranscriptPathResolveRequest =
     };
 interface TranscriptPathResolveResponse {
   checkout: ReviewCheckout; // see Gitflow Payload Contracts, required on follow-up Review reads
+  // A saved version's group includes writes by every chat holding its original mount.
+  // Only artifact lookups report this count. A refresh keeps the displayed version selected.
+  versionCount?: number;
   // One entry per requested path, in request order. `file` is null unless the path, normalized and
   // with its links followed, names a real file inside the workspace, so a path that names nothing
   // or leaves the workspace answers null and reveals nothing about what lies outside.

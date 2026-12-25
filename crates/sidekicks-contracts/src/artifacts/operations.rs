@@ -61,7 +61,7 @@ pub enum ArtifactListEntry {
         manifest: ArtifactManifest,
         /// Its path in the chat's workspace.
         path: ComposedText,
-        /// How many versions it has; a folder's is 1.
+        /// Versions of this path, including transitions between a file and a folder.
         version_count: SafeInt<1>,
     },
 }

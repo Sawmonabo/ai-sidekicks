@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
@@ -26,7 +26,7 @@ use sidekicks_workspace::test_rows::insert_held_managed_mount;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
-use super::ChatFileVersions;
+use super::{ChatFileVersionSignals, ChatFileVersions};
 use crate::list::list_artifacts;
 use crate::read::read_artifact;
 use crate::test_store::ArtifactTestStore;
@@ -222,6 +222,7 @@ async fn a_patch_applies_to_the_newest_version_of_its_base_or_keeps_nothing() {
         FileToolWriteOutcome::Claimed(FileToolWriteClaim::Patch {
             base_path,
             unified_diff: "@@ -1,2 +1,2 @@\n a\n-b\n+B\n".to_owned(),
+            reconstruction_bytes: 4096,
         })
     };
 
@@ -391,7 +392,10 @@ async fn fixture() -> Fixture {
         sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("the test starts a process spawner"),
         Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
-        Arc::clone(&watermark) as Arc<dyn ManagedWritesWatermark>,
+        ChatFileVersionSignals {
+            watermark: Arc::clone(&watermark) as Arc<dyn ManagedWritesWatermark>,
+            folders: Weak::new(),
+        },
     );
     Fixture {
         store,
@@ -482,12 +486,15 @@ impl Fixture {
         outcome: FileToolWriteOutcome,
     ) {
         self.versions
-            .settle_file_tool_write(FileToolWriteSettled {
-                session_id,
-                call_id: call_id.to_owned(),
-                path: self.workspace.join(name),
-                outcome,
-            })
+            .settle_file_tool_write(
+                FileToolWriteSettled {
+                    session_id,
+                    call_id: call_id.to_owned(),
+                    path: self.workspace.join(name),
+                    outcome,
+                },
+                None,
+            )
             .await
             .expect("the call settles");
     }

@@ -153,6 +153,14 @@ pub struct TranscriptPath {
 pub struct TranscriptPathResolveResponse {
     /// The workspace and checkout the daemon checked.
     pub checkout: ReviewCheckout,
+    /// Only an open saved version reports the count from its own mount and path.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub version_count: Option<SafeInt<1>>,
     /// The names and the files they refer to.
     pub paths: Vec<TranscriptPath>,
 }

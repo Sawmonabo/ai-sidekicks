@@ -4,14 +4,12 @@
 //!   hands back its text with every CRLF pair as LF, so the disk is decoded and normalized the
 //!   same way before it is compared, a leading byte-order mark dropped on both sides.
 //! - The file's size is checked against every size the claim could encode to before any byte is
-//!   read, and the compare reads 64 KiB at a time, stopping at the first chunk that differs, so it
-//!   holds at most one chunk beside the claim.
+//!   compared. The comparator holds one 64 KiB chunk and stops at the first difference.
+//!   An explained mismatch can reread one sample to recover the file's spelling.
 
-use std::fs::File;
-use std::io::{self, Read, Seek as _, SeekFrom};
-use std::path::Path;
+use std::io::{self, Read};
 
-use sidekicks_std::missing_entry::is_missing_entry;
+use sidekicks_workspace::managed::ManagedFile;
 
 // How much of a file one read of a tool's claim takes.
 const CLAIM_READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -54,12 +52,11 @@ pub(super) enum ClaimCheck {
 }
 
 /// What a claim keeps as its path's next version.
-#[derive(Debug, PartialEq, Eq)]
 pub(super) enum ClaimedVersion {
-    /// The file on disk holds the claim: its bytes are the version.
+    /// The checked spool holds the claim and supplies the version.
     Disk,
     /// The claim's text spelled in the disk file's form.
-    Rebuilt(Vec<u8>),
+    Rebuilt(ClaimReader),
     /// No version: the file is gone, is in neither encoding, or differs unexplained.
     Nothing,
 }
@@ -87,29 +84,24 @@ struct UnitCompare<'claim> {
     held_byte: Option<u8>,
 }
 
-/// The version `claim` keeps of the file at `path`: the disk's bytes when they hold it, else, when
-/// `is_explained` says a later call explains the difference, the claim rebuilt in the disk's form.
-/// Fails as the file's read fails.
+/// Keeps the private copy on a match, rebuilding only when a later call explains a difference.
+/// Fails on a read error or a change to the file during the check.
 pub(super) fn claimed_version(
-    claim: &str,
-    path: &Path,
+    claim: String,
+    mut file: ManagedFile,
     is_explained: bool,
+    copy: impl FnOnce(&mut dyn Read) -> io::Result<()>,
 ) -> io::Result<ClaimedVersion> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if is_missing_entry(&error) => return Ok(ClaimedVersion::Nothing),
-        Err(error) => return Err(error),
-    };
-    let file_size = file.metadata()?.len();
-    if check_claim(claim, &file, file_size)? == ClaimCheck::Equal {
+    let size = file.size();
+    if check_claim(&claim, &mut file, size, copy)? == ClaimCheck::Equal {
         return Ok(ClaimedVersion::Disk);
     }
     if !is_explained {
         return Ok(ClaimedVersion::Nothing);
     }
-    (&file).seek(SeekFrom::Start(0))?;
+    file.rewind()?;
     Ok(
-        read_text_form(&file)?.map_or(ClaimedVersion::Nothing, |form| {
+        read_text_form(&mut file)?.map_or(ClaimedVersion::Nothing, |form| {
             ClaimedVersion::Rebuilt(rebuild_claim(claim, form))
         }),
     )
@@ -121,6 +113,7 @@ pub(super) fn check_claim(
     claim: &str,
     mut file: impl Read,
     file_size: u64,
+    copy: impl FnOnce(&mut dyn Read) -> io::Result<()>,
 ) -> io::Result<ClaimCheck> {
     let claim = without_bom(claim);
     let sizes = ClaimSizes::of(claim);
@@ -136,31 +129,67 @@ pub(super) fn check_claim(
         return Ok(ClaimCheck::Differs);
     }
     let mut chunk = vec![0; CLAIM_READ_CHUNK_BYTES];
-    let mut read = fill_chunk(&mut file, &mut chunk)?;
+    let read = fill_chunk(&mut file, &mut chunk)?;
     let (encoding, bom_len) = TextEncoding::of_leading(&chunk[..read]);
     if !sizes.admits(encoding, bom_len, file_size) {
         return Ok(ClaimCheck::Differs);
     }
     let mut compare = UnitCompare::new(claim, encoding);
-    let mut start = bom_len;
-    loop {
-        if !compare.feed(&chunk[start..read]) {
-            return Ok(ClaimCheck::Differs);
-        }
-        if read < chunk.len() {
-            break;
-        }
-        read = fill_chunk(&mut file, &mut chunk)?;
-        start = 0;
-        if read == 0 {
-            break;
-        }
+    if !compare.feed(&chunk[bom_len..read]) {
+        return Ok(ClaimCheck::Differs);
     }
-    Ok(if compare.finish() {
+    let mut source = MatchingBytes {
+        file,
+        compare,
+        chunk,
+        read,
+        offset: 0,
+        complete: false,
+    };
+    copy(&mut source)?;
+    Ok(if source.complete && source.compare.finish() {
         ClaimCheck::Equal
     } else {
         ClaimCheck::Differs
     })
+}
+
+// The spool sees exactly the checked bytes, including the mark. A difference stops
+// the copy immediately and leaves it incomplete so the caller discards it.
+struct MatchingBytes<'a, R> {
+    file: R,
+    compare: UnitCompare<'a>,
+    chunk: Vec<u8>,
+    read: usize,
+    offset: usize,
+    complete: bool,
+}
+
+impl<R: Read> Read for MatchingBytes<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.offset == self.read {
+            self.read = fill_chunk(&mut self.file, &mut self.chunk)?;
+            self.offset = 0;
+            if self.read == 0 {
+                self.complete = true;
+                return Ok(0);
+            }
+            if !self.compare.feed(&self.chunk[..self.read]) {
+                return Ok(0);
+            }
+        }
+        let count = (&self.chunk[self.offset..self.read]).read(buffer)?;
+        self.offset += count;
+        Ok(count)
+    }
+}
+
+/// Checks an existing private copy without writing the same bytes again.
+pub(super) fn compare_only(source: &mut dyn Read) -> io::Result<()> {
+    io::copy(source, &mut io::sink()).map(|_| ())
 }
 
 /// The form of `file` from its first 64 KiB: its mark, its encoding and the line endings its
@@ -208,21 +237,53 @@ pub(super) fn read_text_form(mut file: impl Read) -> io::Result<Option<TextForm>
     }))
 }
 
-/// `claim`'s text spelled in `form`: its line endings, encoding and byte-order mark.
-pub(super) fn rebuild_claim(claim: &str, form: TextForm) -> Vec<u8> {
-    let claim = without_bom(claim);
-    let line_ending = if form.is_crlf { "\r\n" } else { "\n" };
-    let mut bytes = Vec::with_capacity(claim.len() + UTF8_BOM.len());
+/// Streams an earlier tool write in the final file's spelling without retaining a
+/// second copy. An LF can expand to four bytes in a UTF-16 file using CRLF.
+pub(super) struct ClaimReader {
+    claim: String,
+    form: TextForm,
+    offset: usize,
+    chunk: Vec<u8>,
+    consumed: usize,
+}
+
+fn rebuild_claim(claim: String, form: TextForm) -> ClaimReader {
+    let mut chunk = Vec::with_capacity(CLAIM_READ_CHUNK_BYTES);
     if form.has_bom {
-        bytes.extend_from_slice(form.encoding.bom());
+        chunk.extend_from_slice(form.encoding.bom());
     }
-    for (index, line) in claim.split('\n').enumerate() {
-        if index > 0 {
-            push_encoded(&mut bytes, line_ending, form.encoding);
+    ClaimReader {
+        offset: claim.len() - without_bom(&claim).len(),
+        claim,
+        form,
+        chunk,
+        consumed: 0,
+    }
+}
+
+impl Read for ClaimReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.consumed == self.chunk.len() && !buffer.is_empty() {
+            self.chunk.clear();
+            self.consumed = 0;
+            for character in self.claim[self.offset..].chars() {
+                if self.chunk.len() > CLAIM_READ_CHUNK_BYTES - 4 {
+                    break;
+                }
+                let mut encoded = [0; 4];
+                let text = if character == '\n' && self.form.is_crlf {
+                    "\r\n"
+                } else {
+                    character.encode_utf8(&mut encoded)
+                };
+                push_encoded(&mut self.chunk, text, self.form.encoding);
+                self.offset += character.len_utf8();
+            }
         }
-        push_encoded(&mut bytes, line, form.encoding);
+        let count = (&self.chunk[self.consumed..]).read(buffer)?;
+        self.consumed += count;
+        Ok(count)
     }
-    bytes
 }
 
 impl TextEncoding {

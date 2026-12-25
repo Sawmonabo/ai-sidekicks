@@ -193,18 +193,20 @@ pub(crate) async fn read_step_attachment(
         .await
 }
 
-/// Checks whether the artifact belongs to this live chat folder and path, even after conversion.
-/// An unreadable manifest fails the check, and missing or standalone artifacts return false.
-pub fn owns_workspace_path(
+/// Returns the live version count only for a manifest from this exact chat folder and path.
+/// Missing or standalone manifests have no group. Unreadable manifests fail the check.
+pub fn workspace_version_count(
     connection: &Connection,
     artifact_id: ArtifactId,
     mount: RepoMountId,
     path: &str,
-) -> rusqlite::Result<bool> {
-    Ok(read_group(connection, artifact_id)
+) -> rusqlite::Result<Option<SafeInt<1>>> {
+    read_group(connection, artifact_id)
         .optional()?
         .flatten()
-        .is_some_and(|(owner, name)| owner == mount && name.as_str() == path))
+        .filter(|(owner, name)| *owner == mount && name.as_str() == path)
+        .map(|(owner, name)| read_version_count(connection, owner, &name))
+        .transpose()
 }
 
 // Keep the distinction between no matching manifest (no row) and a standalone version (no group).
@@ -218,6 +220,20 @@ fn read_group(
             let mount = optional_text_column(row, 0, |text| RepoMountId::new(&text))?;
             Ok(mount.zip(optional_text_column(row, 1, stored_workspace_path)?))
         },
+    )
+}
+
+fn read_version_count(
+    connection: &Connection,
+    repo_mount_id: RepoMountId,
+    workspace_path: &ComposedText,
+) -> rusqlite::Result<SafeInt<1>> {
+    connection.prepare_cached(VERSION_COUNT_SQL)?.query_row(
+        named_params! {
+            "@repoMountId": repo_mount_id.text().as_str(),
+            "@workspacePath": workspace_path.as_str(),
+        },
+        |row| safe_int_column(row, 0),
     )
 }
 
@@ -243,13 +259,7 @@ fn read_version(
             )
             .optional()?);
     };
-    let version_count: SafeInt<1> = connection.prepare_cached(VERSION_COUNT_SQL)?.query_row(
-        named_params! {
-            "@repoMountId": repo_mount_id.text().as_str(),
-            "@workspacePath": workspace_path.as_str(),
-        },
-        |row| safe_int_column(row, 0),
-    )?;
+    let version_count = read_version_count(connection, repo_mount_id, &workspace_path)?;
     let version_number = version.unwrap_or(version_count);
     if version_number.get() > version_count.get() {
         return Ok(None);

@@ -16,7 +16,8 @@
 //!   the disk.
 //! - A report whose bytes equal the path's newest version writes nothing, so a write a tool's call
 //!   already kept, a restore and a repeated report add no version.
-//! - A folder is one manifest at its creation over the empty payload, and has no later version.
+//! - A folder has one empty manifest until the path becomes a file. A change of entry kind
+//!   always records a version, even when a file is empty.
 //! - A file gone when its report is read was removed after the write: it writes no version.
 //! - The writes of one path run one at a time, so its numbers follow the order the writes landed.
 //! - A path outside a chat folder the tool's chat holds is no chat's write, and a project session's
@@ -24,15 +25,12 @@
 //! - The instant the next start walks from is stored only once every write reported before it is
 //!   recorded, a report held behind an open tool call included, so a crash never skips a write.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::error::Error;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use bytes::Buf as _;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::{OptionalExtension as _, named_params};
@@ -43,24 +41,26 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::{Spawner, WallClock};
+use sidekicks_provider::port::file_tool_write::settle_queue::ClaimHold;
 use sidekicks_provider::port::file_tool_write::{
     FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWritePort,
     FileToolWriteSettled,
 };
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_workspace::folder::usage::{RepoFolderUsage, RepoFolderUsageError};
 use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
+use sidekicks_workspace::git::worktree::watch::WorkingFolderWatcher;
 use sidekicks_workspace::managed::write_watcher::{
-    ManagedWorkspaceReport, ManagedWorkspaceWrite, ManagedWorkspaceWriteKind,
-    ManagedWritesWatermark,
+    ManagedWorkspaceWriteKind, ManagedWritesWatermark,
 };
-use tokio::sync::mpsc;
+use sidekicks_workspace::managed::{ManagedFile, is_reported_folder};
+use sidekicks_workspace::wsl::distribution_place;
 
 use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
@@ -73,19 +73,22 @@ use crate::validation::{
 };
 
 use self::folder::ChatFolder;
-use self::tool_claims::{ClaimedVersion, claimed_version};
+use self::reports::CaptureProgress;
+use self::tool_claims::{ClaimReader, ClaimedVersion, claimed_version, compare_only};
 
 mod folder;
-
+mod reports;
 mod tool_claims;
 
 /// The media type a folder's manifest records.
 const FOLDER_MEDIA_TYPE: &str = "inode/directory";
 
-// The newest version's digest of a chat folder's path, or none for a path with no version yet.
-const NEWEST_CONTENT_HASH_SQL: &str = "SELECT content_hash FROM artifact_manifests
-  WHERE repo_mount_id = @repoMountId AND workspace_path = @workspacePath
-  ORDER BY version_number DESC LIMIT 1";
+// Folder payloads and empty files have the same digest.
+const NEWEST_VERSION_SQL: &str = "SELECT manifests.content_hash, refs.media_type
+  FROM artifact_manifests AS manifests
+  JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
+  WHERE manifests.repo_mount_id = @repoMountId AND manifests.workspace_path = @workspacePath
+  ORDER BY manifests.version_number DESC LIMIT 1";
 
 /// One path of one chat folder.
 type WorkspacePath = (ChatFolder, ComposedText);
@@ -93,26 +96,32 @@ type WorkspacePath = (ChatFolder, ComposedText);
 /// A file tool's call on a path, settled or still open, by the chat whose tool made it.
 struct ToolCall {
     session_id: SessionId,
-    call_id: String,
-    outcome: Option<FileToolWriteOutcome>,
+    path: PathBuf,
+    outcome: Option<ReceivedOutcome>,
+}
+
+struct ReceivedOutcome {
+    value: FileToolWriteOutcome,
+    // The queue still owns these bytes when this call settles out of order.
+    _hold: Option<ClaimHold>,
 }
 
 /// What one path holds back: its open and settled tool calls in the order they opened, and
 /// whether a watch report came while one was open.
 #[derive(Default)]
 struct HeldPath {
-    calls: VecDeque<ToolCall>,
-    is_report_waiting: bool,
+    calls: Vec<ToolCall>,
+    pending: usize,
+    report: Option<ManagedWorkspaceWriteKind>,
 }
 
 /// The paths held behind open tool calls, with the caught-up instant their reports hold back.
 #[derive(Default)]
 struct HeldWrites {
     paths: HashMap<WorkspacePath, HeldPath>,
-    /// The reports waiting on a path's calls or being recorded since they settled.
-    due_reports: usize,
-    /// The newest caught-up instant, stored once the last due report is recorded.
-    deferred_caught_up: HashMap<Option<WslPlace>, SystemTime>,
+    // Find the original path even after a holder has left the chat or a lookup fails.
+    open: HashMap<(SessionId, String), (WorkspacePath, usize)>,
+    progress: HashMap<Option<WslPlace>, CaptureProgress>,
 }
 
 /// One write to record as a path's next version.
@@ -120,8 +129,8 @@ enum PathWrite {
     /// The path's bytes on disk now, as the watch reported a write.
     OnDisk(ManagedWorkspaceWriteKind),
     /// A tool's claim rebuilt in the disk file's form.
-    ToolResult(bytes::Bytes),
-    /// A distribution's bytes already spooled to compare a tool's claim.
+    ToolResult(ClaimReader),
+    /// The private copy that matched a tool's claim.
     Spooled(Box<SpooledFile>),
 }
 
@@ -131,15 +140,26 @@ pub(crate) enum ChatFileVersionError {
     /// The store, the spool or the write refused or failed.
     #[error(transparent)]
     Artifact(#[from] ArtifactError),
-    /// A tool's call settled that never opened.
-    #[error("the file tool's call {call_id} settled without opening")]
-    CallNotOpen {
+    /// A second open would replace a call the intake has not settled.
+    #[error("the file tool's call {call_id} is already open")]
+    CallAlreadyOpen {
         /// The provider's own id of the call.
         call_id: String,
     },
     /// The chat folder's earliest live holder could not be read.
     #[error(transparent)]
     FolderUsage(#[from] RepoFolderUsageError),
+    /// Several tool calls or their waiting disk report failed together.
+    #[error(transparent)]
+    Several(Box<SettleFailures<ChatFileVersionError>>),
+}
+
+/// The consumers notified once a chat file or batch has been recorded.
+pub struct ChatFileVersionSignals {
+    /// Advance only after every report up to this point has settled.
+    pub watermark: Arc<dyn ManagedWritesWatermark>,
+    /// A saved file can be open in a chat other than the one that wrote this version.
+    pub folders: Weak<WorkingFolderWatcher>,
 }
 
 /// Records a chat's writes as versions of its paths' artifacts.
@@ -153,7 +173,7 @@ pub struct ChatFileVersions {
     held_writes: Mutex<HeldWrites>,
     /// Held per path while its next version is written, so its numbers follow its writes.
     path_lock: KeyedLock<WorkspacePath>,
-    watermark: Arc<dyn ManagedWritesWatermark>,
+    signals: ChatFileVersionSignals,
 }
 
 /// A claim ready to check against the disk, its patch's base found in the store.
@@ -164,6 +184,7 @@ enum ResolvedClaim {
     Patch {
         base_file: PathBuf,
         unified_diff: String,
+        reconstruction_bytes: usize,
     },
 }
 
@@ -183,8 +204,7 @@ struct SpoolCopy {
 }
 
 impl ChatFileVersions {
-    /// Stores chat writes through the same artifact pipeline as uploads and tracks each
-    /// caught-up instant through `watermark`.
+    /// Stores chat writes through the same artifact pipeline as uploads.
     pub fn new(
         appender: Arc<SessionEventAppender>,
         reads: Arc<DatabaseReadPool>,
@@ -192,7 +212,7 @@ impl ChatFileVersions {
         pipeline: Arc<ArtifactPipeline>,
         spawner: Spawner,
         clock: Arc<dyn WallClock>,
-        watermark: Arc<dyn ManagedWritesWatermark>,
+        signals: ChatFileVersionSignals,
     ) -> Self {
         Self {
             appender,
@@ -203,82 +223,8 @@ impl ChatFileVersions {
             clock,
             held_writes: Mutex::default(),
             path_lock: KeyedLock::new(),
-            watermark,
+            signals,
         }
-    }
-
-    /// Records each write `reports` names, one at a time, until its sender is gone, and keeps
-    /// each caught-up instant as [`Self::keep_caught_up`] does; a write that could not be recorded
-    /// is logged, and the next one goes on.
-    pub async fn record_reported_writes(
-        &self,
-        mut reports: mpsc::Receiver<ManagedWorkspaceReport>,
-    ) {
-        while let Some(report) = reports.recv().await {
-            match report {
-                ManagedWorkspaceReport::Write(write) => {
-                    if let Err(error) = self.take_reported_write(write).await {
-                        tracing::error!(
-                            error = &error as &(dyn Error + 'static),
-                            "a chat's write was not kept as a version"
-                        );
-                    }
-                }
-                ManagedWorkspaceReport::CaughtUp(distribution, instant) => {
-                    self.keep_caught_up(distribution, instant).await
-                }
-            }
-        }
-    }
-
-    /// Stores `instant`, before which every write was reported, once each report taken before it
-    /// is recorded: at once when none waits behind an open tool call, else at the settle that
-    /// records the last one, a later instant replacing it meanwhile. A call that never settles
-    /// leaves it unstored, so the next start walks from the instant stored before.
-    pub async fn keep_caught_up(&self, distribution: Option<WslPlace>, instant: SystemTime) {
-        let is_due_now = {
-            let mut held_writes = self.lock_held_writes();
-            if held_writes.due_reports == 0 {
-                true
-            } else {
-                held_writes
-                    .deferred_caught_up
-                    .insert(distribution.clone(), instant);
-                false
-            }
-        };
-        if is_due_now {
-            self.watermark.store(distribution, instant).await;
-        }
-    }
-
-    /// Records the watch's report of `write`, whose session names its chat folder, as its path's
-    /// next version on the folder's earliest live holder, or holds it while a file tool's call on
-    /// the path is open; a folder no mount names any more records nothing. Fails as the folder's
-    /// reads or the version's write fail.
-    pub(crate) async fn take_reported_write(
-        &self,
-        write: ManagedWorkspaceWrite,
-    ) -> Result<(), ChatFileVersionError> {
-        let Some(key) = self.reported_path(&write).await? else {
-            return Ok(());
-        };
-        let _path_hold = self.path_lock.acquire(key.clone()).await;
-        {
-            let mut guard = self.lock_held_writes();
-            let held_writes = &mut *guard;
-            if let Some(held) = held_writes.paths.get_mut(&key) {
-                if !held.is_report_waiting {
-                    held.is_report_waiting = true;
-                    held_writes.due_reports += 1;
-                }
-                return Ok(());
-            }
-        }
-        let holder = self.earliest_live_holder(&key.0).await?;
-        Ok(self
-            .record_version(&key, holder, PathWrite::OnDisk(write.kind))
-            .await?)
     }
 
     // Holds the watch's reports of the call's path until the call settles.
@@ -289,107 +235,120 @@ impl ChatFileVersions {
         else {
             return Ok(());
         };
-        self.lock_held_writes()
-            .paths
-            .entry(key)
-            .or_default()
-            .calls
-            .push_back(ToolCall {
-                session_id: opened.session_id,
-                call_id: opened.call_id,
-                outcome: None,
-            });
+        let mut held = self.lock_held_writes();
+        let address = (opened.session_id, opened.call_id);
+        if held.open.contains_key(&address) {
+            return Err(ChatFileVersionError::CallAlreadyOpen { call_id: address.1 });
+        }
+        let path = held.paths.entry(key.clone()).or_default();
+        let index = path.calls.len();
+        path.calls.push(ToolCall {
+            session_id: opened.session_id,
+            path: opened.path,
+            outcome: None,
+        });
+        path.pending += 1;
+        held.open.insert(address, (key, index));
         Ok(())
     }
 
-    // Records the call's outcome and every settled call ahead of the path's first open one, in the
-    // order they opened, then a report that waited once none is open, and then a caught-up instant
-    // that waited for that report, recorded or not.
-    async fn settle_call(&self, settled: FileToolWriteSettled) -> Result<(), ChatFileVersionError> {
-        let Some(key) = self
-            .workspace_path_of(settled.session_id, &settled.path)
-            .await?
-        else {
+    // Wait for the last result before deciding whether a later write explains an earlier
+    // mismatch. Settling retires the original call even when the chat no longer owns its path.
+    async fn settle_call(
+        &self,
+        settled: FileToolWriteSettled,
+        hold: Option<ClaimHold>,
+    ) -> Result<(), ChatFileVersionError> {
+        let address = (settled.session_id, settled.call_id);
+        let Some((key, index)) = self.lock_held_writes().open.get(&address).cloned() else {
+            // Calls outside the session's managed folders opened no claim.
             return Ok(());
         };
         let _path_hold = self.path_lock.acquire(key.clone()).await;
-        let (outcomes, is_call_still_held, is_report_due) = {
-            let mut guard = self.lock_held_writes();
-            let held_paths = &mut guard.paths;
-            let call = held_paths
-                .get_mut(&key)
-                .and_then(|held| {
-                    held.calls.iter_mut().find(|call| {
-                        call.session_id == settled.session_id
-                            && call.call_id == settled.call_id
-                            && call.outcome.is_none()
-                    })
-                })
-                .ok_or_else(|| ChatFileVersionError::CallNotOpen {
-                    call_id: settled.call_id.clone(),
-                })?;
-            call.outcome = Some(settled.outcome);
-            let held = held_paths
-                .get_mut(&key)
-                .expect("the settled call's path is held");
-            let mut outcomes = Vec::new();
-            while let Some(call) = held.calls.pop_front() {
-                let Some(outcome) = call.outcome else {
-                    held.calls.push_front(call);
-                    break;
-                };
-                outcomes.push((call.session_id, outcome));
+        let HeldPath { calls, report, .. } = {
+            let mut held = self.lock_held_writes();
+            if !held
+                .open
+                .get(&address)
+                .is_some_and(|(k, i)| k == &key && *i == index)
+            {
+                return Ok(());
             }
-            let is_call_still_held = !held.calls.is_empty();
-            let is_report_due = !is_call_still_held && held.is_report_waiting;
-            if !is_call_still_held {
-                held_paths.remove(&key);
+            held.open.remove(&address);
+            let path = held
+                .paths
+                .get_mut(&key)
+                .expect("the open call holds its path");
+            let call = &mut path.calls[index];
+            if call.path.as_os_str() == settled.path.as_os_str() {
+                call.outcome = Some(ReceivedOutcome {
+                    value: settled.outcome,
+                    _hold: hold,
+                });
             }
-            (outcomes, is_call_still_held, is_report_due)
+            path.pending -= 1;
+            if path.pending != 0 {
+                return Ok(());
+            }
+            held.paths
+                .remove(&key)
+                .expect("the last call held its path")
         };
-        let recorded = self
-            .record_settled(&key, outcomes, is_call_still_held, is_report_due)
-            .await;
-        if is_report_due {
-            self.finish_due_report().await;
+        let last_claim = calls.iter().rposition(|call| {
+            matches!(
+                call.outcome.as_ref().map(|result| &result.value),
+                Some(FileToolWriteOutcome::Claimed(_))
+            )
+        });
+        let mut results = Vec::new();
+        let mut recorded_disk = false;
+        for (index, call) in calls.into_iter().enumerate() {
+            if let Some(result) = call.outcome
+                && let FileToolWriteOutcome::Claimed(claim) = result.value
+            {
+                let explained = last_claim.is_some_and(|i| i > index);
+                let result = self
+                    .record_claim(&key, call.session_id, &call.path, claim, explained)
+                    .await;
+                recorded_disk = result.as_ref().is_ok_and(|recorded| *recorded);
+                results.push(result.map(|_| ()));
+            }
         }
-        recorded
+        if let Some(kind) = report {
+            // The last matching claim already read the disk after the held notice.
+            let needs_read = !recorded_disk || kind != ManagedWorkspaceWriteKind::File;
+            results.push(
+                self.finish_due_report(&key, needs_read.then_some(kind))
+                    .await,
+            );
+        }
+        settle_all(results, "recording a chat file's writes")
+            .map(|_| ())
+            .map_err(|failure| match failure {
+                SettleFailures::One(error) => error,
+                many @ SettleFailures::Many { .. } => ChatFileVersionError::Several(Box::new(many)),
+            })
     }
 
-    // Records the settled calls' claims in order, each on its call's chat, then the path's disk on
-    // the folder's earliest live holder when `is_report_due`. A claim the disk does not hold is
-    // kept in the disk's form only when a later call on the path explains the difference: a later
-    // one in `outcomes`, or one still held when `is_call_still_held`.
-    async fn record_settled(
+    // Only an admitted disk read also satisfies a waiting watch report. A rebuilt
+    // claim represents earlier bytes and never substitutes for the current file.
+    async fn record_claim(
         &self,
         key: &WorkspacePath,
-        outcomes: Vec<(SessionId, FileToolWriteOutcome)>,
-        is_call_still_held: bool,
-        is_report_due: bool,
-    ) -> Result<(), ChatFileVersionError> {
-        let call_count = outcomes.len();
-        for (index, (session_id, outcome)) in outcomes.into_iter().enumerate() {
-            let FileToolWriteOutcome::Claimed(claim) = outcome else {
-                continue;
-            };
-            let Some(claim) = self.resolve_claim(key, session_id, claim).await? else {
-                continue;
-            };
-            let is_explained = index + 1 < call_count || is_call_still_held;
-            if let Some(write) = self.check_claim(key, claim, is_explained).await? {
-                self.record_version(key, session_id, write).await?;
-            }
+        session_id: SessionId,
+        original: &Path,
+        claim: FileToolWriteClaim,
+        is_explained: bool,
+    ) -> Result<bool, ChatFileVersionError> {
+        if self.workspace_path_of(session_id, original).await?.as_ref() == Some(key)
+            && let Some(claim) = self.resolve_claim(key, session_id, claim).await?
+            && let Some(write) = self.check_claim(key, claim, is_explained).await?
+        {
+            let recorded_disk = matches!(write, PathWrite::Spooled(_));
+            self.record_version(key, session_id, write).await?;
+            return Ok(recorded_disk);
         }
-        if is_report_due {
-            let holder = self.earliest_live_holder(&key.0).await?;
-            self.record_version(
-                key,
-                holder,
-                PathWrite::OnDisk(ManagedWorkspaceWriteKind::File),
-            )
-            .await?;
-        }
-        Ok(())
+        Ok(false)
     }
 
     // What `claim` by `session_id`'s tool on `key` is checked against the disk with: its text, or
@@ -402,12 +361,13 @@ impl ChatFileVersions {
         session_id: SessionId,
         claim: FileToolWriteClaim,
     ) -> Result<Option<ResolvedClaim>, ArtifactError> {
-        let (base_path, unified_diff) = match claim {
+        let (base_path, unified_diff, reconstruction_bytes) = match claim {
             FileToolWriteClaim::Text(text) => return Ok(Some(ResolvedClaim::Text(text))),
             FileToolWriteClaim::Patch {
                 base_path,
                 unified_diff,
-            } => (base_path, unified_diff),
+                reconstruction_bytes,
+            } => (base_path, unified_diff, reconstruction_bytes),
         };
         let base_key = match base_path {
             Some(base_path) => match self.workspace_path_of(session_id, &base_path).await? {
@@ -417,72 +377,81 @@ impl ChatFileVersions {
             None => key.clone(),
         };
         Ok(self
-            .read_newest_content_hash(&base_key)
+            .read_newest_version(&base_key)
             .await?
-            .map(|base_hash| ResolvedClaim::Patch {
+            .filter(|(_, kind)| *kind == ManagedWorkspaceWriteKind::File)
+            .map(|(base_hash, _)| ResolvedClaim::Patch {
                 base_file: self.pipeline.payloads.object_path_of(&base_hash),
                 unified_diff,
+                reconstruction_bytes,
             }))
     }
 
-    // Counts a due report done, and stores the caught-up instant it held back when it was the last.
-    async fn finish_due_report(&self) {
-        let caught_up = {
-            let mut held_writes = self.lock_held_writes();
-            held_writes.due_reports -= 1;
-            if held_writes.due_reports == 0 {
-                std::mem::take(&mut held_writes.deferred_caught_up)
-            } else {
-                return;
-            }
-        };
-        for (distribution, instant) in caught_up {
-            self.watermark.store(distribution, instant).await;
-        }
-    }
-
-    // Checks distribution writes against the streamed copy, then keeps that copy only on a match.
+    // Check exactly the bytes sent to storage. A local mismatch can stop before
+    // copying the rest. A guest stream is compared on its single private copy.
     async fn check_claim(
         &self,
         key: &WorkspacePath,
         claim: ResolvedClaim,
         is_explained: bool,
     ) -> Result<Option<PathWrite>, ArtifactError> {
-        let mut spooled = None;
-        let path = if let Some(distribution) = &key.0.distribution {
-            let Some(file) = self.spool_report(key, distribution).await? else {
+        let Some(text) = tokio::task::spawn_blocking(move || claim.text()).await?? else {
+            return Ok(None);
+        };
+        let guest = if let Some(distribution) = distribution_place(key.0.place.as_ref()) {
+            let Some(file) = self.spool_guest(key, distribution).await? else {
                 return Ok(None);
             };
-            let path = file.payload.spool_path.clone();
-            spooled = Some(file);
-            path
+            Some(file)
         } else {
-            key.0.root.join(key.1.as_str())
+            None
         };
-        let checked = tokio::task::spawn_blocking(move || claim.version_of(&path, is_explained))
-            .await
-            .map_err(ArtifactError::from)
-            .and_then(|result| result.map_err(ArtifactError::from));
-        if matches!(checked, Ok(ClaimedVersion::Disk)) {
-            return Ok(Some(match spooled {
-                Some(file) => PathWrite::Spooled(Box::new(file)),
-                None => PathWrite::OnDisk(ManagedWorkspaceWriteKind::File),
-            }));
-        }
-        if let Some(file) = spooled {
-            if let Err(error) = checked {
-                return Err(remove_spool(file.payload.spool_path, error).await);
+        let spool_path = guest.as_ref().map_or_else(
+            || new_spool_path(self.pipeline.admission.spool_folder()),
+            |file| file.payload.spool_path.clone(),
+        );
+        let checked_path = spool_path.clone();
+        let root = key.0.root.clone();
+        let relative = PathBuf::from(key.1.as_str());
+        let checked = tokio::task::spawn_blocking(move || {
+            if let Some(copy) = guest {
+                let file = open_stored(&checked_path)?;
+                let version = claimed_version(text, file, is_explained, compare_only)?;
+                return Ok::<_, io::Error>((version, Some(copy)));
             }
-            remove_unneeded_spool(file.payload.spool_path).await?;
+            let Some(file) = ManagedFile::open(&root, &relative)? else {
+                return Ok((ClaimedVersion::Nothing, None));
+            };
+            let mut copy = None;
+            let version = claimed_version(text, file, is_explained, |input| {
+                let copied = copy_into_spool(input, &checked_path)?;
+                copy = Some(copied.at(checked_path));
+                Ok(())
+            })?;
+            Ok((version, copy))
+        })
+        .await
+        .map_err(ArtifactError::from)
+        .and_then(|result| result.map_err(ArtifactError::from));
+        let (version, copy) = match checked {
+            Ok(result) => result,
+            Err(error) => return Err(remove_spool(spool_path, error).await),
+        };
+        let write = match version {
+            ClaimedVersion::Disk => {
+                let copy = copy.expect("a matching file was copied");
+                return Ok(Some(PathWrite::Spooled(Box::new(copy))));
+            }
+            ClaimedVersion::Rebuilt(reader) => Some(PathWrite::ToolResult(reader)),
+            ClaimedVersion::Nothing => None,
+        };
+        if copy.is_some() {
+            remove_unneeded_spool(spool_path).await?;
         }
-        match checked? {
-            ClaimedVersion::Rebuilt(bytes) => Ok(Some(PathWrite::ToolResult(bytes.into()))),
-            ClaimedVersion::Nothing => Ok(None),
-            ClaimedVersion::Disk => unreachable!("a matching copy was retained"),
-        }
+        Ok(write)
     }
 
-    async fn spool_report(
+    async fn spool_guest(
         &self,
         key: &WorkspacePath,
         distribution: &WslPlace,
@@ -500,6 +469,23 @@ impl ChatFileVersions {
         }
     }
 
+    async fn spool_report(
+        &self,
+        key: &WorkspacePath,
+    ) -> Result<Option<SpooledFile>, ArtifactError> {
+        if let Some(distribution) = distribution_place(key.0.place.as_ref()) {
+            return self.spool_guest(key, distribution).await;
+        }
+        let root = key.0.root.clone();
+        let relative = PathBuf::from(key.1.as_str());
+        let opened =
+            tokio::task::spawn_blocking(move || ManagedFile::open(&root, &relative)).await??;
+        match opened {
+            Some(file) => self.spool(file).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     // Writes `write` as `key`'s next version on `session_id`, unless its bytes equal the newest
     // one's, it is a folder already kept, or its file is gone.
     async fn record_version(
@@ -508,8 +494,8 @@ impl ChatFileVersions {
         session_id: SessionId,
         write: PathWrite,
     ) -> Result<(), ArtifactError> {
-        let newest_content_hash = match self.read_newest_content_hash(key).await {
-            Ok(hash) => hash,
+        let newest = match self.read_newest_version(key).await {
+            Ok(version) => version,
             Err(error) => {
                 return Err(match write {
                     PathWrite::Spooled(file) => remove_spool(file.payload.spool_path, error).await,
@@ -519,7 +505,16 @@ impl ChatFileVersions {
         };
         let (spooled, media_type) = match write {
             PathWrite::OnDisk(ManagedWorkspaceWriteKind::Folder) => {
-                if newest_content_hash.is_some() {
+                if matches!(newest, Some((_, ManagedWorkspaceWriteKind::Folder)))
+                    || !is_reported_folder(
+                        &self.spawner,
+                        distribution_place(key.0.place.as_ref()),
+                        key.0.name,
+                        &key.0.root,
+                        key.1.as_str(),
+                    )
+                    .await?
+                {
                     return Ok(());
                 }
                 let spooled = self.spool(&[][..]).await?;
@@ -527,29 +522,17 @@ impl ChatFileVersions {
             }
             PathWrite::Spooled(file) => (*file, None),
             PathWrite::OnDisk(ManagedWorkspaceWriteKind::File) => {
-                if let Some(distribution) = &key.0.distribution {
-                    let Some(spooled) = self.spool_report(key, distribution).await? else {
-                        return Ok(());
-                    };
-                    (spooled, None)
-                } else {
-                    let file_path = key.0.root.join(key.1.as_str());
-                    let opened =
-                        tokio::task::spawn_blocking(move || match File::open(&file_path) {
-                            Ok(file) => Ok(Some(file)),
-                            Err(error) if is_missing_entry(&error) => Ok(None),
-                            Err(error) => Err(error),
-                        })
-                        .await??;
-                    let Some(file) = opened else {
-                        return Ok(());
-                    };
-                    (self.spool(file).await?, None)
-                }
+                let Some(spooled) = self.spool_report(key).await? else {
+                    return Ok(());
+                };
+                (spooled, None)
             }
-            PathWrite::ToolResult(bytes) => (self.spool(bytes.reader()).await?, None),
+            PathWrite::ToolResult(reader) => (self.spool(reader).await?, None),
         };
-        if newest_content_hash.as_ref() == Some(&spooled.content_hash) {
+        if media_type.is_none()
+            && matches!(newest, Some((hash, ManagedWorkspaceWriteKind::File))
+                if hash == spooled.content_hash)
+        {
             return remove_unneeded_spool(spooled.payload.spool_path).await;
         }
         let spool_path = spooled.payload.spool_path.clone();
@@ -578,27 +561,41 @@ impl ChatFileVersions {
             .validate_and_store(&self.appender, spooled.payload, manifest)
             .await;
         match stored {
-            Ok(_admitted) => Ok(()),
+            Ok(_admitted) => {
+                // The disk change can reach readers before the new version commits.
+                if let Some(watch) = self.signals.folders.upgrade() {
+                    watch.managed_change(key.0.name, key.0.place.as_ref());
+                }
+                Ok(())
+            }
             Err(failure) => Err(remove_spool(spool_path, failure).await),
         }
     }
 
-    // The digest of `key`'s newest version, or none before its first.
-    async fn read_newest_content_hash(
+    // The digest and entry kind of `key`'s newest version, or none before its first.
+    async fn read_newest_version(
         &self,
         key: &WorkspacePath,
-    ) -> Result<Option<ContentHash>, ArtifactError> {
+    ) -> Result<Option<(ContentHash, ManagedWorkspaceWriteKind)>, ArtifactError> {
         let (folder, path) = key.clone();
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
-                    .prepare_cached(NEWEST_CONTENT_HASH_SQL)?
+                    .prepare_cached(NEWEST_VERSION_SQL)?
                     .query_row(
                         named_params! {
                             "@repoMountId": folder.repo_mount_id.text().as_str(),
                             "@workspacePath": path.as_str(),
                         },
-                        |row| text_column(row, 0, ContentHash::from_stored),
+                        |row| {
+                            let hash = text_column(row, 0, ContentHash::from_stored)?;
+                            let kind = if row.get::<_, String>(1)? == FOLDER_MEDIA_TYPE {
+                                ManagedWorkspaceWriteKind::Folder
+                            } else {
+                                ManagedWorkspaceWriteKind::File
+                            };
+                            Ok((hash, kind))
+                        },
                     )
                     .optional()?)
             })
@@ -616,16 +613,7 @@ impl ChatFileVersions {
         let copied =
             tokio::task::spawn_blocking(move || copy_into_spool(source, &written_path)).await;
         match copied {
-            Ok(Ok(spooled)) => Ok(SpooledFile {
-                payload: SpooledPayload {
-                    spool_path,
-                    format: detect_media_type(&spooled.leading_bytes),
-                    is_utf8: spooled.is_utf8,
-                    declared_media_type: None,
-                },
-                content_hash: spooled.content_hash,
-                size_bytes: spooled.size_bytes,
-            }),
+            Ok(Ok(spooled)) => Ok(spooled.at(spool_path)),
             Ok(Err(failure)) => Err(remove_spool(spool_path, failure.into()).await),
             Err(interrupted) => Err(remove_spool(spool_path, interrupted.into()).await),
         }
@@ -666,9 +654,10 @@ impl FileToolWritePort for ChatFileVersions {
     fn settle_file_tool_write(
         &self,
         settled: FileToolWriteSettled,
+        hold: Option<ClaimHold>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            self.settle_call(settled)
+            self.settle_call(settled, hold)
                 .await
                 .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)
         }
@@ -677,31 +666,90 @@ impl FileToolWritePort for ChatFileVersions {
 }
 
 impl ResolvedClaim {
-    /// The version this claim keeps of the file at `file_path`, as [`claimed_version`] finds it
-    /// with `is_explained`; nothing from a patch that does not apply to its base, or a base that is
-    /// not UTF-8. Fails as a read fails.
-    fn version_of(self, file_path: &Path, is_explained: bool) -> io::Result<ClaimedVersion> {
+    // Reconstruct before reading any working bytes. Patches outside the driver's
+    // budget or without a matching UTF-8 base have no claim to check.
+    fn text(self) -> io::Result<Option<String>> {
         let text = match self {
             Self::Text(text) => text,
             Self::Patch {
                 base_file,
                 unified_diff,
+                reconstruction_bytes,
             } => {
-                let Ok(base) = String::from_utf8(std::fs::read(base_file)?) else {
-                    return Ok(ClaimedVersion::Nothing);
+                let mut source = open_stored(&base_file)?;
+                // Only a claim needs reconstruction. Outside the driver's budget the watch
+                // still streams the complete file, just as for an unreadable tool result.
+                let Ok(size) = usize::try_from(source.size()) else {
+                    return Ok(None);
                 };
+                // Budget the input, parsed names, growing output and encoding conversion.
+                // A patched byte comes from either the base or the patch. Leave space for
+                // UTF-16 with CRLF even when every input byte is a newline.
+                let strings = size.saturating_add(unified_diff.len()).saturating_mul(6);
+                if strings > reconstruction_bytes {
+                    return Ok(None);
+                }
+                let mut bytes = Vec::with_capacity(size);
+                source.read_to_end(&mut bytes)?;
+                let Ok(base) = String::from_utf8(bytes) else {
+                    return Ok(None);
+                };
+                // The base image can grow by every line in the patch. Count old and new
+                // image storage while growing, splice scratch and the patch's own vectors
+                // (a small vector may start with four entries even for one line).
+                let patch_lines = unified_diff.lines().count();
+                let hunks = unified_diff
+                    .lines()
+                    .filter(|line| line.starts_with("@@ "))
+                    .count();
+                let image = base.lines().count().saturating_add(patch_lines);
+                let lines = image
+                    .saturating_mul(3)
+                    .saturating_add(patch_lines.saturating_mul(8));
+                let storage = lines
+                    .saturating_mul(size_of::<diffy::Line<'_, str>>())
+                    .saturating_add(hunks.saturating_mul(4 * size_of::<diffy::Hunk<'_, str>>()));
+                if storage > reconstruction_bytes - strings {
+                    return Ok(None);
+                }
                 // A diff that does not parse or apply claims nothing to check the disk against.
                 let Some(patched) = diffy::Patch::from_str(&unified_diff)
                     .ok()
                     .and_then(|patch| diffy::apply(&base, &patch).ok())
                 else {
-                    return Ok(ClaimedVersion::Nothing);
+                    return Ok(None);
                 };
-                patched.replace("\r\n", "\n")
+                if patched.contains("\r\n") {
+                    patched.replace("\r\n", "\n")
+                } else {
+                    patched
+                }
             }
         };
-        claimed_version(&text, file_path, is_explained)
+        Ok(Some(text))
     }
+}
+
+impl SpoolCopy {
+    fn at(self, spool_path: PathBuf) -> SpooledFile {
+        SpooledFile {
+            payload: SpooledPayload {
+                spool_path,
+                format: detect_media_type(&self.leading_bytes),
+                is_utf8: self.is_utf8,
+                declared_media_type: None,
+            },
+            content_hash: self.content_hash,
+            size_bytes: self.size_bytes,
+        }
+    }
+}
+
+// The store or spool supplied this name. Losing its bytes is a storage error.
+fn open_stored(path: &Path) -> io::Result<ManagedFile> {
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    ManagedFile::open(folder, Path::new(name))?.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 // Copies `source` into a new private file at `spool_path`, hashing it, keeping its leading bytes
@@ -731,7 +779,7 @@ fn copy_into_spool(mut source: impl Read, spool_path: &Path) -> io::Result<Spool
     })
 }
 
-// Deletes a spool whose bytes equal the newest version's.
+// Discard a mismatching tool copy or a duplicate of the newest version.
 async fn remove_unneeded_spool(spool_path: PathBuf) -> Result<(), ArtifactError> {
     Ok(tokio::task::spawn_blocking(move || std::fs::remove_file(spool_path)).await??)
 }

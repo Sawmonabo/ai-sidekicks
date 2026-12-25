@@ -245,7 +245,7 @@ pub(crate) struct CodexFrameDelivery {
     /// The diagnostics already logged, so a frame that keeps arriving is logged once.
     diagnostics: Mutex<OnceReportedDiagnostics>,
     /// The queue each file change's settles go to the chat versions' intake through, started at
-    /// the first settle, on the runtime the frames are delivered on.
+    /// the first open, on the runtime the frames are delivered on.
     file_change_settles: OnceLock<FileToolSettleQueue>,
 }
 

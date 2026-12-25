@@ -6,15 +6,12 @@
 //! follows the attachments start, and the idle sleep, begin once the start's recovery pass has
 //! settled the runs.
 
-use crate::daemon::configuration::ConfigurationStore;
-use crate::daemon::process::repo_services::RepoServices;
-use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
 use sidekicks_artifact::attachment_resolver::ArtifactAttachmentResolver;
-use sidekicks_artifact::chat_file_versions::ChatFileVersions;
+use sidekicks_artifact::chat_file_versions::{ChatFileVersionSignals, ChatFileVersions};
 use sidekicks_artifact::plans::service::PlansService;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
 use sidekicks_artifact::publish::ArtifactPublishService;
@@ -51,6 +48,7 @@ use sidekicks_session::auto_title::{SessionAutoTitle, SessionAutoTitling};
 use sidekicks_session::changes::SessionChanges;
 use sidekicks_session::checkpoints::command_windows::{CommandWindows, CommandWindowsDeps};
 use sidekicks_session::checkpoints::edits::EditCheckpoints;
+use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 use sidekicks_session::checkpoints::sweep::{CheckpointSweep, CheckpointSweepDeps};
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::draft_store::SessionDraftStore;
@@ -104,9 +102,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::daemon::configuration::ConfigurationStore;
 use crate::daemon::process::approvals::{
     ApprovalAttachments, ApprovalStart, Approvals, build_approvals, start_approval_attachments,
 };
+use crate::daemon::process::repo_services::RepoServices;
 use crate::daemon::process::stop::TaskStopFailure;
 use crate::highlight::colorer::{CodeHighlighter, CodeHighlighterOptions};
 use crate::ipc::handlers::run::safety_holds::RunSafetyHolds;
@@ -442,6 +442,7 @@ pub(crate) fn build_session_services(
     }));
     // Taken before the watch moves on; the file search opens it with how each folder is followed.
     let folder_changes = working_folders.folder_change_feed();
+    let chat_changes = Arc::downgrade(&working_folders);
     let approval_start = ApprovalStart {
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
@@ -659,7 +660,10 @@ pub(crate) fn build_session_services(
         pipeline,
         spawner,
         clock,
-        managed_writes_watermark,
+        ChatFileVersionSignals {
+            watermark: managed_writes_watermark,
+            folders: chat_changes,
+        },
     ));
     let chat_version_recording = {
         let chat_versions = Arc::clone(&chat_versions);
@@ -792,7 +796,10 @@ impl SessionAttachments {
             auto_titling,
         } = self;
         if let Err(error) = services.changes.voice.close(None).await {
-            tracing::error!(%error, "could not settle voice during shutdown");
+            tracing::error!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "could not settle voice during shutdown"
+            );
         }
         services.idle_sleep.stop().await;
         let recording = services.chat_version_recording.take();
@@ -837,9 +844,6 @@ fn console_helper(daemon_program: PathBuf) -> Result<CommandLine, SessionService
     Ok(sidekicks_shell::console::command(program))
 }
 
-#[cfg(test)]
-mod tests;
-
 impl SessionServices {
     /// Close command windows left by an interrupted run before recovery can open new ones.
     pub(super) async fn settle_command_windows(&self) {
@@ -875,3 +879,6 @@ impl SessionServices {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,12 +5,16 @@
 // artifact must not keep the first artifact's bytes or its held control.
 
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
-import { useMemo } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { useEffect, useMemo } from "react";
 
 import { useStoreBoundReader } from "#renderer/hooks/subject-scoped/useStoreBoundReader.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { watchWorkingFolder } from "#renderer/services/daemon/session/workspace.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import type {
   ArtifactListReading,
@@ -71,6 +75,31 @@ export function useArtifactList(
     (store) => new ArtifactListReader({ ...operations, sessionStore: store, ownerWindow, clock }),
   );
   const reader = binding?.reader;
+  useEffect(() => {
+    if (!sessionStore || !reader) return;
+    // A second chat can write a version of this folder's file. Only the writing chat
+    // receives the artifact event. The mount's one watch reaches all current holders.
+    const watchChat = (): (() => void) | undefined =>
+      selectSessionShape(sessionStore.snapshot()) === "chat"
+        ? watchWorkingFolder(
+            bridge,
+            sessionStore,
+            heldIdAsWireId<SessionId>(sessionStore.sessionId),
+            clock,
+            () => reader.requestRead("terminal-event"),
+          )
+        : undefined;
+    let release = watchChat();
+    const detach = sessionStore.readable.subscribe((state, previous) => {
+      if (selectSessionShape(state) === selectSessionShape(previous)) return;
+      release?.();
+      release = watchChat();
+    });
+    return () => {
+      detach();
+      release?.();
+    };
+  }, [bridge, clock, reader, sessionStore]);
   const actions = useMemo(
     () =>
       reader === undefined

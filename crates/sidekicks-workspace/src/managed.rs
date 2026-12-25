@@ -1,8 +1,10 @@
 //! Chat folders, their write watches and the operations that run where the folder lives.
 
 use std::collections::HashMap;
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::error::Error;
+use std::fs::File;
+use std::io::{self, Read, Seek as _};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -10,11 +12,9 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    Spawner,
+    FileFacts, RegularFileOpen, Spawner, file_facts_of, open_regular_file,
     wsl::{self, WslStream},
 };
-use sidekicks_std::file::real_location::resolve_real_path;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::events::session::pending::PendingSessions;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::mpsc;
@@ -28,6 +28,7 @@ use self::watermark::{path_for, read_managed_writes_watermark};
 use self::write_watcher::{
     ManagedWorkspaceReport, ManagedWorkspaceWrite, ManagedWorkspaceWriteWatcher,
 };
+use crate::git::is_checkout_path;
 use crate::git::process::GitRunner;
 use crate::wsl::{Request, Work};
 
@@ -42,6 +43,7 @@ pub(crate) enum Task {
     Create(SessionId),
     Delete(SessionId),
     Read(SessionId, PathBuf),
+    IsFolder(SessionId, PathBuf),
     Watch(SystemTime),
 }
 
@@ -76,32 +78,91 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             stream.reply(&()).await
         }
         Task::Read(id, relative) => {
-            let file = open_entry(&root.join(id.to_string()), &relative)
-                .await
-                .none_if_missing()?;
+            let file = tokio::task::spawn_blocking(move || {
+                ManagedFile::open(&root.join(id.to_string()), &relative)
+            })
+            .await??;
             stream.reply(&file.is_some()).await?;
             if let Some(mut file) = file {
-                tokio::io::copy(&mut file, &mut stream).await?;
+                let mut output = SyncIoBridge::new(stream);
+                tokio::task::spawn_blocking(move || io::copy(&mut file, &mut output)).await??;
             }
             Ok(())
+        }
+        Task::IsFolder(id, relative) => {
+            let found = checked_folder(root.join(id.to_string()), relative).await?;
+            stream.reply(&found).await
         }
         Task::Watch(since) => report_changes(root, since, stream).await,
     }
 }
 
-async fn open_entry(root: &Path, relative: &Path) -> io::Result<tokio::fs::File> {
-    if !relative
-        .components()
-        .all(|part| matches!(part, Component::Normal(_)))
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
+/// A chat write or its private spool. The copy ends at the size observed at open and
+/// refuses a file that changed during the read.
+pub struct ManagedFile {
+    source: io::Take<File>,
+    facts: FileFacts,
+}
+
+impl ManagedFile {
+    /// Opens a file under `folder`, including the folder itself in the no-follow walk.
+    /// Missing, linked or special entries have no version. Other read errors propagate.
+    pub fn open(folder: &Path, relative: &Path) -> io::Result<Option<Self>> {
+        let Some((parent, path)) = reported_entry(folder, relative)? else {
+            return Ok(None);
+        };
+        let RegularFileOpen::Opened(file) = open_regular_file(parent, &path)? else {
+            return Ok(None);
+        };
+        let Some(facts) = Self::checked_facts(&file)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            source: file.take(facts.size),
+            facts,
+        }))
     }
-    let root = resolve_real_path(root).await?;
-    let path = resolve_real_path(&root.join(relative)).await?;
-    if !path.starts_with(&root) || !tokio::fs::metadata(&path).await?.is_file() {
-        return Err(io::ErrorKind::NotFound.into());
+
+    /// The byte length used to check a tool's claim before reading any data.
+    pub fn size(&self) -> u64 {
+        self.facts.size
     }
-    tokio::fs::File::open(path).await
+
+    /// Restarts a checked read on the same handle, failing if it changed or cannot seek.
+    pub fn rewind(&mut self) -> io::Result<()> {
+        self.verify()?;
+        self.source.get_mut().rewind()?;
+        self.source.set_limit(self.facts.size);
+        Ok(())
+    }
+
+    /// Return facts for a file with no other name, propagating a failed handle read.
+    pub(crate) fn checked_facts(file: &File) -> io::Result<Option<FileFacts>> {
+        let facts = file_facts_of(file)?;
+        Ok((facts.link_count == 1).then_some(facts))
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        if file_facts_of(self.source.get_ref())? != self.facts {
+            return Err(io::Error::other(
+                "the chat file changed while it was being read",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Read for ManagedFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let read = self.source.read(bytes)?;
+        if read == 0 && !bytes.is_empty() {
+            if self.source.limit() != 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.verify()?;
+        }
+        Ok(read)
+    }
 }
 
 /// Opens one watched chat file for a blocking spool copy. No distribution starts on a late report.
@@ -119,6 +180,49 @@ pub async fn open_reported_file(
         .read_reply::<bool>()
         .await?
         .then(|| SyncIoBridge::new(stream)))
+}
+
+/// Checks a folder notice on the owning disk, refusing links and missing entries.
+/// A disconnected guest or an unreadable path fails without starting a distribution.
+pub async fn is_reported_folder(
+    spawner: &Spawner,
+    distribution: Option<&WslPlace>,
+    session_id: SessionId,
+    folder: &Path,
+    relative: &str,
+) -> io::Result<bool> {
+    let relative = PathBuf::from(relative);
+    let Some(distribution) = distribution else {
+        return checked_folder(folder.to_owned(), relative).await;
+    };
+    let request = Task::IsFolder(session_id, relative).request();
+    let mut stream = wsl::observe(spawner, distribution, &request)
+        .await?
+        .ok_or(io::ErrorKind::NotConnected)?;
+    stream.read_reply().await
+}
+
+async fn checked_folder(folder: PathBuf, relative: PathBuf) -> io::Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        let Some((parent, path)) = reported_entry(&folder, &relative)? else {
+            return Ok(false);
+        };
+        sidekicks_platforms::is_folder_beneath(parent, &path)
+    })
+    .await?
+}
+
+// Include the chat's own directory in the no-follow walk on its native filesystem.
+fn reported_entry<'a>(
+    folder: &'a Path,
+    relative: &Path,
+) -> io::Result<Option<(&'a Path, PathBuf)>> {
+    if !is_checkout_path(relative) {
+        return Ok(None);
+    }
+    let parent = folder.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = folder.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(Some((parent, Path::new(name).join(relative))))
 }
 
 // Both tasks use the same bounded channels as the daemon. A dropped reader ends both watches.
@@ -142,16 +246,19 @@ async fn report_changes(folder: PathBuf, since: SystemTime, stream: WslStream) -
     let mut closed = [0];
     loop {
         let notice = tokio::select! {
-            read=input.read(&mut closed)=>return read.map(|_|()),
-            ()=&mut counting=>return Ok(()),
-            result=counted.recv()=>match result{
-                Some((id,count))=>Notice::Count(id,count),
-                None=>return Ok(()),
+            read = input.read(&mut closed) => return read.map(|_| ()),
+            () = &mut counting => return Ok(()),
+            result = counted.recv() => match result {
+                Some((id, count)) => Notice::Count(id, count),
+                None => return Ok(()),
             },
-            report=reports.recv()=>match report {
-                Some(ManagedWorkspaceReport::Write(write))=>Notice::Write(write),
-                Some(ManagedWorkspaceReport::CaughtUp(_,instant))=>Notice::CaughtUp(instant),
-                None=>return Err(io::Error::other("the chat folder watch stopped")),
+            report = reports.recv() => match report {
+                Some(ManagedWorkspaceReport::Write(write)) => Notice::Write(write),
+                Some(ManagedWorkspaceReport::CaughtUp(_, instant)) => Notice::CaughtUp(instant),
+                Some(ManagedWorkspaceReport::Replaying(_)) => {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                None => return Err(io::Error::other("the chat folder watch stopped")),
             },
         };
         output.reply(&notice).await?;
@@ -172,18 +279,22 @@ async fn watch_distributions(
             let places = running.borrow_and_update();
             watches.retain(|place, _| places.contains(place));
             for place in places.iter() {
-                watches.entry(place.clone()).or_insert_with(||{
-                    let spawner=spawner.clone();
-                    let counts=counts.clone();
-                    let reports=reports.clone();
-                    let watermark=path_for(&watermark,Some(place));
-                    let place=place.clone();
-                    AbortOnDropHandle::new(tokio::spawn(async move{
+                watches.entry(place.clone()).or_insert_with(|| {
+                    let spawner = spawner.clone();
+                    let counts = counts.clone();
+                    let reports = reports.clone();
+                    let watermark = path_for(&watermark, Some(place));
+                    let place = place.clone();
+                    AbortOnDropHandle::new(tokio::spawn(async move {
                         loop {
-                            let since=read_managed_writes_watermark(&watermark).await;
-                            match receive_changes(&spawner,&place,&reports,&counts,since).await {
-                                Ok(())=>return,
-                                Err(error)=>tracing::warn!(%error,"the chat folder watch disconnected; resuming from its last complete walk"),
+                            let since = read_managed_writes_watermark(&watermark).await;
+                            let read = receive_changes(&spawner, &place, &reports, &counts, since);
+                            match read.await {
+                                Ok(()) => return,
+                                Err(error) => tracing::warn!(
+                                    error = &error as &(dyn Error + 'static),
+                                    "chat watch disconnected, resuming from the last complete walk"
+                                ),
                             }
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
@@ -204,11 +315,18 @@ async fn receive_changes(
     counts: &DocumentCounts,
     since: SystemTime,
 ) -> io::Result<()> {
-    let Some(mut stream) =
-        wsl::observe(spawner, distribution, &Task::Watch(since).request()).await?
-    else {
+    // A fast restart can replace the connection before the running set sees it leave.
+    // Retry the observation until the owner drops this task or the report receiver closes.
+    let mut stream = wsl::observe(spawner, distribution, &Task::Watch(since).request())
+        .await?
+        .ok_or(io::ErrorKind::NotConnected)?;
+    if reports
+        .send(ManagedWorkspaceReport::Replaying(distribution.clone()))
+        .await
+        .is_err()
+    {
         return Ok(());
-    };
+    }
     let place = Place::Wsl(distribution.clone());
     loop {
         let report = match stream.read_reply::<Notice>().await? {

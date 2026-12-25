@@ -2,7 +2,9 @@ use std::io::{self, Read};
 
 use rstest::rstest;
 
-use super::{CLAIM_READ_CHUNK_BYTES, ClaimCheck, check_claim, read_text_form, rebuild_claim};
+use super::{
+    CLAIM_READ_CHUNK_BYTES, ClaimCheck, check_claim, compare_only, read_text_form, rebuild_claim,
+};
 
 /// Reads `bytes`, counting how many it handed out.
 struct CountingReader<'bytes> {
@@ -32,14 +34,18 @@ fn a_claim_verifies_equal_and_rebuilds_the_disk_bytes(
 ) {
     let size = u64::try_from(disk.len()).expect("a test file's length fits a u64");
 
-    let check = check_claim(claim, disk.as_slice(), size).expect("a slice reads");
+    let check = check_claim(claim, disk.as_slice(), size, compare_only).expect("a slice reads");
 
     assert_eq!(check, ClaimCheck::Equal);
     if is_rebuilt_exactly {
         let form = read_text_form(disk.as_slice())
             .expect("a slice reads")
             .expect("the file is in a known encoding");
-        assert_eq!(rebuild_claim(claim, form), disk);
+        let mut rebuilt = Vec::new();
+        rebuild_claim(claim.to_owned(), form)
+            .read_to_end(&mut rebuilt)
+            .expect("the claim reads");
+        assert_eq!(rebuilt, disk);
     }
 }
 
@@ -64,8 +70,10 @@ fn a_differing_claim_is_refused_reading_no_further_than_its_first_differing_chun
         handed_out: 0,
     };
 
-    let same_size_check = check_claim(&claim, &mut same_size, size).expect("a slice reads");
-    let other_size_check = check_claim(&claim[1..], &mut other_size, size).expect("a slice reads");
+    let same_size_check =
+        check_claim(&claim, &mut same_size, size, compare_only).expect("a slice reads");
+    let other_size_check =
+        check_claim(&claim[1..], &mut other_size, size, compare_only).expect("a slice reads");
 
     assert_eq!(same_size_check, ClaimCheck::Differs);
     assert_eq!(same_size.handed_out, CLAIM_READ_CHUNK_BYTES * 2);

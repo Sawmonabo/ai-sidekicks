@@ -76,6 +76,24 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
     Ok(RegularFileOpen::Opened(file))
 }
 
+/// Reports whether a real directory stands beneath the root, following no links.
+/// Missing entries return false and invalid names or inaccessible entries fail.
+pub fn is_folder_beneath(root: &Path, relative: &Path) -> io::Result<bool> {
+    let entry = hold_parents(root, relative, false)
+        .and_then(|_parents| fs::symlink_metadata(root.join(relative)));
+    match entry {
+        Ok(metadata) => {
+            Ok(metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        }
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData => {
+                Ok(false)
+            }
+            _ => Err(error),
+        },
+    }
+}
+
 /// Keeps every folder from `root` through the parent of `relative` in place. Refuses junctions
 /// and links, and makes missing parents only when `create` is set.
 pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Result<Vec<File>> {

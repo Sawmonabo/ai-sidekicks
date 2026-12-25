@@ -46,6 +46,8 @@ pub enum FileToolWriteClaim {
         base_path: Option<PathBuf>,
         /// The change as a unified diff.
         unified_diff: String,
+        /// The driver's memory budget for reconstructing text from this claim and its base.
+        reconstruction_bytes: usize,
     },
 }
 
@@ -73,10 +75,11 @@ pub trait FileToolWritePort: Send + Sync {
         opened: FileToolWriteOpened,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 
-    /// Records what `settled` left as its path's next version, in the order the calls opened. An
-    /// error when it could not be recorded.
+    /// Records the path's next version in opening order, keeping `hold` while the text waits.
+    /// Fails if the intake cannot record the write.
     fn settle_file_tool_write(
         &self,
         settled: FileToolWriteSettled,
+        hold: Option<settle_queue::ClaimHold>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 }

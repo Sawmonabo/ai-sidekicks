@@ -72,6 +72,22 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
     Ok(RegularFileOpen::Opened(file))
 }
 
+/// Reports whether a real directory stands beneath the root, following no links.
+/// Missing entries return false and invalid names or inaccessible entries fail.
+pub fn is_folder_beneath(root: &Path, relative: &Path) -> io::Result<bool> {
+    let opened = open_parent(root, relative, false).and_then(|(parent, name)| {
+        let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+        openat(&parent, name, flags, Mode::empty()).map_err(io::Error::from)
+    });
+    match opened {
+        Ok(_) => Ok(true),
+        Err(error) => match error.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
 // Open each component relative to the last descriptor, creating missing parents on a write.
 // The final rename or removal uses this same descriptor even if a directory is exchanged.
 fn open_parent<'path>(

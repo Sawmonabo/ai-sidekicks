@@ -9,15 +9,17 @@
 //! through the provider crate's settle queue, so no frame waits on a version's disk read or writes.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::port::file_tool_write::settle_queue::open_file_tool_writes;
-use sidekicks_provider::port::file_tool_write::{
-    FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWriteSettled,
+use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::turn::ProviderTurnId;
+use sidekicks_provider::port::file_tool_write::settle_queue::{
+    FileToolCall, open_file_tool_writes,
 };
+use sidekicks_provider::port::file_tool_write::{FileToolWriteClaim, FileToolWriteOutcome};
 use sidekicks_provider::record_readers::read_non_empty_string;
 
 use crate::delivery::frames::CodexFrameDelivery;
@@ -35,8 +37,7 @@ pub(crate) const CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET: usize = CODEX_MAX_RECEIVE
 
 // One change of a `fileChange` item, open on the chat versions' intake until the item ends.
 struct CodexOpenFileChange {
-    // The call's id: its item's id and the file it opened on, unique within the item.
-    call_id: String,
+    call: FileToolCall,
     // The file the change writes: a move's destination, else the change's own path.
     path: PathBuf,
 }
@@ -45,7 +46,7 @@ struct CodexOpenFileChange {
 /// settles them.
 pub(crate) struct CodexOpenFileChanges {
     /// The turn the item ran in.
-    turn_id: String,
+    turn_id: ProviderTurnId,
     /// Each change's open call, in the item's order.
     changes: Vec<CodexOpenFileChange>,
     // Dropped at every settlement, including interruption and session shutdown.
@@ -65,6 +66,11 @@ impl CodexFrameDelivery {
         turn_id: Option<&str>,
     ) {
         let file_tool_writes = &self.dependencies.file_tool_writes;
+        let Ok(call) = ToolCallId::new(item_id.to_owned()) else {
+            tracing::warn!("a Codex file change's start has an invalid call id");
+            return;
+        };
+        let item_id = call.as_str();
         if record
             .delivery
             .open_file_changes_by_item_id
@@ -73,16 +79,17 @@ impl CodexFrameDelivery {
             return;
         }
         let session_id = record.session_id;
-        let Some(turn_id) = turn_id else {
+        let Some(turn_id) = turn_id.and_then(|id| ProviderTurnId::new(id.to_owned()).ok()) else {
             tracing::warn!(
                 %session_id,
                 item_id,
-                "a Codex file change's start names no turn, so its writes are left to the \
+                "a Codex file change's start names no valid turn, so its writes are left to the \
                  workspace's watch"
             );
             return;
         };
         let mut changes: Vec<CodexOpenFileChange> = Vec::new();
+        let mut opened = Vec::new();
         let mut paths = Vec::new();
         for change in read_changes(item) {
             let Some(path) = read_opened_path(change) else {
@@ -97,42 +104,42 @@ impl CodexFrameDelivery {
             };
             // A move removes the old path as well as writing its destination.
             if let Some(source) = read_non_empty_string(change, "path")
-                && path != std::path::Path::new(source)
+                && path.as_os_str() != OsStr::new(source)
             {
                 paths.push(PathBuf::from(source));
             }
             paths.push(path.clone());
-            let call_id = format!("{item_id}:{}", path.display());
-            if changes.iter().all(|open| open.call_id != call_id) {
-                changes.push(CodexOpenFileChange { call_id, path });
+            if file_tool_writes.port().is_none() {
+                continue;
+            }
+            let name = path.to_str().expect("the path came from the change's JSON");
+            if let Some((pending, call)) =
+                self.file_change_settles()
+                    .admit(session_id, &[item_id, ":", name], &path)
+            {
+                opened.push(pending);
+                changes.push(CodexOpenFileChange { call, path });
             }
         }
-        if changes.is_empty() {
+        if paths.is_empty() {
             return;
         }
         let relayed = record
             .service
             .exec_relay()
-            .and_then(|relay| relay.track_file_change(session_id, item_id, paths));
-        let opened = changes
-            .iter()
-            .map(|change| FileToolWriteOpened {
-                session_id,
-                call_id: change.call_id.clone(),
-                path: change.path.clone(),
-            })
-            .collect();
+            .map(|relay| relay.track_file_change(session_id, call.clone(), paths));
+        if changes.is_empty() && relayed.is_none() {
+            return;
+        }
         record.delivery.open_file_changes_by_item_id.insert(
-            item_id.to_owned(),
+            call.into_string(),
             CodexOpenFileChanges {
-                turn_id: turn_id.to_owned(),
+                turn_id,
                 changes,
                 _relayed: relayed,
             },
         );
-        if file_tool_writes.port().is_some() {
-            open_file_tool_writes(file_tool_writes, opened).await;
-        }
+        open_file_tool_writes(file_tool_writes, opened).await;
     }
 
     /// Settles each call the `fileChange` item `item_id` opened, by `item`, its `item/completed`:
@@ -153,11 +160,12 @@ impl CodexFrameDelivery {
             .get("status")
             .and_then(Value::as_str)
             .is_some_and(|status| CODEX_FAILED_ITEM_STATUSES.contains(&status));
-        let mut outcome_by_path: HashMap<PathBuf, FileToolWriteOutcome> = HashMap::new();
+        // A Linux guest can have both a/b and a\b on a Windows connection.
+        let mut outcome_by_path: HashMap<OsString, FileToolWriteOutcome> = HashMap::new();
         if !is_unwritten {
             for change in read_changes(item) {
                 if let Some(path) = read_opened_path(change) {
-                    outcome_by_path.insert(path, read_outcome(change));
+                    outcome_by_path.insert(path.into_os_string(), read_outcome(change));
                 }
             }
         }
@@ -166,10 +174,11 @@ impl CodexFrameDelivery {
                 FileToolWriteOutcome::NotWritten
             } else {
                 outcome_by_path
-                    .remove(&change.path)
+                    .remove(change.path.as_os_str())
                     .unwrap_or(FileToolWriteOutcome::Unread)
             };
-            self.hand_file_change_settle(change.settled(session_id, outcome));
+            self.file_change_settles()
+                .hand(session_id, change.call, outcome);
         }
     }
 
@@ -185,35 +194,17 @@ impl CodexFrameDelivery {
         let open = &mut record.delivery.open_file_changes_by_item_id;
         let item_ids: Vec<String> = open
             .iter()
-            .filter(|(_, changes)| turn_id.is_none_or(|turn_id| changes.turn_id == turn_id))
+            .filter(|(_, changes)| turn_id.is_none_or(|id| changes.turn_id.as_str() == id))
             .map(|(item_id, _)| item_id.clone())
             .collect();
         for changes in item_ids.iter().filter_map(|item_id| open.remove(item_id)) {
             for change in changes.changes {
-                self.hand_file_change_settle(
-                    change.settled(session_id, FileToolWriteOutcome::Unread),
+                self.file_change_settles().hand(
+                    session_id,
+                    change.call,
+                    FileToolWriteOutcome::Unread,
                 );
             }
-        }
-    }
-
-    // Hands `settled` to the settle queue, which records it in the order handed and never makes
-    // the frame wait; one the ended queue cannot take is logged there.
-    fn hand_file_change_settle(&self, settled: FileToolWriteSettled) {
-        if self.dependencies.file_tool_writes.port().is_some() {
-            self.file_change_settles().hand(settled);
-        }
-    }
-}
-
-impl CodexOpenFileChange {
-    // This call settled on `session_id` with `outcome`.
-    fn settled(self, session_id: SessionId, outcome: FileToolWriteOutcome) -> FileToolWriteSettled {
-        FileToolWriteSettled {
-            session_id,
-            call_id: self.call_id,
-            path: self.path,
-            outcome,
         }
     }
 }
@@ -251,6 +242,7 @@ fn read_outcome(change: &Map<String, Value>) -> FileToolWriteOutcome {
         FileToolWriteOutcome::Claimed(FileToolWriteClaim::Patch {
             base_path,
             unified_diff: unified_diff.to_owned(),
+            reconstruction_bytes: CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET,
         })
     };
     match (read_change_kind(change), diff) {

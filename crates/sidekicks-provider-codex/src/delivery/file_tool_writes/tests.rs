@@ -7,6 +7,7 @@ use rstest::rstest;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_provider::bounded_poll::poll_until;
+use sidekicks_provider::port::file_tool_write::settle_queue::ClaimHold;
 use sidekicks_provider::port::file_tool_write::{
     FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWritePort,
     FileToolWriteSettled,
@@ -43,6 +44,7 @@ impl FileToolWritePort for KeptFileToolWrites {
     fn settle_file_tool_write(
         &self,
         settled: FileToolWriteSettled,
+        _hold: Option<ClaimHold>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         lock(&self.settled).push(settled);
         Box::pin(async { Ok(()) })
@@ -158,6 +160,7 @@ async fn a_codex_file_change_opens_each_change_and_settles_it_at_its_end(#[case]
                 FileToolWriteOutcome::Claimed(FileToolWriteClaim::Patch {
                     base_path: Some(PathBuf::from(MOVED_FROM)),
                     unified_diff: MOVE_DIFF.to_owned(),
+                    reconstruction_bytes: super::CODEX_FILE_CHANGE_CLAIM_BYTES_BUDGET,
                 }),
             ),
         ]

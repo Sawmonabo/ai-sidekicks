@@ -81,14 +81,9 @@ impl CodexExecRelay {
     pub(crate) fn track_file_change(
         &self,
         session_id: SessionId,
-        item_id: &str,
+        tool_call_id: ToolCallId,
         paths: Vec<PathBuf>,
-    ) -> Option<Arc<RelayedFileChange>> {
-        let tool_call_id = ToolCallId::new(item_id.to_owned())
-            .inspect_err(|_| {
-                tracing::warn!(%session_id, item_id, "a Codex file change has an invalid call id");
-            })
-            .ok()?;
+    ) -> Arc<RelayedFileChange> {
         let change = Arc::new(RelayedFileChange {
             session_id,
             tool_call_id,
@@ -97,7 +92,7 @@ impl CodexExecRelay {
         let mut changes = lock(&self.write_holds.changes);
         changes.retain(|change| change.strong_count() != 0);
         changes.push(Arc::downgrade(&change));
-        Some(change)
+        change
     }
 
     /// Returns the line for ordinary forwarding unless the relay took it for a file hold.
