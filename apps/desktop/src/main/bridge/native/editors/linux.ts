@@ -7,10 +7,12 @@ import { parse } from "ini";
 import * as z from "zod/mini";
 
 import { isMissingPath } from "#main/services/missing-path.js";
-import type { EditorDefinition } from "#shared/editor-catalog.js";
+import type { DistributionFile } from "@ai-sidekicks/contracts/repo/folders";
+import { EDITOR_CATALOG, type EditorDefinition } from "#shared/editor-catalog.js";
 import { editorLaunch, type EditorCommand } from "./commands.js";
 import { firstExisting } from "./installed.js";
 import type { EditorLaunch, InstalledEditorLocations, InstalledEditors } from "./installed.js";
+import type { ProgramRunner } from "./program-runner.js";
 
 interface LinuxEditor {
   readonly kind: EditorCommand;
@@ -36,8 +38,8 @@ function jetbrains(program: string, application: string): LinuxEditor {
 const LINUX_EDITORS: Readonly<Record<string, LinuxEditor>> = {
   vscode: {
     kind: "code",
-    ids: ["code", "code_code", "com.visualstudio.code"],
-    programs: ["code"],
+    ids: ["code", "code-oss", "code_code", "com.visualstudio.code"],
+    programs: ["code", "code-oss"],
     launchers: ["/usr/share/code/bin/code"],
   },
   "vscode-insiders": {
@@ -101,6 +103,7 @@ const desktopEntry = z.object({
 
 interface Application {
   readonly id: string;
+  readonly file: string;
   readonly program: string;
   readonly windowClass: string | undefined;
   readonly isSecondary: boolean;
@@ -131,6 +134,7 @@ async function readApplication(file: string, id: string): Promise<Application | 
     if (program === undefined) return undefined;
     return {
       id,
+      file,
       program,
       windowClass: fields.StartupWMClass,
       isSecondary: fields.Terminal === true || fields.NoDisplay === true,
@@ -196,10 +200,66 @@ function knownLaunchers(editor: LinuxEditor): readonly string[] {
 /** Read the installed applications in XDG precedence order, with vendor launchers as a fallback. */
 export class LinuxInstalledEditors implements InstalledEditors {
   readonly #flatpakIds = new Map<string, string>();
+  readonly #run: ProgramRunner;
+
+  public constructor(run: ProgramRunner) {
+    this.#run = run;
+  }
+
+  /** Choose the registered folder manager or plain text application independent of extension. */
+  public async defaultLaunch(
+    targetPath: string,
+    folder: boolean,
+    line: number | undefined,
+  ): Promise<EditorLaunch> {
+    const mime = folder ? "inode/directory" : "text/plain";
+    const id = (await this.#run("/usr/bin/xdg-mime", ["query", "default", mime])).trim();
+    const application = (await applications()).find((entry) => `${entry.id}.desktop` === id);
+    if (!application) throw new Error("The system has no default application for this item.");
+    // Known editors use the same path and line grammar even when chosen by the system.
+    const match = EDITOR_CATALOG.map((editor) => {
+      const definition = LINUX_EDITORS[editor.id];
+      return { editor, score: definition ? score(definition, application) : 0 };
+    }).sort((a, b) => b.score - a.score)[0];
+    if (match && match.score > 0) {
+      const { editor } = match;
+      const locations = await this.#locations([editor], [application]);
+      const command = locations.get(editor.id);
+      if (!command) throw new Error("The registered editor is not available.");
+      return this.launch(editor, command, targetPath, line, undefined, folder);
+    }
+    // GIO expands the registered entry's field codes. Only the known application entry is
+    // launched. Even when targetPath itself ends in .desktop it is a separate document argument.
+    return { command: "/usr/bin/gio", programArguments: ["launch", application.file, targetPath] };
+  }
 
   /** An application's desktop id wins over another application's matching executable. */
   public async locate(editors: readonly EditorDefinition[]): Promise<InstalledEditorLocations> {
-    const entries = await applications();
+    return this.#locations(editors, await applications());
+  }
+
+  /** Open the known launcher directly, supplying only the app's arguments. */
+  public async launch(
+    editor: EditorDefinition,
+    appPath: string,
+    targetPath: string,
+    line: number | undefined,
+    wsl: DistributionFile | undefined,
+    folder: boolean,
+  ): Promise<EditorLaunch> {
+    const definition = LINUX_EDITORS[editor.id];
+    if (!definition) throw new Error("The editor is unavailable on Linux.");
+    const launch = await editorLaunch(appPath, definition.kind, targetPath, folder, line, wsl);
+    const application = this.#flatpakIds.get(editor.id);
+    return application === undefined
+      ? launch
+      : { ...launch, programArguments: ["run", application, ...launch.programArguments] };
+  }
+
+  async #locations(
+    editors: readonly EditorDefinition[],
+    entries: readonly Application[],
+  ): Promise<InstalledEditorLocations> {
     const locations = new Map<string, string>();
     this.#flatpakIds.clear();
     await Promise.all(
@@ -211,7 +271,11 @@ export class LinuxInstalledEditors implements InstalledEditors {
           .filter((match) => match.score > 0)
           .sort((a, b) => b.score - a.score);
         for (const { entry } of found) {
-          if (path.basename(entry.program) === "flatpak" && definition.ids.includes(entry.id)) {
+          if (
+            path.basename(entry.program) === "flatpak" &&
+            definition.ids.includes(entry.id) &&
+            entry.id.split(".").length >= 3
+          ) {
             const flatpak = await firstExisting(
               ["/usr/bin/flatpak", "/usr/local/bin/flatpak"],
               constants.X_OK,
@@ -238,21 +302,5 @@ export class LinuxInstalledEditors implements InstalledEditors {
       }),
     );
     return locations;
-  }
-
-  /** Open the known launcher directly, supplying only the app's arguments. */
-  public async launch(
-    editor: EditorDefinition,
-    appPath: string,
-    targetPath: string,
-    line: number | undefined,
-  ): Promise<EditorLaunch> {
-    const definition = LINUX_EDITORS[editor.id];
-    if (!definition) throw new Error("The editor is unavailable on Linux.");
-    const launch = editorLaunch(appPath, definition.kind, targetPath, line);
-    const application = this.#flatpakIds.get(editor.id);
-    return application === undefined
-      ? launch
-      : { ...launch, programArguments: ["run", application, ...launch.programArguments] };
   }
 }

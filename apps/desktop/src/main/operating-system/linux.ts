@@ -15,7 +15,7 @@ import { pcMainOperatingSystem } from "./pc.js";
 
 /** Linux: what it shares with Windows, and a rename that needs its folder flushed to reach disk. */
 export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
-  ...pcMainOperatingSystem(() => new LinuxInstalledEditors()),
+  ...pcMainOperatingSystem((run) => new LinuxInstalledEditors(run)),
   platform: "linux",
   readHostColorScheme,
   get usesNativeViewDrag() {

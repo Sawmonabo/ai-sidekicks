@@ -4,7 +4,7 @@
 // installed apps and never through a command path: an app started from the Dock has no command
 // path of the person's to search.
 
-import { access } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { isMissingPath } from "#main/services/missing-path.js";
 import type { DistributionFile } from "@ai-sidekicks/contracts/repo/folders";
 import type { EditorEntry } from "#shared/preload-api.js";
@@ -23,6 +23,13 @@ export interface EditorLaunch {
 
 /** One operating system's way of finding the catalog's editors and opening a file in one. */
 export interface InstalledEditors {
+  /** Select a folder action or the system text editor independently of any file extension. */
+  defaultLaunch(
+    targetPath: string,
+    folder: boolean,
+    line: number | undefined,
+    wsl?: DistributionFile,
+  ): Promise<EditorLaunch>;
   /** Which of `editors` this machine has, and where each one's app is. */
   locate(editors: readonly EditorDefinition[]): Promise<InstalledEditorLocations>;
   /** The run that opens `targetPath`, at `line` where one is given, in the editor at `appPath`. */
@@ -31,7 +38,8 @@ export interface InstalledEditors {
     appPath: string,
     targetPath: string,
     line: number | undefined,
-    wsl?: DistributionFile,
+    wsl: DistributionFile | undefined,
+    folder: boolean,
   ): Promise<EditorLaunch>;
 }
 
@@ -41,7 +49,7 @@ export async function listEditors(installedEditors: InstalledEditors): Promise<E
   return editorEntriesOf((editorId) => locations.has(editorId));
 }
 
-/** Return the first launcher present. Errors reading the installation reach the picker. */
+/** Skip missing and non-executable candidates. Other read errors reach the picker. */
 export async function firstExisting(
   candidates: readonly string[],
   mode?: number,
@@ -49,11 +57,17 @@ export async function firstExisting(
   for (const candidate of candidates) {
     try {
       await access(candidate, mode);
-      return candidate;
+      if ((await stat(candidate)).isFile()) return candidate;
     } catch (failure) {
-      if (!isMissingPath(failure)) {
-        throw failure;
+      if (
+        mode !== undefined &&
+        failure instanceof Error &&
+        "code" in failure &&
+        failure.code === "EACCES"
+      ) {
+        continue;
       }
+      if (!isMissingPath(failure)) throw failure;
     }
   }
   return undefined;

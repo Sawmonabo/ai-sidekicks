@@ -3,6 +3,7 @@ import "./ProjectsPage.css";
 import { useState, type ReactNode } from "react";
 
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { MachineSettingRow } from "../../components/MachineSettingRow.js";
@@ -39,10 +40,14 @@ function ProjectsPage({ bridge, selection }: SettingsPageContext): ReactNode {
     hitOrdinal: 0,
   });
   const { state: editors, readAgain } = useEditorList(bridge, clock);
-  const editor =
+  const projectOpen = useReadScope(bridge, "project-open");
+  const editorId =
     editors.kind === "loaded"
-      ? editors.value.find((entry) => entry.id === settings.editorId && entry.installed)?.label
-      : undefined;
+      ? (editors.value.find((entry) => entry.id === settings.editorId && entry.installed)?.id ??
+        null)
+      : settings.editorId === null
+        ? null
+        : undefined;
   const machine = {
     preferences,
     isPastLoadingDelay: useSettingsFileLoadingDelay(preferences.snapshot, clock),
@@ -52,9 +57,12 @@ function ProjectsPage({ bridge, selection }: SettingsPageContext): ReactNode {
     sessionDirectory,
     projects: entries,
     settings: preferences.snapshot.reading?.settings,
-    editor:
-      editor ??
-      (settings.editorId === null || editors.kind === "loaded" ? "System default" : undefined),
+    editorId,
+    beginOpen: () => projectOpen.openRound().signal,
+    onEditorChanged: () => {
+      preferences.readAgain();
+      readAgain();
+    },
   };
   const { clone, environment, branch, projects: list } = PROJECT_CONTROLS;
   return (

@@ -612,8 +612,9 @@ export interface PreloadApi {
     /**
      * Open a file or folder, at a line from 1 where one is given, in the editor the machine's
      * settings name, or in the system default when none is named or the named one is gone.
+     * Return its catalog id, or null when the system default handled the request.
      */
-    openInEditor(ref: FilePathRef, line?: number): Promise<void>;
+    openInEditor(ref: FilePathRef, line?: number): Promise<string | null>;
     /** Every editor the app looks for, in list order, each saying whether this machine has it. */
     listEditors(): Promise<EditorEntry[]>;
     /** The operating system's notification permission for this app. */

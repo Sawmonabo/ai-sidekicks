@@ -27,7 +27,10 @@ import { QUESTION_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/question";
 import { REPO_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/repo/methods";
 import { SESSION_DIRECTORY_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/directory";
 import { SESSION_DRAFT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/draft";
-import { SESSION_INSPECTOR_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/inspector";
+import {
+  SESSION_INSPECTOR_METHOD_DESCRIPTORS,
+  type SessionMemoryEntry,
+} from "@ai-sidekicks/contracts/session/inspector";
 import { SKILL_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/skill";
 import { TRANSCRIPT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/transcript/methods";
 import { WORKFLOW_DEFINITION_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/workflow/definition/methods";
@@ -65,6 +68,8 @@ const FILE_READ = REPO_METHOD_DESCRIPTORS["project.file.read"].method;
 const PATH_RESOLVE = TRANSCRIPT_METHOD_DESCRIPTORS["transcript.path.resolve"].method;
 const DIFF_READ = GIT_METHOD_DESCRIPTORS["git.diff.read"].method;
 const MOUNT_READ = REPO_METHOD_DESCRIPTORS["repoMount.read"].method;
+const WORKSPACE_LIST = REPO_METHOD_DESCRIPTORS["workspace.list"].method;
+const MEMORY_READ = SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.memory.read"].method;
 const CLONE_PREVIEW = REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method;
 const CLONE_START = REPO_METHOD_DESCRIPTORS["project.clone.start"].method;
 
@@ -119,7 +124,7 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
 const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new Map([
   [CLONE_PREVIEW, [["folder"]]],
   [MOUNT_READ, [["canonicalRoot"]]],
-  [REPO_METHOD_DESCRIPTORS["workspace.list"].method, [["workspaces", "*", "fsRoot"]]],
+  [WORKSPACE_LIST, [["workspaces", "*", "fsRoot"]]],
   [DIFF_READ, [["files", "*", "openFile"]]],
   [FILE_READ, [["openFile"]]],
   [PATH_RESOLVE, [["paths", "*", "file", "openFile"]]],
@@ -132,7 +137,7 @@ const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new M
     [["ignored", "*", "openPath"]],
   ],
   [FORM_READ, [["draft", "paths", "*", "path"]]],
-  [SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.memory.read"].method, [["entries", "*", "path"]]],
+  [MEMORY_READ, [["entries", "*"]]],
   [
     SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.hook.list"].method,
     [
@@ -263,7 +268,9 @@ export function mintTokensForPaths(
     ? (value as Pick<GitDiffReadResponse, "checkout"> | undefined)?.checkout
     : undefined;
   for (const offer of offeredPaths(method, value)) {
-    let path = offer;
+    const memory = method === MEMORY_READ ? (offer as SessionMemoryEntry) : undefined;
+    const folder = method === MOUNT_READ || method === WORKSPACE_LIST || memory?.kind === "folder";
+    let path = method === MEMORY_READ ? memory?.path : offer;
     let review: ReviewFileOrigin | undefined;
     if (needsOrigin) {
       const file = offer as ReviewFileOffer | undefined;
@@ -282,7 +289,13 @@ export function mintTokensForPaths(
       const purpose = method === CLONE_PREVIEW ? "clone" : method === FORM_READ ? "folder" : "open";
       refsByPath.set(
         path,
-        filePathRefs.mint(owner, purpose, path, purpose === "open" ? location : undefined, review),
+        filePathRefs.mint(
+          owner,
+          purpose,
+          path,
+          purpose === "open" ? location : undefined,
+          folder ? "folder" : review,
+        ),
       );
     }
   }

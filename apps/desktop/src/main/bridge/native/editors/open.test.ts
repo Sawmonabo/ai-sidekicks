@@ -3,8 +3,9 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { InstalledEditors } from "./installed.js";
 import { openInEditor, parseEditorOpenRequest, type EditorOpening } from "./open.js";
+
+type InstalledEditors = ReturnType<EditorOpening["installedEditors"]>;
 
 /** A system that has exactly the editors given, at the app paths given. */
 function installedEditorsFinding(locations: Readonly<Record<string, string>>): InstalledEditors {
@@ -45,7 +46,7 @@ describe("opening in the editor", () => {
     for (const editorId of [null, "an-editor-no-catalog-holds"]) {
       const opening = recordingOpening(installedEditorsFinding({ zed: "/Applications/Zed.app" }));
 
-      await openInEditor(opening, { targetPath: TARGET, line: 12, editorId });
+      await openInEditor(opening, { targetPath: TARGET, folder: false, line: 12, editorId });
 
       expect(opening.openWithSystemDefault.mock.calls).toStrictEqual([[TARGET]]);
       expect(opening.installedEditors).not.toHaveBeenCalled();
@@ -56,7 +57,7 @@ describe("opening in the editor", () => {
   it("lands in the system default when the chosen editor is gone from this machine", async () => {
     const opening = recordingOpening(installedEditorsFinding({}));
 
-    await openInEditor(opening, { targetPath: TARGET, line: 12, editorId: "zed" });
+    await openInEditor(opening, { targetPath: TARGET, folder: false, line: 12, editorId: "zed" });
 
     expect(opening.openWithSystemDefault.mock.calls).toStrictEqual([[TARGET]]);
     expect(opening.runProgram).not.toHaveBeenCalled();
@@ -65,7 +66,7 @@ describe("opening in the editor", () => {
   it("runs this system's launch for the chosen editor at the line", async () => {
     const opening = recordingOpening(installedEditorsFinding({ zed: "/Applications/Zed.app" }));
 
-    await openInEditor(opening, { targetPath: TARGET, line: 12, editorId: "zed" });
+    await openInEditor(opening, { targetPath: TARGET, folder: false, line: 12, editorId: "zed" });
 
     expect(opening.runProgram.mock.calls).toStrictEqual([
       ["launch-zed", ["/Applications/Zed.app", TARGET, "12"]],

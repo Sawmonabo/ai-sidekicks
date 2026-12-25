@@ -2,12 +2,13 @@ import { useState } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
 /** Open the provider's ignored file using the editor token issued with its notice. */
 export function OpenSettingsFile({
   onOpen,
 }: {
-  readonly onOpen: () => Promise<void>;
+  readonly onOpen: () => ReturnType<PlatformBridge["native"]["openInEditor"]>;
 }): React.JSX.Element {
   const [isOpening, setIsOpening] = useState(false);
   const [failure, setFailure] = useState<string>();

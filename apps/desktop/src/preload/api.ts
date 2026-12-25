@@ -104,9 +104,8 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
       openExternal: async (url): Promise<void> => {
         await ipcRenderer.invoke(BRIDGE_CHANNELS.openExternal, url);
       },
-      openInEditor: async (ref, line): Promise<void> => {
-        await ipcRenderer.invoke(BRIDGE_CHANNELS.openInEditor, { ref, line });
-      },
+      openInEditor: async (ref, line): Promise<string | null> =>
+        (await ipcRenderer.invoke(BRIDGE_CHANNELS.openInEditor, { ref, line })) as string | null,
       listEditors: async (): Promise<EditorEntry[]> =>
         (await ipcRenderer.invoke(BRIDGE_CHANNELS.listEditors)) as EditorEntry[],
       getNotificationPermission: async (): Promise<NotificationPermission> =>

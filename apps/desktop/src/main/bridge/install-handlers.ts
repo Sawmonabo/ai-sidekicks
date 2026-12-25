@@ -4,6 +4,7 @@
 // other frame is refused before its request is read; this is a backstop, as only a navigation the
 // policy failed to stop could put another origin in a window.
 
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import type { AccountSignInState } from "@ai-sidekicks/contracts/account/sign-in";
 import { validateBackupId } from "@ai-sidekicks/contracts/daemon/backup";
@@ -44,7 +45,12 @@ import { KEYBOARD_MAP_FILE_NAME, KeyboardMapFile, parseKeyboardMap } from "./key
 import { ClipboardCopies } from "./native/clipboard/copies.js";
 import { clipboardHostsOn } from "./native/clipboard/host.js";
 import { listEditors } from "./native/editors/installed.js";
-import { openInEditor, parseEditorOpenRequest, readChosenEditorId } from "./native/editors/open.js";
+import {
+  launchEditor,
+  openInEditor,
+  parseEditorOpenRequest,
+  readChosenEditorId,
+} from "./native/editors/open.js";
 import { runProgram } from "./native/editors/program-runner.js";
 import { browserAnswers } from "./browser.js";
 import { machineSettingsAnswers, machineSettingsFeed } from "./machine-settings.js";
@@ -313,39 +319,54 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       return openExternalUrl(url, operatingSystem);
     },
     [BRIDGE_CHANNELS.openInEditor]: async (event, request) => {
-      const { ref, line } = parseEditorOpenRequest(request);
+      const { ref, line: requestedLine } = parseEditorOpenRequest(request);
       const opening = filePathRefs.beginOpen(event.sender, ref);
+      const line = opening.folder ? undefined : requestedLine;
       const editorId = await readChosenEditorId(daemonLink);
       const target = await nativeFile(opening);
       opening.assertCurrent();
-      await openInEditor(
+      const editors = operatingSystem.installedEditors(runProgram);
+      const dispatch = {
+        runProgram,
+        verifyAfterDiscovery: async () => {
+          opening.assertCurrent();
+          if (opening.review !== undefined) {
+            const fresh = await nativeFile(opening);
+            if (
+              target.path !== fresh.path ||
+              target.wsl?.distro !== fresh.wsl?.distro ||
+              target.wsl?.user !== fresh.wsl?.user ||
+              target.wsl?.path !== fresh.wsl?.path
+            ) {
+              throw new Error("The reviewed file changed while locating the editor.");
+            }
+          } else {
+            const entry = await lstat(target.path);
+            if (opening.folder ? !entry.isDirectory() : !entry.isFile()) {
+              throw new Error("The item to open has changed.");
+            }
+          }
+          opening.assertCurrent();
+        },
+      };
+      return openInEditor(
         {
-          installedEditors: () => operatingSystem.installedEditors(runProgram),
-          runProgram,
-          verifyAfterDiscovery: async () => {
-            if (opening.review !== undefined) {
-              const fresh = await nativeFile(opening);
-              if (
-                target.path !== fresh.path ||
-                target.wsl?.distro !== fresh.wsl?.distro ||
-                target.wsl?.user !== fresh.wsl?.user ||
-                target.wsl?.path !== fresh.wsl?.path
-              ) {
-                throw new Error("The reviewed file changed while locating the editor.");
-              }
-            }
-            opening.assertCurrent();
-          },
+          ...dispatch,
+          installedEditors: () => editors,
           openWithSystemDefault: async (systemTarget) => {
-            // `openPath` answers a failure as a fixed message naming no path; it never rejects.
-            const failure = await shell.openPath(systemTarget);
-            if (failure !== "") {
-              throw new Error(failure);
-            }
+            opening.assertCurrent();
+            const launch = await editors.defaultLaunch(
+              systemTarget,
+              opening.folder,
+              line,
+              target.wsl,
+            );
+            await launchEditor(dispatch, launch);
           },
         },
         {
           targetPath: target.path,
+          folder: opening.folder,
           ...(target.wsl === undefined ? {} : { wsl: target.wsl }),
           line,
           editorId,

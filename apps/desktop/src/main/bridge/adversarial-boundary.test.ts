@@ -43,6 +43,7 @@ const dialogOpens: unknown[] = [];
 const clipboardWrites: unknown[] = [];
 const clipboardReads: unknown[] = [];
 const revealedPaths: string[] = [];
+const editorOpens: string[] = [];
 
 // The shared mock carries no dialog, clipboard or file-manager reveal; these record each ask.
 vi.mock("electron", () => ({
@@ -123,12 +124,30 @@ interface WindowActs {
   windowsBroughtForward: number;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   electronMock.reset();
   vi.resetModules();
   dialogOpens.length = 0;
   clipboardWrites.length = 0;
   revealedPaths.length = 0;
+  editorOpens.length = 0;
+  // Keep the request parser, token checks and editor choice. Record only the final handoff
+  // to the system default, which must never start the host's own editor in this suite.
+  const editors = await import("./native/editors/open.js");
+  const open = editors.openInEditor;
+  const handoff = vi.spyOn(editors, "openInEditor").mockImplementation((opening, request) =>
+    open(
+      {
+        ...opening,
+        openWithSystemDefault: (target) => {
+          editorOpens.push(target);
+          return Promise.resolve();
+        },
+      },
+      request,
+    ),
+  );
+  onTestFinished(() => handoff.mockRestore());
 });
 
 /** The page's bridge over main's real handlers, its daemon scripted, for the running test. */
@@ -341,7 +360,7 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
       refusal: /not one this window was given|"code": "(invalid_type|too_small|unrecognized_keys)"/,
       accepted: { ref: "the-token" },
       send: (payload) => invoke(BRIDGE_CHANNELS.openInEditor, withToken(subject, payload)),
-      acted: () => electronMock.pathOpens.length,
+      acted: () => editorOpens.length,
     },
     {
       member: "native.copyToClipboard",

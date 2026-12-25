@@ -14,6 +14,7 @@ export type FilePathPurpose = "attach" | "import" | "export" | "folder" | "clone
 
 interface FileLocation {
   readonly path: string;
+  readonly folder: boolean;
   readonly review: ReviewFileOrigin | undefined;
   readonly location: SessionId | WslPlace | undefined;
 }
@@ -48,14 +49,16 @@ export class FilePathRefs {
     purpose: FilePathPurpose,
     path: string,
     location?: SessionId | WslPlace,
-    review?: ReviewFileOrigin,
+    source?: ReviewFileOrigin | "folder",
   ): FilePathRef {
     if (owner.isDestroyed()) {
       throw new Error("The window asking for a file reference has closed.");
     }
     const page = this.#pageOf(owner);
+    const folder = source === "folder";
+    const review = folder ? undefined : source;
     const committed = review === undefined ? undefined : review.version.commit !== undefined;
-    const key = JSON.stringify([purpose, location, path, committed]);
+    const key = JSON.stringify([purpose, location, path, folder, committed]);
     const held = page.refsByMintKey.get(key) ?? [];
     const [current, previous] = held;
     const known = held.find(
@@ -70,7 +73,7 @@ export class FilePathRefs {
     const ref = randomUUID() as FilePathRef;
     if (previous !== undefined) page.mintsByRef.delete(previous);
     page.refsByMintKey.set(key, current === undefined ? [ref] : [ref, current]);
-    page.mintsByRef.set(ref, { purpose, path, location, review });
+    page.mintsByRef.set(ref, { purpose, path, folder, location, review });
     return ref;
   }
 

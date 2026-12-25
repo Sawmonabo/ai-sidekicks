@@ -4,14 +4,22 @@ import { useId, useState, type ReactNode } from "react";
 import type { MachineSettings } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
+import { findEditor } from "#shared/editor-catalog.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import { useUntilNextAct } from "#renderer/hooks/useUntilNextAct.js";
 import { placedPath } from "#renderer/lib/place.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
-import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
+import { formatCount, formatWireString } from "#renderer/lib/wire/figures.js";
+import {
+  abandonedReadRefusal,
+  callDaemon,
+  type DaemonReply,
+} from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { ProjectRemoval } from "../../components/ProjectRemoval.js";
@@ -24,7 +32,7 @@ import { WorktreeSetup } from "./WorktreeSetup.js";
 
 /** One attachment. Closing its fold keeps any unsaved setup draft and its refusal. */
 export function ProjectRow(props: ProjectRowProps): ReactNode {
-  const { project, bridge, settings, sessionDirectory, editor } = props;
+  const { project, bridge, settings, sessionDirectory, editorId, onEditorChanged } = props;
   const { name, place, projectId, repoMountId, sessionCount } = project;
   const archive = useRowEdit();
   const isArchived = project.state === "archived";
@@ -104,12 +112,15 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
               canSubmit={(draft) => draft.trim() !== ""}
               rename={(name) => callDaemon(bridge, "project.rename", { projectId, name })}
             />
-            {repoMountId === null || settings === undefined || editor === undefined ? null : (
+            {repoMountId === null || settings === undefined || editorId === undefined ? null : (
               <OpenInEditor
+                key={repoMountId}
                 bridge={bridge}
                 repoMountId={repoMountId}
                 folder={folder}
-                editor={editor}
+                editorId={editorId}
+                beginOpen={props.beginOpen}
+                onEditorChanged={onEditorChanged}
               />
             )}
             {archiveAction}
@@ -132,7 +143,9 @@ interface ProjectRowProps {
   readonly projects: readonly ProjectListEntry[];
   readonly sessionDirectory: SessionDirectoryState;
   readonly settings: MachineSettings | undefined;
-  readonly editor: string | undefined;
+  readonly editorId: string | null | undefined;
+  readonly beginOpen: () => AbortSignal;
+  readonly onEditorChanged: () => void;
 }
 
 function Overrides(props: ProjectRowProps & { readonly settings: MachineSettings }): ReactNode {
@@ -195,46 +208,87 @@ function Overrides(props: ProjectRowProps & { readonly settings: MachineSettings
   );
 }
 
-function OpenInEditor(props: {
-  readonly bridge: PlatformBridge;
+function editorName(id: string | null): string {
+  return (id === null ? undefined : findEditor(id)?.label) ?? "System default";
+}
+
+const ABANDONED_OPEN = { status: "refused", refusal: abandonedReadRefusal() } as const;
+
+interface OpenInEditorProps extends Pick<
+  ProjectRowProps,
+  "bridge" | "beginOpen" | "onEditorChanged"
+> {
   readonly repoMountId: RepoMountId;
   readonly folder: string;
-  readonly editor: string;
-}): ReactNode {
-  const { bridge, repoMountId, folder, editor } = props;
+  readonly editorId: string | null;
+}
+
+function OpenInEditor(props: OpenInEditorProps): ReactNode {
+  const { bridge, repoMountId, folder, editorId, onEditorChanged } = props;
+  const rowOpen = useReadScope(bridge, repoMountId);
   const { submit, pending, refusal } = useRowEdit();
-  const [receipt, setReceipt] = useState<string>();
-  const open = async (): Promise<DaemonReply<void>> => {
-    const reply = await callDaemon(bridge, "repoMount.read", { repoMountId });
+  const [receipt, setReceipt] = useState<{ words: string; press: number }>();
+  const showReceipt = useUntilNextAct(receipt?.press.toString());
+  const open = async (): Promise<DaemonReply<string>> => {
+    // A different project press or the row leaving ends the lookup before the native handoff.
+    const signal = AbortSignal.any([props.beginOpen(), rowOpen.openRound().signal]);
+    const reply = await callDaemon(bridge, "repoMount.read", { repoMountId }, { signal });
+    if (isReadAbandoned(signal)) return ABANDONED_OPEN;
     if (reply.status === "refused") return reply;
-    const ref = reply.fileRefs?.[reply.value.canonicalRoot];
-    try {
-      if (ref === undefined) throw new Error("Couldn't open this folder");
-      await bridge.native.openInEditor(ref);
-      return { status: "served", value: undefined };
-    } catch (error) {
-      return { status: "refused", refusal: normalizeWireRejection("project-editor", error) };
+    const { canonicalRoot, place } = reply.value;
+    const ref = reply.fileRefs?.[canonicalRoot];
+    if (ref === undefined) {
+      return {
+        status: "refused",
+        refusal: refuse(
+          "project-editor",
+          "no-folder",
+          "Couldn't open the project folder. Its path is unavailable.",
+        ),
+      };
     }
+    let opened: string | null;
+    try {
+      opened = await bridge.native.openInEditor(ref);
+    } catch {
+      if (isReadAbandoned(signal)) return ABANDONED_OPEN;
+      return {
+        status: "refused",
+        refusal: refuse(
+          "project-editor",
+          "open-failed",
+          "Couldn't open the project folder. Check your editor in General.",
+        ),
+      };
+    }
+    if (isReadAbandoned(signal)) return ABANDONED_OPEN;
+    if (opened !== editorId) onEditorChanged();
+    const path = formatWireString(placedPath(canonicalRoot, place));
+    return { status: "served", value: `${path} was handed to ${editorName(opened)}.` };
   };
   return (
     <>
-      <HoverLabel text={`Opens ${folder} in ${editor}`} textRole="description">
+      <HoverLabel
+        text={`Opens ${formatWireString(folder)} in ${editorName(editorId)}`}
+        textRole="description"
+      >
         <button
           type="button"
           className="meridian-clickable-word"
           disabled={pending}
           onClick={() => {
-            setReceipt(undefined);
-            submit(open, () => setReceipt(`${folder} was handed to ${editor}.`));
+            submit(open, (words) => {
+              setReceipt((last) => ({ words, press: (last?.press ?? 0) + 1 }));
+            });
           }}
         >
           Open in editor
         </button>
       </HoverLabel>
-      {receipt === undefined ? null : (
-        <AnnouncedLine element="span" words={receipt} politeness="polite" />
+      {receipt === undefined || !showReceipt ? null : (
+        <AnnouncedLine element="span" words={receipt.words} politeness="polite" />
       )}
-      {refusal === undefined ? null : (
+      {refusal === undefined || refusal.code === ABANDONED_OPEN.refusal.code ? null : (
         <InlineRefusal code={refusal.code} detail={refusal.detail} attempt={refusal} />
       )}
     </>
