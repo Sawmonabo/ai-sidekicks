@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::future::BoxFuture;
 use sidekicks_contracts::approval::{
     ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest, ApprovalResolveResponse,
-    RememberedScope, RememberedScopeKind,
+    ApprovalRuleSaveFailure, RememberedScope, RememberedScopeKind,
 };
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
@@ -456,7 +456,12 @@ impl PermissionAsks {
                 Ok(())
             }
             Err(PermissionAskError::Driver(DriverError::RuleNotKept(not_kept))) => {
-                Err(approval_rule_not_kept(card.approval_request_id, not_kept).into())
+                Err(approval_rule_not_kept(
+                    card.approval_request_id,
+                    ApprovalRuleSaveFailure::ProviderSaveFailed,
+                    not_kept,
+                )
+                .into())
             }
             Err(failure) => Err(failure),
         }

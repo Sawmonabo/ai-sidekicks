@@ -341,7 +341,7 @@ impl CodexAskHandOff {
             && made_rule.rule.kind == RememberedScopeKind::Project
         {
             let rule_not_kept = |source: Box<dyn Error + Send + Sync>| {
-                DriverError::Internal(Box::new(ProviderRuleNotKeptError { source }))
+                DriverError::RuleNotKept(ProviderRuleNotKeptError { source })
             };
             if let Some(guest) = &service.dependencies().guest {
                 crate::rules::settings::ProjectEdit::Grant {

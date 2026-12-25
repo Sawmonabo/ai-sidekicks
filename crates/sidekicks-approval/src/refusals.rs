@@ -10,8 +10,8 @@ use std::error::Error;
 use serde_json::json;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
-    ApprovalLateCreateReason, ApprovalRequestId, ApprovalResolutionInvalidReason, RememberedRuleId,
-    ReviewerDenialId,
+    ApprovalLateCreateReason, ApprovalRequestId, ApprovalResolutionInvalidReason,
+    ApprovalRuleSaveFailure, RememberedRuleId, ReviewerDenialId,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
@@ -90,19 +90,30 @@ pub(crate) fn approval_persistence_unavailable(
     .with_source(cause)
 }
 
-/// `approval.rule.notKept`: the answer was recorded and reached the provider, which runs or
-/// refuses the call on it, but the provider could not keep the rule the answer asked for, so none
-/// was recorded; `cause`, the provider's failure, is kept for the service log.
+/// The provider received the answer. Report the rule's last confirmed state separately
+/// and retain the underlying failure for the service log.
 pub(crate) fn approval_rule_not_kept(
     approval_request_id: ApprovalRequestId,
+    reason: ApprovalRuleSaveFailure,
     cause: impl Into<Box<dyn Error + Send + Sync>>,
 ) -> DomainError {
-    DomainError::new(
-        "The answer went through, but its rule could not be kept, so no rule was made",
-        RefusalCode::ApprovalRuleNotKept,
-    )
-    .with_detail(json!({ "approvalRequestId": approval_request_id }))
-    .with_source(cause)
+    let message = match reason {
+        ApprovalRuleSaveFailure::ProviderSaveFailed => {
+            "The answer went through. The provider could not confirm the rule was saved."
+        }
+        ApprovalRuleSaveFailure::RecordingFailed => {
+            "The answer went through. The rule could not be recorded."
+        }
+        ApprovalRuleSaveFailure::RollbackFailed => {
+            "The answer went through. The rule could not be recorded and may still apply."
+        }
+        ApprovalRuleSaveFailure::UpdateFailed => {
+            "The answer and rule were saved. Some active rules could not be updated."
+        }
+    };
+    DomainError::new(message, RefusalCode::ApprovalRuleNotKept)
+        .with_detail(json!({ "approvalRequestId": approval_request_id, "reason": reason }))
+        .with_source(cause)
 }
 
 /// `approval.rule.notKept` on a revoke: the rule could not be taken out of a project's rule file,

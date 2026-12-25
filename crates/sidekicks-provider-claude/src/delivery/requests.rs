@@ -759,7 +759,7 @@ impl From<ClaudeRequestAnswerError> for DriverError {
     fn from(error: ClaudeRequestAnswerError) -> Self {
         match error {
             ClaudeRequestAnswerError::Session(error) => error.into(),
-            ClaudeRequestAnswerError::RuleNotKept(error) => Self::Internal(Box::new(error)),
+            ClaudeRequestAnswerError::RuleNotKept(error) => Self::RuleNotKept(error),
             error @ (ClaudeRequestAnswerError::NotHeld { .. }
             | ClaudeRequestAnswerError::KindMismatch
             | ClaudeRequestAnswerError::Compose(_)
