@@ -17,7 +17,7 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::channel::{Channel, handshake};
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::Spawner;
 
-const LIST_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const LIST_DEADLINE: Duration = Duration::from_secs(5);
 const RETRY_AFTER: Duration = Duration::from_hours(1);
 const BACKOFF_MS: [u64; 5] = [100, 300, 1000, 3000, 10_000];
 static WAKES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
@@ -35,6 +35,43 @@ static WAKES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(
 #[cfg(windows)]
 pub(crate) fn woke() {
     WAKES.send_replace(());
+}
+
+/// Whether establishing the server may also start the distribution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaunchPolicy {
+    /// An explicit action can start a stopped distribution.
+    AllowBoot,
+    /// An inventory read can reach only a distribution Windows still reports running.
+    RunningOnly,
+}
+
+// The recovery inventory alone may run while WSL is unresponsive. Cleanup can
+// outlive shutdown, but must also respect an unresponsive host.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Work,
+    Recovery,
+    #[cfg(windows)]
+    Cleanup,
+}
+
+impl Purpose {
+    #[cfg(windows)]
+    pub(super) fn admit(self, spawner: &Spawner) -> io::Result<()> {
+        if let Some(host) = spawner.distributions.host.get() {
+            host.admit(self)?;
+        }
+        Ok(())
+    }
+
+    fn needs_running_host(self) -> bool {
+        match self {
+            Self::Work | Self::Recovery => true,
+            #[cfg(windows)]
+            Self::Cleanup => false,
+        }
+    }
 }
 
 pub(super) struct Host {
@@ -142,11 +179,11 @@ fn unavailable() -> io::Error {
 }
 
 impl Host {
-    fn admit(&self) -> io::Result<()> {
-        if self.shutdown.is_cancelled() {
+    fn admit(&self, purpose: Purpose) -> io::Result<()> {
+        if purpose.needs_running_host() && self.shutdown.is_cancelled() {
             return Err(stopping());
         }
-        if lock(&self.health).blocked.is_some() {
+        if purpose != Purpose::Recovery && lock(&self.health).blocked.is_some() {
             return Err(unavailable());
         }
         Ok(())
@@ -157,7 +194,7 @@ impl Host {
         spawner: &Spawner,
         work: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
-        self.admit()?;
+        self.admit(Purpose::Work)?;
         let result = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(stopping()),
@@ -225,7 +262,7 @@ async fn recover(spawner: Spawner, mut wakes: watch::Receiver<()>) {
         let mut cache = host.inventory.lock().await;
         let result = tokio::select! {
             () = host.shutdown.cancelled() => return,
-            result = read_distributions(&spawner) => result,
+            result = read_distributions(&spawner, Purpose::Recovery) => result,
         };
         match result {
             Ok(rows) => {
@@ -249,12 +286,12 @@ async fn recover(spawner: Spawner, mut wakes: watch::Receiver<()>) {
     }
 }
 
-async fn read_distributions(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
+async fn read_distributions(spawner: &Spawner, purpose: Purpose) -> io::Result<Vec<Distribution>> {
     #[cfg(windows)]
-    let read = super::windows::discover(spawner);
+    let read = super::windows::discover(spawner, purpose);
     #[cfg(not(windows))]
     let read = {
-        let _ = spawner;
+        let _ = (spawner, purpose);
         std::future::ready(Ok(Vec::new()))
     };
     timeout(LIST_DEADLINE, read).await?
@@ -263,9 +300,9 @@ async fn read_distributions(spawner: &Spawner) -> io::Result<Vec<Distribution>> 
 /// Lists distributions in the system's order with the default first. Does not boot a distribution.
 pub async fn distributions(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
     let Some(host) = spawner.distributions.host.get().filter(|_| super::CAN_HOST) else {
-        return read_distributions(spawner).await;
+        return read_distributions(spawner, Purpose::Work).await;
     };
-    host.admit()?;
+    host.admit(Purpose::Work)?;
     let started = Instant::now();
     let mut cache = host.inventory.lock().await;
     if let Some((when, rows)) = cache.as_ref()
@@ -273,7 +310,9 @@ pub async fn distributions(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
     {
         return Ok(rows.clone());
     }
-    let rows = host.attempt(spawner, read_distributions(spawner)).await?;
+    let rows = host
+        .attempt(spawner, read_distributions(spawner, Purpose::Work))
+        .await?;
     host.update_inventory(&mut cache, Instant::now(), rows)
         .await
 }
@@ -321,6 +360,12 @@ pub fn is_live(spawner: &Spawner, place: &WslPlace) -> bool {
     live_channel(spawner, place).is_some()
 }
 
+/// Follows the currently serving channel. Losing it ends the token even if
+/// another channel for the same name is already live.
+pub fn server_disconnect(spawner: &Spawner, place: &WslPlace) -> Option<CancellationToken> {
+    Some(live_channel(spawner, place)?.disconnect_token())
+}
+
 fn live_channel(spawner: &Spawner, place: &WslPlace) -> Option<Arc<Channel>> {
     let host = spawner.distributions.host.get()?;
     if host.shutdown.is_cancelled() {
@@ -335,7 +380,7 @@ pub async fn open<R: Operation>(
     place: &WslPlace,
     operation: &R,
 ) -> io::Result<WslStream> {
-    let channel = connect(spawner, place).await?;
+    let channel = connect(spawner, place, LaunchPolicy::AllowBoot, None).await?;
     channel.open(operation, false).await
 }
 
@@ -357,8 +402,28 @@ pub async fn request<T: DeserializeOwned>(
     place: &WslPlace,
     operation: &impl Operation,
 ) -> io::Result<T> {
-    let channel = connect(spawner, place).await?;
-    channel.call(operation, false).await
+    let channel = connect(spawner, place, LaunchPolicy::AllowBoot, None).await?;
+    channel
+        .call(operation, false, Instant::now() + super::CALL_DEADLINE)
+        .await
+}
+
+/// Checks a provider under a single deadline, including the time spent
+/// establishing the channel. Scheduled work uses [`request_if_running`].
+pub async fn request_for_check<T: DeserializeOwned>(
+    spawner: &Spawner,
+    place: &WslPlace,
+    operation: &impl Operation,
+    policy: LaunchPolicy,
+) -> io::Result<T> {
+    let deadline = Instant::now() + super::CALL_DEADLINE;
+    let channel = connect(spawner, place, policy, Some(deadline)).await?;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    channel
+        .call(operation, policy == LaunchPolicy::RunningOnly, deadline)
+        .await
 }
 
 /// Reads a live guest without starting or restarting it, for a background reading.
@@ -370,7 +435,10 @@ pub async fn request_if_running<T: DeserializeOwned>(
     let Some(channel) = live_channel(spawner, place) else {
         return Ok(None);
     };
-    channel.call(operation, true).await.map(Some)
+    channel
+        .call(operation, true, Instant::now() + super::CALL_DEADLINE)
+        .await
+        .map(Some)
 }
 
 #[cfg(windows)]
@@ -427,12 +495,30 @@ impl Session {
     }
 }
 
-async fn connect(spawner: &Spawner, place: &WslPlace) -> io::Result<Arc<Channel>> {
+// An expired caller waiting for an inventory, a peer launch or a backoff is
+// not a failed WSL command. Only the launch owner reports a missed deadline.
+async fn within_budget<T>(
+    deadline: Option<Instant>,
+    work: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match deadline {
+        Some(end) if end <= Instant::now() => Err(io::ErrorKind::TimedOut.into()),
+        Some(end) => timeout_at(end, work).await?,
+        None => work.await,
+    }
+}
+
+async fn connect(
+    spawner: &Spawner,
+    place: &WslPlace,
+    policy: LaunchPolicy,
+    deadline: Option<Instant>,
+) -> io::Result<Arc<Channel>> {
     if let Some(channel) = live_channel(spawner, place) {
         return Ok(channel);
     }
     let host = host(spawner)?;
-    let distribution = distributions(spawner)
+    let distribution = within_budget(deadline, distributions(spawner))
         .await?
         .into_iter()
         .find(|item| item.place == *place)
@@ -455,11 +541,14 @@ async fn connect(spawner: &Spawner, place: &WslPlace) -> io::Result<Arc<Channel>
         }
         sessions.entry(place.clone()).or_default().clone()
     };
-    let _launch = tokio::select! {
-        () = host.shutdown.cancelled() => return Err(stopping()),
-        guard = session.launching.lock() => guard,
-    };
-    host.admit()?;
+    let _launch = within_budget(deadline, async {
+        tokio::select! {
+            () = host.shutdown.cancelled() => Err(stopping()),
+            guard = session.launching.lock() => Ok(guard),
+        }
+    })
+    .await?;
+    host.admit(Purpose::Work)?;
     if let Some(channel) = session.live() {
         return Ok(channel);
     }
@@ -468,27 +557,34 @@ async fn connect(spawner: &Spawner, place: &WslPlace) -> io::Result<Arc<Channel>
     }
     let previous = lock(&session.channel).clone();
     let restarting = if let Some(channel) = previous {
+        let retiring = channel.retire(spawner, place, Instant::now() + DRAIN);
         tokio::select! {
             biased;
             () = host.shutdown.cancelled() => return Err(stopping()),
-            result = channel.retire(spawner, place, Instant::now() + DRAIN) => result?,
+            result = within_budget(deadline, retiring) => result?,
         }
         !channel.exited_cleanly()
     } else {
         false
     };
+    let restarting = restarting && policy == LaunchPolicy::AllowBoot;
     let mut delays = BACKOFF_MS.into_iter();
     loop {
-        host.admit()?;
+        host.admit(Purpose::Work)?;
         if restarting && let Some(delay) = delays.next() {
             tokio::select! {
                 () = host.shutdown.cancelled() => return Err(stopping()),
-                () = sleep(Duration::from_millis(delay)) => {}
+                result = within_budget(deadline, async {
+                    sleep(Duration::from_millis(delay)).await;
+                    Ok(())
+                }) => result?,
             }
         }
-        let result = host
-            .attempt(spawner, launch(spawner, &distribution, &host.storage))
-            .await;
+        if deadline.is_some_and(|end| end <= Instant::now()) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let start = launch(spawner, &distribution, &host.storage, policy);
+        let result = host.attempt(spawner, within_budget(deadline, start)).await;
         match result {
             Ok((channel, rollback)) => {
                 let channel = Arc::new(channel);
@@ -507,6 +603,7 @@ async fn connect(spawner: &Spawner, place: &WslPlace) -> io::Result<Arc<Channel>
             }
             Err(error)
                 if restarting
+                    && deadline.is_none_or(|end| end > Instant::now())
                     && !host.shutdown.is_cancelled()
                     && unavailable_since(spawner).is_none() =>
             {
@@ -556,15 +653,16 @@ async fn launch(
     spawner: &Spawner,
     distribution: &Distribution,
     storage: &RuntimeConfig,
+    policy: LaunchPolicy,
 ) -> io::Result<(Channel, Option<DaemonWslRollback>)> {
     let ready = |child, executable, version| async move {
         timeout(READY_DEADLINE, handshake(child, executable, version)).await?
     };
     #[cfg(windows)]
-    return super::windows::launch(spawner, distribution, storage, ready).await;
+    return super::windows::launch(spawner, distribution, storage, policy, ready).await;
     #[cfg(not(windows))]
     {
-        let _ = (spawner, distribution, storage, ready);
+        let _ = (spawner, distribution, storage, policy, ready);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "WSL requires Windows",

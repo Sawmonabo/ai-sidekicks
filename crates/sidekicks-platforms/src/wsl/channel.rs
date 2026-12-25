@@ -206,6 +206,10 @@ impl Channel {
         !self.disconnected.is_cancelled() && !self.driver.is_finished()
     }
 
+    pub(super) fn disconnect_token(&self) -> CancellationToken {
+        self.disconnected.child_token()
+    }
+
     pub(super) fn exited_cleanly(&self) -> bool {
         self.clean_exit.load(Ordering::Acquire)
     }
@@ -250,9 +254,13 @@ impl Channel {
         result
     }
 
-    async fn checked<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    async fn checked<T>(
+        &self,
+        deadline: Instant,
+        work: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
         tokio::select! {
-            result = timeout(CALL_DEADLINE, work) => match result {
+            result = timeout_at(deadline, work) => match result {
                 Ok(result) => result,
                 Err(elapsed) => {
                     // One probe covers concurrent timeouts. Keep it alive even if the caller
@@ -260,7 +268,9 @@ impl Channel {
                     if let Ok(mut ping) = Arc::clone(&self.ping).try_lock_owned() {
                         let disconnect = self.disconnected.clone();
                         tokio::spawn(async move {
-                            if !matches!(timeout(PING_DEADLINE, ping.ping(Ping::opaque())).await, Ok(Ok(_))) {
+                            let limit = deadline + PING_DEADLINE;
+                            let probe = timeout_at(limit, ping.ping(Ping::opaque()));
+                            if !matches!(probe.await, Ok(Ok(_))) {
                                 disconnect.cancel();
                             }
                         });
@@ -277,7 +287,11 @@ impl Channel {
         operation: &R,
         observing: bool,
     ) -> io::Result<WslStream> {
-        self.checked(self.send(operation, observing)).await
+        self.checked(
+            Instant::now() + CALL_DEADLINE,
+            self.send(operation, observing),
+        )
+        .await
     }
 
     async fn send<R: Operation>(&self, operation: &R, observing: bool) -> io::Result<WslStream> {
@@ -290,8 +304,9 @@ impl Channel {
         &self,
         operation: &impl Operation,
         observing: bool,
+        deadline: Instant,
     ) -> io::Result<T> {
-        self.checked(async {
+        self.checked(deadline, async {
             let mut stream = self.send(operation, observing).await?;
             stream.shutdown().await?;
             stream.read_reply().await

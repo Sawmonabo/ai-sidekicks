@@ -94,6 +94,7 @@ pub(crate) async fn capture_command_console(
     spawner: &crate::Spawner,
     command: Command,
     limit: u64,
+    before_resume: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<(ExitStatus, Vec<u8>)> {
     let (mut console, input, output, launched) = spawner
         .run(move || {
@@ -110,6 +111,7 @@ pub(crate) async fn capture_command_console(
         output.take(limit).read_to_end(&mut bytes)?;
         Ok::<_, io::Error>(bytes)
     });
+    before_resume()?;
     // SAFETY: the thread belongs to this process launch and is still suspended.
     if unsafe { ResumeThread(launched.thread.as_raw_handle()) } == u32::MAX {
         return Err(io::Error::last_os_error());

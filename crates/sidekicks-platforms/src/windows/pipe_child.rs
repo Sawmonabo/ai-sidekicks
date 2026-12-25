@@ -67,13 +67,33 @@ impl PipeChildProcess {
 /// parent's copies of the child's ends close when this returns, whether the start succeeded or
 /// not. Fails with the system's error from the pipes, the job or the start.
 pub fn start_pipe_child(command: LastingCommand) -> io::Result<PipeChild> {
-    start(command, Protocol::DevTools)
+    Ok(start(command, Protocol::DevTools)?.0)
 }
 
-/// Starts WSL with private standard streams and a kill-on-close job. Interop programs it starts
-/// belong to the person and may outlive the channel.
-pub(crate) fn start_wsl(command: LastingCommand) -> io::Result<PipeChild> {
-    start(command, Protocol::Wsl)
+/// A WSL command held in a kill-on-close job until the launch is approved.
+/// Dropping this before resume ends the child without running user code.
+pub(crate) struct SuspendedWsl {
+    child: PipeChild,
+    thread: OwnedHandle,
+}
+
+impl SuspendedWsl {
+    /// Runs the already prepared command, failing if the system cannot resume it.
+    pub(crate) fn resume(self) -> io::Result<PipeChild> {
+        // SAFETY: the thread is the primary thread of the suspended process inside our job.
+        match unsafe { ResumeThread(self.thread.as_raw_handle()) } {
+            1 => Ok(self.child),
+            u32::MAX => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other("WSL had an unexpected suspension count")),
+        }
+    }
+}
+
+/// Prepares WSL with private standard streams and a kill-on-close job.
+/// Interop programs it starts belong to the person and may outlive the channel.
+pub(crate) fn prepare_wsl(command: LastingCommand) -> io::Result<SuspendedWsl> {
+    let (child, thread) = start(command, Protocol::Wsl)?;
+    Ok(SuspendedWsl { child, thread })
 }
 
 #[derive(Clone, Copy)]
@@ -82,7 +102,7 @@ enum Protocol {
     Wsl,
 }
 
-fn start(command: LastingCommand, protocol: Protocol) -> io::Result<PipeChild> {
+fn start(command: LastingCommand, protocol: Protocol) -> io::Result<(PipeChild, OwnedHandle)> {
     let (writer, child_reader_end) = create_pipe(Direction::ToChild)?;
     let (reader, child_writer_end) = create_pipe(Direction::FromChild)?;
     let child_reader = duplicate_inheritable(child_reader_end.as_handle())?;
@@ -175,13 +195,7 @@ fn start(command: LastingCommand, protocol: Protocol) -> io::Result<PipeChild> {
         thread,
         id,
     } = launched?;
-    if matches!(protocol, Protocol::Wsl) {
-        // SAFETY: the thread is the primary thread of the suspended process inside our job.
-        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(PipeChild {
+    let child = PipeChild {
         process: PipeChildProcess {
             process: Arc::new(process),
             _job: job,
@@ -189,7 +203,8 @@ fn start(command: LastingCommand, protocol: Protocol) -> io::Result<PipeChild> {
         },
         writer,
         reader,
-    })
+    };
+    Ok((child, thread))
 }
 
 // Which way a pipe carries bytes.

@@ -14,12 +14,13 @@ use sidekicks_contracts::place::{DistroName, WslPlace};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
+use super::client::Purpose;
 use super::{Distribution, invalid_data};
 use crate::windows::address_opening::can_reach_display;
 use crate::windows::command_wrapper::capture_command_console;
 use crate::windows::known_folder::{program_files_folder, system_folder};
 use crate::windows::null_device::NULL_DEVICE_PATH;
-use crate::windows::pipe_child::start_wsl;
+use crate::windows::pipe_child::{SuspendedWsl, prepare_wsl};
 use crate::windows::process_start::environment::command_environment;
 use crate::{LastingCommand, PipeChild, ProcessRecord, Spawner};
 
@@ -66,9 +67,15 @@ fn command(arguments: &[&str]) -> Command {
     command
 }
 
-async fn spawn(spawner: &Spawner, command: Command) -> io::Result<PipeChild> {
+async fn prepare_command(spawner: &Spawner, command: Command) -> io::Result<SuspendedWsl> {
+    // A timed-out check may still be queued behind another start.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    let _cancel = cancelled.clone().drop_guard();
     spawner
         .run(move || {
+            if cancelled.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let arguments = command
                 .get_args()
                 .map(|value| {
@@ -78,7 +85,7 @@ async fn spawn(spawner: &Spawner, command: Command) -> io::Result<PipeChild> {
                         .ok_or_else(|| invalid_data("WSL requires Unicode arguments"))
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            start_wsl(LastingCommand {
+            prepare_wsl(LastingCommand {
                 program: command.get_program().into(),
                 arguments,
                 environment: command_environment(&command),
@@ -89,20 +96,12 @@ async fn spawn(spawner: &Spawner, command: Command) -> io::Result<PipeChild> {
         .await?
 }
 
-async fn capture(spawner: &Spawner, arguments: &[&str]) -> io::Result<(ExitStatus, Vec<u8>)> {
-    capture_input(spawner, arguments, &[]).await
-}
-
-async fn capture_input(
-    spawner: &Spawner,
-    arguments: &[&str],
-    input: &[u8],
-) -> io::Result<(ExitStatus, Vec<u8>)> {
+async fn capture_input(child: PipeChild, input: &[u8]) -> io::Result<(ExitStatus, Vec<u8>)> {
     let PipeChild {
         mut process,
         reader,
         mut writer,
-    } = spawn(spawner, command(arguments)).await?;
+    } = child;
     let send = async move {
         let result = writer.write_all(input).await;
         drop(writer);
@@ -143,10 +142,17 @@ pub(super) async fn stop_server(
         super::STOP_SERVER,
         &record,
     ];
-    let (status, output) =
-        tokio::time::timeout(super::STOP_SERVER_BOUND, capture(spawner, &arguments)).await??;
-    completed(status, decode(&output))?;
-    Ok(())
+    let stop = async {
+        Purpose::Cleanup.admit(spawner)?;
+        let pending = prepare_command(spawner, command(&arguments)).await?;
+        if is_running(spawner, place.distro.as_str(), Purpose::Cleanup).await? {
+            Purpose::Cleanup.admit(spawner)?;
+            let (status, output) = capture_input(pending.resume()?, &[]).await?;
+            completed(status, decode(&output))?;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(super::STOP_SERVER_BOUND, stop).await?
 }
 
 pub(super) fn decode(bytes: &[u8]) -> String {
@@ -171,8 +177,12 @@ fn completed(status: ExitStatus, output: String) -> io::Result<String> {
     }))
 }
 
-async fn read_list(spawner: &Spawner, arguments: &[&str]) -> io::Result<String> {
-    let (status, bytes) = capture(spawner, arguments).await?;
+async fn read_list(spawner: &Spawner, arguments: &[&str], purpose: Purpose) -> io::Result<String> {
+    purpose.admit(spawner)?;
+    let pending = prepare_command(spawner, command(arguments)).await?;
+    purpose.admit(spawner)?;
+    let child = pending.resume()?;
+    let (status, bytes) = capture_input(child, &[]).await?;
     let message = decode(&bytes);
     // Only an explicit empty inventory may retire installation records. A failed list is
     // never evidence that a distribution was unregistered.
@@ -186,7 +196,11 @@ async fn read_list(spawner: &Spawner, arguments: &[&str]) -> io::Result<String> 
         return Ok(output);
     }
     // Some WSL releases occasionally lose redirected list output despite a successful exit.
-    let (status, bytes) = capture_command_console(spawner, command(arguments), MAX_OUTPUT).await?;
+    purpose.admit(spawner)?;
+    let (status, bytes) = capture_command_console(spawner, command(arguments), MAX_OUTPUT, || {
+        purpose.admit(spawner)
+    })
+    .await?;
     if bytes.len() as u64 == MAX_OUTPUT {
         return Err(invalid_data("the WSL console returned too much output"));
     }
@@ -236,8 +250,8 @@ impl Perform for ConsoleLines {
     }
 }
 
-pub(super) async fn discover(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
-    let result = read_inventory(spawner).await;
+pub(super) async fn discover(spawner: &Spawner, purpose: Purpose) -> io::Result<Vec<Distribution>> {
+    let result = read_inventory(spawner, purpose).await;
     if super::is_host(spawner)
         && !super::is_isolated_host(spawner)
         && let Err(failure) = crate::windows::service::update_wsl_status(result.is_err())
@@ -247,18 +261,28 @@ pub(super) async fn discover(spawner: &Spawner) -> io::Result<Vec<Distribution>>
     result
 }
 
-async fn read_inventory(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
+// A cached inventory cannot establish that a later launch or stop is still permitted.
+async fn is_running(spawner: &Spawner, distro: &str, purpose: Purpose) -> io::Result<bool> {
+    let list = tokio::time::timeout(
+        super::client::LIST_DEADLINE,
+        read_list(spawner, RUNNING_LIST, purpose),
+    )
+    .await??;
+    Ok(list.lines().any(|line| line.trim() == distro))
+}
+
+async fn read_inventory(spawner: &Spawner, purpose: Purpose) -> io::Result<Vec<Distribution>> {
     static COLUMNS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r" {2,}").expect("a repeated space is a valid pattern"));
 
     if !tokio::fs::try_exists(wsl_program()).await? {
         return Ok(Vec::new());
     }
-    let verbose = read_list(spawner, VERBOSE_LIST).await?;
+    let verbose = read_list(spawner, VERBOSE_LIST, purpose).await?;
     if verbose.is_empty() {
         return Ok(Vec::new());
     }
-    let running = read_list(spawner, RUNNING_LIST).await?;
+    let running = read_list(spawner, RUNNING_LIST, purpose).await?;
     let running: HashSet<_> = running.lines().map(str::trim).collect();
     let mut distributions = Vec::new();
     let mut rows = verbose

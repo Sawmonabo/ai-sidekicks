@@ -16,10 +16,11 @@ use tokio::fs;
 use tokio::io::AsyncReadExt as _;
 use tokio::time::timeout;
 
-use super::{capture_input, command, completed, decode, spawn, valid_name};
+use super::{capture_input, command, completed, decode, prepare_command, valid_name};
 use crate::windows::file_system::hold_parents;
 use crate::windows::process_user::read_user_sid_text;
 use crate::windows::run_folder::check_isolated_path;
+use crate::wsl::client::{LaunchPolicy, Purpose};
 use crate::wsl::{
     Distribution, DistributionPath, GUEST_HOME_SUFFIX, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH,
     InstalledRuntime, MOUNT_FOLDER, READY_DEADLINE, RuntimeConfig, SERVER_MODE, StorageRemoval,
@@ -34,6 +35,14 @@ const REMOVE: &str = concat!(include_str!("paths.sh"), include_str!("remove.sh")
 const MOUNT: &str = include_str!("mount.sh");
 const INSTALL: &str = concat!(include_str!("paths.sh"), include_str!("install.sh"));
 const SELECT: &str = concat!(include_str!("paths.sh"), include_str!("select.sh"));
+
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    spawner: &'a Spawner,
+    distro: &'a str,
+    policy: LaunchPolicy,
+    purpose: Purpose,
+}
 
 struct Archive {
     path: PathBuf,
@@ -60,6 +69,7 @@ pub(in crate::wsl) async fn launch<T, F>(
     spawner: &Spawner,
     distribution: &Distribution,
     storage: &RuntimeConfig,
+    policy: LaunchPolicy,
     handshake: impl Fn(PipeChild, String, ReleaseVersion) -> F,
 ) -> io::Result<(T, Option<DaemonWslRollback>)>
 where
@@ -67,6 +77,12 @@ where
 {
     let place = &distribution.place;
     let distro = place.distro.as_str();
+    let target = Target {
+        spawner,
+        distro,
+        policy,
+        purpose: Purpose::Work,
+    };
     let installed = storage.store.installed(place.clone()).await?;
     let source = private_source(&storage.data, storage.is_isolated).await?;
     let bound = if distribution.is_running {
@@ -77,10 +93,10 @@ where
     let previous_home = installed
         .as_ref()
         .map_or("", |runtime| runtime.home.as_str());
-    let profile = timeout(bound, prepare(spawner, distro, &source, previous_home)).await??;
+    let profile = timeout(bound, prepare(target, &source, previous_home)).await??;
     let mount = format!("{}/{MOUNT_FOLDER}", data_path(&profile.home));
     let action = if profile.mounted { "verify" } else { "mount" };
-    mount_private(spawner, distro, &source, &profile, &mount, action).await?;
+    mount_private(target, &source, &profile, &mount, action).await?;
     // Digest folders are immutable. Keep the last working record through every failed step,
     // including cancellation while the distribution starts.
     let archive = archive(&profile.library).await;
@@ -100,22 +116,23 @@ where
         let copy_time = Duration::from_secs(bytes.div_ceil(4 * 1024 * 1024));
         timeout(
             READY_DEADLINE + copy_time,
-            install(spawner, distro, &archive, &folder, &profile.library),
+            install(target, &archive, &folder, &profile.library),
         )
         .await??;
-        let (child, executable) = start(spawner, distro, &current).await?;
+        let (child, executable) = start(target, &current).await?;
         let channel = handshake(child, executable, current.version.clone()).await?;
         Ok::<_, io::Error>((channel, current))
     }
     .await;
     match (attempt, previous) {
         (Ok((channel, current)), previous) => {
-            timeout(READY_DEADLINE, select(spawner, distro, &current, previous)).await??;
+            timeout(READY_DEADLINE, select(target, &current, previous)).await??;
             if installed.as_ref() != Some(&current) {
                 storage.store.record(place.clone(), current).await?;
             }
             Ok((channel, None))
         }
+        (Err(error), _) if policy == LaunchPolicy::RunningOnly => Err(error),
         (Err(error), None) => Err(error),
         (Err(error), Some(previous)) => {
             tracing::warn!(
@@ -144,8 +161,7 @@ where
             timeout(
                 READY_DEADLINE,
                 script(
-                    spawner,
-                    distro,
+                    target,
                     INSTALL,
                     &[
                         &runtime_folder(previous),
@@ -156,9 +172,9 @@ where
                 ),
             )
             .await??;
-            let (child, executable) = start(spawner, distro, previous).await?;
+            let (child, executable) = start(target, previous).await?;
             let channel = handshake(child, executable, previous.version.clone()).await?;
-            timeout(READY_DEADLINE, select(spawner, distro, previous, None)).await??;
+            timeout(READY_DEADLINE, select(target, previous, None)).await??;
             Ok((channel, Some(rollback)))
         }
     }
@@ -172,31 +188,23 @@ fn runtime_folder(runtime: &InstalledRuntime) -> String {
     )
 }
 
-async fn start(
-    spawner: &Spawner,
-    distro: &str,
-    runtime: &InstalledRuntime,
-) -> io::Result<(PipeChild, String)> {
+async fn start(target: Target<'_>, runtime: &InstalledRuntime) -> io::Result<(PipeChild, String)> {
     let binary = format!("{}/bin/sidekicks-daemon", runtime_folder(runtime));
     let mut start = command(&[
         "--cd",
         login_home(&runtime.home),
         "--distribution",
-        distro,
+        target.distro,
         "--exec",
         &binary,
         SERVER_MODE,
     ]);
     start.env("WSL_UTF8", "1");
-    Ok((
-        timeout(READY_DEADLINE, spawn(spawner, start)).await??,
-        binary,
-    ))
+    Ok((timeout(READY_DEADLINE, target.spawn(start)).await??, binary))
 }
 
 async fn select(
-    spawner: &Spawner,
-    distro: &str,
+    target: Target<'_>,
     current: &InstalledRuntime,
     previous: Option<&InstalledRuntime>,
 ) -> io::Result<()> {
@@ -206,7 +214,7 @@ async fn select(
     if let Some(previous) = previous.as_deref() {
         parameters.push(previous);
     }
-    script(spawner, distro, SELECT, &parameters).await?;
+    script(target, SELECT, &parameters).await?;
     Ok(())
 }
 
@@ -246,47 +254,36 @@ async fn private_source(data: &Path, is_isolated: bool) -> io::Result<Source> {
     .map_err(io::Error::other)?
 }
 
-async fn script(
-    spawner: &Spawner,
-    distro: &str,
-    program: &str,
-    parameters: &[&str],
-) -> io::Result<String> {
-    run_script(spawner, distro, program, parameters, false).await
+async fn script(target: Target<'_>, program: &str, parameters: &[&str]) -> io::Result<String> {
+    run_script(target, program, parameters, false).await
 }
 
 // The script travels through stdin. Only the fixed interpreter and positional arguments
 // pass through Windows command-line quoting, including paths with spaces or shell syntax.
 async fn run_script(
-    spawner: &Spawner,
-    distro: &str,
+    target: Target<'_>,
     program: &str,
     parameters: &[&str],
     root: bool,
 ) -> io::Result<String> {
     let program = program.replace("\r\n", "\n");
-    let mut arguments = vec!["--cd", "/", "--distribution", distro];
+    let mut arguments = vec!["--cd", "/", "--distribution", target.distro];
     if root {
         arguments.extend(["--user", "root"]);
     }
     arguments.extend(["--exec", "/bin/sh", "-s", "--"]);
     arguments.extend_from_slice(parameters);
-    let (status, bytes) = capture_input(spawner, &arguments, program.as_bytes()).await?;
+    let child = target.spawn(command(&arguments)).await?;
+    let (status, bytes) = capture_input(child, program.as_bytes()).await?;
     if !status.success() {
         return completed(status, decode(&bytes));
     }
     String::from_utf8(bytes).map_err(invalid_data)
 }
 
-async fn prepare(
-    spawner: &Spawner,
-    distro: &str,
-    source: &Source,
-    previous_home: &str,
-) -> io::Result<Profile> {
+async fn prepare(target: Target<'_>, source: &Source, previous_home: &str) -> io::Result<Profile> {
     let output = script(
-        spawner,
-        distro,
+        target,
         PREPARE,
         &[
             &source.isolated,
@@ -343,8 +340,7 @@ fn parse_profile(output: &str, isolated: &str) -> io::Result<Profile> {
 }
 
 async fn mount_private(
-    spawner: &Spawner,
-    distro: &str,
+    target: Target<'_>,
     source: &Source,
     profile: &Profile,
     mount: &str,
@@ -368,8 +364,7 @@ async fn mount_private(
     timeout(
         READY_DEADLINE,
         run_script(
-            spawner,
-            distro,
+            target,
             MOUNT,
             &[&source.path, mount, &uid, &gid, name, action, &source.owner],
             action != "verify",
@@ -393,6 +388,12 @@ pub(in crate::wsl) async fn remove_storage(
             "invalid distribution in the installation record",
         ));
     }
+    let target = Target {
+        spawner,
+        distro,
+        policy: LaunchPolicy::AllowBoot,
+        purpose: Purpose::Cleanup,
+    };
     let source = private_source(data, is_isolated).await?;
     let args = [
         source.isolated.as_str(),
@@ -408,7 +409,7 @@ pub(in crate::wsl) async fn remove_storage(
         BACKUP_DEFAULT_FOLDER_NAME,
         GUEST_HOME_SUFFIX,
     ];
-    let output = timeout(COLD_DEADLINE, script(spawner, distro, REMOVE, &args)).await??;
+    let output = timeout(COLD_DEADLINE, script(target, REMOVE, &args)).await??;
     if output == "absent" {
         return Ok(());
     }
@@ -417,8 +418,8 @@ pub(in crate::wsl) async fn remove_storage(
         return Err(invalid_data("the WSL installation changed owners"));
     }
     if profile.mounted {
-        let target = format!("{}/{MOUNT_FOLDER}", data_path(home));
-        mount_private(spawner, distro, &source, &profile, &target, "unmount").await?;
+        let mount = format!("{}/{MOUNT_FOLDER}", data_path(home));
+        mount_private(target, &source, &profile, &mount, "unmount").await?;
     }
     let mut removal = args.to_vec();
     removal.push("remove");
@@ -433,7 +434,7 @@ pub(in crate::wsl) async fn remove_storage(
         removal.extend(folders.iter().map(String::as_str));
         removal.push("private");
     }
-    timeout(COLD_DEADLINE, script(spawner, distro, REMOVE, &removal)).await??;
+    timeout(COLD_DEADLINE, script(target, REMOVE, &removal)).await??;
     Ok(())
 }
 
@@ -469,8 +470,7 @@ async fn archive(library: &str) -> io::Result<Archive> {
 }
 
 async fn install(
-    spawner: &Spawner,
-    distro: &str,
+    target: Target<'_>,
     archive: &Archive,
     folder: &str,
     library: &str,
@@ -480,8 +480,7 @@ async fn install(
         .to_str()
         .ok_or_else(|| invalid_data("invalid runtime archive path"))?;
     let result = script(
-        spawner,
-        distro,
+        target,
         INSTALL,
         &[folder, path, archive.digest.as_str(), library],
     )
@@ -502,13 +501,15 @@ async fn install(
         .ok_or_else(|| invalid_data(result.clone()))?;
     let linux_path = format!("{temporary}/bundle.tar.gz");
     let output = DistributionPath {
-        distro: distro.to_owned(),
+        distro: target.distro.to_owned(),
         linux_path: linux_path.clone(),
     }
     .windows_path();
-    if let Err(error) = copy_bundle(&archive.path, &output).await {
+    if let Err(error) = copy_bundle(target, &archive.path, &output).await {
         if let Some(folder) = output.parent()
-            && let Err(cleanup) = fs::remove_dir(folder).await
+            && let Err(cleanup) = target
+                .on_share(folder, |path| std::fs::remove_dir(path))
+                .await
         {
             tracing::warn!(
                 error = &cleanup as &dyn std::error::Error,
@@ -518,8 +519,7 @@ async fn install(
         return Err(error);
     }
     script(
-        spawner,
-        distro,
+        target,
         INSTALL,
         &[
             folder,
@@ -533,13 +533,73 @@ async fn install(
     Ok(())
 }
 
-async fn copy_bundle(input: &Path, output: &Path) -> io::Result<()> {
+impl Target<'_> {
+    async fn spawn(self, command: std::process::Command) -> io::Result<PipeChild> {
+        self.purpose.admit(self.spawner)?;
+        let pending = prepare_command(self.spawner, command).await?;
+        self.check().await?;
+        pending.resume()
+    }
+
+    // Queue the file operation before rechecking, so a stale status never
+    // survives a wait for a blocking worker. A cancelled task cannot start it.
+    async fn on_share<T: Send + 'static>(
+        self,
+        path: &Path,
+        work: fn(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let path = path.to_owned();
+        let spawner = self.spawner.clone();
+        let distro = self.distro.to_owned();
+        let policy = self.policy;
+        let purpose = self.purpose;
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let _cancel = cancelled.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let target = Target {
+                spawner: &spawner,
+                distro: &distro,
+                policy,
+                purpose,
+            };
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+                    checked = target.check() => checked,
+                }
+            })?;
+            if cancelled.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            work(&path)
+        })
+        .await?
+    }
+
+    // WSL lists and launches in separate operations. Recheck inside the launch
+    // lock before each command and access through the distribution's share.
+    async fn check(self) -> io::Result<()> {
+        if self.policy == LaunchPolicy::RunningOnly
+            && !super::is_running(self.spawner, self.distro, self.purpose).await?
+        {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "WSL stopped"));
+        }
+        self.purpose.admit(self.spawner)
+    }
+}
+
+async fn copy_bundle(target: Target<'_>, input: &Path, output: &Path) -> io::Result<()> {
     let mut input = fs::File::open(input).await?;
-    let mut destination = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(output)
+    let file = target
+        .on_share(output, |path| {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)
+        })
         .await?;
+    let mut destination = fs::File::from_std(file);
     let result = async {
         tokio::io::copy(&mut input, &mut destination).await?;
         destination.sync_all().await
@@ -547,7 +607,9 @@ async fn copy_bundle(input: &Path, output: &Path) -> io::Result<()> {
     .await;
     drop(destination);
     if result.is_err()
-        && let Err(cleanup) = fs::remove_file(output).await
+        && let Err(cleanup) = target
+            .on_share(output, |path| std::fs::remove_file(path))
+            .await
         && cleanup.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(

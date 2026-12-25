@@ -42,8 +42,9 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use client::woke;
 pub use client::{
-    configure, data_relative, distributions, is_isolated_host, is_live, observe, open, request,
-    request_if_running, rollback, running_distributions, statuses, stop, unavailable_since,
+    LaunchPolicy, configure, data_relative, distributions, is_isolated_host, is_live, observe,
+    open, request, request_for_check, request_if_running, rollback, running_distributions,
+    server_disconnect, statuses, stop, unavailable_since,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use guest::runtime_data;
