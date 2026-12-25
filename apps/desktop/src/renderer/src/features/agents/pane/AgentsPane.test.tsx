@@ -60,13 +60,20 @@ describe("the Sidekicks pane's list view", () => {
     const recorded = recordingCalls();
     await renderPane(recorded.calls);
 
+    fireEvent.click(screen.getByRole("button", { name: "Stop all running" }));
+    expect(recorded.stops).toStrictEqual([]);
+    expect(screen.getByText("Stop 3 running sidekicks?")).toBeDefined();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Stop all running" }));
+      fireEvent.click(screen.getByRole("button", { name: "Stop" }));
       await crossMacrotaskBoundary();
     });
 
     expect(recorded.stops).toStrictEqual([
-      { sessionId: "session-sidekicks-pane", interruptEverything: false },
+      {
+        sessionId: "session-sidekicks-pane",
+        interruptEverything: false,
+        confirmedRuns: [DOCS_RUN.childRunId, WORKER_HELPER.childRunId, EXPLORER_HELPER.childRunId],
+      },
     ]);
   });
 });
@@ -198,6 +205,7 @@ const EXPLORER_HELPER: ChildRunLink = {
 
 const SCRIPTED_TREE: AgentChildRunLinkListResponse = {
   children: [DOCS_RUN, WORKER_HELPER, EXPLORER_HELPER],
+  stopTargets: [DOCS_RUN.childRunId, WORKER_HELPER.childRunId, EXPLORER_HELPER.childRunId],
   counts: { live: 3, total: 3, waiting: 0 },
   interruptedTurns: [],
   rejectedCreates: [],

@@ -8,10 +8,16 @@
 // in its own view.
 
 import type { RunState } from "@ai-sidekicks/contracts/run/state";
+import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 
 import { RUN_CONTROL_PRESENTATION } from "../presentation.js";
+import { isMissingRun } from "../services/dispatch.js";
 import { offeredRunControls, type PaletteRunControl } from "../gating.js";
-import { type RunControlDispatchState } from "../hooks/useRunControlDispatch.js";
+import type {
+  RunControlAdmission,
+  RunControlDispatchState,
+} from "../hooks/useRunControlDispatch.js";
 
 /** The owner these rows are contributed under. One live at a time. */
 export const RUN_CONTROL_COMMAND_OWNER = "run-controls";
@@ -37,6 +43,8 @@ export interface RunControlCommandInput {
   readonly run: RunControlCommandRun | undefined;
   /** The one dispatcher and its in-flight latch. */
   readonly dispatchState: RunControlDispatchState;
+  /** Inline buttons own a local line. The palette takes its refusal through the command sink. */
+  readonly beginFeedback?: () => (failure: string) => void;
 }
 
 /** One row per control the run offers, in the row's own order; none with no run. */
@@ -64,7 +72,11 @@ export async function dispatchRunControlCommand(
   input: RunControlCommandInput,
 ): Promise<void> {
   const { run, dispatchState } = input;
-  if (run === undefined || run.runId !== row.runId) {
+  if (
+    run === undefined ||
+    run.runId !== row.runId ||
+    !offeredRunControls(run.state).includes(row.control)
+  ) {
     return;
   }
   // Bound to a `const` because a property access re-widens to the whole union across a
@@ -88,7 +100,29 @@ export async function dispatchRunControlCommand(
       }
     }
   });
-  if (admission.admitted) {
+  const report = admission.admitted ? input.beginFeedback?.() : undefined;
+  try {
+    await settleRunControl(admission, control);
+  } catch (error) {
+    if (!report) throw error;
+    report(refusedActWords(control, coerceToRefusal(error, "run-control")));
+  }
+}
+
+/** A repeated press can yield to the first. Send now needs its own item sent ahead. */
+export async function settleRunControl(
+  admission: RunControlAdmission,
+  control: PaletteRunControl,
+  deliverFirst?: string,
+): Promise<void> {
+  if (!admission.admitted) {
+    if (deliverFirst === undefined) return;
+    throw new Error("Another interrupt is pending for this run");
+  }
+  try {
     await admission.settled;
+  } catch (error) {
+    if (control === "interrupt" && deliverFirst === undefined && isMissingRun(error)) return;
+    throw error;
   }
 }

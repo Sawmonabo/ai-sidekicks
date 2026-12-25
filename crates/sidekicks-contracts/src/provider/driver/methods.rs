@@ -36,6 +36,8 @@ ts_constants! {
     pub const PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN: usize = 64;
     /// The refusal of a provider operation that outlived its deadline.
     PROVIDER_TIMEOUT_CODE = RefusalCode::ProviderTimeout;
+    /// The provider is unavailable for this request.
+    PROVIDER_UNAVAILABLE_CODE = RefusalCode::ProviderUnavailable;
 }
 
 /// The lead's destination and optional model pick. An existing session supplies the folder and

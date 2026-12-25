@@ -59,11 +59,7 @@ export function ChildRunList(props: {
           preview={preview}
           definition={props.markOf(row.link)}
           hueTokenName={hueTokenNameOf(sessionStore, row.link)}
-          stopFailure={
-            isRunSettled(row.link.state)
-              ? undefined
-              : props.stopFailures?.get(linkMemberKeyOf(row.link))
-          }
+          stopFailure={props.stopFailures?.get(row.link.childRunId)}
           isDispatcherMissing={members !== undefined && isDispatcherMissing(row, members)}
           nowEpochMilliseconds={now}
         />
@@ -142,7 +138,7 @@ function ChildRunRow(props: {
   readonly hueTokenName: string | undefined;
   readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
   readonly nowEpochMilliseconds: number;
-  /** The daemon's reason the last stop could not stop this child; absent where it could. */
+  /** The stop's failure line for this child, absent where the stop worked. */
   readonly stopFailure: string | undefined;
   /** Whether the agent that dispatched it is missing from the tree. */
   readonly isDispatcherMissing: boolean;
@@ -260,7 +256,7 @@ function ChildRunRow(props: {
           <span className="meridian-child-runs__result">{head.result}</span>
         )}
         {props.stopFailure === undefined ? null : (
-          <span className="meridian-child-runs__failed">{`Couldn't stop · ${props.stopFailure}`}</span>
+          <span className="meridian-child-runs__failed">{props.stopFailure}</span>
         )}
         <HelperMoveFailure child={link} />
         <span className="meridian-child-runs__foot">

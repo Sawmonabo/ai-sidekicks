@@ -1,8 +1,7 @@
 //! A person's controls on a session's helpers: one helper of a run, named by its handle, is
-//! refused by the run it belongs to, then that run's version, then the handle, and interrupted,
+//! checked against the parent run, its own run and the parent's version, then interrupted,
 //! paused or continued through its own run by the service that does so to any run; the stop of
-//! every agent a session dispatched sweeps the session's tree and appends one flow row naming the
-//! agents it reached.
+//! every agent a session dispatched sweeps the session's tree and records the agents it reached.
 
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ use sidekicks_contracts::run::children::{
     AgentChildRunInterruptRequest, AgentChildRunInterruptResponse,
     AgentChildRunPausedUpdateNotPaused, AgentChildRunPausedUpdatePaused,
     AgentChildRunPausedUpdateRequest, AgentChildRunPausedUpdateResponse,
-    AgentChildRunStopAllRequest, AgentChildRunStopAllResponse, ChildStopOutcome,
+    AgentChildRunStopAllRequest, AgentChildRunStopAllResponse, ChildStopFailure, ChildStopOutcome,
 };
 use sidekicks_contracts::run::control::{AgentRunPauseRequest, AgentRunResumeRequest};
 use sidekicks_contracts::run::events::{AgentChildrenStoppedPayload, InterventionActor};
@@ -40,11 +39,12 @@ use sidekicks_store::events::session::appender::{
 };
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
+use crate::agent_tree::read::interruptions::can_stop;
 use crate::agent_tree::read::{AgentTreeReadError, resolve_child};
 use crate::agent_tree::store::read_node;
-use crate::agent_tree::sweep::{AgentTreeSweep, AgentTreeSweepError, SweepRoot};
+use crate::agent_tree::sweep::{AgentTreeSweep, AgentTreeSweepError, DescendantStop, SweepRoot};
 use crate::agents::projection::read_agent_row;
-use crate::driver_resolution::read_session_provider;
+use crate::directory::lookups::session_exists;
 use crate::interventions::service::InterventionService;
 use crate::interventions::service::errors::InterventionError;
 use crate::run::pause::{RunPauseControl, RunPauseError};
@@ -83,9 +83,6 @@ pub enum ChildRunControlError {
         /// The session asked for.
         session_id: SessionId,
     },
-    /// No driver answers the provider the session's lead runs on.
-    #[error("no driver answers the provider of the session's lead")]
-    LeadProvider(#[source] DomainError),
     /// The session's agents could not be read, so none was stopped.
     #[error(transparent)]
     Sweep(#[from] AgentTreeSweepError),
@@ -116,8 +113,6 @@ pub struct ChildRunControls {
     continued: Arc<dyn ContinuedMessages>,
     // Stops every agent a session dispatched.
     sweep: AgentTreeSweep,
-    // The registered drivers, whose descriptor gives the stop's flow row its word.
-    providers: Arc<ProviderRegistry>,
     // The session's log, which takes the stop's flow row.
     appender: Arc<SessionEventAppender>,
     // Where a damaged session's reads stop.
@@ -152,7 +147,7 @@ impl ChildRunControls {
     ) -> Self {
         let sweep = AgentTreeSweep::new(
             Arc::clone(&pool),
-            Arc::clone(&providers),
+            providers,
             interventions.clone(),
             Arc::clone(&appender),
         );
@@ -162,7 +157,6 @@ impl ChildRunControls {
             pauses,
             continued,
             sweep,
-            providers,
             appender,
             read_damaged_from_sequence,
         }
@@ -181,19 +175,26 @@ impl ChildRunControls {
     ) -> Result<AgentChildRunInterruptResponse, ChildRunControlError> {
         let AgentChildRunInterruptRequest {
             target_run_id,
+            child_run_id,
             child_handle,
             expected_run_version,
             client_idempotency_key,
             deliver_first,
         } = request;
         let (own_run_id, own_version) = match self
-            .child_standing(target_run_id, child_handle.clone(), expected_run_version)
+            .child_standing(
+                target_run_id,
+                child_run_id,
+                child_handle.clone(),
+                expected_run_version,
+            )
             .await?
         {
             ChildStanding::Ended(state) => {
                 return Ok(AgentChildRunInterruptResponse {
                     child_handle,
                     state,
+                    already_ended: true,
                 });
             }
             ChildStanding::Live {
@@ -225,6 +226,7 @@ impl ChildRunControls {
                 Ok(AgentChildRunInterruptResponse {
                     child_handle,
                     state,
+                    already_ended: false,
                 })
             }
             // Refused or outdated: a child that ended meanwhile answers its end.
@@ -235,6 +237,7 @@ impl ChildRunControls {
                     Ok(AgentChildRunInterruptResponse {
                         child_handle,
                         state,
+                        already_ended: true,
                     })
                 } else {
                     Err(provider_refused)
@@ -261,6 +264,7 @@ impl ChildRunControls {
     ) -> Result<AgentChildRunPausedUpdateResponse, ChildRunControlError> {
         let AgentChildRunPausedUpdateRequest {
             target_run_id,
+            child_run_id,
             child_handle,
             paused,
             expected_run_version,
@@ -269,7 +273,12 @@ impl ChildRunControls {
             reason: AgentChildRunControlRefusedReason::ChildEnded,
         };
         let (own_run_id, own_version, state) = match self
-            .child_standing(target_run_id, child_handle.clone(), expected_run_version)
+            .child_standing(
+                target_run_id,
+                child_run_id,
+                child_handle.clone(),
+                expected_run_version,
+            )
             .await?
         {
             ChildStanding::Ended(_) => return Err(child_ended()),
@@ -325,80 +334,120 @@ impl ChildRunControls {
         }
     }
 
-    /// Stops every live or interrupted agent the session `request` names dispatched, at every
-    /// depth, a helper an earlier lead run left running included, each stop from `actor`; then
-    /// appends one `agent.children.stopped` whose word is the lead's provider's and whose names
-    /// are the agents stopped, in dispatch order. Answers each agent's own outcome in dispatch
-    /// order. Refuses `session.notFound` before anything is stopped; fails when the agents cannot
-    /// be read or the row is not kept.
+    /// Checks the confirmed list before stopping any child. Interrupt everything instead reaches
+    /// the whole current tree. A failure recording the results leaves the individual answers intact.
     pub async fn stop_all(
         &self,
         request: AgentChildRunStopAllRequest,
         actor: InterventionActor,
     ) -> Result<AgentChildRunStopAllResponse, ChildRunControlError> {
         let session_id = request.session_id;
-        let (provider, _) = read_session_provider::<ChildRunControlError>(
-            &self.pool,
-            &*self.read_damaged_from_sequence,
-            session_id,
-        )
-        .await?
-        .ok_or(ChildRunControlError::SessionNotFound { session_id })?;
-        let word = self
-            .providers
-            .descriptor(&provider)
-            .map_err(ChildRunControlError::LeadProvider)?
-            .stop_all_row_word;
-        let read_bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
-        let children = self
-            .sweep
-            .stop_descendants(session_id, SweepRoot::Session, None, read_bound, actor)
-            .await?;
-        // A failed stop carries its failure on its own row, so only the stopped are named.
-        let reached: Vec<_> = children
-            .iter()
-            .filter_map(|outcome| match outcome {
-                ChildStopOutcome::Stopped { child, .. } => Some(child.clone()),
-                ChildStopOutcome::AlreadyEnded { .. } | ChildStopOutcome::Failed { .. } => None,
-            })
-            .collect();
-        let (reached, names) = self
+        let exists = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                let mut names = Vec::new();
-                for member in &reached {
-                    let name = match member {
-                        AgentTreeMember::Agent { agent_id } => {
-                            read_agent_row(reader, agent_id)?.map(|row| row.name.into_string())
-                        }
-                        AgentTreeMember::ProviderChild { child_handle, .. } => {
-                            read_node(reader, child_handle)?.and_then(|node| node.role)
-                        }
-                    };
-                    if let Some(name) = name {
-                        names.push(name);
-                    }
-                }
-                Ok::<_, ChildRunControlError>((reached, names))
+                session_exists(reader, &session_id).map_err(ChildRunControlError::from)
             })
             .await?;
-        let draft = SessionEventDraft::of_session(
-            session_id,
-            &SessionEvent::AgentChildrenStopped(AgentChildrenStoppedPayload {
-                word,
-                reached,
-                names,
-            }),
-        )
-        .map_err(SessionEventEmitError::from)?;
-        self.appender
-            .append(draft, SessionEventLinkage::default())
+        if !exists {
+            return Err(ChildRunControlError::SessionNotFound { session_id });
+        }
+        let read_bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        let mut targets = self
+            .sweep
+            .targets(session_id, SweepRoot::Session, None, read_bound)
+            .await?;
+        targets.retain(|target| {
+            can_stop(
+                target.state,
+                matches!(target.stop, DescendantStop::Helper { .. }),
+            )
+        });
+        if !request.interrupt_everything
+            && (targets.is_empty()
+                || !targets
+                    .iter()
+                    .map(|target| target.run_id())
+                    .eq(request.confirmed_runs))
+        {
+            return Ok(AgentChildRunStopAllResponse {
+                children: Vec::new(),
+                sessions: Vec::new(),
+                children_failure: Some(ChildStopFailure::TargetsChanged),
+            });
+        }
+        let children = self.sweep.stop_targets(session_id, targets, actor).await;
+        let children_failure = self
+            .record_stops(session_id, &children)
             .await
-            .map_err(SessionEventEmitError::from)?;
+            .err()
+            .map(|error| {
+                tracing::error!(%error, "Could not record the sidekick stops");
+                ChildStopFailure::RecordingFailed
+            });
         Ok(AgentChildRunStopAllResponse {
             children,
             sessions: Vec::new(),
+            children_failure,
         })
+    }
+
+    // Keep the order of the stopped agents even when their drivers applied different stops.
+    async fn record_stops(
+        &self,
+        session_id: SessionId,
+        children: &[ChildStopOutcome],
+    ) -> Result<(), ChildRunControlError> {
+        let mut rows = Vec::<AgentChildrenStoppedPayload>::new();
+        for outcome in children {
+            let ChildStopOutcome::Stopped { child, state, .. } = outcome else {
+                continue;
+            };
+            if let Some(row) = rows.last_mut().filter(|row| row.word == *state) {
+                row.reached.push(child.clone());
+            } else {
+                rows.push(AgentChildrenStoppedPayload {
+                    word: *state,
+                    reached: vec![child.clone()],
+                    names: Vec::new(),
+                });
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let drafts = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let mut drafts = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    for member in &row.reached {
+                        let name = match member {
+                            AgentTreeMember::Agent { agent_id } => {
+                                read_agent_row(reader, agent_id)?.map(|row| row.name.into_string())
+                            }
+                            AgentTreeMember::ProviderChild { child_handle, .. } => {
+                                read_node(reader, child_handle)?.and_then(|node| node.role)
+                            }
+                        };
+                        if let Some(name) = name {
+                            row.names.push(name);
+                        }
+                    }
+                    let draft = SessionEventDraft::of_session(
+                        session_id,
+                        &SessionEvent::AgentChildrenStopped(row),
+                    )
+                    .map_err(SessionEventEmitError::from)?;
+                    drafts.push((draft, SessionEventLinkage::default()));
+                }
+                Ok::<_, ChildRunControlError>(drafts)
+            })
+            .await?;
+        self.appender
+            .append_together(drafts)
+            .await
+            .map_err(SessionEventEmitError::from)?;
+        Ok(())
     }
 
     // Where the child `child_handle` of `target_run_id` stands, refused as a control refuses an
@@ -406,6 +455,7 @@ impl ChildRunControls {
     async fn child_standing(
         &self,
         target_run_id: RunId,
+        child_run_id: RunId,
         child_handle: ChildHandle,
         expected_run_version: SafeInt<0>,
     ) -> Result<ChildStanding, ChildRunControlError> {
@@ -415,13 +465,16 @@ impl ChildRunControls {
                 let run = runs.read_run(&target_run_id)?.ok_or(RunRefusal::NotFound {
                     run_id: target_run_id,
                 })?;
-                require_expected_version(target_run_id, &run, expected_run_version)?;
                 let child = resolve_child(reader, &run.session_id, &child_handle)?
-                    .filter(|child| child.parent_run_id == target_run_id)
+                    .filter(|child| {
+                        child.parent_run_id == target_run_id
+                            && child.node.own_run_id == child_run_id
+                    })
                     .ok_or(ChildRunControlError::ChildNotFound { child_handle })?;
                 if child.state.is_terminal() {
                     return Ok(ChildStanding::Ended(child.state));
                 }
+                require_expected_version(target_run_id, &run, expected_run_version)?;
                 let own_run_id = child.node.own_run_id;
                 let own_run = runs
                     .read_run(&own_run_id)?
@@ -473,7 +526,6 @@ impl From<ChildRunControlError> for HandlerError {
                 Self::Refused(session_not_found(&session_id))
             }
             fault @ (ChildRunControlError::Pause(_)
-            | ChildRunControlError::LeadProvider(_)
             | ChildRunControlError::Sweep(_)
             | ChildRunControlError::Row(_)
             | ChildRunControlError::Tree(_)

@@ -138,6 +138,9 @@ type ChildRunLink =
     };
 interface AgentChildRunLinkListResponse {
   children: ChildRunLink[];
+  // In dispatch order, including held helpers that can still be stopped. Stop all running
+  // confirms this list and sends it unchanged as confirmedRuns.
+  stopTargets: RunId[];
   // The Sidekicks badge's figures — children running now, children dispatched in all, and children
   // waiting on an approval — supplied by the daemon because the screen may hold only part of the list.
   counts: { live: number; total: number; waiting: number };

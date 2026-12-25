@@ -3,7 +3,7 @@
 
 use sidekicks_agent::tools::session::stop::SessionStopResult;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::run::children::SessionInterruptOutcome;
+use sidekicks_contracts::run::children::{SessionInterruptOutcome, stop_failure_reason};
 use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
@@ -170,17 +170,11 @@ impl SessionMessageService {
             .await;
         let lead = self.interrupt_current(session, actor.clone()).await;
         let run = lead.as_ref().ok().copied().flatten();
-        let mut outcomes = vec![SessionInterruptOutcome {
-            session_id: session,
-            failure: lead.err().map(|error| error.to_string()),
-        }];
+        let mut outcomes = vec![interrupt_outcome(session, lead.err())];
         for peer in peers {
             let session_id = peer.peer_session_id;
             let result = self.interrupt_peer(session, run, peer, actor.clone()).await;
-            outcomes.push(SessionInterruptOutcome {
-                session_id,
-                failure: result.err().map(|error| error.to_string()),
-            });
+            outcomes.push(interrupt_outcome(session_id, result.err()));
         }
         drop(gates);
         Ok(outcomes)
@@ -374,6 +368,22 @@ impl SessionMessageService {
             }
         }
         Ok(())
+    }
+}
+
+fn interrupt_outcome(
+    session_id: SessionId,
+    error: Option<SessionSendError>,
+) -> SessionInterruptOutcome {
+    SessionInterruptOutcome {
+        session_id,
+        failure: error.map(|error| {
+            stop_failure_reason(match &error {
+                SessionSendError::Refused(reason) => reason,
+                SessionSendError::Provider(refusal) => refusal.code.as_str(),
+                _ => "",
+            })
+        }),
     }
 }
 

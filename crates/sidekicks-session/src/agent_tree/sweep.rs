@@ -14,6 +14,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 
+use crate::agent_tree::read::interruptions::can_stop;
 use crate::agent_tree::read::{AgentTreeReadError, SessionTree, StoredRun, dispatch_order};
 use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
 
@@ -44,6 +45,15 @@ pub struct Descendant {
     pub state: RunState,
     /// What its stop needs.
     pub stop: DescendantStop,
+}
+
+impl Descendant {
+    /// The run shown in the confirmation. A reusable helper handle is not a run identity.
+    pub(super) fn run_id(&self) -> RunId {
+        match &self.stop {
+            DescendantStop::Run { run_id } | DescendantStop::Helper { run_id, .. } => *run_id,
+        }
+    }
 }
 
 /// What the stop of one descendant needs.
@@ -101,12 +111,12 @@ pub fn read_descendants(
     while let Some(parent_run_id) = walk.pop_front() {
         for &(run_id, run) in children_of.get(&parent_run_id).into_iter().flatten() {
             walk.push_back(run_id);
-            let is_stoppable = !run.state.is_terminal() || run.state == RunState::Interrupted;
             let is_after = started_after.is_none_or(|after| {
                 run.queued_sequence
                     .is_some_and(|queued_sequence| queued_sequence > after)
             });
-            if !(is_stoppable && is_after) {
+            // Internal sweeps include every interrupted run for their already-ended receipt.
+            if !(can_stop(run.state, true) && is_after) {
                 continue;
             }
             match run.reached_by {

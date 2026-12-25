@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import type {
-  AgentCommandBackgroundTarget,
-  CommandId,
-  RunningCommand,
+import {
+  AGENT_COMMAND_NOT_IN_FOREGROUND_CODE,
+  type AgentCommandBackgroundTarget,
+  type CommandId,
+  type RunningCommand,
 } from "@ai-sidekicks/contracts/command";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import { AGENT_CHILD_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/run/children";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -340,7 +342,7 @@ class SessionCommands {
 }
 
 function momentPassed(code: string): boolean {
-  return code === "agent.command.notInForeground" || code === "agent.childRun.notFound";
+  return code === AGENT_COMMAND_NOT_IN_FOREGROUND_CODE || code === AGENT_CHILD_RUN_NOT_FOUND_CODE;
 }
 
 function isForegroundHelper(child: ChildRunLink | undefined, target: HelperTarget): boolean {

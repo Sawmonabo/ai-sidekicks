@@ -5,10 +5,22 @@
 // its figures. The tree is one read of the daemon's child-run links, held by the session's models
 // for as long as this list is mounted and asked again on every run, helper or refused-create event.
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
-import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import type {
+  AgentChildRunLinkListResponse,
+  ChildRunLink,
+} from "@ai-sidekicks/contracts/orchestration";
 import type { AgentChildRunStopAllResponse } from "@ai-sidekicks/contracts/run/children";
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { ChildRunView } from "./ChildRunView.js";
@@ -22,7 +34,11 @@ import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
+import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import type { ChildRunLinksRead } from "#renderer/services/daemon/child-run-links.js";
@@ -33,12 +49,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { stopsFor } from "#renderer/store/session/stops.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import {
-  childRunTreeRows,
-  memberKeyOf,
-  parentKeyOf,
-  type ChildRunTreeRow,
-} from "../child-run-tree.js";
+import { childRunTreeRows, parentKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
 import { type AgentsPaneModels } from "../models.js";
 
 /** What the list reads from and acts through: the session's models, its bridge and the stop. */
@@ -52,6 +63,7 @@ export interface ChildRunTreeProps {
 /** The session's dispatched children as the bar and one tree, or the line saying why there is none. */
 export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   const clock = useClock();
+  const announce = useAnnounce();
   const read = useChildRunLinksLease(props.models);
   const disclosure = useChildRunDisclosure(props.models.sessionId);
   const frameStore = props.context?.frameStore;
@@ -78,19 +90,22 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     read?.refresh("user-request");
   }, [read]);
   const [isFinishedHidden, setFinishedHidden] = useState(false);
-  // Each child the last stop could not stop, by its member key, with the daemon's reason.
+  // Each child the last stop could not stop, by the exact run the daemon targeted.
   const stops = stopsFor(props.models.subject.sessionStore);
-  const { response, busy } = useSyncExternalStore(stops.subscribe, stops.snapshot);
-  const stopFailures = useMemo(
-    () => (response === undefined ? NO_STOP_FAILURES : stopFailuresOf(response)),
-    [response],
-  );
+  const { response, busy, summary, turn } = useSyncExternalStore(stops.subscribe, stops.snapshot);
   // The pane remounts with its models. Keep the last tree while a refresh is retried.
-  const [last, setLast] = useState<readonly ChildRunLink[]>();
+  const [last, setLast] = useState<AgentChildRunLinkListResponse>();
   useEffect(() => {
-    if (state.kind === "loaded") setLast(state.value.children);
+    if (state.kind === "loaded") setLast(state.value);
   }, [state]);
-  const links = state.kind === "loaded" ? state.value.children : (last ?? NO_LINKS);
+  const current = state.kind === "loaded" ? state.value : undefined;
+  const shownTree = current ?? last;
+  const links = shownTree?.children ?? NO_LINKS;
+  const stopFailures = useMemo(
+    () =>
+      response && shownTree ? stopFailuresOf(response, shownTree.stopTargets) : NO_STOP_FAILURES,
+    [response, shownTree],
+  );
   const tree = useMemo(() => childRunTreeRows(links), [links]);
   const { rows, markOf } = useChildRows(props.bridge, sessionId, tree);
   // A finished dispatcher stays on the path to any live descendant, at its original depth.
@@ -99,13 +114,17 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     const shown = new Set<string>();
     for (let i = rows.length - 1; i >= 0; i -= 1) {
       const row = rows[i]!;
-      if (shown.has(row.key) || !isRunSettled(row.link.state)) {
+      if (
+        shown.has(row.key) ||
+        !isRunSettled(row.link.state) ||
+        stopFailures.has(row.link.childRunId)
+      ) {
         shown.add(row.key);
         shown.add(parentKeyOf(row.link));
       }
     }
     return rows.filter((row) => shown.has(row.key));
-  }, [isFinishedHidden, rows]);
+  }, [isFinishedHidden, rows, stopFailures]);
   const selectedRun =
     selected?.kind === "agent"
       ? links.findLast((link) => link.kind === "run" && link.agentId === selected.id)?.childRunId
@@ -127,8 +146,6 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
       open(shown.link);
     }
   }, [shown, state.kind, selected?.kind, selectedRun, open]);
-  const isAnyLive = links.some((link) => !isRunSettled(link.state));
-
   const failed = state.kind === "failed" && state.retryStanding === "spent";
   const name = shown?.link.head.agentName;
   const title = TITLE_BY_PANE_KIND.agents;
@@ -173,17 +190,23 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     body = (
       <>
         <ChildRunBar
-          isAnyLive={isAnyLive}
+          live={current?.counts.live}
+          targets={current?.stopTargets}
+          summary={turn === undefined ? summary : undefined}
+          dismiss={stops.dismiss}
           isStopping={busy}
           isFinishedHidden={isFinishedHidden}
           onFinishedHiddenChange={setFinishedHidden}
-          stopAll={() =>
-            stops.stop(() =>
-              props.stopAllChildRuns(props.bridge, {
+          stopAll={(confirmedRuns) =>
+            stops.stop(async () => {
+              const result = await props.stopAllChildRuns(props.bridge, {
                 sessionId: heldIdAsWireId<SessionId>(props.models.sessionId),
                 interruptEverything: false,
-              }),
-            )
+                confirmedRuns: [...confirmedRuns],
+              });
+              if (result.childrenFailure === "targetsChanged") readAgain();
+              return result;
+            }, announce)
           }
         />
         <ChildRunList
@@ -283,34 +306,69 @@ function useChildRunLinksLease(models: AgentsPaneModels): ChildRunLinksRead | un
  * stop per child at every depth, and the `Hide finished` toggle. A refused stop is said here.
  */
 function ChildRunBar(props: {
-  readonly isAnyLive: boolean;
+  readonly live: number | undefined;
+  readonly targets: readonly RunId[] | undefined;
+  readonly summary: string | undefined;
+  readonly dismiss: () => void;
   readonly isStopping: boolean;
   readonly isFinishedHidden: boolean;
   readonly onFinishedHiddenChange: (isHidden: boolean) => void;
-  readonly stopAll: () => Promise<void>;
+  readonly stopAll: (targets: readonly RunId[]) => Promise<void>;
 }): React.JSX.Element {
   const [stopRefusalLine, setStopRefusalLine] = useState<string | undefined>(undefined);
-  const { stopAll } = props;
-  const pressStopAll = useCallback(() => {
+  const [asking, setAsking] = useState<string>();
+  const stopButton = useRef<HTMLButtonElement>(null);
+  const restore = useRef(false);
+  const announce = useAnnounce();
+  const { stopAll, live, targets } = props;
+  const offered = live && targets?.length ? structuralKey(targets) : undefined;
+  const confirming =
+    targets !== undefined && asking !== undefined && asking === offered && !props.isStopping;
+  useLayoutEffect(() => {
+    if (confirming) return;
+    setAsking(undefined);
+    if (restore.current) stopButton.current?.focus();
+    restore.current = false;
+  }, [confirming]);
+  const close = () => {
+    restore.current = true;
+    setAsking(undefined);
+  };
+  const pressStopAll = () => {
+    if (!confirming) return;
+    close();
     setStopRefusalLine(undefined);
-    stopAll().catch((error: unknown) => {
+    stopAll(targets).catch((error: unknown) => {
       // Anything but a refusal is a fault of the app's own, left to the window's unhandled
       // rejection report rather than worded as a stop the daemon refused.
       if (!(error instanceof RefusalError)) {
         throw error;
       }
-      const { code, detail } = error.refusal;
-      setStopRefusalLine(`Couldn't stop · ${refusalCause(code, undefined, detail)}`);
+      const words = refusedActWords("stop", error.refusal);
+      setStopRefusalLine(words);
+      announce(words, "assertive");
     });
-  }, [stopAll]);
+  };
   return (
     <div className="meridian-child-runs__bar">
-      {props.isAnyLive ? (
+      {confirming ? (
+        <StopAllQuestion
+          count={targets.length}
+          allRunning={live === targets.length}
+          onStop={pressStopAll}
+          onCancel={close}
+        />
+      ) : offered !== undefined ? (
         <button
+          ref={stopButton}
           type="button"
           className="meridian-clickable-word"
-          disabled={props.isStopping}
-          onClick={pressStopAll}
+          aria-disabled={props.isStopping}
+          onClick={() => {
+            if (props.isStopping) return;
+            setStopRefusalLine(undefined);
+            setAsking(offered);
+          }}
         >
           Stop all running
         </button>
@@ -326,22 +384,62 @@ function ChildRunBar(props: {
       >
         {props.isFinishedHidden ? "Show finished" : "Hide finished"}
       </button>
-      {props.isFinishedHidden && !props.isAnyLive ? (
+      {props.isFinishedHidden && live === 0 ? (
         <span className="meridian-child-runs__foot">All finished</span>
       ) : null}
-      {stopRefusalLine === undefined || !props.isAnyLive ? null : (
-        <p className="meridian-child-runs__failed">{stopRefusalLine}</p>
+      {stopRefusalLine === undefined && props.summary === undefined ? null : (
+        <p className="meridian-child-runs__failed">
+          {stopRefusalLine ?? props.summary}{" "}
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-label="Dismiss this notice"
+            onClick={() => {
+              setStopRefusalLine(undefined);
+              props.dismiss();
+              stopButton.current?.focus();
+            }}
+          >
+            <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+          </button>
+        </p>
       )}
     </div>
   );
 }
 
-/** Each child the stop could not stop, by its member key. */
-function stopFailuresOf(response: AgentChildRunStopAllResponse): ReadonlyMap<string, string> {
+function StopAllQuestion(props: {
+  readonly count: number;
+  readonly allRunning: boolean;
+  readonly onStop: () => void;
+  readonly onCancel: () => void;
+}): React.JSX.Element {
+  const confirm = useInlineConfirm(props.onCancel, "last-button");
+  const question = `Stop ${quantity(props.count, props.allRunning ? "running sidekick" : "sidekick")}?`;
+  return (
+    <div className="meridian-child-runs__bar" role="group" aria-label={question} {...confirm}>
+      <span>{question}</span>
+      <button type="button" className="meridian-clickable-word" onClick={props.onStop}>
+        Stop
+      </button>
+      <button type="button" className="meridian-clickable-word" onClick={props.onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
+/** A held helper can still be stopped. A later run of that helper has its own result. */
+function stopFailuresOf(
+  response: AgentChildRunStopAllResponse,
+  targets: readonly RunId[],
+): ReadonlyMap<string, string> {
   const failures = new Map<string, string>();
+  const byRun = new Set(targets);
   for (const outcome of response.children) {
-    if (outcome.outcome === "failed") {
-      failures.set(memberKeyOf(outcome.child), outcome.reason);
+    if (outcome.outcome !== "failed") continue;
+    if (byRun.has(outcome.childRunId)) {
+      failures.set(outcome.childRunId, refusedActWords("stop", { code: outcome.reason }));
     }
   }
   return failures;

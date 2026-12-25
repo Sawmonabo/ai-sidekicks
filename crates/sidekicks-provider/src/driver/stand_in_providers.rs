@@ -11,7 +11,6 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::McpTransport;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_platforms::{KeychainSignIn, SystemFolders};
 
 use crate::driver::agent_tools::{
@@ -88,7 +87,6 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         conversation_bytes: None,
     },
     standard_output_speed: "standard",
-    stop_all_row_word: ChildStoppedState::Stopped,
     output_speed_levels: Some(&["standard", "fast"]),
     switch_boundaries: TURN_BOUNDARY_SWITCHES,
     settings_environment: &[],
@@ -186,7 +184,6 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         conversation_bytes: Some(2_000_000),
     },
     standard_output_speed: "default",
-    stop_all_row_word: ChildStoppedState::Interrupted,
     output_speed_levels: None,
     switch_boundaries: TURN_BOUNDARY_SWITCHES,
     settings_environment: &[],

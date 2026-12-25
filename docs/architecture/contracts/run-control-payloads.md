@@ -296,8 +296,7 @@ interface AgentQueueItemReorderRequest {
 // SAME intent.
 type AgentRunInterveneRequest =
   | {
-      // The lead's interrupt. `Interrupt everything` is this arm on the lead's run plus
-      // `agent.childRun.stopAll` on its session (§Run-Control Method-Name Registry below).
+      // A lead interrupt. Interrupt everything uses agent.childRun.stopAll instead.
       type: "interrupt";
       targetRunId: RunId;
       expectedRunVersion: number;
@@ -415,11 +414,8 @@ interface SessionRestoreStops {
 interface InterventionResponseBase {
   interventionId: InterventionId;
   interventionType: InterventionType;
-  // post-application run counter (D-002-1) — the caller threads this into the next intervention's
-  // `expectedRunVersion`. Carried on the response because an applied native steer advances the run
-  // version WITHOUT an `agent.run.*` state change (Spec-003 §Driver-Level Steer Mechanics), so for
-  // that path the response is the only place the caller can read the fresh comparand.
-  runVersion: number;
+  runVersion: number; // Use this counter on the next request, even without a state event.
+  runEnded?: boolean; // A stale interruption of a finished run needs no second stop.
 }
 // A `rejected` answer always carries its `rejectionReason` and a `failed` one its `failureReason`;
 // no other state carries a reason. No state carries a result: what an intervention did reaches the
@@ -782,18 +778,9 @@ interface RunQueueStreamFrame {
   changes: RunQueueStreamChange[];
 }
 
-// A child's three controls: the session's own steer, interrupt and pause addressed at one child
-// (Spec-003 §Required Behavior). A steer names the helper itself, its session and `childHandle`, so
-// it reaches a helper whose parent run has ended, which the daemon carries through the parent's
-// current run; an interrupt and a pause reach only a live child, addressed by the run it belongs
-// to, `targetRunId`, PLUS `childHandle`, the handle the daemon's parent-to-child index holds for
-// the provider's own subagent — never a bare child id. `childHandle` names only a provider's own
-// subagent: a child the daemon bridges as a run of its own is steered, interrupted and paused
-// through that run's own verbs. The interrupt and the pause carry the same guards as
-// AgentRunInterveneRequest, on the run the child belongs to; the steer carries the idempotency key
-// alone. A `childHandle` that names no child of the run is `agent.childRun.notFound`; any other
-// refusal is `agent.childRun.controlRefused` with `reason` `childEnded` | `providerRefused`, shared
-// by all of them; a lost hold is a result, never a refusal.
+// A steer addresses a reusable helper handle. Interrupt and pause also bind its exact run,
+// parent run and parent version. A missing child answers agent.childRun.notFound.
+// agent.childRun.controlRefused distinguishes childEnded from providerRefused.
 interface AgentChildRunSteerRequest {
   sessionId: SessionId;
   childHandle: ChildHandle;
@@ -803,23 +790,15 @@ interface AgentChildRunSteerRequest {
   // new message at the end of the child's queue, and the failed one reads `superseded`.
   replacesQueueItemId?: QueueItemId;
 }
-// A child's steer goes onto the child's own queue, held by the daemon, so it answers as a queue
-// send does (AgentQueueItemCreateResponse), and the child's pending rows take the lead's four
-// actions: reorder, `Edit`, `Remove` and `Send now`. A steer into an interrupted child whose own
-// parent run carries it continues the child's run; a steer into an ended child (completed, failed
-// or stopped), or one that goes through a new parent run, starts the helper's next run under the
-// parent's current run. An interrupt reaches that child only; its pending messages go as its next
-// turn.
+// A steer answers AgentQueueItemCreateResponse. The child's queue supports Edit, Remove,
+// reorder and Send now. A steer can resume the held run or start the next helper run.
 interface AgentChildRunInterruptRequest {
   targetRunId: RunId;
+  childRunId: RunId;
   childHandle: ChildHandle;
   expectedRunVersion: number;
   clientIdempotencyKey: string; // a UUID
-  // `Send now` on one of the child's pending rows on a provider that reads no priority message
-  // (Codex): the interrupt ends the child's turn and this item goes first, the rest following in
-  // order as its next turn's messages. On one that reads a priority message (Claude Code) a
-  // child's `Send now` is no interrupt and takes the lead's path: first with `priority: "now"`,
-  // held while a card is open, and kept first, reading as sent now, while the child takes none.
+  // The child's Send now uses the same priority or next-turn rule as a lead.
   deliverFirst?: QueueItemId;
 }
 // Where the child stands after the interrupt; a child that had already finished answers the state
@@ -827,11 +806,13 @@ interface AgentChildRunInterruptRequest {
 interface AgentChildRunInterruptResponse {
   childHandle: ChildHandle;
   state: RunState;
+  alreadyEnded?: boolean; // No interrupt or priority delivery took place.
 }
 // The pause toggle: `paused: true` takes the hold, and `paused: false`, the toggle's second press,
 // answers the held callback with allow.
 interface AgentChildRunPausedUpdateRequest {
   targetRunId: RunId;
+  childRunId: RunId;
   childHandle: ChildHandle;
   paused: boolean;
   expectedRunVersion: number;
@@ -844,28 +825,23 @@ interface AgentChildRunPausedUpdateResponse {
   // Never beside `paused: true`.
   holdLost?: true;
 }
-// The one stop that reaches a subtree: every agent the session dispatched, at every depth, one
-// stop per id walked from the daemon's own parent-to-child index, never relayed through the lead —
-// `stop_task` per child on Claude Code, which ends it `stopped` for good, and `turn/interrupt` per
-// helper on Codex, which leaves it `interrupted`.
+// Stop all running compares the exact run IDs in dispatch order before any stop.
+// Interrupt everything passes [] and uses the current tree, lead and direct exchange peers.
 interface AgentChildRunStopAllRequest {
-  // The session whose agents to stop.
   sessionId: SessionId;
+  interruptEverything: boolean;
+  confirmedRuns: RunId[];
 }
 interface AgentChildRunStopAllResponse {
-  // One row per child the walk reached, so a failure is reported on its own row and never hides the
-  // rest; nothing is atomic.
-  children: Array<{
-    // orchestration-payloads.md §Plan-013: an agent by its id, or a provider's own helper by run
-    // and handle
-    child: AgentTreeMember;
-    // "stopped": the stop reached the child.
-    outcome: "stopped" | "alreadyEnded" | "failed";
-    // The run state the stop left the child in, present exactly when outcome = 'stopped':
-    // `stopped` where the provider's stop is final, `interrupted` where a send can continue it.
-    state?: "stopped" | "interrupted";
-    reason?: string; // the daemon's reason, present exactly when outcome = 'failed'
-  }>;
+  children: Array<
+    { child: AgentTreeMember } & (
+      | { outcome: "stopped"; state: "stopped" | "interrupted" }
+      | { outcome: "alreadyEnded" }
+      | { outcome: "failed"; childRunId: RunId; reason: string }
+    )
+  >;
+  childrenFailure?: "targetsChanged" | "unavailable" | "recordingFailed";
+  sessions: Array<{ sessionId: SessionId; failure?: string }>;
 }
 ```
 
@@ -893,13 +869,13 @@ Plan-002's queue / intervention / pause-resume operations and a child's controls
 
 **What `agent.run.pause` and `agent.run.resume` realize, per provider.** Pause is a daemon feature, not a provider verb, and it writes no file. On a Claude Code lead it is two hooks registered in the session's `initialize` request and answered over the wire; on a child, on any provider, it is the daemon's pre-tool hook holding that child's next tool call, taken through the approval pipeline the daemon already owns; on a Codex lead it is the boundary interrupt. A hold ends only by an answer — allow from the resume, or deny carrying the person's typed words, which the child reads as its instruction — never by ending the hook, because any exit but a deny lets the held call run. The daemon sets each hook's timeout far past any wait a person would sit through — on Codex 10^12 seconds on the hook row and its entry's tool timeout together, because Codex cuts the call at the smaller of the two and a Codex hook that times out lets the call run — so a hold is lossless: the held call simply goes unanswered, the leg burns no tokens and loses nothing. A cancellation of a held callback is treated as a LOST pause and never as a release. There is no separate "pause now" operation: `agent.run.pause` and `agent.run.resume` are the whole control, and a continue after a pause is a send rather than an operation of its own.
 
-**A child's steer, interrupt and pause.** A live child gets the same three controls its session has, as calls of its own — `agent.childRun.steer`, `agent.childRun.interrupt` and `agent.childRun.paused.update {paused}` — because the lead's steer and interrupt act on the lead; each rests on a provider-driver operation of its own beside the lead's. `agent.childRun.stopAll {sessionId}` is the one call that stops every agent the session dispatched. What each satisfies:
+**A child's steer, interrupt and pause.** Each acts on the addressed helper. A bridged child uses its own run controls.
 
-- **The target.** A child's durable handle is the run it belongs to PLUS the provider's own child handle together, never a bare child id: `targetRunId` and `childHandle`, the task id from Claude Code's task-started frame or the thread id from Codex's turn-started frame, each persisted by the daemon at dispatch so a restart re-attaches every child by id. `childHandle` names only a provider's own subagent; a child the daemon bridges as a run of its own is addressed through that run's own verbs.
+- **The target.** The parent run and provider handle identify the helper across restarts. Pause and interrupt additionally identify its own run so a late press cannot reach a replacement.
 - **The mechanism, the same on every provider.** For a provider's own helper at any depth, a steer to a running child is the daemon's post-tool hook returning the words as added context aimed at that child — `agent_id` on Claude Code, the helper the hook input names on Codex — or, when it arrives as the child finishes, the continuation the helper-finish hook (`SubagentStop`) returns; the pause is the daemon's pre-tool hook holding the child's next call; the interrupt is that hold plus the end of its running command — never the provider's own stop-task tool; a steer to a held child answers the held call deny with the typed words; and a send into an ended child — completed, failed, or stopped at its token limit — goes through its parent, which is asked to message it (`SendMessage` on Claude Code, `followup_task` on Codex), and starts the helper's next run under the parent's current run. A steer lands at the child's next tool call, or as it finishes. Every helper a Codex agent starts is a multi-agent v2 helper, to which Codex refuses `turn/start` and `turn/steer`, so neither is ever sent to one; `turn/interrupt` reaches it.
 - **The pause toggle.** `agent.childRun.paused.update {paused: true}` takes the hold; `paused: false`, the toggle's second press, answers the held callback with allow. A cancellation of a held callback is a LOST pause, reported on the result as `holdLost`, never read as a release.
 - **Offered on every child.** Each control is the daemon's own hook on every provider, at any depth. What gates it is the provider's own support, read from the `capabilities` array of Claude Code's init frame and from Codex's schema and model lists, never from a version compare; a hook the CLI refuses at `initialize` keeps the control, with the reason as its hover label, which a press on the control also opens; the press shows only the reason and runs nothing. A control the provider then refuses answers `agent.childRun.controlRefused` with `providerRefused`, and the mechanism is never named to the person.
-- **No fan-out.** An interrupt of one child reaches that child and nothing under it, and whatever dispatched it keeps running. The three stops that do reach a subtree — interrupt everything (`agent.run.intervene {type: "interrupt"}` on the lead's run plus `agent.childRun.stopAll` on its session), stop all running (`agent.childRun.stopAll`), and the undo's stop of the children started after its point — are one stop per id walked from the daemon's own parent-to-child index at every depth, never a relay through the lead, because neither Claude Code's lead nor Codex's can stop a subtree: `stop_task` per child on Claude Code, which is final (the CLI refuses every later message to that child), and `turn/interrupt` per helper on Codex, where each child rests `interrupted` and keeps its box. `agent.childRun.stopAll` reports each child's outcome on its own row, so one failure never hides the rest.
+- **Scope.** A child interrupt leaves its descendants and parent running. Stop all running, Interrupt everything and an undo of work after a selected point use the daemon’s own tree at every depth. Claude Code’s `stop_task` ends a helper permanently. Codex’s `turn/interrupt` leaves it able to continue. Only successful stops appear in `agent.children.stopped`. Adjacent agents with the same outcome share a row in dispatch order. A failure stays on the affected child.
 
 A handle that names no child of the run answers `agent.childRun.notFound`; any other refusal of the three is `agent.childRun.controlRefused`, with `reason` `childEnded` or `providerRefused`. Spec-003's V1 control set is the same three controls; these address them at a child.
 

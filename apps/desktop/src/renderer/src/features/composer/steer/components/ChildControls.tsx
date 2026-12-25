@@ -1,4 +1,4 @@
-import { useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo } from "react";
 
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -26,6 +26,8 @@ import { offeredRunControls, type PaletteRunControl } from "../../run/controls/g
 import { runControlCallsOver } from "../../run/controls/hooks/useLeadRunControls.js";
 import { useInterruptKeybinding } from "../../run/controls/hooks/useInterruptKeybinding.js";
 import { useRunControlDispatch } from "../../run/controls/hooks/useRunControlDispatch.js";
+import { useRunControlFeedback } from "../../run/controls/hooks/useRunControlFeedback.js";
+import { settleRunControl } from "../../run/controls/contributions/commands.js";
 import { SteerBox } from "./SteerBox.js";
 
 /** The child's working line. A helper is addressed through its parent, a separate run directly. */
@@ -37,8 +39,11 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const clock = useClock();
   const calls = useMemo(() => runControlCallsOver(bridge), [bridge]);
   const { dispatcher, dispatch } = useRunControlDispatch(bridge, calls);
-  const [failure, setFailure] = useState<string>();
-  const [lostHold, setLostHold] = useState(false);
+  const controls = offeredRunControls(child.state);
+  const { failure, beginFeedback } = useRunControlFeedback(
+    sessionStore,
+    controls.length > 0 ? child.childRunId : undefined,
+  );
   const canMoveHelpers = useCanMoveHelpers(bridge, sessionId, child.head.providerName);
   const commands = useContext(RunningCommandsContext);
   const moveHelper = commands?.moveHelper;
@@ -57,8 +62,8 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     async (act: PaletteRunControl, deliverFirst?: string): Promise<void> => {
       const runId = child.kind === "run" ? child.childRunId : child.runId;
       const expectedRunVersion = dispatcher.comparandFor(runId, child.runVersion);
-      const admitted = dispatch({ runId }, act, async (current) => {
-        setLostHold(false);
+      let holdLost = false;
+      const admitted = dispatch({ runId: child.childRunId }, act, async (current) => {
         if (child.kind === "run") {
           const target = { runId, expectedRunVersion };
           if (act === "interrupt") {
@@ -69,9 +74,14 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           }
           return await current[act](target);
         }
-        const subject = { targetRunId: runId, childHandle: child.childHandle, expectedRunVersion };
+        const subject = {
+          targetRunId: runId,
+          childRunId: child.childRunId,
+          childHandle: child.childHandle,
+          expectedRunVersion,
+        };
         if (act === "interrupt") {
-          unwrapDaemonReply(
+          const result = unwrapDaemonReply(
             await callDaemon(bridge, "agent.childRun.interrupt", {
               ...subject,
               clientIdempotencyKey: crypto.randomUUID(),
@@ -80,6 +90,9 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
                 : { deliverFirst: heldIdAsWireId<QueueItemId>(deliverFirst) }),
             }),
           );
+          if (deliverFirst !== undefined && result.alreadyEnded) {
+            throw new Error("The turn ended before the message could be sent ahead");
+          }
         } else {
           const result = unwrapDaemonReply(
             await callDaemon(bridge, "agent.childRun.paused.update", {
@@ -87,13 +100,23 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
               paused: act === "pause",
             }),
           );
-          setLostHold(result.holdLost === true);
+          holdLost = result.holdLost === true;
+          if (!holdLost && result.paused !== (act === "pause")) {
+            throw new Error("The child did not take the requested pause setting");
+          }
         }
         return undefined;
       });
-      if (admitted.admitted) await admitted.settled;
+      const report = admitted.admitted && deliverFirst === undefined ? beginFeedback() : undefined;
+      try {
+        await settleRunControl(admitted, act, deliverFirst);
+        if (holdLost) report?.("Couldn't resume · The pause was lost");
+      } catch (error) {
+        if (!report) throw error;
+        report(refusedActWords(act, coerceToRefusal(error, "child-control")));
+      }
     },
-    [child, dispatch, bridge, dispatcher],
+    [child, dispatch, bridge, dispatcher, beginFeedback],
   );
   const draftKey = steerDraftKey(sessionId, child.childHandle);
   const heldDraft = useMemo(
@@ -110,12 +133,8 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     draftKey,
   );
   const press = (act: PaletteRunControl) => {
-    setFailure(undefined);
-    void control(act).catch((error: unknown) => {
-      setFailure(refusedActWords(act, coerceToRefusal(error, "child-control")));
-    });
+    void control(act);
   };
-  const controls = offeredRunControls(child.state);
   useInterruptKeybinding(
     "child",
     sessionStore,
@@ -137,6 +156,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         state={child.state}
         runId={child.childRunId}
         isChild
+        childName={child.head.agentName ?? undefined}
         activity={status}
         startedAt={child.head.startedAt}
         stoppedAt={child.head.endedAt ?? readWireString(body?.["stateChangedAt"])}
@@ -145,12 +165,12 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           press: () => press(act),
         }))}
       />
-      {failure === undefined && !lostHold ? null : (
+      {failure === undefined ? null : (
         <AnnouncedLine
           element="div"
           className="meridian-run-composer__failure"
           politeness="assertive"
-          words={failure ?? "Couldn't resume · the pause was lost"}
+          words={failure}
         />
       )}
       <PendingApprovals runId={child.childRunId} />

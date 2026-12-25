@@ -83,6 +83,7 @@ function startedChildRunLinks(
       Promise.resolve({
         children: [],
         counts: { live: 0, total: 0, waiting: 0 },
+        stopTargets: [],
         interruptedTurns: [],
         rejectedCreates: [],
       }),

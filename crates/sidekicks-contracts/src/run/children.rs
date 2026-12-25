@@ -1,8 +1,7 @@
 //! A child's controls. The steer names the child by its session and handle. A child the daemon
-//! bridges takes its own run's pause and interrupt verbs. A provider's own helper takes the
-//! interrupt and the pause name it by the parent run, with that run's version comparand, and the
-//! handle. The steer and the interrupt carry an idempotency key; the pause is a set of the child's
-//! standing and carries none. The stop of every agent names the session.
+//! bridges takes its own run's pause and interrupt verbs. For a provider helper, those controls
+//! name the parent run, its version, the handle and the child's own run. The steer and interrupt
+//! carry an idempotency key. The pause sets the child's standing and carries none.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -59,6 +58,8 @@ impl KeyedRequest for AgentChildRunSteerRequest {}
 pub struct AgentChildRunInterruptRequest {
     /// The run the child belongs to.
     pub target_run_id: RunId,
+    /// The child's own run when the control was offered. A handle may outlive it.
+    pub child_run_id: RunId,
     /// The child.
     pub child_handle: ChildHandle,
     /// The parent run's version the caller last observed.
@@ -87,6 +88,9 @@ pub struct AgentChildRunInterruptResponse {
     pub child_handle: ChildHandle,
     /// Where it stands.
     pub state: RunState,
+    /// The child finished before this request could act, including any `deliverFirst`.
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    pub already_ended: bool,
 }
 
 /// Pauses one child (`paused: true`) or continues it (`paused: false`)
@@ -98,6 +102,8 @@ pub struct AgentChildRunInterruptResponse {
 pub struct AgentChildRunPausedUpdateRequest {
     /// The run the child belongs to.
     pub target_run_id: RunId,
+    /// The child's own run when the control was offered.
+    pub child_run_id: RunId,
     /// The child.
     pub child_handle: ChildHandle,
     /// Whether to pause or continue it.
@@ -167,6 +173,8 @@ pub struct AgentChildRunStopAllRequest {
     pub session_id: SessionId,
     /// Interrupt the lead and each session directly exchanging messages with it as well.
     pub interrupt_everything: bool,
+    /// The exact stop targets confirmed in the list, empty for Interrupt everything.
+    pub confirmed_runs: Vec<RunId>,
 }
 
 /// The run state a stop leaves a child in: `stopped` where the provider's stop is final,
@@ -194,6 +202,14 @@ pub enum ChildStopOutcome {
     Stopped {
         /// The child.
         child: AgentTreeMember,
+        /// Only failures need a run to match the failure to the live tree.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        child_run_id: Option<Never>,
         /// The state the stop left the child in.
         state: ChildStoppedState,
         /// Only a failed stop carries a reason.
@@ -209,6 +225,14 @@ pub enum ChildStopOutcome {
     AlreadyEnded {
         /// The child.
         child: AgentTreeMember,
+        /// Only failures need a run to match the failure to the live tree.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        child_run_id: Option<Never>,
         /// Only a stopped child carries the state the stop left it in.
         #[serde(
             default,
@@ -230,6 +254,8 @@ pub enum ChildStopOutcome {
     Failed {
         /// The child.
         child: AgentTreeMember,
+        /// The exact run the stop targeted, even if the child has since resumed.
+        child_run_id: RunId,
         /// Only a stopped child carries the state the stop left it in.
         #[serde(
             default,
@@ -238,7 +264,7 @@ pub enum ChildStopOutcome {
         )]
         #[schemars(with = "Never")]
         state: Option<Never>,
-        /// The daemon's reason.
+        /// Only a known refusal code or an unspecified stop failure.
         reason: FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>,
     },
 }
@@ -255,8 +281,30 @@ pub struct SessionInterruptOutcome {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "String")]
-    pub failure: Option<String>,
+    #[schemars(with = "FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>")]
+    pub failure: Option<FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN>>,
+}
+
+/// An internal stop error can contain paths, process output or database details. Only registered
+/// refusal codes have a public meaning in a child or session outcome.
+pub fn stop_failure_reason(reason: &str) -> FreeFormText<PROVIDER_WIRE_REASON_MAX_LEN> {
+    let code = RefusalCode::ALL
+        .iter()
+        .find(|code| code.as_str() == reason)
+        .map_or("stopFailed", |code| code.as_str());
+    FreeFormText::new(code.to_owned()).expect("a stop refusal code is a bounded reason")
+}
+
+/// A failure affecting the child list as a whole, separate from each attempted stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ChildStopFailure {
+    /// The confirmed children no longer match. No stop was attempted.
+    TargetsChanged,
+    /// The session's children could not be reached.
+    Unavailable,
+    /// The stop ran but its result could not be recorded in the transcript.
+    RecordingFailed,
 }
 
 /// Every child and session the stop reached, each with its own outcome.
@@ -266,6 +314,14 @@ pub struct SessionInterruptOutcome {
 pub struct AgentChildRunStopAllResponse {
     /// One row per child.
     pub children: Vec<ChildStopOutcome>,
+    /// Failure across the list does not erase any individual results.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChildStopFailure")]
+    pub children_failure: Option<ChildStopFailure>,
     /// Lead and peer results, empty for a stop limited to children.
     pub sessions: Vec<SessionInterruptOutcome>,
 }
@@ -283,6 +339,8 @@ pub enum AgentChildRunControlRefusedReason {
 }
 
 ts_constants! {
+    /// The handle no longer names a child of this run.
+    AGENT_CHILD_RUN_NOT_FOUND_CODE = RefusalCode::AgentChildRunNotFound;
     /// The refusal of a child control: the child has ended or the provider refused the act. A
     /// handle that names no child of the run is `agent.childRun.notFound`, and a hold lost before
     /// a continue is a result, never this refusal.
@@ -314,6 +372,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ChildStoppedState>(),
         Definition::read::<ChildStopOutcome>(),
         Definition::read::<SessionInterruptOutcome>(),
+        Definition::read::<ChildStopFailure>(),
         Definition::read::<AgentChildRunStopAllResponse>(),
         Definition::read::<AgentChildRunControlRefusedReason>(),
         Definition::read::<AgentChildRunControlRefusedDetails>(),

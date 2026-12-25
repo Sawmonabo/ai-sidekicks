@@ -8,9 +8,10 @@ use futures::future::join_all;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_REASON_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::children::{ChildStopOutcome, ChildStoppedState};
+use sidekicks_contracts::run::children::{
+    ChildStopOutcome, ChildStoppedState, stop_failure_reason,
+};
 use sidekicks_contracts::run::events::InterventionActor;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{
@@ -20,8 +21,6 @@ use sidekicks_contracts::run::intervention::{
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::{SubagentId, SubagentLifecyclePayload};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::contract::error::bound_provider_words;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::run_control::{HelperStopOutcome, HelperStopParams};
 use sidekicks_std::error_description::describe_error;
@@ -39,9 +38,6 @@ use crate::interventions::service::InterventionService;
 use crate::interventions::service::errors::driver_failure_text;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::read::{read_run_through, safe_run_version};
-
-// The reason a failed stop gives when its failure's text holds no words.
-const SILENT_FAILURE_REASON: &str = "The stop failed without a message";
 
 /// Why a sweep stopped nothing: the session's agents could not be read. A stop that fails is its
 /// descendant's own `failed` outcome, never this.
@@ -113,26 +109,47 @@ impl AgentTreeSweep {
         actor: InterventionActor,
     ) -> Result<Vec<ChildStopOutcome>, AgentTreeSweepError> {
         let descendants = self
-            .pool
+            .targets(session_id, root, started_after, read_bound)
+            .await?;
+        Ok(self.stop_targets(session_id, descendants, actor).await)
+    }
+
+    pub(in crate::agent_tree) async fn targets(
+        &self,
+        session_id: SessionId,
+        root: SweepRoot,
+        started_after: Option<i64>,
+        read_bound: i64,
+    ) -> Result<Vec<Descendant>, AgentTreeSweepError> {
+        self.pool
             .read(
                 ReadLength::Long,
                 move |reader| -> Result<_, AgentTreeSweepError> {
-                    Ok(read_descendants(
-                        reader,
-                        &session_id,
-                        &root,
-                        started_after,
-                        read_bound,
-                    )?)
+                    let snapshot = reader
+                        .unchecked_transaction()
+                        .map_err(AgentTreeReadError::from)?;
+                    let targets =
+                        read_descendants(&snapshot, &session_id, &root, started_after, read_bound)?;
+                    snapshot.commit().map_err(AgentTreeReadError::from)?;
+                    Ok(targets)
                 },
             )
-            .await?;
-        Ok(join_all(
+            .await
+    }
+
+    // Only dispatch to the exact runs that passed the caller's confirmation check.
+    pub(in crate::agent_tree) async fn stop_targets(
+        &self,
+        session_id: SessionId,
+        descendants: Vec<Descendant>,
+        actor: InterventionActor,
+    ) -> Vec<ChildStopOutcome> {
+        join_all(
             descendants
                 .into_iter()
                 .map(|descendant| self.stop(session_id, descendant, &actor)),
         )
-        .await)
+        .await
     }
 
     // Stops one descendant and tells how, with its member.
@@ -142,7 +159,7 @@ impl AgentTreeSweep {
         descendant: Descendant,
         actor: &InterventionActor,
     ) -> ChildStopOutcome {
-        let answer = match descendant.stop {
+        let (run_id, answer) = match descendant.stop {
             DescendantStop::Helper {
                 provider_name,
                 carrying_run_id,
@@ -156,7 +173,7 @@ impl AgentTreeSweep {
                 // by an event of its own, once the driver has answered.
                 let is_held_stop = descendant.state == RunState::Interrupted
                     && matches!(answer, StopAnswer::Stopped(ChildStoppedState::Stopped));
-                if is_held_stop {
+                let answer = if is_held_stop {
                     self.record_held_stop(SubagentLifecyclePayload {
                         session_id,
                         run_id: carrying_run_id,
@@ -170,13 +187,15 @@ impl AgentTreeSweep {
                     .await
                 } else {
                     answer
-                }
+                };
+                (run_id, answer)
             }
-            DescendantStop::Run { run_id } => {
-                stop_child_run(&self.pool, &self.interventions, run_id, actor).await
-            }
+            DescendantStop::Run { run_id } => (
+                run_id,
+                stop_child_run(&self.pool, &self.interventions, run_id, actor).await,
+            ),
         };
-        outcome_of(descendant.member, answer)
+        outcome_of(descendant.member, run_id, answer)
     }
 
     // Appends `agent.subagent.stopped` of `stopped`, the stop answered stopped once it is kept and
@@ -309,28 +328,26 @@ async fn unapplied(pool: &DatabaseReadPool, run_id: RunId, answer: StopAnswer) -
     }
 }
 
-// The outcome `answer` tells for `child`, a failure's text fitted to the wire's reason.
-fn outcome_of(child: AgentTreeMember, answer: StopAnswer) -> ChildStopOutcome {
+// The outcome `answer` tells for `child`, with only a public cause leaving the service.
+fn outcome_of(child: AgentTreeMember, child_run_id: RunId, answer: StopAnswer) -> ChildStopOutcome {
     match answer {
         StopAnswer::Stopped(state) => ChildStopOutcome::Stopped {
             child,
+            child_run_id: None,
             state,
             reason: None,
         },
         StopAnswer::AlreadyEnded => ChildStopOutcome::AlreadyEnded {
             child,
+            child_run_id: None,
             state: None,
             reason: None,
         },
         StopAnswer::Failed(text) | StopAnswer::Retryable(text) => ChildStopOutcome::Failed {
             child,
+            child_run_id,
             state: None,
-            reason: bound_provider_words::<PROVIDER_WIRE_REASON_MAX_LEN>(&text).unwrap_or_else(
-                || {
-                    FreeFormText::new(SILENT_FAILURE_REASON.to_owned())
-                        .expect("the fallback is non-blank and within the cap")
-                },
-            ),
+            reason: stop_failure_reason(&text),
         },
     }
 }

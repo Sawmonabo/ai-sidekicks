@@ -4,13 +4,16 @@
 
 use std::borrow::Cow;
 
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::text_column;
 
+use crate::attention::read::SessionName;
 use crate::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 
 /// The statements the store's reads run: a session's line and a transcript's exchange lookup.
@@ -42,13 +45,28 @@ const RECORD_MESSAGE_SQL: &str = "INSERT INTO session_exchanges
         rowid = (SELECT MAX(rowid) + 1 FROM session_exchanges)";
 
 // Use the same order as the session list, including arrivals within the same millisecond.
-const SELECT_EXCHANGES_SQL: &str = "SELECT peer.id, COALESCE(peer.name, peer.id),
-        COALESCE(origin.name, origin.id)
+const SELECT_EXCHANGES_SQL: &str = "SELECT peer.id, peer.name, peer.shape,
+        origin.name, origin.shape
     FROM session_exchanges pair JOIN sessions origin ON origin.id = @sessionId
     JOIN sessions peer ON peer.id = CASE WHEN pair.session_id = @sessionId
         THEN pair.peer_session_id ELSE pair.session_id END
     WHERE pair.session_id = @sessionId OR pair.peer_session_id = @sessionId
     ORDER BY pair.updated_at DESC, pair.rowid DESC LIMIT @limit";
+
+/// The peer's public name, using its shape's untitled label without exposing conversation text.
+pub(crate) fn exchange_name(
+    row: &Row<'_>,
+    first: usize,
+) -> rusqlite::Result<FreeFormText<SESSION_NAME_MAX_LEN>> {
+    let name = SessionName::of_row(row, first)?.display_name();
+    FreeFormText::new(name.as_str().to_owned()).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            first,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
 
 /// The names shown at the time the exchange was interrupted.
 pub struct ExchangePeer {
@@ -89,8 +107,8 @@ pub fn exchanges_of(
             |row| {
                 Ok(ExchangePeer {
                     peer_session_id: text_column(row, 0, |text| SessionId::new(&text))?,
-                    peer_name: row.get(1)?,
-                    session_name: row.get(2)?,
+                    peer_name: exchange_name(row, 1)?.into_string(),
+                    session_name: exchange_name(row, 3)?.into_string(),
                 })
             },
         )?

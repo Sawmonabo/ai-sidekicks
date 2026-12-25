@@ -3,7 +3,7 @@
 // refusal of another code carries neither, and still renders its code and sentence.
 
 import type { ProviderCredentialRemedy } from "@ai-sidekicks/contracts/provider/account/record";
-import type { RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
+import { PROVIDER_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/provider/driver/methods";
 import { PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
 import type { KeychainRefusalCause } from "@ai-sidekicks/contracts/keychain";
 import { PROVIDER_ACCOUNT_CREDENTIAL_SEAL_REFUSED_CODE } from "@ai-sidekicks/contracts/provider/account/sign-in";
@@ -31,8 +31,6 @@ export function readKeychainRefusalCause(
     ? (refusal.cause as KeychainRefusalCause | undefined)
     : undefined;
 }
-
-const PROVIDER_UNAVAILABLE_CODE: RefusalCode = "provider.unavailable";
 
 /** Only a driver's own failure words may accompany an unfinished sign-in. */
 export function readSignInFailure(

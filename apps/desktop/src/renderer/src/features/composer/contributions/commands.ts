@@ -1,12 +1,8 @@
-// The composer's commands: the palette row that asks for the composer, and the one that moves what
-// the lead waits on to the background.
-//
-// Each asks rather than acts: the composer owns its input element and follows its session's
-// running commands and helpers, so it decides what the ask means. There is deliberately no `when`
-// clause: whether a composer is mounted is already answered by a listener existing, and an ask
-// nobody listens for is dropped.
+// Focus and background commands ask the composer that owns its input and active work.
+// Interrupt everything also identifies the session and turn offered in the active window.
 
-import { PublishedValue } from "#renderer/lib/published-value.js";
+import { Emitter } from "#renderer/lib/emitter.js";
+import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import type { CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
@@ -26,22 +22,50 @@ export const MOVE_TO_BACKGROUND_COMMAND_ID = "composer.moveToBackground";
 /** Interrupt the lead, the sessions exchanging messages with it and all its children. */
 export const INTERRUPT_EVERYTHING_COMMAND_ID = "composer.interruptEverything";
 
-/** The current session publishes one handler shared by the chord, palette and working line. */
-export const interruptEverything: PublishedValue<() => Promise<void>> = new PublishedValue();
+interface InterruptTarget {
+  readonly id: string;
+  readonly stop: () => Promise<void>;
+}
+
+const targets = new WeakMap<Document, InterruptTarget>();
+const changes = new Emitter<void>("Interrupt everything target");
+
+/** One focused session per window. Only its own publisher can withdraw it. */
+export function publishInterruptEverything(owner: Document, target: InterruptTarget): () => void {
+  targets.set(owner, target);
+  changes.emit();
+  return () => {
+    if (targets.get(owner) === target) {
+      targets.delete(owner);
+      changes.emit();
+    }
+  };
+}
+
+function activeTarget(): InterruptTarget | undefined {
+  const owner = readCommandWindow();
+  return owner && targets.get(owner);
+}
 
 const INTERRUPT_EVERYTHING_COMMAND: CommandDefinition = {
   id: INTERRUPT_EVERYTHING_COMMAND_ID,
   title: "Interrupt everything",
   group: SESSIONS_COMMAND_GROUP,
   description:
-    "Interrupts the lead and stops every sidekick, when nothing is selected and the focus " +
-    "is outside the terminal.",
+    "Interrupts the lead, the sessions exchanging messages with it and every sidekick. " +
+    "With text selected the shortcut copies it, and the terminal keeps its own shortcuts.",
   actPhrase: "interrupts everything",
   when: WHEN_SESSION_ACTIVE,
-  get isUnavailable() {
-    return interruptEverything.current === undefined;
+  target: {
+    get id() {
+      return activeTarget()?.id;
+    },
+    subscribe: (listener) => changes.subscribe(listener),
   },
-  run: () => interruptEverything.current?.(),
+  get isUnavailable() {
+    return activeTarget() === undefined;
+  },
+  run: () => activeTarget()?.stop(),
 };
 
 /** The palette category the composer's own commands sit under. */

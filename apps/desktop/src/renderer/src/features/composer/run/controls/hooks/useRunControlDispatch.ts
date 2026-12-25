@@ -12,6 +12,7 @@ import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import {
+  checkControlOutcome,
   RunControlDispatcher,
   type RunControlCalls,
   type RunControlOutcome,
@@ -110,7 +111,7 @@ export function useRunControlDispatch(
       // was claimed in.
       const settled = (async (): Promise<void> => {
         try {
-          await perform(dispatcher);
+          checkControlOutcome(await perform(dispatcher));
         } finally {
           claim.settle(clearInFlight);
           claim.release();

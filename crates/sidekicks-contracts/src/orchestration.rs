@@ -508,6 +508,9 @@ pub struct AgentChildRunLinkListResponse {
     /// The tree.
     #[garde(dive)]
     pub children: Vec<ChildRunLink>,
+    /// The list's stop targets in dispatch order, including held helpers eligible for a final stop.
+    #[garde(skip)]
+    pub stop_targets: Vec<RunId>,
     /// The badge's figures.
     #[garde(dive)]
     pub counts: ChildRunCounts,

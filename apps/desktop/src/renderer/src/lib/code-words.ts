@@ -49,6 +49,10 @@ import {
 } from "@ai-sidekicks/contracts/workflow/run/failures";
 
 import { readFrozenRecord } from "./frozen-record.js";
+import {
+  PROVIDER_TIMEOUT_CODE,
+  PROVIDER_UNAVAILABLE_CODE,
+} from "@ai-sidekicks/contracts/provider/driver/methods";
 import { NOT_DELIVERED_WORDS } from "./not-delivered-words.js";
 
 /** Each code root whose screen word differs from its wire spelling, cased as a line starts it. */
@@ -84,6 +88,9 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [WORKFLOW_STEP_THREAD_FAILED_CODE]: "Step thread failed",
   [CONNECTION_UNAVAILABLE_CODE]: "Connection lost",
   [PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE]: "Login expired",
+  [PROVIDER_TIMEOUT_CODE]: "Provider timed out",
+  [PROVIDER_UNAVAILABLE_CODE]: "Provider unavailable",
+  "intervention-unconfirmed": "No confirmation",
   [PROJECT_CLONE_REFUSED_CODE]: "Repository clone refused",
   "file.unavailable": "File unavailable",
   "mcp.registry.noNetwork": "No network",

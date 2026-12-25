@@ -13,6 +13,7 @@ use crate::event::declared_variants::with_machine_content_descriptor;
 use crate::event::envelope::{
     SourceEpoch, SourcePosition, check_epoch_stamp, epoch_stamp_dependent_required,
 };
+use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::method_descriptor::NullPayload;
@@ -28,6 +29,8 @@ use crate::wire::text::{NonEmptyText, branded_text};
 use crate::wire::{False, True};
 
 ts_constants! {
+    /// Backgrounding reached a command that no longer holds the foreground.
+    AGENT_COMMAND_NOT_IN_FOREGROUND_CODE = RefusalCode::AgentCommandNotInForeground;
     /// The longest command id the daemon accepts.
     pub const COMMAND_ID_MAX_LEN: usize = 256;
     /// The most bytes a command's live tail keeps. The whole output lands as the tool result.

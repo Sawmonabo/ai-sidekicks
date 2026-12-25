@@ -1,15 +1,17 @@
 import { useContext, useMemo, useSyncExternalStore } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useRunControlFeedback } from "../run/controls/hooks/useRunControlFeedback.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { childActivityWords } from "#renderer/lib/child-run-words.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { knownRefusalCause, refusedActWords } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -104,18 +106,16 @@ export function LeadWorkingLine(
   const turnId = readWireString(body?.["providerTurnId"]);
   const startedAt = frozen?.startedAt ?? readWireString(body?.["turnStartedAt"]);
   const canInterruptEverything = shown?.state === "interrupted" && liveChildren > 0;
-  const controlRun = run ?? (canInterruptEverything ? shown : undefined);
-  const { value: failure, publish: setFailure } = useSubjectScopedState<string | undefined>(
+  const turn = shown && structuralKey([shown.runId, turnId ?? "", startedAt ?? ""]);
+  const { failure, beginFeedback } = useRunControlFeedback(
     sessionStore,
-    controlRun === undefined
-      ? undefined
-      : structuralKey([controlRun.runId, controlRun.state, turnId ?? "", startedAt ?? ""]),
-    () => undefined,
+    run || canInterruptEverything ? turn : undefined,
   );
   const everything = useInterruptEverything(
     bridge,
     sessionStore,
     run !== undefined || liveChildren > 0,
+    turn,
   );
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
@@ -180,6 +180,7 @@ export function LeadWorkingLine(
     activity === undefined &&
     failure === undefined &&
     everything.failures.length === 0 &&
+    everything.summary === undefined &&
     !rows?.length
   ) {
     return null;
@@ -219,10 +220,7 @@ export function LeadWorkingLine(
               (providerSwitch.interrupt === undefined || providerSwitch.isWriting)) ||
             dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control)),
           press: () => {
-            setFailure(undefined);
-            void dispatchRunControlCommand(row, { run, dispatchState }).catch((reason: unknown) =>
-              setFailure(refusedActWords(row.control, coerceToRefusal(reason, "lead-control"))),
-            );
+            void dispatchRunControlCommand(row, { run, dispatchState, beginFeedback });
           },
         }))}
       >
@@ -233,11 +231,11 @@ export function LeadWorkingLine(
               type="button"
               disabled={everything.busy}
               onClick={() => {
-                setFailure(undefined);
+                const report = beginFeedback();
                 void everything
                   .stop()
                   .catch((reason: unknown) =>
-                    setFailure(
+                    report(
                       refusedActWords(
                         "interrupt everything",
                         coerceToRefusal(reason, "lead-control"),
@@ -270,21 +268,35 @@ export function LeadWorkingLine(
           words={failure}
         />
       )}
-      {everything.failures.map((outcome) => {
-        const name =
-          outcome.sessionId === sessionStore.sessionId
-            ? undefined
-            : listedSessionName(directory, outcome.sessionId);
-        return (
-          <AnnouncedLine
-            key={outcome.sessionId}
-            element="div"
-            className="meridian-composer-control-failure"
-            politeness="assertive"
-            words={["Couldn't interrupt", name, outcome.failure].filter(Boolean).join(" · ")}
-          />
-        );
-      })}
+      {everything.summary === undefined && everything.failures.length === 0 ? null : (
+        <div className="meridian-composer-control-failure">
+          {everything.summary}
+          {everything.failures.map((outcome) => {
+            const name =
+              outcome.sessionId === sessionStore.sessionId
+                ? undefined
+                : listedSessionName(directory, outcome.sessionId);
+            const cause = outcome.failure && knownRefusalCause(outcome.failure);
+            return (
+              <AnnouncedLine
+                key={outcome.sessionId}
+                attempt={outcome}
+                element="div"
+                politeness="assertive"
+                words={["Couldn't interrupt", name, cause].filter(Boolean).join(" · ")}
+              />
+            );
+          })}
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-label="Dismiss this notice"
+            onClick={everything.dismiss}
+          >
+            <Glyph name="close" size={GLYPH_SIZE_CHROME} />
+          </button>
+        </div>
+      )}
     </>
   );
 }

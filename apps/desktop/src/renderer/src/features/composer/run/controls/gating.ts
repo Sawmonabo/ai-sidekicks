@@ -12,11 +12,12 @@ export type PaletteRunControl = Exclude<RunControl, "steer">;
 
 /**
  * The controls a run in `state` offers, decided in one place so the palette and the row cannot
- * disagree: on a live run, pause or resume, whichever the state admits, and interrupt.
+ * disagree. A pending pause can be released before the current step finishes.
  */
 export function offeredRunControls(state: RunState): readonly PaletteRunControl[] {
   if (!isLiveRunState(state)) {
     return [];
   }
-  return [state === "paused" ? "resume" : "pause", "interrupt"];
+  if (state === "paused" || state === "pausing") return ["resume", "interrupt"];
+  return state === "running" ? ["pause", "interrupt"] : ["interrupt"];
 }

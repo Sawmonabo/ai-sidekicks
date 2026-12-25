@@ -1,8 +1,8 @@
-import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect } from "react";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import { useRunControlFeedback } from "../hooks/useRunControlFeedback.js";
 import type { ScratchControlProps } from "#renderer/registries/composer/registry.js";
 import {
   useSessionPartition,
@@ -24,6 +24,7 @@ import { useComposerDraftText } from "#renderer/features/composer/hooks/useCompo
 import { composerDraftKey } from "#renderer/features/composer/draft-line/draft-key.js";
 import { leadRunOf, runForControls } from "../lead-run.js";
 import { RUN_CONTROL_PRESENTATION } from "../presentation.js";
+import { inFlightKeyFor } from "../keys.js";
 
 /** Use the queue admission to keep the interrupted reading after the lead has gone idle. */
 export function ScratchControls(
@@ -39,7 +40,6 @@ export function ScratchControls(
   const composing = props.needsLine || draft.text.length !== 0;
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
-  const [failure, setFailure] = useState<string>();
   const admitted = useSessionStore(sessionStore, (state) =>
     item === undefined
       ? undefined
@@ -54,14 +54,12 @@ export function ScratchControls(
     (typeof admitted === "string" ? runForControls(runs[admitted]) : undefined);
   const controls = runControlCommandRows(run);
   const running = controls.length > 0;
-  const perform = async (row: RunControlCommandRow): Promise<void> => {
-    setFailure(undefined);
-    try {
-      await dispatchRunControlCommand(row, { run, dispatchState });
-    } catch (error) {
-      setFailure(refusedActWords(row.control, coerceToRefusal(error, "scratch-control")));
-    }
-  };
+  const { failure, beginFeedback } = useRunControlFeedback(
+    sessionStore,
+    running ? run?.runId : undefined,
+  );
+  const perform = (row: RunControlCommandRow): Promise<void> =>
+    dispatchRunControlCommand(row, { run, dispatchState, beginFeedback });
   const stop = controls.find((row) => row.control === "interrupt");
   const latest = useLatestRef({ perform, stop });
   useLayoutEffect(() => {
@@ -85,7 +83,7 @@ export function ScratchControls(
             <button
               type="button"
               className="meridian-clickable-word"
-              disabled={dispatchState.inFlightKeys.size !== 0}
+              disabled={dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control))}
               onClick={() => {
                 void perform(row);
               }}
@@ -96,7 +94,9 @@ export function ScratchControls(
             </button>
           </span>
         ))}
-        {run?.state === "interrupted" && <span role="status">Interrupted · waiting</span>}
+        {run?.state === "interrupted" && (
+          <AnnouncedLine element="span" words="Interrupted · waiting" politeness="polite" />
+        )}
       </div>
       {failure !== undefined && <CatalogFailure words={failure} />}
       {props.conversation}

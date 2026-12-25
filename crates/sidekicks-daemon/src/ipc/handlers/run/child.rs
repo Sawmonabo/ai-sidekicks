@@ -8,6 +8,9 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::orchestration::{AgentChildRunLinkList, AgentRunCreate};
+use sidekicks_contracts::run::children::{
+    AgentChildRunStopAllResponse, ChildStopFailure, SessionInterruptOutcome, stop_failure_reason,
+};
 use sidekicks_contracts::run::control::{
     AgentChildRunInterrupt, AgentChildRunPausedUpdate, AgentChildRunStopAll,
 };
@@ -105,8 +108,25 @@ pub(crate) fn register_child_run_controls(
             };
             let (stopped, sessions) =
                 tokio::join!(controls.stop_all(request, actor.clone()), sessions);
-            let mut result = stopped?;
-            result.sessions = sessions.map_err(|error| HandlerError::Internal(Box::new(error)))?;
+            let mut result = match stopped {
+                Ok(result) => result,
+                Err(error) if !everything || sessions.is_err() => return Err(error.into()),
+                Err(error) => {
+                    tracing::error!(%error, "Could not stop the session's children");
+                    AgentChildRunStopAllResponse {
+                        children: Vec::new(),
+                        children_failure: Some(ChildStopFailure::Unavailable),
+                        sessions: Vec::new(),
+                    }
+                }
+            };
+            result.sessions = sessions.unwrap_or_else(|error| {
+                tracing::error!(%error, "Could not interrupt the session and its peers");
+                vec![SessionInterruptOutcome {
+                    session_id: session,
+                    failure: Some(stop_failure_reason("")),
+                }]
+            });
             Ok(result)
         }
         .boxed()

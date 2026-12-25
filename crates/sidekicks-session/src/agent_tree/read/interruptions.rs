@@ -6,7 +6,10 @@ use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::orchestration::{InterruptedLead, InterruptedTurnCount};
+use sidekicks_contracts::orchestration::{
+    ChildRunCounts, ChildRunLink, InterruptedLead, InterruptedTurnCount,
+};
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -21,6 +24,50 @@ use crate::queue_store::QueueItemReader;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
 use super::{AgentTreeReadError, LinkDraft, SessionTree};
+
+/// A sweep may include interrupted runs. In a person's list only a provider helper can
+/// remain held past its interruption for a final stop.
+pub(in crate::agent_tree) fn can_stop(state: RunState, include_interrupted: bool) -> bool {
+    !state.is_terminal() || (include_interrupted && state == RunState::Interrupted)
+}
+
+// The badge counts live agents. The confirmation names every run a stop could reach.
+pub(super) fn child_counts(children: &[ChildRunLink]) -> (ChildRunCounts, Vec<RunId>) {
+    let mut stop_targets = Vec::new();
+    let mut live = 0;
+    let mut waiting = 0;
+    for child in children {
+        let (run, state) = match child {
+            ChildRunLink::Run {
+                child_run_id,
+                state,
+                ..
+            }
+            | ChildRunLink::ProviderChild {
+                child_run_id,
+                state,
+                ..
+            } => (*child_run_id, *state),
+        };
+        if can_stop(state, matches!(child, ChildRunLink::ProviderChild { .. })) {
+            stop_targets.push(run);
+        }
+        live += usize::from(!state.is_terminal());
+        waiting += usize::from(state == RunState::WaitingForApproval);
+    }
+    let count = |value: usize| {
+        u64::try_from(value)
+            .ok()
+            .and_then(SafeInt::new)
+            .expect("a count of links held in memory is a safe integer")
+    };
+    let counts = ChildRunCounts {
+        live: count(live),
+        total: count(children.len()),
+        waiting: count(waiting),
+    };
+    (counts, stop_targets)
+}
 
 // Find need not load a tree for a session without interruptions or without live children.
 static HAS_INTERRUPTED_BRANCHES_SQL: LazyLock<String> = LazyLock::new(|| {

@@ -95,8 +95,10 @@ async fn every_helper_is_stopped_at_once_and_answered_in_dispatch_order() {
     let lead = log.lead;
     let lead_run = log.run(None, RunState::Running, lead, &at(0));
     let mut handles: Vec<ChildHandle> = Vec::new();
+    let mut own_runs = Vec::new();
     for (place, (subagent_id, _)) in (1_u32..).zip(HELPER_STOPS) {
         let own_run = log.own_run(lead_run, subagent_id, RunState::Running, &at(place));
+        own_runs.push(own_run);
         handles.push(log.node(own_run, subagent_id, None, &at(place)));
     }
     // The helpers' provider is the one the sweep's registry answers.
@@ -162,26 +164,31 @@ async fn every_helper_is_stopped_at_once_and_answered_in_dispatch_order() {
         [
             ChildStopOutcome::Stopped {
                 child: child(0),
+                child_run_id: None,
                 state: ChildStoppedState::Stopped,
                 reason: None,
             },
             ChildStopOutcome::Stopped {
                 child: child(1),
+                child_run_id: None,
                 state: ChildStoppedState::Interrupted,
                 reason: None,
             },
             ChildStopOutcome::AlreadyEnded {
                 child: child(2),
+                child_run_id: None,
                 state: None,
                 reason: None,
             },
             ChildStopOutcome::AlreadyEnded {
                 child: child(3),
+                child_run_id: None,
                 state: None,
                 reason: None,
             },
             ChildStopOutcome::Failed {
                 child: child(4),
+                child_run_id: own_runs[4],
                 state: None,
                 reason: FreeFormText::new(RefusalCode::ProviderUnavailable.as_str().to_owned())
                     .expect("a refusal code is a reason"),
@@ -285,6 +292,7 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
         RunInterrupt::Queued => (
             ChildStopOutcome::Stopped {
                 child,
+                child_run_id: None,
                 state: ChildStoppedState::Stopped,
                 reason: None,
             },
@@ -293,6 +301,7 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
         RunInterrupt::Applied => (
             ChildStopOutcome::Stopped {
                 child,
+                child_run_id: None,
                 state: ChildStoppedState::Interrupted,
                 reason: None,
             },
@@ -301,6 +310,7 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
         RunInterrupt::Unanswered => (
             ChildStopOutcome::Failed {
                 child,
+                child_run_id: harness.run_id,
                 state: None,
                 reason: FreeFormText::new(RefusalCode::ProviderTimeout.as_str().to_owned())
                     .expect("a refusal code is a reason"),
@@ -310,6 +320,7 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
         RunInterrupt::AlreadyInterrupted => (
             ChildStopOutcome::AlreadyEnded {
                 child,
+                child_run_id: None,
                 state: None,
                 reason: None,
             },

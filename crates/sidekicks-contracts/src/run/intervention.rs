@@ -365,6 +365,9 @@ macro_rules! intervention_request_response {
                     /// The run version after the intervention, for the caller's next
                     /// `expectedRunVersion`.
                     run_version: SafeInt<0>,
+                    /// The target was already terminal when this result was read.
+                    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+                    run_ended: bool,
                     /// Never present outside `rejected`.
                     #[serde(
                         default,
@@ -393,6 +396,9 @@ macro_rules! intervention_request_response {
                     /// The run version after the intervention, for the caller's next
                     /// `expectedRunVersion`.
                     run_version: SafeInt<0>,
+                    /// The target was already terminal when this result was read.
+                    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+                    run_ended: bool,
                     $($extra)*
                 },
             )+

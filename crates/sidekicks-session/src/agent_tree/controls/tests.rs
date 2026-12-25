@@ -382,6 +382,7 @@ impl ChildOfARun {
             .interrupt(
                 AgentChildRunInterruptRequest {
                     target_run_id,
+                    child_run_id: self.harness.run_id,
                     child_handle: self.child_handle.clone(),
                     expected_run_version: SafeInt::new(version).expect("a test version"),
                     client_idempotency_key: ClientUuid::new(
@@ -410,6 +411,7 @@ impl ChildOfARun {
         self.controls
             .paused_update(AgentChildRunPausedUpdateRequest {
                 target_run_id,
+                child_run_id: self.harness.run_id,
                 child_handle: self.child_handle.clone(),
                 paused,
                 expected_run_version: SafeInt::new(version).expect("a test version"),

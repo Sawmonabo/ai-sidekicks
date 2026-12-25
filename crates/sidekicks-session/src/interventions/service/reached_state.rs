@@ -107,12 +107,14 @@ pub(super) fn response(
     state: &ReachedState,
 ) -> AgentRunInterveneResponse {
     let run_version = safe_run_version(run.version);
+    let run_ended = run.state.is_terminal();
     macro_rules! plain {
         ($arm:ident) => {
             AgentRunInterveneResponse::$arm {
                 intervention_id,
                 intervention_type,
                 run_version,
+                run_ended,
                 rejection_reason: None,
                 failure_reason: None,
             }
@@ -128,6 +130,7 @@ pub(super) fn response(
             intervention_id,
             intervention_type,
             run_version,
+            run_ended,
             rejection_reason: reason.clone(),
             failure_reason: None,
         },
@@ -135,6 +138,7 @@ pub(super) fn response(
             intervention_id,
             intervention_type,
             run_version,
+            run_ended,
             failure_reason: reason.clone(),
             rejection_reason: None,
         },

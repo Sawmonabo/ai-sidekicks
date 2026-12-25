@@ -11,6 +11,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { selectPartition } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { readComposerTarget } from "#renderer/features/composer/target.js";
+import { settleRunControl } from "../contributions/commands.js";
 import { leadRunOf } from "../lead-run.js";
 import type { RunControlCalls } from "../services/dispatch.js";
 import { useRunControlDispatch, type RunControlDispatchState } from "./useRunControlDispatch.js";
@@ -49,9 +50,7 @@ export function useLeadRunControls(
       const admission = dispatchState.dispatch({ runId: run.runId }, "interrupt", (dispatcher) =>
         dispatcher.interrupt(target, { deliverFirst: queueItemId }),
       );
-      if (admission.admitted) {
-        await admission.settled;
-      }
+      await settleRunControl(admission, "interrupt", queueItemId);
     },
     [sessionStore, dispatchState],
   );

@@ -259,7 +259,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         )}
         {props.children}
         {props.controls.length === 0 ? null : (
-          <RunControls controls={props.controls} paused={paused} />
+          <RunControls controls={props.controls} paused={paused} childName={props.childName} />
         )}
       </div>
       {active && failure !== undefined ? (
@@ -280,6 +280,7 @@ interface WorkingLineProps {
   readonly sessionId: string;
   readonly runId: string | undefined;
   readonly isChild?: boolean;
+  readonly childName?: string | undefined;
   readonly connectionStage?: ServiceBootStage;
   readonly state: RunState | undefined;
   readonly turnId?: string | undefined;
@@ -321,17 +322,18 @@ function TokenCount({
 function RunControls(props: {
   readonly controls: WorkingLineProps["controls"];
   readonly paused: boolean;
+  readonly childName: string | undefined;
 }): React.JSX.Element {
   const chord = useContext(BoundChordContext)?.(INTERRUPT_BINDING_ID);
+  const interrupt = props.childName ? `Interrupt ${props.childName}` : "Interrupt";
+  const interruptHint = chord
+    ? `${interrupt} · ${formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)}`
+    : interrupt;
   return (
     <span className="meridian-composer-run-controls">
       {props.controls.map(({ control, disabled, press }) =>
         control === "interrupt" ? (
-          <HoverLabel
-            key={control}
-            text={chord && formatChordForPlatform(chord, HOST_KEYBOARD_CONVENTION)}
-            textRole="description"
-          >
+          <HoverLabel key={control} text={interruptHint} textRole="description">
             <button
               type="button"
               className="meridian-clickable-word"
@@ -342,16 +344,23 @@ function RunControls(props: {
             </button>
           </HoverLabel>
         ) : (
-          <button
+          <HoverLabel
             key="pause"
-            type="button"
-            className="meridian-clickable-word"
-            aria-pressed={props.paused}
-            disabled={disabled}
-            onClick={press}
+            text={
+              props.paused ? "Pause · continue working" : "Pause · finishes this step, then waits"
+            }
+            textRole="description"
           >
-            Pause
-          </button>
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              aria-pressed={props.paused}
+              disabled={disabled}
+              onClick={press}
+            >
+              Pause
+            </button>
+          </HoverLabel>
         ),
       )}
     </span>

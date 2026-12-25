@@ -5,7 +5,6 @@ use serde::Deserialize;
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::{McpDeclaredConfigMember, McpTransport};
 use sidekicks_contracts::provider::settings::ProviderVersion;
-use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
     LinuxSystemFolder, MacosSystemFolder, SystemFolder, SystemFolders, WindowsSystemFolder,
@@ -167,8 +166,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     },
     // Listed first on every model that publishes a tier, and requested by clearing the thread's.
     standard_output_speed: "default",
-    // Its `turn/interrupt` leaves a helper interrupted, and a send continues it.
-    stop_all_row_word: ChildStoppedState::Interrupted,
     // It lists its service tiers on each model of its catalog.
     output_speed_levels: None,
     // Each turn carries the model, effort, service tier and window it runs on.

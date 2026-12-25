@@ -66,6 +66,8 @@ pub enum RunFailureCategory {
 }
 
 ts_constants! {
+    /// The control's run is gone.
+    AGENT_RUN_NOT_FOUND_CODE = RefusalCode::AgentRunNotFound;
     /// The code of a move the run's current state does not allow, such as a second or late answer
     /// to a choice the run already settled.
     AGENT_RUN_INVALID_TRANSITION_CODE = RefusalCode::AgentRunInvalidTransition;
@@ -732,7 +734,12 @@ methods! {
             mutating: true,
             params: AgentRunInterveneRequest,
             result: AgentRunInterveneResponse,
-            refusals: [AgentRunNotFound, AgentInterventionIdempotencyConflict],
+            refusals: [
+                AgentRunNotFound,
+                AgentInterventionIdempotencyConflict,
+                AgentQueueItemNotFound,
+                AgentQueueItemChangeRefused,
+            ],
         },
         /// Pauses a run.
         AgentRunPause = mutation "agent.run.pause" {
@@ -795,6 +802,8 @@ methods! {
                 AgentChildRunNotFound,
                 AgentChildRunControlRefused,
                 AgentQueueItemNotFound,
+                AgentQueueItemChangeRefused,
+                AgentInterventionIdempotencyConflict,
             ],
         },
         /// Pauses or resumes one live child of a run.

@@ -1,5 +1,7 @@
 import type { AgentChildRunStopAllResponse } from "@ai-sidekicks/contracts/run/children";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { quantity } from "#renderer/lib/wire/figures.js";
+import type { Announce } from "#renderer/components/LiveAnnouncer/announcer.js";
 import { HeldValueKey } from "./held-values.js";
 import type { SessionStore } from "./store.js";
 
@@ -13,6 +15,8 @@ export function stopsFor(session: SessionStore): SessionStops {
 interface StopReading {
   readonly busy: boolean;
   readonly response?: AgentChildRunStopAllResponse;
+  readonly summary?: string;
+  readonly turn?: string;
 }
 
 class SessionStops {
@@ -22,15 +26,47 @@ class SessionStops {
   public snapshot = (): StopReading => this.#reading;
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
-  public async stop(dispatch: () => Promise<AgentChildRunStopAllResponse>): Promise<void> {
+  public dismiss = (): void => {
+    if (this.#reading.busy) return;
+    this.#reading = { busy: false };
+    this.#changes.emit();
+  };
+
+  public async stop(
+    dispatch: () => Promise<AgentChildRunStopAllResponse>,
+    announce: Announce,
+    turn?: string,
+  ): Promise<void> {
     if (this.#reading.busy) return;
     this.#reading = { busy: true };
     this.#changes.emit();
-    let response: AgentChildRunStopAllResponse | undefined;
+    let next: StopReading = { busy: false };
     try {
-      response = await dispatch();
+      const response = await dispatch();
+      const failures = response.children.filter((child) => child.outcome === "failed").length;
+      const words: string[] = [];
+      if (failures > 0) words.push(`Couldn't stop ${quantity(failures, "sidekick")}`);
+      switch (response.childrenFailure) {
+        case "targetsChanged":
+          words.push("Couldn't stop · Sidekicks changed");
+          break;
+        case "unavailable":
+          words.push("Couldn't stop sidekicks");
+          break;
+        case "recordingFailed":
+          words.push("Couldn't save stop results");
+          break;
+      }
+      next = {
+        busy: false,
+        response,
+        ...(words.length > 0 && { summary: words.join(" · ") }),
+        ...(turn !== undefined && { turn }),
+      };
+      // Rows can be folded, or the pane closed. Speak once in the initiating window.
+      if (next.summary) announce(next.summary, "assertive");
     } finally {
-      this.#reading = response === undefined ? { busy: false } : { busy: false, response };
+      this.#reading = next;
       this.#changes.emit();
     }
   }

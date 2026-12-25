@@ -11,8 +11,8 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::{AgentTreeMember, ChildHandle};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::orchestration::{
-    AgentChildRunLinkListResponse, AgentRunRejectedPayload, ChildRunCounts, ChildRunHead,
-    ChildRunLink, ChildRunRejection,
+    AgentChildRunLinkListResponse, AgentRunRejectedPayload, ChildRunHead, ChildRunLink,
+    ChildRunRejection,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
@@ -471,26 +471,10 @@ pub fn read_agent_tree(
     });
     let children: Vec<ChildRunLink> = links.into_iter().map(|(_, _, link)| link).collect();
 
-    let state_of = |link: &ChildRunLink| match link {
-        ChildRunLink::Run { state, .. } | ChildRunLink::ProviderChild { state, .. } => *state,
-    };
-    let counts = ChildRunCounts {
-        live: count_of(
-            children
-                .iter()
-                .filter(|link| !state_of(link).is_terminal())
-                .count(),
-        ),
-        total: count_of(children.len()),
-        waiting: count_of(
-            children
-                .iter()
-                .filter(|link| state_of(link) == RunState::WaitingForApproval)
-                .count(),
-        ),
-    };
+    let (counts, stop_targets) = interruptions::child_counts(&children);
     Ok(AgentChildRunLinkListResponse {
         children,
+        stop_targets,
         interrupted_lead: tree.interrupted_lead(reader, read_bound, counts.live)?,
         counts,
         interrupted_turns,
@@ -878,13 +862,6 @@ fn own_spend(
         .iter()
         .find(|spend| is_member(&spend.agent))
         .map_or(UsdMicros(SafeInt::ZERO), |spend| spend.own_usd_micros)
-}
-
-fn count_of(count: usize) -> SafeInt<0> {
-    u64::try_from(count)
-        .ok()
-        .and_then(SafeInt::new)
-        .expect("a count of links held in memory is a safe integer")
 }
 
 /// The run a node's own run hangs under. An own run is a provider subagent's, written with its

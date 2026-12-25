@@ -9,12 +9,16 @@
 // here; a rejected call propagates. The daemon calls are an argument (`RunControlCalls`), so this
 // module holds no bridge.
 
-import type {
-  AgentRunControlResponse,
-  AgentRunPauseRequest,
-  AgentRunResumeRequest,
+import {
+  AGENT_RUN_NOT_FOUND_CODE,
+  type AgentRunControlResponse,
+  type AgentRunPauseRequest,
+  type AgentRunResumeRequest,
 } from "@ai-sidekicks/contracts/run/control";
-import type { AgentChildRunSteerRequest } from "@ai-sidekicks/contracts/run/children";
+import {
+  AGENT_CHILD_RUN_NOT_FOUND_CODE,
+  type AgentChildRunSteerRequest,
+} from "@ai-sidekicks/contracts/run/children";
 import type {
   AgentRunInterveneRequest,
   AgentRunInterveneResponse,
@@ -22,6 +26,8 @@ import type {
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { AgentQueueItemCreateResponse, QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 
+import { knownRefusalCause } from "#renderer/lib/code-words.js";
+import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import { heldIdAsWireId, readRunId } from "#renderer/services/daemon/wire/identifiers.js";
 import { AnsweredRunVersions } from "../answered-versions.js";
 
@@ -197,6 +203,46 @@ export class RunControlDispatcher {
     const response = await this.#calls.intervene(request);
     this.#answeredRunVersions.record(target.runId, response.runVersion);
     return { kind: "settled", control, response };
+  }
+}
+
+/** A plain Interrupt has nothing left to do when its target disappeared. */
+export function isMissingRun(error: unknown): boolean {
+  return (
+    error instanceof RefusalError &&
+    (error.refusal.code === "run-ended" ||
+      error.refusal.code === AGENT_RUN_NOT_FOUND_CODE ||
+      error.refusal.code === AGENT_CHILD_RUN_NOT_FOUND_CODE)
+  );
+}
+
+/** A served intervention carries its own outcome. The dispatcher has already kept its version. */
+export function checkControlOutcome(outcome: RunControlOutcome | void): void {
+  if (!outcome || outcome.kind !== "settled") return;
+  const { response } = outcome;
+  switch (response.state) {
+    case "requested":
+    case "accepted":
+      throw new RefusalError(
+        refuse("run-controls", "intervention-unconfirmed", "The provider did not confirm."),
+      );
+    case "applied":
+    case "degraded":
+      return;
+    case "rejected":
+    case "failed":
+    case "expired": {
+      if (response.runEnded && response.state !== "failed") {
+        throw new RefusalError(refuse("run-controls", "run-ended", "The turn already ended."));
+      }
+      // failureReason can be arbitrary process output. Only a known code may leave this boundary.
+      const reason = response.rejectionReason ?? response.failureReason;
+      const code =
+        reason !== undefined && knownRefusalCause(reason) !== undefined
+          ? reason
+          : "intervention-failed";
+      throw new RefusalError(refuse("run-controls", code, "The intervention did not take effect."));
+    }
   }
 }
 

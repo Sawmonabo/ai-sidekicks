@@ -529,12 +529,12 @@ pub struct AgentRunParentCorrectedPayload {
     pub parent_run_id: RunId,
 }
 
-/// The `agent.children.stopped` payload: the flow row of one stop of every agent a session
-/// dispatched, its word the session's provider's and its names the agents the stop reached.
+/// One flow row of a stop of every agent a session dispatched. Adjacent agents with the
+/// same outcome share a row so mixed stops retain dispatch order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentChildrenStoppedPayload {
-    /// How the session's provider stops a child, whatever each reached child's own end.
+    /// The resulting state shared by these agents.
     pub word: ChildStoppedState,
     /// The agents the stop reached, in dispatch order; one whose stop failed or that had already
     /// ended is left out.

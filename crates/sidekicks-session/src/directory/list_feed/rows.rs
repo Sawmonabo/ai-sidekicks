@@ -25,6 +25,7 @@ use sidekicks_workspace::project::records::session_project_sql;
 
 use crate::directory::lookups::unfinished_create_sql;
 use crate::directory::run_activity::session_activity_sql;
+use crate::messaging::exchanges::exchange_name;
 use crate::plan_holds::PlanHolds;
 
 /// The statements the list's reads prepare, counted into the read pool's statement capacity.
@@ -61,7 +62,7 @@ impl ListRowSql {
                    JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
                   WHERE hold.session_id = s.id) AS document_count,
                 s.work_started_at, s.workflow_definition_id, s.place,
-                peer.id AS exchange_peer_id, COALESCE(peer.name, peer.id),
+                peer.id AS exchange_peer_id, peer.name, peer.shape,
                 pair.messages_since_user_wrote, {} AS unfinished, {} AS linked_checkout
            FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id
            LEFT JOIN session_exchanges AS pair ON pair.rowid = (
@@ -160,8 +161,8 @@ fn row_of(row: &Row<'_>, damage: &HistoryDamage) -> rusqlite::Result<SessionList
         None => None,
         Some(peer_session_id) => Some(SessionExchange {
             peer_session_id,
-            peer_name: text_column(row, peer + 1, FreeFormText::new)?,
-            message_count: safe_int_column(row, peer + 2)?,
+            peer_name: exchange_name(row, peer + 1)?,
+            message_count: safe_int_column(row, peer + 3)?,
         }),
     };
     let entry = match shape {
