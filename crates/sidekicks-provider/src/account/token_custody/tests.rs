@@ -33,7 +33,7 @@ use crate::driver::contract::account::ProviderTokenStatusLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
 use crate::driver::stand_in_providers::stand_in_descriptor_of;
-use crate::driver::test_registry::first_provider;
+use crate::driver::test_registry::{first_provider, registry_of_first_provider};
 
 // What the scripted status read answers.
 #[derive(Clone, Copy)]
@@ -310,7 +310,17 @@ async fn the_start_sweep_finishes_every_crash_point() {
             (account, home, before)
         })
         .collect();
-    fixture.custody.sweep().await.expect("the sweep runs");
+    let mut driver = MockProviderDriver::new();
+    driver
+        .expect_forget_account()
+        .times(2)
+        .returning(|_| Box::pin(async { Ok(()) }));
+    let drivers = registry_of_first_provider(Arc::new(driver));
+    fixture
+        .custody
+        .sweep(&drivers)
+        .await
+        .expect("the sweep runs");
 
     for (account, home, before) in abandoned {
         assert!(!fixture.has_row(&account).await);

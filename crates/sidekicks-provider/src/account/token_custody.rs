@@ -23,6 +23,7 @@ use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 
 use crate::account::credential_home::make_missing_credential_home;
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::registry::removal::ProviderAccountRemovalError;
 use crate::account::registry::{
     AccountAdmission, HealthObservation, MintedAccount, ProviderAccountRegistry, RegisteredAccount,
 };
@@ -30,6 +31,7 @@ use crate::account::resolver::credential_home_folders;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::ProviderTokenStatusLegs;
 use crate::driver::contract::error::DriverError;
+use crate::driver::registry::ProviderRegistry;
 
 /// What a pasted-token registration writes beside its minted id and home.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,15 +259,26 @@ impl ProviderTokenCustody {
             .map_err(TokenCustodyError::Destroying)
     }
 
-    /// The start's sweep: destroys every sealed item no registered row names, then deletes each
-    /// row whose removal has begun, leaving its home on disk. Fails when the keychain or the
-    /// registry cannot be read or written; what it finished stays finished, and the next start
-    /// sweeps the rest.
-    pub async fn sweep(&self) -> Result<(), TokenCustodyError> {
+    /// Before serving requests, retry marked removals and destroy unregistered
+    /// items. If one service cannot release its account, keep the mark for
+    /// the next start and still attempt the other withdrawals.
+    pub async fn sweep(
+        &self,
+        drivers: &ProviderRegistry,
+    ) -> Result<(), ProviderAccountRemovalError> {
         let accounts = self.registry.read_account_ids_by_removal_intent().await?;
-        let registered: HashSet<&str> = accounts
+        let mut result = Ok(());
+        for account_id in &accounts.marked {
+            let finished = self
+                .registry
+                .finish_marked_removal(account_id, self, drivers)
+                .await;
+            result = result.and(finished);
+        }
+        let tracked: HashSet<&str> = accounts
             .registered
             .iter()
+            .chain(&accounts.marked)
             .map(ProviderAccountId::as_str)
             .collect();
         let items = self
@@ -273,19 +286,16 @@ impl ProviderTokenCustody {
             .accounts()
             .await
             .map_err(TokenCustodyError::Sweep)?;
-        for item in items
-            .iter()
-            .filter(|item| !registered.contains(item.as_str()))
-        {
-            self.keychain
+        for item in items.iter().filter(|item| !tracked.contains(item.as_str())) {
+            let removed = self
+                .keychain
                 .remove(item)
                 .await
-                .map_err(TokenCustodyError::Sweep)?;
+                .map(drop)
+                .map_err(TokenCustodyError::Sweep);
+            result = result.and(removed.map_err(ProviderAccountRemovalError::from));
         }
-        for account_id in &accounts.marked {
-            self.registry.delete_marked_account(account_id).await?;
-        }
-        Ok(())
+        result
     }
 
     fn status_legs(

@@ -201,21 +201,34 @@ impl ProviderAccountRegistry {
                 marked => break marked?,
             }
         };
-        let finish = async {
-            for (_, driver) in drivers.drivers() {
-                driver.forget_account(account_id).await?;
-            }
-            token_custody.destroy_token(account_id).await?;
-            self.delete_marked_account(account_id).await?;
-            Ok::<_, ProviderAccountRemovalError>(())
-        };
-        if let Err(cause) = finish.await {
+        if let Err(cause) = self
+            .finish_marked_removal(account_id, token_custody, drivers)
+            .await
+        {
             return Err(ProviderAccountRemovalError::Unfinished {
                 marked,
                 cause: Box::new(cause),
             });
         }
         Ok(marked)
+    }
+
+    /// Completes a marked removal, including one recovered at startup. Keep the
+    /// token and row while a provider could still be using the account.
+    pub(crate) async fn finish_marked_removal(
+        &self,
+        account_id: &ProviderAccountId,
+        token_custody: &ProviderTokenCustody,
+        drivers: &ProviderRegistry,
+    ) -> Result<(), ProviderAccountRemovalError> {
+        let mut released = Ok(());
+        for (_, driver) in drivers.drivers() {
+            released = released.and(driver.forget_account(account_id).await);
+        }
+        released?;
+        token_custody.destroy_token(account_id).await?;
+        self.delete_marked_account(account_id).await?;
+        Ok(())
     }
 
     // The workflow runs with a step parked waiting on `account_id`.

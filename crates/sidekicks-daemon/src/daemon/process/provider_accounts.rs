@@ -263,7 +263,7 @@ pub(crate) async fn build_provider_account_plane(
         provider_tokens,
         token_status_legs,
     ));
-    if let Err(error) = token_custody.sweep().await {
+    if let Err(error) = token_custody.sweep(&providers).await {
         tracing::warn!(
             error = &error as &(dyn std::error::Error + 'static),
             "the provider tokens a stop left were not all swept; the next start sweeps the rest"
