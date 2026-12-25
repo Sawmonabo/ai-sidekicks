@@ -2,12 +2,17 @@
 //! identities from Codex before attaching any trust records.
 
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
+use crate::hooks::command::shared_event;
 use crate::hooks::server::{CodexHook, CodexHookEvent};
 use crate::service::command_line::CODEX_HOOK_TIMEOUT;
+use crate::session::errors::CodexError;
 
 /// The config key of a conversation's hook rows and their trust records.
 pub(crate) const HOOKS_KEY: &str = "hooks";
@@ -117,16 +122,17 @@ impl super::CodexThreadSettings {
     }
 
     /// Translate saved tool hooks through this attempt’s actual binding and wire name.
-    /// Only generated gates may call the daemon's private server.
+    /// Only generated gates may call the daemon's private server. Fails if a helper would
+    /// inherit a lead-only tool with no way to distinguish the caller.
     pub(crate) fn agent_hook_rows(
         &self,
         servers: &Map<String, Value>,
         resolve: impl Fn(&McpServerName, &McpToolName) -> Option<ToolHookRoute>,
-    ) -> Vec<CodexHookRow> {
+    ) -> Result<Vec<CodexHookRow>, CodexError> {
         let Some(hooks) = &self.agent_hooks else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        hooks
+        let rows: Vec<_> = hooks
             .rows
             .iter()
             .enumerate()
@@ -153,8 +159,37 @@ impl super::CodexThreadSettings {
                     }
                 }
             })
-            .collect()
+            .collect();
+        if matches!(
+            self.effective_helper_policy(),
+            Some(SubagentPolicy::Enabled { .. })
+        ) {
+            check_helper_scope(&rows)?;
+        }
+        Ok(rows)
     }
+}
+
+/// Reject only admitted native tool rows a helper could run without the lead's gate.
+/// Codex provides no role matcher on a shared event, and an ad hoc tool call would bypass
+/// the server's hook admission checks.
+pub(crate) fn check_helper_scope(rows: &[CodexHookRow]) -> Result<(), CodexError> {
+    if rows.iter().any(|row| {
+        shared_event(&row.event)
+            && row.handler.get("type").and_then(Value::as_str) == Some("mcp_tool")
+            && row.handler.get("server").and_then(Value::as_str)
+                != Some(DAEMON_HOOKS_TOOL_SERVER_NAME)
+    }) {
+        return Err(CodexError::Driver(
+            DomainError::new(
+                "Codex can’t limit this tool hook to the lead Sidekick. Turn off helpers \
+             or remove the lead’s tool hook.",
+                RefusalCode::SessionChangeRefused,
+            )
+            .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// An opened route can be absent from the table after Codex applies the account's policy.

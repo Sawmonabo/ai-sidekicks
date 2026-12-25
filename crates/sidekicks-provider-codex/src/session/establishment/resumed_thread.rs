@@ -141,6 +141,9 @@ impl CodexSessionRecord {
                         true,
                     )
                     .await?;
+                    if thread_id != self.thread_id {
+                        hooks.check_helper_scope()?;
+                    }
                     let mut params = compose_reopen_params(
                         thread_id,
                         &settings.profile_folders,
@@ -151,6 +154,9 @@ impl CodexSessionRecord {
                     )
                     .await;
                     params.initial_turns_page = Some(page);
+                    if thread_id == self.thread_id {
+                        settings.apply_lead_access(params.config.get_or_insert_with(Map::new));
+                    }
                     hooks.apply(&mut params.config);
                     let reply = request_thread_resume(connection, thread_id, &params).await?;
                     if let Err(error) = hooks.confirm(connection, thread_id, &reply).await {

@@ -532,7 +532,7 @@ impl RoutingPolicy {
             } else {
                 Some(ToolHookRoute::Native(wire))
             }
-        });
+        })?;
         if let Some(proxy) = proxy {
             let mut bindings = lock(&proxy.bindings);
             if retained {

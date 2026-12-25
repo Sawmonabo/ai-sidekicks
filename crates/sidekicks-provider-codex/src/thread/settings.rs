@@ -506,37 +506,8 @@ fn compose_thread_config(
     if let Some(RequestedEffort::Level(level)) = &settings.effort {
         config.insert(REASONING_EFFORT_KEY.to_owned(), json!(level.as_str()));
     }
-    let restricted = settings
-        .agent_settings
-        .as_ref()
-        .filter(|agent| agent.tool_allowlist.is_some());
-    config.insert(
-        "features.default_mode_request_user_input".to_owned(),
-        Value::Bool(restricted.is_none()),
-    );
     config.insert("model_reasoning_summary".to_owned(), json!("auto"));
-    config.insert(
-        "tools.update_plan.enabled".to_owned(),
-        Value::Bool(restricted.is_none()),
-    );
-    if let Some(agent) = restricted {
-        config.extend(compose_helper_limit(None));
-        for key in ADDITIONAL_TOOL_SWITCHES {
-            config.insert(key.to_owned(), Value::Bool(false));
-        }
-        if !agent.allows_tool(CODEX_COMMAND_TOOL) {
-            config.insert(SHELL_TOOL_FEATURE_KEY.to_owned(), Value::Bool(false));
-        }
-        if !agent.allows_tool(CODEX_WEB_SEARCH_TOOL) {
-            let (key, value) = WEB_SEARCH_OFF;
-            config.insert(key.to_owned(), json!(value));
-        }
-    } else {
-        config.extend(compose_helper_limit(settings.subagent_policy.as_ref()));
-        if let Some(roles) = compose_helper_roles(settings) {
-            config.insert("agents".to_owned(), roles);
-        }
-    }
+    settings.apply_lead_access(&mut config);
     // The service attaches hook rows only after it can read the final server policy.
     config.insert(MCP_SERVERS_KEY.to_owned(), Value::Object(mcp_servers));
     config.insert(
@@ -554,8 +525,49 @@ fn compose_thread_config(
     config
 }
 
-// The helper limit: Codex counts the lead among the conversations at once, so N helpers is N + 1;
-// Codex refuses zero, so no helpers switches the feature off instead.
+impl CodexThreadSettings {
+    fn restricted_agent(&self) -> Option<&AgentSettings> {
+        self.agent_settings
+            .as_ref()
+            .filter(|agent| agent.tool_allowlist.is_some())
+    }
+
+    fn effective_helper_policy(&self) -> Option<&SubagentPolicy> {
+        self.subagent_policy
+            .as_ref()
+            .filter(|_| self.restricted_agent().is_none())
+    }
+
+    /// Apply the same tool restrictions and helper policy to starts and cold lead reopens.
+    pub(crate) fn apply_lead_access(&self, config: &mut Map<String, Value>) {
+        let restricted = self.restricted_agent();
+        config.insert(
+            "features.default_mode_request_user_input".to_owned(),
+            Value::Bool(restricted.is_none()),
+        );
+        config.insert(
+            "tools.update_plan.enabled".to_owned(),
+            Value::Bool(restricted.is_none()),
+        );
+        config.extend(compose_helper_limit(self.effective_helper_policy()));
+        if let Some(agent) = restricted {
+            for key in ADDITIONAL_TOOL_SWITCHES {
+                config.insert(key.to_owned(), Value::Bool(false));
+            }
+            if !agent.allows_tool(CODEX_COMMAND_TOOL) {
+                config.insert(SHELL_TOOL_FEATURE_KEY.to_owned(), Value::Bool(false));
+            }
+            if !agent.allows_tool(CODEX_WEB_SEARCH_TOOL) {
+                let (key, value) = WEB_SEARCH_OFF;
+                config.insert(key.to_owned(), json!(value));
+            }
+        } else if let Some(roles) = compose_helper_roles(self) {
+            config.insert("agents".to_owned(), roles);
+        }
+    }
+}
+
+// Codex counts the lead as one thread. It refuses zero, so disable the feature for no helpers.
 fn compose_helper_limit(policy: Option<&SubagentPolicy>) -> Map<String, Value> {
     let mut members = Map::new();
     match policy {
@@ -580,7 +592,7 @@ fn compose_helper_limit(policy: Option<&SubagentPolicy>) -> Map<String, Value> {
 // own config defines and which carries any name, a dot included; the helper's instructions stay
 // in its file, so none reach the lead. `None` when no helper runs.
 fn compose_helper_roles(settings: &CodexThreadSettings) -> Option<Value> {
-    match settings.subagent_policy {
+    match settings.effective_helper_policy() {
         None | Some(SubagentPolicy::Disabled {}) => None,
         Some(SubagentPolicy::Enabled { .. }) if settings.helper_roles.is_empty() => None,
         Some(SubagentPolicy::Enabled { .. }) => Some(Value::Object(

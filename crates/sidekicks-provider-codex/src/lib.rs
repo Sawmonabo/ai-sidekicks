@@ -77,6 +77,7 @@ pub use service::supervisor::test_service::{
 
 pub use self::calibration::store::CODEX_CALIBRATION_STATEMENT_CAPACITY;
 pub use self::descriptor::DESCRIPTOR;
+pub use self::hooks::command::select_agent_command;
 pub use self::rules::serve_rule_files;
 pub use self::service::{has_recorded_services, stop_recorded_services};
 

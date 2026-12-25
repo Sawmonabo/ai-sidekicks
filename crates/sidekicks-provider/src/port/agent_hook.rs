@@ -1,12 +1,14 @@
 //! Handlers the daemon runs when a provider has no native event or handler of its own.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentHooks;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -14,7 +16,9 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_platforms::{ChildTreeOutput, RegularFileOpen, open_regular_file};
 use sidekicks_std::port_registration::PortRegistration;
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::contract::error::DriverError;
@@ -22,6 +26,107 @@ use crate::port::tool_server_route::FrontedConnection;
 
 /// The daemon registers its hook runner once, shared by all providers and agent runs.
 pub type AgentHookPort = Arc<PortRegistration<Arc<dyn AgentHookHandler>>>;
+
+/// A provider's local handler selected from the private file approved for this event.
+pub enum AgentCommand {
+    /// A native row. The provider interprets the original output and exit status.
+    Native(Box<Command>),
+    /// A set of commands the event's agent owns, subject to the saved matchers.
+    Handlers {
+        /// This agent's declared handlers.
+        hooks: AgentHooks,
+        /// The provider's shell and status handling on the machine running the command.
+        shell: fn(&str) -> Command,
+        /// Classifies replies when the runner must select a single result.
+        classify: fn(&str, &ChildTreeOutput) -> AgentCommandResult,
+        /// Whether the shared provider row blocks when a command fails.
+        blocks_failure: bool,
+    },
+}
+
+/// The provider's interpretation of one command's exit status and output.
+pub enum AgentCommandResult {
+    /// The command completed without stopping the action.
+    Continue,
+    /// A valid denial or stop request.
+    Block,
+    /// The command failed or its answer was invalid for this event.
+    Failed,
+}
+
+/// Select a local command on the provider's machine, before starting an async runtime.
+pub type AgentCommandSelector =
+    fn(&Path, &str, &Map<String, Value>) -> io::Result<Option<AgentCommand>>;
+
+/// The owner is included in the approved path so an unrelated event needs no file access.
+#[derive(Clone, Copy)]
+pub enum AgentCommandScope {
+    /// Only the conversation's lead.
+    Lead,
+    /// A named helper.
+    Helpers,
+}
+
+impl AgentCommandScope {
+    /// The hook runner accepts one bounded JSON document on each input.
+    pub const MAX_FILE_BYTES: usize = MAX_MESSAGE_BYTES;
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Lead => "lead-",
+            Self::Helpers => "helpers-",
+        }
+    }
+
+    /// Bind the owner, read limit and file contents to the approved command.
+    pub fn file_name(self, bytes: &[u8]) -> String {
+        format!(
+            "{}{}-{}.json",
+            self.prefix(),
+            bytes.len(),
+            blake3::hash(bytes)
+        )
+    }
+
+    /// Return no bytes for a different owner. Refuse a changed file or any nonregular file.
+    /// All checks and the bounded read apply to a single open handle.
+    pub fn read(self, file: &Path) -> io::Result<Option<Vec<u8>>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid agent command file.");
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(invalid)?;
+        let Some(rest) = name.strip_prefix(self.prefix()) else {
+            return Ok(None);
+        };
+        let size = rest
+            .split_once('-')
+            .and_then(|(size, _)| size.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        if size > Self::MAX_FILE_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The hook file is too large. Shorten the saved commands.",
+            ));
+        }
+        let parent = file
+            .parent()
+            .filter(|_| file.is_absolute())
+            .ok_or_else(invalid)?;
+        let RegularFileOpen::Opened(opened) = open_regular_file(parent, Path::new(name))? else {
+            return Err(invalid());
+        };
+        if opened.metadata()?.len() != size {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        opened.take(size + 1).read_to_end(&mut bytes)?;
+        if name != self.file_name(&bytes) {
+            return Err(invalid());
+        }
+        Ok(Some(bytes))
+    }
+}
 
 /// A blocking decision in the format the provider expects for this event.
 pub fn block(event: &str, reason: &str) -> Value {
@@ -37,6 +142,9 @@ pub fn block(event: &str, reason: &str) -> Value {
         "PermissionRequest" => json!({"hookSpecificOutput": {
             "hookEventName":event, "decision":{"behavior":"deny","message":reason}
         }}),
+        "SessionStart" | "PreCompact" | "PostCompact" => {
+            json!({"continue":false,"stopReason":reason})
+        }
         _ => json!({"decision":"block","reason":reason}),
     }
 }

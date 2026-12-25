@@ -20,8 +20,8 @@ use crate::service::hook_listing::{
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::settings::hook_rows::{
-    CodexHookRow, HOOKS_KEY, codex_daemon_hook_rows, compose_codex_hooks_config,
-    sends_codex_daemon_hook_rows,
+    CodexHookRow, HOOKS_KEY, check_helper_scope, codex_daemon_hook_rows,
+    compose_codex_hooks_config, sends_codex_daemon_hook_rows,
 };
 use crate::thread::view::read_thread_paths;
 use crate::transport::connection::CodexAppServerConnection;
@@ -52,6 +52,12 @@ pub(crate) struct ThreadHooks {
 }
 
 impl ThreadHooks {
+    /// A recovered child can outlive the setting that allowed its start. Refuse to give
+    /// it the lead's own tool hooks even when new helpers are disabled.
+    pub(crate) fn check_helper_scope(&self) -> Result<(), CodexError> {
+        check_helper_scope(&self.expected.rows)
+    }
+
     /// Identifies only the hooks admitted on this particular attempt. Fails when Codex cannot
     /// identify every declaration before it receives the start, fork or resume.
     pub(crate) async fn prepare(

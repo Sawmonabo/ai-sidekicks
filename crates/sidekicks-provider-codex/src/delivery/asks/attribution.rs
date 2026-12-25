@@ -139,22 +139,29 @@ pub(crate) fn attribute_codex_ask(
             binding_id: binding.binding_id,
         })
     };
-    let child = read_codex_ask_thread_id(&request.params)
-        .and_then(|thread_id| record.delivery.child_run_by_thread_id.get(&thread_id));
-    if let Some(child) = child {
-        return match &child.bound {
-            Some(bound) => CodexRoutedAskAttribution::Attributed {
+    let thread_id = read_codex_ask_thread_id(&request.params);
+    // A previous lead can stay subscribed after a fork for its background commands.
+    // Only the current lead can inherit the session's turn or sole active run.
+    if thread_id.as_deref() != Some(record.thread_id.as_str()) {
+        let child = thread_id
+            .as_ref()
+            .and_then(|thread| record.delivery.child_run_by_thread_id.get(thread));
+        if let Some(child) = child
+            && let Some(bound) = &child.bound
+            && child.admitted_run == Some(bound.child_run_id)
+        {
+            return CodexRoutedAskAttribution::Attributed {
                 owner: CodexAskOwner {
                     run_id: bound.child_run_id,
                     binding_id: child.binding_id.clone(),
                 },
-            },
-            None => CodexRoutedAskAttribution::Refused {
-                reason: format!(
-                    "The provider's \"{method}\" request came from a helper whose run did not \
-                     start, so no one can answer it."
-                ),
-            },
+            };
+        }
+        return CodexRoutedAskAttribution::Refused {
+            reason: format!(
+                "The provider's \"{method}\" request came from a conversation \
+                 without an active run, so no one can answer it."
+            ),
         };
     }
     let turn_id = read_routed_ask_turn_id(&request.params);

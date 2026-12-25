@@ -126,6 +126,11 @@ impl CodexForkReply {
         record: &mut CodexSessionRecord,
         fallback: Option<CodexProfileFallback>,
     ) -> CodexThreadSettings {
+        // The move is committed. Keep the old subscription for running commands only.
+        // A disconnect already retired all deliveries on the former socket.
+        if let Ok(connection) = record.service.connection() {
+            connection.withdraw_thread_requests(&record.thread_id);
+        }
         if let Some(hooks) = &self.settings.agent_hooks {
             hooks.bind_lead(&self.thread_id);
         }
@@ -676,10 +681,17 @@ async fn move_record_to_fork(
     // The helpers of the conversation the session leaves go with it, those whose commands still
     // run excepted; a side question's copy is no helper and stays.
     let routing = &*task.routing;
+    let connection = service.connection().ok();
     dependencies
         .release
         .release_session_threads(&service, &session_id, |thread_id| {
-            routing.is_helper_thread(thread_id)
+            if !routing.is_helper_thread(thread_id) {
+                return false;
+            }
+            if let Some(connection) = &connection {
+                connection.withdraw_thread_requests(thread_id);
+            }
+            true
         })
         .await;
     // Its resting helpers go with it too, which a later message no longer reaches.

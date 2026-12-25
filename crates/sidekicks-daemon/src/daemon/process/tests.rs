@@ -109,6 +109,7 @@ static CODEX_REGISTRATION: LazyLock<[ProviderRegistration; 1]> = LazyLock::new(|
         build: codex.build,
         helper_mode_account_legs: codex.helper_mode_account_legs,
         rule_files: codex.rule_files,
+        agent_command: codex.agent_command,
         recorded_services: codex.recorded_services,
     }]
 });

@@ -16,6 +16,7 @@ use crate::lifecycle::CodexDriver;
 
 pub(super) mod agents;
 pub(super) mod call_checks;
+pub(super) mod command;
 pub(super) mod pause;
 pub(super) mod server;
 pub(super) mod tools;

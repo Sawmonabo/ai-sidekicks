@@ -20,6 +20,7 @@ pub(crate) const PROVIDER_REGISTRATIONS: &[ProviderRegistration] = &[
         build: sidekicks_provider_claude::build,
         rule_files: sidekicks_provider_claude::serve_rule_files,
         helper_mode_account_legs: sidekicks_provider_claude::helper_mode_account_legs,
+        agent_command: None,
         // Claude Code runs only as the daemon's child and keeps no lasting service.
         recorded_services: None,
     },
@@ -29,6 +30,7 @@ pub(crate) const PROVIDER_REGISTRATIONS: &[ProviderRegistration] = &[
         build: sidekicks_provider_codex::build,
         rule_files: sidekicks_provider_codex::serve_rule_files,
         helper_mode_account_legs: sidekicks_provider_codex::helper_mode_account_legs,
+        agent_command: Some(sidekicks_provider_codex::select_agent_command),
         recorded_services: Some(RecordedServices {
             has_records: sidekicks_provider_codex::has_recorded_services,
             stop: sidekicks_provider_codex::stop_recorded_services,

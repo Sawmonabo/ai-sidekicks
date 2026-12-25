@@ -588,6 +588,8 @@ pub struct ProviderRegistration {
     pub helper_mode_account_legs: fn(&HelperModeServices) -> Arc<dyn HelperModeAccountLegs>,
     /// Applies provider rule file operations on the filesystem that owns them.
     pub rule_files: contract::rules::RuleFileHandler,
+    /// Selects agent commands for providers that use private command files.
+    pub agent_command: Option<crate::port::agent_hook::AgentCommandSelector>,
     /// The provider's recorded services, for a mode with no daemon running.
     pub recorded_services: Option<RecordedServices>,
 }

@@ -1,8 +1,8 @@
 //! The `hook provider` mode a provider's own hook command starts: it reads the hook's input on
 //! standard input, dials the daemon, asks `provider.hook.call` for the driver the command line
 //! names, and prints the answer on standard output. With `--hooks` it runs only the matching
-//! helper commands locally and never connects to the service. Failed input, connection or call
-//! exits 2, which the provider reads as a failed hook.
+//! agent commands locally and never connects to the service. A private invocation failure
+//! uses exit 1. A daemon check that cannot complete refuses the action with exit 2.
 
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
@@ -17,10 +17,12 @@ use sidekicks_contracts::provider::hook::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_platforms::end_as_child_ended;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::standard_error::write_error_line;
 
 use crate::provider_hook::redial::connect_with_redial;
+use crate::provider_table::PROVIDER_REGISTRATIONS;
 
 mod command;
 pub(crate) mod handlers;
@@ -49,8 +51,8 @@ enum ProviderHookModeError {
     /// Standard input is not one JSON object.
     #[error("the hook's input is not a JSON object")]
     InputMalformed(#[source] serde_json::Error),
-    /// The helper's own handlers could not run.
-    #[error("the helper hook failed")]
+    /// The agent's own handlers could not run.
+    #[error("the agent hook failed")]
     Commands(#[source] Failure),
     /// The daemon's run folder could not be resolved.
     #[error("the daemon's run folder could not be resolved")]
@@ -69,18 +71,23 @@ enum ProviderHookModeError {
     Runtime(#[source] io::Error),
 }
 
-/// Runs the mode for `provider`'s hook of `event`: exits 0 once the answer is printed, 2 with why
-/// on standard error otherwise.
+/// Runs `event` for `provider`. The selected command returns its own status. Private runner
+/// failures use exit 1 so the provider applies the command's failure policy. A failed
+/// daemon check still refuses the action with exit 2 and a reason on standard error.
 pub(crate) fn run_provider_hook_mode(
     provider: &str,
     event: &str,
     hooks: Option<&Path>,
 ) -> ExitCode {
     match answer_provider_hook(provider, event, hooks) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(error) => {
             write_error_line(&describe_error(&error));
-            ExitCode::from(2)
+            if hooks.is_some() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::from(2)
+            }
         }
     }
 }
@@ -90,7 +97,7 @@ fn answer_provider_hook(
     provider: &str,
     event: &str,
     hooks: Option<&Path>,
-) -> Result<(), ProviderHookModeError> {
+) -> Result<ExitCode, ProviderHookModeError> {
     let provider = ProviderId::new(provider.to_owned())
         .ok_or_else(|| ProviderHookModeError::ProviderId(provider.to_owned()))?;
     let event = FreeFormText::<PROVIDER_HOOK_EVENT_MAX_LEN>::new(event.to_owned())
@@ -104,16 +111,58 @@ fn answer_provider_hook(
     if input.len() > MAX_MESSAGE_BYTES {
         return Err(ProviderHookModeError::InputTooLarge);
     }
+    let raw = input;
     let input: Map<String, Value> =
-        serde_json::from_slice(&input).map_err(ProviderHookModeError::InputMalformed)?;
+        serde_json::from_slice(&raw).map_err(ProviderHookModeError::InputMalformed)?;
+    let selected = if let Some(file) = hooks {
+        let select = PROVIDER_REGISTRATIONS
+            .iter()
+            .find(|registration| provider.as_str() == registration.descriptor.id)
+            .and_then(|registration| registration.agent_command)
+            .ok_or_else(|| {
+                ProviderHookModeError::Commands(
+                    "The provider does not support private agent hook files.".into(),
+                )
+            })?;
+        let Some(selected) = select(file, event.as_str(), &input)
+            .map_err(|error| ProviderHookModeError::Commands(Box::new(error)))?
+        else {
+            return Ok(ExitCode::SUCCESS);
+        };
+        Some(selected)
+    } else {
+        None
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(ProviderHookModeError::Runtime)?;
-    let output = if let Some(hooks) = hooks {
-        runtime
-            .block_on(command::run_helper(hooks, event.as_str(), &input))
-            .map_err(ProviderHookModeError::Commands)?
+    let output = if let Some(selected) = selected {
+        let answer = runtime
+            .block_on(command::run_selected(
+                selected,
+                event.as_str(),
+                &input,
+                &raw,
+            ))
+            .map_err(ProviderHookModeError::Commands)?;
+        drop(runtime);
+        match answer {
+            command::FileAnswer::Skip => return Ok(ExitCode::SUCCESS),
+            command::FileAnswer::Exit(status) => return Ok(mirror_status(status)),
+            command::FileAnswer::Failed(error) => {
+                write_error_line(&describe_error(&*error));
+                return Ok(ExitCode::FAILURE);
+            }
+            command::FileAnswer::Completed(output) => {
+                io::stderr()
+                    .lock()
+                    .write_all(&output.stderr)
+                    .map_err(ProviderHookModeError::OutputUnwritten)?;
+                write_output(&output.stdout)?;
+                return Ok(mirror_status(output.status));
+            }
+        }
     } else {
         // The daemon admits a hook's connection by its caller, so no token file is read.
         let endpoint = DaemonEndpoint::this_machine()
@@ -137,10 +186,22 @@ fn answer_provider_hook(
             .output
             .into_string()
     };
-    // Flushed here, so a lost answer exits 2 rather than 0.
+    write_output(output.as_bytes())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_output(bytes: &[u8]) -> Result<(), ProviderHookModeError> {
     let mut stdout = io::stdout().lock();
     stdout
-        .write_all(output.as_bytes())
+        .write_all(bytes)
         .and_then(|()| stdout.flush())
         .map_err(ProviderHookModeError::OutputUnwritten)
+}
+
+fn mirror_status(status: std::process::ExitStatus) -> ExitCode {
+    let (code, failure) = end_as_child_ended(status);
+    if let Some(error) = failure {
+        write_error_line(&format!("Could not mirror the hook's signal: {error}"));
+    }
+    code
 }

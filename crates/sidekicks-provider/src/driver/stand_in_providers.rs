@@ -278,6 +278,7 @@ pub fn stand_in_registration(
         build,
         helper_mode_account_legs: stand_in_helper_mode_account_legs,
         rule_files: |_, _| Box::pin(async { Err(std::io::Error::other("no guest files")) }),
+        agent_command: None,
         recorded_services: None,
     }
 }

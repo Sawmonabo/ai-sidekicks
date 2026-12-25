@@ -3,30 +3,38 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentHooks;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink as _;
-use sidekicks_provider::port::agent_hook::{AgentHookRequest, AgentHookTools, matching_handlers};
+use sidekicks_provider::port::agent_hook::{
+    AgentCommandScope, AgentHookRequest, AgentHookTools, matching_handlers,
+};
 use sidekicks_provider::port::hook_tool_server::HookToolAnswer;
 use sidekicks_provider::tool_server_name::{
     DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
 };
+use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
+use super::command::{helper_command, helper_commands, lead_commands, shared_event};
 use crate::DESCRIPTOR;
 use crate::run::routes::CodexRunRoutes;
 use crate::service::command_line::{CODEX_HOOK_TIMEOUT, compose_agent_hook_command};
 use crate::service::hook_listing::{CodexHookListTarget, list_hooks};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::session::helper_roles::save_commands;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::hook_rows::CodexHookRow;
 use crate::thread::settings::tool_servers::{CodexDaemonToolServers, ExternalServers};
@@ -42,7 +50,7 @@ pub(crate) struct CodexAgentHooks {
     /// The conversation's native hook entries for the next settings update.
     pub(crate) rows: Vec<CodexHookRow>,
     session_id: SessionId,
-    lead_thread: OnceLock<String>,
+    lead_thread: Mutex<Option<String>>,
     account: ProviderAccountId,
     model: String,
     working_folder: PathBuf,
@@ -71,6 +79,18 @@ fn kind(handler: &JsonRecord) -> &str {
         .get("type")
         .and_then(|value| value.0.as_str())
         .unwrap_or_default()
+}
+
+fn invalid_command() -> CodexError {
+    CodexError::Driver(
+        DomainError::new(
+            "Check this Sidekick’s saved hook. Enter a command with at most one Windows \
+             override and use text for each argument. Only synchronous hooks can block \
+             when a command fails.",
+            RefusalCode::SessionChangeRefused,
+        )
+        .into(),
+    )
 }
 
 fn direct_event(event: &str) -> bool {
@@ -108,7 +128,7 @@ pub(crate) async fn prepare(
     let mut hooks = CodexAgentHooks {
         rows: Vec::new(),
         session_id,
-        lead_thread: OnceLock::new(),
+        lead_thread: Mutex::new(None),
         account: account.clone(),
         model: settings.model.clone(),
         working_folder: settings.working_directory.clone(),
@@ -124,7 +144,7 @@ pub(crate) async fn prepare(
         native_kinds: BTreeSet::from(["command".to_owned(), "mcp_tool".to_owned()]),
     };
     hooks.load_native_rows(service).await?;
-    hooks.load_helper_rows(settings, service).await?;
+    hooks.load_helper_rows(service).await?;
     let hooks = Arc::new(hooks);
     if let Some(servers) = servers {
         servers
@@ -198,9 +218,10 @@ impl CodexAgentHooks {
         Some((handler, arguments))
     }
 
-    /// A helper inherits the lead's hook configuration. Only its own gate should match it.
+    /// Called only when installing an accepted conversation. A recovery fork keeps the
+    /// same route, but only its new lead may continue using it after the swap.
     pub(crate) fn bind_lead(&self, thread_id: &str) {
-        self.lead_thread.get_or_init(|| thread_id.to_owned());
+        *lock(&self.lead_thread) = Some(thread_id.to_owned());
     }
 
     async fn load_native_rows(&mut self, service: &CodexService) -> Result<(), CodexError> {
@@ -244,14 +265,32 @@ impl CodexAgentHooks {
                         {
                             continue;
                         }
+                        let mut fields = handler
+                            .as_map()
+                            .iter()
+                            .map(|(key, v)| (key.clone(), v.0.clone()))
+                            .collect();
+                        if kind(handler) == "command" && shared_event(event) {
+                            let bytes =
+                                lead_commands(event, &mut fields).ok_or_else(invalid_command)?;
+                            let path = save_commands(
+                                service,
+                                self.session_id,
+                                AgentCommandScope::Lead,
+                                bytes,
+                            )
+                            .await
+                            .map_err(CodexError::Driver)?;
+                            let command = compose_agent_hook_command(&path, event, service)
+                                .map_err(|error| {
+                                    CodexError::Driver(DriverError::Internal(Box::new(error)))
+                                })?;
+                            fields.insert("command".to_owned(), Value::from(command));
+                        }
                         self.rows.push(CodexHookRow {
                             event: event.to_owned(),
                             matcher: group.matcher.clone(),
-                            handler: handler
-                                .as_map()
-                                .iter()
-                                .map(|(key, v)| (key.clone(), v.0.clone()))
-                                .collect(),
+                            handler: fields,
                         });
                     } else if event != "SessionEnd" {
                         needs_gate = true;
@@ -271,13 +310,11 @@ impl CodexAgentHooks {
             && (event != "SessionEnd" || kind == "command")
     }
 
-    async fn load_helper_rows(
-        &mut self,
-        settings: &CodexThreadSettings,
-        service: &CodexService,
-    ) -> Result<(), CodexError> {
+    async fn load_helper_rows(&mut self, service: &CodexService) -> Result<(), CodexError> {
+        let windows =
+            service.dependencies().guest.is_none() && PathRules::NATIVE == PathRules::Windows;
         let mut commands = Map::new();
-        let mut command_events = BTreeSet::new();
+        let mut command_events = BTreeMap::new();
         let mut gated_events = BTreeSet::new();
         for (name, helper) in &self.helpers {
             let mut events = Map::new();
@@ -298,7 +335,33 @@ impl CodexAgentHooks {
                     let mut handlers = Vec::new();
                     for handler in group.hooks.as_slice() {
                         if kind(handler) == "command" {
-                            handlers.push(handler);
+                            let members = handler
+                                .as_map()
+                                .iter()
+                                .map(|(key, value)| (key.clone(), value.0.clone()))
+                                .collect();
+                            let command =
+                                helper_command(members, windows).ok_or_else(invalid_command)?;
+                            let asynchronous = command
+                                .get("async")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_default();
+                            if command_events
+                                .insert(event, asynchronous)
+                                .is_some_and(|previous| previous != asynchronous)
+                            {
+                                return Err(CodexError::Driver(
+                                    DomainError::new(
+                                        format!(
+                                            "Codex runs helper commands together for {event}. \
+                                             Use the same async setting for all of them."
+                                        ),
+                                        RefusalCode::SessionChangeRefused,
+                                    )
+                                    .into(),
+                                ));
+                            }
+                            handlers.push(command);
                         } else {
                             gated_events.insert(event);
                         }
@@ -312,7 +375,6 @@ impl CodexAgentHooks {
                     }
                 }
                 if !matches.is_empty() {
-                    command_events.insert(event);
                     events
                         .entry(event)
                         .or_insert_with(|| Value::Array(Vec::new()))
@@ -330,25 +392,33 @@ impl CodexAgentHooks {
         if commands.is_empty() {
             return Ok(());
         }
-        let role = settings
-            .helper_roles
-            .first()
-            .expect("a saved helper has a private role file");
-        let bytes = serde_json::to_vec(&commands).expect("saved hook handlers serialize");
-        let command_path = role
-            .save_commands(bytes)
-            .await
-            .map_err(CodexError::Driver)?;
-        for event in command_events {
+        let (bytes, blocking_events) = helper_commands(commands).ok_or_else(invalid_command)?;
+        let command_path =
+            save_commands(service, self.session_id, AgentCommandScope::Helpers, bytes)
+                .await
+                .map_err(CodexError::Driver)?;
+        for (event, asynchronous) in command_events {
             let command = compose_agent_hook_command(&command_path, event, service)
                 .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+            let mut handler = Map::from_iter([
+                ("type".to_owned(), Value::from("command")),
+                ("command".to_owned(), Value::from(command)),
+                // Keep this row alive through the last command's deadline and cleanup.
+                (
+                    "timeout".to_owned(),
+                    Value::from(CODEX_HOOK_TIMEOUT.as_secs()),
+                ),
+            ]);
+            if blocking_events.contains(event) {
+                handler.insert("onFailure".to_owned(), Value::from("block"));
+            }
+            if asynchronous {
+                handler.insert("async".to_owned(), Value::Bool(true));
+            }
             self.rows.push(CodexHookRow {
                 event: event.to_owned(),
                 matcher: None,
-                handler: Map::from_iter([
-                    ("type".to_owned(), Value::from("command")),
-                    ("command".to_owned(), Value::from(command)),
-                ]),
+                handler,
             });
         }
         Ok(())
@@ -373,7 +443,7 @@ impl CodexAgentHooks {
         };
         let is_helper = input.remove("for_helper").as_ref().and_then(Value::as_bool) == Some(true);
         let route = run_id.and_then(|run| routes.helper_route(run));
-        let lead = self.lead_thread.get();
+        let lead = lock(&self.lead_thread).clone();
         let binding_id = if let Some(route) = &route {
             if !route.is_admitted
                 || route.thread_id != thread_id
@@ -386,7 +456,7 @@ impl CodexAgentHooks {
             let Some(binding) = routes.binding_for(run) else {
                 return HookToolAnswer::NoSuchTool;
             };
-            if binding.session_id != self.session_id || lead.is_none_or(|id| id != thread_id) {
+            if binding.session_id != self.session_id || lead.as_deref() != Some(thread_id) {
                 return HookToolAnswer::NoSuchTool;
             }
             Some(binding.binding_id)
@@ -551,10 +621,15 @@ fn gate_row(event: &str, helper: bool) -> CodexHookRow {
     if event != "SessionStart" {
         members.push("turn_id");
     }
-    if matches!(event, "PreCompact" | "PostCompact") {
-        members.push("trigger");
-    } else {
-        members.push("permission_mode");
+    match event {
+        "PreCompact" | "PostCompact" => members.push("trigger"),
+        "PreModelRequest" | "PostModelRequest" => {
+            members.extend(["kind", "request_id", "attempt_number", "thread_id"]);
+            if event == "PostModelRequest" {
+                members.extend(["status", "error", "token_usage", "response_id"]);
+            }
+        }
+        _ => members.push("permission_mode"),
     }
     match event {
         "PreToolUse" | "PostToolUse" | "PermissionRequest" => {

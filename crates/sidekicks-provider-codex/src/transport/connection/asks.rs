@@ -161,21 +161,49 @@ impl CodexAppServerConnection {
         state.held.remove(key);
     }
 
-    /// Lets go of every held ask the turn `turn_id` of conversation `thread_id` made, since
-    /// nothing can answer it once the turn ended. Answers each one let go of.
+    /// Takes the turn's asks for immediate withdrawal by its frame handler.
     pub(crate) fn forget_held_requests_of_turn(
         &self,
         thread_id: &str,
         turn_id: &str,
     ) -> Vec<CodexForgottenRequest> {
-        let mut state = self.shared.lock_state();
-        let forgotten: Vec<_> = state
+        self.shared.take_asks(thread_id, |_, names| {
+            read_member::<String>(names.turn_id.as_deref()).as_deref() == Some(turn_id)
+        })
+    }
+
+    /// Withdraws all of a retired thread's cards while it still has a route to its session.
+    /// An elicitation need not name a turn.
+    pub(crate) fn withdraw_thread_requests(&self, thread_id: &str) {
+        self.shared.withdraw_asks(thread_id, |_, _| true);
+    }
+}
+
+impl ConnectionShared {
+    // A resolution or a move off a thread retires each delivery before notifying its owner.
+    fn withdraw_asks(
+        &self,
+        thread_id: &str,
+        matches: impl Fn(&RawValue, &AskConversation) -> bool,
+    ) {
+        let dropped = self.take_asks(thread_id, matches);
+        if !dropped.is_empty() {
+            self.events.held_requests_dropped(dropped);
+        }
+    }
+
+    fn take_asks(
+        &self,
+        thread_id: &str,
+        matches: impl Fn(&RawValue, &AskConversation) -> bool,
+    ) -> Vec<CodexForgottenRequest> {
+        let mut state = self.lock_state();
+        let dropped: Vec<_> = state
             .held
             .extract_if(|_, held| {
                 read_codex_object::<AskConversation>(held.params.get()).is_some_and(|names| {
                     read_member::<String>(names.thread_id.as_deref()).as_deref() == Some(thread_id)
-                        && read_member::<String>(names.turn_id.as_deref()).as_deref()
-                            == Some(turn_id)
+                        && matches(&held.id, &names)
                 })
             })
             .map(|(request_id, held)| CodexForgottenRequest {
@@ -184,14 +212,12 @@ impl CodexAppServerConnection {
                 thread_id: Some(thread_id.to_owned()),
             })
             .collect();
-        for request in &forgotten {
-            state.answering.remove(&request.request_id);
+        for ask in &dropped {
+            state.answering.remove(&ask.request_id);
         }
-        forgotten
+        dropped
     }
-}
 
-impl ConnectionShared {
     // Answers a request outside the routed table `-32601`, known to the protocol or not: an error
     // cannot be read as consent, and silence would hang the turn.
     pub(super) async fn refuse_unrouted_request(
@@ -321,25 +347,9 @@ impl ConnectionShared {
         let Some(resolved) = read_codex_object::<Resolution>(params.get()) else {
             return;
         };
-        let mut state = self.lock_state();
-        let dropped: Vec<_> = state
-            .held
-            .extract_if(|_, held| {
-                read_member::<Value>(Some(&held.id)).as_ref() == Some(&resolved.request_id)
-                    && read_codex_object::<AskConversation>(held.params.get())
-                        .and_then(|ask| read_member::<String>(ask.thread_id.as_deref()))
-                        .as_ref()
-                        == Some(&resolved.thread_id)
-            })
-            .map(|(key, held)| read_dropped_request(key, &held))
-            .collect();
-        for ask in &dropped {
-            state.answering.remove(&ask.request_id);
-        }
-        drop(state);
-        if !dropped.is_empty() {
-            self.events.held_requests_dropped(dropped);
-        }
+        self.withdraw_asks(&resolved.thread_id, |id, _| {
+            read_member::<Value>(Some(id)).as_ref() == Some(&resolved.request_id)
+        });
     }
 
     // A delayed decision cannot revive a question Codex has already resolved.

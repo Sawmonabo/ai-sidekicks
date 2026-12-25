@@ -7,17 +7,19 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use futures::stream::{FuturesOrdered, StreamExt as _};
+use futures::stream::{self, StreamExt as _};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_mcp::client::dispatch::workflow_step::McpStepToolCaller;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{ChildTreeOutput, Spawner};
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::port::agent_hook::{AgentHookHandler, AgentHookRequest};
+use sidekicks_provider::port::agent_hook::{
+    AgentCommandResult, AgentHookHandler, AgentHookRequest,
+};
 use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
 use sidekicks_std::outbound_http::KeptOutboundClient;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -25,7 +27,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::Failure;
-use super::command::Launch;
+use super::command::FileAnswer;
 
 mod http;
 mod model;
@@ -36,6 +38,7 @@ pub(super) use sidekicks_provider::port::agent_hook::block;
 /// A single answer's maximum size. Commands and HTTP use the same bound.
 pub(super) const OUTPUT_BYTES: usize = 1024 * 1024;
 const PARALLEL_HANDLERS: usize = 12;
+const FAILURE_BLOCK: &str = "The hook failed and its settings block this action.";
 
 /// Host services available to hooks only through a driver's authenticated invocation.
 pub(crate) struct HookServices {
@@ -57,10 +60,19 @@ pub(crate) struct HookServices {
     pub(crate) stop: CancellationToken,
 }
 
-/// A single hook event and its execution context. Helper command mode has no daemon access.
+/// The local command path has only a shell, with no access to daemon services.
+#[derive(Clone, Copy)]
+pub(super) enum HookContext<'event> {
+    /// An authenticated request on a conversation's tool route.
+    Daemon(&'event HookServices, &'event AgentHookRequest),
+    /// A private file of this provider's commands.
+    Local(fn(&str) -> tokio::process::Command),
+}
+
+/// A single hook event and its execution context.
 pub(super) struct Event<'event> {
-    /// Available only in the daemon, never in a helper command process.
-    pub(super) daemon: Option<(&'event HookServices, &'event AgentHookRequest)>,
+    /// Where the handlers run.
+    pub(super) context: HookContext<'event>,
     /// The event as named on the provider wire.
     pub(super) name: &'event str,
     /// The original object supplied by the provider.
@@ -121,7 +133,7 @@ impl AgentHookHandler for HookServices {
             let cancel = request.cancel.child_token();
             let _guard = cancel.clone().drop_guard();
             let event = Event {
-                daemon: Some((self, &request)),
+                context: HookContext::Daemon(self, &request),
                 name,
                 input: &request.input,
                 working_folder: &request.working_folder,
@@ -143,20 +155,14 @@ impl AgentHookHandler for HookServices {
 }
 
 impl Event<'_> {
-    /// Runs matching handlers and gives the first block priority over any success.
-    pub(super) async fn answer(&self, rows: &[JsonRecord]) -> Result<Value, Failure> {
+    async fn answer(&self, rows: &[JsonRecord]) -> Result<Value, Failure> {
         let mut last = Value::Null;
         let mut blocked = None;
         let mut failure = None;
-        let mut remaining = rows.iter();
-        let mut outcomes = FuturesOrdered::new();
-        for row in remaining.by_ref().take(PARALLEL_HANDLERS) {
-            outcomes.push_back(self.run(row));
-        }
+        let mut outcomes = stream::iter(rows)
+            .map(|row| self.run(row))
+            .buffered(PARALLEL_HANDLERS);
         while let Some(outcome) = outcomes.next().await {
-            if let Some(row) = remaining.next() {
-                outcomes.push_back(self.run(row));
-            }
             match outcome {
                 Ok(answer) if blocks(&answer) => {
                     blocked.get_or_insert(answer);
@@ -182,11 +188,9 @@ impl Event<'_> {
         failure.map_or(Ok(last), Err)
     }
 
-    async fn run(&self, handler: &JsonRecord) -> Result<Value, Failure> {
-        if self.cancel.is_cancelled() {
-            return Err("The hook was canceled.".into());
-        }
-        let row: Row = serde_json::from_value(serde_json::to_value(handler)?)?;
+    fn read_row(&self, handler: &JsonRecord) -> Result<(Row, Instant), Failure> {
+        let row: Row = serde_json::from_value(serde_json::to_value(handler)?)
+            .map_err(|_| "The saved agent hook could not be read.")?;
         let timeout = match (row.timeout, self.name, &row.handler) {
             (Some(seconds), "SessionEnd", _) => Duration::from_secs(seconds.min(60)),
             (Some(seconds), _, _) => Duration::from_secs(seconds),
@@ -202,17 +206,76 @@ impl Event<'_> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("The hook timeout is too large.")?;
+        Ok((row, deadline))
+    }
+
+    /// Preserve the original status, output and error streams of the first command
+    /// that stops processing, or the last match if none do. Codex applies the decision.
+    pub(super) async fn file_answer(
+        &self,
+        handlers: &[JsonRecord],
+        raw: &[u8],
+        classify: fn(&str, &ChildTreeOutput) -> AgentCommandResult,
+        blocks_failure: bool,
+    ) -> Result<FileAnswer, Failure> {
+        let mut commands = stream::iter(handlers)
+            .map(|handler| self.file_command(handler, raw))
+            .buffered(PARALLEL_HANDLERS);
+        let mut blocked = None;
+        let mut last = FileAnswer::Skip;
+        while let Some(outcome) = commands.next().await {
+            let (blocking, result) = outcome?;
+            if blocked.is_some() {
+                continue;
+            }
+            // A single command with the same failure policy as the enclosing row
+            // needs no local parsing. The provider can read the original reply.
+            let needs_decision = handlers.len() > 1 || (blocks_failure && !blocking);
+            let decision = match &result {
+                Ok(output) if needs_decision => classify(self.name, output),
+                Ok(_) => AgentCommandResult::Continue,
+                Err(_) => AgentCommandResult::Failed,
+            };
+            let answer = match result {
+                Ok(output) => FileAnswer::Completed(output),
+                Err(error) => FileAnswer::Failed(error),
+            };
+            match decision {
+                AgentCommandResult::Block => blocked = Some(answer),
+                AgentCommandResult::Failed if blocking => blocked = Some(answer),
+                // A different command set the row's failure policy. Do not apply it
+                // to a command whose own policy lets this action continue.
+                AgentCommandResult::Failed if blocks_failure => last = FileAnswer::Skip,
+                AgentCommandResult::Failed | AgentCommandResult::Continue => last = answer,
+            }
+        }
+        Ok(blocked.unwrap_or(last))
+    }
+
+    async fn file_command(
+        &self,
+        handler: &JsonRecord,
+        raw: &[u8],
+    ) -> Result<(bool, Result<ChildTreeOutput, Failure>), Failure> {
+        let (row, deadline) = self.read_row(handler)?;
+        let Handler::Command { command, args } = row.handler else {
+            return Err("Only commands can run from a private hook file.".into());
+        };
+        let cancel = self.cancel.child_token();
+        let run = self.collect_command(&command, args.as_deref(), &cancel, raw.to_vec());
+        let result = before_deadline(run, &cancel, deadline).await;
+        Ok((row.on_failure.as_deref() == Some("block"), result))
+    }
+
+    async fn run(&self, handler: &JsonRecord) -> Result<Value, Failure> {
+        if self.cancel.is_cancelled() {
+            return Err("The hook was canceled.".into());
+        }
+        let (row, deadline) = self.read_row(handler)?;
         let cancel = self.cancel.child_token();
         let _guard = cancel.clone().drop_guard();
         let run = self.dispatch(row.handler, &cancel, deadline);
-        tokio::pin!(run);
-        let outcome = tokio::select! {
-            outcome = &mut run => outcome,
-            () = tokio::time::sleep_until(deadline) => {
-                cancel.cancel();
-                run.await.and_then(|_| Err("The hook timed out.".into()))
-            }
-        };
+        let outcome = before_deadline(run, &cancel, deadline).await;
         match outcome {
             Err(error) if row.on_failure.as_deref() == Some("continue") => {
                 tracing::warn!(
@@ -228,10 +291,7 @@ impl Event<'_> {
                     error = &*error as &(dyn std::error::Error + 'static),
                     "A hook blocked the action after failing"
                 );
-                Ok(block(
-                    self.name,
-                    "The hook failed and its settings block this action.",
-                ))
+                Ok(block(self.name, FAILURE_BLOCK))
             }
             other => other,
         }
@@ -243,19 +303,14 @@ impl Event<'_> {
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<Value, Failure> {
-        let daemon = || {
-            self.daemon
-                .ok_or("Only commands can run in a helper hook file.")
+        let daemon = || match self.context {
+            HookContext::Daemon(host, request) => Ok((host, request)),
+            HookContext::Local(_) => Err("Only commands can run in a helper hook file."),
         };
         let is_agent = matches!(handler, Handler::Agent { .. });
         match handler {
             Handler::Command { command, args } => {
-                let launch = self.daemon.map(|(host, request)| Launch {
-                    environment: &request.command_environment,
-                    records: &host.records,
-                });
-                self.command(&command, args.as_deref(), launch, cancel)
-                    .await
+                self.command(&command, args.as_deref(), cancel).await
             }
             Handler::Http {
                 url,
@@ -282,6 +337,23 @@ impl Event<'_> {
                     .await
             }
         }
+    }
+}
+
+// A timed-out command must finish cleanup before the wrapper can leave.
+async fn before_deadline<T>(
+    run: impl Future<Output = Result<T, Failure>>,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<T, Failure> {
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => {
+            cancel.cancel();
+            run.await.and_then(|_| Err("The hook timed out.".into()))
+        }
+        result = &mut run => result,
     }
 }
 
