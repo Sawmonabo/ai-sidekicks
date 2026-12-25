@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { isHTMLElement } from "@floating-ui/utils/dom";
+import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
+import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 
 import type {
   QuestionAskedPayload,
@@ -122,10 +125,23 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   const form = useRef<HTMLFormElement>(null);
   const drafts = useQuestionDrafts(questions, delivery.status);
   const requested = props.onDismiss !== undefined;
+  const opener = useRef<HTMLElement | undefined>(undefined);
+  const dismissQuestion = useViewDismissal("question", () => {
+    const root = form.current;
+    const dismiss = props.onDismiss;
+    if (!root || !dismiss || isTool || props.isWaitingForRun || !isVisibleKeyTarget(root))
+      return undefined;
+    return () => {
+      if (root.contains(root.ownerDocument.activeElement))
+        opener.current?.focus({ preventScroll: true });
+      dismiss();
+    };
+  });
   useEffect(() => {
     const root = form.current;
     if (root === null || props.isWaitingForRun === true) return;
     const active = root.ownerDocument.activeElement;
+    if (requested && isHTMLElement(active) && !root.contains(active)) opener.current ??= active;
     if (
       requested ||
       active === root.ownerDocument.body ||
@@ -175,11 +191,12 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
       event.metaKey
     )
       return;
-    if (event.key === "Escape" && (isTool || props.onDismiss !== undefined)) {
+    dismissQuestion?.(event);
+    if (event.defaultPrevented) return;
+    if (isPlainEscape(event.nativeEvent) && onClose !== undefined) {
       event.preventDefault();
       event.stopPropagation();
-      if (onClose !== undefined) onClose("canceled");
-      else props.onDismiss?.();
+      if (!event.repeat) onClose("canceled");
       return;
     }
     const target = event.target as HTMLElement;

@@ -17,7 +17,7 @@ export function useFindKeybindings(
     [bindings],
   );
   return (event) => {
-    if (recording || event.nativeEvent.isComposing) return;
+    if (recording || event.nativeEvent.isComposing || event.defaultPrevented) return;
     const key = presses.find(({ press }) => chordMatchesEvent(press, event.nativeEvent));
     if (key === undefined) return;
     event.preventDefault();
@@ -30,7 +30,7 @@ export function useFindKeybindings(
         step("previous");
         break;
       case "transcript.closeFind":
-        close();
+        if (!event.repeat) close();
         break;
     }
   };

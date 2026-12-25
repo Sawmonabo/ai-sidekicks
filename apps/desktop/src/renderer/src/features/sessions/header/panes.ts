@@ -2,6 +2,7 @@ import type { GitDiffSummaryResponse } from "@ai-sidekicks/contracts/git/local";
 
 /** One action shared by the session header, command palette and keyboard. */
 export interface SessionPaneControl {
+  readonly button?: React.RefObject<HTMLButtonElement | null>;
   readonly reason: string | undefined;
   readonly run: () => void;
 }

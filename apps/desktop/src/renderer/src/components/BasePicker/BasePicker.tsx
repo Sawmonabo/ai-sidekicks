@@ -6,6 +6,7 @@ import type {
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
+import { isPlainEscape } from "#renderer/lib/editable-target.js";
 import "./BasePicker.css";
 
 const BRANCH_ROWS = 8;
@@ -58,6 +59,12 @@ export function BasePicker({
   }
   return (
     <div
+      onKeyDown={(event) => {
+        if (filter === undefined || !isPlainEscape(event.nativeEvent)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) close();
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) setFilter(undefined);
       }}
@@ -115,9 +122,6 @@ export function BasePicker({
                   break;
                 case "Enter":
                   if (filtered[index] !== undefined) close(filtered[index]);
-                  break;
-                case "Escape":
-                  close();
                   break;
                 default:
                   return;

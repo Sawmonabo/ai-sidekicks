@@ -1,6 +1,6 @@
 import "./PreviewPaneContent.css";
 
-import { useEffect, useCallback, useId } from "react";
+import { useEffect, useCallback, useId, useRef } from "react";
 
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 
@@ -20,6 +20,8 @@ import { offerInspector } from "../contributions/keybindings.js";
 import { type PageListReading } from "../page-list-reading.js";
 import { PageTabStrip } from "./PageTab/PageTabStrip.js";
 import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
+import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { PREVIEW_ZOOM_KEYS } from "../handback/chord/mirror.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
@@ -89,6 +91,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   const { refusal: actRefusal, run: runAct, refuseLocally, dismiss: dismissActRefusal } = paneActs;
   useAnnounceBannerRefusal(actRefusal);
   const addressFieldId = useId();
+  const address = useRef<HTMLInputElement>(null);
   // Only a served reading reports a page; any other arm leaves the history controls disabled
   // and the address field with nothing to follow.
   const reported = navigation.kind === "served" ? navigation.state : undefined;
@@ -99,17 +102,20 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
     if (root?.current && inspect) return offerInspector(root.current, inspect);
     return undefined;
   }, [root, inspect]);
+  const dismissPreview = useViewDismissal("preview", (event) => {
+    if (addressField.mode === "editing" && event.target === address.current) {
+      return () => setAddressField(FOLLOWING_ADDRESS_FIELD);
+    }
+    if (!props.marks?.tool || !isVisibleKeyTarget(root?.current ?? address.current))
+      return undefined;
+    return () => props.marks?.resume();
+  });
   const onKeyDown = (event: React.KeyboardEvent<HTMLElement>): void => {
-    if (event.nativeEvent.isComposing) return;
-    if (event.key === "Escape" && props.marks?.tool) {
-      props.marks.resume();
-    } else if (props.zoom) {
-      const zoom = PREVIEW_ZOOM_KEYS.find(({ key }) =>
-        matchesApplicationKey(event.nativeEvent, key),
-      );
-      if (!zoom) return;
-      props.zoom(zoom.change);
-    } else return;
+    dismissPreview?.(event);
+    if (event.defaultPrevented || event.nativeEvent.isComposing || !props.zoom) return;
+    const zoom = PREVIEW_ZOOM_KEYS.find(({ key }) => matchesApplicationKey(event.nativeEvent, key));
+    if (!zoom) return;
+    props.zoom(zoom.change);
     event.preventDefault();
     event.stopPropagation();
   };
@@ -142,18 +148,6 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
       acts.navigate(submitted);
     },
     [acts, addressField, refuseLocally, reportedUrl, setAddressField],
-  );
-
-  /** Escape abandons the edit. The field goes back to reporting where the page is. */
-  const onAddressKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLInputElement>): void => {
-      if (event.key !== "Escape") {
-        return;
-      }
-      event.preventDefault();
-      setAddressField(FOLLOWING_ADDRESS_FIELD);
-    },
-    [setAddressField],
   );
 
   const isLoading = reported?.loadState.kind === "loading";
@@ -192,6 +186,8 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             Address
           </label>
           <input
+            ref={address}
+            data-dismiss-full-width=""
             id={addressFieldId}
             type="text"
             inputMode="url"
@@ -201,7 +197,6 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             onChange={(event) => {
               setAddressField(editingAddressField(event.target.value));
             }}
-            onKeyDown={onAddressKeyDown}
             className="meridian-preview-chrome__address"
           />
           {props.movedFrom === undefined ? null : (

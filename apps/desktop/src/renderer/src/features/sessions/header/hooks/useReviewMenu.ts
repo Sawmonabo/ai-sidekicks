@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import type { ReviewMenu } from "../panes.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
@@ -23,6 +23,7 @@ export function useReviewMenu(
   entry: SessionListEntry | undefined,
 ): ReviewMenu {
   const current = useLatestRef(store);
+  const button = useRef<HTMLButtonElement>(null);
   const project = projectOfSession(useProjectList(projectListFeedFor(bridge)), entry);
   const sessionId =
     entry?.shape === "project" &&
@@ -67,6 +68,7 @@ export function useReviewMenu(
       frame.paneOpenRequests.request({
         sessionId,
         address: { kind: "diff", entity: checkout.value },
+        restoreFocus: () => button.current?.focus({ preventScroll: true }),
       });
     },
     [store, sessionId, bridge, current, frame, read],
@@ -89,6 +91,7 @@ export function useReviewMenu(
   const words = requestWords(host.hostKind);
   return useMemo(
     () => ({
+      button,
       summary,
       reason,
       canRetry,

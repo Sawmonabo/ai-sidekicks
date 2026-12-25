@@ -8,6 +8,9 @@ import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedLi
 import { useWindowedRovingIndex } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
+import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
+import { useCanInterrupt } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
+import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
 import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { draftLineIn } from "../draft-line/caret.js";
@@ -35,6 +38,7 @@ export function RewindMenu({
   region,
 }: RewindProps): React.JSX.Element | null {
   const [open, setOpen] = useState(false);
+  const canInterrupt = useCanInterrupt();
   useBindComposerControls({
     rewind: {
       press: (argument) => {
@@ -54,11 +58,10 @@ export function RewindMenu({
     function keyDown(event: KeyboardEvent): void {
       if (
         element === null ||
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
+        !isPlainEscape(event) ||
         event.repeat ||
-        event.isComposing ||
         event.target !== draftLineIn(element) ||
+        !canInterrupt(event, element.ownerDocument) ||
         sessionStore.composerRequests.editSnapshot() !== undefined ||
         readComposerTarget(sessionStore).kind === "run"
       ) {
@@ -81,7 +84,7 @@ export function RewindMenu({
     }
     element.addEventListener("keydown", keyDown);
     return () => element.removeEventListener("keydown", keyDown);
-  }, [sessionStore, draftStore, region, open]);
+  }, [sessionStore, draftStore, region, open, canInterrupt]);
 
   function close(): void {
     setOpen(false);
@@ -200,6 +203,9 @@ function RewindChoices({
     choices.push({ key: "cancel", label: "Never mind", press: dismiss });
   }
   const containerRef = useRef<HTMLDivElement>(null);
+  const dismissRewind = useViewDismissal("rewind", () =>
+    isVisibleKeyTarget(containerRef.current) ? dismiss : undefined,
+  );
   const cursor = useWindowedRovingIndex({
     containerRef,
     rowCount: choices.length,
@@ -224,11 +230,8 @@ function RewindChoices({
       tabIndex={-1}
       aria-busy={reading}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          dismiss();
-        } else if (choices.length > 0) {
+        dismissRewind?.(event);
+        if (!event.defaultPrevented && choices.length > 0) {
           cursor.onKeyDown(event);
         }
       }}

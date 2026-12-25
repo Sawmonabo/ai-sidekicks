@@ -1,4 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isHTMLElement } from "@floating-ui/utils/dom";
+import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import type {
   SessionForkPreviewRequest,
   SessionForkPreviewResponse,
@@ -29,6 +32,21 @@ export function ForkPrompt({
   const [forkId, setForkId] = useState<string>();
   const [clientIdempotencyKey] = useState(() => crypto.randomUUID());
   const [busy, setBusy] = useState(false);
+  const prompt = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const active = prompt.current?.ownerDocument.activeElement;
+    if (isHTMLElement(active) && !prompt.current?.contains(active)) opener.current = active;
+    prompt.current?.querySelector("button")?.focus({ preventScroll: true });
+  }, []);
+  const cancel = (): void => {
+    if (busy) return;
+    if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
+    onCancel();
+  };
+  const dismissFork = useViewDismissal("fork", () => {
+    return isVisibleKeyTarget(prompt.current) ? cancel : undefined;
+  });
   useEffect(() => {
     const controller = new AbortController();
     void callDaemon(
@@ -94,13 +112,9 @@ export function ForkPrompt({
   return (
     <div
       className="meridian-restore meridian-restore--message"
+      ref={prompt}
       aria-busy={busy}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && !busy) {
-          event.stopPropagation();
-          onCancel();
-        }
-      }}
+      onKeyDown={dismissFork}
     >
       {preview === undefined || forkId !== undefined ? null : (
         <>
@@ -134,7 +148,7 @@ export function ForkPrompt({
           type="button"
           disabled={busy}
           className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
-          onClick={onCancel}
+          onClick={cancel}
         >
           {forkId === undefined ? "Cancel" : "Close"}
         </button>

@@ -9,6 +9,9 @@
 // is refused: no layout mounted, no pane focused, or no workspace for the inspector to open on.
 
 import { TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { isElement } from "@floating-ui/utils/dom";
+import { isEditableTarget, isPlainEscape } from "#renderer/lib/editable-target.js";
+import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { Announce } from "#renderer/components/LiveAnnouncer/announcer.js";
 import { type DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -49,6 +52,21 @@ export type PaneLayoutActName = keyof PaneLayoutActs;
 
 /** What an act says when the pane layout it reached is focusing nothing. */
 export const NO_FOCUSED_PANE_SENTENCE = "No pane is focused.";
+
+/** A portal, editor or held key cannot close Review or a file behind it. */
+export function closesPane(
+  event: React.KeyboardEvent<HTMLDivElement>,
+  kind: BlockPaneKind | undefined,
+): boolean {
+  return (
+    (kind === "diff" || kind === "file") &&
+    !event.repeat &&
+    isPlainEscape(event.nativeEvent) &&
+    isElement(event.target) &&
+    event.currentTarget.contains(event.target) &&
+    !isEditableTarget(event.target)
+  );
+}
 
 /**
  * Binds the acts to one pane layout, an announcer and what they reach beyond the layout.

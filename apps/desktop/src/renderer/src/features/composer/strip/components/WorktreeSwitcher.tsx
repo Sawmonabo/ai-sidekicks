@@ -8,7 +8,8 @@
 
 import { OPEN_INSPECTOR_COMMAND_ID } from "#renderer/lib/chord/inspector.js";
 import { Popover } from "@base-ui/react/popover";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { isPlainEscape } from "#renderer/lib/editable-target.js";
 
 import { useBindComposerControls, useIsCompleting } from "#renderer/hooks/useComposerControls.js";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
@@ -79,6 +80,19 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
   const [restoredBranch, setRestoredBranch] = useState<string | undefined>(undefined);
   const [isChanging, setChanging] = useState(false);
   const [isMakingNew, setIsMakingNew] = useState(false);
+  const [isCreating, setCreating] = useState(false);
+  const restoreNew = useRef(false);
+  const restoreRemove = useRef<WorktreeId | undefined>(undefined);
+  const cancelNew = (): void => {
+    if (isCreating) return;
+    restoreNew.current = true;
+    setIsMakingNew(false);
+  };
+  const cancelRemove = (): void => {
+    if (isChanging) return;
+    restoreRemove.current = confirming;
+    setConfirming(undefined);
+  };
   const [refusal, setRefusal] = useState<Pick<Refusal, "code" | "detail"> | undefined>(undefined);
   const completing = useIsCompleting("worktree");
   const pendingMove = useSessionStore(props.sessionStore, selectPendingWorkingFolder);
@@ -286,7 +300,21 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
   return (
     <Popover.Root
       open={isOpen}
-      onOpenChange={(open) => {
+      onOpenChange={(open, details) => {
+        // Focus can move to a sibling row while a form is open. Escape steps back to the
+        // list first, even when the field that opened the form no longer holds focus.
+        if (!open && details.reason === "escape-key") {
+          if (details.event.repeat || !isPlainEscape(details.event)) {
+            details.cancel();
+            return;
+          }
+          if (confirming !== undefined || isMakingNew) {
+            details.cancel();
+            if (confirming !== undefined) cancelRemove();
+            else cancelNew();
+            return;
+          }
+        }
         setIsOpen(open);
         if (open) {
           setOpeningCount((count) => count + 1);
@@ -343,6 +371,8 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
         reading.status.newWorktree !== undefined ? (
           <NewWorktreeForm
             bridge={props.bridge}
+            pending={isCreating}
+            onPendingChange={setCreating}
             sessionId={props.sessionId}
             suggestion={reading.status.newWorktree}
             key={currentTree.path}
@@ -350,9 +380,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
             sessionNameOf={props.sessionNameOf}
             isSourceDirty={currentTree.isDirty}
             sourceBranch={currentTree.branch}
-            onCancel={() => {
-              setIsMakingNew(false);
-            }}
+            onCancel={cancelNew}
             onCreated={() => {
               setIsMakingNew(false);
               setIsOpen(false);
@@ -362,6 +390,11 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
           <button
             type="button"
             className="meridian-composer-worktrees__row"
+            ref={(button) => {
+              if (!button || !restoreNew.current) return;
+              restoreNew.current = false;
+              button.focus({ preventScroll: true });
+            }}
             onClick={() => {
               setIsMakingNew(true);
               if (reading.kind === "failed") readAgain();
@@ -401,7 +434,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                     <WorktreeRemovalConfirm
                       risks={row.risks}
                       pending={isChanging}
-                      onCancel={() => setConfirming(undefined)}
+                      onCancel={cancelRemove}
                       onConfirm={(discard) =>
                         remove(worktreeId, row.name, record.branchName, discard)
                       }
@@ -455,6 +488,11 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                       <button
                         type="button"
                         className="meridian-composer-worktrees__trash"
+                        ref={(button) => {
+                          if (!button || worktreeId !== restoreRemove.current) return;
+                          restoreRemove.current = undefined;
+                          button.focus({ preventScroll: true });
+                        }}
                         disabled={isChanging}
                         aria-label={`Remove ${row.name}`}
                         aria-disabled={row.runningSessionId === undefined ? undefined : "true"}

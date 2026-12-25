@@ -3,6 +3,7 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { isTerminalTarget } from "#renderer/lib/editable-target.js";
 import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
+import { useCanInterrupt } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
 import { INTERRUPT_BINDING_ID } from "#renderer/registries/keybindings/local.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -20,6 +21,7 @@ export function useInterruptKeybinding(
   const owner = useOwnerWindow();
   const { isCommandTarget } = useSessionViews();
   const matches = useLocalKeybinding(INTERRUPT_BINDING_ID);
+  const canInterrupt = useCanInterrupt();
   const act = useLatestRef(interrupt);
   const active = interrupt !== undefined;
   useEffect(() => {
@@ -30,7 +32,7 @@ export function useInterruptKeybinding(
         !matches(event) ||
         isTerminalTarget(event.target) ||
         session.composerRequests.editSnapshot() !== undefined ||
-        owner.document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"]')
+        !canInterrupt(event, owner.document)
       )
         return;
       // Child controls are already scoped to focus anywhere in their own view. The lead
@@ -51,5 +53,5 @@ export function useInterruptKeybinding(
     }
     owner.addEventListener("keydown", handle);
     return () => owner.removeEventListener("keydown", handle);
-  }, [subject, session, owner, active, isCommandTarget, act, matches]);
+  }, [subject, session, owner, active, isCommandTarget, act, matches, canInterrupt]);
 }

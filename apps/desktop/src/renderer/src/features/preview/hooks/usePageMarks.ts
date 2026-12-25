@@ -23,6 +23,8 @@ export interface PageMarks {
   choose(tool: Tool): void;
   recolor(color: string): void;
   replace(marks: readonly PreviewMark[]): void;
+  editNote(index: number, text: string): void;
+  saveNote(): void;
   send(): void;
   resume(): void;
 }
@@ -41,6 +43,7 @@ export function usePageMarks(
   const [saved, setSheet] = useState<Sheet | undefined>();
   const [busy, setBusy] = useState(false);
   const ticket = useRef(0);
+  const editing = useRef<{ sheet: Sheet; index: number; text: string } | undefined>(undefined);
   const pageId = page?.pageId;
   const sheet = saved?.pageId === pageId ? saved : undefined;
   useEffect(() => {
@@ -48,12 +51,15 @@ export function usePageMarks(
     setBusy(false);
     return () => {
       ticket.current++;
+      editing.current = undefined;
     };
   }, [pageId]);
   const resume = (): void => {
-    ticket.current++;
+    // Escape is claimed while a send is pending. Keep its ticket so the next edit replaces
+    // the attachment that send creates. A focused note may disappear without a blur.
+    if (busy) return;
+    saveNote();
     setTool(undefined);
-    setBusy(false);
     void native.act("resume").catch(() => {
       acts.refuseLocally("preview-unavailable", "Couldn’t resume this page.");
     });
@@ -149,6 +155,18 @@ export function usePageMarks(
       }
     }, CALL_REJECTED_FALLBACK);
   };
+  const saveNote = (): void => {
+    const draft = editing.current;
+    if (!draft || busy || sheet !== draft.sheet) return;
+    editing.current = undefined;
+    const mark = sheet.marks[draft.index];
+    const note = draft.text.trim() || null;
+    if (!mark || mark.kind === "stroke" || note === mark.note) return;
+    const marks = sheet.marks.map((entry, i) => (i === draft.index ? { ...mark, note } : entry));
+    const next = { ...sheet, marks };
+    setSheet(next);
+    if (sheet.artifactId) stage(next, false);
+  };
   return {
     available: page !== undefined,
     busy,
@@ -158,6 +176,10 @@ export function usePageMarks(
     recolor,
     choose,
     resume,
+    editNote: (index, text) => {
+      if (sheet && !busy) editing.current = { sheet, index, text };
+    },
+    saveNote,
     replace: (marks) => {
       if (!sheet || busy) return;
       let count = 0;

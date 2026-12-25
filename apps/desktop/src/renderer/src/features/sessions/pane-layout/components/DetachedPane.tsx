@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PaneControlsContext } from "#renderer/components/PaneFrame/controls.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
+import { useSessionDismissals } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
+import { closesPane } from "../acts.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
@@ -25,6 +28,8 @@ export function DetachedPane({
   const { bridge, frameStore, sessionStore, uiStateStore, draftStore, paneRegistry } = context;
   const returning = useWindowStore(frameStore, (state) => state.isReturningPane);
   const sizes = useKeptPaneSizes(uiStateStore);
+  const pane = useRef<HTMLDivElement>(null);
+  const dismissals = useSessionDismissals(pane);
   const [isResizing, setResizing] = useState(false);
   const root = useRootFontSizePx();
   const descriptor = paneRegistry.descriptorFor(address.kind);
@@ -42,6 +47,14 @@ export function DetachedPane({
   return (
     <div
       data-pane-id={windowId}
+      ref={pane}
+      onKeyDownCapture={dismissals.onKeyDownCapture}
+      onKeyDown={(event) => {
+        if (!returning && closesPane(event, address.kind)) {
+          event.preventDefault();
+          onReturn();
+        }
+      }}
       data-resizing={isResizing || undefined}
       style={{ display: "flex", height: "100%" }}
     >
@@ -63,19 +76,21 @@ export function DetachedPane({
             : {}),
         }}
       >
-        <PaneBody
-          descriptor={descriptor}
-          context={{
-            ...address,
-            paneId: windowId,
-            bridge,
-            frameStore,
-            sessionStore,
-            uiStateStore,
-            draftStore,
-          }}
-          isSessionOpen={sessionStore !== undefined}
-        />
+        <ViewDismissalsContext value={dismissals.view}>
+          <PaneBody
+            descriptor={descriptor}
+            context={{
+              ...address,
+              paneId: windowId,
+              bridge,
+              frameStore,
+              sessionStore,
+              uiStateStore,
+              draftStore,
+            }}
+            isSessionOpen={sessionStore !== undefined}
+          />
+        </ViewDismissalsContext>
       </PaneControlsContext>
     </div>
   );

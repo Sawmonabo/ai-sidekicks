@@ -9,6 +9,7 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import type { FindStepDirection } from "#renderer/lib/find.js";
 import { useCaretOnOpen } from "./hooks/useCaretOnOpen.js";
+import { useFindDismissal } from "#renderer/hooks/useViewDismissal.js";
 
 import "./FindBox.css";
 
@@ -33,11 +34,12 @@ export interface FindBoxProps {
 export function FindBox(props: FindBoxProps): React.JSX.Element {
   const { result } = props;
   const inputRef = useCaretOnOpen(props.openRequestCount);
+  const box = useFindDismissal(props.onClose);
   const hasMatches = result.totalMatchCount > 0;
   const countText = props.areRowsShown ? matchCountText(result, props.currentMatchIndex) : "";
 
   return (
-    <div className="meridian-find" role="search">
+    <div ref={box} className="meridian-find" role="search">
       <label className="meridian-find__field">
         <Glyph name="search" size={GLYPH_SIZE_CHROME} />
         <span className="meridian-find__label">{props.label ?? "Find in this session"}</span>

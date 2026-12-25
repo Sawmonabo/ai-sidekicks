@@ -2,7 +2,7 @@ import { createContext, useEffect, useState } from "react";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { isAltGraphPress } from "#shared/chord.js";
-import { isTerminalTarget } from "#renderer/lib/editable-target.js";
+import { hasKeyboardOverlay, isTerminalTarget } from "#renderer/lib/editable-target.js";
 import { terminalChordLabels } from "#renderer/registries/keybindings/terminal.js";
 import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
@@ -27,7 +27,7 @@ export function useSessionPositions(open: boolean): ReadonlyMap<string, string> 
         event.isComposing ||
         !event.getModifierState(HOST_KEYBOARD_CONVENTION.applicationModifier) ||
         isAltGraphPress(event, HOST_KEYBOARD_CONVENTION) ||
-        owner.document.querySelector('[role="dialog"],[role="menu"],[role="alertdialog"]')
+        hasKeyboardOverlay(owner.document)
       ) {
         clear();
         return;

@@ -12,11 +12,12 @@
 import "./SessionPaneLayout.css";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isElement } from "@floating-ui/utils/dom";
 
 import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
 import { type PaneEdgeReading } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
-import { isEditableTarget, isUnclaimedEscape } from "#renderer/lib/editable-target.js";
+import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { revealInRow } from "#renderer/lib/scroll/chokepoint.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
@@ -28,6 +29,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { type PaneRegistry } from "#renderer/registries/panes/registry.js";
+import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import {
   CONVERSATION_FLOOR_REM,
@@ -38,7 +40,7 @@ import { usePaneLayoutState } from "../hooks/usePaneLayoutState.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { type PaneLayoutStore } from "../store.js";
 import type { SessionPaneControls } from "../../header/panes.js";
-import { paneLayoutActsOn } from "../acts.js";
+import { closesPane, paneLayoutActsOn } from "../acts.js";
 import { useMountedPaneLayout } from "../hooks/useMountedPaneLayout.js";
 import { rowPanes, terminalPane, type SessionPane } from "../state.js";
 import { commitPaneDrop } from "../drag.js";
@@ -263,29 +265,34 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     }
   }, []);
 
-  const fullWidthPaneId = state.fullWidthPaneId;
+  const leaveFullWidth = useViewDismissal("fullWidth", (event) => {
+    const { fullWidthPaneId } = layout.snapshot();
+    if (fullWidthPaneId === undefined) return undefined;
+    // Ordinary pane fields keep Escape. Preview yields it after discarding typed text, and a
+    // child's conversation goes back into the row before Interrupt.
+    if (
+      isElement(event.target) &&
+      blockRef.current?.contains(event.target) &&
+      isEditableTarget(event.target) &&
+      !event.target.hasAttribute("data-dismiss-full-width")
+    )
+      return undefined;
+    return () => layout.setFullWidth(undefined);
+  });
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      // Escape typed into a field, the terminal's shell among them, stays the field's.
-      if (
-        fullWidthPaneId !== undefined &&
-        isUnclaimedEscape(event) &&
-        !isEditableTarget(event.target)
-      ) {
-        layout.setFullWidth(undefined);
-        event.preventDefault();
-        return;
-      }
-      if (
-        isUnclaimedEscape(event) &&
-        !isEditableTarget(event.target) &&
-        state.panes.some(
-          (pane) => pane.paneId === focusedPaneId && (pane.kind === "diff" || pane.kind === "file"),
-        )
-      ) {
-        acts.closeFocusedPane();
-        event.preventDefault();
-        return;
+      leaveFullWidth?.(event);
+      if (event.isPropagationStopped() || event.nativeEvent.isComposing) return;
+      if (event.key === "Escape" && !isFull && isElement(event.target)) {
+        // Dragging a divider can change the layout's focus without moving the DOM caret.
+        const id = event.target.closest<HTMLElement>(paneSlotSelector())?.dataset["paneId"];
+        const pane = state.panes.find((entry) => entry.paneId === id);
+        if (pane && closesPane(event, pane.kind)) {
+          layout.focus(pane.paneId);
+          acts.closeFocusedPane();
+          event.preventDefault();
+          return;
+        }
       }
       // `Alt` alone, so nothing collides with the palette's `$mod` chords or the window's
       // `Alt+Shift` moves.
@@ -320,7 +327,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
           return;
       }
     },
-    [acts, layout, fullWidthPaneId, focusedPaneId, state.panes],
+    [acts, layout, leaveFullWidth, isFull, focusedPaneId, state.panes],
   );
 
   const focusPane = useCallback(

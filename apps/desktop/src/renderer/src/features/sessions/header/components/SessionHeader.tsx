@@ -133,6 +133,7 @@ function PaneButton({
       text={control.reason ?? hint ?? label}
     >
       <button
+        ref={control.button}
         type="button"
         aria-label={label}
         className="meridian-session-header__pane"

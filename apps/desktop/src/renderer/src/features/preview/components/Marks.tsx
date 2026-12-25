@@ -282,15 +282,11 @@ function Drawing({ marks, sheet, tool }: DrawingProps): React.JSX.Element {
                 disabled={marks.busy}
                 defaultValue={mark.note ?? ""}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") event.currentTarget.blur();
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing)
+                    event.currentTarget.blur();
                 }}
-                onBlur={(event) => {
-                  const note = event.currentTarget.value.trim() || null;
-                  if (note !== mark.note)
-                    marks.replace(
-                      sheet.marks.map((entry, i) => (i === index ? { ...mark, note } : entry)),
-                    );
-                }}
+                onChange={(event) => marks.editNote(index, event.currentTarget.value)}
+                onBlur={marks.saveNote}
               />
             ) : null}
           </div>

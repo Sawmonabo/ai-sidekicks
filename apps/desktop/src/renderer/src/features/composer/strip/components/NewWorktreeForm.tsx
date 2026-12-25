@@ -23,6 +23,8 @@ export interface NewWorktreeFormProps {
   readonly repoMountId: RepoMountId;
   readonly suggestion: NewWorktreeSuggestion;
   readonly sourceBranch: string;
+  readonly pending: boolean;
+  readonly onPendingChange: (pending: boolean) => void;
   readonly isSourceDirty: boolean;
   readonly sessionNameOf: (sessionId: string) => string | undefined;
   readonly onCancel: () => void;
@@ -35,7 +37,7 @@ export function NewWorktreeForm(props: NewWorktreeFormProps): React.JSX.Element 
   const [tail, setTail] = useState(suggestion.suggestedTail ?? "");
   const [selected, setBase] = useState<string>();
   const [bringChanges, setBringChanges] = useState(false);
-  const [pending, setPending] = useState(false);
+  const { pending, onPendingChange } = props;
   const [revision, refresh] = useState(0);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   type Workspaces = DaemonReply<WorkspaceListResponse>;
@@ -59,17 +61,10 @@ export function NewWorktreeForm(props: NewWorktreeFormProps): React.JSX.Element 
   const ready = !pending && check.accepted && branches.listing !== undefined && !mismatch;
   return (
     <form
-      onKeyDown={(event) => {
-        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing)
-          return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!pending) props.onCancel();
-      }}
       onSubmit={(event) => {
         event.preventDefault();
         if (workspace === undefined || !ready) return;
-        setPending(true);
+        onPendingChange(true);
         setFailure(undefined);
         void callDaemon(bridge, "workspace.executionRoot.prepare", {
           workspaceId: workspace.id,
@@ -77,7 +72,7 @@ export function NewWorktreeForm(props: NewWorktreeFormProps): React.JSX.Element 
           baseRef: base,
           ...(carries ? { carryUncommitted: true } : {}),
         }).then((reply) => {
-          setPending(false);
+          onPendingChange(false);
           if (reply.status === "refused") setFailure(reply.refusal);
           else props.onCreated();
         });

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { INLINE_CONFIRM_ATTRIBUTE, isPlainEscape } from "#renderer/lib/editable-target.js";
 
 /** What an inline confirm's group element takes: its ref and its key handler. */
 export interface InlineConfirmBinding {
@@ -20,6 +21,11 @@ export function useInlineConfirm(
   focusOn: InlineConfirmFocus = "first-button",
 ): InlineConfirmBinding {
   const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const group = ref.current;
+    group?.setAttribute(INLINE_CONFIRM_ATTRIBUTE, "");
+    return () => group?.removeAttribute(INLINE_CONFIRM_ATTRIBUTE);
+  }, []);
   useEffect(() => {
     const buttons = ref.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
     const target = focusOn === "first-button" ? buttons?.[0] : buttons?.[buttons.length - 1];
@@ -27,12 +33,12 @@ export function useInlineConfirm(
   }, [focusOn]);
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) {
+      if (event.defaultPrevented || !isPlainEscape(event.nativeEvent)) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
-      onCancel();
+      if (!event.repeat) onCancel();
     },
     [onCancel],
   );

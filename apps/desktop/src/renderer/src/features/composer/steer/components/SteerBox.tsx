@@ -30,6 +30,7 @@ import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import type { RunControlDispatcher } from "../../run/controls/services/dispatch.js";
 
 import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLocalKeybinding.js";
+import { isPlainEscape } from "#renderer/lib/editable-target.js";
 import "./SteerBox.css";
 
 /** The child the box steers, the dispatcher and where the box keeps its draft and pending sends. */
@@ -154,6 +155,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
     <form className="meridian-run-composer" onSubmit={onSubmit}>
       <div className="meridian-run-composer__row">
         <TextBox
+          data-dismiss-full-width=""
           className="meridian-run-composer__body meridian-form__input"
           fieldClassName="meridian-form__text-area"
           aria-label={label}
@@ -162,7 +164,11 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
           rows={1}
           onKeyDown={(event) => {
             if (event.defaultPrevented || event.nativeEvent.isComposing) return;
-            if (event.key === "Escape" && leaveMessageEdit(sessionStore)) {
+            if (
+              !event.repeat &&
+              isPlainEscape(event.nativeEvent) &&
+              leaveMessageEdit(sessionStore)
+            ) {
               event.preventDefault();
               event.stopPropagation();
             } else if (matchesSend(event.nativeEvent)) {

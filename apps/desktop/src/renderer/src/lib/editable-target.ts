@@ -71,6 +71,30 @@ export function isTerminalTarget(target: EventTarget | null): boolean {
   return isElement(target) && target.closest(".xterm") !== null;
 }
 
+/** Controls in a covered conversation or behind a full-width pane stay mounted. */
+export function isVisibleKeyTarget(element: Element | null | undefined): boolean {
+  return (
+    element?.isConnected === true &&
+    !element.closest("[hidden],[inert]") &&
+    element.checkVisibility?.({ visibilityProperty: true }) !== false
+  );
+}
+
+/** A non-modal reader belongs to its own view. A window overlay owns the whole window. */
+export function hasKeyboardOverlay(document: Document): boolean {
+  const overlays = document.querySelectorAll(
+    '[role="dialog"]:not([aria-modal="false"]),[role="alertdialog"],[role="menu"]',
+  );
+  return [...overlays].some(isVisibleKeyTarget);
+}
+
+/** A confirmation keeps its own Escape after the focused input has had its turn. */
+export const INLINE_CONFIRM_ATTRIBUTE = "data-inline-confirm";
+
+export function isInlineConfirmTarget(target: EventTarget | null): boolean {
+  return isElement(target) && target.closest(`[${INLINE_CONFIRM_ATTRIBUTE}]`) !== null;
+}
+
 /**
  * Does the widget this event came from own its own keys?
  *
@@ -99,5 +123,17 @@ export function isUnclaimedEscape(
     event.key === "Escape" &&
     (!event.defaultPrevented ||
       (isElement(event.target) && event.target.getAttribute("aria-disabled") === "true"))
+  );
+}
+
+/** A dismissal takes a single bare Escape outside text composition. */
+export function isPlainEscape(event: KeyboardEvent): boolean {
+  return (
+    !event.isComposing &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey &&
+    isUnclaimedEscape(event)
   );
 }

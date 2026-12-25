@@ -12,6 +12,8 @@ import { revealInRow } from "#renderer/lib/scroll/chokepoint.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type ScreenContext } from "#renderer/registries/screens/context.js";
+import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
+import { useSessionDismissals } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
 import { useActiveSessionStore } from "#renderer/store/session/hooks/useActiveSessionStore.js";
 import { isScreenBehindList } from "#renderer/store/window/store.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
@@ -117,6 +119,7 @@ function View({
     context.hasServiceAnswered ? sessionId : undefined,
   );
   const node = useRef<HTMLDivElement>(null);
+  const dismissals = useSessionDismissals(node);
   const attach = useCallback(
     (element: HTMLDivElement | null) => {
       node.current = element;
@@ -159,6 +162,7 @@ function View({
       tabIndex={-1}
       onPointerDownCapture={focus}
       onFocusCapture={focus}
+      onKeyDownCapture={isFocused ? dismissals.onKeyDownCapture : undefined}
     >
       <SessionViewsContext
         value={{
@@ -176,7 +180,9 @@ function View({
         windows.drag.source === frameStore &&
         windows.drag.view.id === view.id ? null : (
           <ErrorBoundary subjectKey={view.route} regionName="session" clock={clock}>
-            <AppRouter context={{ ...context, route: view.route, sessionStore }} />
+            <ViewDismissalsContext value={dismissals.view}>
+              <AppRouter context={{ ...context, route: view.route, sessionStore }} />
+            </ViewDismissalsContext>
           </ErrorBoundary>
         )}
       </SessionViewsContext>

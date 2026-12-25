@@ -3,6 +3,7 @@
 // return to the session finds the text where it was left.
 
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
+import { isPlainEscape } from "#renderer/lib/editable-target.js";
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { wakeMarkdownWorker } from "#renderer/components/Markdown/worker/wake.js";
 import { useVoiceControls, type SpeechLine } from "../../voice/hooks/useVoiceControls.js";
@@ -97,7 +98,12 @@ export function MessageLine(
       wakeMarkdownWorker();
       recall.onDraftKey(event);
       // Escape handles an edit before anything below it on the ladder.
-      if (event.key === "Escape" && sessionStore !== undefined && leaveMessageEdit(sessionStore)) {
+      if (
+        !event.repeat &&
+        isPlainEscape(event.nativeEvent) &&
+        sessionStore !== undefined &&
+        leaveMessageEdit(sessionStore)
+      ) {
         event.preventDefault();
         event.stopPropagation();
       }
