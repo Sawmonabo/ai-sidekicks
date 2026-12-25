@@ -15,11 +15,13 @@ use sidekicks_std::retry::jitter::draw_jitter_sample;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::read::ReadFolderAction;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::transient::TRANSIENT_HOLDS;
+use crate::service::registry::transient::{TRANSIENT_HOLDS, TransientUse};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::reconnect::reconnect_wait;
+use crate::session::errors::CodexError;
 use crate::terminal_session::exchanges::{CodexTerminalTurnEnd, read_settled_turn_end};
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -193,16 +195,32 @@ impl CodexServiceRegistry {
         if let Some(reached) = &reached {
             let guest = reached.dependencies().guest.as_ref();
             let linux_home = guest.map(|guest| super::personal_folder(guest));
-            let started = match self.transient_service(hold, guest.zip(linux_home.as_deref()), None)
-            {
-                Ok(made) => {
-                    let started = self.start_transient(made.service()).await;
-                    let made_connection = started.and_then(|()| made.service().connection());
-                    service = Some(made);
-                    made_connection
-                }
-                Err(error) => Err(error),
+            let selected = linux_home.as_ref().unwrap_or(&folder);
+            let current = || {
+                self.home_service(&folder)
+                    .is_some_and(|live| Arc::ptr_eq(&live, reached))
             };
+            let started = async {
+                if !ReadFolderAction::Present(selected.clone())
+                    .apply(&self.dependencies, guest.map(AsRef::as_ref))
+                    .await?
+                    || !current()
+                {
+                    return Ok::<_, CodexError>(None);
+                }
+                let made = self.transient_service(
+                    hold,
+                    guest.zip(linux_home.as_deref()),
+                    TransientUse::Private,
+                )?;
+                made.service()
+                    .ensure_started(self.dependencies.startup_timeout)
+                    .await?;
+                let connection = made.service().connection()?;
+                service = Some(made);
+                Ok(current().then_some(connection))
+            }
+            .await;
             connection = started
                 .inspect_err(|error| {
                     tracing::warn!(
@@ -210,7 +228,8 @@ impl CodexServiceRegistry {
                         "the daemon's own service for reading stored turns did not start"
                     );
                 })
-                .ok();
+                .ok()
+                .flatten();
         }
         let (read, reports, turns) = self.list_stored_turns(&folder);
         let outcomes = join_all(turns.iter().map(|turn| async {

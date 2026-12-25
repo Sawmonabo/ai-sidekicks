@@ -14,14 +14,14 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::account::command::{preferred_account_place, preferred_guest};
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 use sidekicks_std::keyed_lock::{KeyHold, KeyWait};
-use sidekicks_std::missing_entry::MissingEntry as _;
 use tokio::sync::futures::Notified;
 
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::transient::{HeldTransientService, TRANSIENT_HOLDS};
+use crate::service::registry::personal_folder::read::ReadFolderAction;
+use crate::service::registry::transient::{HeldTransientService, TRANSIENT_HOLDS, TransientUse};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
@@ -165,8 +165,12 @@ impl CodexServiceRegistry {
             codex_home: guest.map_or_else(|| folder.to_owned(), |guest| guest.host_path(folder)),
         };
         let hold = TRANSIENT_HOLDS.acquire(home).await;
-        let transient = self.transient_service(hold, guest.map(|guest| (guest, folder)), None)?;
-        self.hold_transient(Arc::new(transient)).await
+        let transient = self.transient_service(
+            hold,
+            guest.map(|guest| (guest, folder)),
+            TransientUse::Private,
+        )?;
+        self.hold_transient(transient, guest).await
     }
 
     /// Selects an installation for a read with no project, failing when it cannot be reached.
@@ -212,10 +216,17 @@ impl CodexServiceRegistry {
             let notified = shared.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if may_take_serving && let Some(service) = self.serving_service_on(&home.codex_home) {
-                return self.hold_lasting(service).await;
-            }
-            if let Some(transient) = self.join_shared_transient(&home)
+            let lasting = || {
+                let service = if provider_account_id.is_some() {
+                    self.home_service(&home.codex_home)
+                } else {
+                    self.service_on(&home.codex_home)
+                };
+                service.filter(|service| service.home() == &home && service.is_serving())
+            };
+            let selected = if may_take_serving && let Some(service) = lasting() {
+                HeldService::Lasting(service)
+            } else if let Some(transient) = self.join_shared_transient(&home)
                 && (hold == HomeHold::Credentials || !transient.service().uses_mounted_home())
             {
                 if hold == HomeHold::Credentials
@@ -223,58 +234,86 @@ impl CodexServiceRegistry {
                 {
                     self.check_mounted_home(guest, &home).await?;
                 }
-                return self.hold_transient(transient).await;
-            }
-            let Some(home_hold) = take_home(&home, &mut waiting, notified).await else {
-                continue;
+                HeldService::Transient(transient)
+            } else {
+                let Some(home_hold) = take_home(&home, &mut waiting, notified).await else {
+                    continue;
+                };
+                if may_take_serving && let Some(service) = lasting() {
+                    HeldService::Lasting(service)
+                } else {
+                    HeldService::Transient(self.publish_transient(home_hold, guest, hold).await?)
+                }
             };
-            if let Some(provider_account_id) = provider_account_id {
-                // The account may have been removed or signed in another way while it waited.
-                let resolved = self.resolve_home(provider_account_id, guest).await?;
-                let has_moved = resolved != home;
-                home = resolved;
-                if has_moved {
+            // A removal before publication fails the lookup. After publication it can
+            // find and retire this exact holder, even if the caller waited for it.
+            if let Some(account) = provider_account_id {
+                let resolved = self.resolve_home(account, guest).await?;
+                if resolved != home {
+                    home = resolved;
+                    continue;
+                }
+                if let HeldService::Lasting(service) = &selected
+                    && !lasting().is_some_and(|current| Arc::ptr_eq(service, &current))
+                {
                     continue;
                 }
             }
-            // A session may have started the lasting service while the caller waited.
-            if may_take_serving && let Some(service) = self.serving_service_on(&home.codex_home) {
-                drop(home_hold);
-                return self.hold_lasting(service).await;
-            }
-            let is_own_folder = hold == HomeHold::OwnFolder;
-            if is_own_folder {
-                // Emptied first, since a service the daemon's stop ended left what it wrote.
-                remake_own_folder(&home.codex_home).await?;
-            }
-            let mounted = if hold == HomeHold::Credentials {
-                self.preferred_guest(None)
-                    .await
-                    .map_err(CodexError::Driver)?
-            } else {
-                None
+            return match selected {
+                HeldService::Lasting(service) => self.hold_lasting(service, guest).await,
+                HeldService::Transient(transient) => self.hold_transient(transient, guest).await,
             };
-            let sqlite = if let Some(guest) = &mounted {
-                self.check_mounted_home(guest, &home).await?;
-                let sqlite = ReadFolder::create(
-                    &self.dependencies.data_folder,
-                    Some(guest),
-                    &["codex", "credential-reads"],
-                )
-                .await
-                .map_err(CodexError::Driver)?;
-                Some(sqlite)
-            } else {
-                None
-            };
-            let transient = self.share_transient_service(
-                home_hold,
-                is_own_folder,
-                mounted.as_ref().or(guest),
-                sqlite,
-            )?;
-            return self.hold_transient(transient).await;
         }
+    }
+
+    async fn publish_transient(
+        &self,
+        mut home_hold: KeyHold<'static, CodexServiceHome>,
+        guest: Option<&Arc<GuestHome>>,
+        hold: HomeHold,
+    ) -> Result<Arc<HeldTransientService>, CodexError> {
+        let is_own_folder = hold == HomeHold::OwnFolder;
+        if is_own_folder {
+            // A cancelled reader must keep the home held until the disk operation
+            // completes. Otherwise a delayed removal can erase the next reader's home.
+            let services = Arc::clone(&self.dependencies);
+            let guest = guest.cloned();
+            home_hold = self
+                .dependencies
+                .tasks
+                .spawn(async move {
+                    ReadFolderAction::Prepare
+                        .apply(&services, guest.as_deref())
+                        .await?;
+                    Ok::<_, CodexError>(home_hold)
+                })
+                .await
+                .map_err(|error| CodexError::Transport {
+                    detail: "The Codex settings folder could not be prepared.".to_owned(),
+                    cause: Some(Box::new(error)),
+                })??;
+        }
+        let mounted = if hold == HomeHold::Credentials {
+            self.preferred_guest(None)
+                .await
+                .map_err(CodexError::Driver)?
+        } else {
+            None
+        };
+        let sqlite = if let Some(guest) = &mounted {
+            self.check_mounted_home(guest, home_hold.key()).await?;
+            let sqlite = ReadFolder::create(
+                &self.dependencies.data_folder,
+                Some(guest),
+                &["codex", "credential-reads"],
+            )
+            .await
+            .map_err(CodexError::Driver)?;
+            Some(sqlite)
+        } else {
+            None
+        };
+        self.share_transient_service(home_hold, is_own_folder, mounted.as_ref().or(guest), sqlite)
     }
 
     async fn check_mounted_home(
@@ -317,10 +356,14 @@ impl CodexServiceRegistry {
     pub(super) async fn hold_lasting(
         &self,
         service: Arc<CodexService>,
+        guest: Option<&Arc<GuestHome>>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        service
-            .ensure_started(self.dependencies.startup_timeout)
-            .await?;
+        let bound = self.dependencies.startup_timeout;
+        if service.may_start_for(guest)? {
+            service.ensure_started(bound).await?;
+        } else {
+            service.join_start(bound).await?;
+        }
         Ok(HeldServiceOnHome::lasting(service))
     }
 
@@ -329,13 +372,33 @@ impl CodexServiceRegistry {
     async fn hold_transient(
         &self,
         transient: Arc<HeldTransientService>,
+        guest: Option<&Arc<GuestHome>>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.start_shared_transient(&transient).await?;
+        self.start_shared_transient(&transient, guest).await?;
         Ok(HeldServiceOnHome(HeldService::Transient(transient)))
     }
 }
 
 impl CodexService {
+    /// Reuse only a service on the selected disk. A passive read may start a service
+    /// through its own live channel, but cannot trigger another holder's active launcher.
+    pub(super) fn may_start_for(&self, guest: Option<&Arc<GuestHome>>) -> Result<bool, CodexError> {
+        let Some(selected) = guest else {
+            return Ok(true);
+        };
+        let serving = self
+            .dependencies()
+            .guest
+            .as_deref()
+            .filter(|home| home.shares_storage(selected))
+            .ok_or_else(|| CodexError::Transport {
+                detail: "The distribution's Codex storage changed.".to_owned(),
+                cause: None,
+            })?;
+        Ok(!GuestTarget::Selected(selected).running_only()
+            || GuestTarget::Selected(serving).running_only())
+    }
+
     /// A service in recovery or moving to another account cannot confirm this account's data.
     pub(crate) fn serves_account(&self, account: &ProviderAccountId) -> bool {
         self.is_serving()
@@ -373,19 +436,6 @@ impl HeldServiceOnHome {
             HeldService::Transient(transient) => HeldTransientService::release(transient).await,
         }
     }
-}
-
-// Empties and makes `folder`, a folder of the daemon's own a transient service runs in. Fails as
-// it cannot be removed or made.
-async fn remake_own_folder(folder: &Path) -> Result<(), CodexError> {
-    let remade = async {
-        tokio::fs::remove_dir_all(folder).await.none_if_missing()?;
-        tokio::fs::create_dir_all(folder).await
-    };
-    remade.await.map_err(|error| CodexError::Transport {
-        detail: "The empty Codex folder a read runs in could not be made.".to_owned(),
-        cause: Some(Box::new(error)),
-    })
 }
 
 // The hold of `home` under its kind, or `None` once a transient service is shared on any home,

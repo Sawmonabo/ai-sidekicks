@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::place::{Place, WslPlace};
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, distribution_of};
 use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::wsl::{GuestHome, prepare_home};
+use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use tokio::task::JoinHandle;
 
 use super::distribution::personal_folder;
@@ -97,8 +97,12 @@ impl CodexServiceRegistry {
             return joined;
         }
 
-        let (home, socket, dependencies, make_default) = if let Some(place) = &distribution {
-            let mut guest = prepare_home(&self.dependencies.spawner, place, &DESCRIPTOR, None)
+        let (home, socket, dependencies, native_default) = if let Some(place) = &distribution {
+            let target = match &command {
+                TerminalCommand::Checked(_) => GuestTarget::Running(place),
+                TerminalCommand::Stored => GuestTarget::Current(place),
+            };
+            let mut guest = prepare_home(&self.dependencies.spawner, target, &DESCRIPTOR, None)
                 .await
                 .map_err(internal)?;
             guest.command = match command {
@@ -111,52 +115,75 @@ impl CodexServiceRegistry {
                 }
             };
             let folder = personal_folder(&guest);
-            self.check_personal_folder(Some(&guest), &folder).await?;
+            // The socket and lock are both derived with the host path parser.
+            if folder.to_str() != Some(PathRules::NATIVE.posix_form(&folder).as_str()) {
+                return Err(internal(io::Error::other(
+                    "The distribution's CODEX_HOME cannot be used for a terminal socket.",
+                )));
+            }
+            self.ensure_personal_folder(&guest, &folder).await?;
             let socket = PathBuf::from(PathRules::NATIVE.posix_form(&home_socket_path(&folder)));
             let home = CodexServiceHome {
                 codex_home: guest.host_path(&folder),
                 kind: CodexHomeKind::PersonalFolder,
             };
-            let make_default = PathRules::Posix
-                .environment_value(&guest.environment, "CODEX_HOME")
-                .is_none_or(str::is_empty);
             let dependencies = self.distribution_dependencies(Arc::new(guest), folder, None);
-            (home, socket, dependencies, make_default)
+            (home, socket, dependencies, None)
         } else {
             let (home, make_default) = self.homes.terminal_folder();
-            self.check_personal_folder(None, &home.codex_home).await?;
+            check_personal_folder(&self.dependencies.data_folder, &home.codex_home)
+                .await
+                .map_err(internal)?;
             let socket = home_socket_path(&home.codex_home);
             let mut dependencies = (*self.dependencies).clone();
             dependencies.personal_home.clone_from(&home.codex_home);
-            (home, socket, Arc::new(dependencies), make_default)
+            (home, socket, Arc::new(dependencies), Some(make_default))
         };
+        let selected = dependencies.guest.as_ref();
         if let Some(previous) = self.terminal_home_service(distribution.as_ref()) {
-            if previous.home() == &home && previous.is_serving() && !previous.is_retiring_terminal()
-            {
-                return Ok(());
+            if previous.home() == &home {
+                let may_start = previous.may_start_for(selected)?;
+                if previous.is_serving() && !previous.is_retiring_terminal() {
+                    return Ok(());
+                }
+                if !may_start {
+                    previous
+                        .join_start(self.dependencies.startup_timeout)
+                        .await?;
+                    return Ok(());
+                }
             }
             drop(self.stop_terminal_service(distribution.as_ref()));
         }
         if let Some(held) = self.retiring_terminal(&home) {
-            return self.reclaim_terminal(held).await;
+            let may_start = held.may_start_for(selected)?;
+            return self.reclaim_terminal(held, may_start).await;
         }
         // Only Codex's default folder may be created. An override must already exist.
-        if make_default {
-            tokio::fs::create_dir_all(&home.codex_home)
+        if let Some(make_default) = native_default {
+            if make_default {
+                tokio::fs::create_dir_all(&home.codex_home)
+                    .await
+                    .map_err(internal)?;
+            } else if !tokio::fs::metadata(&home.codex_home)
                 .await
-                .map_err(internal)?;
-        } else if !tokio::fs::metadata(&home.codex_home)
-            .await
-            .map_err(internal)?
-            .is_dir()
-        {
-            return Err(internal(io::ErrorKind::NotADirectory.into()));
+                .map_err(internal)?
+                .is_dir()
+            {
+                return Err(internal(io::ErrorKind::NotADirectory.into()));
+            }
         }
-        let service = self.register_home(home, socket, dependencies);
+        let service = self.register_home(home, socket, Arc::clone(&dependencies));
         if !is_terminal_reach_home(service.home()) {
             return Err(internal(io::Error::other(
                 "An account is using the terminal folder.",
             )));
+        }
+        if !service.may_start_for(selected)? {
+            service
+                .join_start(self.dependencies.startup_timeout)
+                .await?;
+            return Ok(());
         }
         let Err(error) = service
             .ensure_started(self.dependencies.startup_timeout)
@@ -200,11 +227,19 @@ impl CodexServiceRegistry {
 
     // A rapid retry or off/on must not pin the same terminal in two supervisors. Keep the
     // existing retirement armed until this very connection verifies or promises a safe move.
-    async fn reclaim_terminal(&self, service: Arc<CodexService>) -> Result<(), DriverError> {
-        service
-            .ensure_started(self.dependencies.startup_timeout)
-            .await?;
-        let restart = service.kind() == CodexServiceKind::Terminal
+    async fn reclaim_terminal(
+        &self,
+        service: Arc<CodexService>,
+        may_start: bool,
+    ) -> Result<(), DriverError> {
+        let bound = self.dependencies.startup_timeout;
+        if may_start {
+            service.ensure_started(bound).await?;
+        } else {
+            service.join_start(bound).await?;
+        }
+        let restart = may_start
+            && service.kind() == CodexServiceKind::Terminal
             && terminal_restart_owed(&service, &*service.connection()?).await?;
         {
             let mut services = self.lock();
@@ -272,30 +307,25 @@ impl CodexServiceRegistry {
         self.leave_home(&service.home().codex_home)
             .map(|service| self.retire_once_free(service))
     }
-
-    /// Prevents a personal command or join from operating on an app account or switching home.
-    pub(super) async fn check_personal_folder(
-        &self,
-        guest: Option<&GuestHome>,
-        folder: &Path,
-    ) -> Result<(), DriverError> {
-        let managed = match guest {
-            Some(guest) => {
-                guest
-                    .is_managed_profile(&self.dependencies.spawner, folder)
-                    .await
-            }
-            None => is_managed_profile(&self.dependencies.data_folder, folder).await,
-        };
-        if managed.map_err(internal)? {
-            return Err(internal(io::Error::other(
-                "CODEX_HOME points to an app account.",
-            )));
-        }
-        Ok(())
-    }
 }
 
-fn internal(error: io::Error) -> DriverError {
+/// Prevents a personal command or join from using an app account.
+/// Fails if the folder cannot be checked on the provider's file system.
+pub(super) async fn check_personal_folder(data: &Path, folder: &Path) -> io::Result<()> {
+    if !folder.is_absolute() {
+        return Err(io::Error::other("Choose an absolute path for CODEX_HOME."));
+    }
+    if PathRules::NATIVE == PathRules::Windows && distribution_of(folder).is_some() {
+        return Err(io::Error::other(
+            "Choose a Windows folder for CODEX_HOME on Windows.",
+        ));
+    }
+    if is_managed_profile(data, folder).await? {
+        return Err(io::Error::other("CODEX_HOME points to an app account."));
+    }
+    Ok(())
+}
+
+pub(super) fn internal(error: io::Error) -> DriverError {
     DriverError::Internal(Box::new(error))
 }

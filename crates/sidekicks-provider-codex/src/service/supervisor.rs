@@ -422,6 +422,28 @@ impl CodexService {
             | CodexServiceAvailability::Stopping => {}
         }
         self.send(SupervisorEvent::Start);
+        Self::wait_for_start(availability, bound).await
+    }
+
+    /// Joins a start or recovery another caller already requested. A passive reader must
+    /// never send a fresh start through a service that could wake its distribution.
+    pub(super) async fn join_start(&self, bound: Duration) -> Result<(), CodexError> {
+        let mut availability = self.availability.subscribe();
+        // A new transient is visible before its creator's Start reaches the supervisor.
+        // Only a later transition back to Stopped proves that start was abandoned.
+        if !matches!(
+            &*availability.borrow_and_update(),
+            CodexServiceAvailability::Stopped
+        ) {
+            availability.mark_changed();
+        }
+        Self::wait_for_start(availability, bound).await
+    }
+
+    async fn wait_for_start(
+        mut availability: watch::Receiver<CodexServiceAvailability>,
+        bound: Duration,
+    ) -> Result<(), CodexError> {
         let waited = tokio::time::timeout(bound, async {
             loop {
                 if availability.changed().await.is_err() {

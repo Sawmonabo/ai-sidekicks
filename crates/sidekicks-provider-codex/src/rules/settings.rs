@@ -5,8 +5,6 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::CodexProjectRuleFiles;
-use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use futures::future::BoxFuture;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
@@ -17,14 +15,15 @@ use sidekicks_contracts::provider::settings::rules::{
     ProviderIgnoredSettings, ProviderProtectedPath, ProviderRuleEffect, ProviderStandingRule,
     ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
 };
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::wsl::{guest_environment, guest_folders};
+use sidekicks_platforms::{PathRules, distribution_of};
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::rules::{
     GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
     RuleRevoke, RuleSources,
 };
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::listing::{
@@ -33,13 +32,15 @@ use super::listing::{
 };
 use super::loading::{CodexRuleFolder, codex_rule_folders};
 use super::protected_paths::list_home_rows;
-use super::{CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
+use super::{CodexProjectRuleFiles, CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
 use crate::DESCRIPTOR;
 use crate::config_read::permission_profiles::{CodexPermissionConfig, CodexPermissionRequirements};
 use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirements};
+use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use crate::lifecycle::{CodexDriver, internal};
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
-use crate::service::supervisor::CodexService;
+use crate::service::home::personal_home;
+use crate::service::registry::personal_folder::read::{PersonalFolderRead, ReadFolderAction};
+use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::{CodexError, read_codex_failure_words};
 
 pub(super) struct HomeReplies<Config> {
@@ -57,6 +58,7 @@ struct Files {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Folder(ReadFolderAction),
     List(Files),
     Revoke(Files, ProviderStandingRuleId),
     Project {
@@ -64,6 +66,55 @@ enum Request {
         codex_home: PathBuf,
         edit: ProjectEdit,
     },
+}
+
+impl ReadFolderAction {
+    /// Inspect or maintain the service's temporary home through the selected distribution.
+    /// Cleanup never wakes it. A later preparation removes anything left after a disconnect.
+    pub(crate) async fn apply(
+        self,
+        services: &CodexServiceDependencies,
+        guest: Option<&GuestHome>,
+    ) -> Result<bool, CodexError> {
+        let Some(guest) = guest else {
+            return self
+                .on_disk(&services.data_folder, None)
+                .await
+                .map_err(|error| CodexError::Transport {
+                    detail: "The Codex settings folder could not be prepared.".to_owned(),
+                    cause: Some(Box::new(error)),
+                });
+        };
+        if let Self::Present(folder) | Self::Terminal(folder) = &self
+            && !distribution_of(&guest.host_path(folder)).is_some_and(|translated| {
+                translated.distro == guest.place.distro.as_str()
+                    && Some(translated.linux_path.as_str()) == folder.to_str()
+            })
+        {
+            return Err(CodexError::Transport {
+                detail: "The distribution's Codex folder cannot be addressed.".to_owned(),
+                cause: None,
+            });
+        }
+        let retire = matches!(self, Self::Retire);
+        let request = Request::Folder(self);
+        let provider = DESCRIPTOR.provider_id();
+        if retire {
+            Ok(RuleFileRequest::send_if_running(
+                &services.spawner,
+                GuestTarget::Selected(guest),
+                provider,
+                &request,
+            )
+            .await
+            .map_err(CodexError::Driver)?
+            .unwrap_or(false))
+        } else {
+            RuleFileRequest::send(&services.spawner, guest, provider, &request)
+                .await
+                .map_err(CodexError::Driver)
+        }
+    }
 }
 
 /// A single grant or removal in the project folders of one distribution.
@@ -359,6 +410,14 @@ pub fn serve_rule_files(
 ) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>> {
     Box::pin(async move {
         match serde_json::from_value(input)? {
+            Request::Folder(action) => {
+                let folders = guest_folders(&services.spawner)?;
+                let login = guest_environment(&services.spawner)?.snapshot();
+                let personal = personal_home(&login, &folders.login);
+                Ok(Ok(Value::Bool(
+                    action.on_disk(&folders.data, Some(personal)).await?,
+                )))
+            }
             Request::Project {
                 home_folder,
                 codex_home,

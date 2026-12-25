@@ -25,13 +25,13 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio_util::task::TaskTracker;
 
 use crate::service::command_line::compose_thread_unload_override;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
+use crate::service::registry::personal_folder::read::ReadFolderAction;
 use crate::service::registry::{
     CodexServiceRegistry, RegisteredServices, home_config_overrides, home_socket_path,
     own_socket_path,
@@ -44,6 +44,16 @@ use crate::session::errors::CodexError;
 /// of one home share no transient service, so one never waits out another kind's hold.
 pub(super) static TRANSIENT_HOLDS: LazyLock<KeyedLock<CodexServiceHome>> =
     LazyLock::new(KeyedLock::new);
+
+/// Whether another reader can borrow this service and who removes its home.
+pub(super) enum TransientUse {
+    /// A single credential check or stored turn read.
+    Private,
+    /// Shared by readers on the same home, possibly with a temporary database.
+    Shared(Option<ReadFolder>),
+    /// Shared by readers whose own folder is absent.
+    StandIn,
+}
 
 /// A transient service with its home's hold, held among the transient services; dropping it
 /// retires the service, so a holder that settles and one whose caller dropped it both stop it once.
@@ -81,8 +91,13 @@ impl CodexServiceRegistry {
         &self,
         hold: KeyHold<'static, CodexServiceHome>,
         guest: Option<(&Arc<GuestHome>, &Path)>,
-        sqlite_home: Option<ReadFolder>,
-    ) -> Result<HeldTransientService, CodexError> {
+        usage: TransientUse,
+    ) -> Result<Arc<HeldTransientService>, CodexError> {
+        let (shared, is_own_folder, sqlite_home) = match usage {
+            TransientUse::Private => (false, false, None),
+            TransientUse::Shared(sqlite) => (true, false, sqlite),
+            TransientUse::StandIn => (true, true, None),
+        };
         let CodexServiceHome { codex_home, kind } = hold.key().clone();
         // Only a credential operation uses the mounted home and its file store.
         let mut config_overrides = match guest {
@@ -125,16 +140,25 @@ impl CodexServiceRegistry {
             return Err(shut_down_refusal());
         }
         services.transient.push(Arc::clone(&service));
-        Ok(HeldTransientService {
+        let transient = Arc::new(HeldTransientService {
             service,
             sqlite_home,
             hold: Some(hold),
             is_withdrawn: AtomicBool::new(false),
-            is_own_folder: false,
+            is_own_folder,
             services: Arc::clone(&self.services),
             tasks: self.dependencies.tasks.clone(),
             retired: Arc::new(watch::Sender::new(false)),
-        })
+        });
+        if shared {
+            // Account removal must see the service and its withdrawal handle together.
+            services
+                .shared_transients
+                .by_home
+                .insert(transient.service.home().clone(), Arc::downgrade(&transient));
+            services.shared_transients.made.notify_waiters();
+        }
+        Ok(transient)
     }
 
     // A transient service on the home `hold` holds, made as [`Self::transient_service`] makes
@@ -148,7 +172,7 @@ impl CodexServiceRegistry {
         guest: Option<&Arc<GuestHome>>,
         sqlite: Option<ReadFolder>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
-        let mut made = if let Some(guest) = guest {
+        let linux_home = if let Some(guest) = guest {
             let folder = &hold.key().codex_home;
             let home = if sqlite.is_some() {
                 guest
@@ -160,19 +184,16 @@ impl CodexServiceRegistry {
             } else {
                 PathBuf::from(sidekicks_platforms::wsl::process_path(folder))
             };
-            self.transient_service(hold, Some((guest, &home)), sqlite)?
+            Some(home)
         } else {
-            self.transient_service(hold, None, None)?
+            None
         };
-        made.is_own_folder = is_own_folder;
-        let shared = Arc::new(made);
-        let mut services = self.lock();
-        services
-            .shared_transients
-            .by_home
-            .insert(shared.service.home().clone(), Arc::downgrade(&shared));
-        services.shared_transients.made.notify_waiters();
-        Ok(shared)
+        let usage = if is_own_folder {
+            TransientUse::StandIn
+        } else {
+            TransientUse::Shared(sqlite)
+        };
+        self.transient_service(hold, guest.zip(linux_home.as_deref()), usage)
     }
 
     // The transient service shared on `home`, of its kind, joined where one is held there.
@@ -193,33 +214,38 @@ impl CodexServiceRegistry {
         Arc::clone(&self.lock().shared_transients.made)
     }
 
-    // A first native write may need a home. Codex creates its own control directory with
-    // its required access list. A distribution's home was prepared inside that distribution.
-    pub(super) async fn start_transient(&self, service: &CodexService) -> Result<(), CodexError> {
-        if service.dependencies().guest.is_none() {
-            tokio::fs::create_dir_all(&service.home().codex_home)
-                .await
-                .map_err(|error| CodexError::Transport {
-                    detail: "The Codex home folder could not be created.".to_owned(),
-                    cause: Some(Box::new(error)),
-                })?;
-        }
-        service
-            .ensure_started(self.dependencies.startup_timeout)
-            .await
-    }
-
-    // Starts `transient`, shared on an account's home, as [`Self::start_transient`] does, unless
-    // it was withdrawn from a removed account's home, before the start or while it ran, which
-    // stops it again. Fails as that does, and with the withdrawal.
+    // A first native write can require the personal folder. Account and temporary
+    // folders already exist and must never be recreated after removal.
     pub(super) async fn start_shared_transient(
         &self,
         transient: &HeldTransientService,
+        guest: Option<&Arc<GuestHome>>,
     ) -> Result<(), CodexError> {
         if transient.is_withdrawn() {
             return Err(withdrawn_refusal());
         }
-        self.start_transient(&transient.service).await?;
+        if transient.service.may_start_for(guest)? {
+            let service = &transient.service;
+            if service.dependencies().guest.is_none()
+                && service.home().kind == CodexHomeKind::PersonalFolder
+                && !transient.is_own_folder
+            {
+                tokio::fs::create_dir_all(&service.home().codex_home)
+                    .await
+                    .map_err(|error| CodexError::Transport {
+                        detail: "The Codex home folder could not be created.".to_owned(),
+                        cause: Some(Box::new(error)),
+                    })?;
+            }
+            service
+                .ensure_started(self.dependencies.startup_timeout)
+                .await?;
+        } else {
+            transient
+                .service
+                .join_start(self.dependencies.startup_timeout)
+                .await?;
+        }
         if transient.is_withdrawn() {
             transient.service.stop().await;
             return Err(withdrawn_refusal());
@@ -249,6 +275,8 @@ impl CodexServiceRegistry {
             .filter(|transient| transient.home().provider_account_id() == Some(provider_account_id))
             .cloned()
             .collect();
+        // The last reader's drop also takes this mutex.
+        let mut withdrawn_holds = Vec::new();
         for transient in &transients {
             let withdrawn = services
                 .shared_transients
@@ -257,8 +285,11 @@ impl CodexServiceRegistry {
                 .and_then(|shared| shared.upgrade());
             if let Some(withdrawn) = withdrawn {
                 withdrawn.is_withdrawn.store(true, Ordering::SeqCst);
+                withdrawn_holds.push(withdrawn);
             }
         }
+        drop(services);
+        drop(withdrawn_holds);
         transients
     }
 }
@@ -329,9 +360,12 @@ impl Drop for HeldTransientService {
             service.dependencies().events.retired(&service);
             // A folder left behind is emptied by the next caller that makes a service in it.
             if is_own_folder
-                && let Err(error) = tokio::fs::remove_dir_all(&service.home().codex_home)
+                && let Err(error) = ReadFolderAction::Retire
+                    .apply(
+                        service.dependencies(),
+                        service.dependencies().guest.as_deref(),
+                    )
                     .await
-                    .none_if_missing()
             {
                 tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
