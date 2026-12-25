@@ -7,7 +7,7 @@ import type {
 } from "@ai-sidekicks/contracts/review-note";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
-import type { DiffFile, DiffModel } from "../model.js";
+import { workingBlobId, type DiffFile, type DiffModel } from "../model.js";
 import type { ReviewAnnotations, ReviewLine } from "../review.js";
 import { useReviewAct } from "./useReviewAct.js";
 
@@ -32,8 +32,9 @@ export function useLineNotes(diff: DiffModel, review: ReviewAnnotations | undefi
         const base = diff.baseCommitId ?? diff.baseRef;
         let anchor: ReviewNoteComparison;
         if (comparison.scope === "changes") {
-          if (!file.workingBlobId) return;
-          anchor = { scope: comparison.scope, base, workingTreeBlobId: file.workingBlobId };
+          const workingTreeBlobId = workingBlobId(file);
+          if (!workingTreeBlobId) return;
+          anchor = { scope: comparison.scope, base, workingTreeBlobId };
         } else {
           const headCommitId = comparison.commitId ?? diff.headCommitId;
           if (!headCommitId) return;

@@ -1,7 +1,11 @@
 // Where a code block's color spans come from. The renderer only paints them; whoever mounts it
 // supplies the reader, which asks the daemon and keeps what came back.
 
-import type { HighlightLanguage } from "@ai-sidekicks/contracts/highlight";
+import {
+  HIGHLIGHT_SOURCE_MAX_BYTES,
+  type HighlightLanguage,
+} from "@ai-sidekicks/contracts/highlight";
+import { jsonUtf8ByteLength } from "@ai-sidekicks/contracts/jsonrpc/byte-length";
 
 /** One code block a reader is asked about. */
 export interface CodeSpanRequest {
@@ -27,4 +31,19 @@ export interface CodeSpanReader {
     blockId: string,
     signal: AbortSignal,
   ): Promise<Uint32Array | undefined>;
+}
+
+/** The language and exact text identify both a mounted block's read and its cached answer. */
+export function codeSpanKey({ language, source }: CodeSpanRequest): string {
+  return `${language}\u0000${source}`;
+}
+
+/** Empty, binary and over-budget sources have no color read on any surface. */
+export function canHighlight(source: string): boolean {
+  return (
+    source.length <= HIGHLIGHT_SOURCE_MAX_BYTES &&
+    source.trim() !== "" &&
+    !source.includes("\0") &&
+    jsonUtf8ByteLength(source) <= HIGHLIGHT_SOURCE_MAX_BYTES
+  );
 }

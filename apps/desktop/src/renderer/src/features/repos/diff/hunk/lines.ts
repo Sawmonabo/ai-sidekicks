@@ -40,7 +40,7 @@ export function hunkLines(
   const lines: DiffLine[] = [];
   let baseLineNumber = oldStart;
   let headLineNumber = newStart;
-  for (const prefixedLine of prefixedLines) {
+  for (const [index, prefixedLine] of prefixedLines.entries()) {
     if (prefixedLine.startsWith(NO_NEWLINE_MARKER_PREFIX)) {
       // Onto the line above; a marker that opens a hunk annotates nothing.
       const annotated = lines.at(-1);
@@ -53,7 +53,12 @@ export function hunkLines(
     // `parsePatch` pushes blank context lines raw (`""`). Dropping it would hide the blank
     // and stop both counters, leaving every later gutter number in the hunk one too low.
     const kind = prefixedLine === "" ? "context" : lineKindOf(prefixedLine);
-    const text = prefixedLine.slice(1);
+    // A line without a terminator can end in a literal carriage return. Every other
+    // line keeps the file reader's CRLF handling. Copy patch still uses the original text.
+    const unterminated = prefixedLines[index + 1]?.startsWith(NO_NEWLINE_MARKER_PREFIX);
+    const text = (unterminated ? prefixedLine : withoutTrailingCarriageReturn(prefixedLine)).slice(
+      1,
+    );
     // Spread rather than `: undefined`: under `exactOptionalPropertyTypes` an optional member
     // set to `undefined` is a different type from an absent one.
     lines.push({
@@ -70,6 +75,11 @@ export function hunkLines(
     }
   }
   return lines;
+}
+
+/** The patch parser splits only at LF, leaving the CR of CRLF on headers and body lines. */
+export function withoutTrailingCarriageReturn(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
 /**

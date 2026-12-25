@@ -17,7 +17,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { LineComparison, VersionPair } from "./comparison.js";
-import { FileLines } from "./FileLines.js";
+import { FileLines, type FileComparison } from "./FileLines.js";
 import { FileActions } from "../FileActions.js";
 import ComparisonScript from "./comparison.js?worker";
 
@@ -165,10 +165,6 @@ async function readVersion(
   };
 }
 
-interface Comparison extends LineComparison {
-  readonly previous: string;
-}
-
 function CompareVersions({
   bridge,
   artifactId,
@@ -182,10 +178,11 @@ function CompareVersions({
 }): React.JSX.Element {
   const clock = useClock();
   const read = useCallback(
-    async (signal: AbortSignal): Promise<DaemonReply<Comparison | undefined>> => {
+    async (signal: AbortSignal): Promise<DaemonReply<FileComparison | undefined>> => {
       const result = await readVersion({ bridge, artifactId }, previousNumber, signal);
       if (result.status === "refused") return result;
       const previous = result.value.text;
+      const previousName = result.value.path ?? result.value.name;
       if (previous === undefined || signal.aborted) return { status: "served", value: undefined };
       return new Promise((resolve) => {
         const worker: WorkerPort<VersionPair, LineComparison> = new ComparisonScript();
@@ -196,7 +193,7 @@ function CompareVersions({
         signal.addEventListener("abort", stop, { once: true });
         worker.onmessage = ({ data }) => {
           stop();
-          resolve({ status: "served", value: { previous, ...data } });
+          resolve({ status: "served", value: { previous, previousName, ...data } });
         };
         const failed = (): void => {
           stop();

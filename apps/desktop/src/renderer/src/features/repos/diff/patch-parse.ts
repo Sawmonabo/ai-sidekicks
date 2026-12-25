@@ -9,7 +9,7 @@
 import { parsePatch } from "diff/lib/patch/parse.js";
 import type { StructuredPatch } from "diff/lib/types.js";
 
-import { hunkLines } from "./hunk/lines.js";
+import { hunkLines, withoutTrailingCarriageReturn } from "./hunk/lines.js";
 import type { DiffModel, DiffFile, DiffFileChange } from "./model.js";
 
 /** The compared states the caller names, carried onto the parsed model verbatim. */
@@ -82,14 +82,6 @@ const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
  * lone `\r` inside a body line must not become a line break here that the parser lacks.
  */
 const PATCH_LINE_BREAK_PATTERN = /\n/;
-
-/**
- * One line's text without the carriage return a CRLF patch leaves on it, since the parser's
- * split leaves `\r` on every line and a header carrying one is not the declared header.
- */
-function withoutTrailingCarriageReturn(line: string): string {
-  return line.endsWith("\r") ? line.slice(0, -1) : line;
-}
 
 /**
  * Every `@@` header the patch text declares, in order, verbatim including the section

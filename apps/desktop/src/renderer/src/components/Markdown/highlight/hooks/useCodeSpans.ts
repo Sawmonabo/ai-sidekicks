@@ -6,56 +6,46 @@ import { useEffect, useState } from "react";
 
 import type { HighlightLanguage } from "@ai-sidekicks/contracts/highlight";
 
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
-import type { CodeSpanReader } from "../code-span-reader.js";
+import { codeSpanKey, type CodeSpanReader } from "../code-span-reader.js";
 
 /**
  * The packed spans for this block — `[offset, length, class]` triples over the source,
  * in UTF-16 code units — or `undefined` while it has none to paint.
  */
 export function useCodeSpans(
-  source: string,
-  language: HighlightLanguage,
+  source: string | undefined,
+  language: HighlightLanguage | undefined,
   reader: CodeSpanReader,
+  whenUnselected?: (paint: () => void) => (() => void) | undefined,
 ): Uint32Array | undefined {
-  const blockKey = `${language}\u0000${source}`;
+  const blockKey =
+    source === undefined || language === undefined ? undefined : codeSpanKey({ language, source });
   const readScope = useReadScope(reader, blockKey);
   const [blockId] = useState(() => crypto.randomUUID());
-  // Seeded from what the reader holds at mount so a redrawn block paints on its first frame;
-  // held in state so a block the reader later lets go of keeps the colors it is showing.
-  const [painted, setPainted] = useState<PaintedSpans | undefined>(() => {
-    const held = reader.heldSpans({ language, source });
-    return held === undefined ? undefined : { blockKey, spans: held };
-  });
+  // A remount paints from the reader at once. Keep a visible block's paint across cache
+  // eviction and drop it in the same render that loses its source or language.
+  const { value: painted, publish } = useSubjectScopedState(readScope, undefined, () =>
+    source === undefined || language === undefined
+      ? undefined
+      : reader.heldSpans({ language, source }),
+  );
 
   useEffect(() => {
-    const held = reader.heldSpans({ language, source });
-    if (held !== undefined) {
-      setPainted((current) =>
-        current?.blockKey === blockKey ? current : { blockKey, spans: held },
-      );
-      return;
-    }
+    if (painted !== undefined || language === undefined || source === undefined) return;
     const round = readScope.openRound();
+    let cancel: (() => void) | undefined;
     void reader.readSpans({ language, source }, blockId, round.signal).then((spans) => {
-      if (spans === undefined) {
-        return;
-      }
-      round.settle(() => {
-        setPainted({ blockKey, spans });
-      });
+      if (spans === undefined || !round.isCurrent) return;
+      const paint = (): void => {
+        round.settle(() => publish(spans));
+      };
+      if (whenUnselected) cancel = whenUnselected(paint);
+      else paint();
     });
-  }, [reader, readScope, blockKey, blockId, language, source]);
+    return () => cancel?.();
+  }, [reader, readScope, painted, publish, blockId, language, source, whenUnselected]);
 
-  return painted?.blockKey === blockKey ? painted.spans : undefined;
-}
-
-/**
- * The spans this block paints, and the block they were read for. Kept in the block's own state
- * as well as the reader's: a block larger than the reader's whole budget is never held there,
- * and one the reader lets go of is still on screen.
- */
-interface PaintedSpans {
-  readonly blockKey: string;
-  readonly spans: Uint32Array;
+  return painted;
 }

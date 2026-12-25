@@ -11,6 +11,7 @@ import {
 import type { DiffRow } from "../rows/model.js";
 import type { DiffRowIndex } from "../rows/flat-index.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
+import type { DiffSyntax } from "../syntax.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
 import { LineNotes } from "./LineNotes.js";
@@ -20,7 +21,11 @@ import { DiffGutter } from "./DiffGutter.js";
 import { DiffLineText } from "./DiffLineText.js";
 import { DiffStepMark } from "./DiffStepMark.js";
 import { diffFlowLineNumber } from "../rows/flow.js";
-import { DIFF_SKIPPED_LINES_LABEL, DIFF_SKIPPED_LINES_MARK } from "../rows/row-text.js";
+import {
+  DIFF_NO_NEWLINE_AT_END_LABEL,
+  DIFF_SKIPPED_LINES_LABEL,
+  DIFF_SKIPPED_LINES_MARK,
+} from "../rows/row-text.js";
 
 /**
  * How a row is drawn, and what that look needs. Review's rows carry both sides' numbers and a gap
@@ -55,6 +60,7 @@ export interface DiffRowFacts {
    * gap expansion keeps everything already computed.
    */
   readonly intraline: IntralineSegmentCache;
+  readonly syntax: DiffSyntax | undefined;
   readonly viewMode: DiffViewMode;
   /**
    * The virtualizer's measurement callback, where a window draws the row: each row reports its
@@ -169,6 +175,22 @@ export const DiffRowView: React.MemoExoticComponent<
 
   const line = index.lineFor(row);
   const reading = props.intraline.readingFor(row, row.lineIndex);
+  const split = props.viewMode === "split";
+  const ending = (split ? row.missingNewline : line.noNewlineAtEnd) && (
+    <span
+      className="meridian-diff__no-newline"
+      role="cell"
+      aria-colspan={split ? 2 : undefined}
+      data-side={row.missingNewline}
+    >
+      {row.missingNewline === "base" || row.missingNewline === "head" ? (
+        <span className="meridian-visually-hidden">
+          {row.missingNewline === "base" ? "Removed line. " : "Added line. "}
+        </span>
+      ) : null}
+      {DIFF_NO_NEWLINE_AT_END_LABEL}
+    </span>
+  );
   if (props.look === "flow") {
     const lineNumber = diffFlowLineNumber(line);
     return (
@@ -180,8 +202,9 @@ export const DiffRowView: React.MemoExoticComponent<
           <span className="meridian-diff__flow-gutter">
             {lineNumber === undefined ? "" : String(lineNumber)}
           </span>
-          <DiffLineText line={line} reading={reading} look="flow" />
+          <DiffLineText line={line} reading={reading} row={row} syntax={props.syntax} />
         </span>
+        {ending}
       </div>
     );
   }
@@ -199,7 +222,7 @@ export const DiffRowView: React.MemoExoticComponent<
       paired={index.pairedLineFor(row)}
     />
   );
-  if (props.viewMode === "split") {
+  if (split) {
     // The flattening paired the row: a deletion fills the base side and carries its paired
     // insertion, if any, on the head side; an unpaired insertion fills the head alone; context
     // fills both. So the two cells can carry different text, which split view exists to show.
@@ -220,13 +243,18 @@ export const DiffRowView: React.MemoExoticComponent<
         <DiffSplitCell
           line={line.kind === "insert" ? undefined : line}
           reading={reading}
+          row={row}
+          syntax={props.syntax}
           side="base"
         />
         <DiffSplitCell
           line={line.kind === "delete" ? pairedLine : line}
           reading={line.kind === "delete" ? pairedReading : reading}
+          row={row}
+          syntax={props.syntax}
           side="head"
         />
+        {ending}
         {annotations}
       </div>
     );
@@ -251,8 +279,9 @@ export const DiffRowView: React.MemoExoticComponent<
       >
         <DiffGutter line={line} side="base" />
         <DiffGutter line={line} side="head" />
-        <DiffLineText line={line} reading={reading} look="review" />
+        <DiffLineText line={line} reading={reading} row={row} syntax={props.syntax} />
       </span>
+      {ending}
       {annotations}
     </div>
   );

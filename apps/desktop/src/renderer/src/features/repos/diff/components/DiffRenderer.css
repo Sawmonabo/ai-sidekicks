@@ -1,20 +1,11 @@
 /* A diff's rows: gutter, line text, split cells and step marks, in both looks. The flow's own
  * look is in `InlineDiffBlock.css`. Colors come from the custom properties set on the root here. */
 
-/*
- * Two-hue rule: amber means "a person is needed", red "something failed", and a deleted line is
- * neither. In Review, insert versus delete is carried by three non-hue signals: the sign in the
- * marker column, the weight of the cell's ground, and the style of the marker column's rule. The
- * grounds are mixed from `--meridian-text` so the pair tracks the scheme.
- *
- * Declared on `:root` because `color-mix()` resolves against the element it is declared on and
- * the assets tier reads defined names out of stylesheets; a component-scoped property could
- * resolve differently wherever a theme override lands.
- */
+/* Both looks use the terminal's pair for code changes. The sign carries the change without hue. */
 :root {
-  --meridian-diff-insert-ground: color-mix(in oklch, var(--meridian-text) 5%, transparent);
-  --meridian-diff-delete-ground: color-mix(in oklch, var(--meridian-text) 11%, transparent);
-  --meridian-diff-changed-ground: color-mix(in oklch, var(--meridian-text) 16%, transparent);
+  --meridian-diff-code-ink-share: 30%;
+  --meridian-diff-insert-ground: color-mix(in oklch, var(--meridian-ansi-green) 14%, transparent);
+  --meridian-diff-delete-ground: color-mix(in oklch, var(--meridian-ansi-red) 12%, transparent);
 }
 
 /*
@@ -59,6 +50,10 @@
   align-items: stretch;
   min-block-size: var(--meridian-diff-row-height);
   white-space: pre-wrap;
+}
+
+.meridian-diff__row--line {
+  flex-wrap: wrap;
 }
 
 .meridian-diff__row--file {
@@ -130,6 +125,11 @@
 
 /* The kind modifier rides the cell, not the row: a split row pairs a deletion with an
    insertion. A unified row has one cell that fills it. */
+.meridian-diff__side--insert,
+.meridian-diff__side--delete {
+  --meridian-code-ink-share: var(--meridian-diff-code-ink-share);
+}
+
 .meridian-diff__side--insert {
   background: var(--meridian-diff-insert-ground);
 }
@@ -139,6 +139,7 @@
 }
 
 .meridian-diff__side {
+  box-sizing: border-box;
   display: flex;
   flex: 1 1 50%;
   min-inline-size: 0;
@@ -176,67 +177,65 @@
   font-variant-numeric: tabular-nums;
 }
 
-.meridian-diff__text {
-  display: inline-flex;
-  flex: 1 1 auto;
-  min-inline-size: 0;
+.meridian-diff__sign {
+  flex: none;
+  inline-size: 1ch;
+  margin-inline-end: var(--meridian-space-1);
 }
 
-/*
- * The marker column and its rule. The rule's style is the grayscale-safe half of the
- * insert/delete signal: solid for an insertion, dashed for a deletion, absent on context.
- */
-.meridian-diff__marker {
-  display: inline-block;
-  flex: 0 0 auto;
-  inline-size: var(--meridian-space-4);
-  border-inline-start: 2px solid transparent;
-  padding-inline-start: var(--meridian-space-1);
-  color: var(--meridian-text);
-  font-weight: 600;
+.meridian-diff__side--insert .meridian-diff__sign {
+  color: var(--meridian-diff-insert-sign);
 }
 
-.meridian-diff__side--insert .meridian-diff__marker {
-  border-inline-start-style: solid;
-  border-inline-start-color: var(--meridian-edge-strong);
-}
-
-.meridian-diff__side--delete .meridian-diff__marker {
-  border-inline-start-style: dashed;
-  border-inline-start-color: var(--meridian-edge-strong);
+.meridian-diff__side--delete .meridian-diff__sign {
+  color: var(--meridian-diff-delete-sign);
 }
 
 /* A long line wraps at word boundaries, and inside a token too long for the row. */
 .meridian-diff__code {
+  flex: 1 1 auto;
   min-inline-size: 0;
+  color: var(--meridian-code-plain);
   font-family: var(--meridian-font-mono);
   overflow-wrap: anywhere;
-}
-
-/* In Review, a wrapped line's continuations hang two characters past its first row, so the
-   wrapped line still reads as one line. */
-.meridian-diff .meridian-diff__code {
   padding-inline-start: 2ch;
   text-indent: -2ch;
 }
 
 /*
- * The patch's terminator annotation, after the code like the badge above. Sans and faint so it
- * reads as the console speaking about the line, not characters the file contains; on a
- * newline-only change that distinction is the row's whole point.
+ * Keep the patch's terminator annotation separate from the code and legible on either wash.
+ * On a newline-only change that distinction is the row's whole point.
  */
 .meridian-diff__no-newline {
-  flex: 0 0 auto;
-  margin-inline-start: var(--meridian-space-2);
-  color: var(--meridian-text-faint);
+  box-sizing: border-box;
+  flex: 0 0 100%;
+  min-inline-size: 0;
+  padding-inline: var(--meridian-space-3);
+  color: var(--meridian-text-muted);
   font-family: var(--meridian-font-sans);
   font-size: var(--meridian-text-xs);
   font-style: italic;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
-/* Intraline: a heavier ground on the run that changed, never a hue. */
+.meridian-diff__no-newline[data-side="head"] {
+  padding-inline-start: calc(50% + var(--meridian-space-3));
+}
+
+.meridian-diff__no-newline[data-side="both"] {
+  text-align: center;
+}
+
+/* Only changed runs of a paired line receive a second wash under the syntax colors. */
 .meridian-diff__segment--changed {
+  --meridian-code-ink-share: 56%;
   border-radius: var(--meridian-radius-sm);
-  background: var(--meridian-diff-changed-ground);
+}
+
+.meridian-diff__side--insert .meridian-diff__segment--changed {
+  background: color-mix(in oklch, var(--meridian-ansi-green) 22%, transparent);
+}
+
+.meridian-diff__side--delete .meridian-diff__segment--changed {
+  background: color-mix(in oklch, var(--meridian-ansi-red) 20%, transparent);
 }

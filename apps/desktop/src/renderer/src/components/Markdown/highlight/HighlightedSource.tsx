@@ -1,14 +1,16 @@
-// A code block's source with the daemon's color spans painted over it. Spans paint as classes that
+// Source text with the daemon's color spans painted over it. Spans paint as classes that
 // read theme tokens, so a scheme switch repaints in place; text between spans stays text, so
 // nothing moves when the colors arrive.
 
+import "./HighlightedSource.css";
+import { useMemo } from "react";
 import {
   HIGHLIGHT_SPAN_CLASSES,
   HIGHLIGHT_SPAN_WIDTH,
   type HighlightLanguage,
 } from "@ai-sidekicks/contracts/highlight";
 
-import type { CodeSpanReader } from "./code-span-reader.js";
+import { canHighlight, type CodeSpanReader } from "./code-span-reader.js";
 import { useCodeSpans } from "./hooks/useCodeSpans.js";
 
 /** What one colored source is drawn from. */
@@ -20,7 +22,11 @@ export interface HighlightedSourceProps {
 
 /** The source with its color spans painted, or plain until the spans arrive. */
 export function HighlightedSource(props: HighlightedSourceProps): React.JSX.Element {
-  const spans = useCodeSpans(props.source, props.language, props.codeSpanReader);
+  const source = useMemo(
+    () => (canHighlight(props.source) ? props.source : undefined),
+    [props.source],
+  );
+  const spans = useCodeSpans(source, props.language, props.codeSpanReader);
   return <HighlightedRange text={props.source} spans={spans} start={0} />;
 }
 
@@ -59,7 +65,8 @@ export function HighlightedRange({
     const offset = (spans[index] ?? 0) - start;
     if (offset >= text.length) break;
     const end = offset + (spans[index + 1] ?? 0);
-    const spanClass = HIGHLIGHT_SPAN_CLASSES[spans[index + 2] ?? 0];
+    const token = HIGHLIGHT_SPAN_CLASSES[spans[index + 2] ?? 0];
+    const spanClass = token === "inlineCode" ? "inline-code" : token;
     if (offset > cursor) painted.push(text.slice(cursor, offset));
     painted.push(
       <span key={index} className={`meridian-code__${String(spanClass)}`}>

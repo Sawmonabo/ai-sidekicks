@@ -25,6 +25,9 @@ export const DIFF_VIEW_MODES = ["unified", "split"] as const;
 /** One view mode. Derived from the enumeration. */
 export type DiffViewMode = (typeof DIFF_VIEW_MODES)[number];
 
+/** Which version of a file owns a line number or a span of code. */
+export type DiffSide = "base" | "head";
+
 /**
  * One run of characters within a line, and whether it is part of what changed. A sequence
  * cannot describe an overlap or out-of-order span, which a string plus range list can.
@@ -98,8 +101,9 @@ export interface DiffFile {
   readonly change: DiffFileChange;
   /** Main's editor grant for a current file in this checkout. */
   readonly fileRef?: FilePathRef | undefined;
-  /** The working file's content identity for held notes, including the old side of deletions. */
-  readonly workingBlobId?: WireDiffFile["newBlobId"];
+  /** Each side's own content identity, absent on sides the source did not pin. */
+  readonly oldBlobId?: WireDiffFile["oldBlobId"];
+  readonly newBlobId?: WireDiffFile["newBlobId"];
   readonly newestTurn?: number | undefined;
   readonly counts?: DiffFileChangeCounts;
   /** True where the file's mode changed, whether or not it has lines to draw. */
@@ -140,6 +144,11 @@ export type DiffFileNotePlace = "header" | "row";
 export interface DiffFileChangeCounts {
   readonly insertions: number;
   readonly deletions: number;
+}
+
+/** A Changes note pins the working file, or the removed version when the file was deleted. */
+export function workingBlobId(file: DiffFile): DiffFile["newBlobId"] {
+  return file.change.kind === "deleted" ? file.oldBlobId : file.newBlobId;
 }
 
 /**

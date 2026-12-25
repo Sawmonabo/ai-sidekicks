@@ -1,0 +1,51 @@
+/*
+ * The same token classes paint every surface. A tinted ground needs more contrast, especially
+ * for comments and green strings over insertion washes. Mix toward the theme's plain code
+ * ink in either scheme, leaving a neutral ground's colors unchanged.
+ */
+.meridian-code__keyword,
+.meridian-code__emphasis {
+  --meridian-code-token: var(--meridian-code-keyword);
+}
+
+.meridian-code__name,
+.meridian-code__heading,
+.meridian-code__inline-code {
+  --meridian-code-token: var(--meridian-code-name);
+}
+
+.meridian-code__string {
+  --meridian-code-token: var(--meridian-code-string);
+}
+
+.meridian-code__number {
+  --meridian-code-token: var(--meridian-code-number);
+}
+
+.meridian-code__comment {
+  --meridian-code-token: var(--meridian-code-comment);
+}
+
+/*
+ * A diff's added and removed lines take the theme's own green and red, the terminal's pair, since
+ * the red role is kept for a failure; its hunk ranges are dimmed.
+ */
+.meridian-code__inserted {
+  --meridian-code-token: var(--meridian-ansi-green);
+}
+
+.meridian-code__deleted {
+  --meridian-code-token: var(--meridian-ansi-red);
+}
+
+.meridian-code__hunk {
+  --meridian-code-token: var(--meridian-text-faint);
+}
+
+span[class^="meridian-code__"] {
+  color: color-mix(
+    in oklab,
+    var(--meridian-code-token),
+    var(--meridian-code-plain) var(--meridian-code-ink-share, 0%)
+  );
+}

@@ -28,6 +28,7 @@ import { DiffRowView } from "./DiffRowView.js";
 import type { DiffGapExpansion } from "../rows/model.js";
 import { DiffRowIndex } from "../rows/flat-index.js";
 import { useIntralineSegmentCache } from "../hooks/useIntralineSegmentCache.js";
+import { useDiffSyntax } from "../hooks/useDiffSyntax.js";
 import { useDiffRowHeightPx } from "../hooks/useDiffRowHeightPx.js";
 import { diffFileGutterDigitCount } from "../rows/gutter.js";
 
@@ -75,6 +76,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   );
 
   const intraline = useIntralineSegmentCache(props.model);
+  const syntax = useDiffSyntax(props.model);
   // Each file's line-number columns, read once per model.
   const gutterDigitCounts = useMemo(
     () => props.model.files.map(diffFileGutterDigitCount),
@@ -177,6 +179,7 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
         row={row}
         index={index}
         intraline={intraline}
+        syntax={syntax}
         viewMode={props.viewMode}
         look="review"
         review={props.review}

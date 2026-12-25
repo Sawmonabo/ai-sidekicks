@@ -1,4 +1,11 @@
 .meridian-stored-file__line[aria-current="true"] {
-  background: var(--meridian-surface-raised);
   box-shadow: inset var(--meridian-space-1) 0 var(--meridian-accent);
+}
+
+.meridian-stored-file__line[aria-current="true"][data-change="0"] {
+  background: var(--meridian-surface-raised);
+}
+
+.meridian-stored-file__line:not([data-change="0"]) {
+  --meridian-code-ink-share: var(--meridian-diff-code-ink-share);
 }

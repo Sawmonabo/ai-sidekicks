@@ -43,6 +43,8 @@ import { isHighSurrogate } from "#renderer/lib/text/pieces.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { useIntralineSegmentCache } from "../hooks/useIntralineSegmentCache.js";
+import { useDiffSyntax } from "../hooks/useDiffSyntax.js";
+import type { DiffSyntax } from "../syntax.js";
 import { useDiffStepWindow } from "../hooks/useDiffStepWindow.js";
 import { useRowsCut } from "../hooks/useRowsCut.js";
 import { useRowsMountedInSteps } from "../hooks/useRowsMountedInSteps.js";
@@ -75,6 +77,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
   const { flowRows, flowHeightPx, rowHeightPx, isOpen } = props;
   const rowCount = flowRows.rows.length;
   const intraline = useIntralineSegmentCache(flowRows.index.model);
+  const syntax = useDiffSyntax(flowRows.index.model);
   const [rowsElement, setRowsElement] = useState<HTMLDivElement | null>(null);
   const [rawElement, setRawElement] = useState<HTMLPreElement | null>(null);
   const { patchUnavailable } = props.file;
@@ -121,6 +124,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
         key={step}
         flowRows={flowRows}
         intraline={intraline}
+        syntax={syntax}
         step={step}
         end={stepEndOf(step, drawnRowCount)}
         attach={undefined}
@@ -165,6 +169,7 @@ export function InlineDiffBlock(props: InlineDiffBlockProps): React.JSX.Element 
           <WindowedFlowRows
             flowRows={flowRows}
             intraline={intraline}
+            syntax={syntax}
             viewport={viewport}
             rowKey={props.rowKey}
             rowsElement={rowsElement}
@@ -287,6 +292,7 @@ function stepEndOf(step: number, rowCount: number): number {
 function WindowedFlowRows(props: {
   readonly flowRows: DiffFlowRows;
   readonly intraline: IntralineSegmentCache;
+  readonly syntax: DiffSyntax;
   /** Held for the window's life. */
   readonly viewport: TranscriptBodyViewport;
   /** Held for the window's life. */
@@ -322,6 +328,7 @@ function WindowedFlowRows(props: {
             key={row.key}
             flowRows={flowRows}
             intraline={intraline}
+            syntax={props.syntax}
             step={row.index}
             end={stepEndOf(row.index, rowCount)}
             attach={stepWindow.attachItem}
@@ -373,6 +380,7 @@ function FlowStepMeasuringFrame(props: {
                 key={`${String(frame.slice)}:${String(index)}`}
                 flowRows={flowRows}
                 intraline={props.intraline}
+                syntax={undefined}
                 step={index}
                 end={stepEndOf(index, flowRows.rows.length)}
                 attach={measurement.attachItem}
@@ -392,6 +400,8 @@ function FlowStepMeasuringFrame(props: {
 const FlowRowStep = memo(function FlowRowStep(props: {
   readonly flowRows: DiffFlowRows;
   readonly intraline: IntralineSegmentCache;
+  /** Color cannot change a measurement, so only visible steps ask for it. */
+  readonly syntax: DiffSyntax | undefined;
   readonly step: number;
   readonly end: number;
   /** What measures the step in a window, as it mounts and each time it resizes. */
@@ -409,6 +419,7 @@ const FlowRowStep = memo(function FlowRowStep(props: {
           row={row}
           index={props.flowRows.index}
           intraline={props.intraline}
+          syntax={props.syntax}
           viewMode="unified"
           look="flow"
         />,

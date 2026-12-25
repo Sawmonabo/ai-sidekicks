@@ -1,6 +1,6 @@
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
-import type { DiffFile, DiffLine } from "../model.js";
+import { workingBlobId, type DiffFile, type DiffLine } from "../model.js";
 import { threadLine, type ReviewAnnotations, type ReviewLine } from "../review.js";
 import { HeldNote } from "./HeldNote.js";
 import { ReviewThreadCard } from "./ReviewThreadCard.js";
@@ -34,7 +34,7 @@ export function LineNotes({
   const notes = review.notes.filter((note) => !note.stranded && matches(note));
   const threads = hosted?.request.threads.filter((thread) => matches(threadLine(thread)));
   const canAdd =
-    (review.comparison.scope !== "changes" || file.workingBlobId !== undefined) &&
+    (review.comparison.scope !== "changes" || workingBlobId(file) !== undefined) &&
     number !== undefined;
   return (
     <>

@@ -5,12 +5,14 @@
 // here (`walkHunkRuns`) for both the row flattening and each line's partner, so the two cannot
 // disagree.
 
-import type { DiffLine, DiffLineKind, DiffViewMode } from "../model.js";
+import type { DiffLine, DiffLineKind, DiffSide, DiffViewMode } from "../model.js";
 
 /** Which of a hunk body's lines one row addresses. The pairing, without the row. */
 export interface HunkBodyRow {
   readonly lineIndex: number;
   readonly pairedLineIndex?: number;
+  /** In split view the two file endings share one note beneath the final affected row. */
+  readonly missingNewline?: DiffSide | "both";
 }
 
 /**
@@ -41,10 +43,17 @@ export function buildHunkBodyLayout(
   const rows: HunkBodyRow[] = [];
   walkHunkRuns(lines, {
     onLoneLine: (lineIndex) => {
-      rows.push({ lineIndex });
+      const line = lines[lineIndex];
+      rows.push(
+        line?.noNewlineAtEnd
+          ? { lineIndex, missingNewline: line.kind === "context" ? "both" : "head" }
+          : { lineIndex },
+      );
     },
     onReplacedRun: (run) => {
-      for (let offset = 0; offset < Math.max(run.deleteCount, run.insertCount); offset += 1) {
+      const count = Math.max(run.deleteCount, run.insertCount);
+      const first = rows.length;
+      for (let offset = 0; offset < count; offset += 1) {
         if (offset >= run.deleteCount) {
           rows.push({ lineIndex: run.firstInsertIndex + offset });
         } else if (offset >= run.insertCount) {
@@ -56,6 +65,16 @@ export function buildHunkBodyLayout(
           });
         }
       }
+      // An uneven replacement can leave the last line of one side several rows above
+      // the other. Keep a one-sided notice with its line, and a shared one below both.
+      const base = lines[run.firstDeleteIndex + run.deleteCount - 1]?.noNewlineAtEnd;
+      const head =
+        run.insertCount > 0 && lines[run.firstInsertIndex + run.insertCount - 1]?.noNewlineAtEnd;
+      if (!base && !head) return;
+      const missingNewline = base && head ? "both" : base ? "base" : "head";
+      const last = first + Math.max(base ? run.deleteCount : 0, head ? run.insertCount : 0) - 1;
+      const end = rows[last];
+      if (end) rows[last] = { ...end, missingNewline };
     },
   });
   return { kind: "paired", rows };

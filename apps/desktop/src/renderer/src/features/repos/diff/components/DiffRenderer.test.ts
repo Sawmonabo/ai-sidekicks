@@ -166,16 +166,12 @@ describe("diff renderer — the line that ends the file without a newline", () =
     expect(annotated[0]?.textContent).toContain(TERMINAL_NEWLINE_FIXTURE_FILE.lastLine);
   });
 
-  it("puts the annotation on the side that carries it in split view", () => {
-    // A paired row holds a deletion and an insertion and only one lacks a terminator, so a
-    // marker on the row rather than the cell would claim it of both.
+  it("attributes a shared annotation only to the side without a terminator in split view", () => {
     const [pairedRow] = terminalNewlineRows("split").filter(
       (row) => row.querySelector(".meridian-diff__no-newline") !== null,
     );
-    const headCell = pairedRow?.querySelector(".meridian-diff__side--head");
-    const baseCell = pairedRow?.querySelector(".meridian-diff__side--base");
-
-    expect(headCell?.querySelector(".meridian-diff__no-newline")).not.toBeNull();
-    expect(baseCell?.querySelector(".meridian-diff__no-newline")).toBeNull();
+    const notices = pairedRow?.querySelectorAll(".meridian-diff__no-newline");
+    expect(notices).toHaveLength(1);
+    expect(notices?.[0]?.textContent).toBe("Added line. No newline at end of file");
   });
 });

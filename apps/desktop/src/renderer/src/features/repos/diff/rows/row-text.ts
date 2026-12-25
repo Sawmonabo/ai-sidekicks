@@ -5,11 +5,11 @@
 
 import { toText } from "hast-util-to-text";
 
-import { type DiffLineKind } from "../model.js";
+import { diffLineText, type DiffLineKind } from "../model.js";
 import { type DiffFlowRows, diffFlowLineNumber } from "./flow.js";
 
-/** The flow's signs: a context line's cell is blank and keeps its width. */
-export const DIFF_FLOW_SIGNS: Readonly<Record<DiffLineKind, string>> = {
+/** The signs shared by both looks. A context line's cell is blank and keeps its width. */
+export const DIFF_LINE_SIGNS: Readonly<Record<DiffLineKind, string>> = {
   context: "",
   insert: "+",
   delete: "−",
@@ -23,9 +23,8 @@ export const DIFF_LINE_KIND_LABELS: Readonly<Record<DiffLineKind, string>> = {
 };
 
 /**
- * The patch's `\ No newline at end of file` without the leading `\`, which the row already
- * conveys by drawing it inside the line. On a newline-only change it is the only thing that
- * tells the two rows apart.
+ * A patch's missing-terminator notice below the line. On a newline-only change this is
+ * the only thing that tells the two lines apart.
  */
 export const DIFF_NO_NEWLINE_AT_END_LABEL = "No newline at end of file";
 
@@ -78,9 +77,9 @@ function rowParts(flowRows: DiffFlowRows, row: DiffFlowRows["rows"][number]): Te
   const lineNumber = diffFlowLineNumber(line);
   return [
     textElementOf("span", lineNumber === undefined ? "" : String(lineNumber)),
-    textElementOf("span", DIFF_FLOW_SIGNS[line.kind]),
+    textElementOf("span", DIFF_LINE_SIGNS[line.kind]),
     textElementOf("span", DIFF_LINE_KIND_LABELS[line.kind]),
-    textElementOf("code", line.segments.map((segment) => segment.text).join("")),
+    textElementOf("code", diffLineText(line)),
     ...(line.noNewlineAtEnd === true ? [textElementOf("span", DIFF_NO_NEWLINE_AT_END_LABEL)] : []),
   ];
 }

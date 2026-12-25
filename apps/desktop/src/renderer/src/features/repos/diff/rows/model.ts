@@ -4,6 +4,7 @@
 // what the first revealed and retention is a property of the type.
 
 import { DIFF_GAP_EXPANSION_LINE_COUNT } from "../measures.js";
+import type { HunkBodyRow } from "../hunk/row-layout.js";
 
 // The row kinds are the `DiffRow` union's discriminant. `gap` is a row, not an affordance
 // drawn between rows: it occupies height and takes focus, so the row count must know it.
@@ -45,17 +46,11 @@ export interface DiffHunkHeaderRow {
  * `pairedLineIndex` the insertion (head side). Every other row names one line, and its side
  * follows from that line's kind: a deletion is base, an insertion head, context both.
  */
-export interface DiffLineRow {
+export interface DiffLineRow extends HunkBodyRow {
   readonly kind: "line";
   readonly fileIndex: number;
   readonly hunkIndex: number;
   readonly source: "preceding-context" | "hunk-body";
-  readonly lineIndex: number;
-  /**
-   * The head line this row pairs with `lineIndex`'s base line, in the sequence `source`
-   * names. Present only on a `split` row that paired a deletion with an insertion.
-   */
-  readonly pairedLineIndex?: number;
 }
 
 /** One addressable row of a rendered diff. Narrow on `kind`. */
