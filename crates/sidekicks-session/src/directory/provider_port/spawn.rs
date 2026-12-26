@@ -50,12 +50,37 @@ impl SessionDirectoryProviderPort {
         workspace: Option<Arc<AgentWorkspace>>,
     ) -> Result<SessionSpawnContext, SessionDirectoryProviderPortError> {
         let account = provider_account_id.clone();
-        let (working_folder, step_bound, advisor_model, auto_memory, provider) = self
+        let selected = workspace.clone();
+        let prepared = agent_folder.as_ref().map(|(folder, _)| folder.clone());
+        let (working_folder, project_id, step_bound, advisor_model, auto_memory, provider) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
+                let folder = read_working_folder(reader, &session_id)?;
+                // A workflow's checkout can be unrelated to its parent chat. Require the
+                // same active mount and prepared root before using its project notes.
+                let project_id = if let Some(workspace) = selected {
+                    match &workspace.project {
+                        Some(root)
+                            if prepared.is_some() && workspace.working_folder == prepared =>
+                        {
+                            sidekicks_workspace::project::records::read_project_root_on(
+                                reader,
+                                &root.project_id,
+                            )?
+                            .filter(|current| current == root)
+                            .map(|current| current.project_id)
+                        }
+                        _ => None,
+                    }
+                } else if prepared.is_none() || prepared == folder.working_folder {
+                    folder.repository.as_ref().and_then(|repo| repo.project_id)
+                } else {
+                    None
+                };
                 Ok::<_, SessionDirectoryProviderPortError>((
-                    read_working_folder(reader, &session_id)?,
+                    folder,
+                    project_id,
                     read_session_max_steps_per_turn(reader, &session_id)?,
                     read_session_advisor_model(reader, &session_id)?,
                     read_session_auto_memory(reader, &session_id)?,
@@ -110,6 +135,7 @@ impl SessionDirectoryProviderPort {
             None
         };
         Ok(SessionSpawnContext {
+            project_id,
             guest,
             working_directory: folder.0,
             git_common_folder: folder.1,

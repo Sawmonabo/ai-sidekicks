@@ -60,6 +60,8 @@ const CLAUDE_IN_PROCESS_ROUTE_UNAVAILABLE_DETAIL: &str = "the daemon's in-proces
 
 /// Where one session's process runs and what it is started with, resolved at every spawn.
 pub(crate) struct ClaudeSpawnContext {
+    /// The attached project of the selected checkout. A detached folder cannot share notes.
+    pub(crate) project_id: Option<sidekicks_contracts::project::ProjectId>,
     /// The distribution where this process and its files live.
     pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The session's working folder, its worktree, absolute.
@@ -262,6 +264,8 @@ pub(crate) async fn build_claude_spawn_bound_legs(
     };
     let pack = crate::session_pack::load_pack(services.session_packs, request.session_id).await?;
     let legs = ClaudeSpawnBoundLegs {
+        project_id: context.project_id,
+        project_notes: None,
         payer: context.payer,
         skill_pack: Arc::new(std::sync::Mutex::new(pack)),
         agent: None,
@@ -304,6 +308,18 @@ pub(crate) async fn build_claude_spawn_bound_legs(
 }
 
 impl ClaudeSpawnBoundLegs {
+    /// An attached checkout cannot silently move between installations.
+    pub(crate) fn owns_project(
+        &self,
+        context: &sidekicks_provider::driver::SessionSpawnContext,
+    ) -> bool {
+        self.project_id.is_some()
+            && self.project_id == context.project_id
+            && self.working_directory == context.working_directory
+            && self.guest.as_ref().map(|guest| &guest.place)
+                == context.guest.as_ref().map(|guest| &guest.place)
+    }
+
     fn agent_memory(&self) -> impl Iterator<Item = &AgentMemory> {
         let helpers = self
             .subagent_policy
@@ -334,6 +350,11 @@ impl ClaudeSpawnBoundLegs {
             .map(|home| (&home.place, home.mounted_data.as_path()));
         let mut folders = self.memory_folders.clone();
         folders.extend(
+            self.project_notes
+                .iter()
+                .map(|notes| notes.folder().to_owned()),
+        );
+        folders.extend(
             self.agent_memory()
                 .map(|memory| memory.declared_folder(guest)),
         );
@@ -342,25 +363,68 @@ impl ClaudeSpawnBoundLegs {
 
     /// Whether a positive dialog can authorize file grants on this launch.
     pub(crate) fn can_grant_memory(&self) -> bool {
-        self.auto_memory != Some(false)
-            && if self.uses_agent_memory() {
-                self.has_active_agent_memory()
-            } else {
-                !self.memory_folders.is_empty()
-            }
+        self.auto_memory != Some(false) && self.has_active_agent_memory()
     }
 
-    /// File tools receive only active folders, after the process confirms memory.
+    /// The named helper's own All projects folder, or the lead's for a lead request.
+    /// A helper using native memory can also address it through the verified home link.
+    pub(crate) fn user_memory_folders(&self, helper: Option<&str>) -> Vec<PathBuf> {
+        let memory = match helper {
+            None => self
+                .agent_settings
+                .as_ref()
+                .and_then(|agent| agent.memory.as_ref()),
+            Some(name) => self.subagent_policy.as_ref().and_then(|policy| {
+                policy
+                    .definitions()
+                    .iter()
+                    .find(|helper| helper.name == name)?
+                    .memory
+                    .as_ref()
+            }),
+        };
+        memory.map_or_default(|memory| self.user_folders(memory))
+    }
+
+    fn user_folders(&self, memory: &AgentMemory) -> Vec<PathBuf> {
+        let Some(folder) = memory.active_user_folder() else {
+            return Vec::new();
+        };
+        let mut folders = vec![folder.to_owned()];
+        if memory.native_scope().is_some()
+            && let [alias, canonical] = self.memory_folders.as_slice()
+            && folder.parent() == Some(canonical.as_path())
+            && let Some(name) = folder.file_name()
+        {
+            let alias = alias.join(name);
+            folders.push(if self.guest.is_some() {
+                PathRules::NATIVE.posix_form(&alias).into()
+            } else {
+                alias
+            });
+        }
+        folders
+    }
+
+    /// Only active declarations receive a file grant. Roots covering other agents
+    /// stay on the command sandbox's deny list.
     pub(crate) fn file_memory_folders(&self, authorized: bool) -> Vec<PathBuf> {
         if !authorized || !self.can_grant_memory() {
             return Vec::new();
         }
-        let mut folders = self.memory_folders.clone();
-        folders.extend(
-            self.agent_memory()
-                .filter_map(|memory| memory.active_folder().map(Path::to_path_buf)),
-        );
-        folders
+        self.agent_memory()
+            .flat_map(|memory| {
+                if memory.active_user_folder().is_some() {
+                    self.user_folders(memory)
+                } else {
+                    memory
+                        .active_folder()
+                        .map(Path::to_owned)
+                        .into_iter()
+                        .collect()
+                }
+            })
+            .collect()
     }
 
     /// Remove the grants and loaded indexes while retaining the folders protected from commands.
@@ -382,6 +446,7 @@ impl ClaudeSpawnBoundLegs {
     /// its environment, names compared under `rules`. Every start sets the switch through it.
     pub(crate) fn at_auto_memory(mut self, auto_memory: Option<bool>, rules: PathRules) -> Self {
         if auto_memory == Some(false) {
+            self.project_notes = None;
             self.disable_agent_memory();
         }
         let mut spawn_environment = self.spawn_environment;

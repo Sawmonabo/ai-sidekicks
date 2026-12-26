@@ -6,9 +6,10 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+use sidekicks_contracts::place::Place;
 use sidekicks_policy::ask_rule::CommandPattern;
 use sidekicks_provider::port::permission_ask::{
-    CommandRuleOffer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+    AgentNoteGrant, CommandRuleOffer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
 
 use super::answers::{
@@ -20,7 +21,10 @@ use super::{
     attribute_claude_request, read_input, record_hand_off_failure, record_unattributed,
 };
 use crate::delivery::ask_action::read_claude_ask_action;
+use crate::delivery::file_tool_writes::ClaudeFileTool;
 use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
+use crate::run::routes::ClaudeBoundRun;
+use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::inbound::{ClaudeInboundRequestId, ClaudeToolUseAsk};
 use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 
@@ -78,6 +82,15 @@ impl ClaudeInboundRequests {
         } else {
             (None, Vec::new())
         };
+        let agent_notes = if tool_name == "Read"
+            || matches!(
+                ClaudeFileTool::of(&tool_name),
+                Some(ClaudeFileTool::Edit | ClaudeFileTool::Write)
+            ) {
+            self.agent_notes(session, &run, ask.agent_id.as_deref())
+        } else {
+            None
+        };
         let held = HeldRequest::Ask(ClaudeHeldAsk {
             suggestions,
             input: input.clone(),
@@ -132,6 +145,7 @@ impl ClaudeInboundRequests {
         let cannot_remember = mcp_tool.as_ref().is_some_and(|tool| !tool.can_remember())
             || (tool_name == CLAUDE_SHELL_TOOL_NAME && command_rule.is_none());
         let permission_ask = ProviderPermissionAsk {
+            agent_notes,
             session_id,
             run_id: run.run_id,
             request_id: admission.to_string(),
@@ -210,6 +224,56 @@ impl ClaudeInboundRequests {
                 record_hand_off_failure(session_id, admitted, error.as_ref());
             }
         });
+    }
+
+    // Capture the original agent and memory setting before admission can wait.
+    // A helper without its own declaration cannot inherit the lead's notes.
+    fn agent_notes(
+        &self,
+        session: &ClaudeRequestSession<'_>,
+        run: &ClaudeBoundRun,
+        helper: Option<&str>,
+    ) -> Option<Arc<AgentNoteGrant>> {
+        let live = session.live;
+        let session_id = live.session_id;
+        let legs = &live.spawn_bound_legs;
+        let memory = live.inspector_reads.memory_grant(live)?;
+        let routes = Arc::clone(&self.dependencies.routes);
+        let (folders, current): (_, ClaudeControlGuard) = match helper {
+            Some(id) => {
+                let (run_id, route) = routes.child_route_for(session_id, id)?;
+                if run_id != run.run_id || route.binding_id != run.binding_id || route.is_refused {
+                    return None;
+                }
+                let active = routes.watch_helper(run_id, &route);
+                (
+                    legs.user_memory_folders(Some(route.role.as_deref()?)),
+                    Arc::new(move || memory() && active()),
+                )
+            }
+            None => {
+                let turn = routes.watch_lead(session_id);
+                let run = run.clone();
+                (
+                    legs.user_memory_folders(None),
+                    Arc::new(move || {
+                        memory()
+                            && matches!(turn.has_changed(), Ok(false))
+                            && routes.lead_run_on(session_id).as_ref() == Some(&run)
+                    }),
+                )
+            }
+        };
+        let mut folders = folders.into_iter();
+        Some(Arc::new(AgentNoteGrant {
+            folder: folders.next()?,
+            alias: folders.next(),
+            place: legs
+                .guest
+                .as_ref()
+                .map(|guest| Place::Wsl(guest.place.clone())),
+            current,
+        }))
     }
 }
 

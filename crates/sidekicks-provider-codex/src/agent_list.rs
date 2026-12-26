@@ -100,18 +100,33 @@ pub(crate) async fn native_agents_changed(
                 .iter()
                 .any(|helper| helper.memory.is_some())
         });
-    if has_notes && agent_memory_enabled(settings.auto_memory, &settings.command_environment) {
+    let agents =
+        has_notes && agent_memory_enabled(settings.auto_memory, &settings.command_environment);
+    if agents || settings.project.is_some() && settings.auto_memory != Some(false) {
         let connection = record.service.connection()?;
         let call = CodexCall::new(&record.service, &record.provider_account_id, &connection)?;
         let _payer = call.hold()?;
-        let allowed = call
-            .allows_agent_memory(services, &settings.working_directory)
-            .await?;
-        // A changed grant needs a fork even when every helper definition is unchanged.
-        // Let that fork prepare newly admitted notes under its own fresh policy.
-        let granted = !settings.profile_folders.memory_folders.is_empty();
-        let changed = allowed != granted
-            || changed_definitions(record, settings, allowed)
+        if settings.project.is_some()
+            && call.current_memory(settings, record.session_id).await? != settings.auto_memory
+        {
+            return Ok(true);
+        }
+        let (allowed, project) = call.note_access(services, settings).await?;
+        let granted = settings
+            .agent_settings
+            .as_ref()
+            .is_some_and(|agent| agent.memory_folder().is_some())
+            || settings.subagent_policy.as_ref().is_some_and(|policy| {
+                policy.definitions().iter().any(|helper| {
+                    helper
+                        .memory
+                        .as_ref()
+                        .is_some_and(|memory| memory.active_folder().is_some())
+                })
+            });
+        let changed = project != settings.project_notes().is_some()
+            || (agents && allowed != granted)
+            || changed_definitions(record, settings, agents && allowed)
                 .await?
                 .is_some();
         call.check()?;

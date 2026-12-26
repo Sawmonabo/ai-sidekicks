@@ -417,6 +417,8 @@ pub struct HelperModeServices {
 /// stay with its driver.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSpawnContext {
+    /// The attached project owning this checkout, absent for chats or detached mounts.
+    pub project_id: Option<sidekicks_contracts::project::ProjectId>,
     /// The distribution's launch folders and environment when the session runs in WSL.
     pub guest: Option<Arc<crate::wsl::GuestHome>>,
     /// The session's working folder, its worktree, absolute.

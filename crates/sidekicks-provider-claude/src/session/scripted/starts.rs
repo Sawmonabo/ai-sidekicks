@@ -378,18 +378,19 @@ impl ClaudeProcessStarts for ScriptedStarts {
         .boxed()
     }
 
-    fn allows_agent_memory<'a>(
+    fn memory_for_launch<'a>(
         &'a self,
         legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
         _model: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>> {
+    ) -> BoxFuture<'a, Result<crate::session::memory::ClaudeMemoryLaunch, ClaudeLaunchError>> {
         async move {
-            Ok(
-                sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
+            Ok(crate::session::memory::ClaudeMemoryLaunch {
+                agents: sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
                     legs.auto_memory,
                     &legs.spawn_environment,
                 ),
-            )
+                project: false,
+            })
         }
         .boxed()
     }

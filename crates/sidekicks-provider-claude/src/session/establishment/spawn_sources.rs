@@ -291,12 +291,39 @@ impl ClaudeSpawnSources {
         &self,
         live: &LiveClaudeSession,
     ) -> Result<SessionSpawnContext, ClaudeSpawnContextError> {
+        if let Some(agent) = &self.agent {
+            return agent
+                .resolve_context(live.session_id, &live.spawn_bound_legs.payer.id)
+                .await
+                .map_err(ClaudeSpawnContextError::Place);
+        }
         resolve_session_spawn_context(
             &self.ports.spawn_contexts,
             live.session_id,
             live.spawn_bound_legs.payer.id.clone(),
         )
         .await
+    }
+
+    /// A retained conversation can use the attached project's notes only in the
+    /// same checkout and installation that the process was granted.
+    pub(crate) async fn current_project_notes(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> Result<bool, ClaudeSpawnContextError> {
+        let legs = &live.spawn_bound_legs;
+        let Some(notes) = &legs.project_notes else {
+            return Ok(false);
+        };
+        notes
+            .current(
+                &self.pool,
+                live.session_id,
+                &legs.working_directory,
+                legs.guest.as_deref(),
+            )
+            .await
+            .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))
     }
 
     /// The repository of `working_folder` as Claude Code places its project settings; `None`

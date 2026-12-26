@@ -1,17 +1,17 @@
-//! An agent's notes are loaded once per conversation and again only when switched back on.
+//! Load the authorized head for a new launch. Running conversations keep their own snapshot.
 
 use std::borrow::Cow;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::account::memory_import::note_directory;
 use crate::switch_variable::is_switched_on;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::{AgentMemoryScope, ToolName};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::{DistributionPath, PathRules};
 use sidekicks_store::data_folder::agent_memory_folder;
-use tokio::io::AsyncReadExt as _;
 
 /// The environment switch for agent notes shared across providers.
 pub const DISABLE_AGENT_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
@@ -116,13 +116,7 @@ impl AgentMemory {
     /// Reads at most one bounded head when enabled. A missing index starts empty.
     pub async fn enable(&mut self, guest: Option<(&WslPlace, &Path)>) -> io::Result<()> {
         let (folder, source) = self.paths(guest);
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.folder == folder)
-        {
-            return Ok(());
-        }
+        let head = read_index(source, self.scope, self.native).await?;
         if self.native {
             self.active = Some(ActiveNotes {
                 folder,
@@ -132,7 +126,7 @@ impl AgentMemory {
         }
         let scope = self.scope;
         let name = &self.name;
-        let head = read_index(&source).await?;
+
         let scope = match scope {
             AgentMemoryScope::User => {
                 "Since this memory is shared across all your projects, keep what you learn general."
@@ -147,7 +141,7 @@ impl AgentMemory {
         let memory = format!(
             r"# Agent memory
 
-You have a persistent, file-based memory at `{folder}`: your own notes as the {name} agent, kept across conversations. Read and write it with your file tools; doing so never asks the person, at any permission level.
+You have a persistent, file-based memory at `{folder}`: your own notes as the {name} agent, kept across conversations. Use your file tools to read and write Markdown notes in this folder.
 
 {scope}
 
@@ -180,6 +174,12 @@ A note records what was true when it was written. Before relying on one for some
         self.active.as_ref().map(|active| active.folder.as_path())
     }
 
+    /// The active All projects folder, in the provider's spelling.
+    pub fn active_user_folder(&self) -> Option<&Path> {
+        self.active_folder()
+            .filter(|_| self.scope == AgentMemoryScope::User)
+    }
+
     /// Only a provider handling memory itself should receive a native scope.
     pub fn native_scope(&self) -> Option<AgentMemoryScope> {
         self.active
@@ -201,15 +201,31 @@ A note records what was true when it was written. Before relying on one for some
     }
 }
 
-async fn read_index(path: &Path) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    match tokio::fs::File::open(path.join(MEMORY_FILE)).await {
-        Ok(file) => {
-            file.take(MEMORY_BYTES).read_to_end(&mut bytes).await?;
+async fn read_index(path: PathBuf, scope: AgentMemoryScope, native: bool) -> io::Result<String> {
+    let bytes = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+        // User folders are <data>/agent-memory/<key>. Project and local folders
+        // have one extra .claude component below the prepared checkout.
+        let depth = if scope == AgentMemoryScope::User {
+            2
+        } else {
+            3
+        };
+        let root = path
+            .ancestors()
+            .nth(depth)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut bytes = Vec::new();
+        if let Some(held) = note_directory(root, &path, scope == AgentMemoryScope::User)?
+            && let Some((file, _)) = held.open_isolated_file(&path, Path::new(MEMORY_FILE))?
+            && !native
+        {
+            file.take(MEMORY_BYTES).read_to_end(&mut bytes)?;
+            held.require_named_entry(&path)?;
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+        Ok(bytes)
+    })
+    .await
+    .map_err(io::Error::other)??;
     let text = String::from_utf8_lossy(&bytes);
     if text.is_empty() {
         return Ok(EMPTY.to_owned());

@@ -185,7 +185,13 @@ pub(crate) async fn bring_up_claude_process(
         .execution_posture
         .as_ref()
         .is_some_and(|posture| posture.permission_level() == PermissionLevel::Sandboxed);
-    let has_notes = legs.has_active_agent_memory();
+    if let Some(notes) = &legs.project_notes {
+        notes
+            .verify()
+            .await
+            .map_err(|_| ClaudeLaunchError::MemoryUnavailable)?;
+    }
+    let has_notes = legs.has_active_agent_memory() || legs.project_notes.is_some();
     let read_memory =
         request.turn_holds.is_some() || has_notes || sandboxed && legs.can_grant_memory();
     let git = if sandboxed {
@@ -388,7 +394,7 @@ pub(crate) async fn bring_up_claude_process(
         |reading| {
             // Preflight approved the prompt before launch. Once prepared, it cannot be
             // removed from this process if the live policy no longer allows it.
-            if has_notes && !reading.memory.grants_memory() {
+            if has_notes && !reading.memory.grants_for(legs) {
                 return Err(ClaudeLaunchError::MemoryUnavailable);
             }
             compose_claude_session_start_permissions(
@@ -432,7 +438,7 @@ pub(crate) fn compose_claude_session_start_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
             memory_folders: &legs
-                .file_memory_folders(memory.is_some_and(ClaudeMemoryAnswer::grants_memory)),
+                .file_memory_folders(memory.is_some_and(|answer| answer.grants_for(legs))),
             working_folders: &legs.working_folders,
             session_rules: spawn.session_rules,
             path_rules: spawn.path_rules,

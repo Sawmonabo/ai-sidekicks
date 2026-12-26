@@ -546,6 +546,7 @@ mod tests {
             ],
             base_instructions: None,
             auto_memory: None,
+            project: None,
             memory_restriction: None,
         };
         let wrap = compose_codex_sandbox_wrap(

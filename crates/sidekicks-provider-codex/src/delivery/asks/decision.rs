@@ -26,6 +26,7 @@ pub(super) fn compose_codex_answer(answer: &ProviderPermissionAnswer) -> CodexSe
             correction: None,
             made_rule,
             answered_by_rule,
+            ..
         } => {
             let rule = made_rule
                 .as_ref()

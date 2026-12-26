@@ -704,6 +704,7 @@ pub(crate) fn one_turn_legs(
     .at_auto_memory(auto_memory, legs.path_rules());
     // A copy can use a different model or folder. Leave its parent's prepared notes behind.
     copy.disable_agent_memory();
+    copy.project_notes = None;
     copy
 }
 

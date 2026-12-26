@@ -31,6 +31,7 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(in crate::session) struct CodexMemorySwitchConfig {
     features: Option<MemoryFeatures>,
     memories: Option<MemoryKeys>,
+    developer_instructions: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +44,15 @@ struct MemoryFeatures {
 struct MemoryKeys {
     use_memories: Option<bool>,
     generate_memories: Option<bool>,
+}
+
+/// The selected home's effective values before thread overrides.
+#[derive(Clone)]
+pub(in crate::session) struct ProjectDefaults {
+    /// Whether a conversation without an explicit preference can use notes.
+    pub(in crate::session) enabled: bool,
+    /// A thread override replaces these instructions. Preserve them with the grant.
+    pub(in crate::session) instructions: Option<String>,
 }
 
 /// The three independent controls that can prevent the session choice from taking effect.
@@ -159,6 +169,18 @@ impl MemoryPolicy {
         self.feature.or(choice).or(configured).unwrap_or(native)
     }
 
+    /// The app-server supplies the effective feature in config/read. An omitted
+    /// feature cannot authorize a folder, even where the memory keys are unset.
+    pub(in crate::session) fn project_default(
+        &self,
+        config: &CodexMemorySwitchConfig,
+    ) -> ProjectDefaults {
+        ProjectDefaults {
+            enabled: self.enabled(config, None, self.feature(config, None, false)),
+            instructions: config.developer_instructions.clone(),
+        }
+    }
+
     /// Apply each managed setting separately, with provider defaults for unsent keys.
     pub(super) fn enabled(
         &self,
@@ -226,13 +248,26 @@ pub(in crate::session) async fn restriction(
     enabled: bool,
     rules: PathRules,
 ) -> Result<Option<ComposedText>, CodexError> {
+    Ok(launch_policy(connection, folder, enabled, rules).await?.0)
+}
+
+/// Resolve both the managed restriction and the effective default from the same home.
+pub(in crate::session) async fn launch_policy(
+    connection: &CodexAppServerConnection,
+    folder: &Path,
+    enabled: bool,
+    rules: PathRules,
+) -> Result<(Option<ComposedText>, ProjectDefaults), CodexError> {
     let read =
         read_codex_config::<CodexMemorySwitchConfig>(connection, Some(folder), false).await?;
     let requirements = read_codex_requirements::<FeatureRequirements>(connection)
         .await?
         .unwrap_or_default();
     let policy = MemoryPolicy::read(&read.config, &read.origins, &requirements);
-    Ok(policy.explanation(enabled, &read.origins, &requirements, rules))
+    Ok((
+        policy.explanation(enabled, &read.origins, &requirements, rules),
+        policy.project_default(&read.config),
+    ))
 }
 
 #[cfg(test)]

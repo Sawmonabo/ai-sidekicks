@@ -76,12 +76,8 @@ interface ProviderAccount {
   // When the credential was last seen refreshed; null on a token account, which has no refresh, and
   // until a refresh is observed. The page draws it as an age, never a countdown.
   lastRefreshObservedAt: string | null;
-  // The one-time memory import's recorded outcome, which the account row reads in place of the button
-  // once it has run; null until then.
-  memoryImport:
-    | { outcome: "imported"; count: number; importedAt: string }
-    | { outcome: "nothingToImport" }
-    | null;
+  // Each row of a provider reports the same latest import result, or null before a first import.
+  memoryImport: ProviderAccountMemoryImportOutcome | null;
 }
 
 // The authentication mode the provider's OWN status surface reports for a home — OBSERVED, never
@@ -443,7 +439,7 @@ interface ProviderAccountCurrentUpdateResponse {
 // feed can report a later confirmation or a different request's change.
 // A sign-in, switch, session start, token replacement, reset or removal already using
 // this account returns provider.account.signInInFlight before sign-out starts.
-// The account keeps its identity, settings, conversations, imported memories and spend history.
+// The account keeps its identity, settings, conversations and spend history. Shared notes stay in place.
 // Earlier quota readings become stale when the generation advances. A failure stopping services
 // after logout is reported after publishing the new health.
 interface ProviderAccountCredentialHomeResetRequest {
@@ -469,15 +465,12 @@ interface ProviderAccountProbeResponse {
   credentialGeneration: number; // the generation the probe observed; a later bump invalidates this reading
 }
 
-// The one-time memory import: copies the person's own ambient memory store — Claude Code's
-// `~/.claude/projects/*/memory/`, Codex's `~/.codex/memories/` — into THIS account's credential home,
-// once, on the person's press. On Claude Code it also copies the person's own agent notes,
-// `~/.claude/agent-memory/<name>/`, into the daemon's one agent-memory folder
-// (`~/.ai-sidekicks/agent-memory/<name>/`), never overwriting a file that is there, and counts them
-// in the same figure; that folder is shared by every account because an agent's notes belong to the
-// agent. The two homes are never joined, no symbolic link is followed out of a source folder, and a
-// repeat call is refused `provider.account.memory.alreadyImported`, copying nothing. The outcome is also written to the account
-// (`ProviderAccount.memoryImport`) and published as `accountChanged`.
+// The selected account authorizes an explicit import from the person's provider installation.
+// Project notes stay with the attached project, provider and installation across account changes.
+// Claude Code's All projects notes stay with their agent. The daemon never overwrites notes.
+// A partial result leaves unassigned material in its original location and permits a retry.
+// Completed source and destination pairs are skipped. An already completed selection returns
+// provider.account.memory.alreadyImported. Every account row for the provider receives the outcome.
 // If the provider cannot confirm that sign-in stopped, the import returns
 // `provider.account.signInInFlight` before copying anything.
 interface ProviderAccountMemoryImportRequest {
@@ -485,6 +478,7 @@ interface ProviderAccountMemoryImportRequest {
 }
 type ProviderAccountMemoryImportOutcome =
   | { outcome: "imported"; count: number; importedAt: string }
+  | { outcome: "unassigned"; count: number }
   | { outcome: "nothingToImport" };
 
 // The per-turn projection names the account that paid, including work outside a session.
@@ -729,7 +723,7 @@ interface ProviderAccountUsageWindow {
 
 **Usage across a switch.** Each model request belongs to the account that started it, even when usage arrives later. A Codex turn can contain requests on both accounts. Neither the run's admission stamp nor the current account alone establishes how much each account consumed. The switch reply reports no usage breakdown.
 
-**The one-time memory import is `provider.account.memory.import`.** Each account row offers to copy the person's own ambient memory store into THAT account's credential home, once, on a press: after it the row reads how many were copied and when, and an account with nothing to copy settles into saying so and offers the press no more. The two homes are never joined, and the copy is the person's act rather than a background sweep. Its request is `ProviderAccountMemoryImportRequest` and its reply `ProviderAccountMemoryImportOutcome` above, the same outcome it records as `ProviderAccount.memoryImport`.
+**Importing notes.** `provider.account.memory.import` copies eligible notes on request. Claude Code project memory needs matching working-folder metadata for one attached project. Codex imports only summaries tied to an attached project through their native working-folder header. The daemon leaves mixed summaries, native databases and conversation histories in place. Unmatched notes stay available for a later attempt. `ProviderAccount.memoryImport` shows the latest outcome for this provider, including the count copied during a partial import. A completed result replaces the action even when there was nothing to copy.
 
 **The provider's own standing rules are `provider.standingRule.list` and `provider.standingRule.revoke`.** Each provider keeps rules of its own that allow or refuse a command on this machine; they are read from and revoked in the provider's own files, the same files the session inspector's `approval.rule.list` and `approval.rule.revoke` read for one session, so one rule has one place: the provider's. Both are machine-wide, needing no session, because a machine-wide page cannot use the driver's session reads (`provider.mode.list`, `provider.command.list`), which need an active session.
 

@@ -1,93 +1,123 @@
-//! The few provider asks the daemon answers itself, with no rule evaluation and no card: it refuses
-//! a command that starts a provider's background work, and allows an agent's own read or change of
-//! a `.md` note in the agent-memory folder, as a provider allows its own memory folder unasked,
-//! and as its allowance does, yields to an ask one of the provider's own ask rules raised. Every
-//! other ask is left to the rest of the permission check. Neither answer depends on the
-//! session's level: the refusal holds at every level, and the memory asks arrive only at the
-//! levels that ask.
+//! The file exception for one agent's own Markdown notes. The provider's native
+//! memory and the person's explicit decisions stay with their own permission gates.
 
 use std::io;
 use std::path::Path;
 
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::port::permission_ask::ProviderAskAction;
-use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
-use sidekicks_workspace::trust_envelope::is_contained_within;
+use sidekicks_provider::port::permission_ask::{AgentNoteGrant, ProviderAskAction};
+use sidekicks_workspace::folder::canonical_path::live_folder_key;
+use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::trust_envelope::is_contained_at;
+use sidekicks_workspace::wsl::{EntryKind, distribution_place, live_entry_kind};
 
-// The extension of a note in the agent-memory folder.
-const AGENT_NOTE_EXTENSION: &str = "md";
-
-/// The daemon's own answer to an ask; a refusal carries the reason the agent reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderAskAnswer {
-    /// The ask is allowed with no card.
-    Allow,
-    /// The ask is refused with no card.
-    Deny {
-        /// What the agent reads.
-        reason: &'static str,
-    },
-}
-
-/// Apply a command refusal or allow access confined to agent notes unless a rule raised the ask.
-/// Returns no decision for other asks and fails on path resolution errors except absent files.
-pub(crate) async fn answer_provider_ask(
+/// Only an active grant for every named file can answer automatically.
+/// Explicit asks still require a decision. Failure to inspect a path fails the check.
+pub(crate) async fn allows_agent_note(
+    git: &GitRunner,
+    grant: &AgentNoteGrant,
     action: &ProviderAskAction,
     is_asked_by_rule: bool,
-    command_refusal: Option<&'static str>,
-    agent_memory_folder: &Path,
-) -> io::Result<Option<ProviderAskAnswer>> {
+) -> io::Result<bool> {
     let paths: &[String] = match action {
-        ProviderAskAction::Command { .. } => {
-            return Ok(command_refusal.map(|reason| ProviderAskAnswer::Deny { reason }));
-        }
         ProviderAskAction::FileChange { paths } => paths,
         ProviderAskAction::FileRead { path } => std::slice::from_ref(path),
-        ProviderAskAction::Search { path, .. } => path.as_slice(),
-        ProviderAskAction::CommandInput { .. }
+        ProviderAskAction::Command { .. }
+        | ProviderAskAction::CommandInput { .. }
+        | ProviderAskAction::Search { .. }
         | ProviderAskAction::Network { .. }
-        | ProviderAskAction::Tool { .. } => &[],
+        | ProviderAskAction::Tool { .. } => return Ok(false),
     };
-    if paths.is_empty() || is_asked_by_rule {
-        return Ok(None);
+    if paths.is_empty() || is_asked_by_rule || !(grant.current)() {
+        return Ok(false);
     }
-    let folder_key = canonical_folder_path(agent_memory_folder).await?;
     for path in paths {
-        if !is_agent_note(Path::new(path), &folder_key).await? {
-            return Ok(None);
+        if !is_agent_note(git, grant, Path::new(path)).await? {
+            return Ok(false);
         }
     }
-    Ok(Some(ProviderAskAnswer::Allow))
+    Ok((grant.current)())
 }
 
-// Only an absolute path with no `.` or `..` part is judged: a `..` after a link resolves against
-// the link's target, which a path joined on the folder's side would not see.
-async fn is_agent_note(path: &Path, folder_key: &Path) -> io::Result<bool> {
+async fn is_agent_note(git: &GitRunner, grant: &AgentNoteGrant, path: &Path) -> io::Result<bool> {
+    let place = grant.place.as_ref();
+    let guest = distribution_place(place).is_some();
+    let rules = if guest {
+        PathRules::Posix
+    } else {
+        PathRules::NATIVE
+    };
     let text = path.to_string_lossy();
-    let has_dot_part = text
-        .split(|character| PathRules::NATIVE.is_separator(character))
-        .any(|part| part == "." || part == "..");
-    if !PathRules::NATIVE.is_absolute(&text)
-        || has_dot_part
-        || path
-            .extension()
-            .is_none_or(|extension| extension != AGENT_NOTE_EXTENSION)
+    if !rules.is_absolute(&text)
+        || (guest && text.contains('\\'))
+        || text
+            .split(|character| rules.is_separator(character))
+            .any(|part| part == "." || part == "..")
+        || path.extension().is_none_or(|extension| extension != "md")
     {
         return Ok(false);
     }
-    let file_key = canonical_folder_path(path).await?;
-    Ok(is_contained_within(&file_key, folder_key))
+    let folder = grant.folder.as_path();
+    let Some(root) = folder.parent() else {
+        return Ok(false);
+    };
+    let owner = if is_contained_at(place, path, folder) {
+        folder
+    } else {
+        let Some(alias) = grant.alias.as_deref().filter(|alias| {
+            alias.file_name() == folder.file_name() && is_contained_at(place, path, alias)
+        }) else {
+            return Ok(false);
+        };
+        // Only the account-home link may point elsewhere. Resolve it on the
+        // owning disk each time, including before creating a new note.
+        let Some(link) = alias.parent() else {
+            return Ok(false);
+        };
+        let Some(target) = live_folder_key(git, place, root).await? else {
+            return Ok(false);
+        };
+        if live_folder_key(git, place, link).await?.as_ref() != Some(&target) {
+            return Ok(false);
+        }
+        alias
+    };
+    // Inspect the directory chain before the file. A missing parent permits a
+    // new note, but even a dangling link must stop the automatic answer.
+    let depth = path
+        .components()
+        .count()
+        .saturating_sub(owner.components().count());
+    if depth == 0 || live_entry_kind(git, place, root).await? != Some(EntryKind::Folder) {
+        return Ok(false);
+    }
+    let entries: Vec<_> = path.ancestors().take(depth + 1).collect();
+    for entry in entries.into_iter().rev() {
+        let expected = if entry == path {
+            EntryKind::File
+        } else {
+            EntryKind::Folder
+        };
+        match live_entry_kind(git, place, entry).await? {
+            None => return Ok(true),
+            Some(kind) if kind != expected => return Ok(false),
+            Some(_) => {}
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
 
     use sidekicks_platforms::make_folder_link;
-    use sidekicks_provider::port::permission_ask::ProviderAskAction;
+    use sidekicks_provider::port::permission_ask::{AgentNoteGrant, ProviderAskAction};
+    use sidekicks_workspace::git::process::test_git_runner;
 
-    use super::{ProviderAskAnswer, answer_provider_ask};
+    use super::allows_agent_note;
 
     fn change(paths: &[&Path]) -> ProviderAskAction {
         ProviderAskAction::FileChange {
@@ -102,42 +132,47 @@ mod tests {
     async fn only_a_change_to_agent_notes_is_allowed() {
         let root = tempfile::tempdir().expect("a scratch folder");
         let root = root.path();
-        fs::create_dir_all(root.join("memory")).expect("the memory folder");
+        fs::create_dir_all(root.join("memory/agent")).expect("the memory folder");
         fs::create_dir_all(root.join("config")).expect("the config home");
         fs::create_dir_all(root.join("outside")).expect("a folder outside");
         make_folder_link(&root.join("memory"), &root.join("config/agent-memory"))
             .expect("the home's link is made");
-        make_folder_link(&root.join("outside"), &root.join("memory/escape"))
+        make_folder_link(&root.join("outside"), &root.join("memory/agent/escape"))
             .expect("the link out is made");
-        let memory = root.join("memory");
-        let linked_note = root.join("config/agent-memory/notes.md");
-        let answer = answer_provider_ask(&change(&[&linked_note]), false, None, &memory)
+        let git = test_git_runner();
+        let memory = AgentNoteGrant {
+            folder: root.join("memory/agent"),
+            alias: Some(root.join("config/agent-memory/agent")),
+            place: None,
+            current: Arc::new(|| true),
+        };
+        let linked_note = root.join("config/agent-memory/agent/notes.md");
+        let answer = allows_agent_note(&git, &memory, &change(&[&linked_note]), false)
             .await
             .expect("the linked note resolves");
-        assert_eq!(answer, Some(ProviderAskAnswer::Allow));
+        assert!(answer);
         // The person's own ask rule on the note gets its card, as the provider's allowance yields.
-        let answer = answer_provider_ask(&change(&[&linked_note]), true, None, &memory)
+        let answer = allows_agent_note(&git, &memory, &change(&[&linked_note]), true)
             .await
             .expect("the linked note resolves");
-        assert_eq!(answer, None);
+        assert!(!answer);
 
         let outside = root.join("outside/notes.md");
-        let answer = answer_provider_ask(&change(&[&outside]), false, None, &memory)
+        let answer = allows_agent_note(&git, &memory, &change(&[&outside]), false)
             .await
             .expect("the outside note resolves");
-        assert_eq!(answer, None);
+        assert!(!answer);
 
         for relative_path in [
-            "memory/../memory/notes.md",
-            "memory/escape/notes.md",
-            "memory/script.sh",
+            "memory/agent/../agent/notes.md",
+            "memory/agent/escape/notes.md",
+            "memory/agent/script.sh",
         ] {
             let other = root.join(relative_path);
-            let answer =
-                answer_provider_ask(&change(&[&linked_note, &other]), false, None, &memory)
-                    .await
-                    .expect("the paths resolve");
-            assert_eq!(answer, None, "{relative_path}");
+            let answer = allows_agent_note(&git, &memory, &change(&[&linked_note, &other]), false)
+                .await
+                .expect("the paths resolve");
+            assert!(!answer, "{relative_path}");
         }
     }
 }

@@ -443,6 +443,7 @@ impl CodexCallChecks {
         };
         let taken = asks
             .take_ask(ProviderPermissionAsk {
+                agent_notes: None,
                 mcp_tool,
                 session_id: run.session_id,
                 run_id: run.run_id,
@@ -811,6 +812,7 @@ mod tests {
             correction: None,
             made_rule: None,
             answered_by_rule: None,
+            agent_notes: None,
         };
         assert!(checks.settle("hook:call-1", &allow));
         assert_eq!(

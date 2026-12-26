@@ -52,8 +52,9 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::{
-    CommandRuleOffer, McpToolAsk, PermissionAskPort, ProviderAnswerCorrection, ProviderAskAction,
-    ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+    AgentNoteGrant, CommandRuleOffer, McpToolAsk, PermissionAskPort, ProviderAnswerCorrection,
+    ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
+    ProviderPermissionAskWithdrawal,
 };
 use sidekicks_session::run::read::{RunProvider, read_run_provider};
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -358,8 +359,9 @@ impl PermissionAsks {
                 }
                 return Ok(());
             }
-            ProviderAskVerdict::Allowed => allow(None),
-            ProviderAskVerdict::AnsweredByRule(rule) => allow(Some(rule)),
+            ProviderAskVerdict::Allowed => allow(None, None),
+            ProviderAskVerdict::AgentNote(grant) => allow(None, Some(grant)),
+            ProviderAskVerdict::AnsweredByRule(rule) => allow(Some(rule), None),
             ProviderAskVerdict::Denied { refusal: reason } => refusal(reason),
         };
         // The correction's one use was spent by this call. Rechecking the same
@@ -824,8 +826,12 @@ impl From<PermissionAskError> for HandlerError {
     }
 }
 
-fn allow(answered_by_rule: Option<ProviderAskRule>) -> ProviderPermissionAnswer {
+fn allow(
+    answered_by_rule: Option<ProviderAskRule>,
+    agent_notes: Option<Arc<AgentNoteGrant>>,
+) -> ProviderPermissionAnswer {
     ProviderPermissionAnswer::Allow {
+        agent_notes,
         correction: None,
         made_rule: None,
         answered_by_rule,
@@ -855,6 +861,7 @@ fn compose_answer(
             }),
             made_rule: None,
             answered_by_rule: None,
+            agent_notes: None,
         },
         ApprovalDecision::Rejected => ProviderPermissionAnswer::Refuse {
             reason: resolution

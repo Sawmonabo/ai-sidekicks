@@ -46,13 +46,15 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
             .map(<&'static str>::from),
     );
     let attached = <&'static str>::from(RepoMountState::Attached);
+    let project = <&'static str>::from(crate::schema::MountOrigin::Attached);
     format!(
         "SELECT sessions.shape, workspace.fs_root, sessions.place,
          mount.id, mount.canonical_root, mount.managed_session_id, mount.lineage_id, mount.vcs_type,
          json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
          workspace.id, workspace.updated_at,
          json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'),
-         json_extract(workspace.metadata, '{CHECKOUT_TREE_METADATA_PATH}')
+         json_extract(workspace.metadata, '{CHECKOUT_TREE_METADATA_PATH}'),
+         CASE WHEN mount.origin='{project}' AND mount.place IS sessions.place THEN mount.project_id END
     FROM sessions
     LEFT JOIN workspaces AS workspace
       ON workspace.id = (SELECT id FROM workspaces
@@ -92,6 +94,8 @@ pub struct WorkingFolderRepository {
     pub workspace_updated_at: WireInstant,
     /// The mount.
     pub repo_mount_id: RepoMountId,
+    /// The project attached to this mount, absent for a managed chat folder.
+    pub project_id: Option<sidekicks_contracts::project::ProjectId>,
     /// The repository's own checkout, resolved at attach.
     pub repository_root: PathBuf,
     /// The owner of a managed folder. Other chats can share this same mount.
@@ -160,6 +164,9 @@ pub fn read_working_folder(
                 repository: match optional_text_column(row, 3, |text| RepoMountId::new(&text))? {
                     Some(repo_mount_id) => Some(WorkingFolderRepository {
                         repo_mount_id,
+                        project_id: optional_text_column(row, 13, |text| {
+                            sidekicks_contracts::project::ProjectId::new(&text)
+                        })?,
                         repository_root: PathBuf::from(row.get::<_, String>(4)?),
                         managed_session_id: optional_text_column(row, 5, |text| {
                             SessionId::new(&text)

@@ -240,7 +240,8 @@ impl ClaudeRunStart {
                 (None, ClaudeMemoryAnswer::unread())
             }
         };
-        let resend = live.uses_memory_grants() && (!withdrawn || memory.grants_memory());
+        let resend =
+            live.uses_memory_grants() && (!withdrawn || memory.grants_for(&live.spawn_bound_legs));
         if !live.inspector_reads.keep_memory_answer(live, read, memory) {
             return None;
         }

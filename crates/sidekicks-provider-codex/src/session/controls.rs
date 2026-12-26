@@ -291,18 +291,21 @@ impl CodexCall<'_> {
         services: &crate::service::registry::CodexServiceRegistry,
     ) -> Result<bool, CodexError> {
         let settings = &record.thread_settings;
-        let agent = settings.agent.as_deref().ok_or_else(|| {
-            CodexError::Driver(session_process_unavailable(record.session_id).into())
-        })?;
-        let choice = self
-            .current_agent_memory(agent, record.session_id, &settings.working_directory)
-            .await?;
-        Ok(choice != settings.auto_memory
-            || (choice != Some(false)
-                && self
-                    .allows_agent_memory(services, &settings.working_directory)
-                    .await?
-                    != settings.memory_restriction.is_none()))
+        if settings.agent.is_none() {
+            return Err(CodexError::Driver(
+                session_process_unavailable(record.session_id).into(),
+            ));
+        }
+        let choice = self.current_memory(settings, record.session_id).await?;
+        if choice != settings.auto_memory {
+            return Ok(true);
+        }
+        if choice == Some(false) {
+            return Ok(settings.project_notes().is_some());
+        }
+        let (allowed, project) = self.note_access(services, settings).await?;
+        Ok(allowed != settings.memory_restriction.is_none()
+            || project != settings.project_notes().is_some())
     }
 }
 

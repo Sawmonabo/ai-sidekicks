@@ -280,9 +280,9 @@ impl CodexSessionEstablishment {
         // A loaded thread can ignore the resume overrides. Keep the new preference,
         // but require a fork before a turn can inherit the previous notes or grant.
         let prior = &task.record.thread_settings;
-        let memory_changed = settings.agent.is_some()
-            && (resumed.was_held || loaded)
-            && (prior.effective_auto_memory() != settings.effective_auto_memory()
+        let memory_changed = (resumed.was_held || loaded)
+            && ((settings.agent.is_some()
+                && prior.effective_auto_memory() != settings.effective_auto_memory())
                 || prior.profile_folders.memory_folders != settings.profile_folders.memory_folders);
         let runs = answer_codex_resumed_turns(
             resumed.status,

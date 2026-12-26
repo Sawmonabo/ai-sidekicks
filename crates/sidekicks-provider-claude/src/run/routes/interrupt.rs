@@ -49,6 +49,35 @@ impl ClaudeRunRoutes {
             .subscribe()
     }
 
+    /// Require the same invocation in delivery and at the process reader,
+    /// which can already have seen a new start for the same helper.
+    pub(crate) fn watch_helper(
+        self: &Arc<Self>,
+        run: RunId,
+        route: &ClaudeChildRunRoute,
+    ) -> impl Fn() -> bool + Send + Sync + use<> {
+        let routes = Arc::clone(self);
+        let route = route.clone();
+        let band = lock(&routes.routing_bands).get(&route.session_id).cloned();
+        move || {
+            if let Some(band) = &band {
+                let band = lock(band);
+                let agent = route.agent_id.as_str();
+                if band
+                    .helper_tasks
+                    .get(agent)
+                    .is_some_and(|task| task.registered.is_some())
+                    && band
+                        .active_helper(agent)
+                        .is_none_or(|start| !Arc::ptr_eq(&start.backgrounded, &route.backgrounded))
+                {
+                    return false;
+                }
+            }
+            routes.controls_invocation(run, &route)
+        }
+    }
+
     /// A paused lead keeps its binding after its turn has released the session.
     pub(crate) fn owns_idle_lead(&self, session: SessionId, run: RunId) -> bool {
         let tables = self.lock();
@@ -129,25 +158,6 @@ impl ClaudeRunStart {
         if route.session_id != live.session_id {
             return None;
         }
-        let routes = Arc::clone(&self.routes);
-        let route = route.clone();
-        let band = lock(&routes.routing_bands).get(&route.session_id).cloned();
-        self.process_control(live, move || {
-            if let Some(band) = &band {
-                let band = lock(band);
-                let agent = route.agent_id.as_str();
-                if band
-                    .helper_tasks
-                    .get(agent)
-                    .is_some_and(|task| task.registered.is_some())
-                    && band
-                        .active_helper(agent)
-                        .is_none_or(|start| !Arc::ptr_eq(&start.backgrounded, &route.backgrounded))
-                {
-                    return false;
-                }
-            }
-            routes.controls_invocation(run, &route)
-        })
+        self.process_control(live, self.routes.watch_helper(run, route))
     }
 }

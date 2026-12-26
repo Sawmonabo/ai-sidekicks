@@ -412,6 +412,23 @@ pub async fn entry_kind(
     }
 }
 
+/// Looks up a name for a live process without waking its distribution.
+/// A missing entry is distinct from an unavailable guest, which fails the lookup.
+pub async fn live_entry_kind(
+    git: &GitRunner,
+    place: Option<&Place>,
+    path: &Path,
+) -> io::Result<Option<EntryKind>> {
+    match place {
+        Some(Place::Wsl(place)) => {
+            wsl::request_if_running(git.spawner(), place, &Request(Work::Kind(path.into())))
+                .await?
+                .ok_or_else(|| io::ErrorKind::NotConnected.into())
+        }
+        _ => local_kind(path).await,
+    }
+}
+
 async fn local_kind(path: &Path) -> io::Result<Option<EntryKind>> {
     read_within_ceiling(path, |path| match std::fs::symlink_metadata(path) {
         Ok(entry) if entry.is_file() => Ok(Some(EntryKind::File)),

@@ -165,6 +165,7 @@ impl SessionSpawnContextResolver for FolderContexts {
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
         async move {
             Ok(SessionSpawnContext {
+                project_id: None,
                 account_folders: self.resolve_account_folders(provider_account_id).await?,
                 guest: None,
                 working_directory,

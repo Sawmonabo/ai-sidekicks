@@ -325,7 +325,11 @@ impl ClaudeSessionEstablishment {
         }
         legs.agent = sources.agent.clone();
         legs.agent_settings = request.agent_settings;
-        self.prepare_agent_memory(&mut legs, &conversation).await?;
+        // Saved agents have exactly their own declared scope, including no notes.
+        if legs.agent_settings.is_some() {
+            legs.project_id = None;
+        }
+        self.prepare_memory(&mut legs, &conversation).await?;
         let (legs, binding) = bind_claude_callback_tools(
             legs,
             &ClaudeCallbackToolRegistry {
@@ -376,16 +380,36 @@ impl ClaudeSessionEstablishment {
 
     // The dialog reports the effective switch, including overrides from a settings file's
     // environment. Resolve it before giving the process any note or granting it a folder.
-    async fn prepare_agent_memory(
+    async fn prepare_memory(
         &self,
         legs: &mut ClaudeSpawnBoundLegs,
         conversation: &ClaudeConversationStart,
     ) -> Result<(), ClaudeEstablishmentError> {
-        if !legs.uses_agent_memory() {
+        legs.project_notes = None;
+        if !legs.uses_agent_memory() && legs.project_id.is_none() {
             return Ok(());
         }
         let model = conversation.launch_model(&legs.model);
-        if legs.auto_memory == Some(false) || !self.starts.allows_agent_memory(legs, model).await? {
+        let allowed = if legs.auto_memory == Some(false) {
+            crate::session::memory::ClaudeMemoryLaunch::default()
+        } else {
+            self.starts.memory_for_launch(legs, model).await?
+        };
+        if allowed.project
+            && let Some(project) = legs.project_id
+        {
+            legs.project_notes = Some(
+                sidekicks_provider::account::memory_import::ProjectNotes::select(
+                    &self.sources.data_folder,
+                    &crate::DESCRIPTOR,
+                    legs.guest.as_deref(),
+                    project,
+                )
+                .await
+                .map_err(ClaudeEstablishmentError::AgentMemory)?,
+            );
+        }
+        if !allowed.agents {
             legs.disable_agent_memory();
             return Ok(());
         }

@@ -2,6 +2,7 @@
 //! from Claude Code's own reports until the session closes.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -20,17 +21,40 @@ use crate::session::hook_listing::read_claude_hook_listing;
 use crate::session::ignored_settings::{
     ClaudeSettingsReport, blocking_memory_policy, read_claude_settings_report,
 };
-use crate::session::memory::read_claude_memory_dialog;
+use crate::session::memory::{ClaudeMemoryLaunch, read_claude_memory_dialog};
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeSettingsReply};
+use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+
+const PROJECT_VARIABLES: [&str; 2] = [
+    "CLAUDE_CODE_PROJECT_DIR_NAME",
+    "CLAUDE_CODE_REMOTE_MEMORY_DIR",
+];
+
+impl ClaudeSpawnBoundLegs {
+    /// Keep custom project keys and remote stores under native ownership.
+    pub(crate) fn default_project_home(&self) -> Option<PathBuf> {
+        self.project_id?;
+        if PROJECT_VARIABLES.iter().any(|name| {
+            self.path_rules()
+                .environment_value(&self.spawn_environment, name)
+                .is_some()
+        }) {
+            return None;
+        }
+        self.config_folder()
+    }
+}
 
 /// The dialog and policy of one process at one settings revision.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeMemoryAnswer {
     reading: SessionAutoMemoryReading,
+    auto_folder: Option<PathBuf>,
     managed: Option<bool>,
+    default_directory: bool,
 }
 
 impl ClaudeMemoryAnswer {
@@ -48,7 +72,19 @@ impl ClaudeMemoryAnswer {
             return (None, Self::unread());
         }
         let report = read_claude_settings_report(settings);
-        let memory = Self::ask(channel, session_id, report.managed_memory).await;
+        let mut memory = Self::ask(channel, session_id, report.managed_memory).await;
+        memory.default_directory = settings
+            .effective
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|settings| {
+                !settings.contains_key("autoMemoryDirectory")
+                    && settings.get("env").is_none_or(|env| {
+                        env.as_object().is_some_and(|env| {
+                            !PROJECT_VARIABLES.iter().any(|name| env.contains_key(*name))
+                        })
+                    })
+            });
         (Some(report), memory)
     }
 
@@ -59,7 +95,7 @@ impl ClaudeMemoryAnswer {
         session_id: SessionId,
         managed: Option<bool>,
     ) -> Self {
-        let reading = match channel
+        let (reading, auto_folder) = match channel
             .send_control_request(ClaudeControlRequest::GetMemoryDialog {})
             .await
         {
@@ -74,24 +110,57 @@ impl ClaudeMemoryAnswer {
                 read_claude_memory_dialog(None)
             }
         };
-        Self { reading, managed }
+        Self {
+            reading,
+            managed,
+            auto_folder,
+            default_directory: false,
+        }
     }
 
     /// No confirmed answer for this process.
     pub(crate) fn unread() -> Self {
         Self {
-            reading: read_claude_memory_dialog(None),
+            reading: read_claude_memory_dialog(None).0,
+            auto_folder: None,
+            default_directory: false,
             managed: None,
         }
     }
 
     /// A positive answer can grant the app's folders only within the managed policy.
-    pub(crate) fn grants_memory(&self) -> bool {
+    fn grants_memory(&self) -> bool {
         self.managed != Some(false)
             && matches!(
                 self.reading,
                 SessionAutoMemoryReading::Read { enabled: true, .. }
             )
+    }
+
+    /// The provider names the default project key. It never names the app destination.
+    pub(crate) fn launch(&self, config: Option<&Path>) -> ClaudeMemoryLaunch {
+        let agents = self.grants_memory();
+        let project = agents
+            && self.default_directory
+            && config
+                .zip(self.auto_folder.as_deref())
+                .is_some_and(|(config, path)| {
+                    path.file_name().is_some_and(|name| name == "memory")
+                        && path.parent().is_some_and(|key| {
+                            key.file_name().is_some()
+                                && key.parent() == Some(config.join("projects").as_path())
+                        })
+                });
+        ClaudeMemoryLaunch { agents, project }
+    }
+
+    /// The process must have accepted the selected directory before receiving a grant.
+    pub(crate) fn grants_for(&self, legs: &ClaudeSpawnBoundLegs) -> bool {
+        self.grants_memory()
+            && legs
+                .project_notes
+                .as_ref()
+                .is_none_or(|notes| self.auto_folder.as_deref() == Some(notes.folder()))
     }
 
     // A saved preference waits for its restriction to lift. It cannot be promised for the
@@ -106,10 +175,17 @@ impl ClaudeMemoryAnswer {
     // Notes already in the agent prompt can only be removed by a fresh launch.
     fn check_prompt(&self, live: &LiveClaudeSession) {
         let legs = &live.spawn_bound_legs;
-        if legs.uses_agent_memory()
-            && legs.auto_memory != Some(false)
-            && self.grants_memory() != legs.has_active_agent_memory()
-        {
+        if legs.auto_memory == Some(false) {
+            return;
+        }
+        let agents =
+            legs.uses_agent_memory() && self.grants_memory() != legs.has_active_agent_memory();
+        let project = if legs.project_notes.is_some() {
+            !self.grants_for(legs)
+        } else {
+            self.launch(legs.default_project_home().as_deref()).project
+        };
+        if agents || project {
             live.launch_held.require_relaunch_before_next_turn();
         }
     }
@@ -175,7 +251,9 @@ impl ClaudeKeptInspection {
         self.auto_memory.borrow().is_none()
             && (self.pending_switch.is_some()
                 || live.uses_memory_grants()
-                || live.spawn_bound_legs.uses_agent_memory())
+                || live.spawn_bound_legs.uses_agent_memory()
+                || live.spawn_bound_legs.project_id.is_some()
+                    && live.spawn_bound_legs.auto_memory != Some(false))
     }
 
     fn belongs_to(&self, live: &LiveClaudeSession) -> bool {
@@ -193,9 +271,7 @@ pub(crate) struct ClaudeInspectorReads {
 }
 
 impl ClaudeInspectorReads {
-    /// Keeps what `live`'s start showed in place of its predecessor's, the memory files kept until
-    /// its first context read and the store folders until its first `system/init`. Asks for hooks
-    /// in the background.
+    /// Start a new process's readings without carrying file or store names across a switch.
     pub(crate) fn keep_spawn(
         self: &Arc<Self>,
         live: &Arc<LiveClaudeSession>,
@@ -204,9 +280,6 @@ impl ClaudeInspectorReads {
     ) {
         {
             let mut sessions = lock(&self.sessions);
-            let (files, stores) = sessions
-                .get(&live.session_id)
-                .map_or_default(|kept| (kept.files.clone(), kept.stores.clone()));
             let moved = live
                 .account
                 .watch_admission()
@@ -224,8 +297,8 @@ impl ClaudeInspectorReads {
                     payer,
                     moved,
                     tool_names: Vec::new(),
-                    files,
-                    stores,
+                    files: Vec::new(),
+                    stores: Vec::new(),
                     applied_switch: live.spawn_bound_legs.auto_memory,
                     pending_switch: None,
                     auto_memory: watch::Sender::new(Some(memory)),
@@ -323,6 +396,9 @@ impl ClaudeInspectorReads {
 
     /// Only the process and uninterrupted payer whose dialog granted access can send it.
     pub(crate) fn memory_grant(&self, live: &LiveClaudeSession) -> Option<ClaudeControlGuard> {
+        if live.spawn_bound_legs.auto_memory == Some(false) {
+            return None;
+        }
         let sessions = lock(&self.sessions);
         let kept = sessions
             .get(&live.session_id)
@@ -331,7 +407,7 @@ impl ClaudeInspectorReads {
         if !answer
             .borrow()
             .as_ref()
-            .is_some_and(ClaudeMemoryAnswer::grants_memory)
+            .is_some_and(|answer| answer.grants_for(&live.spawn_bound_legs))
         {
             return None;
         }
@@ -510,10 +586,12 @@ impl ClaudeInspectorReads {
             .map_or_default(|kept| kept.tool_names.clone())
     }
 
-    /// Keeps the memory store folders a `system/init` of `session_id` named; with no entry, the
-    /// session closed or no process was adopted, it keeps nothing.
-    pub(crate) fn keep_memory_stores(&self, session_id: SessionId, stores: Vec<FilesystemPath>) {
-        if let Some(kept) = lock(&self.sessions).get_mut(&session_id) {
+    /// A late init frame from a retired process cannot replace the current stores.
+    pub(crate) fn keep_memory_stores(&self, live: &LiveClaudeSession, stores: Vec<FilesystemPath>) {
+        if let Some(kept) = lock(&self.sessions)
+            .get_mut(&live.session_id)
+            .filter(|kept| kept.belongs_to(live))
+        {
             kept.stores = stores;
         }
     }
@@ -526,7 +604,7 @@ impl ClaudeInspectorReads {
         let sessions = lock(&self.sessions);
         let kept = sessions.get(&session_id)?;
         let auto_memory = kept.auto_memory.borrow().as_ref().map_or_else(
-            || read_claude_memory_dialog(None),
+            || read_claude_memory_dialog(None).0,
             |answer| answer.reading.clone(),
         );
         Some(ClaudeKeptMemory {

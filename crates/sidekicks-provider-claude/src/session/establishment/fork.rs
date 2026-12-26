@@ -162,6 +162,10 @@ impl ClaudeSessionEstablishment {
         let settings = lock(&predecessor.settings).clone();
         // A fork uses the predecessor's current settings, including changes made after its start.
         let mut legs = ClaudeSpawnBoundLegs {
+            project_id: context
+                .project_id
+                .filter(|_| predecessor.spawn_bound_legs.owns_project(&context)),
+            project_notes: None,
             auto_compact_percent: settings.compaction.setting,
             execution_posture: settings.execution_posture.clone(),
             model: settings.running_model.clone(),
@@ -182,7 +186,7 @@ impl ClaudeSessionEstablishment {
             resume_at_message_uuid,
             dropped_turn_prompt_uuid,
         };
-        if let Err(error) = self.prepare_agent_memory(&mut legs, &conversation).await {
+        if let Err(error) = self.prepare_memory(&mut legs, &conversation).await {
             return Ok(degraded("rewind-adoption-failed", &describe_error(&error)));
         }
         if legs.command_channel.is_some()

@@ -440,6 +440,7 @@ mod tests {
             tool_servers: Vec::new(),
             base_instructions: None,
             auto_memory: None,
+            project: None,
             memory_restriction: None,
         }
     }

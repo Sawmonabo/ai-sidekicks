@@ -113,6 +113,9 @@ pub(crate) struct ClaudeSpawnSettings {
     /// the session never set it, so Claude Code's own settings decide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) auto_memory_enabled: Option<bool>,
+    /// Only when a registered project and the provider's current settings permit sharing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auto_memory_directory: Option<std::path::PathBuf>,
     /// The saved agent's hooks. The daemon's own callbacks are registered over the wire.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) hooks: Option<sidekicks_contracts::agent::definition::AgentHooks>,
@@ -214,6 +217,7 @@ impl ClaudeSpawnSettings {
             language: None,
             output_style: None,
             auto_memory_enabled: None,
+            auto_memory_directory: None,
             hooks: None,
             disable_all_hooks: true,
             env: compose_app_variables(),
@@ -493,6 +497,10 @@ pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> Clau
         language: legs.language.clone(),
         output_style: legs.output_style.clone(),
         auto_memory_enabled: legs.auto_memory,
+        auto_memory_directory: legs
+            .project_notes
+            .as_ref()
+            .map(|notes| notes.folder().to_owned()),
         hooks: legs
             .agent_settings
             .as_ref()

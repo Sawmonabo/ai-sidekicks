@@ -268,6 +268,7 @@ impl ClaudeInboundRequests {
         let windows = &self.dependencies.command_windows;
         let mut edit = None;
         let mut refusal = None;
+        let mut unsent = UnsentAnswer::KeepPending;
         let (answer, made_rule) = match (&held, response) {
             (
                 HeldRequest::Question(question),
@@ -277,6 +278,13 @@ impl ClaudeInboundRequests {
                 (compose_elicitation_result(&form.params, &reply), None)
             }
             (HeldRequest::Ask(ask), ProviderRequestAnswer::Permission(answer)) => {
+                if let ProviderPermissionAnswer::Allow {
+                    agent_notes: Some(grant),
+                    ..
+                } = &answer
+                {
+                    unsent = UnsentAnswer::AgentNote(Arc::clone(grant));
+                }
                 let composed = compose_claude_ask_answer(
                     ask,
                     &answer,
@@ -315,7 +323,7 @@ impl ClaudeInboundRequests {
             &request_id.wire,
             admission,
             &answer,
-            UnsentAnswer::KeepPending,
+            unsent,
         )
         .await;
         if let Some(edit) = edit

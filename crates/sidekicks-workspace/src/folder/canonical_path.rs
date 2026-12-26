@@ -51,8 +51,20 @@ pub async fn listed_folder_key(
     place: Option<&Place>,
     folder: &Path,
 ) -> io::Result<PathBuf> {
+    Ok(live_folder_key(git, place, folder)
+        .await?
+        .unwrap_or_else(|| stored_folder_key(place, folder)))
+}
+
+/// Resolves a folder on its owning disk without booting a distribution.
+/// Returns no key for an unavailable guest and propagates filesystem failures.
+pub async fn live_folder_key(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> io::Result<Option<PathBuf>> {
     let Some(Place::Wsl(place)) = place else {
-        return canonical_folder_path(folder).await;
+        return canonical_folder_path(folder).await.map(Some);
     };
     let path: Option<String> = sidekicks_platforms::wsl::request_if_running(
         git.spawner(),
@@ -60,10 +72,7 @@ pub async fn listed_folder_key(
         &Request(Work::Key(folder.into())),
     )
     .await?;
-    Ok(distribution_key(
-        place,
-        path.unwrap_or_else(|| folder.to_string_lossy().into_owned()),
-    ))
+    Ok(path.map(|path| distribution_key(place, path)))
 }
 
 /// A key for locks and caches shared across places. Never open the Windows form of a Linux key.

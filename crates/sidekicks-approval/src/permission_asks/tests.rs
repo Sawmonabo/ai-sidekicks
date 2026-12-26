@@ -520,6 +520,7 @@ async fn a_resend_that_finds_its_ask_waiting_hands_the_stored_answer() {
                 project_sessions: vec![approvals.session_id],
             }),
             answered_by_rule: None,
+            agent_notes: None,
         }]
     );
     for (line, expected) in [
@@ -756,5 +757,6 @@ fn plain_allow() -> ProviderPermissionAnswer {
         correction: None,
         made_rule: None,
         answered_by_rule: None,
+        agent_notes: None,
     }
 }

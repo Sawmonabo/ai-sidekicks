@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import type { SessionMemoryReadResponse } from "@ai-sidekicks/contracts/session/inspector";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
@@ -106,8 +106,17 @@ export function MemorySection({
         </div>
       )}
       {explanation}
-      {memory.entries.map(({ path }) => (
-        <SourcePath key={path} path={path} fileRefs={fileRefs} />
+      {memory.entries.map(({ path, sharedProject }) => (
+        <Fragment key={path}>
+          {sharedProject === true ? (
+            <span className="meridian-inspection__note">
+              {name === undefined
+                ? "Project notes shared across accounts"
+                : "Project notes shared across your " + name + " accounts"}
+            </span>
+          ) : null}
+          <SourcePath path={path} fileRefs={fileRefs} />
+        </Fragment>
       ))}
       {memory.listedAtNextStart ? (
         <span className="meridian-inspection__note">Listed from the next message</span>
@@ -116,9 +125,9 @@ export function MemorySection({
         <span className="meridian-inspection__note">
           {memory.homeScope === "sharedAcrossAccounts"
             ? name === undefined
-              ? "Shared across your accounts"
-              : "Shared across your " + name + " accounts"
-            : "This account's own store under ~/.ai-sidekicks/accounts · Import terminal memories from Settings › Providers"}
+              ? "Provider store shared across your accounts"
+              : "Provider store shared across your " + name + " accounts"
+            : "This account’s own provider store"}
         </span>
       </HoverLabel>
     </>

@@ -297,7 +297,7 @@ impl ClaudeSessionTask {
                 }
                 services
                     .inspector_reads
-                    .keep_memory_stores(session_id, handshake.memory_stores.clone());
+                    .keep_memory_stores(live, handshake.memory_stores.clone());
             }
         }
         live.observe_mcp_tool_calls(&routed, &services.self_started.start);

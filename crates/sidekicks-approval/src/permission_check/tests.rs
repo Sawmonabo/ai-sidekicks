@@ -51,7 +51,7 @@ pub(crate) struct CheckFixture {
     pub(crate) postures: Arc<ExecutionPostureService>,
     /// Every rule the rules handed a provider to take out of force, oldest first.
     provider_rule_calls: Arc<Mutex<Vec<RevokeRuleParams>>>,
-    /// The agent-memory folder and the posture files.
+    /// The home for posture files.
     _home: TempDir,
 }
 
@@ -109,6 +109,7 @@ impl CheckFixture {
     /// The provider's ask on the fixture's run for `action`, which keeps session and project rules.
     pub(crate) fn ask(&self, request_id: &str, action: ProviderAskAction) -> ProviderPermissionAsk {
         ProviderPermissionAsk {
+            agent_notes: None,
             session_id: self.approvals.session_id,
             run_id: self.approvals.run_id,
             request_id: request_id.to_owned(),
@@ -268,7 +269,7 @@ impl CheckFixture {
             Err(failure) => panic!("the check failed: {failure}"),
         };
         match verdict {
-            ProviderAskVerdict::Allowed => "allowed".to_owned(),
+            ProviderAskVerdict::Allowed | ProviderAskVerdict::AgentNote(_) => "allowed".to_owned(),
             ProviderAskVerdict::AnsweredByRule(rule) => format!("rule {}", rule.subject),
             ProviderAskVerdict::Denied { refusal } => format!("denied: {refusal}"),
             ProviderAskVerdict::CardRaised(card) => self.card_words(&card.approval_request_id),

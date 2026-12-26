@@ -13,6 +13,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::diagnostics::bound_diagnostic_token;
+use sidekicks_provider::port::permission_ask::AgentNoteGrant;
 use sidekicks_provider::port::plan::PlanRegistration;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -74,6 +75,8 @@ enum AnswerState {
 pub(super) enum UnsentAnswer {
     /// The caller can retry the same answer.
     KeepPending,
+    /// Keep the ask pending for intake's refusal if the grant expires before writing.
+    AgentNote(Arc<AgentNoteGrant>),
     /// A failed hand-off left nobody to retry the refusal.
     StopProcess,
 }
@@ -172,6 +175,7 @@ impl RequestTables {
                 (
                     ClaudeInboundRequestId {
                         wire: id.clone(),
+                        agent_notes: None,
                         withdrawn: request.let_go.clone(),
                     },
                     request.held.clone(),
@@ -386,7 +390,8 @@ pub(super) async fn write_answer(
         (Some(plan), UnsentAnswer::KeepPending) => {
             Some(plan.answer().await.ok_or_else(|| not_held(false))?)
         }
-        (None, UnsentAnswer::KeepPending) | (_, UnsentAnswer::StopProcess) => None,
+        (None, UnsentAnswer::KeepPending)
+        | (_, UnsentAnswer::StopProcess | UnsentAnswer::AgentNote(_)) => None,
     };
     if withdrawn.is_cancelled() || !lock(tables).is_pending(session_id, request_id, admission) {
         return Err(not_held(false));
@@ -400,6 +405,10 @@ pub(super) async fn write_answer(
                 .answer_inbound_request(
                     ClaudeInboundRequestId {
                         wire: request_id.to_owned(),
+                        agent_notes: match &unsent {
+                            UnsentAnswer::AgentNote(grant) => Some(Arc::clone(grant)),
+                            UnsentAnswer::KeepPending | UnsentAnswer::StopProcess => None,
+                        },
                         withdrawn: withdrawn.clone(),
                     },
                     answer,
@@ -425,7 +434,9 @@ pub(super) async fn write_answer(
                 return Err(not_held(false));
             }
             match unsent {
-                UnsentAnswer::KeepPending => *state = AnswerState::Ready,
+                UnsentAnswer::KeepPending | UnsentAnswer::AgentNote(_) => {
+                    *state = AnswerState::Ready
+                }
                 UnsentAnswer::StopProcess => {
                     if close_recording(tables, session_id, request_id, admission) {
                         channel.terminate().await;

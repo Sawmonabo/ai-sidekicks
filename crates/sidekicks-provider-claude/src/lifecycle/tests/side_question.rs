@@ -249,6 +249,8 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         environment,
     };
     let legs = ClaudeSpawnBoundLegs {
+        project_id: None,
+        project_notes: None,
         payer: crate::account::ClaudeSessionAccount::new(
             test_provider_account_id(),
             ProviderAccountFolders::existing(&home, &home).expect("the account is identified"),

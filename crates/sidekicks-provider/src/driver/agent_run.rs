@@ -110,6 +110,10 @@ pub struct AgentSettings {
 /// The checkout's own placement and environment when a workflow runs in a named project.
 #[derive(Clone)]
 pub struct AgentWorkspace {
+    /// The prepared root admitted for this workflow.
+    pub working_folder: Option<PathBuf>,
+    /// The project's registration at admission. A detached or replaced mount loses its notes.
+    pub project: Option<sidekicks_workspace::project::records::AttachedProjectRoot>,
     /// The mount that determines which process server to use.
     pub place: Option<sidekicks_contracts::place::Place>,
     /// The workflow project's environment, empty for a run with no project.
@@ -200,7 +204,9 @@ impl AgentRunSettings {
             && match (self.workspace.as_deref(), workspace) {
                 (None, None) => true,
                 (Some(active), Some(next)) => {
-                    same_place(active.place.as_ref(), next.place.as_ref())
+                    active.working_folder == next.working_folder
+                        && active.project == next.project
+                        && same_place(active.place.as_ref(), next.place.as_ref())
                         && active.project_rows == next.project_rows
                 }
                 _ => false,
@@ -250,8 +256,8 @@ impl AgentSettings {
             .and_then(memory::AgentMemory::active_folder)
     }
 
-    /// Aligns a relaunched conversation with the latest memory switch. Reads a missing head
-    /// only when enabling notes and propagates any failure to read it.
+    /// Align the next launch with its switch. An enabled launch takes a fresh head and
+    /// propagates any failure to read it.
     pub async fn apply_memory_switch(
         &mut self,
         enabled: bool,

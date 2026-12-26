@@ -556,12 +556,12 @@ impl ClaudeShortProcess {
 /// A process's settings alone omit the memory switch set in a settings file's environment.
 /// Ask the dialog in the same home and folder before any agent's instructions are assembled.
 /// This process has no conversation, hooks, user input or model turn.
-pub(super) async fn read_agent_memory_switch(
+pub(super) async fn read_launch_memory(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
     legs: &crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
     model: Option<&str>,
-) -> Result<bool, ClaudeLaunchError> {
+) -> Result<crate::session::memory::ClaudeMemoryLaunch, ClaudeLaunchError> {
     let deadline = tokio::time::Instant::now() + CLAUDE_REQUEST_DEADLINE;
     let session_id = legs.session_id;
     let mut settings = ClaudeSpawnSettings::short_process();
@@ -587,12 +587,13 @@ pub(super) async fn read_agent_memory_switch(
         },
     )
     .await?;
+    let config = legs.default_project_home();
     let process = Arc::clone(&short.process);
     short
         .read_settings(deadline, move |settings| async move {
             let (_, memory) =
                 ClaudeMemoryAnswer::from_settings(&*process, session_id, &settings).await;
-            memory.grants_memory()
+            memory.launch(config.as_deref())
         })
         .await
 }

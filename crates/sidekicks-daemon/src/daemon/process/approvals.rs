@@ -4,7 +4,6 @@
 //! blocks and this machine's registrations. Its follows of the log begin once the start's recovery
 //! pass has settled the runs.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
@@ -27,7 +26,6 @@ use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::run::engine::RunEngine;
-use sidekicks_store::data_folder::agent_memory_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -35,6 +33,7 @@ use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEve
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_store::machine::local::LocalMachine;
 use sidekicks_store::machine::registry::MachineRegistry;
+use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::watch::WorkingFolderWatcher;
 
 use crate::daemon::process::stop::TaskStopFailure;
@@ -65,8 +64,8 @@ pub(crate) struct ApprovalStart {
     pub(crate) postures: Arc<ExecutionPostureService>,
     /// The workflow actions' rules, loaded and checked at the start.
     pub(crate) authorizer: Arc<Authorizer>,
-    /// The daemon's data folder, which holds the agent-memory folder.
-    pub(crate) data_folder: PathBuf,
+    /// The workspace port for looking up notes in the provider's execution place.
+    pub(crate) git: GitRunner,
     /// Where each damaged session's log stops being readable, for a session's driver read.
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
 }
@@ -153,7 +152,7 @@ pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> 
         postures: Arc::clone(&deps.postures),
         machine: Arc::clone(&machines),
         authorizer: Arc::clone(&deps.authorizer),
-        agent_memory_folder: agent_memory_folder(&deps.data_folder),
+        git: deps.git.clone(),
     }));
     let asks = Arc::new(PermissionAsks::new(PermissionAsksDeps {
         reads: Arc::clone(&deps.reads),

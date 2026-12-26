@@ -112,11 +112,11 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     ) -> BoxFuture<'a, Result<ClaudeStartedSession, ClaudeLaunchError>>;
 
     /// Asks the installed build before a saved agent's notes can enter a system prompt.
-    fn allows_agent_memory<'a>(
+    fn memory_for_launch<'a>(
         &'a self,
         legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
         model: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>>;
+    ) -> BoxFuture<'a, Result<crate::session::memory::ClaudeMemoryLaunch, ClaudeLaunchError>>;
 
     /// Reads Settings' local command replies without checking any model.
     fn read_settings_choices(
@@ -406,11 +406,11 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         .boxed()
     }
 
-    fn allows_agent_memory<'a>(
+    fn memory_for_launch<'a>(
         &'a self,
         legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
         model: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>> {
+    ) -> BoxFuture<'a, Result<crate::session::memory::ClaudeMemoryLaunch, ClaudeLaunchError>> {
         async move {
             let environment = crate::spawn::environment::without_interrupted_turn_resume(
                 legs.spawn_environment.clone(),
@@ -424,8 +424,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     environment,
                 )
                 .await?;
-            super::control_only::read_agent_memory_switch(&self.launcher, &executable, legs, model)
-                .await
+            super::control_only::read_launch_memory(&self.launcher, &executable, legs, model).await
         }
         .boxed()
     }

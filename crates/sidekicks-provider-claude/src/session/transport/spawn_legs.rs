@@ -26,6 +26,8 @@ use crate::spawn::settings::ClaudeSessionAdvisor;
 pub(crate) struct ClaudeSpawnBoundLegs {
     /// Original host registration of the account supplying this process's sign-in.
     pub(crate) payer: ClaudeSessionAccount,
+    /// The attached project of the selected checkout. A detached folder cannot share notes.
+    pub(crate) project_id: Option<sidekicks_contracts::project::ProjectId>,
     /// The distribution where this process and its files live.
     pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The latest revision accepted by the running process, inherited by its copies and forks.
@@ -73,6 +75,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) on_mcp_server_status: Option<McpServerStatusProducer>,
     /// The curated credential paths, canonical and absolute, denied to every file tool.
     pub(crate) credential_deny_paths: Vec<CredentialDenyPath>,
+    /// An app directory selected independently of the account or provider's own key.
+    pub(crate) project_notes: Option<Arc<sidekicks_provider::account::memory_import::ProjectNotes>>,
     /// Both spellings of the shared notes folder, retained for sandbox denials even when off.
     pub(crate) memory_folders: Vec<PathBuf>,
     /// Each spelling of the working folder, whose files an agent edits at Sandboxed.

@@ -100,6 +100,7 @@ async fn a_project_rule_kept_in_one_session_reaches_another_live_session_of_the_
                     project_sessions: vec![asking, peer],
                 }),
                 answered_by_rule: None,
+                agent_notes: None,
             }),
         })
         .await

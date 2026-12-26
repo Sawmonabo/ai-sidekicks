@@ -17,11 +17,9 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::SessionSpawnContext;
-use sidekicks_provider::driver::agent_run::AgentRunSettings;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::default_model::read_default_model;
-use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, RequestedEffort, ResolvedModel, ResumeSessionParams, SelectedModel,
     SessionToolServer, SubagentPolicy,
@@ -37,7 +35,7 @@ use crate::capabilities::{read_codex_service_model_catalog, read_codex_turn_cata
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
 use crate::config_read::permission_profiles::{CodexPermissionRequirements, resolve_active_denies};
 use crate::config_read::{FeatureRequirements, read_codex_config, read_codex_requirements};
-use crate::exec_relay::session_environments::require_relay;
+
 use crate::mcp::session_table::CodexLoadedServers;
 use crate::output_speed::{
     choose_speed, compose_codex_service_tier, needs_speed_catalog, resolve_codex_output_speed_level,
@@ -53,8 +51,7 @@ use crate::session::controls::update_codex_turn_defaults;
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
 use crate::session::establishment::mcp_read::CodexCall;
-use crate::session::helper_roles::write_codex_helper_roles;
-use crate::session::memory::{MemoryPolicy, other_home_restriction, read_memory_restriction};
+use crate::session::memory::{MemoryPolicy, other_home_restriction};
 use crate::session::starting_level::CodexSessionConfig;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
@@ -62,6 +59,9 @@ use crate::thread::settings::{
 };
 use crate::thread::view::read_thread_reasoning_effort;
 use crate::transport::connection::CodexAppServerConnection;
+
+mod notes;
+pub(crate) use notes::CodexProjectNotes;
 
 /// What a start or a resume composes the conversation's settings from.
 pub(super) struct CodexSettingsRequest<'params> {
@@ -283,6 +283,11 @@ impl CodexSessionEstablishment {
             tool_servers: request.tool_servers.map_or_default(<[_]>::to_vec),
             // The daemon's spawn context carries no instructions for a conversation.
             base_instructions: None,
+            // Saved agents have only their declared scope, including no notes.
+            project: context
+                .project_id
+                .filter(|_| request.agent_settings.is_none())
+                .map(|id| CodexProjectNotes::new(id, permissions.refreshed.project_default)),
             auto_memory: context.auto_memory,
             memory_restriction: permissions.refreshed.memory_restriction,
         };
@@ -291,112 +296,6 @@ impl CodexSessionEstablishment {
             thread_settings,
             step_bound: context.step_bound,
         })
-    }
-}
-
-impl CodexCall<'_> {
-    /// Reconnects and account moves can prepare a thread before its next run arrives.
-    /// Fail if the payer, checkout or settings cannot be confirmed.
-    pub(in crate::session) async fn current_agent_memory(
-        self,
-        agent: &AgentRunSettings,
-        session_id: SessionId,
-        directory: &Path,
-    ) -> Result<Option<bool>, CodexError> {
-        let _payer = self.hold()?;
-        let context = agent
-            .resolve_context(session_id, self.account)
-            .await
-            .map_err(|cause| CodexError::Driver(DriverError::Internal(cause)))?;
-        self.check()?;
-        if context.working_directory != directory
-            || !agent.matches_storage(
-                directory,
-                self.service.dependencies().guest.as_deref(),
-                context.guest.as_deref(),
-            )
-        {
-            return Err(CodexError::Driver(
-                session_process_unavailable(session_id).into(),
-            ));
-        }
-        Ok(context.auto_memory)
-    }
-
-    /// A pack refresh has no launch readings. Check the selected service first,
-    /// then the other homes that supply managed settings for its current payer.
-    pub(crate) async fn allows_agent_memory(
-        self,
-        services: &CodexServiceRegistry,
-        folder: &Path,
-    ) -> Result<bool, CodexError> {
-        if self.selected_memory_restriction(folder).await?.is_some() {
-            return Ok(false);
-        }
-        let guest = self.service.settings_guest(self.account).await?;
-        let reason =
-            other_home_restriction(services, self.service, self.account, guest.as_ref(), folder)
-                .await?;
-        self.service.check_personal_home()?;
-        self.check()?;
-        Ok(reason.is_none())
-    }
-
-    /// Personal and account homes have already supplied their settings. A switching
-    /// service also loads managed policy from the home that actually runs this thread.
-    pub(crate) async fn switching_memory_restriction(
-        self,
-        folder: &Path,
-    ) -> Result<Option<ComposedText>, CodexError> {
-        if self.service.home().kind != CodexHomeKind::Switching {
-            return Ok(None);
-        }
-        self.selected_memory_restriction(folder).await
-    }
-
-    async fn selected_memory_restriction(
-        self,
-        folder: &Path,
-    ) -> Result<Option<ComposedText>, CodexError> {
-        let rules = if self.service.dependencies().guest.is_some() {
-            PathRules::Posix
-        } else {
-            PathRules::NATIVE
-        };
-        self.check()?;
-        let reason = read_memory_restriction(self.connection, folder, true, rules).await?;
-        self.check()?;
-        Ok(reason)
-    }
-
-    /// Stage memory and the channel grant on the confirmed service and payer.
-    async fn prepare_profile(
-        self,
-        settings: &mut CodexThreadSettings,
-        session_id: SessionId,
-        roles: &Path,
-        replace_roles: bool,
-    ) -> Result<(), CodexError> {
-        let _payer = self.hold()?;
-        if settings.memory_restriction.is_none() && settings.auto_memory != Some(false) {
-            settings.memory_restriction = self
-                .switching_memory_restriction(&settings.working_directory)
-                .await?;
-        }
-        let service = self.service.dependencies();
-        // Agent notes use only the running distribution's mounted data root.
-        let guest = service
-            .guest
-            .as_deref()
-            .map(|home| (home, service.data_folder.as_path()));
-        settings
-            .apply_agent_memory(session_id, roles, guest, replace_roles)
-            .await?;
-        self.check()?;
-        settings.profile_folders.command_channel = Some(
-            require_relay(self.service)?.reserve_channel(session_id, service.guest.as_deref()),
-        );
-        Ok(())
     }
 }
 
@@ -410,10 +309,8 @@ impl CodexSessionRecord {
     ) -> Result<CodexThreadSettings, CodexError> {
         let mut settings = self.thread_settings.clone();
         call.bind_hooks(&mut settings)?;
-        if let Some(agent) = &settings.agent {
-            settings.auto_memory = call
-                .current_agent_memory(agent, self.session_id, &settings.working_directory)
-                .await?;
+        if settings.agent.is_some() || settings.project.is_some() {
+            settings.auto_memory = call.current_memory(&settings, self.session_id).await?;
         }
         if let Some(selected) = destination {
             settings.select_model(selected);
@@ -437,6 +334,9 @@ impl CodexSessionRecord {
         settings.compaction = refreshed.compaction;
         settings.personal_effort = refreshed.personal_effort;
         settings.memory_restriction = refreshed.memory_restriction;
+        if let Some(project) = &mut settings.project {
+            project.defaults = refreshed.project_default;
+        }
         let roles = call
             .service
             .dependencies()
@@ -649,56 +549,6 @@ impl CodexThreadSettings {
             larger_window,
         }
     }
-
-    /// Stages prompts and writable folders together. Rewrites helper files when a changed
-    /// memory switch affects their notes, or when the caller replaces their definitions.
-    pub(crate) async fn apply_agent_memory(
-        &mut self,
-        session_id: SessionId,
-        roles_folder: &Path,
-        guest: Option<(&sidekicks_provider::wsl::GuestHome, &Path)>,
-        replace_roles: bool,
-    ) -> Result<(), CodexError> {
-        let enabled = sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
-            self.effective_auto_memory(),
-            &self.command_environment,
-        );
-        if let Some(agent) = &mut self.agent_settings {
-            agent
-                .apply_memory_switch(enabled, guest.map(|(home, _)| home))
-                .await
-                .map_err(|error| config_error("memory", "the agent's memory", error))?;
-        }
-        let mut changed = replace_roles;
-        if let Some(policy) = &mut self.subagent_policy {
-            changed |= policy
-                .definitions()
-                .iter()
-                .filter_map(|helper| helper.memory.as_ref())
-                .any(|memory| memory.active_folder().is_some() != enabled);
-            if enabled {
-                policy
-                    .enable_memory(guest.map(|(home, _)| home))
-                    .await
-                    .map_err(|error| config_error("memory", "the helpers' memory", error))?;
-            } else {
-                policy.disable_memory();
-            }
-        }
-        let definitions = self
-            .subagent_policy
-            .as_ref()
-            .map_or(&[][..], SubagentPolicy::definitions);
-        if changed {
-            self.helper_roles =
-                write_codex_helper_roles(roles_folder, guest, session_id, definitions)
-                    .await
-                    .map_err(CodexError::Driver)?;
-        }
-        self.profile_folders.memory_folders =
-            crate::agent_list::memory_folders(self.agent_settings.as_ref(), definitions);
-        Ok(())
-    }
 }
 
 /// The thread settings refreshed with its profiles on a resume or fork.
@@ -707,6 +557,8 @@ pub(crate) struct CodexProfileRefresh {
     pub(crate) compaction: CodexCompactionSettings,
     /// Effort for this project in the person's home.
     pub(crate) personal_effort: Option<ProviderToken>,
+    /// Whether this payer's effective settings authorize project notes by default.
+    project_default: crate::session::memory::ProjectDefaults,
     /// A managed setting that prevented memory access, if any.
     pub(crate) memory_restriction: Option<ComposedText>,
 }
@@ -753,6 +605,7 @@ pub(crate) async fn read_codex_personal_permissions(
         .read_on_personal_folder(guest, PersonalFolderRead::Config, read_personal)
         .await?;
     personal.refreshed.compaction = account.refreshed.compaction;
+    personal.refreshed.project_default = account.refreshed.project_default;
     personal.refreshed.memory_restriction = personal
         .refreshed
         .memory_restriction
@@ -808,16 +661,17 @@ async fn read_selected_permissions_on(
         subpath: entry.subpath,
     })
     .collect();
+    let memory = MemoryPolicy::read(
+        &folder.config.memory,
+        &folder.origins,
+        &requirements.features,
+    );
     let mut settings = CodexPersonalPermissions {
         denies,
         writable_roots: Vec::new(),
         refreshed: CodexProfileRefresh {
-            memory_restriction: MemoryPolicy::read(
-                &folder.config.memory,
-                &folder.origins,
-                &requirements.features,
-            )
-            .explanation(
+            project_default: memory.project_default(&folder.config.memory),
+            memory_restriction: memory.explanation(
                 true,
                 &folder.origins,
                 &requirements.features,

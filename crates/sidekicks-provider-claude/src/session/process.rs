@@ -763,12 +763,13 @@ impl ClaudeProcessChannel for ClaudeCodeProcess {
                 response: &answer,
             },
         });
+        let token = request_id.withdrawn;
+        let guard = match request_id.agent_notes {
+            Some(grant) => LineGuard::Control(Arc::clone(&grant.current), token.child_token()),
+            None => LineGuard::Inbound(token),
+        };
         self.input
-            .write_line(
-                line,
-                CLAUDE_REQUEST_DEADLINE,
-                Some(LineGuard::Inbound(request_id.withdrawn)),
-            )
+            .write_line(line, CLAUDE_REQUEST_DEADLINE, Some(guard))
             .boxed()
     }
 

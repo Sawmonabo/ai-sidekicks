@@ -526,6 +526,12 @@ impl ClaudeSessionEstablishment {
     ) -> Result<Option<Weak<()>>, ClaudeEstablishmentError> {
         let admission = live.account.admission();
         let Some(agent) = &self.sources.agent else {
+            if live.spawn_bound_legs.project_notes.is_some()
+                && (!self.sources.current_project_notes(live).await?
+                    || live.inspector_reads.memory_grant(live).is_none())
+            {
+                return Ok(None);
+            }
             return Ok(admission
                 .filter(|(id, _)| id == &params.provider_account_id && runs_as_asked(live, params))
                 .map(|(_, admission)| admission));
@@ -575,8 +581,16 @@ impl ClaudeSessionEstablishment {
             )
             .into());
         }
+        if let Some(notes) = &legs.project_notes {
+            notes
+                .verify()
+                .await
+                .map_err(ClaudeEstablishmentError::AgentMemory)?;
+        }
         let may_read = legs.auto_memory != Some(false) && reads.memory_grant(live).is_some();
         let reusable = same_payer
+            && (legs.agent_settings.is_some() || context.project_id == legs.project_id)
+            && (legs.project_notes.is_none() || may_read)
             && context.auto_memory == legs.auto_memory
             && (!legs.uses_agent_memory() || legs.has_active_agent_memory() == may_read)
             && reads.accepts_turn(live)

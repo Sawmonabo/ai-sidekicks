@@ -4,6 +4,8 @@
 //! at any depth reads; a request is read by its `subtype` first, then by that subtype's own struct.
 //! A frame nothing can take is recorded, since its sender waits on an answer that never comes.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::value::RawValue;
@@ -13,6 +15,7 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
+use sidekicks_provider::port::permission_ask::AgentNoteGrant;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +44,8 @@ pub(crate) struct ClaudeInboundRequestId {
     pub(crate) wire: String,
     /// Set as soon as the reader observes withdrawal, replacement or process exit.
     pub(crate) withdrawn: CancellationToken,
+    /// Set only for an automatic answer to a note request.
+    pub(crate) agent_notes: Option<Arc<AgentNoteGrant>>,
 }
 
 impl ClaudeInboundRequestId {
@@ -49,6 +54,7 @@ impl ClaudeInboundRequestId {
         Self {
             wire,
             withdrawn: CancellationToken::new(),
+            agent_notes: None,
         }
     }
 }

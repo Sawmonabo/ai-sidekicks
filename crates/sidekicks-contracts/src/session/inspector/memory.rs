@@ -18,7 +18,7 @@ pub enum SessionMemoryEntryKind {
     Folder,
 }
 
-/// One memory file or folder the provider reported for this session.
+/// One memory path reported by the provider or actively granted to this project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionMemoryEntry {
@@ -26,6 +26,9 @@ pub struct SessionMemoryEntry {
     pub path: FilesystemPath,
     /// Whether it is a file or a folder.
     pub kind: SessionMemoryEntryKind,
+    /// This folder holds app notes for this project across accounts in this installation.
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    pub shared_project: bool,
 }
 
 /// The provider's own answer behind the `Auto memory` switch: `read` with whether it is on,

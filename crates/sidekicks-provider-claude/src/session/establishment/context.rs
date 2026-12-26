@@ -133,6 +133,7 @@ pub(crate) async fn resolve_claude_spawn_context(
         None => ClaudeAccountFolders::from(&registered),
     };
     Ok(ClaudeSpawnContext {
+        project_id: context.project_id,
         payer: ClaudeSessionAccount::new(provider_account_id, registered),
         guest: context.guest,
         working_directory: context.working_directory,

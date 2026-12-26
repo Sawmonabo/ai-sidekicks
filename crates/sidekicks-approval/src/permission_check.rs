@@ -2,11 +2,10 @@
 //! of the app's own tools, and a workflow start an agent asks for. Nothing is cached; each check
 //! reads the rules, the level and the posture as they stand.
 //!
-//! - A provider ask is answered by the daemon where it has an answer, in this order: the answers
-//!   the daemon gives itself (a provider's background work refused, an agent's own memory note
-//!   allowed), a block in force, a correction carried out once, an allow in force where an allow
-//!   may stand; else its card is raised, and no level answers it in the reviewer's place. Its
-//!   command line is read once, and that reading serves every step.
+//! - A provider ask first respects disabled tools, background work refusals and blocks.
+//!   Its explicit permissions and corrections take priority over the automatic grant
+//!   for the asking agent's own notes. Otherwise the person gets a card at any level.
+//!   The command line is read once for all these decisions.
 //! - A call of the app's own tools is gated by the run's level: refused when its run is not
 //!   running, allowed at the levels that never ask, answered by the session rule over the tool the
 //!   daemon keeps where one is in force, and else its card is raised, offering that rule. A
@@ -19,7 +18,6 @@
 
 use std::error::Error;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -51,7 +49,8 @@ use sidekicks_provider::callback_tools::host::{
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::port::permission_ask::{
-    DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, ProviderAskAction, ProviderPermissionAsk,
+    AgentNoteGrant, DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, ProviderAskAction,
+    ProviderPermissionAsk,
 };
 use sidekicks_provider::run::posture::{ExecutionPostureService, PendingToolAccess};
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
@@ -62,6 +61,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::machine::registry::{MachineRegistry, MachineRegistryReadError};
 use sidekicks_workflow::runs::step_action::{StepAction, StepActionCheck};
+use sidekicks_workspace::git::process::GitRunner;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
@@ -74,7 +74,7 @@ use crate::callback_tool_approvals::{
     CANCELED_REFUSAL, CANCELED_STEP_REFUSAL, decided_outcome, deny_by_policy,
 };
 use crate::permission_asks::REMOVED_SERVER_REFUSAL;
-use crate::provider_ask_answers::{ProviderAskAnswer, answer_provider_ask};
+use crate::provider_ask_answers::allows_agent_note;
 use crate::request_create::{
     ApprovalRequestCreateRequest, ApprovalRequestOrigin, ApprovalResourceDescriptor,
 };
@@ -108,6 +108,8 @@ pub(crate) const WORKFLOW_START_REFUSAL: &str =
 pub(crate) enum ProviderAskVerdict {
     /// The daemon allows it with no card: a policy's allow or a correction carried out.
     Allowed,
+    /// The caller holds a live grant for this note.
+    AgentNote(Arc<AgentNoteGrant>),
     /// An allow in force on its subject answers it.
     AnsweredByRule(ProviderAskRule),
     /// The daemon refuses it with no card.
@@ -193,8 +195,8 @@ pub struct PermissionCheckDeps {
     pub machine: Arc<MachineRegistry>,
     /// The machine's workflow rules.
     pub authorizer: Arc<Authorizer>,
-    /// The one all-projects agent-memory folder.
-    pub agent_memory_folder: PathBuf,
+    /// Resolves note paths where the asking process runs.
+    pub git: GitRunner,
 }
 
 /// The one gate every sensitive action passes; shared by `Arc`.
@@ -271,19 +273,8 @@ impl PermissionCheck {
                 }
             })
             .await?;
-        let designed = answer_provider_ask(
-            &ask.action,
-            ask.is_asked_by_rule,
-            reading.command_refusal,
-            &self.deps.agent_memory_folder,
-        )
-        .await?;
-        match designed {
-            Some(ProviderAskAnswer::Allow) => return Ok(ProviderAskVerdict::Allowed),
-            Some(ProviderAskAnswer::Deny { reason }) => {
-                return Ok(ProviderAskVerdict::Denied { refusal: reason });
-            }
-            None => {}
+        if let Some(refusal) = reading.command_refusal {
+            return Ok(ProviderAskVerdict::Denied { refusal });
         }
         let description = reading.description;
         let rule = match description.rule_subject.as_ref() {
@@ -348,6 +339,14 @@ impl PermissionCheck {
             && decision != Some(McpToolDecision::Ask)
         {
             return Ok(ProviderAskVerdict::AnsweredByRule(rule));
+        }
+        if decision.is_none()
+            && !ask.is_provider_flagged
+            && ask.correction_of.is_none()
+            && let Some(grant) = &ask.agent_notes
+            && allows_agent_note(&self.deps.git, grant, &ask.action, ask.is_asked_by_rule).await?
+        {
+            return Ok(ProviderAskVerdict::AgentNote(Arc::clone(grant)));
         }
         refuse_withdrawn(withdrawal)?;
         let card = self

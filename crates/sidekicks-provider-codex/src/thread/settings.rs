@@ -131,6 +131,8 @@ pub(crate) struct CodexThreadSettings {
     pub(crate) base_instructions: Option<String>,
     /// The session choice or shared app default, preserved across a temporary restriction.
     pub(crate) auto_memory: Option<bool>,
+    /// The attached checkout and any project grant installed on this thread.
+    pub(crate) project: Option<crate::session::establishment::settings::CodexProjectNotes>,
     /// Managed disablement on the applicable homes at the last launch or refresh.
     pub(crate) memory_restriction: Option<ComposedText>,
 }
@@ -611,10 +613,12 @@ fn compose_thread_members(
         approval_policy: level_settings.approval_policy.into(),
         approvals_reviewer: level_settings.approvals_reviewer.into(),
         base_instructions: settings.base_instructions.clone(),
-        developer_instructions: settings
-            .agent_settings
-            .as_ref()
-            .and_then(agent_instructions),
+        developer_instructions: settings.note_instructions(
+            settings
+                .agent_settings
+                .as_ref()
+                .and_then(agent_instructions),
+        ),
         config,
     }
 }

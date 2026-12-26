@@ -48,6 +48,7 @@ struct CodexSessionView {
     skill_pack: Arc<SkillPack>,
     cwd: Option<String>,
     daybreak: crate::daybreak::Daybreak,
+    project_notes: Option<Arc<sidekicks_provider::account::memory_import::ProjectNotes>>,
     memory_restriction: Option<ComposedText>,
     loaded_memory: Option<bool>,
     requested_memory: Option<bool>,
@@ -86,6 +87,8 @@ pub(crate) struct CodexConversationView {
     /// The folder the conversation's latest start, resume or fork reply named, `None` where it
     /// named none.
     pub(crate) cwd: Option<String>,
+    /// Only the project folder granted on the currently loaded conversation.
+    pub(crate) project_notes: Option<Arc<sidekicks_provider::account::memory_import::ProjectNotes>>,
     /// The managed setting that prevented this launch from enabling memory.
     pub(crate) memory_restriction: Option<ComposedText>,
     /// The effective switch the loaded conversation started with.
@@ -146,6 +149,7 @@ impl CodexSessionView {
             skill_pack: Arc::clone(&record.thread_settings.skill_pack),
             cwd: record.thread_paths.cwd.clone(),
             daybreak: record.daybreak,
+            project_notes: record.thread_settings.project_notes().cloned(),
             memory_restriction: record.thread_settings.memory_restriction.clone(),
             loaded_memory: record.thread_settings.effective_auto_memory(),
             requested_memory: record.thread_settings.auto_memory,
@@ -187,6 +191,11 @@ impl CodexSessionView {
             && self.requested_memory == record.thread_settings.auto_memory
             && (record.is_config_fork_owed
                 || (self.loaded_memory == record.thread_settings.effective_auto_memory()
+                    && match (&self.project_notes, record.thread_settings.project_notes()) {
+                        (Some(shown), Some(granted)) => Arc::ptr_eq(shown, granted),
+                        (None, None) => true,
+                        _ => false,
+                    }
                     && self.memory_restriction == record.thread_settings.memory_restriction))
             && self.run_id == record.sole_active_run()
             && self.reasoning_effort == record.thread_settings.applied_effort
@@ -234,6 +243,7 @@ impl CodexSessionViews {
             && Arc::ptr_eq(&view.service, &record.service)
         {
             next.loaded_memory = view.loaded_memory;
+            next.project_notes.clone_from(&view.project_notes);
             next.memory_restriction.clone_from(&view.memory_restriction);
         }
         // Model, speed and open-turn reports on the same listener do not
@@ -351,6 +361,7 @@ impl CodexSessionViews {
                 provider_account_id: view.provider_account_id.clone(),
                 working_directory: view.working_directory.clone(),
                 cwd: view.cwd.clone(),
+                project_notes: view.project_notes.clone(),
                 memory_restriction: view.memory_restriction.clone(),
                 loaded_memory: view.loaded_memory,
                 requested_memory: view.requested_memory,

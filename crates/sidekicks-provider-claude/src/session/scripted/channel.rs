@@ -281,7 +281,12 @@ impl ClaudeProcessChannel for ScriptedChannel {
         request_id: ClaudeInboundRequestId,
         answer: Box<RawValue>,
     ) -> BoxFuture<'_, ClaudeWriteAttempt> {
-        if request_id.withdrawn.is_cancelled() {
+        if request_id.withdrawn.is_cancelled()
+            || request_id
+                .agent_notes
+                .as_ref()
+                .is_some_and(|grant| !(grant.current)())
+        {
             return async {
                 ClaudeWriteAttempt::Failed {
                     delivery: ClaudeWriteDelivery::Unsent,

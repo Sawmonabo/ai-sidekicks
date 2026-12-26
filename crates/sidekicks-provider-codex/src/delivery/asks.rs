@@ -581,6 +581,7 @@ impl CodexAskHandOff {
             .map(str::to_owned);
         let tool_call_id = read_non_empty_string(&params, "itemId").map(str::to_owned);
         let ask = ProviderPermissionAsk {
+            agent_notes: None,
             // Codex still asked after applying its native mode, or supplied no identity.
             is_provider_flagged: request.method == CodexRoutedMethod::ElicitationRequest
                 && mcp_tool

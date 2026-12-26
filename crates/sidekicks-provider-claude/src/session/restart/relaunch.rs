@@ -69,12 +69,14 @@ impl ClaudeSessionRestarts {
             .upgrade()
             .ok_or_else(unavailable)?
             .starts
-            .allows_agent_memory(legs, Some(&model))
+            .memory_for_launch(legs, Some(&model))
             .await?;
         if admission.strong_count() == 0 || self.routes.turn_mark(session_id) != turn {
             return Err(unavailable().into());
         }
-        if allowed == legs.has_active_agent_memory() {
+        if (allowed.agents && legs.uses_agent_memory()) == legs.has_active_agent_memory()
+            && allowed.project == legs.project_notes.is_some()
+        {
             return Ok(live);
         }
         let reason = ClaudeRelaunch::Model {

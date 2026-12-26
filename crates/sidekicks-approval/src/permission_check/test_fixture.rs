@@ -48,7 +48,7 @@ pub struct TestPermissionCheck {
 }
 
 /// The rules and the check over the database at `path`, recording through `events` and `writer`,
-/// raising cards through `approvals`, with the posture files and the agent-memory folder in
+/// raising cards through `approvals`, with the posture files in
 /// `home`, deciding workflow starts by `authorizer`, the built-in rules where `None`.
 pub fn test_permission_check(
     path: &Path,
@@ -108,7 +108,7 @@ pub fn test_permission_check(
             authorizer
                 .unwrap_or_else(|| Authorizer::load_built_in().expect("the built-in rules load")),
         ),
-        agent_memory_folder: home.to_path_buf(),
+        git: sidekicks_workspace::git::process::test_git_runner(),
     }));
     TestPermissionCheck {
         rules,

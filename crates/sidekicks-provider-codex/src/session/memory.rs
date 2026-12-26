@@ -39,8 +39,7 @@ mod conversation_modes;
 mod policy;
 
 pub(super) use policy::{
-    CodexMemorySwitchConfig, MemoryPolicy, other_home_restriction,
-    restriction as read_memory_restriction,
+    CodexMemorySwitchConfig, MemoryPolicy, ProjectDefaults, launch_policy, other_home_restriction,
 };
 
 // Pinned conversations keep their own payer. A dormant conversation in a switching home
@@ -164,7 +163,7 @@ impl CodexDriver {
         let mut pending = None;
         // Only the live thread's feature list includes its session flags. A fresh default
         // cannot describe the current thread or a change still waiting for a fork.
-        let loaded = if let Some(view) = live {
+        let loaded = if let Some(view) = &live {
             match feature_switch(connection, Some(view.thread_id.clone())).await {
                 Ok(feature) => {
                     if feature.is_some()
@@ -212,6 +211,46 @@ impl CodexDriver {
             self.sessions.views.thread_paths(session.session_id),
         )
         .await?;
+        let service = home.service.dependencies();
+        sidekicks_provider::account::memory_import::ProjectNotes::exclude_reported(
+            &service.data_folder,
+            service.guest.as_deref(),
+            &mut response.entries,
+        )
+        .map_err(internal)?;
+        if enabled == Some(true)
+            && loaded.is_some()
+            && let Some(view) = live
+            && let Some(notes) = view.project_notes
+            && view.memory_restriction.is_none()
+            && home
+                .launch_restriction(&self.registry, Path::new(&folder))
+                .await?
+                .is_none()
+            && notes
+                .current(
+                    &service.pool,
+                    session.session_id,
+                    &view.working_directory,
+                    service.guest.as_deref(),
+                )
+                .await
+                .map_err(internal)?
+            && self
+                .sessions
+                .views
+                .conversation(session.session_id)
+                .is_some_and(|current| {
+                    current.thread_id == view.thread_id
+                        && current.provider_account_id == home.account
+                        && Arc::ptr_eq(&current.service, &home.service)
+                        && current
+                            .project_notes
+                            .is_some_and(|grant| Arc::ptr_eq(&grant, &notes))
+                })
+        {
+            notes.list(&mut response.entries).map_err(internal)?;
+        }
         home.check()?;
         response.auto_memory.requested = session.auto_memory;
         response.auto_memory.enabled_at_next_turn = pending.filter(|value| Some(*value) != enabled);
@@ -261,6 +300,7 @@ async fn compose_codex_memory_read(
             Ok(SessionMemoryEntry {
                 path: FilesystemPath::new(path).map_err(internal)?,
                 kind,
+                shared_project: false,
             })
         })
         .collect::<Result<Vec<_>, DriverError>>()?;
@@ -456,6 +496,7 @@ mod tests {
 
     fn row(path: &str, kind: SessionMemoryEntryKind) -> SessionMemoryEntry {
         SessionMemoryEntry {
+            shared_project: false,
             path: sidekicks_contracts::free_form_string::FilesystemPath::new(path.to_owned())
                 .expect("a path"),
             kind,

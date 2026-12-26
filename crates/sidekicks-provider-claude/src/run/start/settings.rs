@@ -43,7 +43,8 @@ impl ClaudeRunStart {
         params: &StartRunParams,
     ) -> Result<Arc<LiveClaudeSession>, DriverError> {
         let legs = &live.spawn_bound_legs;
-        if legs.auto_memory == Some(false) || !legs.uses_agent_memory() {
+        if legs.auto_memory == Some(false) || !legs.uses_agent_memory() && legs.project_id.is_none()
+        {
             return Ok(live);
         }
         let model = changed_model(&live, &lock(&live.settings), params);

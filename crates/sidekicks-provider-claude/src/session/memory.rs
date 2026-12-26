@@ -2,6 +2,8 @@
 //! `get_memory_dialog` reply, the switch a session reads from what its processes answered, and when
 //! a press takes effect.
 
+use std::path::PathBuf;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::inspector::{SessionAutoMemory, SessionAutoMemoryReading};
@@ -10,6 +12,15 @@ use sidekicks_provider::lenient_json::read_lenient;
 
 use crate::session::inspector_reads::ClaudeKeptMemory;
 
+/// What this launch may activate after its native policy and dialog checks.
+#[derive(Default)]
+pub(crate) struct ClaudeMemoryLaunch {
+    /// The active switch also controls notes for named agents.
+    pub(crate) agents: bool,
+    /// Only a provider default can move to this attached project's app directory.
+    pub(crate) project: bool,
+}
+
 /// The settings key that turns Claude Code's auto memory on or off.
 pub(crate) const CLAUDE_AUTO_MEMORY_SETTING: &str = "autoMemoryEnabled";
 
@@ -17,6 +28,14 @@ pub(crate) const CLAUDE_AUTO_MEMORY_SETTING: &str = "autoMemoryEnabled";
 #[derive(Deserialize)]
 struct MemoryDialogReply {
     auto_memory: AutoMemoryRow,
+    #[serde(default, deserialize_with = "read_lenient")]
+    folders: Option<Vec<DialogFolder>>,
+}
+
+#[derive(Deserialize)]
+struct DialogFolder {
+    kind: String,
+    path: PathBuf,
 }
 
 // The dialog's `Auto-memory` row, each member read only in the shape Claude Code sends it.
@@ -33,11 +52,20 @@ struct AutoMemoryRow {
 /// Claude Code's answer behind the switch in a `get_memory_dialog` `reply`, its state text as
 /// Claude Code wrote it; `Unread` where the reply is absent or its `auto_memory` row lacks a
 /// boolean `enabled` or `toggleable`.
-pub(crate) fn read_claude_memory_dialog(reply: Option<&RawValue>) -> SessionAutoMemoryReading {
-    let row = reply
-        .and_then(|reply| serde_json::from_str::<MemoryDialogReply>(reply.get()).ok())
-        .map(|reply| reply.auto_memory);
-    match row {
+pub(crate) fn read_claude_memory_dialog(
+    reply: Option<&RawValue>,
+) -> (SessionAutoMemoryReading, Option<PathBuf>) {
+    let reply = reply.and_then(|reply| serde_json::from_str::<MemoryDialogReply>(reply.get()).ok());
+    let folder = reply.as_ref().and_then(|answer| {
+        let mut folders = answer
+            .folders
+            .as_ref()?
+            .iter()
+            .filter(|folder| folder.kind == "auto");
+        let path = &folders.next()?.path;
+        folders.next().is_none().then(|| path.clone())
+    });
+    let reading = match reply.map(|reply| reply.auto_memory) {
         Some(AutoMemoryRow {
             enabled: Some(enabled),
             toggleable: Some(can_change),
@@ -52,7 +80,8 @@ pub(crate) fn read_claude_memory_dialog(reply: Option<&RawValue>) -> SessionAuto
             can_change: None,
             status: None,
         },
-    }
+    };
+    (reading, folder)
 }
 
 /// The session's `Auto memory` switch: the answer its last process gave, or `listedAtNextStart`
@@ -116,7 +145,7 @@ mod tests {
         let kept = ClaudeKeptMemory {
             files: Vec::new(),
             stores: Vec::new(),
-            auto_memory: read_claude_memory_dialog(Some(&*reply)),
+            auto_memory: read_claude_memory_dialog(Some(&*reply)).0,
             applied_switch: Some(true),
             pending_switch: None,
         };

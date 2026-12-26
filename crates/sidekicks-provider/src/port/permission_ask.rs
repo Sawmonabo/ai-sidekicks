@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::iter;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use sidekicks_contracts::approval::{ApprovalRequestId, RememberedScopeKind};
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
 };
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -192,10 +194,44 @@ impl CommandRuleOffer {
     }
 }
 
+/// The asking agent's own All projects folder and the authorization for this invocation.
+/// Never persisted, including when an ordinary approval has to be recovered.
+pub struct AgentNoteGrant {
+    /// Direct path in the provider's execution place.
+    pub folder: PathBuf,
+    /// The same folder through a provider's verified account-home link.
+    pub alias: Option<PathBuf>,
+    /// The distribution for Linux paths when the daemon runs on Windows.
+    pub place: Option<Place>,
+    /// Whether the original invocation, payer and memory switch still permit these notes.
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl PartialEq for AgentNoteGrant {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.current, &other.current)
+            && self.folder == other.folder
+            && self.alias == other.alias
+            && self.place == other.place
+    }
+}
+
+impl Eq for AgentNoteGrant {}
+
+impl std::fmt::Debug for AgentNoteGrant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentNoteGrant")
+            .finish_non_exhaustive()
+    }
+}
+
 /// One ask a provider holds a tool call on: the tool, its input as the provider sent it, the
 /// provider's own request id the answer goes back under, and its prompt where it sent one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderPermissionAsk {
+    /// Set only by the driver for a file tool of an agent with active notes.
+    pub agent_notes: Option<Arc<AgentNoteGrant>>,
     /// The session.
     pub session_id: SessionId,
     /// The run that asks.
@@ -273,6 +309,8 @@ pub const DECLINED_REFUSAL: &str = "The person declined this call.";
 pub enum ProviderPermissionAnswer {
     /// The call may go on.
     Allow {
+        /// Only an automatic note allowance requires the original memory grant at delivery.
+        agent_notes: Option<Arc<AgentNoteGrant>>,
         /// The command or path as the person corrected it.
         correction: Option<ProviderAnswerCorrection>,
         /// The rule the answer made.

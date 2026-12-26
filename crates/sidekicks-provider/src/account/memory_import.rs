@@ -38,7 +38,10 @@ use crate::driver::ProviderDescriptor;
 use crate::driver::contract::account::{MemoryImportTarget, ProviderMemoryImportLegs};
 use crate::wsl::{GuestHome, GuestTarget, Request};
 
+mod project;
 mod scope;
+
+pub use project::ProjectNotes;
 
 use scope::ImportReport;
 pub use scope::{ImportSelection, project_notes};
@@ -476,6 +479,21 @@ fn folder_name(name: &str) -> io::Result<&str> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(name)
+}
+
+/// Open a note directory beneath its captured project or data root. Creation
+/// is reserved for the app's own destinations. Never traverse a replaced ancestor.
+pub(crate) fn note_directory(
+    root: &Path,
+    folder: &Path,
+    create: bool,
+) -> io::Result<Option<HeldFolder>> {
+    let Some(chain) = FolderChain::open(root, folder, create)? else {
+        return Ok(None);
+    };
+    let held = HeldFolder::open_stored(root, folder)?;
+    chain.verify()?;
+    Ok(Some(held))
 }
 
 impl FolderChain {

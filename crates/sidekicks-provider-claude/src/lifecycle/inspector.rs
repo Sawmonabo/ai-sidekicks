@@ -86,10 +86,11 @@ impl ClaudeDriver {
             }
             None => None,
         };
-        let is_live = parts.is_some_and(|parts| parts.slots().live_session(session_id).is_some());
+        let live = parts.and_then(|parts| parts.slots().live_session(session_id));
+        let is_live = live.is_some();
         let auto_memory = read_claude_auto_memory(kept.as_ref(), session.auto_memory, is_live);
         let home = FilesystemPath::new(folder.to_string_lossy().into_owned()).map_err(internal)?;
-        let entries = kept
+        let mut entries: Vec<_> = kept
             .iter()
             .flat_map(|kept| {
                 let files = kept
@@ -105,8 +106,30 @@ impl ClaudeDriver {
             .map(|(path, kind)| SessionMemoryEntry {
                 path: path.clone(),
                 kind,
+                shared_project: false,
             })
             .collect();
+        sidekicks_provider::account::memory_import::ProjectNotes::exclude_reported(
+            &self.sources.data_folder,
+            guest.as_deref(),
+            &mut entries,
+        )
+        .map_err(internal)?;
+        if let Some(live) = live
+            && let Some(notes) = &live.spawn_bound_legs.project_notes
+        {
+            let grant = live.inspector_reads.memory_grant(&live);
+            if let Some(grant) = grant
+                && self
+                    .sources
+                    .current_project_notes(&live)
+                    .await
+                    .map_err(internal)?
+                && grant()
+            {
+                notes.list(&mut entries).map_err(internal)?;
+            }
+        }
         Ok(SessionMemoryReadResponse {
             session_id,
             home,
