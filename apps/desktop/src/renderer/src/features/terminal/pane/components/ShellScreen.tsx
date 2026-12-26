@@ -17,6 +17,8 @@ import { useFindKeybindings } from "#renderer/registries/keybindings/hooks/useFi
 import { pasteInWindow } from "#renderer/services/platform/clipboard/paste.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { XtermTerminalAdapter } from "../../emulator/xterm/adapter.js";
@@ -92,6 +94,13 @@ export function ShellScreen(props: {
       scroll: adapter.scroll,
       clear: () => {
         adapter.clear();
+        // The view clears even offline. This only retires an output choice,
+        // never sends input or takes control of the terminal.
+        void callDaemon(props.bridge, "terminal.appearance.report", {
+          source: "clearedPane",
+          sessionId: heldIdAsWireId(sessionStore.sessionId),
+          terminalId: props.terminalId,
+        });
         if (isFinding) {
           adapter.clearFind();
           setMatches(NO_MATCHES);

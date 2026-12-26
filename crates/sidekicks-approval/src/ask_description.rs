@@ -120,6 +120,7 @@ pub(crate) fn describe_provider_ask(
         rule_subject: derived_subject,
         may_allow_stand,
         resource_descriptor: ApprovalResourceDescriptor {
+            terminal: None,
             subject: subject.unwrap_or_else(|| scope.clone()),
             command_rule: ask.command_rule.clone(),
             standing_allow_offered,

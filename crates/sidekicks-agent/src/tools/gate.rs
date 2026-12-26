@@ -12,7 +12,7 @@ pub enum CallbackToolGate {
     Read,
     /// It acts, gated first by the calling run's level.
     Level,
-    /// It writes an exact command to a shared login shell outside the provider process.
+    /// It needs the person’s direction or a handle issued by their approved command.
     SharedShell,
 }
 

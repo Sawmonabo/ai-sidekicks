@@ -59,7 +59,8 @@ export function approvalCommandRows(input: ApprovalCommandInput): readonly Appro
     if (!offersAnAnswer(record, input)) {
       continue;
     }
-    if (canApproveOnce(input.draftFor?.(record.id).read())) {
+    // Terminal approval requires the visible target and action on its card.
+    if (!record.terminal && canApproveOnce(input.draftFor?.(record.id).read())) {
       rows.push(answerRow("approve", "Approve once", record));
     }
     rows.push(answerRow("reject", "Decline", record));

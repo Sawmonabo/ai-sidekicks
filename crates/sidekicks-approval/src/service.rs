@@ -32,6 +32,7 @@ use sidekicks_contracts::approval::{
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::terminal::TerminalDirection;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -111,8 +112,8 @@ pub(crate) struct RaisedCardKey {
 /// take-back, or left unsettled by the daemon's stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RaisedRequestSettlement {
-    /// The person approved it.
-    Approved,
+    /// The person approved it, with a target only for a terminal action.
+    Approved(Option<TerminalDirection>),
     /// The person declined it.
     Rejected {
         /// The `why not` words, where the person typed any.
@@ -163,6 +164,8 @@ pub(crate) struct ResolveAnswer<'request> {
     pub(crate) effective_scope: Option<&'request ApprovalScope>,
     /// The command or path as the person corrected it, on an approval.
     pub(crate) edited_action: Option<&'request NonEmptyText>,
+    /// Which terminal and range were approved.
+    pub(crate) terminal: Option<&'request TerminalDirection>,
     /// The `why not` words, on a decline.
     pub(crate) decline_reason: Option<&'request NonEmptyText>,
     /// The rule the answer asks for.
@@ -178,6 +181,7 @@ impl<'request> ResolveAnswer<'request> {
                 client_resolution_id,
                 effective_scope,
                 edited_action,
+                terminal,
                 remembered_scope,
                 ..
             } => Self {
@@ -185,6 +189,7 @@ impl<'request> ResolveAnswer<'request> {
                 client_resolution_id,
                 decision: ApprovalDecision::Approved,
                 effective_scope: effective_scope.as_ref(),
+                terminal: terminal.as_ref(),
                 edited_action: edited_action.as_ref(),
                 decline_reason: None,
                 remembered_scope: remembered_scope.as_ref(),
@@ -201,6 +206,7 @@ impl<'request> ResolveAnswer<'request> {
                 client_resolution_id,
                 decision: ApprovalDecision::Rejected,
                 effective_scope: effective_scope.as_ref(),
+                terminal: None,
                 edited_action: None,
                 decline_reason: decline_reason.as_ref(),
                 remembered_scope: remembered_scope.as_ref(),
@@ -433,6 +439,7 @@ impl ApprovalService {
             device_id: device_id.clone(),
             client_resolution_id: answer.client_resolution_id.clone(),
             remembered_scope: answer.remembered_scope.cloned(),
+            terminal: answer.terminal.cloned(),
             edited_action: answer.edited_action.cloned(),
             decline_reason: answer.decline_reason.cloned(),
         };
@@ -443,6 +450,7 @@ impl ApprovalService {
             decision: answer.decision,
             effective_scope,
             asked_scope: answer.remembered_scope.cloned(),
+            terminal: answer.terminal.cloned(),
             edited_action: answer.edited_action.cloned(),
             decline_reason: answer.decline_reason.cloned(),
             resolved_at: resolved_at.clone(),
@@ -477,7 +485,10 @@ impl ApprovalService {
             Some(ask_id) => !is_ask_held(run_id, ask_id),
             None => !self.raised_cards.is_armed(&raised_key),
         });
-        if run_id.is_none() && !self.raised_cards.is_armed(&raised_key) {
+        let directs_terminal = stored.resource_descriptor.terminal.is_some();
+        if (directs_terminal && is_orphaned)
+            || (run_id.is_none() && !self.raised_cards.is_armed(&raised_key))
+        {
             self.cancel(&stored).await?;
             return Err(approval_request_canceled(approval_request_id).into());
         }
@@ -536,17 +547,24 @@ impl ApprovalService {
             } else {
                 None
             };
+        // An approved terminal dispatch must see the run after this hold
+        // ends, while any independent holds remain in force.
+        if directs_terminal && let Some(run) = run_id {
+            self.run_holds.reconcile_or_log(run).await;
+        }
         self.raised_cards.settle_all(
             &raised_key,
             match answer.decision {
-                ApprovalDecision::Approved => RaisedRequestSettlement::Approved,
+                ApprovalDecision::Approved => {
+                    RaisedRequestSettlement::Approved(resolution.terminal.clone())
+                }
                 ApprovalDecision::Rejected => RaisedRequestSettlement::Rejected {
                     decline_reason: resolution.decline_reason.clone(),
                     resolved_at: resolved_at.clone(),
                 },
             },
         );
-        if let Some(run_id) = run_id {
+        if let Some(run_id) = run_id.filter(|_| !directs_terminal) {
             if is_orphaned {
                 self.run_holds.reconcile_or_log(run_id).await;
             } else {
@@ -760,6 +778,7 @@ pub(crate) fn resolved_answer_of(
                     None
                 },
                 asked_scope: resolution.asked_scope,
+                terminal: resolution.terminal,
                 edited_action: resolution.edited_action,
                 decline_reason: resolution.decline_reason,
                 resolved_at: resolution.resolved_at,
@@ -787,6 +806,7 @@ fn answer_settled(
                 && &resolution.effective_scope
                     == answer.effective_scope.unwrap_or(&stored.scope)
                 && resolution.asked_scope.as_ref() == answer.remembered_scope
+                && resolution.terminal.as_ref() == answer.terminal
                 && resolution.edited_action.as_ref() == answer.edited_action
                 && resolution.decline_reason.as_ref() == answer.decline_reason =>
         {
@@ -817,6 +837,18 @@ fn refuse_unfit_answer(
             reason,
         ))
     };
+    let requested = stored
+        .resource_descriptor
+        .terminal
+        .as_ref()
+        .filter(|_| answer.decision == ApprovalDecision::Approved);
+    if !matches!((requested, answer.terminal), (None, None))
+        && !requested
+            .zip(answer.terminal)
+            .is_some_and(|(target, choice)| target.accepts(choice))
+    {
+        return refuse(ApprovalResolutionInvalidReason::SubjectMismatch);
+    }
     if effective_scope != &stored.scope {
         return refuse(ApprovalResolutionInvalidReason::EffectiveScopeBroader);
     }

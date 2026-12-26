@@ -240,32 +240,16 @@ impl SessionToolExecutor {
     ) -> Result<String, AgentToolError> {
         let caller = &call.session_id;
         let name = call.tool_name.as_str();
-        if call.terminal.is_some() && matches!(name, shell::LIST | shell::RUN | shell::WAIT) {
-            return Err(AgentToolError::Refused(
-                "Only a hosted session has shared shells.".to_owned(),
-            ));
-        }
-        match name {
-            shell::LIST => return self.shells.list(&self.pool, *caller, call.run_id).await,
-            shell::RUN => {
-                return self
-                    .shells
-                    .run(
-                        &self.pool,
-                        &self.providers,
-                        call,
-                        access.ok_or_else(super::shell::access_refused)?,
-                        arguments_of(arguments)?,
-                    )
-                    .await;
-            }
-            shell::WAIT => {
-                return self
-                    .shells
-                    .wait(&self.pool, *caller, call.run_id, arguments_of(arguments)?)
-                    .await;
-            }
-            _ => {}
+        if matches!(name, shell::LIST | shell::READ | shell::RUN | shell::WAIT) {
+            return self
+                .shells
+                .call(
+                    &self.pool,
+                    &self.providers,
+                    call,
+                    access.ok_or_else(super::shell::access_refused)?,
+                )
+                .await;
         }
         if name == options::DESCRIPTION.name {
             return list_session_options(

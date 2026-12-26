@@ -70,18 +70,23 @@ impl ApprovalService {
         self.cancel_all(&pending).await
     }
 
-    /// Cancels every pending card of the session whose workflow wait no one holds any more, its
-    /// workflow run finished or gone, or, for a step's card, no step waiting on its wait, as a
-    /// restart settles what a stop between a wait's end and its card's withdraw left. A failed
-    /// cancel does not stop the rest; fails with every failure once all have run.
+    /// On restart settle unheld workflow cards and terminal cards with no original caller.
+    /// Attempt each cancellation even after a failure.
     pub async fn cancel_unheld_wait_asks(
         &self,
         session_id: SessionId,
     ) -> Result<(), SettleFailures<ApprovalServiceError>> {
-        let unheld = self
+        let mut unheld = self
             .read(move |reader| reader.list_unheld_wait_requests(&session_id))
             .await
             .map_err(SettleFailures::One)?;
+        unheld.retain(|card| {
+            card.resource_descriptor.terminal.is_none()
+                || !self.raised_cards.is_armed(&super::RaisedCardKey {
+                    run_id: card.holder.run_id(),
+                    approval_request_id: card.approval_request_id,
+                })
+        });
         self.cancel_all(&unheld).await
     }
 

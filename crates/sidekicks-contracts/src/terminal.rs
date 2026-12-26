@@ -144,6 +144,75 @@ pub struct TerminalCommandEnd {
     pub ended_at: WireInstant,
 }
 
+/// The latest marked command and the last byte that could be shared when
+/// the person selected it. The id is unrelated to the shell's private marks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerminalOutputSelection {
+    /// An opaque id scoped to this shell.
+    pub id: ClientUuid,
+    /// The first retained byte within the command.
+    pub from: OutputOffset,
+    /// Bytes after this cursor were never part of the selection.
+    pub through: OutputOffset,
+}
+
+/// Which single action the person can direct an agent to perform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalAction {
+    /// Share the selected terminal's details.
+    List,
+    /// Share one excerpt of the selected command's rendered output.
+    Read,
+    /// Type the command on the card into one existing terminal.
+    Run,
+    /// Create a visible terminal and type the command on the card.
+    OpenAndRun,
+}
+
+/// A one-time request and its answer. A request can leave target selection
+/// to the person. Only a read answer carries an output selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerminalDirection {
+    /// The operation shown on the card.
+    pub action: TerminalAction,
+    /// The chosen existing terminal.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TerminalId")]
+    pub terminal_id: Option<TerminalId>,
+    /// The approved command output, never the entire terminal.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TerminalOutputSelection")]
+    pub output: Option<TerminalOutputSelection>,
+}
+
+impl TerminalDirection {
+    /// An existing shell must be chosen once. A new tab can never stand in
+    /// for it, and only an output read may name a range.
+    pub fn accepts(&self, choice: &Self) -> bool {
+        self.action == choice.action
+            && self
+                .terminal_id
+                .as_ref()
+                .is_none_or(|id| Some(id) == choice.terminal_id.as_ref())
+            && choice.terminal_id.is_some() == (self.action != TerminalAction::OpenAndRun)
+            && match &choice.output {
+                Some(output) => self.action == TerminalAction::Read && output.from < output.through,
+                None => self.action != TerminalAction::Read,
+            }
+    }
+}
+
 /// One shell as the tab strip draws it. `title` is the title the shell set for itself, or its
 /// program's base name until it sets one. `holder` is `null` while nobody holds the shell, and
 /// `leaseVersion` is the lease version that holder was read at. `lastCommandEnd` is `null` until a
@@ -170,6 +239,14 @@ pub struct TerminalListEntry {
     #[schemars(with = "NullableSchema<TerminalCommandEnd>")]
     #[garde(dive)]
     pub last_command_end: Option<TerminalCommandEnd>,
+    /// Selectable output of the latest marked command, if any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TerminalOutputSelection")]
+    pub recent_output: Option<TerminalOutputSelection>,
 }
 
 /// The session's whole set of shells, sent on every change, in tab order. The order is the
@@ -509,6 +586,14 @@ pub struct TerminalCellSize {
 )]
 #[garde(allow_unvalidated)]
 pub enum TerminalAppearanceReportRequest {
+    /// The person cleared one pane locally. Invalidate its shareable excerpt
+    /// without changing the terminal, its scrollback or its input.
+    ClearedPane {
+        /// The session.
+        session_id: SessionId,
+        /// The shell.
+        terminal_id: TerminalId,
+    },
     /// The console theme's colors.
     ConsoleTheme {
         /// The colors.
@@ -595,7 +680,7 @@ methods! {
                 TerminalControlNotHeld,
             ],
         },
-        /// Reports the appearance a program's questions are answered from.
+        /// Reports a visual clear, terminal colors or grid cell size.
         TerminalAppearanceReport = mutation "terminal.appearance.report" {
             mutating: true,
             params: TerminalAppearanceReportRequest,
@@ -623,6 +708,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<TerminalStartFailure>(),
         Definition::read::<TerminalShellStatus>(),
         Definition::read::<TerminalCommandEnd>(),
+        Definition::read::<TerminalAction>(),
+        Definition::read::<TerminalDirection>(),
+        Definition::read::<TerminalOutputSelection>(),
         Definition::read::<TerminalListEntry>(),
         Definition::read::<TerminalListUpdate>().checked(),
         Definition::read::<TerminalOpenRequest>(),

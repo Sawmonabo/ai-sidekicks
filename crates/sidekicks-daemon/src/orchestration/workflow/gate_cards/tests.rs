@@ -139,6 +139,7 @@ fn wait_answer(
             .expect("a minted UUID is a client's"),
         remembered_scope: None,
         decline_reason: decline_reason.clone(),
+        terminal: None,
         edited_action: None,
     };
     let event = match decision {

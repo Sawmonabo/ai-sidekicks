@@ -51,6 +51,8 @@ import {
   type ScopedAnswerArrow,
 } from "./ScopedAnswer.js";
 
+import type { TerminalChoice } from "../hooks/useTerminalChoice.js";
+import { TerminalPicker } from "./TerminalPicker.js";
 import "./ApprovalCard.css";
 
 /** The mounted composer owns both the visible buttons and their scope menu choices. */
@@ -64,6 +66,7 @@ export interface ComposerAnswer {
 export interface ApprovalCardProps {
   readonly ref?: React.Ref<ComposerAnswer>;
   readonly record: ApprovalProjectionRow;
+  readonly terminal?: TerminalChoice | undefined;
   readonly draft: ApprovalDraft;
   /** The position beside the heading when several approvals are waiting. */
   readonly position?: string | undefined;
@@ -133,7 +136,8 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
   const text = useSyncExternalStore(draft.subscribe, draft.read);
   const { declineReason, editedAction } = text;
   const target = answerable ? editableTarget(record) : undefined;
-  const canApprove = canApproveOnce(text);
+  const chosen = props.terminal?.chosen;
+  const canApprove = canApproveOnce(text) && (!record.terminal || chosen !== undefined);
   const requestedFocus = useRef(false);
 
   const answer = useCallback<ApprovalAnswerPress>(
@@ -143,10 +147,10 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
         if (owner?.id === record.id) owner.choose(decision, remembered);
         return;
       }
-      const request = approvalAnswer(record, decision, remembered, draft.read());
+      const request = approvalAnswer(record, decision, remembered, draft.read(), chosen);
       if (request !== undefined) onResolve(request);
     },
-    [onResolve, record, draft, mirror],
+    [onResolve, record, draft, mirror, chosen],
   );
 
   useImperativeHandle(
@@ -234,12 +238,18 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
         </header>
 
         <p className="meridian-approval-card__summary">
-          {approvalSummaryLine(record.action, props.place, props.askedBy)}
+          {approvalSummaryLine(
+            record.action,
+            record.terminal ? undefined : props.place,
+            props.askedBy,
+          )}
         </p>
         {record.reason === undefined ? null : (
           <p className="meridian-approval-card__reason">{record.reason}</p>
         )}
-        {record.action === undefined ? null : (
+        {record.terminal && record.action?.kind === "tool" ? (
+          <p className="meridian-approval-card__reason">{record.subject}</p>
+        ) : record.action === undefined ? null : (
           <AskedAbout
             label={APPROVAL_ACTION_BLOCK_LABELS[record.action.kind]}
             targets={record.action.targets}
@@ -262,6 +272,13 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
           />
         )}
 
+        {answerable && record.terminal && props.terminal ? (
+          <TerminalPicker
+            request={record.terminal}
+            choice={props.terminal}
+            disabled={props.isResolving}
+          />
+        ) : null}
         {props.children}
       </div>
 
@@ -301,7 +318,7 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               />
             ) : null}
             <ScopedAnswer
-              label="Approve once"
+              label={record.terminal ? TERMINAL_ANSWERS[record.terminal.action] : "Approve once"}
               faceClassName={`${ANSWER_FACE_CLASS} meridian-accent-fill`}
               answerName="approve-once"
               isDisabled={props.isResolving || !canApprove}
@@ -350,9 +367,18 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
   );
 }
 
+const TERMINAL_ANSWERS = {
+  list: "Share details",
+  read: "Share output",
+  run: "Run once",
+  openAndRun: "Open and run",
+} satisfies Record<NonNullable<ApprovalProjectionRow["terminal"]>["action"], string>;
+
 // The standing rule can cover a shorter prefix. The title identifies the actual command.
 function approvalTitle(record: ApprovalProjectionRow, editedAction?: string): React.ReactNode {
   const action = record.action;
+  if (record.terminal?.action === "list") return "Share terminal details";
+  if (record.terminal?.action === "read") return "Share terminal output";
   if (action?.kind === "commandInput") return <InputTitle record={record} />;
   if (action?.kind === "command" && record.category === "toolExecution") {
     const command = editedAction ?? action.targets[0];

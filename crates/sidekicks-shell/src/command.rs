@@ -11,6 +11,7 @@ use sidekicks_contracts::command::{CommandId, ExitCode};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::terminal::TerminalId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::command::running_set::shell::ShellCommandControl;
 use sidekicks_provider::command::running_set::{CommandInput, RunningCommandSets, takes_no_input};
@@ -59,6 +60,7 @@ pub struct ShellCommand {
     pub(crate) marked: OnceLock<ShellCommandEnd>,
     idle: watch::Sender<bool>,
     foreground: AtomicBool,
+    issued: OnceLock<CommandId>,
     background: watch::Sender<bool>,
     /// The end shared with the task that owns the write and lease.
     pub(crate) ended: watch::Sender<Option<ShellCommandEnd>>,
@@ -93,6 +95,7 @@ impl ShellCommand {
             marked: OnceLock::new(),
             idle: watch::Sender::new(false),
             foreground: AtomicBool::new(true),
+            issued: OnceLock::new(),
             background: watch::Sender::new(false),
             ended: watch::Sender::new(None),
         })
@@ -103,19 +106,26 @@ impl ShellCommand {
         self.start.run_id
     }
 
-    /// Only the same protected run can retrieve output from its sandboxed shell.
-    pub fn visible_to(&self, sandbox: Option<&crate::sandbox::SandboxOwner>) -> bool {
-        match sandbox {
-            None => !self.access.is_sandboxed(),
-            Some((run, binding)) => {
-                self.access.is_sandboxed()
-                    && self.run_id() == *run
-                    && self.start.binding_id == *binding
-            }
-        }
+    /// A handle starts working only after a partial answer offers it.
+    pub fn issued(&self) -> Option<&CommandId> {
+        self.issued.get()
     }
 
-    /// The provider's own call id, which also identifies the command on the running row.
+    /// A wait belongs to the issuing run and binding throughout delivery.
+    pub fn authorize_wait(
+        &self,
+        owner: &crate::sandbox::SandboxOwner,
+        access: &SharedShellAccess,
+    ) -> bool {
+        let original = self.access.clone();
+        let run = self.run_id();
+        run == owner.0
+            && self.start.binding_id == owner.1
+            && original.belongs_to(run)
+            && access.retain_selection(move || original.belongs_to(run))
+    }
+
+    /// The provider call id also names the running row and prevents duplicate starts.
     pub fn id(&self) -> &CommandId {
         &self.start.command_id
     }
@@ -181,7 +191,9 @@ impl ShellCommand {
     pub async fn wait(
         &self,
         started: Option<ShellRunCommand>,
+        access: &SharedShellAccess,
     ) -> Result<Option<ShellAnswer>, HandlerError> {
+        access.admit(|| ()).ok_or(HandlerError::Canceled)?;
         if started.is_none() && self.foreground.swap(true, Ordering::AcqRel) {
             return Ok(None);
         }
@@ -195,10 +207,15 @@ impl ShellCommand {
         let mut ended = self.ended.subscribe();
         tokio::select! {
             biased;
+            () = access.until_lost() => return Err(HandlerError::Canceled),
             _ = ended.wait_for(Option::is_some) => {}
             _ = background.wait_for(|requested| *requested) => {}
             () = tokio::time::sleep(WAIT) => {}
         }
+        if !self.access.belongs_to(self.run_id()) {
+            return Err(HandlerError::Canceled);
+        }
+        access.admit(|| ()).ok_or(HandlerError::Canceled)?;
         let mut output = lock(&self.output);
         if output.collected {
             return Ok(None);
@@ -216,12 +233,17 @@ impl ShellCommand {
             })
             .unwrap_or_default();
         let terminal = self.terminal_id.as_str();
-        let command = self.id().as_str();
         let mut failed = false;
         let words = match end {
-            None => format!(
-                "Still running in {terminal} · command_id {command}. Output so far:\n{text}"
-            ),
+            None => {
+                let handle = self
+                    .issued
+                    .get_or_init(|| {
+                        CommandId::new(mint_uuid_v7().to_string()).expect("a command UUID fits")
+                    })
+                    .as_str();
+                format!("Still running in {terminal} · command_id {handle}. Output so far:\n{text}")
+            }
             Some(ShellCommandEnd::StartUnconfirmed { interrupt_accepted }) => {
                 failed = true;
                 let detail = if interrupt_accepted {
@@ -520,7 +542,7 @@ impl ShellCommandControl for ShellCommand {
     }
 }
 
-fn answer_text(read: &CommandOutputRead) -> String {
+pub(crate) fn answer_text(read: &CommandOutputRead) -> String {
     let text = &read.text[read.offset..];
     let cut = text
         .char_indices()

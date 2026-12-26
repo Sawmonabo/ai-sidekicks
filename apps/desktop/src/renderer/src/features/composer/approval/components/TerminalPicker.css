@@ -1,0 +1,20 @@
+.meridian-composer-terminal-picker {
+  min-inline-size: 0;
+  max-block-size: min(
+    var(--meridian-enumeration-max-height),
+    0.25 * var(--meridian-visible-height)
+  );
+  overflow-y: auto;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  font-size: var(--meridian-text-12);
+}
+
+.meridian-composer-terminal-picker__row {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  padding-block: var(--meridian-space-1);
+  overflow-wrap: anywhere;
+}

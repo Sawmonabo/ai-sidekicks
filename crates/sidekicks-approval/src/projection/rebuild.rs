@@ -201,6 +201,7 @@ fn push_answer(
         decision,
         effective_scope: resolved.effective_scope.clone(),
         asked_scope: resolved.remembered_scope.clone(),
+        terminal: resolved.terminal.clone(),
         edited_action: resolved.edited_action.clone(),
         decline_reason: resolved.decline_reason.clone(),
         resolved_at,

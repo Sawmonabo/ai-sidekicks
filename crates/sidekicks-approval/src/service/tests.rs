@@ -626,6 +626,7 @@ fn an_answer_that_does_not_fit_names_the_first_check_it_breaks(
         client_resolution_id: &client_resolution_id,
         decision: ApprovalDecision::Approved,
         effective_scope: Some(&effective_scope),
+        terminal: None,
         edited_action: fit.is_edited.then_some(&edited_action),
         decline_reason: None,
         remembered_scope: remembered_scope.as_ref(),

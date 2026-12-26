@@ -160,6 +160,14 @@ async fn run_command(
         marks,
         mut progress,
     } = shell;
+    let allowed = || {
+        tracking
+            .as_ref()
+            .is_none_or(|command| command.access.admit(|| ()).is_some())
+    };
+    if !allowed() {
+        return answer_start(start, Err(HandlerError::Canceled));
+    }
     if !marks.is_reporting() {
         return answer_start(start, Ok(ShellRunStart::ReportsNoMarks));
     }
@@ -185,13 +193,15 @@ async fn run_command(
     };
     match lease
         .take_for_run(&run, || {
-            !input.lock_pastes().is_busy()
+            allowed()
+                && !input.lock_pastes().is_busy()
                 && !marks.subscribe().borrow().is_running
                 && !marks.has_input_since_prompt()
         })
         .await
     {
         Ok(true) => {}
+        Ok(false) if !allowed() => return answer_start(start, Err(HandlerError::Canceled)),
         Ok(false) => return answer_start(start, Ok(ShellRunStart::NotIdle)),
         Err(failure) => return answer_start(start, Err(failure.into())),
     }
@@ -209,7 +219,11 @@ async fn run_command(
     }
     let mut idle = tracking.as_ref().map(|command| command.idle());
     let write = async {
-        let window = open_window(&capture, &request).await;
+        let window = if allowed() {
+            open_window(&capture, &request).await
+        } else {
+            None
+        };
         let prepared = match &tracking {
             Some(command) => command.prepare_write().await,
             None => Ok(()),

@@ -22,8 +22,10 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_agent::tools::gate::CallbackToolGate;
+use sidekicks_agent::tools::shell::{self, ShellWaitArguments};
 use sidekicks_contracts::approval::ApprovalDecision;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::terminal::TerminalDirection;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
@@ -32,7 +34,7 @@ use sidekicks_provider::callback_tools::host::{
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::DECLINED_REFUSAL;
-use sidekicks_provider::run::posture::SharedShellAccess;
+use sidekicks_provider::run::posture::{SharedShellAccess, ShellPermission};
 use sidekicks_workflow::engine::ports::AdmissionOutcome;
 use sidekicks_workflow::runs::step_action::{
     StepActionApproval, StepActionCheck, StepActionVerdict,
@@ -128,20 +130,47 @@ impl CallbackToolApprovals {
                 let Some(pending) = self.check.capture_tool_access(invocation) else {
                     return Ok(refused());
                 };
-                let standing = standing.clone().under(pending.clone());
-                let outcome = match self
+                let standing = self
                     .check
-                    .check_shared_shell(invocation, provider, pending.level(), &standing)
-                    .await?
-                {
-                    ToolCallVerdict::Settled(outcome) => outcome,
-                    ToolCallVerdict::CardRaised(card) => self.settle_card(card, &standing).await?,
-                };
-                let CallbackToolApprovalOutcome::Allow { basis } = outcome else {
-                    return Ok(Ordinary(outcome));
+                    .shell_standing(standing.clone().under(pending.clone()));
+                if invocation.terminal.is_some() || !standing.is_current() {
+                    return Ok(refused());
+                }
+                let permission = if invocation.tool_name.as_str() == shell::WAIT {
+                    let Ok(args) = serde_json::from_value::<ShellWaitArguments>(
+                        serde_json::Value::Object(invocation.arguments.clone()),
+                    ) else {
+                        return Ok(refused());
+                    };
+                    // This is a claim to a previous grant. Only the original
+                    // command owner can verify and consume its issued handle.
+                    ShellPermission::Collect(args.command_id)
+                } else {
+                    let (verdict, command) = self
+                        .check
+                        .check_shared_shell(invocation, provider, pending.level(), &standing)
+                        .await?;
+                    let (outcome, terminal) = match verdict {
+                        ToolCallVerdict::Settled(outcome) => (outcome, None),
+                        ToolCallVerdict::CardRaised(card) => {
+                            self.settle_card(card, &standing, true).await?
+                        }
+                    };
+                    if !matches!(
+                        outcome,
+                        CallbackToolApprovalOutcome::Allow {
+                            basis: CallbackToolApprovalBasis::UserGrant
+                        }
+                    ) {
+                        return Ok(Ordinary(outcome));
+                    }
+                    let Some(terminal) = terminal else {
+                        return Ok(refused());
+                    };
+                    ShellPermission::Directed { terminal, command }
                 };
                 Ok(pending
-                    .authorize_shell(basis)
+                    .authorize_shell(CallbackToolApprovalBasis::UserGrant, standing, permission)
                     .map_or_else(refused, CallbackToolDecision::Shell))
             }
         }
@@ -185,7 +214,7 @@ impl CallbackToolApprovals {
             .await?
         {
             ToolCallVerdict::Settled(outcome) => outcome,
-            ToolCallVerdict::CardRaised(card) => self.settle_card(card, &standing).await?,
+            ToolCallVerdict::CardRaised(card) => self.settle_card(card, &standing, false).await?.0,
         };
         Ok(match outcome {
             CallbackToolApprovalOutcome::Allow { basis } => {
@@ -195,33 +224,37 @@ impl CallbackToolApprovals {
         })
     }
 
-    // Keep the wait armed through withdrawal. A retry must not inherit this
-    // card or its answer. A restart without a withdrawal still leaves the
-    // unanswered card for the call to reclaim.
+    // Keep the wait armed through withdrawal. Only non-terminal cards can
+    // be reclaimed by a retry after a disconnect.
     async fn settle_card(
         &self,
         card: RaisedCard,
         standing: &CallbackToolStanding,
-    ) -> Result<CallbackToolApprovalOutcome, CallbackToolPortError> {
+        terminal: bool,
+    ) -> Result<(CallbackToolApprovalOutcome, Option<TerminalDirection>), CallbackToolPortError>
+    {
         let id = card.approval_request_id;
-        let answer = answer_of(card);
+        let answer = card.settled.settled();
         tokio::pin!(answer);
         tokio::select! {
             biased;
             withdrawn = standing.end_of_wait() => {
-                if withdrawn {
+                if terminal || withdrawn {
                     self.check.approvals().withdraw(id).await?;
                 }
+                Ok((deny_by_policy(CANCELED_REFUSAL), None))
             }
-            result = &mut answer => return Ok(match result? {
-                StepActionVerdict::Allowed => decided_outcome(ApprovalDecision::Approved, None),
-                StepActionVerdict::Declined { words, .. } => {
-                    decided_outcome(ApprovalDecision::Rejected, words)
+            result = &mut answer => Ok(match result {
+                RaisedRequestSettlement::Approved(choice) =>
+                    (decided_outcome(ApprovalDecision::Approved, None), choice),
+                RaisedRequestSettlement::Rejected { decline_reason, .. } =>
+                    (decided_outcome(ApprovalDecision::Rejected, decline_reason), None),
+                RaisedRequestSettlement::Canceled => (deny_by_policy(CANCELED_REFUSAL), None),
+                RaisedRequestSettlement::Stopped => {
+                    return Err(CallbackToolApprovalError::Stopped.into());
                 }
-                StepActionVerdict::Refused { .. } => deny_by_policy(CANCELED_REFUSAL),
             }),
         }
-        Ok(deny_by_policy(CANCELED_REFUSAL))
     }
 
     // A step's action as the check settles it, or as the person answers its card.
@@ -324,7 +357,7 @@ impl CallbackToolApprovalSeam for CallbackToolApprovals {
 // session refuses in a step's words. Fails when the daemon stops before the card settles.
 async fn answer_of(card: RaisedCard) -> Result<StepActionVerdict, CallbackToolApprovalError> {
     match card.settled.settled().await {
-        RaisedRequestSettlement::Approved => Ok(StepActionVerdict::Allowed),
+        RaisedRequestSettlement::Approved(_) => Ok(StepActionVerdict::Allowed),
         RaisedRequestSettlement::Rejected {
             decline_reason,
             resolved_at,

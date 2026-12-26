@@ -122,9 +122,11 @@ CREATE TABLE approval_resolutions (
   -- The `why not` words the person typed on a decline, which go back to the provider; NULL for a
   -- decline without words and for every approval.
   decline_reason           TEXT,
+  terminal_direction       TEXT,
   resolved_at              TEXT NOT NULL,
   CHECK((remembered_scope_kind IS NULL) = (remembered_scope_pattern IS NULL)),
   CHECK((asked_scope_kind IS NULL) = (asked_scope_pattern IS NULL)),
+  CHECK(terminal_direction IS NULL OR decision = '{approved}'),
   CHECK(edited_action IS NULL OR decision = '{approved}'),
   CHECK(decline_reason IS NULL OR decision = '{rejected}')
 ) STRICT;

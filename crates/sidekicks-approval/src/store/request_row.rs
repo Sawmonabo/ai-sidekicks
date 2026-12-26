@@ -122,6 +122,7 @@ fn resolution_of(row: &Row<'_>) -> rusqlite::Result<Option<StoredApprovalResolut
         effective_scope: text_column(row, 14, ApprovalScope::new)?,
         remembered_scope: rule_scope_of(row, 15, decision)?,
         asked_scope: rule_scope_of(row, 17, decision)?,
+        terminal: optional_text_column(row, 28, |text| serde_json::from_str(&text))?,
         edited_action: optional_text_column(row, 19, non_empty_text)?,
         decline_reason: optional_text_column(row, 20, non_empty_text)?,
         resolved_at: text_column(row, 21, WireInstant::try_from)?,

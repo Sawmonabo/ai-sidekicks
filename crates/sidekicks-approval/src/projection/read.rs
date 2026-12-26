@@ -138,6 +138,7 @@ fn projection_row_of(
         }
         projected
     });
+    let terminal = resource_descriptor.terminal.take();
     let resource_descriptor = resource_descriptor.to_record();
     let row = match (state, resolution) {
         (ApprovalState::Pending, None) => ApprovalProjectionRow::Pending {
@@ -147,6 +148,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            terminal,
             subject,
             reason,
             action,
@@ -169,6 +171,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            terminal,
             subject,
             reason,
             action,
@@ -192,10 +195,8 @@ fn projection_row_of(
                 effective_scope,
                 remembered_scope,
                 resolved_at,
-                asked_scope: _,
-                client_resolution_id: _,
-                edited_action: _,
-                decline_reason: _,
+                terminal,
+                ..
             }),
         ) => ApprovalProjectionRow::Approved {
             id,
@@ -204,6 +205,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            terminal,
             subject,
             reason,
             action,
@@ -229,6 +231,7 @@ fn projection_row_of(
                 resolved_at,
                 asked_scope: _,
                 client_resolution_id: _,
+                terminal: _,
                 edited_action: _,
                 decline_reason: _,
             }),
@@ -239,6 +242,7 @@ fn projection_row_of(
             category,
             scope,
             resource_descriptor,
+            terminal,
             subject,
             reason,
             action,

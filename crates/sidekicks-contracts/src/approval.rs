@@ -2,12 +2,8 @@
 //! revoke the remembered rules, and allow once an action the provider's own reviewer blocked, with
 //! the payloads of the `approval.*` events the daemon records for each.
 //!
-//! The daemon raises every ask, from a provider's callback or from a workflow's command step, so
-//! no client creates one. An ask is held with no timer until it is answered or its run ends, so
-//! nothing here names an expiry. A remembered rule is handed to the provider that runs the
-//! session, which keeps it: for this session, or in the provider's own rule file for this project.
-//! The daemon keeps no rule store; it lists the session's own answers and the project's rule
-//! files, and a rule holds at every level that asks.
+//! Only the daemon raises an ask. A person answers a provider call or workflow step,
+//! and may grant or block similar calls where the card offers a rule.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -199,10 +195,7 @@ pub enum RememberedRuleSense {
     Block,
 }
 
-/// Why `approval.resolutionInvalid` refused an answer: a block on an ask that is not a network
-/// request, a rule the ask does not offer, a rule over other words than the subject the card named,
-/// a scope other than the one asked, a correction on an ask whose command or path cannot be
-/// corrected, or a correction and a rule together.
+/// Why the answer does not fit its approval request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ApprovalResolutionInvalidReason {
@@ -303,9 +296,7 @@ macro_rules! approval_resolve_request {
             $arm {
                 /// The ask.
                 approval_request_id: ApprovalRequestId,
-                /// Minted by the answering client and echoed on the resolution event, so the
-                /// device that settled the ask draws nothing and every other device draws that it
-                /// was answered elsewhere.
+                /// Client id echoed on the resolution event.
                 client_resolution_id: ClientUuid,
                 /// Never broader than what was asked; defaults to the ask's own scope.
                 #[serde(
@@ -341,6 +332,14 @@ approval_resolve_request! {
         )]
         #[schemars(with = "NonEmptyText")]
         edited_action: Option<NonEmptyText>,
+        /// The person's one-time choice for a terminal request.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "crate::terminal::TerminalDirection")]
+        terminal: Option<crate::terminal::TerminalDirection>,
         /// Never present: only a decline carries a reason.
         #[serde(
             default,
@@ -378,6 +377,14 @@ approval_resolve_request! {
         )]
         #[schemars(with = "Never")]
         edited_action: Option<Never>,
+        /// A decline grants no terminal access.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        terminal: Option<Never>,
         /// The rule to remember, a block; absent for a one-time answer.
         #[serde(
             default,
@@ -539,6 +546,14 @@ macro_rules! approval_projection_row {
                 /// What it would touch, as the provider described it, the action aside, which
                 /// `action` carries.
                 resource_descriptor: JsonRecord,
+                /// A request for one terminal operation, including the choice once approved.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "crate::terminal::TerminalDirection")]
+                terminal: Option<crate::terminal::TerminalDirection>,
                 /// The words on the standing allow for this session.
                 subject: NonEmptyText,
                 /// The provider's own line saying why this action stopped, control characters and
@@ -756,10 +771,7 @@ pub struct ApprovalRuleRevokeResponse {
     pub invalidation_trigger: ExplicitInvalidation,
 }
 
-/// `approval.denial.override`: allows once an action the provider's own reviewer blocked. The
-/// daemon tells the agent it may retry that one action, by each provider's own means; the agent
-/// decides whether to retry. A press on a block already allowed is answered with the settled
-/// override and sends nothing a second time.
+/// Allow one retry of an action blocked by the provider’s reviewer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

@@ -86,6 +86,7 @@ export function approvalAnswer(
   decision: ApprovalDecision,
   rememberedScope: RememberedScope | undefined,
   text?: AnswerText,
+  terminal?: ApprovalProjectionRow["terminal"],
 ): ApprovalResolveRequest | undefined {
   const edit = text?.editedAction;
   if (
@@ -100,7 +101,10 @@ export function approvalAnswer(
     ...(rememberedScope === undefined ? {} : { rememberedScope }),
   };
   if (decision === "approved") {
+    if (terminal?.action !== record.terminal?.action || (terminal && rememberedScope))
+      return undefined;
     return {
+      ...(terminal && { terminal }),
       decision,
       ...common,
       ...(edit !== undefined && edit !== editableTarget(record) && { editedAction: edit }),

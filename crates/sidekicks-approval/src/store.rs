@@ -101,10 +101,10 @@ static SETTLE_PENDING_SQL: LazyLock<String> = LazyLock::new(|| {
 
 const INSERT_RESOLUTION_SQL: &str = "INSERT INTO approval_resolutions
     (request_id, device_id, client_resolution_id, decision, effective_scope, asked_scope_kind,
-     asked_scope_pattern, edited_action, decline_reason, resolved_at)
+     asked_scope_pattern, edited_action, decline_reason, terminal_direction, resolved_at)
   VALUES (@request_id, @device_id, @client_resolution_id, @decision, @effective_scope,
           @asked_scope_kind, @asked_scope_pattern, @edited_action, @decline_reason,
-          @resolved_at)";
+          @terminal_direction, @resolved_at)";
 
 // A rebuild's write of an answer: the answer of an ask a workflow gate names outlives the
 // rebuild's clear with its ask, and is written over with what the log says, the rule asked for
@@ -119,7 +119,7 @@ static REWRITE_RESOLUTION_SQL: LazyLock<String> = LazyLock::new(|| {
     asked_scope_kind = excluded.asked_scope_kind,
     asked_scope_pattern = excluded.asked_scope_pattern,
     edited_action = excluded.edited_action, decline_reason = excluded.decline_reason,
-    resolved_at = excluded.resolved_at"
+    terminal_direction = excluded.terminal_direction, resolved_at = excluded.resolved_at"
     )
 });
 
@@ -143,7 +143,8 @@ pub(crate) const SELECT_REQUESTS_SQL: &str =
        resolution.remembered_scope_pattern, resolution.asked_scope_kind,
        resolution.asked_scope_pattern, resolution.edited_action, resolution.decline_reason,
        resolution.resolved_at, session.shape AS session_shape, request.tool_call_id,
-       request.input_digest, request.workflow_run_id, request.wait_id, request.node_id
+       request.input_digest, request.workflow_run_id, request.wait_id, request.node_id,
+       resolution.terminal_direction
   FROM approval_requests AS request
   LEFT JOIN approval_resolutions AS resolution ON resolution.request_id = request.id
   LEFT JOIN sessions AS session ON session.id = request.session_id";
@@ -303,6 +304,7 @@ impl StoredApprovalRequest {
             category: ApprovalCategory::ToolExecution,
             scope: ApprovalScope::new(scope.to_owned()).expect("a scope"),
             resource_descriptor: ApprovalResourceDescriptor {
+                terminal: None,
                 command_rule: None,
                 subject: ApprovalScope::new(subject.to_owned()).expect("a subject"),
                 standing_allow_offered: false,
@@ -329,6 +331,8 @@ impl StoredApprovalRequest {
 /// The one answer an ask received.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredApprovalResolution {
+    /// A chosen terminal operation, retained for resolution idempotency only.
+    pub(crate) terminal: Option<sidekicks_contracts::terminal::TerminalDirection>,
     /// The device whose connection carried the answer.
     pub(crate) device_id: DeviceId,
     /// The id the answering client minted.
@@ -382,6 +386,8 @@ pub struct InsertedApprovalRequest {
 /// An answer as its resolution row records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InsertedApprovalResolution {
+    /// The person's one-time terminal choice, if the card requested one.
+    pub terminal: Option<sidekicks_contracts::terminal::TerminalDirection>,
     /// The ask.
     pub approval_request_id: ApprovalRequestId,
     /// The device whose connection carried the answer.
@@ -553,6 +559,17 @@ fn resolution_statement(
             nullable_text_binding(
                 "@decline_reason",
                 resolution.decline_reason.as_ref().map(NonEmptyText::as_str),
+            ),
+            nullable_text_binding(
+                "@terminal_direction",
+                resolution
+                    .terminal
+                    .as_ref()
+                    .map(|target| {
+                        serde_json::to_string(target)
+                            .expect("terminal choices contain only wire fields")
+                    })
+                    .as_deref(),
             ),
             text_binding("@resolved_at", resolution.resolved_at.as_str()),
         ]),

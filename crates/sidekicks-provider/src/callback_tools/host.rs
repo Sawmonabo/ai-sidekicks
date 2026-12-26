@@ -42,8 +42,6 @@ pub type CallbackToolPortError = Box<dyn Error + Send + Sync>;
 pub enum CallbackToolApprovalBasis {
     /// The person's policy settled it.
     Policy,
-    /// Allowed only inside the caller's provider sandbox.
-    ProviderSandbox,
     /// A rule the person remembered settled it.
     RememberedRule,
     /// The person allowed it when asked.
@@ -577,7 +575,9 @@ impl CallbackToolHost {
                 invocation.standing = Some(standing.under(access));
                 (basis, None)
             }
-            CallbackToolDecision::Shell(access) => (access.basis, Some(access)),
+            CallbackToolDecision::Shell(access) => {
+                (CallbackToolApprovalBasis::UserGrant, Some(access))
+            }
         };
         // A provider may have replaced this installation while the card was open.
         if let Err((refusal, detail)) = self.standing_of(&invocation, token) {
@@ -603,7 +603,7 @@ impl CallbackToolHost {
             // A withdrawal during adjudication must reach the card owner. Only
             // after that wait is over may a cancelable executor be dropped.
             let cancel = invocation.standing.as_mut().and_then(|held| held.accept());
-            let execution = self.executor.execute(invocation, access);
+            let execution = self.executor.execute(invocation, access.clone());
             let executed = match cancel {
                 Some(cancel) => cancel.run_until_cancelled(execution).await,
                 None => Some(execution.await),
@@ -627,6 +627,9 @@ impl CallbackToolHost {
             record.approval_basis = Some(CallbackToolApprovalBasis::Policy);
         }
         self.record_activity(provider, &record).await;
+        if access.is_some_and(|shell| !shell.may_disclose()) {
+            return CallbackToolResult::expired();
+        }
         result
     }
 

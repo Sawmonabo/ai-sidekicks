@@ -22,6 +22,13 @@ use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderAskActi
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalResourceDescriptor {
+    /// One terminal operation, binding any specific id requested before the wait.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    pub(crate) terminal: Option<sidekicks_contracts::terminal::TerminalDirection>,
     /// The words the standing allow names.
     pub(crate) subject: FreeFormText<FILE_PATH_MAX_LEN>,
     /// The native proposal, kept with its card so a replay cannot widen the accepted rule.

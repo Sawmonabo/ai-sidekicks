@@ -224,6 +224,7 @@ pub(crate) mod tests {
                 .expect("a minted UUID is a client's"),
             remembered_scope: None,
             decline_reason: None,
+            terminal: None,
             edited_action: None,
         };
         let event = match gate.outcome {

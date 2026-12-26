@@ -30,6 +30,7 @@ use tokio::sync::{SetOnce, SetOnceError};
 use tokio_util::sync::CancellationToken;
 
 use crate::callback_tools::host::CallbackToolApprovalBasis;
+use crate::driver::callback_tool::CallbackToolStanding;
 
 mod admission;
 
@@ -85,12 +86,32 @@ pub struct PendingToolAccess {
     level: PermissionLevel,
 }
 
-/// Authority for one command. An ordinary shell and a provider sandbox require distinct
-/// decisions, even when neither prompts the person.
+/// What the person authorized with a single terminal card, or the handle
+/// of an earlier approved command still to be checked by its owner.
 #[derive(Clone)]
-pub struct SharedShellAccess {
+pub enum ShellPermission {
+    /// The selected operation, including its exact target.
+    Directed {
+        /// The destination from the answer, with no alternative target.
+        terminal: sidekicks_contracts::terminal::TerminalDirection,
+        /// The unmodified line presented for a run.
+        command: Option<sidekicks_contracts::wire::text::NonEmptyText>,
+    },
+    /// Can collect only a handle previously returned to this caller.
+    Collect(sidekicks_contracts::command::CommandId),
+}
+
+/// A terminal operation belongs to one run, one invocation and one grant.
+#[derive(Clone)]
+pub struct SharedShellAccess(Arc<ShellGrant>);
+
+struct ShellGrant {
     captured: PendingToolAccess,
-    pub(crate) basis: CallbackToolApprovalBasis,
+    caller: CallbackToolStanding,
+    permission: ShellPermission,
+    // The selected shell, range or originating command can disappear while
+    // the host records the completed action. Nothing here keeps a tab alive.
+    disclosure: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl PendingToolAccess {
@@ -143,46 +164,72 @@ impl PendingToolAccess {
             .then(submit)
     }
 
-    /// Only a matching, still-current decision grants authority to run a command.
-    pub fn authorize_shell(self, basis: CallbackToolApprovalBasis) -> Option<SharedShellAccess> {
-        let allowed = matches!(
-            (self.level, basis),
-            (
-                PermissionLevel::Sandboxed,
-                CallbackToolApprovalBasis::ProviderSandbox
-            ) | (PermissionLevel::Yolo, CallbackToolApprovalBasis::Policy)
-                | (
-                    PermissionLevel::Readonly
-                        | PermissionLevel::Ask
-                        | PermissionLevel::Reviewed
-                        | PermissionLevel::Yolo,
-                    CallbackToolApprovalBasis::UserGrant,
-                )
-        );
-        (allowed && self.is_current()).then_some(SharedShellAccess {
-            captured: self,
-            basis,
-        })
+    /// Only a personal grant can direct a terminal, including at YOLO. Collecting
+    /// a command's result also requires the matching handle at its owner.
+    pub fn authorize_shell(
+        self,
+        basis: CallbackToolApprovalBasis,
+        caller: CallbackToolStanding,
+        permission: ShellPermission,
+    ) -> Option<SharedShellAccess> {
+        (basis == CallbackToolApprovalBasis::UserGrant && caller.is_current() && self.is_current())
+            .then_some(SharedShellAccess(Arc::new(ShellGrant {
+                captured: self,
+                caller,
+                permission,
+                disclosure: OnceLock::new(),
+            })))
     }
 }
 
 impl SharedShellAccess {
-    /// A waiting command must ask again after its run changes permissions or ends.
-    pub const REFUSAL: &str = "The run no longer has permission to write to this terminal.";
+    /// An expired request never selects another terminal.
+    pub const REFUSAL: &str = "This terminal request is no longer authorized.";
+
+    /// The operation bound by the approval seam.
+    pub fn permission(&self) -> &ShellPermission {
+        &self.0.permission
+    }
+
+    /// Pin the original resource for the remaining wait before delivery.
+    pub fn retain_selection(&self, current: impl Fn() -> bool + Send + Sync + 'static) -> bool {
+        self.0.disclosure.set(Box::new(current)).is_ok()
+    }
+
+    /// After activity recording only the still-authorized caller gets the result.
+    pub(crate) fn may_disclose(&self) -> bool {
+        self.0.disclosure.get().is_none_or(|valid| valid()) && self.admit(|| ()).is_some()
+    }
+
+    /// The same invocation can collect a returned handle across separate calls.
+    pub fn belongs_to(&self, run: RunId) -> bool {
+        self.0.captured.run == run && self.0.caller.same_caller() && self.0.captured.is_current()
+    }
+
+    /// Stop a pending lookup or wait if the current call loses its authority.
+    pub async fn until_lost(&self) {
+        tokio::select! {
+            () = self.0.caller.until_lost() => {},
+            () = self.revoked() => {},
+        }
+    }
 
     /// Whether only a terminal contained by this run's provider may receive this command.
     pub fn is_sandboxed(&self) -> bool {
-        self.captured.level == PermissionLevel::Sandboxed
+        self.0.captured.level == PermissionLevel::Sandboxed
     }
 
     /// Wake a private terminal owner even if permissions changed back before the next check.
     pub async fn revoked(&self) {
-        self.captured.revoked().await;
+        self.0.captured.revoked().await;
     }
 
     /// Serialize the synchronous admission point with permission changes and run teardown.
     pub fn admit<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
-        self.captured.admit(submit)
+        if !self.0.caller.is_current() {
+            return None;
+        }
+        self.0.captured.admit(submit)
     }
 }
 

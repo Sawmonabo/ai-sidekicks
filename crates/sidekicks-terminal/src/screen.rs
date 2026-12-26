@@ -114,14 +114,18 @@ impl<L: ScreenListener> TerminalScreen<L> {
         }
     }
 
+    /// The first output offset still retained by this screen.
+    pub fn retained_from(&self) -> u64 {
+        self.output_offset
+            - u64::try_from(self.scrollback.byte_count()).expect("a window fits in 64 bits")
+    }
+
     /// At most `max` bytes of the output that came after `offset`, read from the scrollback window
     /// and copying only those bytes; `None` when the window no longer holds the byte at `offset`,
     /// or `offset` is past the output, so a reader at that cursor has missed output. Empty when
     /// `offset` is the end of the output.
     pub fn output_after(&self, offset: u64, max: usize) -> Option<Vec<u8>> {
-        let window_bytes =
-            u64::try_from(self.scrollback.byte_count()).expect("a window's length fits in 64 bits");
-        let window_start = self.output_offset - window_bytes;
+        let window_start = self.retained_from();
         if offset < window_start || offset > self.output_offset {
             return None;
         }

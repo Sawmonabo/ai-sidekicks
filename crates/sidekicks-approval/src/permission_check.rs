@@ -206,6 +206,8 @@ pub struct PermissionCheck {
 
 // One ask the daemon raises its own card for, on the session and run the card names.
 struct DaemonCardAsk {
+    terminal: Option<sidekicks_contracts::terminal::TerminalDirection>,
+    prompt: Option<NonEmptyText>,
     standing: Option<CallbackToolStanding>,
     step_cancel: Option<CancellationToken>,
     session_id: SessionId,
@@ -398,6 +400,8 @@ impl PermissionCheck {
         }
         let tool_name = invocation.tool_name.as_str();
         self.ask_by_daemon_card(DaemonCardAsk {
+            terminal: None,
+            prompt: None,
             standing: Some(standing.clone()),
             step_cancel: None,
             session_id,
@@ -509,6 +513,8 @@ impl PermissionCheck {
             )),
             StepGate::Card => {
                 self.ask_by_daemon_card(DaemonCardAsk {
+                    terminal: None,
+                    prompt: None,
                     standing: None,
                     step_cancel: Some(check.cancel),
                     session_id: check.session_id,
@@ -573,7 +579,9 @@ impl PermissionCheck {
             }
             Some(RememberedRuleSense::Allow) | None => {}
         }
-        if let Some(verdict) = self.return_to_daemon_card(&ask).await? {
+        if ask.terminal.is_none()
+            && let Some(verdict) = self.return_to_daemon_card(&ask).await?
+        {
             return Ok(verdict);
         }
         let Some(scope) = bounded_wire_text(&ask.card_words) else {
@@ -626,6 +634,7 @@ impl PermissionCheck {
                     category: ask.category,
                     scope: scope.clone(),
                     resource_descriptor: ApprovalResourceDescriptor {
+                        terminal: ask.terminal,
                         command_rule: None,
                         subject: rule_words.unwrap_or(scope),
                         standing_allow_offered,
@@ -634,7 +643,7 @@ impl PermissionCheck {
                         action: Some(ask.action),
                         tool_name,
                         tool_server: ask.tool_server,
-                        prompt: None,
+                        prompt: ask.prompt,
                     },
                 },
                 ApprovalRequestOrigin {
@@ -671,6 +680,7 @@ impl PermissionCheck {
             .is_some_and(|standing| standing.browser_target.is_some());
         let is_same_action = |card: &StoredApprovalRequest| {
             card.ask_id.is_none()
+                && card.resource_descriptor.terminal.is_none()
                 && card.resource_descriptor.action.as_ref() == Some(&ask.action)
                 && card.resource_descriptor.tool_server == ask.tool_server
         };

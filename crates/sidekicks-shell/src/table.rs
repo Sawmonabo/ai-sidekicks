@@ -26,7 +26,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::TerminalOpenRequest;
 use sidekicks_contracts::terminal::control::TerminalFlowControlUpdateRequest;
 use sidekicks_contracts::terminal::{
-    TerminalAppearanceReportRequest, TerminalColors, TerminalId, TerminalListEntry,
+    TerminalAction, TerminalAppearanceReportRequest, TerminalColors, TerminalId, TerminalListEntry,
     TerminalListUpdate, TerminalReorderRequest, TerminalResizeRequest, TerminalShellStatus,
     TerminalStartFailure,
 };
@@ -42,7 +42,7 @@ use sidekicks_provider::driver::child_records::nonce_search::find_processes_carr
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::port::command_capture::CommandCapture;
 use sidekicks_provider::port::running_command_publisher::CommandStart;
-use sidekicks_provider::run::posture::SharedShellAccess;
+use sidekicks_provider::run::posture::{SharedShellAccess, ShellPermission};
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_terminal::{CommandLine, TerminalHandle, Terminals};
@@ -175,8 +175,6 @@ pub struct ShellTable {
 pub enum CommandPreparation {
     /// A live shell belonging to this run's authority.
     Ready(Arc<ShellCommand>),
-    /// At least one shell is open or opening, so the caller must choose.
-    SelectionRequired,
     /// The shell failed before it could accept a command.
     DidNotStart(TerminalStartFailure),
     /// A newly opened shell exited before it could take the command.
@@ -295,30 +293,78 @@ impl ShellTable {
         Ok(())
     }
 
-    /// Lists the live shells available to this run in tab order with their command mark support.
-    pub async fn command_list(
+    /// Read only the approved shell. Neither an absent target nor an incompatible
+    /// sandbox authorizes inspecting another entry.
+    pub async fn command_entry(
         &self,
         session: SessionId,
         sandbox: Option<SandboxOwner>,
-    ) -> Vec<(TerminalListEntry, bool)> {
-        let list = read_list(Arc::downgrade(&self.shared), session).await;
-        list.terminals
-            .as_slice()
-            .iter()
-            .filter_map(|entry| {
-                let shell = self.shared.held_shell(&session, &entry.terminal_id)?;
-                shell.handle()?;
-                (shell.key.sandbox == sandbox).then(|| (entry.clone(), shell.marks.is_reporting()))
-            })
-            .collect()
+        access: &SharedShellAccess,
+    ) -> Result<(TerminalListEntry, bool), HandlerError> {
+        let shell = self.selected(session, sandbox, access, TerminalAction::List)?;
+        let lease = shell.lease.read_holder().await;
+        access.admit(|| ()).ok_or(HandlerError::Canceled)?;
+        let entry =
+            read_entry(&shell, lease).ok_or_else(|| terminal_not_found(&shell.terminal_id))?;
+        let selected = Arc::downgrade(&shell);
+        if !access.retain_selection(move || selected.upgrade().is_some_and(|tab| !tab.is_removed()))
+        {
+            return Err(HandlerError::Canceled);
+        }
+        Ok((entry, shell.marks.is_reporting()))
     }
 
-    /// Finds the named shell or opens the session's first shell, preserving startup failures.
+    /// Shares only the retained bytes named in the person's answer.
+    pub fn command_output(
+        &self,
+        session: SessionId,
+        sandbox: Option<SandboxOwner>,
+        access: &SharedShellAccess,
+    ) -> Result<String, HandlerError> {
+        let shell = self.selected(session, sandbox, access, TerminalAction::Read)?;
+        let ShellPermission::Directed { terminal, .. } = access.permission() else {
+            return Err(HandlerError::Canceled);
+        };
+        let choice = terminal.output.clone().ok_or(HandlerError::Canceled)?;
+        let text = shell
+            .selected_output(&choice)
+            .ok_or(HandlerError::Canceled)?;
+        let selected = Arc::downgrade(&shell);
+        if !access
+            .retain_selection(move || selected.upgrade().is_some_and(|tab| tab.retains(&choice)))
+        {
+            return Err(HandlerError::Canceled);
+        }
+        access.admit(|| text).ok_or(HandlerError::Canceled)
+    }
+
+    fn selected(
+        &self,
+        session: SessionId,
+        sandbox: Option<SandboxOwner>,
+        access: &SharedShellAccess,
+        action: TerminalAction,
+    ) -> Result<Arc<ShellRecord>, HandlerError> {
+        let ShellPermission::Directed { terminal, .. } = access.permission() else {
+            return Err(HandlerError::Canceled);
+        };
+        let id = terminal
+            .terminal_id
+            .as_ref()
+            .filter(|_| terminal.action == action)
+            .ok_or(HandlerError::Canceled)?;
+        access.admit(|| ()).ok_or(HandlerError::Canceled)?;
+        self.shared
+            .held_shell(&session, id)
+            .filter(|shell| shell.key.sandbox == sandbox)
+            .ok_or_else(|| terminal_not_found(id).into())
+    }
+
+    /// Finds the named shell or opens exactly one on an explicit request.
     /// A fresh shell gets time to draw its first prompt.
     pub async fn prepare_command(
         &self,
         start: CommandStart,
-        terminal: Option<TerminalId>,
         running: &Arc<RunningCommandSets>,
         access: SharedShellAccess,
         driver: Arc<dyn ProviderDriver>,
@@ -328,10 +374,16 @@ impl ShellTable {
         let owner = access
             .is_sandboxed()
             .then(|| (start.run_id, start.binding_id.clone()));
-        let is_new = terminal.is_none();
-        let terminal = match terminal {
-            Some(terminal) => terminal,
-            None => {
+        let ShellPermission::Directed { terminal, command } = access.permission() else {
+            return Err(HandlerError::Canceled);
+        };
+        if command.as_ref() != Some(&start.name) || !access.belongs_to(start.run_id) {
+            return Err(HandlerError::Canceled);
+        }
+        let is_new = terminal.action == TerminalAction::OpenAndRun;
+        let terminal = match (&terminal.terminal_id, terminal.action) {
+            (Some(id), TerminalAction::Run) => id.clone(),
+            (None, TerminalAction::OpenAndRun) => {
                 let request = TerminalOpenRequest {
                     session_id: session,
                     client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())
@@ -342,11 +394,11 @@ impl ShellTable {
                     driver,
                     access: access.clone(),
                 });
-                let Some(opened) = self.open_if(request, true, sandbox).await? else {
-                    return Ok(CommandPreparation::SelectionRequired);
-                };
-                opened.terminal_id
+                self.open_for(request, sandbox, Some(&access))
+                    .await?
+                    .terminal_id
             }
+            _ => return Err(HandlerError::Canceled),
         };
         let shell = self.shared.requested_shell(&session, &terminal).await?;
         if shell.key.sandbox != owner {
@@ -356,7 +408,7 @@ impl ShellTable {
             let mut seen = shell.marks.subscribe();
             let mut progress = shell.progress.subscribe();
             tokio::select! {
-                () = access.revoked() => return Err(HandlerError::Canceled),
+                () = access.until_lost() => return Err(HandlerError::Canceled),
                 _ = seen.wait_for(|marks| marks.prompts > 0) => {}
                 _ = progress.wait_for(|state| *state != ShellOutputEnd::Running) => {}
                 () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
@@ -493,6 +545,16 @@ impl ShellTable {
         caller: &ShellConnection,
     ) -> Result<(), HandlerError> {
         match request {
+            TerminalAppearanceReportRequest::ClearedPane {
+                session_id,
+                terminal_id,
+            } => {
+                self.shared
+                    .requested_shell(&session_id, &terminal_id)
+                    .await?
+                    .forget_output_selection();
+                Ok(())
+            }
             TerminalAppearanceReportRequest::ConsoleTheme { colors } => {
                 *self.shared.lock_console_colors() = Some(Arc::new(colors));
                 Ok(())
@@ -760,38 +822,47 @@ async fn read_list(table: Weak<TableShared>, session_id: SessionId) -> TerminalL
         .unwrap_or_default();
     let mut terminals = Vec::with_capacity(shells.len());
     for shell in shells {
-        let LeaseReading {
-            holder,
-            lease_version,
-        } = shell.lease.read_holder().await;
-        if shell.is_removed() {
-            continue;
+        if let Some(entry) = read_entry(&shell, shell.lease.read_holder().await) {
+            terminals.push(entry);
         }
-        let title = shell
-            .listener
-            .title()
-            .and_then(BoundedText::new)
-            .or_else(|| BoundedText::new(cut_title(&shell.program_name).to_owned()))
-            .expect("a shell's program has a name");
-        let title = if shell.key.sandbox.is_some() {
-            BoundedText::new(cut_title(&format!("Sandboxed · {}", title.as_str())).to_owned())
-                .expect("a prefixed shell title fits the title bound")
-        } else {
-            title
-        };
-        terminals.push(TerminalListEntry {
-            terminal_id: shell.terminal_id.clone(),
-            title,
-            status: shell.status(),
-            holder,
-            lease_version,
-            last_command_end: shell.marks.last_command_end(),
-        });
     }
     TerminalListUpdate {
         session_id,
         terminals: UniqueList::new(terminals).expect("a session's shells each appear once"),
     }
+}
+
+fn read_entry(
+    shell: &ShellRecord,
+    LeaseReading {
+        holder,
+        lease_version,
+    }: LeaseReading,
+) -> Option<TerminalListEntry> {
+    if shell.is_removed() {
+        return None;
+    }
+    let title = shell
+        .listener
+        .title()
+        .and_then(BoundedText::new)
+        .or_else(|| BoundedText::new(cut_title(&shell.program_name).to_owned()))
+        .expect("a shell's program has a name");
+    let title = if shell.key.sandbox.is_some() {
+        BoundedText::new(cut_title(&format!("Sandboxed · {}", title.as_str())).to_owned())
+            .expect("a prefixed shell title fits the title bound")
+    } else {
+        title
+    };
+    Some(TerminalListEntry {
+        terminal_id: shell.terminal_id.clone(),
+        title,
+        status: shell.status(),
+        holder,
+        lease_version,
+        last_command_end: shell.marks.last_command_end(),
+        recent_output: shell.recent_output(),
+    })
 }
 
 /// Writes a failure no caller waits on to the service log.

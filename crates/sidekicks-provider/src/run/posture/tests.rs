@@ -217,7 +217,17 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     let live = run_context(session, readonly());
     pass_gate(&service, &live).await;
     let capture = || PendingToolAccess::capture(Arc::clone(&service), session, live.run_id);
-    let shell_access = |basis| capture()?.authorize_shell(basis);
+    let caller = CallbackToolStanding::new(None, || true);
+    let permission = ShellPermission::Directed {
+        terminal: sidekicks_contracts::terminal::TerminalDirection {
+            action: sidekicks_contracts::terminal::TerminalAction::OpenAndRun,
+            terminal_id: None,
+            output: None,
+        },
+        command: sidekicks_contracts::wire::text::NonEmptyText::new("pwd".to_owned()),
+    };
+    let shell_access =
+        |basis| capture()?.authorize_shell(basis, caller.clone(), permission.clone());
     let pending = capture().expect("the run can request a command");
     assert!(shell_access(CallbackToolApprovalBasis::Policy).is_none());
     let approved =
@@ -230,10 +240,9 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
         Some(sandboxed.clone())
     );
 
-    assert!(shell_access(CallbackToolApprovalBasis::UserGrant).is_none());
     assert!(shell_access(CallbackToolApprovalBasis::Policy).is_none());
-    let protected = shell_access(CallbackToolApprovalBasis::ProviderSandbox)
-        .expect("the provider must contain this command");
+    let protected = shell_access(CallbackToolApprovalBasis::UserGrant)
+        .expect("the approved command still needs containment");
     assert!(protected.is_sandboxed());
 
     // Admitted at the old level, its gate after the move.
@@ -264,12 +273,17 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     assert!(protected.admit(|| ()).is_none());
     assert!(
         pending
-            .authorize_shell(CallbackToolApprovalBasis::UserGrant)
+            .authorize_shell(
+                CallbackToolApprovalBasis::UserGrant,
+                caller.clone(),
+                permission.clone()
+            )
             .is_none()
     );
-    assert!(shell_access(CallbackToolApprovalBasis::ProviderSandbox).is_none());
-    let automatic = shell_access(CallbackToolApprovalBasis::Policy).expect("YOLO permits commands");
-    assert_eq!(automatic.admit(|| ()), Some(()));
+    assert!(shell_access(CallbackToolApprovalBasis::Policy).is_none());
+    let directed = shell_access(CallbackToolApprovalBasis::UserGrant)
+        .expect("the person directed this command at YOLO");
+    assert_eq!(directed.admit(|| ()), Some(()));
 
     // The session's runs all end; the session is still open at the moved level.
     for run in [&live, &after, &across] {
@@ -278,7 +292,7 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
             .await
             .expect("the run's posture is released");
     }
-    assert!(automatic.admit(|| ()).is_none());
+    assert!(directed.admit(|| ()).is_none());
     let next = run_context(session, readonly());
     pass_gate(&service, &next).await;
     assert_eq!(service.resolved_posture_for(&next.run_id), Some(yolo));

@@ -119,6 +119,14 @@ pub struct ApprovalResolvedPayload {
     )]
     #[schemars(with = "NonEmptyText")]
     pub edited_action: Option<NonEmptyText>,
+    /// Which terminal and output the person chose for this one call.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "crate::terminal::TerminalDirection")]
+    pub terminal: Option<crate::terminal::TerminalDirection>,
 }
 
 /// The `approval.canceled` payload: the ask ended unanswered with its run, its session, its

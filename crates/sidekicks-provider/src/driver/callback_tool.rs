@@ -166,11 +166,17 @@ impl CallbackToolStanding {
         self
     }
 
+    /// A completed call can leave a handle for the same caller. Its own response
+    /// channel need not remain open, but the original service and route must.
+    pub(crate) fn same_caller(&self) -> bool {
+        !self.service_lost.is_cancelled() && (self.current)()
+    }
+
     /// Recheck without retaining the process, taking a new grant or raising another card.
     pub fn is_current(&self) -> bool {
         !self.is_withdrawn()
-            && !self.disconnected()
-            && (self.current)()
+            && !self.request_lost.is_cancelled()
+            && self.same_caller()
             && self
                 .access
                 .as_ref()

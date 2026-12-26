@@ -29,6 +29,8 @@ const CANCELABLE_SESSION_TOOLS: &[&str] = &[
     stop::DESCRIPTION.name,
     ask::DESCRIPTION.name,
     wait::DESCRIPTION.name,
+    super::shell::LIST,
+    super::shell::READ,
     super::shell::RUN,
     super::shell::WAIT,
     super::tasks::OUTPUT,

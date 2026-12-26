@@ -12,7 +12,9 @@ use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpa
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
-use sidekicks_provider::driver::agent_tools::{SHELL_ANSWER_CHARACTERS, SHELL_RUN, SHELL_WAIT};
+use sidekicks_provider::driver::agent_tools::{
+    SHELL_ANSWER_CHARACTERS, SHELL_READ, SHELL_RUN, SHELL_WAIT,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::native_helpers::BridgeListing;
@@ -385,7 +387,7 @@ pub(crate) fn insert_codex_daemon_tool_servers(
             members[OMIT_TOOLS_FROM_MEMBER] = json!([DEFERRED_SURFACE]);
             // Codex budgets four bytes per token. Allow four UTF-8 bytes per rendered
             // character, even for output made entirely of supplementary characters.
-            for tool in [SHELL_RUN, SHELL_WAIT] {
+            for tool in [SHELL_READ, SHELL_RUN, SHELL_WAIT] {
                 members[TOOLS_MEMBER][tool] =
                     json!({"output_token_limit": SHELL_ANSWER_CHARACTERS});
             }

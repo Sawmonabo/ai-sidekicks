@@ -753,6 +753,7 @@ mod tests {
             "tool_input_schema_max_bytes": 5_000,
             "omit_tools_from": ["deferred"],
             "tools": {
+                "shell_read": { "output_token_limit": SHELL_ANSWER_CHARACTERS },
                 "shell_run": { "output_token_limit": SHELL_ANSWER_CHARACTERS },
                 "shell_wait": { "output_token_limit": SHELL_ANSWER_CHARACTERS },
             },

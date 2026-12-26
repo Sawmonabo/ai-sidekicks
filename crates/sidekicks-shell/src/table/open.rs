@@ -17,6 +17,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{PathRules, ShellLaunchFailure};
 use sidekicks_provider::driver::child_records::DaemonChildRecords as _;
+use sidekicks_provider::run::posture::SharedShellAccess;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_terminal::TerminalError;
 use sidekicks_terminal::wsl::PtyStream;
@@ -56,20 +57,17 @@ impl ShellTable {
         &self,
         request: TerminalOpenRequest,
     ) -> Result<TerminalOpenResponse, HandlerError> {
-        Ok(self
-            .open_if(request, false, None)
-            .await?
-            .expect("an unconditional open starts or fails"))
+        self.open_for(request, None, None).await
     }
 
-    /// Checks for a first shell under the lock that reserves the open, so two concurrent
-    /// commands cannot each open their own first shell.
-    pub(super) async fn open_if(
+    /// Reserving a key admits a visible tab. The accepted open owns every
+    /// subsequent startup step and cleanup, even if the command is withdrawn.
+    pub(super) async fn open_for(
         &self,
         request: TerminalOpenRequest,
-        only_if_empty: bool,
         sandbox: Option<Sandbox>,
-    ) -> Result<Option<TerminalOpenResponse>, HandlerError> {
+        access: Option<&SharedShellAccess>,
+    ) -> Result<TerminalOpenResponse, HandlerError> {
         let session_id = request.session_id;
         let key = ShellOpenKey {
             client_idempotency_key: request.client_idempotency_key,
@@ -82,31 +80,25 @@ impl ShellTable {
                 if session.close_holds > 0 {
                     return Err(session_not_found(&session_id).into());
                 }
-                if only_if_empty
-                    && (session
-                        .opening
-                        .keys()
-                        .any(|pending| pending.sandbox == key.sandbox)
-                        || session.shells.values().any(|shell| {
-                            shell.key.sandbox == key.sandbox && shell.handle().is_some()
-                        }))
-                {
-                    return Ok(None);
-                }
                 if let Some(shell) = session
                     .shells
                     .values()
                     .find(|shell| shell.key == key && !shell.is_removed())
                 {
-                    return Ok(Some(TerminalOpenResponse {
+                    return Ok(TerminalOpenResponse {
                         terminal_id: shell.terminal_id.clone(),
-                    }));
+                    });
                 }
                 if let Some(waiting) = session.opening.get(&key) {
                     waiting.clone()
                 } else {
                     let (opening, waiting) = watch::channel(());
-                    session.opening.insert(key.clone(), waiting);
+                    let reserve = || session.opening.insert(key.clone(), waiting);
+                    if let Some(access) = access {
+                        access.admit(reserve).ok_or(HandlerError::Canceled)?;
+                    } else {
+                        reserve();
+                    }
                     break (opening, self.shared.next_sequence());
                 }
             };
@@ -130,7 +122,7 @@ impl ShellTable {
                 }
                 drop(opening);
                 table.forget_if_idle(&session_id);
-                started.map(Some)
+                started
             })
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?

@@ -51,6 +51,8 @@ use crate::start::INITIAL_SHELL_SIZE;
 use crate::table::end::ClosingShell;
 use crate::write::{ShellInput, ShellInputHooks};
 
+mod recent_output;
+
 /// A shell's screen copy and scrollback window, as the terminal shares them with its read loop.
 pub(crate) type ShellScreen = Arc<Mutex<TerminalScreen<ShellScreenListener>>>;
 
@@ -99,14 +101,16 @@ pub(crate) struct ShellMarkState {
     has_input_since_prompt: AtomicBool,
     prompt_folder: Mutex<Option<PathBuf>>,
     last_command_end: Mutex<Option<TerminalCommandEnd>>,
+    recent_output: Mutex<Option<recent_output::MarkedOutput>>,
     seen: watch::Sender<ShellMarksSeen>,
 }
 
 /// The read loop's filter that takes a shell's marks out of its output before the screen copy and
 /// the scrollback see it, noting each in the shell's mark state and sending the session's list
-/// again once per read that ended a command.
+/// again when a read changes the command marks.
 pub(crate) struct ShellMarkFilter {
     reader: ShellMarkReader,
+    offset: u64,
     marks: Vec<ShellMark>,
     state: Arc<ShellMarkState>,
     list: ShellListFollowers,
@@ -139,7 +143,7 @@ struct StreamBinding {
     receives_output: bool,
 }
 
-/// A retry and the first-shell rule are scoped to the same authority.
+/// A retry stays with the authority that opened the shell.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct ShellOpenKey {
     /// The client's idempotency key for this open.
@@ -540,6 +544,7 @@ impl ShellMarkState {
     ) -> ShellMarkFilter {
         ShellMarkFilter {
             reader: ShellMarkReader::new(nonce),
+            offset: 0,
             marks: Vec::new(),
             state: Arc::clone(self),
             list,
@@ -612,6 +617,7 @@ impl OutputFilter for ShellMarkFilter {
     fn filter(&mut self, chunk: &[u8], kept: &mut Vec<u8>) {
         self.marks.clear();
         self.reader.read(chunk, kept, &mut self.marks);
+        self.note_output(kept.len());
         if let Some(folder) = self.reader.take_prompt_folder() {
             *lock(&self.state.prompt_folder) = Some(folder);
         }
@@ -651,8 +657,8 @@ impl OutputFilter for ShellMarkFilter {
                     .expect("a mark's exit code has at most ten digits, far inside 2^53"),
                 ended_at: WireInstant::now(),
             });
-            self.list.mark_changed();
         }
+        self.list.mark_changed();
         let marks = &self.marks;
         self.state.seen.send_modify(|seen| {
             for mark in marks {

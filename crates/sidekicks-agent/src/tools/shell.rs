@@ -11,21 +11,32 @@ use super::gate::CallbackToolGate;
 use super::group::AgentTool;
 use super::session::ToolDescription;
 
-/// List only the terminals belonging to the caller's session.
+/// Share details of one terminal chosen by the person.
 pub const LIST: &str = "shell_list";
-pub use sidekicks_provider::driver::agent_tools::{SHELL_RUN as RUN, SHELL_WAIT as WAIT};
+pub use sidekicks_provider::driver::agent_tools::{
+    SHELL_READ as READ, SHELL_RUN as RUN, SHELL_WAIT as WAIT,
+};
 
 /// The tools in listing order. Only the command can write to the shell.
-pub const TOOLS: [AgentTool; 3] = [
+pub const TOOLS: [AgentTool; 4] = [
     AgentTool::of::<EmptyPayload>(
         ToolDescription {
             name: LIST,
-            summary: "List the available terminals in this session only when the person asks \
-                for that list. Returns each terminal's id, title, current holder and whether \
-                it reports command marks.",
+            summary: "Ask the person to share one terminal's id, title, holder and command mark \
+                support. Only use this when the person asks for terminal details.",
             body: "",
         },
-        CallbackToolGate::Read,
+        CallbackToolGate::SharedShell,
+    ),
+    AgentTool::of::<ShellReadArguments>(
+        ToolDescription {
+            name: READ,
+            summary: "Read one excerpt of the most recent command's output in the terminal the \
+                person asked about. Use only the supplied text for a selection.",
+            body: "The person chooses the terminal if you omit terminal_id. Returns only \
+                retained output within the approved range. Never opens a terminal or sends input.",
+        },
+        CallbackToolGate::SharedShell,
     ),
     AgentTool::of::<ShellRunArguments>(
         ToolDescription {
@@ -34,8 +45,9 @@ pub const TOOLS: [AgentTool; 3] = [
                 asks you to use that terminal for this task. Use your native tools for ordinary \
                 commands, including long jobs and servers.",
             body: "{\"terminal_id\": \"t-2\", \"command\": \"pwd\"}\n\n\
-                Ask the person if the target is unclear. Omit terminal_id only when asked to \
-                open a new terminal. The person can see and type in the terminal. Changes such \
+                Omit terminal_id to let the person select an existing terminal. Use \
+                open_new only when explicitly asked to open a new terminal. The person can \
+                see and type in the terminal. Changes such \
                 as cd and export persist. Sandboxed runs can use only their own sandbox's \
                 terminals. After 120 seconds a running command stays there and returns its \
                 output so far and command_id.",
@@ -50,9 +62,23 @@ pub const TOOLS: [AgentTool; 3] = [
                 authorized command_id returned by shell_run.",
             body: "{\"command_id\": \"toolu_01Xy…\"}",
         },
-        CallbackToolGate::Read,
+        CallbackToolGate::SharedShell,
     ),
 ];
+
+/// One read, scoped to an existing terminal.
+#[derive(Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ShellReadArguments {
+    /// The terminal the person named, if known.
+    #[serde(default, deserialize_with = "sidekicks_contracts::wire::present")]
+    #[schemars(with = "TerminalId", description = format!(
+        "The requested terminal's id (1 to {TERMINAL_ID_MAX_LEN} characters). \
+         Omit to ask the person to select a terminal."
+    ))]
+    pub terminal_id: Option<TerminalId>,
+}
 
 /// One command in a named terminal or one the person asked to open.
 #[derive(Deserialize, JsonSchema, garde::Validate)]
@@ -63,9 +89,13 @@ pub struct ShellRunArguments {
     #[serde(default, deserialize_with = "sidekicks_contracts::wire::present")]
     #[schemars(with = "TerminalId", description = format!(
         "The requested terminal's id (1 to {TERMINAL_ID_MAX_LEN} characters). \
-         Omit only when the person asks to open a new terminal."
+         Omit for the person to select an existing terminal or for open_new."
     ))]
     pub terminal_id: Option<TerminalId>,
+    /// Whether the person requested a new visible terminal.
+    #[serde(default)]
+    #[schemars(description = "Only for a requested new terminal. Omit terminal_id when true.")]
+    pub open_new: bool,
     /// The text to type at the prompt.
     #[schemars(
         description = "Only the requested command, on one nonempty line without control keys."

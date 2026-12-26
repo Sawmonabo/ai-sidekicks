@@ -239,6 +239,7 @@ pub(super) fn register(
                     audit_metadata: request.feedback.map(|feedback| {
                         serde_json::from_value(json!({"feedback":feedback})).expect("feedback is text")
                     }),
+                    terminal: None,
                     edited_action: None, decline_reason: None, remembered_scope: None,
                 },
                 ApprovalDecision::Rejected => ApprovalResolveRequest::Rejected {
@@ -246,6 +247,7 @@ pub(super) fn register(
                     client_resolution_id,
                     effective_scope: None,
                     audit_metadata: None,
+                    terminal: None,
                     edited_action: None, decline_reason: request.feedback, remembered_scope: None,
                 },
             };

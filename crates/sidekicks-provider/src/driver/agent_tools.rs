@@ -11,11 +11,13 @@ use crate::driver::callback_tool::CallbackToolStanding;
 use crate::driver::mcp_server::status::McpBindingLifetime;
 use crate::port::tool_server_route::{ToolServerConversation, ToolServerOwner};
 
+/// Tool that reads a single approved terminal excerpt.
+pub const SHELL_READ: &str = "shell_read";
 /// Tool that runs a command in a terminal the person can see.
 pub const SHELL_RUN: &str = "shell_run";
 /// Tool that collects output after the first wait.
 pub const SHELL_WAIT: &str = "shell_wait";
-/// Maximum number of rendered characters returned by either shell tool.
+/// Maximum number of rendered characters returned by a shell tool.
 pub const SHELL_ANSWER_CHARACTERS: usize = 30_000;
 
 /// How a provider loads the daemon's tools up front rather than behind its own tool search.

@@ -37,6 +37,7 @@ import type { WindowStore } from "#renderer/store/window/store.js";
 import { approvalAnswersFor, type ApprovalDraft } from "../answers.js";
 import { useApprovalCommands } from "../hooks/useApprovalCommands.js";
 import { usePendingApprovals } from "../hooks/usePendingApprovals.js";
+import { useTerminalChoice, type TerminalChoice } from "../hooks/useTerminalChoice.js";
 import { useApprovalArrivalAnnouncement } from "../hooks/useApprovalArrivalAnnouncement.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
 import { QuestionHeader } from "../../question-card/QuestionHeader.js";
@@ -45,6 +46,7 @@ import { ApprovalCard, type ComposerAnswer } from "./ApprovalCard.js";
 const NO_APPROVALS: readonly ApprovalProjectionRow[] = [];
 
 interface ApprovalReading extends ApprovalCommandInput {
+  readonly terminal: TerminalChoice | undefined;
   readonly count: number;
   readonly composer: React.RefObject<ComposerAnswer | null>;
   readonly draftFor: (id: string) => ApprovalDraft;
@@ -142,7 +144,9 @@ export function ApprovalProvider(props: {
     [answers, bridge, frameStore, read, sessionId],
   );
   const failure = state?.kind === "failed" && state.retryStanding === "spent" ? state : undefined;
+  const terminal = useTerminalChoice(bridge, sessionId, first);
   const reading: ApprovalReading = {
+    terminal,
     pending: pending.slice(0, 1),
     count: pending.length,
     composer,
@@ -252,7 +256,8 @@ export function PendingApprovals(props: {
           draft={reading.draftFor(record.id)}
           position={position}
           place={place}
-          askedBy={requester(record)}
+          terminal={reading.terminal}
+          askedBy={requester(record, record.terminal !== undefined)}
           isResolving={resolvingApprovalIds.has(record.id)}
           {...(props.runId === undefined
             ? { ref: reading.composer }

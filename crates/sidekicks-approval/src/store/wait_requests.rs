@@ -50,18 +50,19 @@ static SELECT_WORKFLOW_GATE_SQL: LazyLock<String> = LazyLock::new(|| {
 const WORKFLOW_RUN_JOIN_SQL: &str =
     "LEFT JOIN workflow_runs AS workflow_run ON workflow_run.id = request.workflow_run_id";
 
-// A pending card of a workflow wait no one holds any more: its run is gone; a step's card's run
-// has finished or no step waits on its wait; or a chain's card's question no longer waits.
+// Terminal cards cannot survive their caller. Workflow cards expire when
+// the run, step or chain question they belonged to no longer waits.
 static UNHELD_WAIT_REQUEST_CONDITION: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "request.wait_id IS NOT NULL AND request.state = '{pending}'
-    AND (workflow_run.id IS NULL
+        "request.state = '{pending}' AND (
+          json_type(request.resource_descriptor,'$.terminal') IS NOT NULL
+       OR (request.wait_id IS NOT NULL AND (workflow_run.id IS NULL
          OR (request.node_id IS NOT NULL
              AND ({finished}
                   OR NOT EXISTS (SELECT 1 FROM workflow_steps AS step
                                   WHERE step.wait_id = request.wait_id
                                     AND step.status = '{waiting}')))
-         OR (request.node_id IS NULL AND NOT {chain_waiting}))",
+         OR (request.node_id IS NULL AND NOT {chain_waiting}))))",
         pending = pending(),
         finished = finished_run_condition("workflow_run"),
         waiting = <&'static str>::from(WorkflowStepStatus::Waiting),
@@ -138,7 +139,7 @@ impl ApprovalRequestReader<'_> {
             .optional()
     }
 
-    /// The pending cards of `session_id` whose workflow wait no one holds any more, oldest first:
+    /// Pending terminal cards and unheld workflow cards, oldest first:
     /// what a daemon that went down between a wait's end and its card's withdraw left.
     pub(crate) fn list_unheld_wait_requests(
         &self,
@@ -153,7 +154,7 @@ impl ApprovalRequestReader<'_> {
             .collect()
     }
 
-    /// The sessions holding a pending card whose workflow wait no one holds any more, each once.
+    /// Sessions with pending terminal or unheld workflow cards, each once.
     pub fn list_sessions_with_unheld_wait_requests(&self) -> rusqlite::Result<Vec<SessionId>> {
         self.reader
             .prepare_cached(&SELECT_SESSIONS_WITH_UNHELD_WAIT_REQUESTS_SQL)?
