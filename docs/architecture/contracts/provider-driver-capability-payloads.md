@@ -267,15 +267,11 @@ interface ProviderToolMetadata {
   description?: string;
 }
 
-// CLI-version report: two facts. `rawVersion` is the verbatim provider-printed version string,
-// always present (untrusted provider output on the nominal `GetCapabilitiesResult` return — bounded
-// at the Plan-003 write seam like `contractVersion`, not the contract-check trust boundary);
-// `parsedVersion` is the driver-parsed MAJOR.MINOR.PATCH, present only when the printed version
-// parses. Nothing writes `"unknown"` as a version. Every version runs, parsed or not; nothing
-// refuses on it. Both values are read from the version the SPAWNED process reports in-band, not
-// from a launcher symlink.
+// A successful handshake may omit the version. Keep only safe, bounded text
+// reported in-band by the spawned process. The parsed field identifies a
+// canonical semantic version. Missing fields never prevent ordinary use.
 interface DriverCliVersionReport {
-  rawVersion: string;
+  rawVersion?: string;
   parsedVersion?: string;
 }
 

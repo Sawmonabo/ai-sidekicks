@@ -4,11 +4,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use regex::Regex;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::{ProgramStart, find_executables, is_path_command, program_start};
 
@@ -23,14 +21,6 @@ use crate::driver::contract::params_and_results::{
 };
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::driver::install_table::ResolveNativeProgram;
-use crate::output_validation::is_canonical_semver;
-
-// The first `X.Y.Z` word in prose such as `cli-name 2.1.245 (build 7)`. A partial version such as
-// `v2` is no match, so it stays unparsed.
-static VERSION_TOKEN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
-        .expect("the version token pattern compiles")
-});
 
 /// One resolution with the original search entry retained for an installation check.
 pub struct ResolvedCommand {
@@ -71,19 +61,15 @@ struct SearchPathMiss {
     is_build_found: bool,
 }
 
-/// A standalone version command's bounded output, and the first `X.Y.Z` word in it as its
-/// parse when that word is a canonical semantic version. Never fails.
-pub fn parse_cli_version_report(raw: &str) -> DriverCliVersionReport {
-    let parsed_version = VERSION_TOKEN_PATTERN
-        .find(raw)
-        .as_ref()
-        .map(regex::Match::as_str)
-        .filter(|token| is_canonical_semver(token))
-        .map(str::to_owned);
-    DriverCliVersionReport {
-        raw_version: ProviderVersion::new(raw.to_owned()).ok(),
-        parsed_version,
-    }
+/// Keeps the bounded output of a standalone version command. Only the entire version or
+/// the token left after removing this driver's exact label can identify the build.
+pub fn parse_cli_version_report(
+    descriptor: &ProviderDescriptor,
+    output: Option<&str>,
+) -> DriverCliVersionReport {
+    DriverCliVersionReport::from_printed_version(output.map(str::trim), |text| {
+        (descriptor.command.version_token)(text).unwrap_or(text)
+    })
 }
 
 /// Resolves the configured command to the build to spawn and how the system starts it, in

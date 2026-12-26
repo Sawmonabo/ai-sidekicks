@@ -120,6 +120,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     built_in_tools: &CODEX_BUILT_IN_TOOLS,
     command: ProviderCommand {
         native_program: Some(crate::native_program::prepare_native_program),
+        version_token: |text| text.strip_prefix("codex-cli "),
         version_arguments: Vec::new,
         read_update: Some(crate::self_update::read_update),
         windows: Some(ProviderCommandLookup {

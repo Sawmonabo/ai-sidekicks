@@ -87,8 +87,14 @@ type WholePercent = BoundedInt<0, 100>;
 pub enum ProviderInstallation {
     /// A runnable command.
     Installed {
-        /// The version as the command printed it.
-        raw_version: ProviderVersion,
+        /// The printed version when the command supplies safe, bounded text.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ProviderVersion")]
+        raw_version: Option<ProviderVersion>,
         /// The version, where it parses; every version runs.
         #[serde(
             default,
@@ -98,7 +104,7 @@ pub enum ProviderInstallation {
         #[schemars(with = "ProviderVersion")]
         parsed_version: Option<ProviderVersion>,
         /// The newer build the provider's latest-version marker names, drawn as `Update
-        /// available`; absent while the command resolves to the latest build.
+        /// available`; absent unless the versions can be compared.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

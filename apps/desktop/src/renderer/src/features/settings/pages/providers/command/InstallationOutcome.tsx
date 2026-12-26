@@ -42,6 +42,7 @@ function outcomeWords(
   result: ProviderInstallProgress | ProviderInstallUpdateProgress,
 ): readonly FigureSentencePart[] | undefined {
   switch (result.state) {
+    case "cleared":
     case "installed":
     case "running":
       return undefined;
@@ -52,6 +53,9 @@ function outcomeWords(
     case "failed":
       return [`${name} did not install: `, { wire: result.reason }];
     case "notUpdated":
+      if (result.isUnconfirmed) {
+        return [`Couldn't confirm the ${name} update. `, { wire: result.reason }];
+      }
       return [`${name} did not update: `, { wire: result.reason }];
     case "needsAdministrator":
       return ["This update needs an administrator."];

@@ -26,6 +26,9 @@ pub struct ProviderCommand {
     pub native_program: Option<ResolveNativeProgram>,
     /// Arguments before `--version` on every discovery and installation read.
     pub version_arguments: fn() -> Vec<String>,
+    /// Removes the provider's exact label from one line of `--version` output.
+    /// A bare semantic version needs no label.
+    pub version_token: fn(&str) -> Option<&str>,
     /// The installer owning a resolved command and the person's own update preferences.
     pub read_update: Option<crate::installation::ReadUpdate>,
     /// On Windows.

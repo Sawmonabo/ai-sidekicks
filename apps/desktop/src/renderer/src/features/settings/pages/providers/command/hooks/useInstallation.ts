@@ -7,7 +7,7 @@ import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 
-/** Keep the last outcome through reconnects. A start reply only acknowledges the job. */
+/** Reconcile the last outcome on reconnect. A start reply only acknowledges the job. */
 export function useInstallation<
   Stream extends typeof PROVIDER_INSTALL_STREAM | typeof PROVIDER_UPDATE_STREAM,
 >(stream: Stream, request: DaemonWireRequest<Stream>): Installation<DaemonWirePayload<Stream>> {
@@ -36,8 +36,14 @@ export function useInstallation<
         setProgress((current) => ({ frame, isReplay: replay && !current.isStarting }));
       },
       onReopened: () => {
-        // A synchronous replay already replaced the old progress.
-        if (first) setProgress(interrupt);
+        // A different command may have replaced this installation during the gap.
+        // Keep interrupted jobs visible and let a replay supply any settled update.
+        if (first) {
+          setProgress((current) => {
+            const next = interrupt(current);
+            return stream === PROVIDER_UPDATE_STREAM && next.frame ? {} : next;
+          });
+        }
       },
       onReopenRefusal: (refusal) =>
         setProgress((current) => ({ ...(refusal ? interrupt(current) : current), refusal })),

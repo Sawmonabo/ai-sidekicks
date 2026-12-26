@@ -18,7 +18,6 @@ use sidekicks_provider::driver::contract::rules::{GuestFileServices, RuleFileReq
 use sidekicks_provider::driver::session_control::PurgeSessionParams;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
-use sidekicks_provider::spawned_version::parse_cli_version_report;
 use sidekicks_provider::wsl::{GuestHome, GuestTarget, guest_child_process, read_build};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::PortRegistration;
@@ -415,7 +414,7 @@ async fn guest_sdk(services: &GuestFileServices) -> io::Result<&'static ClaudeAg
 async fn note_build(sdk: &ClaudeAgentSdkCalls, spawner: &Spawner, command: Option<String>) {
     match read_build(spawner, &DESCRIPTOR, command).await {
         Ok(Some(build)) => {
-            sdk.note_installed_version(&parse_cli_version_report(&build.version_output))
+            sdk.note_installed_version(&build.version_report(&DESCRIPTOR))
                 .await;
         }
         Ok(None) => sdk.note_version_read_failure(&io::Error::from(io::ErrorKind::NotFound)),

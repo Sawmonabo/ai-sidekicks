@@ -110,6 +110,7 @@ pub(crate) struct ProviderCommandSearchHit {
 // A build's stamp and its version, set once a read of it printed: `None` for a build that printed
 // no version it could be ranked by.
 struct FoundBuildVersion {
+    provider: &'static str,
     stamp: Arc<VersionRead>,
     version: Arc<OnceCell<Option<Version>>>,
 }
@@ -381,10 +382,11 @@ impl ProviderCommandSearch {
         if hits.len() <= 1 {
             return Ok(hits.into_iter().next());
         }
-        let versions = futures::stream::iter(hits.iter().map(|hit| self.read_version(hit, native)))
-            .buffered(PARALLEL_READS)
-            .collect::<Vec<_>>()
-            .await;
+        let versions =
+            futures::stream::iter(hits.iter().map(|hit| self.read_version(hit, descriptor)))
+                .buffered(PARALLEL_READS)
+                .collect::<Vec<_>>()
+                .await;
         // A cache hit or a fast probe can wait behind another candidate. Keep
         // the first equal version, but never return a changed build as unreadable.
         let worker = self.spawner.clone();
@@ -417,17 +419,20 @@ impl ProviderCommandSearch {
     async fn read_version(
         &self,
         hit: &ProviderCommandSearchHit,
-        native: Option<ResolveNativeProgram>,
+        descriptor: &ProviderDescriptor,
     ) -> Option<Version> {
         let version = {
             let mut versions = lock(&self.versions);
             match versions.get(&hit.command.build) {
-                Some(found) if found.stamp == hit.stamp => Arc::clone(&found.version),
+                Some(found) if found.provider == descriptor.id && found.stamp == hit.stamp => {
+                    Arc::clone(&found.version)
+                }
                 Some(_) | None => {
                     let version = Arc::new(OnceCell::new());
                     versions.put(
                         hit.command.build.clone(),
                         FoundBuildVersion {
+                            provider: descriptor.id,
                             stamp: Arc::clone(&hit.stamp),
                             version: Arc::clone(&version),
                         },
@@ -437,7 +442,7 @@ impl ProviderCommandSearch {
             }
         };
         match version
-            .get_or_try_init(|| self.read_build_version(hit, native))
+            .get_or_try_init(|| self.read_build_version(hit, descriptor))
             .await
         {
             Ok(version) => version.clone(),
@@ -458,13 +463,17 @@ impl ProviderCommandSearch {
     async fn read_build_version(
         &self,
         hit: &ProviderCommandSearchHit,
-        native: Option<ResolveNativeProgram>,
+        descriptor: &ProviderDescriptor,
     ) -> io::Result<Option<Version>> {
         let output = hit
             .stamp
-            .output(&self.spawner, &self.data_folder, native)
+            .output(
+                &self.spawner,
+                &self.data_folder,
+                descriptor.command.native_program,
+            )
             .await?;
-        let parsed = parse_cli_version_report(&String::from_utf8_lossy(&output))
+        let parsed = parse_cli_version_report(descriptor, std::str::from_utf8(&output).ok())
             .parsed_version
             .and_then(|parsed| Version::parse(&parsed).ok());
         if parsed.is_none() {

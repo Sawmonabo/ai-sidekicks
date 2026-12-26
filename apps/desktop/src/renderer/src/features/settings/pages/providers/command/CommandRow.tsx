@@ -102,10 +102,12 @@ export function CommandRow({
   const lastUpdate = update.frame;
   const showUpdate =
     lastUpdate?.state === "notUpdated"
-      ? version === undefined || version.value === lastUpdate.version
+      ? !installed || version?.value === lastUpdate.version
       : installed &&
+        (lastUpdate?.state !== "updated" || installation.parsedVersion === lastUpdate.toVersion) &&
         (lastUpdate?.state !== "current" ||
-          (version?.value === lastUpdate.version && installation.latestVersion === undefined));
+          (installation.parsedVersion === lastUpdate.version &&
+            installation.latestVersion === undefined));
   const checkLabel = checkedAt === null ? "Check" : "Check again";
   const check = !unavailable && (
     <HoverLabel

@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::provider::install::PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN;
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::{
     PathRules, Spawner, find_executables, read_child_exit, start_child_tree,
@@ -20,21 +21,32 @@ use crate::account::credential_home::is_managed_profile;
 use crate::command_search::version::version_arguments;
 use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
+use crate::driver::contract::params_and_results::DriverCliVersionReport;
+use crate::output_validation::safe_version_text;
 use crate::program_run::{ProgramRunRequest, program_command, resolved_command};
 use crate::spawn_environment::remove_environment_names;
-use crate::spawned_version::ResolvedCommand;
+use crate::spawned_version::{ResolvedCommand, parse_cli_version_report};
 
 /// The build found by a check, with its filesystem identity and printed version.
 #[derive(Serialize, Deserialize)]
 pub struct CheckedBuild {
     /// The entry the command resolved to.
     pub target: CommandTarget,
-    /// What the command printed.
-    pub version_output: String,
+    version_output: Option<ProviderVersion>,
     /// The search path used to run this command, including its installation's runtime folder.
     pub search_path: Option<String>,
     /// How to check and update the installed command in this place.
     pub update: UpdateReading,
+}
+
+impl CheckedBuild {
+    /// Only the selected driver's label can identify a version in the command output.
+    pub fn version_report(&self, descriptor: &ProviderDescriptor) -> DriverCliVersionReport {
+        parse_cli_version_report(
+            descriptor,
+            self.version_output.as_ref().map(ProviderVersion::as_str),
+        )
+    }
 }
 
 impl CommandTarget {
@@ -49,16 +61,19 @@ impl CommandTarget {
         let native = descriptor.command.native_program;
         tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
         Self::from_file(
+            selected.program.candidate.clone(),
             selected.executable.resolved_executable_path.clone(),
             selected.program.build_facts(),
         )
     }
 
     fn from_file(
+        command_path: std::path::PathBuf,
         path: std::path::PathBuf,
         facts: sidekicks_platforms::FileFacts,
     ) -> io::Result<Self> {
         Ok(Self {
+            command_path,
             resolved_path: path,
             identity: facts.identity,
             size: facts.size,
@@ -105,7 +120,11 @@ pub async fn read_build(
 ) -> io::Result<CheckedBuild> {
     let program = selected.program;
     let build = selected.executable;
-    let target = CommandTarget::from_file(build.resolved_executable_path, program.build_facts())?;
+    let target = CommandTarget::from_file(
+        program.candidate.clone(),
+        build.resolved_executable_path,
+        program.build_facts(),
+    )?;
     let worker = spawner.clone();
     let queued = std::sync::Arc::clone(&program);
     let native = descriptor.command.native_program;
@@ -150,7 +169,7 @@ pub async fn read_build(
         search_path: PathRules::NATIVE
             .environment_value(&build.environment, "PATH")
             .map(str::to_owned),
-        version_output: scrub_credentials(String::from_utf8_lossy(&output.stdout).trim()),
+        version_output: safe_version_text(std::str::from_utf8(&output.stdout).ok().map(str::trim)),
     })
 }
 

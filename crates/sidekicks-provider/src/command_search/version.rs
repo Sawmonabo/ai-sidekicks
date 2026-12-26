@@ -22,7 +22,8 @@ use crate::spawned_version::start_resolved_build;
 /// The selected build, its script interpreter and any native program behind it.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct VersionProgram {
-    candidate: PathBuf,
+    /// The name selected before following links to a specific release.
+    pub(crate) candidate: PathBuf,
     build: PathBuf,
     facts: FileFacts,
     /// The launcher's own start, before a native service resolves its vendor program.

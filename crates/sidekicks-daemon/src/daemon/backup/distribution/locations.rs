@@ -72,7 +72,11 @@ const PATHS: &[(&str, &[&str], &str)] = &[
     ("agent_definitions", &["source_path"], "distro"),
     ("skill_records", &["source_path"], "place"),
     ("provider_accounts", &["credential_home_path"], "NULL"),
-    ("provider_place_readings", &["resolved_path"], PLACE),
+    (
+        "provider_place_readings",
+        &["command_path", "resolved_path"],
+        PLACE,
+    ),
     ("artifact_manifests", &["workspace_path"], SESSION),
     (
         "git_folder_start_records",

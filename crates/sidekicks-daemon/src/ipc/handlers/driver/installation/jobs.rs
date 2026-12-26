@@ -13,7 +13,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::install_table::{ProviderCommandLookup, ProviderUpdateCommand};
-use sidekicks_provider::installation::{InstallOutcome, run_installer};
+use sidekicks_provider::installation::{CommandTarget, InstallOutcome, is_newer, run_installer};
 use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_provider::wsl::GuestInstall;
 use sidekicks_std::mutex_lock::lock;
@@ -27,11 +27,24 @@ use crate::daemon::login_shell_environment::refresh_provider_base_environment;
 
 /// A scheduled check already has the build and release. A press must check the current channel.
 pub(super) enum UpdateRequest {
-    Manual(ProviderVersion),
+    Manual {
+        target: Option<CommandTarget>,
+        version: Option<ProviderVersion>,
+    },
     Automatic {
         current: Box<Installed>,
         latest: ProviderVersion,
     },
+}
+
+impl UpdateRequest {
+    /// The command selected when the person pressed Update or the scheduler read the release.
+    pub(super) fn target(&self) -> Option<CommandTarget> {
+        match self {
+            Self::Manual { target, .. } => target.clone(),
+            Self::Automatic { current, .. } => Some(current.build.target.clone()),
+        }
+    }
 }
 
 struct Command {
@@ -167,20 +180,35 @@ impl Installations {
         key: &Key,
         lookup: &ProviderCommandLookup,
         request: UpdateRequest,
+        expected: &mut Option<CommandTarget>,
     ) -> Update {
         let provider = key.0.clone();
-        let fail = |version: ProviderVersion, reason: &str, command: &str| Update::NotUpdated {
-            provider: provider.clone(),
-            version,
-            command: text(command),
-            reason: text(reason),
-        };
+        let fail =
+            |version: Option<ProviderVersion>, reason: &str, command: &str| Update::NotUpdated {
+                provider: provider.clone(),
+                version,
+                is_unconfirmed: None,
+                command: text(command),
+                reason: text(reason),
+            };
         let automatic = matches!(request, UpdateRequest::Automatic { .. });
         let (current, mut latest) = match request {
             UpdateRequest::Automatic { current, latest } => (*current, Some(latest)),
-            UpdateRequest::Manual(original) => match self.check(key, false).await {
-                Ok(Some(build)) => (build, None),
+            UpdateRequest::Manual {
+                version: original, ..
+            } => match self.check(key, false).await {
+                Ok(Some(build)) => {
+                    if expected
+                        .as_ref()
+                        .is_some_and(|target| *target != build.build.target)
+                    {
+                        return Update::Cleared { provider };
+                    }
+                    *expected = Some(build.build.target.clone());
+                    (build, None)
+                }
                 Ok(None) => {
+                    *expected = None;
                     return fail(
                         original,
                         "Could not verify the installed command.",
@@ -190,22 +218,22 @@ impl Installations {
                 Err(error) => return fail(original, &error.to_string(), lookup.installer),
             },
         };
+        let before = current.display_version.clone();
         let update = current.build.update.entry(lookup);
         if latest.is_none() && !matches!(update.command, ProviderUpdateCommand::Shown(_)) {
             match self.marker(key, &current).await {
-                Ok(MarkerReading::Available(available)) => latest = Some(available),
+                Ok(MarkerReading::Available(release) | MarkerReading::Uncompared(release)) => {
+                    latest = Some(release);
+                }
                 Ok(MarkerReading::Replaced) => {
                     return fail(
-                        current.version,
+                        before,
                         "The installed command changed during the update check. Check again.",
                         lookup.installer,
                     );
                 }
-                Ok(MarkerReading::Current) => {
-                    return Update::Current {
-                        provider,
-                        version: current.version,
-                    };
+                Ok(MarkerReading::Current(version)) => {
+                    return Update::Current { provider, version };
                 }
                 Err(error)
                     if matches!(
@@ -213,7 +241,7 @@ impl Installations {
                         ProviderUpdateCommand::InstallerAtRelease { .. }
                     ) =>
                 {
-                    return fail(current.version, &error.to_string(), lookup.installer);
+                    return fail(before, &error.to_string(), lookup.installer);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -258,36 +286,69 @@ impl Installations {
         if let Some(path) = current.build.search_path {
             command.variables.push(("PATH".to_owned(), path));
         }
-        if let Some(release) = latest {
-            lock(&self.attempted).insert(key.clone(), release);
+        {
+            // An override, PATH capture or a package replacement can win while the
+            // marker is outstanding. Never hold the check lock across the updater.
+            let _guard = self.check_lock(key).lock_owned().await;
+            match self.confirm_update_target(key, expected.as_ref()).await {
+                Ok(true) => {}
+                Ok(false) => return Update::Cleared { provider },
+                Err(error) => return fail(before, &error.to_string(), &command.shown),
+            }
+            if let Some(release) = latest {
+                lock(&self.attempted).insert(key.clone(), release);
+            }
         }
         let tail = match self.run(key, &command, automatic, &self.stop).await {
             Ok(outcome) => outcome.tail,
             Err(error) if automatic && error.kind() == io::ErrorKind::NotConnected => {
                 lock(&self.attempted).remove(key);
-                return fail(current.version, &error.to_string(), &command.shown);
+                return fail(before, &error.to_string(), &command.shown);
             }
             Err(error) => error.to_string(),
         };
-        let before = current.version;
         let checked = if automatic {
             self.check_if_running(key).await
         } else {
             self.check(key, false).await
         };
+        let unconfirmed = |version, explanation: &str| Update::NotUpdated {
+            provider: provider.clone(),
+            version,
+            is_unconfirmed: Some(Default::default()),
+            command: text(&command.shown),
+            reason: text(&format!("{explanation}\n{tail}")),
+        };
         match checked {
-            Ok(Some(after)) if before != after.version => Update::Updated {
-                provider,
-                from_version: before,
-                to_version: after.version,
-            },
-            Ok(Some(after)) => fail(after.version, &tail, &command.shown),
-            Ok(None) => fail(
-                before,
-                &format!("Could not verify the installed version after the update.\n{tail}"),
-                &command.shown,
-            ),
-            Err(error) => fail(before, &format!("{error}\n{tail}"), &command.shown),
+            Ok(Some(after)) => {
+                if current.build.target.command_path != after.build.target.command_path {
+                    return Update::Cleared { provider };
+                }
+                *expected = Some(after.build.target.clone());
+                if let Some((from, to)) = current
+                    .parsed_version
+                    .as_ref()
+                    .zip(after.parsed_version.as_ref())
+                {
+                    if matches!(is_newer(from, to), Ok(true)) {
+                        return Update::Updated {
+                            provider,
+                            from_version: from.clone(),
+                            to_version: to.clone(),
+                        };
+                    }
+                    return fail(after.display_version, &tail, &command.shown);
+                }
+                unconfirmed(
+                    after.display_version,
+                    "The command did not report comparable versions.",
+                )
+            }
+            Ok(None) => {
+                *expected = None;
+                unconfirmed(before, "The installed command could not be checked again.")
+            }
+            Err(error) => unconfirmed(before, &error.to_string()),
         }
     }
 }

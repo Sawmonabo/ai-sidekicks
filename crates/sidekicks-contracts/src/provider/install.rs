@@ -11,6 +11,7 @@ use crate::method_descriptor::EmptyPayload;
 use crate::provider::id::ProviderId;
 use crate::provider::settings::{ProviderPlaceRequest, ProviderVersion};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::True;
 use crate::wire::text::FreeFormText;
 
 ts_constants! {
@@ -66,6 +67,11 @@ pub enum ProviderInstallProgress {
 )]
 #[garde(allow_unvalidated)]
 pub enum ProviderInstallUpdateProgress {
+    /// This command has no previous result. Remove the earlier command's outcome.
+    Cleared {
+        /// The provider.
+        provider: ProviderId,
+    },
     /// The update runs.
     Running {
         /// The provider.
@@ -87,12 +93,26 @@ pub enum ProviderInstallUpdateProgress {
         /// The version it resolves to.
         version: ProviderVersion,
     },
-    /// The update ran and the command resolves to the same build.
+    /// The update failed or its result could not be confirmed.
     NotUpdated {
         /// The provider.
         provider: ProviderId,
-        /// The version it still resolves to.
-        version: ProviderVersion,
+        /// The update ran, but an installation change or missing reading prevented verification.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        is_unconfirmed: Option<True>,
+        /// The installed version, when reported.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ProviderVersion")]
+        version: Option<ProviderVersion>,
         /// The update's last lines, credentials removed.
         reason: FreeFormText<PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN>,
         /// The update command, for the person to run.

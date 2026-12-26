@@ -137,7 +137,7 @@ impl Installations {
                     .recheck_target(&key, &current, attempt > 0, &login)
                     .await
                 {
-                    Ok(()) => break,
+                    Ok(_) => break,
                     Err(error) => tracing::warn!(
                         error = &error as &(dyn std::error::Error + 'static),
                         provider = %key.0, "a provider command change could not be checked"
@@ -181,13 +181,42 @@ impl Installations {
         watcher.changed().await
     }
 
+    /// Confirms the exact command under the place's check lock before dispatch or
+    /// publication. Use a live guest only, and run a version check only for a new file.
+    pub(super) async fn confirm_update_target(
+        self: &Arc<Self>,
+        key: &Key,
+        expected: Option<&CommandTarget>,
+    ) -> Result<bool, HandlerError> {
+        let Some(stored) = self.stored(key).await? else {
+            return Ok(false);
+        };
+        if stored.target.as_ref() != expected {
+            return Ok(false);
+        }
+        if expected.is_none() {
+            // A failed check may itself be the update outcome. Never retry it here.
+            return Ok(true);
+        }
+        let login = self.environment.subscribe();
+        let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
+        let automatic_path = key.1.is_none() && path.is_none();
+        let current = Resolution {
+            path,
+            target: stored.target,
+        };
+        Ok(self.recheck_target(key, &current, false, &login).await?
+            && !(automatic_path && login.has_changed().unwrap_or(true)))
+    }
+
+    // Only an unchanged lookup can still authorize an update for this target.
     async fn recheck_target(
         self: &Arc<Self>,
         key: &Key,
         current: &Resolution,
         retry: bool,
         login: &LoginChanges,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<bool, HandlerError> {
         let internal = |error: io::Error| HandlerError::Internal(Box::new(error));
         let descriptor = self.providers.descriptor(&key.0)?;
         let checked = if let Some(Place::Wsl(place)) = &key.1 {
@@ -203,10 +232,10 @@ impl Installations {
             )
             .await
             {
-                Ok(CommandReading::Unchanged) => return Ok(()),
-                Ok(CommandReading::Checked(None)) if current.target.is_none() => return Ok(()),
+                Ok(CommandReading::Unchanged) => return Ok(true),
+                Ok(CommandReading::Checked(None)) if current.target.is_none() => return Ok(true),
                 Ok(reading) => reading.into_build(),
-                Err(error) if error.kind() == io::ErrorKind::NotConnected => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => return Ok(false),
                 Err(error) => return Err(internal(error)),
             }
         } else if let Some(build) = self
@@ -218,7 +247,7 @@ impl Installations {
                 .await
                 .map_err(internal)?;
             if Some(&target) == current.target.as_ref() {
-                return Ok(());
+                return Ok(true);
             }
             read_build(&self.spawner, build, descriptor, &self.home)
                 .await
@@ -226,7 +255,7 @@ impl Installations {
         } else if current.target.is_some() {
             Ok(None)
         } else {
-            return Ok(());
+            return Ok(true);
         };
         let checked = match checked {
             Err(error) if !retry => return Err(internal(error)),
@@ -237,6 +266,6 @@ impl Installations {
             login: login.clone(),
         };
         self.commit_check(key, inspection, false).await?;
-        Ok(())
+        Ok(false)
     }
 }

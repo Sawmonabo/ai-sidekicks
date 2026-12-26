@@ -235,7 +235,7 @@ impl ScriptedCodexService {
     pub(crate) fn report_version(&self, raw: &str) {
         self.service.lock_live().version = Some(SpawnedProviderVersionReading {
             resolved_executable_path: PathBuf::from("/opt/codex/bin/codex"),
-            report: parse_cli_version_report(raw),
+            report: parse_cli_version_report(&DESCRIPTOR, Some(raw)),
         });
     }
 

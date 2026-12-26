@@ -76,21 +76,35 @@ pub(crate) fn check_resume_handle(
     })
 }
 
+/// Discard sensitive or malformed version text before transport or storage.
+pub(crate) fn safe_version_text(token: Option<&str>) -> Option<ProviderVersion> {
+    token
+        .filter(|text| {
+            is_within_length(text, 1, PROVIDER_VERSION_MAX_LEN)
+                && !text.contains(char::is_control)
+                && scrub_credentials(text) == *text
+                && redact_paths(text) == *text
+        })
+        .and_then(|text| ProviderVersion::new(text.to_owned()).ok())
+}
+
 impl DriverCliVersionReport {
     /// Reads only the provider's designated version field. A missing or unusable token
     /// keeps the handshake successful without retaining any of its other text.
     pub fn from_reported_token(token: Option<&str>) -> Self {
-        let raw_version = token
-            .filter(|text| {
-                is_within_length(text, 1, PROVIDER_VERSION_MAX_LEN)
-                    && !text.contains(char::is_control)
-                    && scrub_credentials(text) == *text
-                    && redact_paths(text) == *text
-            })
-            .and_then(|text| ProviderVersion::new(text.to_owned()).ok());
+        Self::from_printed_version(token, |text| text)
+    }
+
+    /// Preserves a safe printed field and parses only its designated version token.
+    pub(crate) fn from_printed_version(
+        token: Option<&str>,
+        extract: impl FnOnce(&str) -> &str,
+    ) -> Self {
+        let raw_version = safe_version_text(token);
         let parsed_version = raw_version
             .as_ref()
             .map(ProviderVersion::as_str)
+            .map(extract)
             .filter(|text| text.len() <= CLI_VERSION_SEMVER_MAX_LEN && is_canonical_semver(text))
             .map(str::to_owned);
         Self {

@@ -29,7 +29,7 @@ fn version(text: &str) -> ProviderVersion {
 
 fn installed(raw: &str) -> ProviderInstallation {
     ProviderInstallation::Installed {
-        raw_version: version(raw),
+        raw_version: Some(version(raw)),
         parsed_version: None,
         latest_version: None,
     }
@@ -37,6 +37,7 @@ fn installed(raw: &str) -> ProviderInstallation {
 
 fn target(path: &str, identity: &str) -> CommandTarget {
     CommandTarget {
+        command_path: PathBuf::from(path),
         resolved_path: PathBuf::from(path),
         identity: identity.parse().expect("an identity's text"),
         size: 4096,
@@ -104,7 +105,7 @@ fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
     assert_eq!(one_place.installation, installed("2.1.316"));
 
     let installation = ProviderInstallation::Installed {
-        raw_version: version("2.1.309 (Stand-in A)"),
+        raw_version: Some(version("2.1.309 (Stand-in A)")),
         parsed_version: Some(version("2.1.309")),
         latest_version: Some(version("2.1.316")),
     };

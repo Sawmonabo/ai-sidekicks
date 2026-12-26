@@ -16,9 +16,9 @@ use sidekicks_provider::driver::install_table::ProviderCommandLookup;
 use sidekicks_provider::driver::session_control::ProviderBuildChange;
 use sidekicks_provider::installation::{
     CheckedBuild, StoredPlaceReading, installation_environment, read_build, read_place_reading,
-    record_check,
+    record_check, record_update,
 };
-use sidekicks_provider::spawned_version::{parse_cli_version_report, resolve_provider_executable};
+use sidekicks_provider::spawned_version::resolve_provider_executable;
 use sidekicks_provider::wsl::{CommandCheck, inspect};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -28,8 +28,10 @@ use super::{DriverMethodReadError, Installations, Key};
 
 /// The exact command and version to use for an update.
 pub(in crate::ipc::handlers::driver) struct Installed {
-    /// The version used for comparisons and progress.
-    pub(super) version: ProviderVersion,
+    /// Only an identified version can be compared with another release.
+    pub(super) parsed_version: Option<ProviderVersion>,
+    /// Safe text from the checked reply, including an opaque version label.
+    pub(super) display_version: Option<ProviderVersion>,
     /// The resolved target and its update route.
     pub(super) build: CheckedBuild,
 }
@@ -244,43 +246,42 @@ impl Installations {
         refresh: bool,
     ) -> Result<Option<Installed>, HandlerError> {
         let previous = self.stored(key).await?;
-        let previous_version = previous
-            .as_ref()
-            .and_then(|row| version_of(&row.installation));
+        let prior_target = previous.as_ref().and_then(|row| row.target.as_ref());
+        let prior = previous.as_ref().map(|row| &row.installation);
         let (installation, installed) = match inspection.result {
             Ok(Some(build)) => {
-                let report = parse_cli_version_report(&build.version_output);
+                let report = build.version_report(self.providers.descriptor(&key.0)?);
                 let parsed_version = report
                     .parsed_version
                     .and_then(|value| ProviderVersion::new(value).ok());
-                if let Some(raw_version) = report.raw_version {
-                    let version = parsed_version
-                        .clone()
-                        .unwrap_or_else(|| raw_version.clone());
-                    let latest = previous.and_then(|previous| {
-                        let ProviderInstallation::Installed { latest_version, .. } =
-                            previous.installation
-                        else {
-                            return None;
-                        };
-                        latest_version.filter(|latest| {
-                            matches!(
-                                sidekicks_provider::installation::is_newer(&version, latest),
+                let latest_version = prior.and_then(|prior| {
+                    let ProviderInstallation::Installed { latest_version, .. } = prior else {
+                        return None;
+                    };
+                    let version = parsed_version.as_ref()?;
+                    latest_version.clone().filter(|latest| {
+                        prior_target == Some(&build.target)
+                            && matches!(
+                                sidekicks_provider::installation::is_newer(version, latest),
                                 Ok(true)
                             )
-                        })
-                    });
-                    (
-                        ProviderInstallation::Installed {
-                            raw_version,
-                            parsed_version,
-                            latest_version: latest,
-                        },
-                        Some(Installed { version, build }),
-                    )
-                } else {
-                    (ProviderInstallation::Indeterminate {}, None)
-                }
+                    })
+                });
+                let display_version = parsed_version
+                    .clone()
+                    .or_else(|| report.raw_version.clone());
+                (
+                    ProviderInstallation::Installed {
+                        raw_version: report.raw_version,
+                        parsed_version: parsed_version.clone(),
+                        latest_version,
+                    },
+                    Some(Installed {
+                        parsed_version,
+                        display_version,
+                        build,
+                    }),
+                )
             }
             Ok(None) if self.lookup(key)?.is_none() => {
                 (ProviderInstallation::NoBuildForSystem {}, None)
@@ -302,10 +303,26 @@ impl Installations {
             target,
             &WireInstant::now(),
         );
+        let same_command = target
+            .zip(prior_target)
+            .is_some_and(|(new, old)| new.command_path == old.command_path);
+        let before = prior.and_then(identified_version);
+        let after = identified_version(&installation);
+        let replaced = target != prior_target || before != after;
+        let mut statements = vec![statement];
+        if replaced && previous.is_some() {
+            statements.push(record_update(&key.0, key.1.as_ref(), None));
+        }
         self.writer
-            .write(vec![statement])
+            .write(statements)
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        if replaced {
+            if !same_command {
+                lock(&self.attempted).remove(key);
+            }
+            self.clear_settled_update(key);
+        }
         let inputs = self.settings.read().await?.settings;
         self.arm_watch(
             key,
@@ -317,18 +334,17 @@ impl Installations {
             self.refresh_settings(key, &inputs).await?;
         }
         self.changes.send_replace(());
-        let first_read = installed.is_some()
-            && (previous_version.is_none() || self.providers.contract_version(&key.0)?.is_none());
-        let change = previous_version
-            .zip(installed.as_ref())
-            .filter(|(old, new)| *old != new.version);
-        // A cold daemon can have only a stored installation and no live guest.
-        // Retry the capability read on its first usable check. The bounded
-        // refresher coalesces simultaneous requests and never opens a guest.
-        if first_read || change.is_some() || (refresh && (key.1.is_none() || installed.is_some())) {
+        // A new command, a replaced file or a first identifiable version needs a
+        // fresh capability reading even when no session move can be established.
+        let refresh_build =
+            installed.is_some() && (replaced || self.providers.contract_version(&key.0)?.is_none());
+        if refresh_build || (refresh && (key.1.is_none() || installed.is_some())) {
             self.refresher.refresh_now().await;
         }
-        if let Some((from_version, current)) = change {
+        let change = before
+            .zip(after)
+            .filter(|(old, new)| same_command && old != new);
+        if let Some((from_version, to_version)) = change {
             self.providers
                 .lookup(&key.0)?
                 .move_to_provider_build(ProviderBuildChange {
@@ -336,8 +352,8 @@ impl Installations {
                         Some(Place::Wsl(place)) => Some(place.clone()),
                         None | Some(Place::Windows(_)) => None,
                     },
-                    from_version,
-                    to_version: current.version.clone(),
+                    from_version: from_version.clone(),
+                    to_version: to_version.clone(),
                 })
                 .await?;
         }
@@ -397,15 +413,9 @@ fn command_path(key: &Key, inputs: &MachineSettings) -> Option<String> {
     .map(|path| path.as_str().to_owned())
 }
 
-/// The installed build’s version, preserving unparsed versions.
-pub(super) fn version_of(installation: &ProviderInstallation) -> Option<ProviderVersion> {
-    let ProviderInstallation::Installed {
-        raw_version,
-        parsed_version,
-        ..
-    } = installation
-    else {
-        return None;
-    };
-    Some(parsed_version.as_ref().unwrap_or(raw_version).clone())
+fn identified_version(installation: &ProviderInstallation) -> Option<&ProviderVersion> {
+    match installation {
+        ProviderInstallation::Installed { parsed_version, .. } => parsed_version.as_ref(),
+        _ => None,
+    }
 }

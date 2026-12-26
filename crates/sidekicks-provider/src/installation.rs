@@ -46,20 +46,25 @@ pub use watch::CommandWatch;
 /// The longest latest-version marker `ETag` a reading keeps, in code points.
 pub const MARKER_ETAG_MAX_LEN: usize = 1024;
 
-// A check's result replaces the last one's and keeps the marker's answer.
+// A new command cannot inherit a different installation's marker.
 const UPSERT_CHECK_SQL: &str = "
   INSERT INTO provider_place_readings (
     provider_name, place, installation_state, raw_version, parsed_version, latest_version,
-    resolved_path, identity, size, modified_second, modified_nanosecond, checked_at)
+    resolved_path, identity, size, modified_second, modified_nanosecond, checked_at, command_path)
   VALUES (
     @provider_name, coalesce(@place, ''), @installation_state, @raw_version, @parsed_version,
     @latest_version, @resolved_path, @identity, @size, @modified_second, @modified_nanosecond,
-    @checked_at)
+    @checked_at, @command_path)
   ON CONFLICT (provider_name, place)
     DO UPDATE SET installation_state  = excluded.installation_state,
                   raw_version         = excluded.raw_version,
                   parsed_version      = excluded.parsed_version,
                   latest_version      = excluded.latest_version,
+                  (marker_etag, marker_build) =
+                      (SELECT marker_etag, marker_build
+                        WHERE excluded.command_path IS NULL
+                           OR command_path = excluded.command_path),
+                  command_path        = excluded.command_path,
                   resolved_path       = excluded.resolved_path,
                   identity            = excluded.identity,
                   size                = excluded.size,
@@ -79,14 +84,14 @@ const DELETE_PLACE_SQL: &str = "
 const SELECT_READINGS_SQL: &str = "
   SELECT nullif(place, ''), installation_state, raw_version, parsed_version, latest_version,
          resolved_path, identity, size, modified_second, modified_nanosecond, checked_at,
-         marker_etag, marker_build
+         marker_etag, marker_build, command_path
     FROM provider_place_readings
    WHERE provider_name = ?1";
 
 const SELECT_READING_SQL: &str = "
   SELECT nullif(place, ''), installation_state, raw_version, parsed_version, latest_version,
          resolved_path, identity, size, modified_second, modified_nanosecond, checked_at,
-         marker_etag, marker_build
+         marker_etag, marker_build, command_path
     FROM provider_place_readings
    WHERE provider_name = ?1 AND place = coalesce(?2, '')";
 
@@ -98,6 +103,8 @@ pub type MarkerEtag = FreeFormText<MARKER_ETAG_MAX_LEN>;
 #[serde_with::serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandTarget {
+    /// The selected command before following a link to a particular release.
+    pub command_path: PathBuf,
     /// The command's real path, every link resolved.
     pub resolved_path: PathBuf,
     /// Which file-system entry the path names.
@@ -189,7 +196,7 @@ impl InstallationColumns {
 
 /// The write that records a check of `provider` in `place`: `installation`, the file the command
 /// resolved to (present exactly when installed, or the table's check refuses the write) and
-/// `checked_at`, over the last check's, keeping the marker's last answer.
+/// `checked_at`. A newly selected command clears the previous one's marker.
 pub fn record_check(
     provider: &ProviderId,
     place: Option<&Place>,
@@ -209,6 +216,12 @@ pub fn record_check(
             nullable_text_binding("@raw_version", columns.raw_version.as_deref()),
             nullable_text_binding("@parsed_version", columns.parsed_version.as_deref()),
             nullable_text_binding("@latest_version", columns.latest_version.as_deref()),
+            nullable_text_binding(
+                "@command_path",
+                target
+                    .map(|target| target.command_path.to_string_lossy())
+                    .as_deref(),
+            ),
             nullable_text_binding(
                 "@resolved_path",
                 target
@@ -258,11 +271,11 @@ pub fn record_marker(
     }
 }
 
-/// Persists the last settled outcome so a later subscription can start with it.
+/// Stores a settled outcome for later subscriptions or clears a replaced command’s outcome.
 pub fn record_update(
     provider: &ProviderId,
     place: Option<&Place>,
-    outcome: &ProviderInstallUpdateProgress,
+    outcome: Option<&ProviderInstallUpdateProgress>,
 ) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
@@ -271,9 +284,11 @@ pub fn record_update(
         bindings: StatementBindings::Named(vec![
             text_binding("@provider", provider.as_str()),
             (Cow::Borrowed("@place"), place_value(place)),
-            text_binding(
+            nullable_text_binding(
                 "@outcome",
-                &serde_json::to_string(outcome).expect("the outcome serializes"),
+                outcome
+                    .map(|outcome| serde_json::to_string(outcome).expect("the outcome serializes"))
+                    .as_deref(),
             ),
         ]),
         expected_row_count: Some(1),
@@ -342,8 +357,8 @@ pub fn read_place_reading(
         .optional()
 }
 
-/// The native command's last check. Until a dedicated check has run, the driver's own report
-/// provides its installed version and the time that version was recorded.
+/// The native command's last check. Before any place has been checked, use the driver's
+/// own report. Once a guest has a reading, the provider-wide report may belong to it.
 pub fn read_native_installation(
     connection: &Connection,
     provider: &ProviderId,
@@ -355,12 +370,14 @@ pub fn read_native_installation(
         .prepare_cached(
             "SELECT cli_version_raw, cli_version_semver, refreshed_at
                FROM driver_contract_meta
-              WHERE provider_name = ?1 AND cli_version_raw IS NOT NULL",
+              WHERE provider_name = ?1 AND NOT EXISTS (
+                SELECT 1 FROM provider_place_readings WHERE provider_name = ?1
+              )",
         )?
         .query_row([provider.as_str()], |row| {
             Ok((
                 ProviderInstallation::Installed {
-                    raw_version: text_column(row, 0, ProviderVersion::new)?,
+                    raw_version: optional_text_column(row, 0, ProviderVersion::new)?,
                     parsed_version: optional_text_column(row, 1, ProviderVersion::new)?,
                     latest_version: None,
                 },
@@ -395,8 +412,9 @@ CREATE TABLE provider_place_readings (
   raw_version          TEXT CHECK(raw_version IS NULL OR ({raw_version_bound})),
   parsed_version       TEXT CHECK(parsed_version IS NULL OR ({parsed_version_bound})),
   latest_version       TEXT CHECK(latest_version IS NULL OR ({latest_version_bound})),
-  -- The command's real path and the file it resolves to, NULL unless installed. The identity is
+  -- The selected command and the file it resolves to, NULL unless installed. The identity is
   -- its `<volume>:<file>` text, since the file id is 128 bits, past an INTEGER.
+  command_path         TEXT,
   resolved_path        TEXT,
   identity             TEXT,
   size                 INTEGER CHECK(size IS NULL OR size >= 0),
@@ -416,9 +434,10 @@ CREATE TABLE provider_place_readings (
                          AND json_extract(last_update_json, '$.state') IN
                            ('updated', 'current', 'notUpdated', 'needsAdministrator'))),
   PRIMARY KEY (provider_name, place),
-  CHECK ((installation_state = '{installed}') = (raw_version IS NOT NULL)),
-  CHECK (installation_state = '{installed}'
-     OR (parsed_version IS NULL AND latest_version IS NULL)),
+  CHECK (installation_state = '{installed}' OR raw_version IS NULL),
+  CHECK (parsed_version IS NULL OR raw_version IS NOT NULL),
+  CHECK (latest_version IS NULL OR parsed_version IS NOT NULL),
+  CHECK ((command_path IS NULL) = (resolved_path IS NULL)),
   CHECK ((installation_state = '{installed}') = (resolved_path IS NOT NULL)),
   CHECK ((resolved_path IS NULL) = (identity IS NULL)
      AND (resolved_path IS NULL) = (size IS NULL)
@@ -446,6 +465,7 @@ fn reading_of_row(provider: &ProviderId, row: &Row<'_>) -> rusqlite::Result<Stor
         .map(|resolved_path| -> rusqlite::Result<CommandTarget> {
             let size: i64 = row.get(7)?;
             Ok(CommandTarget {
+                command_path: PathBuf::from(row.get::<_, String>(13)?),
                 resolved_path: PathBuf::from(resolved_path),
                 identity: text_column(row, 6, |text| text.parse::<EntryIdentity>())?,
                 size: u64::try_from(size)

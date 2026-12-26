@@ -425,6 +425,7 @@ mod tests {
         built_in_tools: &[],
         command: ProviderCommand {
             native_program: None,
+            version_token: |text| text.strip_prefix("tool "),
             version_arguments: Vec::new,
             read_update: None,
             windows: None,

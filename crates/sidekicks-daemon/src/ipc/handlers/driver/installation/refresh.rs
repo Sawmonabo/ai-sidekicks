@@ -83,7 +83,9 @@ impl PlaceCheck {
 /// A comparison applies only to the same installed command that requested it.
 pub(super) enum MarkerReading {
     Available(ProviderVersion),
-    Current,
+    Current(ProviderVersion),
+    /// A manual installer can still use its pinned release without a local comparison.
+    Uncompared(ProviderVersion),
     Replaced,
 }
 
@@ -290,17 +292,20 @@ impl Installations {
         key: &Key,
         current: Installed,
     ) -> Result<(), HandlerError> {
+        if current.parsed_version.is_none() {
+            return Ok(());
+        }
         let latest = match self
             .marker(key, &current)
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?
         {
             MarkerReading::Available(latest) => latest,
-            MarkerReading::Current => {
+            MarkerReading::Current(_) => {
                 lock(&self.attempted).remove(key);
                 return Ok(());
             }
-            MarkerReading::Replaced => return Ok(()),
+            MarkerReading::Replaced | MarkerReading::Uncompared(_) => return Ok(()),
         };
         let Some(lookup) = self.lookup(key)? else {
             return Ok(());
@@ -339,6 +344,9 @@ impl Installations {
         let Some(stored) = self.stored(key).await.map_err(io::Error::other)? else {
             return Ok(MarkerReading::Replaced);
         };
+        if stored.target.as_ref() != Some(&current.build.target) {
+            return Ok(MarkerReading::Replaced);
+        }
         let client = outbound_client_builder(0)
             .timeout(Duration::from_secs(20))
             .build()
@@ -369,12 +377,13 @@ impl Installations {
                 etag,
             )
         };
-        let available = is_newer(&current.version, &build)
-            .map_err(io::Error::other)?
-            .then(|| build.clone());
-        let reading = available
-            .clone()
-            .map_or(MarkerReading::Current, MarkerReading::Available);
+        let (reading, available) = match &current.parsed_version {
+            Some(version) if is_newer(version, &build).map_err(io::Error::other)? => {
+                (MarkerReading::Available(build.clone()), Some(build.clone()))
+            }
+            Some(version) => (MarkerReading::Current(version.clone()), None),
+            None => (MarkerReading::Uncompared(build.clone()), None),
+        };
         // The file might have changed while the network request was out.
         let _guard = self.check_lock(key).lock_owned().await;
         let Some(mut stored) = self.stored(key).await.map_err(io::Error::other)? else {
@@ -383,10 +392,17 @@ impl Installations {
         if stored.target.as_ref() != Some(&current.build.target) {
             return Ok(MarkerReading::Replaced);
         }
-        let ProviderInstallation::Installed { latest_version, .. } = &mut stored.installation
+        let ProviderInstallation::Installed {
+            parsed_version,
+            latest_version,
+            ..
+        } = &mut stored.installation
         else {
             return Ok(MarkerReading::Replaced);
         };
+        if *parsed_version != current.parsed_version {
+            return Ok(MarkerReading::Replaced);
+        }
         if etag.is_none() && *latest_version == available {
             return Ok(reading);
         }

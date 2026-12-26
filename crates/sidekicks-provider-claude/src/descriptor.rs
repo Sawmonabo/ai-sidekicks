@@ -137,6 +137,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     built_in_tools: &CLAUDE_BUILT_IN_TOOLS,
     command: ProviderCommand {
         native_program: None,
+        version_token: |text| text.strip_suffix(" (Claude Code)"),
         version_arguments: || {
             compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[])
         },

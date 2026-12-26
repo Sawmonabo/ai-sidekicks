@@ -10,14 +10,14 @@ use sidekicks_contracts::provider::install::{
     ProviderInstallProgress, ProviderInstallStart, ProviderInstallStop, ProviderInstallSubscribe,
     ProviderInstallUpdateProgress, ProviderInstallUpdateStart, ProviderInstallUpdateSubscribe,
 };
-use sidekicks_contracts::provider::settings::ProviderPlaceRequest;
+use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderPlaceRequest};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::watch_changes;
-use sidekicks_provider::installation::{read_update, record_update};
+use sidekicks_provider::installation::{native_installation, read_update, record_update};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::sync::watch;
@@ -57,6 +57,21 @@ impl Default for Job {
 }
 
 impl Installations {
+    /// A replacement command has its own update history. Keep any active job visible.
+    pub(super) fn clear_settled_update(&self, key: &Key) {
+        if let Some(job) = lock(&self.jobs).get(key) {
+            job.update.send_if_modified(|value| {
+                if matches!(value, Some(ProviderInstallUpdateProgress::Running { .. })) {
+                    return false;
+                }
+                *value = Some(ProviderInstallUpdateProgress::Cleared {
+                    provider: key.0.clone(),
+                });
+                true
+            });
+        }
+    }
+
     /// Registers the install and update streams and their controls.
     pub(in crate::ipc::handlers::driver) fn register(
         self: &Arc<Self>,
@@ -87,17 +102,35 @@ impl Installations {
                         )
                         .into());
                     }
-                    let installed = updates
-                        .stored(&key)
-                        .await?
-                        .and_then(|row| super::check::version_of(&row.installation))
-                        .ok_or_else(|| {
-                            DomainError::new(
-                                "Install the provider first.",
-                                RefusalCode::ProviderNotInstalled,
-                            )
-                        })?;
-                    updates.launch(key, Some(UpdateRequest::Manual(installed)))?;
+                    let (installation, target) = match updates.stored(&key).await? {
+                        Some(row) => (Some(row.installation), row.target),
+                        None if key.1.is_none() => (
+                            native_installation(&updates.pool, key.0.clone())
+                                .await
+                                .map_err(|error| HandlerError::Internal(Box::new(error)))?,
+                            None,
+                        ),
+                        None => (None, None),
+                    };
+                    let Some(ProviderInstallation::Installed {
+                        raw_version,
+                        parsed_version,
+                        ..
+                    }) = installation
+                    else {
+                        return Err(DomainError::new(
+                            "Install the provider first.",
+                            RefusalCode::ProviderNotInstalled,
+                        )
+                        .into());
+                    };
+                    updates.launch(
+                        key,
+                        Some(UpdateRequest::Manual {
+                            version: parsed_version.or(raw_version),
+                            target,
+                        }),
+                    )?;
                     Ok(EmptyPayload {})
                 }
                 .boxed()
@@ -146,6 +179,12 @@ impl Installations {
                 let updates = Arc::clone(&updates);
                 async move {
                     let key = updates.subscription_key(request)?;
+                    // A retarget can clear the old outcome while this read is in flight.
+                    let observed = lock(&updates.jobs)
+                        .entry(key.clone())
+                        .or_default()
+                        .update
+                        .subscribe();
                     let (provider, place) = key.clone();
                     let outcome = updates
                         .pool
@@ -159,7 +198,10 @@ impl Installations {
                         .await?;
                     let mut jobs = lock(&updates.jobs);
                     let job = jobs.entry(key).or_default();
-                    if job.update.borrow().is_none() && outcome.is_some() {
+                    if matches!(observed.has_changed(), Ok(false))
+                        && job.update.borrow().is_none()
+                        && outcome.is_some()
+                    {
                         job.update.send_replace(outcome);
                     }
                     let feed = progress(&job.update);
@@ -203,20 +245,40 @@ impl Installations {
         }
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let outcome = if let Some(request) = update {
-                let Some(outcome) = stop
-                    .run_until_cancelled(service.update(&key, lookup, request))
+            let (outcome, _guard) = if let Some(request) = update {
+                let mut target = request.target();
+                let Some(mut outcome) = stop
+                    .run_until_cancelled(service.update(&key, lookup, request, &mut target))
                     .await
                 else {
                     return;
                 };
-                let statement = record_update(&key.0, key.1.as_ref(), &outcome);
-                if let Err(error) = service.writer.write(vec![statement]).await {
-                    tracing::error!(%error,"the provider update result could not be stored");
+                // The same lock protects the database and the watch publication. A
+                // replacement that won earlier must never inherit this job's answer.
+                let guard = service.check_lock(&key).lock_owned().await;
+                if !matches!(outcome, ProviderInstallUpdateProgress::Cleared { .. }) {
+                    match service.confirm_update_target(&key, target.as_ref()).await {
+                        Ok(true) => {
+                            let statement = record_update(&key.0, key.1.as_ref(), Some(&outcome));
+                            if let Err(error) = service.writer.write(vec![statement]).await {
+                                tracing::error!(
+                                    %error, "the provider update result could not be stored"
+                                );
+                            }
+                        }
+                        other => {
+                            if let Err(error) = other {
+                                tracing::warn!(%error, "the update target could not be verified");
+                            }
+                            outcome = ProviderInstallUpdateProgress::Cleared {
+                                provider: key.0.clone(),
+                            };
+                        }
+                    }
                 }
-                Ok(outcome)
+                (Ok(outcome), Some(guard))
             } else {
-                Err(service.install(&key, lookup, &stop).await)
+                (Err(service.install(&key, lookup, &stop).await), None)
             };
             let mut jobs = lock(&service.jobs);
             let job = jobs.get_mut(&key).expect("a running job retains its place");

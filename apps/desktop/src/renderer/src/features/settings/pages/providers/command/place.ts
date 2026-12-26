@@ -22,13 +22,17 @@ export function placeReading(
 /** The service compares the parsed version when available. Keep the command’s output on hover. */
 export function commandVersion(
   installation: Extract<ProviderInstallation, { state: "installed" }>,
-): {
-  readonly value: string;
-  readonly hoverLabel: string | undefined;
-} {
+):
+  | {
+      readonly value: string;
+      readonly hoverLabel: string | undefined;
+    }
+  | undefined {
   const { parsedVersion, rawVersion } = installation;
+  const value = parsedVersion ?? rawVersion;
+  if (value === undefined) return undefined;
   return {
-    value: parsedVersion ?? rawVersion,
+    value,
     hoverLabel:
       parsedVersion === rawVersion || parsedVersion === undefined ? undefined : rawVersion,
   };

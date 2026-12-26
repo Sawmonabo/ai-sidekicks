@@ -880,7 +880,7 @@ fn is_behind_build(service: &CodexService, version: &str) -> bool {
     let served = service
         .version_reading()
         .and_then(|served| served.report.parsed_version);
-    let installed = parse_cli_version_report(version).parsed_version;
+    let installed = parse_cli_version_report(&DESCRIPTOR, Some(version)).parsed_version;
     served
         .zip(installed)
         .is_some_and(|(served, installed)| served != installed)

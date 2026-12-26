@@ -14,7 +14,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // returned to the daemon as already-trusted normalized values, so they ship nominal by design and
 // are not re-parsed at this contract layer. Their persisted free-form fields
 // (`DriverCapabilities.contractVersion`, `ProviderSessionHandle.resumeHandle`, and
-// `DriverCliVersionReport.rawVersion` — the CLI-version string as the provider printed it, riding
+// `DriverCliVersionReport.rawVersion` — the safe printed CLI version when present, riding
 // the nominal `GetCapabilitiesResult` return exactly like `contractVersion`) are bounded at the
 // Plan-003 Phase-2 write seam (semver / non-empty + length + NUL), not here. The contract checks
 // (serde shapes and garde checks) run ONLY on provider-declared `ProviderToolMetadata`, the one
