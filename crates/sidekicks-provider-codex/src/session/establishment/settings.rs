@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -13,25 +14,26 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::SessionSpawnContext;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::default_model::read_default_model;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, RequestedEffort, ResolvedModel, ResumeSessionParams, SessionToolServer,
-    SubagentPolicy,
+    CreateSessionParams, PermissionCheck, RequestedEffort, ResolvedModel, ResumeSessionParams,
+    SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, build_conversation_command_environment,
 };
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest};
 
 use crate::DESCRIPTOR;
 use crate::capabilities::read_codex_service_model_catalog;
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
-use crate::config_read::permission_profiles::resolve_active_denies;
+use crate::config_read::permission_profiles::{CodexPermissionRequirements, resolve_active_denies};
 use crate::config_read::{read_codex_config, read_codex_requirements};
 use crate::exec_relay::compose_codex_command_channel_folder;
 use crate::mcp::session_table::CodexLoadedServers;
@@ -40,6 +42,7 @@ use crate::output_speed::{
 };
 use crate::permission_level::{CodexPersonalDeny, CodexProfileFolders, CodexProfileId};
 use crate::service::command::catalog::CatalogSelection;
+use crate::service::home::CodexHomeKind;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
@@ -49,6 +52,9 @@ use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::helper_roles::write_codex_helper_roles;
+use crate::session::memory::{
+    MemoryPolicy, MemoryRequirements, other_home_restriction, read_memory_restriction,
+};
 use crate::session::starting_level::CodexSessionConfig;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
@@ -128,11 +134,51 @@ impl CodexSessionEstablishment {
         })
     }
 
-    /// The settings a session's conversation runs with and its step bound, resolved afresh at
-    /// every start and resume, with its helpers' role files written again. Fails with
-    /// `CodexError::DriverConfig` with no posture, since every conversation runs at a level, and as
-    /// the context, the credential list, the read of the working folder's `.git` entry, the
-    /// environment or the role files fail.
+    /// Finish the conversation settings on the selected service before opening tools.
+    pub(super) async fn prepare_launch(
+        &self,
+        settings: &mut CodexThreadSettings,
+        session_id: SessionId,
+        call: CodexCall<'_>,
+    ) -> Result<(), CodexError> {
+        call.prepare_memory(
+            settings,
+            session_id,
+            &self.dependencies.helper_roles_folder,
+            true,
+        )
+        .await?;
+        settings.skill_pack = call.service.load_skill_pack(session_id).await?;
+        call.check()
+    }
+
+    /// A copy can be paid for by a different account from the stored conversation.
+    /// Keep its source restrictions and also admit the current account before reading notes.
+    pub(in crate::session) async fn prepare_copy_launch(
+        &self,
+        settings: &mut CodexThreadSettings,
+        params: &ResumeSessionParams,
+        call: CodexCall<'_>,
+    ) -> Result<(), CodexError> {
+        if call.account != &params.provider_account_id
+            && settings.memory_restriction.is_none()
+            && settings.auto_memory != Some(false)
+        {
+            let guest = call.service.settings_guest(call.account).await?;
+            settings.memory_restriction = other_home_restriction(
+                &self.dependencies.services,
+                call.service,
+                call.account,
+                guest.as_ref(),
+                &settings.working_directory,
+            )
+            .await?;
+        }
+        self.prepare_launch(settings, params.session_id, call).await
+    }
+
+    /// Resolve the conversation and its step bound before starting the service. Leave
+    /// helper prompts and folder grants until the actual payer and service are confirmed.
     pub(super) async fn compose_thread_settings(
         &self,
         request: CodexSettingsRequest<'_>,
@@ -216,7 +262,7 @@ impl CodexSessionEstablishment {
                 request.session_id,
             ),
         };
-        let mut thread_settings = CodexThreadSettings {
+        let thread_settings = CodexThreadSettings {
             skill_pack: Arc::default(),
             agent: dependencies.agent.clone(),
             agent_hooks: None,
@@ -225,10 +271,10 @@ impl CodexSessionEstablishment {
             // A resume sends the recorded figure whatever the catalog offers now; Codex refuses
             // one it cannot run, and that failure surfaces like any other.
             model_context_window: request.larger_window.map(SafeInt::get),
-            compaction: permissions.compaction,
+            compaction: permissions.refreshed.compaction,
             effort: request.effort.cloned(),
             applied_effort: None,
-            personal_effort: permissions.personal_effort,
+            personal_effort: permissions.refreshed.personal_effort,
             level: posture.permission_level(),
             profile_folders: CodexProfileFolders {
                 profile_id: CodexProfileId::new()?,
@@ -253,15 +299,8 @@ impl CodexSessionEstablishment {
             // The daemon's spawn context carries no instructions for a conversation.
             base_instructions: None,
             auto_memory: context.auto_memory,
+            memory_restriction: permissions.refreshed.memory_restriction,
         };
-        thread_settings
-            .apply_agent_memory(
-                request.session_id,
-                &dependencies.helper_roles_folder,
-                guest.map(|home| (home.as_ref(), dependencies.services.data_folder())),
-                true,
-            )
-            .await?;
         Ok(CodexComposedSettings {
             guest: context.guest,
             thread_settings,
@@ -270,7 +309,121 @@ impl CodexSessionEstablishment {
     }
 }
 
+impl CodexCall<'_> {
+    /// A pack refresh has no launch readings. Check the selected service first,
+    /// then the other homes that supply managed settings for its current payer.
+    pub(crate) async fn allows_agent_memory(
+        self,
+        services: &CodexServiceRegistry,
+        folder: &Path,
+    ) -> Result<bool, CodexError> {
+        if self.selected_memory_restriction(folder).await?.is_some() {
+            return Ok(false);
+        }
+        let guest = self.service.settings_guest(self.account).await?;
+        let reason =
+            other_home_restriction(services, self.service, self.account, guest.as_ref(), folder)
+                .await?;
+        self.service.check_personal_home()?;
+        self.check()?;
+        Ok(reason.is_none())
+    }
+
+    /// Personal and account homes have already supplied their settings. A switching
+    /// service also loads managed policy from the home that actually runs this thread.
+    pub(crate) async fn switching_memory_restriction(
+        self,
+        folder: &Path,
+    ) -> Result<Option<ComposedText>, CodexError> {
+        if self.service.home().kind != CodexHomeKind::Switching {
+            return Ok(None);
+        }
+        self.selected_memory_restriction(folder).await
+    }
+
+    async fn selected_memory_restriction(
+        self,
+        folder: &Path,
+    ) -> Result<Option<ComposedText>, CodexError> {
+        let rules = if self.service.dependencies().guest.is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        self.check()?;
+        let reason = read_memory_restriction(self.connection, folder, true, rules).await?;
+        self.check()?;
+        Ok(reason)
+    }
+
+    /// Stage memory only after the destination service, connection and payer are known.
+    async fn prepare_memory(
+        self,
+        settings: &mut CodexThreadSettings,
+        session_id: SessionId,
+        roles: &Path,
+        replace_roles: bool,
+    ) -> Result<(), CodexError> {
+        let _payer = self.hold()?;
+        if settings.memory_restriction.is_none() && settings.auto_memory != Some(false) {
+            settings.memory_restriction = self
+                .switching_memory_restriction(&settings.working_directory)
+                .await?;
+        }
+        let service = self.service.dependencies();
+        // Agent notes use only the running distribution's mounted data root.
+        let guest = service
+            .guest
+            .as_deref()
+            .map(|home| (home, service.data_folder.as_path()));
+        settings
+            .apply_agent_memory(session_id, roles, guest, replace_roles)
+            .await?;
+        self.check()
+    }
+}
+
 impl CodexSessionRecord {
+    /// Stages settings for a resume or fork. A failed permission read leaves the live record alone.
+    pub(crate) async fn fresh_thread_settings(
+        &self,
+        services: &CodexServiceRegistry,
+        call: CodexCall<'_>,
+        destination: Option<&PermissionCheck>,
+    ) -> Result<CodexThreadSettings, CodexError> {
+        let mut settings = self.thread_settings.clone();
+        if let Some(selected) = destination.and_then(PermissionCheck::selected_settings) {
+            settings.select_model(selected);
+        }
+        let selected = call.service.settings_guest(call.account).await?;
+        let refreshed = settings
+            .profile_folders
+            .refresh_permissions(
+                services,
+                call.account,
+                selected.as_ref(),
+                Some(CodexCompactionRequest {
+                    model: &settings.model,
+                    larger_window: settings.model_context_window,
+                    reported_window: settings.compaction.reported_window,
+                    percent: settings.compaction.percent,
+                    fixed_start_tokens: settings.compaction.fixed_start_tokens,
+                }),
+            )
+            .await?;
+        settings.compaction = refreshed.compaction;
+        settings.personal_effort = refreshed.personal_effort;
+        settings.memory_restriction = refreshed.memory_restriction;
+        let roles = call
+            .service
+            .dependencies()
+            .data_folder
+            .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
+        call.prepare_memory(&mut settings, self.session_id, &roles, false)
+            .await?;
+        Ok(settings)
+    }
+
     /// Apply deferred choices before a native review can inherit the thread's
     /// settings. A rejected update leaves the opening subject to rollback.
     pub(super) async fn settle_opening_settings(
@@ -312,6 +465,37 @@ impl CodexSessionRecord {
         .await?;
         call.check()?;
         Ok(requested.cloned().or(reported))
+    }
+}
+
+impl CodexService {
+    /// A switching service retains the launch's guest even after its payer changes.
+    /// Reuse the selected running distribution, resolving the requested account there.
+    pub(in crate::session) async fn settings_guest(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Result<Option<Arc<GuestHome>>, CodexError> {
+        let dependencies = self.dependencies();
+        let Some(original) = &dependencies.guest else {
+            return Ok(None);
+        };
+        let mut guest = Arc::clone(original);
+        Arc::make_mut(&mut guest).require_running();
+        if self.home().kind != CodexHomeKind::Switching {
+            return Ok(Some(guest));
+        }
+        // Only the shared roots belong to this service. Its first account could be gone.
+        Arc::make_mut(&mut guest).account = None;
+        account_guest(
+            &dependencies.spawner,
+            &dependencies.command_search,
+            &DESCRIPTOR,
+            GuestTarget::Selected(&guest),
+            Some((account, dependencies.account_registry.as_ref())),
+        )
+        .await
+        .map(Some)
+        .map_err(CodexError::Driver)
     }
 }
 
@@ -439,7 +623,7 @@ impl CodexThreadSettings {
         replace_roles: bool,
     ) -> Result<(), CodexError> {
         let enabled = sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
-            self.auto_memory,
+            self.effective_auto_memory(),
             &self.command_environment,
         );
         if let Some(agent) = &mut self.agent_settings {
@@ -480,16 +664,24 @@ impl CodexThreadSettings {
     }
 }
 
+/// The thread settings refreshed with its profiles on a resume or fork.
+pub(crate) struct CodexProfileRefresh {
+    /// Window and compaction from the active account.
+    pub(crate) compaction: CodexCompactionSettings,
+    /// Effort for this project in the person's home.
+    pub(crate) personal_effort: Option<ProviderToken>,
+    /// A managed setting that prevented memory access, if any.
+    pub(crate) memory_restriction: Option<ComposedText>,
+}
+
 /// The settings from Codex's own homes to carry into the session's profiles.
 pub(crate) struct CodexPersonalPermissions {
     /// Each active deny from either home, including inherited entries.
     pub(crate) denies: Vec<CodexPersonalDeny>,
     /// Extra writable folders only the person's settings can add.
     pub(crate) writable_roots: Vec<FilesystemPath>,
-    /// The effort configured for this project in the person's own Codex home.
-    pub(crate) personal_effort: Option<ProviderToken>,
-    /// The window and compaction settings from the same account read.
-    pub(crate) compaction: CodexCompactionSettings,
+    /// The settings read alongside the profile folders.
+    pub(crate) refreshed: CodexProfileRefresh,
 }
 
 enum PermissionsHome<'model> {
@@ -523,7 +715,11 @@ pub(crate) async fn read_codex_personal_permissions(
     let mut personal = services
         .read_on_personal_folder(guest, PersonalFolderRead::Config, read_personal)
         .await?;
-    personal.compaction = account.compaction;
+    personal.refreshed.compaction = account.refreshed.compaction;
+    personal.refreshed.memory_restriction = personal
+        .refreshed
+        .memory_restriction
+        .or(account.refreshed.memory_restriction);
     for deny in account.denies {
         if !personal.denies.contains(&deny) {
             personal.denies.push(deny);
@@ -544,6 +740,14 @@ pub(crate) async fn read_terminal_denies(
     )
 }
 
+#[derive(Default, Deserialize)]
+struct SessionRequirements {
+    #[serde(flatten)]
+    permissions: CodexPermissionRequirements,
+    #[serde(flatten)]
+    memory: MemoryRequirements,
+}
+
 async fn read_selected_permissions_on(
     service: Arc<CodexService>,
     working_directory: &Path,
@@ -553,13 +757,13 @@ async fn read_selected_permissions_on(
     // A terminal copy needs the same layer order to identify the active denies.
     let folder =
         read_codex_config::<CodexSessionConfig>(&connection, Some(working_directory), true).await?;
-    let requirements = read_codex_requirements(&connection)
+    let requirements = read_codex_requirements::<SessionRequirements>(&connection)
         .await?
         .unwrap_or_default();
     let denies = resolve_active_denies(
         &folder.config.permissions,
         folder.layers.as_deref(),
-        &requirements,
+        &requirements.permissions,
     )?
     .into_iter()
     .map(|entry| CodexPersonalDeny {
@@ -570,8 +774,25 @@ async fn read_selected_permissions_on(
     let mut settings = CodexPersonalPermissions {
         denies,
         writable_roots: Vec::new(),
-        personal_effort: None,
-        compaction: CodexCompactionSettings::default(),
+        refreshed: CodexProfileRefresh {
+            memory_restriction: MemoryPolicy::read(
+                &folder.config.memory,
+                &folder.origins,
+                &requirements.memory,
+            )
+            .explanation(
+                true,
+                &folder.origins,
+                &requirements.memory,
+                if service.dependencies().guest.is_some() {
+                    PathRules::Posix
+                } else {
+                    PathRules::NATIVE
+                },
+            ),
+            personal_effort: None,
+            compaction: CodexCompactionSettings::default(),
+        },
     };
     match home {
         PermissionsHome::Account(Some(request)) => {
@@ -579,12 +800,12 @@ async fn read_selected_permissions_on(
                 .config
                 .window
                 .for_thread(folder.layers.as_deref(), request.larger_window.is_some());
-            settings.compaction = request.resolve(&service, window).await;
+            settings.refreshed.compaction = request.resolve(&service, window).await;
         }
         PermissionsHome::Account(None) | PermissionsHome::TerminalCopy => {}
         PermissionsHome::Personal => {
             settings.writable_roots = folder.personal_writable_roots()?;
-            settings.personal_effort = folder.config.model_reasoning_effort;
+            settings.refreshed.personal_effort = folder.config.model_reasoning_effort;
         }
     }
     Ok(settings)

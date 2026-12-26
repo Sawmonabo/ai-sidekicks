@@ -21,9 +21,7 @@ use sidekicks_contracts::session::controls::methods::{
     SessionCommandAnswer, TerminalProviderSession,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::{
-    SessionAutoMemoryUpdateResponse, SessionHookListResponse, SessionMemoryReadResponse,
-};
+use sidekicks_contracts::session::inspector::{SessionHookListResponse, SessionMemoryReadResponse};
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::time::Instant;
 
@@ -82,7 +80,9 @@ use crate::driver::session_control::{
     StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
-use crate::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
+use crate::driver::session_inspector::{
+    AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
+};
 use crate::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
@@ -173,11 +173,12 @@ pub trait ProviderDriver:
         session: InspectedSession,
     ) -> BoxFuture<'_, Result<SessionHookListResponse, DriverError>>;
 
-    /// Applies or restores auto memory. Fails if the provider cannot complete the change.
+    /// Applies one Auto memory choice and hands back any undo needed if the save fails.
+    /// Fails if the provider cannot complete or account for the change.
     fn update_auto_memory(
         &self,
         params: UpdateAutoMemoryParams,
-    ) -> BoxFuture<'_, Result<SessionAutoMemoryUpdateResponse, DriverError>>;
+    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>>;
 
     /// Opens a provider session and binds its spawn-time legs.
     fn create_session(

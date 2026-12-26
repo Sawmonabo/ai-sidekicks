@@ -3,21 +3,23 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
-    SessionAutoMemoryAppliesAt, SessionAutoMemoryUpdateRequest, SessionAutoMemoryUpdateResponse,
-    SessionHookListResponse, SessionMemoryReadResponse,
+    SessionAutoMemoryUpdateRequest, SessionAutoMemoryUpdateResponse, SessionHookListResponse,
+    SessionMemoryReadResponse,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::settings::resolve_auto_memory;
 use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::session_control::SessionAccountPin;
-use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
+use sidekicks_provider::driver::session_inspector::{
+    AppliedAutoMemory, AutoMemoryStore, InspectedSession, UpdateAutoMemoryParams,
+};
 use sidekicks_provider::driver::{ProviderAccountReader, SessionSpawnContextResolver};
 use sidekicks_session::console_state::{auto_memory_change_statement, read_session_auto_memory};
 use sidekicks_session::conversations::read_session_conversations;
@@ -26,7 +28,8 @@ use sidekicks_session::driver_resolution::{resolve_admitted_account, resolve_ses
 use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_workspace::machine_settings::MachineSettingsReader;
+use tokio_util::sync::CancellationToken;
 
 use super::ProviderSessions;
 use super::errors::ProviderSessionError;
@@ -39,15 +42,15 @@ pub struct SessionInspector {
     pub accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     /// Resolves the working folder without opening a provider process.
     pub folders: Arc<PortRegistration<Arc<dyn SessionSpawnContextResolver>>>,
-    /// Stores the switch once the driver has applied it.
-    pub writer: Arc<DatabaseWriter>,
+    /// The same app defaults the session's next process will read.
+    pub settings: Arc<dyn MachineSettingsReader>,
 }
 
 struct Inspection {
-    agent_id: AgentId,
     provider: ProviderId,
     driver: Arc<dyn ProviderDriver>,
     session: InspectedSession,
+    current_handle: Option<String>,
 }
 
 impl SessionInspector {
@@ -57,9 +60,7 @@ impl SessionInspector {
         session_id: SessionId,
     ) -> Result<SessionMemoryReadResponse, ProviderSessionError> {
         let _hold = self.sessions.deps.transition_lock.acquire(session_id).await;
-        let inspected = self
-            .inspect(session_id, self.stored_switch(session_id).await?)
-            .await?;
+        let inspected = self.inspect_memory(session_id).await?;
         Ok(inspected
             .driver
             .read_session_memory(inspected.session)
@@ -72,9 +73,7 @@ impl SessionInspector {
         session_id: SessionId,
     ) -> Result<SessionHookListResponse, ProviderSessionError> {
         let _hold = self.sessions.deps.transition_lock.acquire(session_id).await;
-        let inspected = self
-            .inspect(session_id, self.stored_switch(session_id).await?)
-            .await?;
+        let inspected = self.inspect(session_id).await?;
         Ok(inspected
             .driver
             .list_session_hooks(inspected.session)
@@ -84,30 +83,54 @@ impl SessionInspector {
     /// Applies a press before recording it. A closed session refuses the change, and a store
     /// failure restores the previous setting or reports both failures together.
     pub async fn change_auto_memory(
+        self: &Arc<Self>,
+        request: SessionAutoMemoryUpdateRequest,
+        cancel: CancellationToken,
+    ) -> Result<SessionAutoMemoryUpdateResponse, ProviderSessionError> {
+        let session_id = request.session_id;
+        let inspector = Arc::clone(self);
+        // Once the provider starts changing its conversations, finish the store or rollback
+        // even if the window that requested the change closes.
+        self.sessions
+            .deps
+            .transition_lock
+            .run_held(
+                session_id,
+                async move { inspector.apply_auto_memory(request, cancel).await },
+                |result| {
+                    if let Err(error) = result {
+                        tracing::warn!(
+                            error = error as &(dyn std::error::Error + 'static),
+                            "Auto memory change failed after the caller disconnected"
+                        );
+                    }
+                },
+            )
+            .await
+            .map_err(|error| ProviderSessionError::Compose {
+                session_id,
+                cause: Box::new(error),
+            })?
+    }
+
+    async fn apply_auto_memory(
         &self,
         request: SessionAutoMemoryUpdateRequest,
+        cancel: CancellationToken,
     ) -> Result<SessionAutoMemoryUpdateResponse, ProviderSessionError> {
         let SessionAutoMemoryUpdateRequest {
             session_id,
             enabled,
         } = request;
         let deps = &self.sessions.deps;
-        let _hold = deps.transition_lock.acquire(session_id).await;
+        self.require_press(session_id, &cancel)?;
         self.sessions.refuse_ended(session_id).await?;
-        let previous = self.stored_switch(session_id).await?;
-        if previous == Some(enabled) {
-            return Ok(SessionAutoMemoryUpdateResponse {
-                session_id,
-                enabled,
-                applies_at: SessionAutoMemoryAppliesAt::Now,
-            });
-        }
         let Inspection {
-            agent_id,
             provider,
             driver,
             session,
-        } = self.inspect(session_id, previous).await?;
+            current_handle,
+        } = self.inspect_memory(session_id).await?;
         let conversations = deps
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -119,52 +142,94 @@ impl SessionInspector {
                 )
             })
             .await?;
-        let mut params = UpdateAutoMemoryParams {
-            agent_id,
-            session,
-            conversations: conversations.into(),
-            is_enabled: enabled,
-            is_rollback: false,
+        self.require_press(session_id, &cancel)?;
+        let applied = driver
+            .update_auto_memory(UpdateAutoMemoryParams {
+                session,
+                current_handle,
+                conversations,
+                is_enabled: enabled,
+                cancel: cancel.clone(),
+                stop: deps.stop.clone(),
+            })
+            .await?;
+        let AppliedAutoMemory::Ready {
+            response,
+            finish,
+            wrote_provider,
+        } = applied
+        else {
+            self.sessions.refuse_stopping(session_id)?;
+            return Err(ProviderSessionError::AutoMemoryCanceled);
         };
-        let response = driver.update_auto_memory(params.clone()).await?;
+        if !wrote_provider {
+            self.require_press(session_id, &cancel)?;
+        }
         let statement =
             auto_memory_change_statement(&session_id, enabled, WireInstant::now().as_str());
-        if let Err(stored) = write_while_session_exists(&self.writer, &session_id, statement).await
+        if let Err(stored) = write_while_session_exists(&deps.writer, &session_id, statement).await
         {
-            params.is_rollback = true;
-            return Err(match driver.update_auto_memory(params).await {
-                Ok(_) => ProviderSessionError::AutoMemoryNotStored {
-                    session_id,
-                    cause: stored,
-                },
-                Err(moved_back) => ProviderSessionError::AutoMemoryNotMovedBack {
+            if let Some(finish) = finish
+                && let Err(moved_back) = finish(AutoMemoryStore::Failed).await
+            {
+                return Err(ProviderSessionError::AutoMemoryNotMovedBack {
                     session_id,
                     stored: Box::new(stored),
                     moved_back,
-                },
+                });
+            }
+            return Err(ProviderSessionError::AutoMemoryNotStored {
+                session_id,
+                cause: stored,
             });
+        }
+        if let Some(finish) = finish {
+            finish(AutoMemoryStore::Saved).await.map_err(|cause| {
+                ProviderSessionError::AutoMemoryNotApplied { session_id, cause }
+            })?;
         }
         Ok(response)
     }
 
-    async fn stored_switch(
+    fn require_press(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<bool>, ProviderSessionError> {
-        self.sessions
+        cancel: &CancellationToken,
+    ) -> Result<(), ProviderSessionError> {
+        self.sessions.refuse_stopping(session_id)?;
+        if cancel.is_cancelled() {
+            return Err(ProviderSessionError::AutoMemoryCanceled);
+        }
+        Ok(())
+    }
+
+    async fn inspect_memory(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Inspection, ProviderSessionError> {
+        let mut inspected = self.inspect(session_id).await?;
+        let explicit = self
+            .sessions
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok(read_session_auto_memory(reader, &session_id)?)
+                Ok::<_, ProviderSessionError>(read_session_auto_memory(reader, &session_id)?)
             })
-            .await
+            .await?;
+        inspected.session.auto_memory = if explicit.is_some() {
+            explicit
+        } else {
+            let settings = self
+                .settings
+                .read_machine_settings()
+                .await
+                .map_err(|cause| ProviderSessionError::Compose { session_id, cause })?;
+            resolve_auto_memory(explicit, &settings.provider_settings, &inspected.provider)
+        };
+        Ok(inspected)
     }
 
-    async fn inspect(
-        &self,
-        session_id: SessionId,
-        auto_memory: Option<bool>,
-    ) -> Result<Inspection, ProviderSessionError> {
+    async fn inspect(&self, session_id: SessionId) -> Result<Inspection, ProviderSessionError> {
         let deps = &self.sessions.deps;
         let opened = self.sessions.process_state(session_id)?;
         let selected = opened
@@ -196,13 +261,15 @@ impl SessionInspector {
             .provider_account_id
             .filter(|_| provider == lead.binding.provider_name);
         let account_pin = SessionAccountPin::for_binding(bound.as_ref());
-        let (provider_account_id, runtime_metadata) = match latest {
+        let (provider_account_id, runtime_metadata, current_handle) = match latest {
             Some(leg) => (
                 leg.spawn_config.provider_account_id,
                 Some(leg.runtime_metadata),
+                leg.resume_handle,
             ),
             None => (
                 resolve_admitted_account(&self.accounts, &provider, bound).await?,
+                None,
                 None,
             ),
         };
@@ -215,16 +282,16 @@ impl SessionInspector {
                 )
             })?;
         Ok(Inspection {
-            agent_id: lead.agent_id,
             provider,
             driver,
+            current_handle,
             session: InspectedSession {
                 session_id,
                 provider_account_id,
                 account_pin,
                 runtime_metadata,
                 working_folder,
-                auto_memory,
+                auto_memory: None,
             },
         })
     }

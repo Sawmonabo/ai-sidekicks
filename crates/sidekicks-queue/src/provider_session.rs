@@ -743,6 +743,8 @@ impl StoredSessionPosture for ProviderSessions {
                 | ProviderSessionError::LevelNotMovedBack { .. }
                 | ProviderSessionError::ModeNotStored { .. }
                 | ProviderSessionError::ModeNotMovedBack { .. }
+                | ProviderSessionError::AutoMemoryCanceled
+                | ProviderSessionError::AutoMemoryNotApplied { .. }
                 | ProviderSessionError::AutoMemoryNotStored { .. }
                 | ProviderSessionError::AutoMemoryNotMovedBack { .. }
                 | ProviderSessionError::Read(_)

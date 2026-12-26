@@ -13,8 +13,6 @@ import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
-import { UnreadAutoMemory } from "./MemorySection.js";
-
 const TRIGGERS = {
   memory: [
     "agent.providerBinding.changed",
@@ -28,15 +26,12 @@ const TRIGGERS = {
 } satisfies Record<InspectorSection, SessionEventType[]>;
 
 /** Only an open section reads, retaining the file tokens minted with the corresponding reply. */
-export function SectionRead<Value>(props: {
-  readonly section: InspectorSection;
-  readonly session: SessionStore;
-  readonly load: (signal: AbortSignal) => Promise<DaemonReply<Value>>;
-  readonly children: (
-    reply: Extract<DaemonReply<Value>, { status: "served" }>,
-    refresh: () => void,
-  ) => React.ReactNode;
-}): React.JSX.Element {
+export function SectionRead<Value>(
+  props: SectionContents<Value> & {
+    readonly session: SessionStore;
+    readonly load: (signal: AbortSignal) => Promise<DaemonReply<Value>>;
+  },
+): React.JSX.Element {
   const { session, section, load } = props;
   const clock = useClock();
   const bridge = usePlatformBridge();
@@ -65,9 +60,12 @@ export function SectionRead<Value>(props: {
         },
       }),
   );
+  // Keep the pending press and its result mounted even if its own reread fails.
+  if (props.section === "memory" && state.kind !== "not-loaded") {
+    return <>{props.children(state.kind === "loaded" ? state.value : undefined)}</>;
+  }
   if (state.kind === "loaded")
     return <>{props.children(state.value, () => read.refresh("terminal-event"))}</>;
-  if (state.kind === "failed" && section === "memory") return <UnreadAutoMemory />;
   if (state.kind === "failed")
     return (
       <InlineRefusal
@@ -82,3 +80,14 @@ export function SectionRead<Value>(props: {
     );
   return <LoadingNotice clock={clock} title="Loading…" placement="block" />;
 }
+
+type SectionReply<Value> = Extract<DaemonReply<Value>, { status: "served" }>;
+type SectionContents<Value> =
+  | {
+      readonly section: "memory";
+      readonly children: (reply: SectionReply<Value> | undefined) => React.ReactNode;
+    }
+  | {
+      readonly section: Exclude<InspectorSection, "memory">;
+      readonly children: (reply: SectionReply<Value>, refresh: () => void) => React.ReactNode;
+    };

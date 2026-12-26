@@ -224,7 +224,8 @@ impl CodexSideQuestions {
         // Frames of the copy that arrive before it is registered are held for it.
         let claim = service.begin_thread_claim();
         let forked = async {
-            let mut settings = record.fresh_thread_settings(services, None).await?;
+            let call = payment.call(&service)?;
+            let mut settings = record.fresh_thread_settings(services, call, None).await?;
             settings.level = PermissionLevel::Readonly;
             let read_only_profile =
                 compose_codex_profile_name(settings.level, &settings.profile_folders);

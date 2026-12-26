@@ -67,7 +67,7 @@ use crate::session::naming::observe_claude_title;
 use crate::session::process::ClaudeProcessEnd;
 use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::restart::ended_process::claude_process_exit_of;
-use crate::session::state::LiveClaudeSession;
+use crate::session::state::{LiveClaudeSession, PendingSettings};
 use crate::session::tool_server_calls::ClaudeToolServerCalls;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::telemetry::ClaudeExports;
@@ -345,7 +345,7 @@ impl ClaudeSessionTask {
         }
         if let Some(running_model) = after.running_model {
             let start = &services.self_started.start;
-            let reading = start.accept_reroute(live, running_model);
+            let reading = start.accept_model(live, running_model, PendingSettings::Read);
             let services = Arc::clone(services);
             let live = Arc::clone(live);
             let run = after.context_read.flatten();
@@ -550,6 +550,9 @@ impl ClaudeSessionTask {
             }
             ClaudeRequestRoute::ReadSettingsAgain { request_id } => {
                 live.invalidate_mcp_settings();
+                let refresh = services
+                    .ignored_settings
+                    .read_again(live, &services.self_started.start);
                 answer_claude_request(
                     &*live.channel,
                     &session_id,
@@ -558,15 +561,8 @@ impl ClaudeSessionTask {
                     &ClaudeHookAnswer::Pass,
                 )
                 .await;
-                services.ignored_settings.read_again(session_id);
-                // Its permissions are resent on their own task, since the send waits on an answer
-                // this task reads.
-                let controls = Arc::clone(&services.controls);
-                let live = Arc::clone(live);
-                tokio::spawn(async move {
-                    controls.follow_settings_change(&live).await;
-                    live.refresh_mcp_settings().await;
-                });
+                // The reader must stay free to process the replies.
+                tokio::spawn(refresh);
             }
             ClaudeRequestRoute::DeliveryNotes {
                 request_id,

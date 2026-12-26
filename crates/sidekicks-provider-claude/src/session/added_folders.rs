@@ -33,9 +33,8 @@ use tokio::sync::Mutex;
 use crate::delivery::claude_delivery_origin;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::settings_file::find_claude_setting;
-use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeSettingsReply, POLICY_SETTINGS_SOURCE, USER_SETTINGS_SOURCE,
+    ClaudeSettingsReply, POLICY_SETTINGS_SOURCE, USER_SETTINGS_SOURCE,
 };
 use crate::spawn::environment::{claude_config_folder, claude_home_places};
 
@@ -186,22 +185,6 @@ pub(crate) fn read_claude_added_folders(
         }
     }
     Ok(folders)
-}
-
-/// Asks the process on `channel` for its settings and reads the folders they add, resolved in
-/// `places`, as [`read_claude_added_folders`] does. Fails as Claude Code does not answer or the
-/// answer cannot be read.
-pub(crate) async fn ask_claude_added_folders(
-    channel: &dyn ClaudeProcessChannel,
-    places: &ClaudeAddedFolderPlaces<'_>,
-) -> Result<Vec<ClaudeAddedFolder>, ClaudeAddedFoldersError> {
-    let answer = channel
-        .send_control_request(ClaudeControlRequest::GetSettings {})
-        .await?;
-    read_claude_added_folders(
-        &ClaudeSettingsReply::read(answer.response.as_deref()),
-        places,
-    )
 }
 
 impl<'a> ClaudeAddedFolderPlaces<'a> {

@@ -267,8 +267,7 @@ pub fn read_session_max_steps_per_turn(
     Ok(max_steps_per_turn.flatten())
 }
 
-/// The session's own `Auto memory` switch, `None` where it was never set, so nothing is sent and
-/// the provider's own settings decide. Fails when the read fails.
+/// The session's own choice, absent when its provider default decides. Fails on a bad read.
 pub fn read_session_auto_memory(
     reader: &Connection,
     session_id: &SessionId,

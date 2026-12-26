@@ -266,7 +266,7 @@ pub(crate) async fn move_claude_permission_level(
     } else {
         Vec::new()
     };
-    let permissions = compose_live_claude_permissions(
+    let (permissions, grant) = compose_live_claude_permissions(
         turn,
         live,
         posture.writable_roots(),
@@ -289,7 +289,7 @@ pub(crate) async fn move_claude_permission_level(
         ClaudeSandboxSend::On(compose_claude_sandbox_settings(
             posture.writable_roots(),
             legs.command_channel.as_deref(),
-            &legs.memory_folders,
+            &legs.sandbox_memory_folders(),
             git.as_ref(),
         ))
     } else if launch_held.holds_sandbox() {
@@ -351,20 +351,24 @@ pub(crate) async fn move_claude_permission_level(
     }
     let rules_sent = live
         .channel
-        .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
-            settings: ClaudeFlagSettings {
-                permissions: Some(permissions.clone()),
-                sandbox: Some(sandbox),
-                allowed_mcp_servers: if !stdio_servers_kept_out.is_empty() {
-                    Some(ClaudeStdioKeepOutSend::KeptOut)
-                } else if !kept_out_before.is_empty() {
-                    Some(ClaudeStdioKeepOutSend::Lifted)
-                } else {
-                    None
+        .send_control_request_if(
+            ClaudeControlRequest::ApplyFlagSettings {
+                settings: ClaudeFlagSettings {
+                    permissions: Some(permissions.clone()),
+                    sandbox: Some(sandbox),
+                    allowed_mcp_servers: if !stdio_servers_kept_out.is_empty() {
+                        Some(ClaudeStdioKeepOutSend::KeptOut)
+                    } else if !kept_out_before.is_empty() {
+                        Some(ClaudeStdioKeepOutSend::Lifted)
+                    } else {
+                        None
+                    },
+                    ..ClaudeFlagSettings::default()
                 },
-                ..ClaudeFlagSettings::default()
             },
-        })
+            grant,
+            None,
+        )
         .await;
     if let Err(error) = rules_sent {
         settle_partial_move(live, mode_before, may_have_applied(&error)).await;

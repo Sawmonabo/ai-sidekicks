@@ -9,7 +9,9 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::driver::agent_run::AgentWorkspace;
+use sidekicks_provider::driver::contract::settings::resolve_auto_memory;
 use sidekicks_provider::driver::{
     ProviderAccountFolders, SessionSpawnContext, SessionSpawnContextResolver,
 };
@@ -43,7 +45,8 @@ impl SessionDirectoryProviderPort {
         agent_folder: Option<(PathBuf, Option<PathBuf>)>,
         workspace: Option<Arc<AgentWorkspace>>,
     ) -> Result<SessionSpawnContext, SessionDirectoryProviderPortError> {
-        let (working_folder, step_bound, advisor_model, auto_memory) = self
+        let account = provider_account_id.clone();
+        let (working_folder, step_bound, advisor_model, auto_memory, provider) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -52,6 +55,7 @@ impl SessionDirectoryProviderPort {
                     read_session_max_steps_per_turn(reader, &session_id)?,
                     read_session_advisor_model(reader, &session_id)?,
                     read_session_auto_memory(reader, &session_id)?,
+                    query_registered_account(reader, &account)?.map(|account| account.provider),
                 ))
             })
             .await?;
@@ -114,7 +118,9 @@ impl SessionDirectoryProviderPort {
             account_folders,
             step_bound,
             advisor_model,
-            auto_memory,
+            auto_memory: provider.as_ref().map_or(auto_memory, |provider| {
+                resolve_auto_memory(auto_memory, &settings.provider_settings, provider)
+            }),
         })
     }
 }

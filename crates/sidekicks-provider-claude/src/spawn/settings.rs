@@ -344,8 +344,7 @@ impl ClaudeSpawnSettings {
 pub(crate) struct ClaudePermissionsRequest<'a> {
     /// The curated credential paths, denied to every file-reading tool.
     pub(crate) credential_deny_paths: &'a [CredentialDenyPath],
-    /// Each spelling of the agent-memory folder (the config home's and the daemon's own), whose
-    /// notes an agent reads and edits unasked at Sandboxed.
+    /// Only the memory folders the process authorized for the file tools.
     pub(crate) memory_folders: &'a [PathBuf],
     /// Each spelling of the session's working folder, whose files an agent edits unasked at
     /// Sandboxed.
@@ -512,12 +511,14 @@ pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> Clau
 
 /// The flag settings a session process is sent right after `initialize`, at the session's current
 /// `posture` and own rules, pre-approved what `pre_approvals` keeps: the whole permission rules,
-/// and the command sandbox at Sandboxed, its commands reaching `command_channel` where one opened.
+/// and the command sandbox at Sandboxed. Commands reach `command_channel` where one opened,
+/// and cannot write `memory_denials` regardless of any file grants.
 /// Fails as [`compose_claude_permissions`] does.
 pub(crate) fn compose_claude_start_permissions(
     request: &ClaudePermissionsRequest<'_>,
     posture: Option<&ExecutionPosture>,
     command_channel: Option<&ClaudeCommandChannel>,
+    memory_denials: &[PathBuf],
     pre_approvals: ClaudePreApprovals<'_>,
     git: Option<&ProtectedGitNames>,
 ) -> Result<ClaudeFlagSettings, ClaudeRulesError> {
@@ -526,12 +527,7 @@ pub(crate) fn compose_claude_start_permissions(
     let mut permissions = compose_claude_permissions(request, writable_roots, level)?;
     let sandbox = match pre_approvals {
         ClaudePreApprovals::Kept => (level == Some(PermissionLevel::Sandboxed)).then(|| {
-            compose_claude_sandbox_settings(
-                writable_roots,
-                command_channel,
-                request.memory_folders,
-                git,
-            )
+            compose_claude_sandbox_settings(writable_roots, command_channel, memory_denials, git)
         }),
         // The sandbox runs a command unasked, so a process pre-approved nothing runs without it.
         ClaudePreApprovals::DenyRulesOnly(person_deny_rules) => {

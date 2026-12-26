@@ -115,6 +115,8 @@ fn restart_failure(error: ProviderSessionError, session_id: SessionId) -> Handle
         | ProviderSessionError::LevelNotMovedBack { .. }
         | ProviderSessionError::ModeNotStored { .. }
         | ProviderSessionError::ModeNotMovedBack { .. }
+        | ProviderSessionError::AutoMemoryCanceled
+        | ProviderSessionError::AutoMemoryNotApplied { .. }
         | ProviderSessionError::AutoMemoryNotStored { .. }
         | ProviderSessionError::AutoMemoryNotMovedBack { .. }
         | ProviderSessionError::Read(_)

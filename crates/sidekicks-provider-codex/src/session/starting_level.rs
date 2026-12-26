@@ -48,6 +48,9 @@ pub(crate) struct CodexSessionConfig {
     /// Window and compaction settings Codex resolves for the folder.
     #[serde(flatten)]
     pub(crate) window: CodexWindowConfig,
+    /// Memory controls from this same layered configuration.
+    #[serde(flatten)]
+    pub(super) memory: super::memory::CodexMemorySwitchConfig,
     /// The permission settings from the same read.
     #[serde(flatten)]
     pub(crate) permissions: CodexPermissionConfig,

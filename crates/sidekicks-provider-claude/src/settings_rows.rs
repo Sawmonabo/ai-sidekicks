@@ -13,7 +13,9 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::settings::{ProviderAction, ProviderSettings};
+use sidekicks_provider::driver::contract::settings::{
+    AUTO_MEMORY_ROW_ID, ProviderAction, ProviderSettings, auto_memory_row,
+};
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::lifecycle::ClaudeDriver;
@@ -27,14 +29,13 @@ use crate::session::establishment::context::{
 const COMMAND_TIMEOUT_ROW_ID: &str = "commandTimeoutHours";
 const COMMAND_TIMEOUT_HOURS: RangeInclusive<u8> = 2..=168;
 
-/// Compare session settings on resume. The maximum applies at the next process start and
-/// changing it alone must never displace a live process.
+/// Compare session settings on resume. Launch defaults alone never displace a live process.
 pub(crate) fn session_rows(
     rows: &ProviderRowValues,
 ) -> impl Iterator<Item = (&ProviderDeclarationId, &ProviderRowValue)> {
     rows.as_map()
         .iter()
-        .filter(|(id, _)| id.as_str() != COMMAND_TIMEOUT_ROW_ID)
+        .filter(|(id, _)| !matches!(id.as_str(), COMMAND_TIMEOUT_ROW_ID | AUTO_MEMORY_ROW_ID))
 }
 
 /// The command timeout in hours, shared by every Claude Code account.
@@ -83,7 +84,9 @@ impl ProviderSettings for ClaudeDriver {
     ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>> {
         async move {
             let timeout = ClaudeCommandTimeout::read(&app_values);
+            let memory = auto_memory_row(&app_values);
             let mut rows = self.read_command_rows(app_values, places).await?;
+            rows.push(memory);
             rows.push(timeout.row());
             rows.push(ProviderRow::Action {
                 id: self.row_id(),

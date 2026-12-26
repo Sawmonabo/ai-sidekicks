@@ -30,7 +30,9 @@ use crate::session::background_terminals::{
     close_codex_running_commands, list_codex_running_commands,
 };
 use crate::session::errors::CodexError;
-use crate::session::establishment::mcp_read::{CodexServerRead, read_codex_loaded_servers};
+use crate::session::establishment::mcp_read::{
+    CodexCall, CodexServerRead, read_codex_loaded_servers,
+};
 use crate::session::establishment::resumed_thread::{compose_reopen_params, request_thread_resume};
 use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::slots::{let_go_registered_thread, unsubscribe_codex_thread};
@@ -106,6 +108,11 @@ impl CodexConversationRelease {
         settings: CodexThreadSettings,
     ) {
         let key = (service.id(), thread_id);
+        // Reconnects only observe existing commands. No agent resumes work on this
+        // subscription, so it must never carry forward a writable memory grant.
+        let auto_memory = settings.effective_auto_memory();
+        let mut folders = settings.profile_folders;
+        folders.memory_folders.clear();
         let subscription = self.subscriptions.acquire(key.clone()).await;
         let Some(generation) = service.hold_thread(sender, &key.1, || {
             let mut state = self.lock();
@@ -118,8 +125,8 @@ impl CodexConversationRelease {
                     sender: sender.clone(),
                     independent_agent: settings.agent.as_ref().map(|agent| agent.agent_id),
                     account,
-                    folders: settings.profile_folders,
-                    auto_memory: settings.auto_memory,
+                    auto_memory,
+                    folders,
                     is_list_read_owed: false,
                     is_read_queued: false,
                     is_closing: false,
@@ -239,15 +246,29 @@ impl CodexConversationRelease {
                 return;
             }
             let prepared = async {
-                folders
-                    .refresh_permissions(
-                        services,
-                        &account,
-                        service.dependencies().guest.as_ref(),
-                        None,
-                    )
+                let guest = service.settings_guest(&account).await?;
+                let refreshed = folders
+                    .refresh_permissions(services, &account, guest.as_ref(), None)
                     .await?;
                 let folder = &folders.working_directory;
+                // A held thread observes commands only. Never re-enable memory on a different
+                // payer, or when this service's own managed policy rules it out.
+                let mut memory = auto_memory;
+                let mut payer = None;
+                if refreshed.memory_restriction.is_some() {
+                    memory = Some(false);
+                } else if memory != Some(false) {
+                    if let Ok(call) = CodexCall::new(service, &account, &connection)
+                        && let Ok(lease) = call.hold()
+                    {
+                        payer = Some(lease);
+                        if call.switching_memory_restriction(folder).await?.is_some() {
+                            memory = Some(false);
+                        }
+                    } else {
+                        memory = Some(false);
+                    }
+                }
                 let loaded =
                     read_codex_loaded_servers(&connection, folder, CodexServerRead::Disabled)
                         .await?;
@@ -257,12 +278,12 @@ impl CodexConversationRelease {
                     thread_id,
                     &folders,
                     PermissionLevel::Readonly,
-                    auto_memory,
+                    memory,
                     &loaded,
                     loaded.disabled_servers(),
                 )
                 .await;
-                Ok::<_, CodexError>(params)
+                Ok::<_, CodexError>((params, payer))
             }
             .await;
             let subscription = self.subscriptions.acquire(key.clone()).await;
@@ -278,7 +299,9 @@ impl CodexConversationRelease {
                 return;
             }
             let resumed = match prepared {
-                Ok(params) => request_thread_resume(&connection, thread_id, &params).await,
+                Ok((params, _payer)) => {
+                    request_thread_resume(&connection, thread_id, &params).await
+                }
                 Err(error) => Err(error),
             };
             if !is_current_connection(service, &connection) {

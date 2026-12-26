@@ -43,7 +43,7 @@ use self::account_move::{
     drop_waiting_account_move, take_waiting_account_move,
 };
 use self::ended_process::{ClaudeEndedConversation, ended_conversation_of};
-use self::relaunch::compose_claude_relaunch;
+use self::relaunch::{ClaudeRelaunch, compose_claude_relaunch};
 use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::stream::ClaudeSessionStream;
@@ -361,7 +361,20 @@ impl ClaudeSessionRestarts {
         let Some(live) = self.slots.live_session(session_id) else {
             return Ok(false);
         };
-        if !self.take_due_relaunch(&live) {
+        if live.inspector_reads.refreshing_memory(&live) {
+            live.inspector_reads.wait_for_memory(session_id).await;
+            if !self
+                .slots
+                .live_session(session_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live))
+                || live.inspector_reads.refreshing_memory(&live)
+            {
+                return Err(session_process_unavailable(session_id).into());
+            }
+        }
+        let pending = !self.routes.is_turn_held(session_id)
+            && live.inspector_reads.needs_memory_relaunch(&live);
+        if !pending && !self.take_due_relaunch(&live) {
             return Ok(false);
         }
         self.relaunch_for_start_change(&live).await?;
@@ -595,7 +608,7 @@ impl ClaudeSessionRestarts {
     ) -> Result<(), DriverError> {
         let session_id = live.session_id;
         lock(&self.table).pending_build_moves.remove(&session_id);
-        let Some((relaunching, answer)) = self.relaunch(live, true).await else {
+        let Some((relaunching, answer)) = self.relaunch(live, ClaudeRelaunch::Build).await else {
             return Ok(());
         };
         let is_resumed = matches!(answer.result, DriverResumeResult::Resumed { .. });

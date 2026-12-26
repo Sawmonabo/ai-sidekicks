@@ -16,7 +16,6 @@ use sidekicks_contracts::provider::account::record::{
     PROVIDER_ACCOUNT_EMAIL_MAX_LEN, ProviderAccountId,
 };
 use sidekicks_contracts::run::control::ProcessExit;
-use sidekicks_contracts::session::inspector::SessionAutoMemoryReading;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -30,6 +29,7 @@ use crate::handshake_register::commands::ClaudeCommands;
 use crate::session::context_reading::request_claude_context_usage;
 use crate::session::distribution::Request;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::inspector_reads::ClaudeMemoryAnswer;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
@@ -510,14 +510,15 @@ impl ClaudeShortProcess {
 pub(super) async fn read_agent_memory_switch(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
-    working_folder: PathBuf,
-    switch: Option<bool>,
+    legs: &crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
+    model: Option<&str>,
 ) -> Result<bool, ClaudeLaunchError> {
     let deadline = tokio::time::Instant::now() + CLAUDE_REQUEST_DEADLINE;
+    let session_id = legs.session_id;
     let mut settings = ClaudeSpawnSettings::short_process();
-    settings.auto_memory_enabled = switch;
+    settings.auto_memory_enabled = legs.auto_memory;
     let arguments = launcher
-        .compose_isolated_read_arguments(executable, None)
+        .compose_isolated_read_arguments(executable, model)
         .await?;
     let short = ClaudeShortProcess::launch(
         launcher,
@@ -528,10 +529,10 @@ pub(super) async fn read_agent_memory_switch(
             settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
             project_tool_servers: None,
             environment: executable.environment.clone(),
-            working_folder,
+            working_folder: legs.working_directory.clone(),
             provider_session_id: mint_uuid_v7().to_string(),
-            account: ClaudeProcessAccount::new(None),
-            token: None,
+            account: ClaudeProcessAccount::new(Some(legs.payer.id.clone())),
+            token: Some(legs.payer.launch_token()),
             telemetry_target: None,
         },
     )
@@ -542,19 +543,14 @@ pub(super) async fn read_agent_memory_switch(
     tokio::spawn(async move {
         let read = async {
             short.initialize().await?;
-            let reply = short
+            let answer = short
                 .process
-                .send_control_request(ClaudeControlRequest::GetMemoryDialog {})
+                .send_control_request(ClaudeControlRequest::GetSettings {})
                 .await?;
-            match crate::session::memory::read_claude_memory_dialog(reply.response.as_deref()) {
-                SessionAutoMemoryReading::Read { enabled, .. } => Ok(enabled),
-                SessionAutoMemoryReading::Unread { .. }
-                | SessionAutoMemoryReading::ListedAtNextStart { .. } => {
-                    Err(ClaudeLaunchError::Unanswered {
-                        what: "the Auto memory switch".to_owned(),
-                    })
-                }
-            }
+            let settings = ClaudeSettingsReply::read(answer.response.as_deref());
+            let (_, memory) =
+                ClaudeMemoryAnswer::from_settings(&*short.process, session_id, &settings).await;
+            Ok(memory.grants_memory())
         };
         let answer = tokio::select! {
             () = cancel.cancelled() => Err(ClaudeLaunchError::Stopping),

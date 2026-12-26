@@ -7,8 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value;
-use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
@@ -33,6 +35,7 @@ use crate::session::added_folders::{
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, read_claude_attached_advisor};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_settings_report};
+use crate::session::inspector_reads::ClaudeMemoryAnswer;
 use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
@@ -82,6 +85,8 @@ pub(crate) struct ClaudeSessionSpawn<'a> {
 
 /// What one session process is brought up from.
 pub(crate) struct ClaudeBringUpRequest<'a> {
+    /// The agent whose requested model needs confirmation before permissions are calculated.
+    pub(crate) confirm_model_for: Option<AgentId>,
     /// What the session's processes are spawned from.
     pub(crate) spawn: ClaudeSessionSpawn<'a>,
     /// The conversation the process runs, named in its diagnostics.
@@ -121,6 +126,8 @@ pub(crate) enum ClaudeRunVisibility {
 /// What a `get_settings` reply says the process runs with.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeSettingsReadback {
+    /// The same memory answer that authorized this process's initial file grants.
+    pub(crate) memory: ClaudeMemoryAnswer,
     /// The policy facts Claude Code reported with this process's settings.
     pub(crate) mcp_restrictions: crate::mcp::loads::ClaudeMcpRestrictions,
     /// The settings Claude Code dropped, the source whose retention is in force, and the effective
@@ -170,10 +177,14 @@ pub(crate) async fn bring_up_claude_process(
     }
     // The launch's own rules, which a process that continues a turn holds before any folder the
     // person's settings add is read.
-    let git = if legs.execution_posture.as_ref().is_some_and(|posture| {
-        posture.permission_level()
-            == sidekicks_contracts::session::controls::methods::PermissionLevel::Sandboxed
-    }) {
+    let sandboxed = legs
+        .execution_posture
+        .as_ref()
+        .is_some_and(|posture| posture.permission_level() == PermissionLevel::Sandboxed);
+    let has_notes = legs.has_active_agent_memory();
+    let read_memory =
+        request.turn_holds.is_some() || has_notes || sandboxed && legs.can_grant_memory();
+    let git = if sandboxed {
         ProtectedGitNames::read(
             &legs.working_directory,
             legs.git_common_folder.as_deref(),
@@ -188,6 +199,7 @@ pub(crate) async fn bring_up_claude_process(
         &spawn,
         ClaudePreApprovals::Kept,
         &[],
+        None,
         git.as_ref(),
     )?;
     let mut settings = compose_claude_spawn_settings(legs);
@@ -358,27 +370,36 @@ pub(crate) async fn bring_up_claude_process(
         &process,
         legs.effort.as_ref(),
         initialize,
+        request
+            .confirm_model_for
+            .map(|agent| (agent, legs.model.as_str())),
+        read_memory.then_some(legs.session_id),
         &ClaudeAddedFolderPlaces::of(
             &legs.working_folders,
             &legs.spawn_environment,
             legs.path_rules(),
         ),
-        |added_folders| {
+        |reading| {
+            // Preflight approved the prompt before launch. Once prepared, it cannot be
+            // removed from this process if the live policy no longer allows it.
+            if has_notes && !reading.memory.grants_memory() {
+                return Err(ClaudeLaunchError::MemoryUnavailable);
+            }
             compose_claude_session_start_permissions(
                 &spawn,
                 ClaudePreApprovals::Kept,
-                added_folders,
+                &reading.added_folders,
+                Some(&reading.memory),
                 git.as_ref(),
             )
+            .map_err(ClaudeLaunchError::from)
         },
     )
     .await
     {
-        Ok((initialize_response, settings_readback)) => Ok(ClaudeBroughtUp {
+        Ok((initialize, settings_readback)) => Ok(ClaudeBroughtUp {
             local_server_names,
-            initialize: initialize_reply::read_claude_initialize_declaration(
-                initialize_response.as_deref(),
-            ),
+            initialize,
             settings_readback,
             launch_held_rules,
             process,
@@ -397,13 +418,15 @@ pub(crate) fn compose_claude_session_start_permissions(
     spawn: &ClaudeSessionSpawn<'_>,
     pre_approvals: ClaudePreApprovals<'_>,
     added_folders: &[ClaudeAddedFolder],
+    memory: Option<&ClaudeMemoryAnswer>,
     git: Option<&ProtectedGitNames>,
 ) -> Result<ClaudeFlagSettings, ClaudeRulesError> {
     let legs = spawn.legs;
     compose_claude_start_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
-            memory_folders: &legs.memory_folders,
+            memory_folders: &legs
+                .file_memory_folders(memory.is_some_and(ClaudeMemoryAnswer::grants_memory)),
             working_folders: &legs.working_folders,
             session_rules: spawn.session_rules,
             path_rules: spawn.path_rules,
@@ -412,6 +435,7 @@ pub(crate) fn compose_claude_session_start_permissions(
         },
         legs.execution_posture.as_ref(),
         legs.command_channel.as_deref(),
+        &legs.sandbox_memory_folders(),
         pre_approvals,
         git,
     )
@@ -437,6 +461,21 @@ pub(super) async fn apply_model_default(
     Ok(())
 }
 
+/// A model absent from the listing must be accepted by Claude before reading its dialog.
+/// Fail with the provider's refusal when the requested model is unavailable.
+pub(crate) async fn confirm_requested_model(
+    channel: &dyn ClaudeProcessChannel,
+    initialize: &ClaudeInitializeDeclaration,
+    request: Option<(AgentId, &str)>,
+) -> Result<(), ClaudeLaunchError> {
+    if let Some((agent, model)) = request
+        && initialize.offered_model(model).is_none()
+    {
+        crate::session::transport::channel::set_claude_model(channel, agent, model).await?;
+    }
+    Ok(())
+}
+
 // `initialize`, the model's default effort where the session asks for it, the settings readback,
 // the session's rules and sandbox and the thinking display, in order: the readback names the
 // folders the person's settings add, resolved in `places`, which the rules
@@ -446,20 +485,34 @@ async fn configure(
     process: &ClaudeCodeProcess,
     effort: Option<&RequestedEffort>,
     initialize: ClaudeControlRequest,
+    model: Option<(AgentId, &str)>,
+    memory_session: Option<SessionId>,
     places: &ClaudeAddedFolderPlaces<'_>,
     compose_start_permissions: impl FnOnce(
-        &[ClaudeAddedFolder],
-    ) -> Result<ClaudeFlagSettings, ClaudeRulesError>,
-) -> Result<(Option<Box<RawValue>>, ClaudeSettingsReadback), ClaudeLaunchError> {
-    let initialize = process.send_initialize(initialize).await?;
+        &ClaudeSettingsReadback,
+    ) -> Result<ClaudeFlagSettings, ClaudeLaunchError>,
+) -> Result<(ClaudeInitializeDeclaration, ClaudeSettingsReadback), ClaudeLaunchError> {
+    let response = process.send_initialize(initialize).await?;
+    let initialize =
+        initialize_reply::read_claude_initialize_declaration(response.response.as_deref());
+    confirm_requested_model(process, &initialize, model).await?;
     apply_model_default(process, effort).await?;
     let settings = process
         .send_control_request(ClaudeControlRequest::GetSettings {})
         .await?;
-    let settings_readback = read_settings_readback(settings.response.as_deref(), places)?;
+    let reply = ClaudeSettingsReply::read(settings.response.as_deref());
+    let mut settings_readback = read_settings_readback(&reply, places)?;
+    if let Some(session_id) = memory_session {
+        settings_readback.memory = ClaudeMemoryAnswer::ask(
+            process,
+            session_id,
+            settings_readback.settings_report.managed_memory,
+        )
+        .await;
+    }
     process
         .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
-            settings: compose_start_permissions(&settings_readback.added_folders)?,
+            settings: compose_start_permissions(&settings_readback)?,
         })
         .await?;
     process
@@ -467,28 +520,28 @@ async fn configure(
             thinking_display: ClaudeThinkingDisplay::Summarized,
         })
         .await?;
-    Ok((initialize.response, settings_readback))
+    Ok((initialize, settings_readback))
 }
 
 // Fails as the folders the person's settings add cannot be read.
 fn read_settings_readback(
-    reply: Option<&RawValue>,
+    reply: &ClaudeSettingsReply,
     places: &ClaudeAddedFolderPlaces<'_>,
 ) -> Result<ClaudeSettingsReadback, ClaudeAddedFoldersError> {
-    let reply = ClaudeSettingsReply::read(reply);
     let effective = reply.effective.as_ref();
     // An `effective` naming no `advisorModel` resolves to no advisor.
     let resolved_advisor = effective.map_or(ClaudeSessionAdvisor::Unpicked, |effective| {
         ClaudeSessionAdvisor::of(effective.get("advisorModel").and_then(Value::as_str))
     });
     Ok(ClaudeSettingsReadback {
-        mcp_restrictions: crate::mcp::loads::ClaudeMcpRestrictions::read(&reply),
-        settings_report: read_claude_settings_report(&reply),
+        memory: ClaudeMemoryAnswer::unread(),
+        mcp_restrictions: crate::mcp::loads::ClaudeMcpRestrictions::read(reply),
+        settings_report: read_claude_settings_report(reply),
         resolved_advisor,
-        attached_advisor: read_claude_attached_advisor(&reply),
-        ultracode: read_claude_ultracode(&reply),
+        attached_advisor: read_claude_attached_advisor(reply),
+        ultracode: read_claude_ultracode(reply),
         applied_effort: reply.applied_effort(),
-        added_folders: read_claude_added_folders(&reply, places)?,
+        added_folders: read_claude_added_folders(reply, places)?,
     })
 }
 

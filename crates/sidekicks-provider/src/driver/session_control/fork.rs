@@ -19,6 +19,8 @@ pub struct ForkSessionParams {
     pub session_id: SessionId,
     /// The source conversation and the account and settings it runs under.
     pub source: ResumeSessionParams,
+    /// The source snapshot's Auto memory choice or the current app default for its provider.
+    pub auto_memory: Option<bool>,
     /// The build the source binding recorded, retained when copying without a new process.
     pub source_version: SpawnedVersionBindingCarriers,
     /// The new session's working directory.

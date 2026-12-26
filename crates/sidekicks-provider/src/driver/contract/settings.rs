@@ -1,14 +1,75 @@
 //! Provider settings and the commands that change a person's own installation.
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::machine::settings::ProviderRowValues;
+use sidekicks_contracts::machine::settings::{
+    ProviderRowValue, ProviderRowValues, ProviderSettingValues,
+};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::provider::declaration::{ProviderDeclarationId, ProviderRow};
+use sidekicks_contracts::provider::declaration::{
+    ProviderChoiceOption, ProviderChoiceOptions, ProviderDeclarationId, ProviderDeclarationText,
+    ProviderRow, ProviderSettingControl, ProviderValueText,
+};
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use tokio::sync::watch;
 
 use super::error::DriverError;
 use super::params_and_results::ApplyRowValueParams;
+
+/// One default per provider, independent of account, installation and project.
+pub const AUTO_MEMORY_ROW_ID: &str = "autoMemory";
+
+fn auto_memory_id() -> ProviderDeclarationId {
+    ProviderDeclarationId::new(AUTO_MEMORY_ROW_ID.to_owned()).expect("a valid setting id")
+}
+
+fn read_auto_memory(rows: &ProviderRowValues) -> Option<bool> {
+    let ProviderRowValue::Value(Some(value)) = rows.as_map().get(&auto_memory_id())? else {
+        return None;
+    };
+    value.as_str().parse().ok()
+}
+
+/// A session choice wins over the provider default. Leave the provider's own settings
+/// untouched when neither has been chosen.
+pub fn resolve_auto_memory(
+    session: Option<bool>,
+    settings: &ProviderSettingValues,
+    provider: &ProviderId,
+) -> Option<bool> {
+    session.or_else(|| settings.as_map().get(provider).and_then(read_auto_memory))
+}
+
+/// The same global choice for each driver that supports session memory. A per-place switch
+/// would tie a preference to the command that runs the session.
+pub fn auto_memory_row(rows: &ProviderRowValues) -> ProviderRow {
+    let text =
+        |words: &str| ProviderDeclarationText::new(words.to_owned()).expect("short setting text");
+    let value = |enabled: bool| {
+        ProviderValueText::new(enabled.to_string()).expect("a boolean fits a setting")
+    };
+    let options = [(true, "On"), (false, "Off")]
+        .into_iter()
+        .map(|(enabled, label)| ProviderChoiceOption {
+            value: value(enabled),
+            label: text(label),
+            line: None,
+            unavailable_reason: None,
+        })
+        .collect();
+    ProviderRow::Setting {
+        id: auto_memory_id(),
+        label: text("Auto memory"),
+        line: Some(text(
+            "Applies across accounts when a session starts without its own choice",
+        )),
+        control: ProviderSettingControl::Choice {
+            value: read_auto_memory(rows).map(value),
+            none_label: Some(text("Use provider settings")),
+            options: ProviderChoiceOptions::new(options).expect("two choices fit a setting"),
+        },
+    }
+}
 
 /// A switch backed by a provider command. Its progress belongs to the declared row.
 pub trait ProviderAction: Send + Sync {

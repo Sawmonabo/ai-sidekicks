@@ -83,8 +83,10 @@ pub(crate) enum CodexLifecycleCall {
     },
     /// Changes the memory settings the next conversation takes.
     MoveMemory {
-        /// An unset value restores provider defaults after a failed store.
-        switch: Option<bool>,
+        /// The choice saved on this session after the provider answered.
+        switch: bool,
+        /// The loaded thread was restricted and a fresh launch can now apply On.
+        retry: bool,
         /// Answered once a fork is owed.
         reply: oneshot::Sender<()>,
     },

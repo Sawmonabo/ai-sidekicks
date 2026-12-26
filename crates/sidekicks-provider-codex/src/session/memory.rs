@@ -1,193 +1,203 @@
 //! A Codex session's Memory read, answered from the home its conversation runs in.
 
-use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
     SessionAutoMemory, SessionAutoMemoryReading, SessionMemoryEntry, SessionMemoryEntryKind,
     SessionMemoryHomeScope, SessionMemoryReadResponse,
 };
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_inspector::InspectedSession;
 
+use super::errors::CodexError;
+use super::establishment::mcp_read::CodexCall;
+use super::slots::no_live_session_refusal;
 use crate::account::memory::{
-    CodexMemorySettings, CodexMemoryStore, read_effective_config, read_memory_feature_switch,
-    resolve_codex_memory_store,
+    CodexMemorySettings, CodexMemoryStore, read_effective_config, resolve_codex_memory_store,
 };
-use crate::config_read::{
-    CodexConfigLayerSource, CodexConfigOrigin, read_codex_config, read_codex_requirements,
-};
+use crate::config_read::{read_codex_config, read_codex_requirements, read_feature_switch};
 use crate::lifecycle::{CodexDriver, internal};
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
-use crate::thread::settings::memories::{
-    CODEX_LEGACY_MEMORIES_FEATURE_KEY, CODEX_MEMORIES_FEATURE, CODEX_MEMORIES_FEATURE_KEY,
-    CODEX_USE_MEMORIES_KEY,
-};
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexTurnLease;
+use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE;
 use crate::thread::view::CodexThreadPaths;
+use crate::transport::connection::CodexAppServerConnection;
 
 mod conversation_modes;
-mod home_flag;
+mod policy;
 
-#[derive(Deserialize, Default)]
-struct CodexMemorySwitchConfig {
-    features: Option<MemoryFeatures>,
-    memories: Option<MemoryKeys>,
+pub(super) use policy::{
+    CodexMemorySwitchConfig, MemoryPolicy, MemoryRequirements, other_home_restriction,
+    restriction as read_memory_restriction,
+};
+
+// Pinned conversations keep their own payer. A dormant conversation in a switching home
+// retains its history there, but only the currently confirmed account can answer for that home.
+struct MemoryHome {
+    service: Arc<CodexService>,
+    account: ProviderAccountId,
+    connection: Arc<CodexAppServerConnection>,
+    _payer: CodexTurnLease,
 }
 
-#[derive(Deserialize)]
-struct MemoryFeatures {
-    memories: Option<bool>,
-    memory_tool: Option<bool>,
-}
-
-#[derive(Deserialize, Default)]
-struct MemoryKeys {
-    use_memories: Option<bool>,
-    generate_memories: Option<bool>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct MemoryRequirements {
-    feature_requirements: Option<HashMap<String, bool>>,
-}
-
-impl MemoryRequirements {
-    fn pinned(&self, key: &str) -> Option<bool> {
-        let requirements = self.feature_requirements.as_ref()?;
-        if key == CODEX_MEMORIES_FEATURE_KEY {
-            return requirements
-                .get(CODEX_MEMORIES_FEATURE)
-                .or_else(|| requirements.get(key))
-                .copied();
-        }
-        requirements.get(key).copied()
-    }
-}
-
-impl CodexMemorySwitchConfig {
-    fn feature(&self) -> Option<bool> {
-        let features = self.features.as_ref()?;
-        features.memory_tool.or(features.memories)
-    }
-
-    fn feature_key(&self) -> &'static str {
-        if self
-            .features
-            .as_ref()
-            .is_some_and(|features| features.memory_tool.is_some())
-        {
-            CODEX_LEGACY_MEMORIES_FEATURE_KEY
-        } else {
-            CODEX_MEMORIES_FEATURE_KEY
-        }
-    }
-}
-
-// A thread's session flags win over the project and user settings. Managed overrides still
-// win, and config/read omits origins for requirement-pinned keys.
-fn held_setting(
-    origins: &HashMap<String, CodexConfigOrigin>,
-    requirements: &MemoryRequirements,
-    key: &str,
-    configured: Option<bool>,
-) -> Option<bool> {
-    requirements.pinned(key).or_else(|| {
-        configured.filter(|_| {
-            origins.get(key).is_none_or(|origin| {
-                matches!(
-                    origin.name.kind.as_str(),
-                    CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
-                        | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND
-                )
-            })
+impl MemoryHome {
+    fn hold(
+        service: Arc<CodexService>,
+        session_id: SessionId,
+        recorded: &ProviderAccountId,
+        live: Option<&ProviderAccountId>,
+    ) -> Result<Self, CodexError> {
+        let account = match live {
+            Some(account) => account.clone(),
+            None if service.home().kind == CodexHomeKind::Switching => service
+                .provider_account_id()
+                .ok_or_else(|| no_live_session_refusal(session_id))?,
+            None => recorded.clone(),
+        };
+        let connection = service.connection()?;
+        let payer = CodexCall::new(&service, &account, &connection)?.hold()?;
+        Ok(Self {
+            service,
+            account,
+            connection,
+            _payer: payer,
         })
-    })
+    }
+
+    fn check(&self) -> Result<(), CodexError> {
+        CodexCall::new(&self.service, &self.account, &self.connection).map(drop)
+    }
+
+    async fn launch_restriction(
+        &self,
+        services: &CodexServiceRegistry,
+        folder: &Path,
+    ) -> Result<Option<ComposedText>, CodexError> {
+        let guest = self.service.settings_guest(&self.account).await?;
+        let reason = other_home_restriction(
+            services,
+            &self.service,
+            &self.account,
+            guest.as_ref(),
+            folder,
+        )
+        .await?;
+        self.service.check_personal_home()?;
+        self.check()?;
+        Ok(reason)
+    }
+}
+
+fn unsupported(error: &CodexError) -> bool {
+    matches!(error, CodexError::ProviderRequest { code, .. }
+        if *code == i64::from(JsonRpcErrorCode::MethodNotFound.code()))
+}
+
+async fn feature_switch(
+    connection: &CodexAppServerConnection,
+    thread_id: Option<String>,
+) -> Result<Option<bool>, CodexError> {
+    match read_feature_switch(connection, thread_id, CODEX_MEMORIES_FEATURE).await {
+        Err(error) if unsupported(&error) => Ok(None),
+        result => result,
+    }
 }
 
 impl CodexDriver {
     /// The session's Memory section: the home its conversation runs in and whether that home's
     /// store is shared across accounts, the switch as the conversation runs it, one row per
     /// instruction file its conversation was last named, then the store Codex picks for it and the
-    /// other store where that folder exists. One `config/read` for the session's folder and one
-    /// feature list; no conversation is started; the home's service is started where it is down.
-    /// Fails as that start or either read fails.
+    /// other store where that folder exists. For a dormant thread, check managed launch
+    /// settings before reporting On. Fails if a requested service or setting cannot be read.
     pub(crate) async fn read_session_memory(
         &self,
         session: &InspectedSession,
     ) -> Result<SessionMemoryReadResponse, DriverError> {
+        if self.sessions.views.service(session.session_id).is_some() {
+            self.parts()?.config_forks.join(session.session_id).await;
+        }
         let live = self.sessions.views.conversation(session.session_id);
         let service = self.inspected_service(session, live.as_ref()).await?;
-        let connection = service.connection()?;
-        let read =
-            read_codex_config::<Value>(&connection, Some(session.working_folder.as_path()), false)
-                .await?;
-        let requirements = read_codex_requirements::<MemoryRequirements>(&connection)
+        let home = MemoryHome::hold(
+            service,
+            session.session_id,
+            &session.provider_account_id,
+            live.as_ref().map(|view| &view.provider_account_id),
+        )?;
+        let connection = &home.connection;
+        let folder = sidekicks_platforms::wsl::process_path(&session.working_folder);
+        let read = read_codex_config::<Value>(connection, Some(Path::new(&folder)), false).await?;
+        let requirements = read_codex_requirements::<MemoryRequirements>(connection)
             .await?
             .unwrap_or_default();
         let config: CodexMemorySwitchConfig =
             read_effective_config(read.config.clone()).map_err(internal)?;
-        // A loaded conversation's feature is Codex's answer for it, the key it was sent included;
-        // one the service no longer holds reads as a session with none loaded.
-        let conversation_feature = match &live {
-            Some(view) => {
-                match read_memory_feature_switch(&connection, Some(view.thread_id.clone())).await {
-                    Ok(is_on) => Some(is_on),
-                    Err(error) if error.is_thread_not_found() => None,
-                    Err(error) => return Err(error.into()),
+        let policy = MemoryPolicy::read(&config, &read.origins, &requirements);
+        let mut pending = None;
+        // Only the live thread's feature list includes its session flags. A fresh default
+        // cannot describe the current thread or a change still waiting for a fork.
+        let loaded = if let Some(view) = live {
+            match feature_switch(connection, Some(view.thread_id.clone())).await {
+                Ok(feature) => {
+                    if feature.is_some()
+                        && !policy.blocked()
+                        && view.memory_restriction.is_none()
+                        && view.requested_memory != view.loaded_memory
+                    {
+                        pending = view.requested_memory;
+                    }
+                    Some((feature, view.loaded_memory))
                 }
+                Err(error) if error.is_missing_thread(&view.thread_id) => None,
+                Err(error) => return Err(error.into()),
             }
-            None => None,
+        } else {
+            None
         };
-        let is_feature_on = match conversation_feature {
-            Some(is_on) => is_on,
-            None => {
-                let held = requirements.pinned(CODEX_MEMORIES_FEATURE_KEY).or_else(|| {
-                    held_setting(
-                        &read.origins,
-                        &requirements,
-                        config.feature_key(),
-                        config.feature(),
-                    )
-                });
-                match held.or(session.auto_memory).or(config.feature()) {
-                    Some(enabled) => enabled,
-                    None => read_memory_feature_switch(&connection, None).await?,
-                }
+        let (feature, choice) = if let Some(loaded) = loaded {
+            loaded
+        } else {
+            let native = feature_switch(connection, None).await?;
+            let mut choice = session.auto_memory;
+            if native.is_some_and(|native| policy.feature(&config, choice, native))
+                && (policy.blocked()
+                    || home
+                        .launch_restriction(&self.registry, Path::new(&folder))
+                        .await?
+                        .is_some())
+            {
+                choice = Some(false);
             }
+            (
+                native.map(|native| policy.feature(&config, choice, native)),
+                choice,
+            )
         };
-        let configured = config.memories.and_then(|memory| memory.use_memories);
-        let uses_memories = read_uses_memories(
-            &read.origins,
-            &requirements,
-            configured,
-            session.auto_memory,
-        );
-        let settings = CodexMemorySettings::read(read.config, is_feature_on).map_err(internal)?;
-        compose_codex_memory_read(
+        let settings =
+            CodexMemorySettings::read(read.config, feature.unwrap_or(false)).map_err(internal)?;
+        let enabled = feature.map(|feature| policy.enabled(&config, choice, feature));
+        let mut response = compose_codex_memory_read(
             session.session_id,
-            service.home(),
+            home.service.home(),
             settings,
-            is_feature_on && uses_memories,
+            enabled,
             self.sessions.views.thread_paths(session.session_id),
         )
-        .await
+        .await?;
+        home.check()?;
+        response.auto_memory.requested = session.auto_memory;
+        response.auto_memory.enabled_at_next_turn = pending.filter(|value| Some(*value) != enabled);
+        Ok(response)
     }
-}
-
-fn read_uses_memories(
-    origins: &HashMap<String, CodexConfigOrigin>,
-    requirements: &MemoryRequirements,
-    configured: Option<bool>,
-    auto_memory: Option<bool>,
-) -> bool {
-    held_setting(origins, requirements, CODEX_USE_MEMORIES_KEY, configured)
-        .or(auto_memory)
-        .or(configured)
-        .unwrap_or(true)
 }
 
 // The Memory section of `session_id` in `home` under `settings`: a file row per path `kept`
@@ -198,7 +208,7 @@ async fn compose_codex_memory_read(
     session_id: SessionId,
     home: &CodexServiceHome,
     settings: CodexMemorySettings,
-    is_enabled: bool,
+    is_enabled: Option<bool>,
     kept: Option<CodexThreadPaths>,
 ) -> Result<SessionMemoryReadResponse, DriverError> {
     let store = resolve_codex_memory_store(&home.codex_home, settings).await;
@@ -251,11 +261,18 @@ async fn compose_codex_memory_read(
             .map_err(internal)?,
         home_scope,
         auto_memory: SessionAutoMemory {
-            // Codex takes a change of the switch at every press; it gives no words for its state.
-            reading: SessionAutoMemoryReading::Read {
-                enabled: is_enabled,
-                can_change: true,
-                status: None,
+            requested: None,
+            reading: match is_enabled {
+                Some(enabled) => SessionAutoMemoryReading::Read {
+                    enabled,
+                    can_change: true,
+                    status: None,
+                },
+                None => SessionAutoMemoryReading::Unread {
+                    enabled: None,
+                    can_change: None,
+                    status: None,
+                },
             },
             enabled_at_next_turn: None,
         },
@@ -279,7 +296,9 @@ mod tests {
     use sidekicks_provider::driver::session_inspector::InspectedSession;
     use sidekicks_provider::driver::test_registry::new_session_id;
 
-    use super::{MemoryRequirements, compose_codex_memory_read, read_uses_memories};
+    use super::{
+        CodexMemorySwitchConfig, MemoryPolicy, MemoryRequirements, compose_codex_memory_read,
+    };
     use crate::account::memory::CodexMemorySettings;
     use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceHome};
     use crate::thread::view::CodexThreadPaths;
@@ -389,15 +408,11 @@ mod tests {
         let config = json!({});
         let auto_memory = is_on.then_some(true);
         let is_feature_on = auto_memory.unwrap_or_default();
-        let uses_memories = read_uses_memories(
-            &HashMap::new(),
-            &MemoryRequirements::default(),
-            None,
-            auto_memory,
-        );
+        let memory = CodexMemorySwitchConfig::default();
+        let policy = MemoryPolicy::read(&memory, &HashMap::new(), &MemoryRequirements::default());
         let settings = CodexMemorySettings::read(config, is_feature_on).expect("the config reads");
-        let is_enabled = is_feature_on && uses_memories;
-        compose_codex_memory_read(new_session_id(), home, settings, is_enabled, kept)
+        let is_enabled = policy.enabled(&memory, auto_memory, is_feature_on);
+        compose_codex_memory_read(new_session_id(), home, settings, Some(is_enabled), kept)
             .await
             .expect("the read answers")
     }

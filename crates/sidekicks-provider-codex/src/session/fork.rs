@@ -278,10 +278,11 @@ pub(crate) async fn move_codex_session_to_fork(
     let _claim = service.begin_thread_claim();
     let mut tool_servers = open_fork_tool_servers(task.record, dependencies).await?;
     let moved = async {
+        let call = CodexCall::new(&service, &task.record.provider_account_id, &connection)?;
         let forked = request_codex_fork(
             task.record,
             task.record
-                .fresh_thread_settings(&dependencies.services, None)
+                .fresh_thread_settings(&dependencies.services, call, None)
                 .await?,
             &dependencies.services,
             tool_servers.as_ref(),
@@ -400,7 +401,11 @@ async fn request_codex_fork(
     // Decide once before any retry of a new spawn.
     let retained = tool_servers.is_some_and(CodexDaemonToolServers::has_installed_servers);
     if !retained {
-        crate::agent_list::refresh_native_agents(record, &mut next).await?;
+        {
+            let _payer = call.hold()?;
+            crate::agent_list::refresh_native_agents(record, service, &mut next).await?;
+            call.check()?;
+        }
         crate::hooks::agents::prepare(
             &mut next,
             service,
@@ -551,9 +556,10 @@ pub(super) async fn fork_onto_settings(
     );
     let mut tool_servers = open_fork_tool_servers(task.record, dependencies).await?;
     let moved = async {
+        let call = CodexCall::new(&service, &task.record.provider_account_id, &connection)?;
         let mut settings = task
             .record
-            .fresh_thread_settings(&dependencies.services, destination)
+            .fresh_thread_settings(&dependencies.services, call, destination)
             .await?;
         settings.level = level;
         let forked = request_codex_fork(

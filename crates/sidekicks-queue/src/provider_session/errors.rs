@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::SessionAutoMemoryFailure;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
@@ -314,6 +315,18 @@ pub enum ProviderSessionError {
         #[source]
         moved_back: DriverError,
     },
+    /// The caller withdrew the press before any provider or storage mutation.
+    #[error("Auto memory change canceled")]
+    AutoMemoryCanceled,
+    /// The saved preference did not reach the live process.
+    #[error("the saved Auto memory choice did not reach session {session_id}")]
+    AutoMemoryNotApplied {
+        /// The session.
+        session_id: SessionId,
+        /// Why the running process missed the handoff.
+        #[source]
+        cause: DriverError,
+    },
     /// The provider restored its previous switch after the store failed.
     #[error("the auto memory switch for session {session_id} was not stored")]
     AutoMemoryNotStored {
@@ -377,6 +390,17 @@ impl ProviderSessionError {
                 cause: NoticeWriteError::Refused(refusal),
                 ..
             } => refusal.copy_with_source(underneath),
+            Self::AutoMemoryCanceled => return HandlerError::Canceled,
+            Self::AutoMemoryNotApplied {session_id, ..} => DomainError::new(
+                "The Auto memory choice was saved but did not reach the live session.",
+                RefusalCode::SessionChangeRefused,
+            ).with_detail(json!({"sessionId":session_id, "reason":SessionAutoMemoryFailure::MemoryHandoffFailed}))
+             .with_source(underneath()),
+            Self::AutoMemoryNotMovedBack {session_id, ..} => DomainError::new(
+                "Auto memory could not be saved or restored.",
+                RefusalCode::SessionChangeRefused,
+            ).with_detail(json!({"sessionId":session_id, "reason":SessionAutoMemoryFailure::MemoryRestoreUnconfirmed}))
+             .with_source(underneath()),
             Self::Driver(driver) => return driver.copy_with_source(underneath).into(),
             Self::Closed { session_id } => {
                 unchangeable_session_refusal(session_id, SessionState::Closed)
@@ -425,7 +449,6 @@ impl ProviderSessionError {
                 cause: SessionWriteError::Write(_),
                 ..
             }
-            | Self::AutoMemoryNotMovedBack { .. }
             | Self::Read(_)
             | Self::Pool(_) => return HandlerError::Internal(underneath()),
         };

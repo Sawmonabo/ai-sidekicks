@@ -174,6 +174,7 @@ pub(crate) async fn run_claude_one_turn(
             request.pre_approvals,
             &[],
             None,
+            None,
         ) {
             Ok(permissions) => permissions,
             Err(error) => {
@@ -216,6 +217,7 @@ pub(crate) async fn run_claude_one_turn(
         launcher,
         executable,
         ClaudeBringUpRequest {
+            confirm_model_for: None,
             spawn: request.spawn,
             provider_session_id: provider_session_id.clone(),
             account,

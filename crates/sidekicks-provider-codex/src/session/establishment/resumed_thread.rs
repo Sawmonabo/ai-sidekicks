@@ -233,7 +233,7 @@ impl CodexSessionRecord {
         register_helper: bool,
     ) -> Result<Box<RawValue>, CodexError> {
         let call = CodexCall::new(&self.service, &self.provider_account_id, connection)?;
-        let settings = self.fresh_thread_settings(services, None).await?;
+        let settings = self.fresh_thread_settings(services, call, None).await?;
         let servers = self.daemon_tool_servers.as_ref();
         let page = compose_codex_newest_turn_page(items_view);
         let settings = &settings;
@@ -260,7 +260,7 @@ impl CodexSessionRecord {
                         thread_id,
                         &settings.profile_folders,
                         settings.level,
-                        settings.auto_memory,
+                        settings.effective_auto_memory(),
                         &loaded,
                         table,
                     )

@@ -1,8 +1,7 @@
 //! The settings a Claude Code process runs without, raised as the session's `settingsIgnored`
 //! notices in Claude Code's own words: each file or key its `get_settings` reply says it dropped,
 //! asked as the process starts and again after each settings file's change; a managed
-//! `cleanupPeriodDays` below the daemon's retention; an `autoMemoryEnabled` in force other than the
-//! session's set `Auto memory` switch; and each malformed entry `claude doctor` says it skipped
+//! `cleanupPeriodDays` below the daemon’s retention and each malformed entry `claude doctor` skipped
 //! while the rest of its file loaded, which no reply names. A notice on the account folder's copy
 //! of the person's settings names the person's own file. Each notice names the lead whose process
 //! reported it. Each start's first reading posts every notice it finds; a reading of an earlier
@@ -24,7 +23,6 @@ use sidekicks_contracts::session::controls::events::{
     SessionNoticePostedPayload, SettingsIgnoredAtKeyNotice, SettingsIgnoredKind,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::SessionAutoMemoryReading;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::error::read_provider_words;
@@ -37,18 +35,20 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
+use crate::run::start::ClaudeRunStart;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::spawn_sources::ClaudeSettingsSourcesReading;
 use crate::session::ignored_settings::doctor::{
     ClaudeDoctorReadings, hash_claude_settings_content,
 };
-use crate::session::inspector_reads::ClaudeInspectorReads;
 use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
+use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::person_files::{ClaudePersonFiles, provider_path};
 use crate::session::settings_file::read_claude_managed_setting;
+use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeSettingsReply, FLAG_SETTINGS_SOURCE, POLICY_SETTINGS_SOURCE,
+    ClaudeSettingsReply, FLAG_SETTINGS_SOURCE, POLICY_SETTINGS_SOURCE,
 };
 use crate::spawn::own_setup::ClaudeOwnSetup;
 use crate::spawn::settings::private_file::compose_claude_private_files_folder;
@@ -80,10 +80,8 @@ pub(crate) struct ClaudeSettingsReport {
     pub(crate) dropped: Vec<ClaudeDroppedSetting>,
     /// The source that sets the retention in force and its value; `None` where none sets it.
     pub(crate) retention: Option<(String, f64)>,
-    /// The effective `autoMemoryEnabled`, where the reply carries a boolean.
-    pub(crate) auto_memory_enabled: Option<bool>,
-    /// The source whose `autoMemoryEnabled` is in force; `None` where no source sets it.
-    pub(crate) auto_memory_source: Option<String>,
+    /// The managed memory setting, when the effective settings and its source agree.
+    pub(crate) managed_memory: Option<bool>,
 }
 
 /// Every session's followed process and the settings notices its starts raised, posted through
@@ -105,18 +103,15 @@ struct ClaudeSessionSettings {
 }
 
 /// One process whose settings are read: the lead it runs, where it reads them from, the build it
-/// runs, its memory dialog, its start and the session's notices.
+/// runs, its start and the session's notices.
 pub(crate) struct ClaudeSettingsWatch {
     session_id: SessionId,
     agent_id: AgentId,
     channel: Arc<dyn ClaudeProcessChannel>,
     sources: ClaudeSettingsSourcesReading,
     executable: Arc<ResolvedProviderExecutable>,
-    inspector: Arc<ClaudeInspectorReads>,
     // Set as the process is followed; never 0.
     start: u64,
-    // Counts the settings changes, so only the last of a burst is read.
-    changes: AtomicU64,
     notices: Arc<tokio::sync::Mutex<ClaudeRaisedSettingsNotices>>,
 }
 
@@ -159,18 +154,30 @@ pub(crate) fn read_claude_settings_report(reply: &ClaudeSettingsReply) -> Claude
             })
         })
         .collect();
+    ClaudeSettingsReport {
+        dropped,
+        retention: find_deciding_source(reply, CLAUDE_CLEANUP_PERIOD_SETTING, Value::as_f64),
+        managed_memory: read_claude_managed_memory(reply),
+    }
+}
+
+/// The managed value only when the same response says it took effect.
+pub(crate) fn read_claude_managed_memory(reply: &ClaudeSettingsReply) -> Option<bool> {
     let auto_memory_enabled = reply
         .effective
         .as_ref()
         .and_then(|effective| effective.get(CLAUDE_AUTO_MEMORY_SETTING))
         .and_then(Value::as_bool);
-    ClaudeSettingsReport {
-        dropped,
-        retention: find_deciding_source(reply, CLAUDE_CLEANUP_PERIOD_SETTING, Value::as_f64),
-        auto_memory_enabled,
-        auto_memory_source: find_deciding_source(reply, CLAUDE_AUTO_MEMORY_SETTING, Value::as_bool)
-            .map(|(source, _)| source),
-    }
+    find_deciding_source(reply, CLAUDE_AUTO_MEMORY_SETTING, Value::as_bool)
+        .filter(|(source, value)| {
+            source == POLICY_SETTINGS_SOURCE && Some(*value) == auto_memory_enabled
+        })
+        .map(|(_, value)| value)
+}
+
+/// The same managed restriction applies on a press and before the next turn.
+pub(super) fn blocking_memory_policy(managed: Option<bool>, requested: bool) -> Option<bool> {
+    managed.filter(|setting| *setting != requested)
 }
 
 // The source whose value of `key` is in force, as `reply` lists them, and that value as `select`
@@ -196,14 +203,13 @@ fn find_deciding_source<Setting>(
 
 impl ClaudeSettingsWatch {
     /// A watch of the process on `channel`, which runs the lead `agent_id`, reading its settings
-    /// from `sources` and comparing the dialog's answer to the last switch it took.
+    /// from `sources`.
     pub(crate) fn new(
         session_id: SessionId,
         agent_id: AgentId,
         channel: Arc<dyn ClaudeProcessChannel>,
         sources: ClaudeSettingsSourcesReading,
         executable: ResolvedProviderExecutable,
-        inspector: Arc<ClaudeInspectorReads>,
     ) -> Self {
         Self {
             session_id,
@@ -211,9 +217,7 @@ impl ClaudeSettingsWatch {
             channel,
             sources,
             executable: Arc::new(executable),
-            inspector,
             start: 0,
-            changes: AtomicU64::new(0),
             notices: Arc::default(),
         }
     }
@@ -279,43 +283,67 @@ impl ClaudeIgnoredSettings {
         });
     }
 
-    /// Reads the session's settings again once the settings files stayed unchanged for a quiet
-    /// second after a change, in the background: its process's `get_settings` reply, then `claude
-    /// doctor` once more where the content is new. A reply that cannot be read is recorded and
-    /// leaves the notices as they stand.
-    pub(crate) fn read_again(self: &Arc<Self>, session_id: SessionId) {
-        let Some(watch) = lock(&self.sessions)
-            .get(&session_id)
+    fn watch_for(&self, live: &LiveClaudeSession) -> Option<Arc<ClaudeSettingsWatch>> {
+        lock(&self.sessions)
+            .get(&live.session_id)
             .and_then(|session| session.watch.clone())
-        else {
-            return;
-        };
-        let change = watch.changes.fetch_add(1, Ordering::Relaxed) + 1;
+            .filter(|watch| Arc::ptr_eq(&watch.channel, &live.channel))
+    }
+
+    /// Invalidate the dialog before answering the hook. After the reply, withdraw the old
+    /// grants and read again after a quiet second. An unreadable reply leaves the notices
+    /// as they stand and grants nothing.
+    pub(crate) fn read_again(
+        self: &Arc<Self>,
+        live: &Arc<LiveClaudeSession>,
+        start: &ClaudeRunStart,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let session_id = live.session_id;
+        let watch = self.watch_for(live);
+        let read = watch
+            .as_ref()
+            .and_then(|_| live.inspector_reads.invalidate_memory(live));
         let ignored = Arc::clone(self);
-        tokio::spawn(async move {
+        let live = Arc::clone(live);
+        let start = start.clone();
+        async move {
+            let turn = hold_claude_permission_sends(session_id).await;
+            start.follow_settings_change(&live, &turn).await;
+            drop(turn);
+            let mcp = Arc::clone(&live);
+            tokio::spawn(async move { mcp.refresh_mcp_settings().await });
+            let (Some(read), Some(watch)) = (read, watch) else {
+                return;
+            };
             tokio::time::sleep(SETTINGS_QUIET_TIME).await;
-            if watch.changes.load(Ordering::Relaxed) != change {
+            if read.has_changed().is_err() {
                 return;
             }
-            match watch
-                .channel
-                .send_control_request(ClaudeControlRequest::GetSettings {})
-                .await
-            {
-                Ok(answer) => {
-                    let reply = ClaudeSettingsReply::read(answer.response.as_deref());
-                    let report = read_claude_settings_report(&reply);
-                    ignored.raise_from_reply(&watch, &report).await;
-                }
-                Err(error) => record_unheard_claude_failure(
-                    DriverDiagnosticKind::ProcessReportFailed,
-                    session_id,
-                    "a settings read after a settings file changed",
-                    &error,
-                ),
+            if let Some(report) = start.refresh_memory(&live, &read, true).await {
+                ignored.raise_from_reply(&watch, &report).await;
             }
             ignored.raise_from_doctor(&watch).await;
-        });
+        }
+    }
+
+    /// Explain a managed setting only on a press, for the process that supplied the policy.
+    pub(crate) async fn memory_restriction(
+        &self,
+        live: &LiveClaudeSession,
+        enabled: bool,
+    ) -> Option<ComposedText> {
+        let watch = self.watch_for(live);
+        let managed = live.inspector_reads.managed_memory(live);
+        let reason = memory_restriction(
+            live.session_id,
+            enabled,
+            managed,
+            watch
+                .as_ref()
+                .and_then(|watch| watch.sources.sources().managed_settings_folder),
+        )
+        .await?;
+        (managed == live.inspector_reads.managed_memory(live)).then_some(reason)
     }
 
     /// Stops following the session's process once it ended.
@@ -359,27 +387,6 @@ impl ClaudeIgnoredSettings {
         .await
         {
             notices.push(notice);
-        }
-        if let Some(memory) = watch.inspector.kept_memory(watch.session_id).await
-            && let SessionAutoMemoryReading::Read { enabled, .. } = memory.auto_memory
-        {
-            // A settings file can set an environment variable that outranks the settings merge.
-            let mut effective = report.clone();
-            if effective.auto_memory_enabled != Some(enabled) {
-                effective.auto_memory_source = None;
-                effective.auto_memory_enabled = Some(enabled);
-            }
-            if let Some(notice) = auto_memory_notice(
-                watch.session_id,
-                watch.agent_id,
-                memory.applied_switch,
-                &effective,
-                managed_settings_folder,
-            )
-            .await
-            {
-                notices.push(notice);
-            }
         }
         let posts = raised.take_fresh(ClaudeSettingsReader::Reply, notices);
         self.post_notices(watch.session_id, posts).await;
@@ -524,45 +531,33 @@ async fn retention_notice(
     })
 }
 
-// The notice of the lead `agent_id`'s process whose effective `autoMemoryEnabled` in `report`
-// differs from `auto_memory`, the session's set switch, naming the managed file in
-// `managed_settings_folder` that sets the value in force where the deciding source is the managed
-// one and the daemon can read every managed file. A switch never set, or a reply carrying no value,
-// raises none.
-async fn auto_memory_notice(
+// Include the file only when every managed layer could be read and agrees with the policy.
+async fn memory_restriction(
     session_id: SessionId,
-    agent_id: AgentId,
-    auto_memory: Option<bool>,
-    report: &ClaudeSettingsReport,
+    enabled: bool,
+    managed: Option<bool>,
     managed_settings_folder: Option<&Path>,
-) -> Option<SettingsIgnoredAtKeyNotice> {
-    let switch = auto_memory?;
-    let effective = report
-        .auto_memory_enabled
-        .filter(|effective| *effective != switch)?;
-    let mut file = None;
-    if report.auto_memory_source.as_deref() == Some(POLICY_SETTINGS_SOURCE)
-        && let Some(folder) = managed_settings_folder
-    {
-        file = find_deciding_managed_file(
+) -> Option<ComposedText> {
+    let effective = blocking_memory_policy(managed, enabled)?;
+    let file = if let Some(folder) = managed_settings_folder {
+        find_deciding_managed_file(
             session_id,
             folder,
             CLAUDE_AUTO_MEMORY_SETTING,
             Value::as_bool,
             |value| *value == effective,
         )
-        .await;
+        .await
+    } else {
+        None
+    };
+    let state = if effective { "on" } else { "off" };
+    let mut reason = format!("Choice saved · Managed settings set Auto memory to {state}");
+    if let Some(file) = file {
+        reason.push_str(" · ");
+        reason.push_str(file.as_str());
     }
-    Some(SettingsIgnoredAtKeyNotice {
-        session_id,
-        kind: SettingsIgnoredKind::Value,
-        provider: DESCRIPTOR.provider_id(),
-        agent_id,
-        file,
-        key: ComposedText::new(CLAUDE_AUTO_MEMORY_SETTING.to_owned()),
-        line: None,
-        text: None,
-    })
+    ComposedText::new(reason)
 }
 
 // The managed file in `managed_settings_folder` whose value of `key` is in force, where
@@ -652,61 +647,46 @@ impl ClaudeRaisedSettingsNotices {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use sidekicks_contracts::free_form_string::FilesystemPath;
-    use sidekicks_contracts::wire::text::ComposedText;
-    use sidekicks_provider::driver::test_registry::{new_agent_id, new_session_id};
+    use sidekicks_provider::driver::test_registry::new_session_id;
 
-    use super::{ClaudeSettingsReport, POLICY_SETTINGS_SOURCE, auto_memory_notice};
+    use super::{POLICY_SETTINGS_SOURCE, memory_restriction, read_claude_settings_report};
     use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
+    use crate::session::transport::control::ClaudeSettingsReply;
 
-    // A set switch the process runs against raises the notice at its key, naming the managed file
-    // where the managed source decides the value in force and no file where another does; an
-    // equal value or a switch never set raises none. Killed by a missing check, by one that names
-    // no file, by one that names the managed file whichever source decides, and by one that
-    // raises for an equal value or a switch never set.
+    // A press names the managed file only when it overrides the requested value.
     #[tokio::test]
-    async fn an_outranked_auto_memory_switch_raises_its_notice_with_the_managed_file() {
+    async fn an_outranked_auto_memory_switch_names_the_managed_file() {
         let managed = tempfile::tempdir().expect("a managed settings folder");
         let managed_file = managed.path().join("managed-settings.json");
-        std::fs::write(
-            &managed_file,
-            json!({CLAUDE_AUTO_MEMORY_SETTING: false}).to_string(),
-        )
-        .expect("the managed file is written");
+        let settings = json!({CLAUDE_AUTO_MEMORY_SETTING: false});
+        std::fs::write(&managed_file, settings.to_string()).expect("the managed file is written");
         let session_id = new_session_id();
-        let agent_id = new_agent_id();
-        let report_from = |source: &str| ClaudeSettingsReport {
-            auto_memory_enabled: Some(false),
-            auto_memory_source: Some(source.to_owned()),
-            ..ClaudeSettingsReport::default()
+        let managed_value = |source: &str| {
+            let report = read_claude_settings_report(&ClaudeSettingsReply {
+                effective: Some(settings.clone()),
+                sources: Some(json!([{"source": source, "settings": settings}])),
+                ..ClaudeSettingsReply::default()
+            });
+            report.managed_memory
         };
-        let managed_report = report_from(POLICY_SETTINGS_SOURCE);
-        let user_report = report_from("userSettings");
+        let policy = managed_value(POLICY_SETTINGS_SOURCE);
         let folder = Some(managed.path());
-
-        let outranked =
-            auto_memory_notice(session_id, agent_id, Some(true), &managed_report, folder)
-                .await
-                .expect("an outranked switch raises its notice");
-        let by_another_source =
-            auto_memory_notice(session_id, agent_id, Some(true), &user_report, folder)
-                .await
-                .expect("a switch another source outranks raises its notice");
-        let equal =
-            auto_memory_notice(session_id, agent_id, Some(false), &managed_report, folder).await;
-        let never_set =
-            auto_memory_notice(session_id, agent_id, None, &managed_report, folder).await;
-
+        let reason = memory_restriction(session_id, true, policy, folder)
+            .await
+            .expect("the policy prevents the change");
+        assert!(
+            reason
+                .as_str()
+                .contains(managed_file.to_str().expect("the path is text"))
+        );
+        assert_eq!(managed_value("userSettings"), None);
         assert_eq!(
-            outranked.key,
-            ComposedText::new(CLAUDE_AUTO_MEMORY_SETTING.to_owned())
+            memory_restriction(session_id, false, policy, folder).await,
+            None
         );
         assert_eq!(
-            outranked.file,
-            FilesystemPath::new(managed_file.to_string_lossy().into_owned()).ok()
+            memory_restriction(session_id, true, None, folder).await,
+            None
         );
-        assert_eq!(by_another_source.file, None);
-        assert_eq!(equal, None);
-        assert_eq!(never_set, None);
     }
 }

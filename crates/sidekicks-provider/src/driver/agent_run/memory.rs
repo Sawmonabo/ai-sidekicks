@@ -73,9 +73,14 @@ impl AgentMemory {
         }
     }
 
-    /// Reads at most one bounded head when enabled. A missing index starts empty.
-    pub async fn enable(&mut self, guest: Option<(&WslPlace, &Path)>) -> io::Result<()> {
-        let (folder, source) = match guest {
+    /// The provider path to protect, including while notes are disabled. No index is read.
+    pub fn declared_folder(&self, guest: Option<(&WslPlace, &Path)>) -> PathBuf {
+        self.paths(guest).0
+    }
+
+    // The path seen by the provider and the path used by the daemon to read the index.
+    fn paths(&self, guest: Option<(&WslPlace, &Path)>) -> (PathBuf, PathBuf) {
+        match guest {
             Some((_, mounted)) if self.scope == AgentMemoryScope::User => {
                 let name = self
                     .folder
@@ -97,7 +102,12 @@ impl AgentMemory {
                 (PathBuf::from(linux_path), source)
             }
             None => (self.folder.clone(), self.folder.clone()),
-        };
+        }
+    }
+
+    /// Reads at most one bounded head when enabled. A missing index starts empty.
+    pub async fn enable(&mut self, guest: Option<(&WslPlace, &Path)>) -> io::Result<()> {
+        let (folder, source) = self.paths(guest);
         if self
             .active
             .as_ref()

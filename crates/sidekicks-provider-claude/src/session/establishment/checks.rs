@@ -1,7 +1,6 @@
 //! Checks the started model and permission level, then applies speed, Ultracode and compaction
 //! before the process starts taking turns.
 
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::session_control::{ResolvedModel, permission_level_not_offered};
@@ -19,7 +18,6 @@ use crate::session::context_reading::{
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::state::ClaudeHeldCommandChoices;
-use crate::session::transport::channel::set_claude_model;
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::{ClaudeUltracodeReading, apply_claude_ultracode};
@@ -42,7 +40,6 @@ impl ClaudeSessionEstablishment {
         started: &ClaudeStartedSession,
         legs: &mut ClaudeSpawnBoundLegs,
         permission_mode: &ClaudePermissionModeRecord,
-        agent_id: AgentId,
         output_speed: Option<&str>,
         (model_check, ultracode): (ClaudeModelCheck, Option<bool>),
     ) -> Result<ClaudeStartSettings, ClaudeEstablishmentError> {
@@ -64,13 +61,9 @@ impl ClaudeSessionEstablishment {
                 let choices = self.figures.read_creation_figures(legs, opening);
                 (Some(model), choices)
             }
-            ClaudeModelCheck::Requested(choices) => {
-                if started.initialize.offered_model(&legs.model).is_none() {
-                    set_claude_model(channel, agent_id, &legs.model).await?;
-                }
+            ClaudeModelCheck::Requested(choices) | ClaudeModelCheck::Inherited(choices) => {
                 (None, choices)
             }
-            ClaudeModelCheck::Inherited(choices) => (None, choices),
         };
         if let Some(posture) = &legs.execution_posture {
             let level = posture.permission_level();

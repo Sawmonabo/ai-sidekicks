@@ -1,8 +1,10 @@
 //! The provider copy a new session keeps at rest until its first resume.
 
+use serde_json::{Map, Value};
 use sidekicks_provider::driver::session_control::{ForkSessionParams, ProviderSessionHandle};
 use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
+use std::path::Path;
 use tokio::time::Instant;
 
 use super::CodexSessionEstablishment;
@@ -11,12 +13,17 @@ use crate::app_server_protocol::{
     AskForApproval, SandboxMode, THREAD_FORK_METHOD, THREAD_NAME_SET_METHOD, ThreadForkParams,
     ThreadSetNameParams,
 };
-use crate::lifecycle::naming::compose_quiet_thread_config;
+use crate::config_read::{read_codex_config, read_codex_requirements, unreadable_config_reply};
+use crate::lifecycle::naming::quiet_thread_config_from_read;
 use crate::service::home::CodexConversationHome;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
+use crate::session::memory::{
+    CodexMemorySwitchConfig, MemoryPolicy, MemoryRequirements, other_home_restriction,
+};
 use crate::session::slots::{CODEX_LET_GO_TIMEOUT, request_unsubscribe};
 use crate::thread::settings::apply_thread_effort;
+use crate::thread::settings::memories::CODEX_GENERATE_MEMORIES_KEY;
 use crate::thread::view::read_thread;
 
 impl CodexSessionEstablishment {
@@ -27,13 +34,15 @@ impl CodexSessionEstablishment {
         params: ForkSessionParams,
     ) -> Result<ProviderSessionHandle, CodexError> {
         let source = params.source;
+        let guest = self
+            .resolve_spawn_context(source.session_id, &source.provider_account_id)
+            .await?
+            .guest;
         let service = self
             .start_service(
                 &source.provider_account_id,
                 CodexConversationHome::read(&source.runtime_metadata),
-                self.resolve_spawn_context(source.session_id, &source.provider_account_id)
-                    .await?
-                    .guest,
+                guest.clone(),
             )
             .await?;
         let connection = service.connection()?;
@@ -62,7 +71,38 @@ impl CodexSessionEstablishment {
             };
             turn_id
         };
-        let mut config = compose_quiet_thread_config(&connection, &params.working_folder).await?;
+        let cwd = sidekicks_platforms::wsl::process_path(&params.working_folder);
+        let folder = Path::new(&cwd);
+        let read =
+            read_codex_config::<Map<String, Value>>(&connection, Some(folder), false).await?;
+        let mut config = quiet_thread_config_from_read(&read);
+        // Codex persists the generation key on creation. Resume cannot undo a forced
+        // disabled mode. Keep startup processing, memory use, tools and hooks quiet.
+        if params.auto_memory != Some(false) {
+            let memory: CodexMemorySwitchConfig =
+                serde_json::from_value(Value::Object(read.config))
+                    .map_err(|_| unreadable_config_reply())?;
+            let requirements = read_codex_requirements::<MemoryRequirements>(&connection)
+                .await?
+                .unwrap_or_default();
+            if !MemoryPolicy::read(&memory, &read.origins, &requirements).blocked()
+                && other_home_restriction(
+                    &self.dependencies.services,
+                    &service,
+                    &source.provider_account_id,
+                    guest.as_ref(),
+                    folder,
+                )
+                .await?
+                .is_none()
+            {
+                if params.auto_memory == Some(true) {
+                    config.insert(CODEX_GENERATE_MEMORIES_KEY.to_owned(), Value::Bool(true));
+                } else {
+                    config.remove(CODEX_GENERATE_MEMORIES_KEY);
+                }
+            }
+        }
         apply_thread_effort(&mut config, source.effort.as_ref());
         let claim = service.begin_thread_claim();
         call.check()?;
@@ -72,7 +112,7 @@ impl CodexSessionEstablishment {
                 &ThreadForkParams {
                     thread_id: source.resume_handle.clone(),
                     last_turn_id: Some(turn_id),
-                    cwd: Some(params.working_folder.to_string_lossy().into_owned()),
+                    cwd: Some(cwd),
                     model: Some(source.model.as_str().to_owned()),
                     config: Some(config),
                     approval_policy: Some(AskForApproval::Never),

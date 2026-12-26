@@ -830,7 +830,7 @@ pub(crate) async fn register_method_inputs(
                 sessions: Arc::clone(&session.provider_sessions),
                 accounts: Arc::clone(&providers.ports.provider_accounts),
                 folders: Arc::clone(&providers.ports.spawn_contexts),
-                writer: Arc::clone(&database.writer),
+                settings: settings_reader,
             }),
             session_max_steps: Arc::clone(&database.writer),
             git_hosts: crate::ipc::handlers::repo::hosting::GitHosts {

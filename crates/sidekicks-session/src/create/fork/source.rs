@@ -35,6 +35,7 @@ use crate::checkpoints::store::kept::{
     lead_message_checkpoint_before, list_checkpoints, read_provider_message_id,
     read_provider_turn_id, turn_start_checkpoint,
 };
+use crate::console_state::read_session_auto_memory;
 use crate::run::agent::{SessionLead, read_session_lead};
 use crate::run::ids::read_agent_run_ids;
 use crate::service::{SessionReadRecord, read_session_record_and_permission};
@@ -51,6 +52,7 @@ pub(super) struct ProjectSource {
 pub(super) struct Source {
     pub(super) session: SessionReadRecord,
     pub(super) requested_level: PermissionLevel,
+    pub(super) auto_memory: Option<bool>,
     pub(super) title: String,
     pub(super) lead: SessionLead,
     pub(super) binding: RuntimeBinding,
@@ -214,6 +216,7 @@ fn read_source(
         .query_row([id.text().as_str()], |row| row.get(0))?;
     Ok(Source {
         requested_level: permission.requested,
+        auto_memory: read_session_auto_memory(reader, &id)?,
         title,
         turn_id: read_provider_turn_id(reader, damaged, id, &last)?,
         turn_count: SafeInt::from_usize(turns.len()),

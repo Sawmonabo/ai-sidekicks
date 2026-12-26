@@ -41,6 +41,7 @@ use crate::session::detached_conversation::{
 };
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
+use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
 use crate::thread::view::assert_active_permission_profile;
 use crate::transport::connection::CodexAppServerConnection;
@@ -107,6 +108,15 @@ impl CopyPayment {
             admission,
             key,
         })
+    }
+
+    /// Use the payment's original primary connection to prepare either kind of copy.
+    pub(super) fn call<'a>(
+        &'a self,
+        service: &'a CodexService,
+    ) -> Result<CodexCall<'a>, CodexError> {
+        self.check(service)?;
+        CodexCall::new(service, &self.account, &self.primary)
     }
 
     /// A queued fork or turn needs the original registration and key. Withdrawing
@@ -309,7 +319,10 @@ pub(crate) async fn fork_resting_copy(
     let primary = service.connection()?;
     let account = service.provider_account_id().ok_or_else(changed_payer)?;
     let payment = CopyPayment::capture(&service, &account, &primary)?;
-    settings.skill_pack = service.load_skill_pack(resume.session_id).await?;
+    let call = payment.call(&service)?;
+    establishment
+        .prepare_copy_launch(&mut settings, resume, call)
+        .await?;
     let (events, frames) = CodexDetachedFrames::new();
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();

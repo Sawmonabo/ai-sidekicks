@@ -5,7 +5,7 @@ import { Switch } from "#renderer/components/Switch/Switch.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { readLeadProviderId } from "#renderer/services/daemon/session/event/agents.js";
-import { toggleAutoMemory } from "#renderer/services/daemon/session/inspector.js";
+import { autoMemoryChoice, toggleAutoMemory } from "#renderer/services/daemon/session/inspector.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
@@ -14,7 +14,7 @@ import { selectStandingEvents } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { SourcePath, type SourceFiles } from "./SourcePath.js";
 
-/** Show the provider's own switch and paths. A pending change applies on the next turn. */
+/** Show the saved switch alongside the provider's current answer and paths. */
 export function MemorySection({
   session,
   memory,
@@ -22,7 +22,7 @@ export function MemorySection({
   isWorking,
 }: {
   readonly session: SessionStore;
-  readonly memory: SessionMemoryReadResponse;
+  readonly memory: SessionMemoryReadResponse | undefined;
   readonly fileRefs: SourceFiles;
   readonly isWorking: boolean;
 }): React.JSX.Element {
@@ -32,52 +32,80 @@ export function MemorySection({
   const lead = useMemo(() => readLeadProviderId(standing), [standing]);
   const name = lead === undefined ? undefined : providerNameOf(providers, lead);
   const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState<string>();
+  const [failure, setFailure] = useState<{
+    readonly words: string;
+    readonly at: SessionMemoryReadResponse | undefined;
+    readonly waiting: boolean;
+  }>();
   const [changed, setChanged] = useState<SessionMemoryReadResponse["autoMemory"]>();
-  const { reading } = memory.autoMemory;
-  const pending = reading.canChange ? memory.autoMemory.enabledAtNextTurn : undefined;
+  // Allow the press its own reread. Keep the explanation beside an unread result
+  // until a successful refresh, including one from a new payer or a slash command.
+  if (failure !== undefined && failure.at !== memory) {
+    setFailure(
+      memory === undefined || (failure.waiting && failure.at?.home === memory.home)
+        ? { words: failure.words, at: memory, waiting: false }
+        : undefined,
+    );
+  }
 
-  async function toggle(): Promise<void> {
+  async function toggle(prior: SessionMemoryReadResponse): Promise<void> {
     setFailure(undefined);
     setSaving(true);
-    const result = await toggleAutoMemory(bridge, memory.sessionId, memory.autoMemory, session);
+    const result = await toggleAutoMemory(bridge, prior.sessionId, prior.autoMemory, session);
     setSaving(false);
+    // Let the provider's next reading settle the switch before accepting a second press.
+    setChanged(prior.autoMemory);
     if (result.status === "refused") {
-      setFailure(refusedActWords("change auto memory", result.refusal));
-    } else {
-      // Let the provider's next reading settle the switch before accepting a second press.
-      setChanged(memory.autoMemory);
+      setFailure({
+        words: refusedActWords("change auto memory", result.refusal),
+        at: prior,
+        waiting: true,
+      });
     }
   }
-  if (reading.state === "listedAtNextStart") {
-    return <span className="meridian-inspection__note">Listed from the next message</span>;
+  const explanation =
+    failure === undefined ? null : (
+      <AnnouncedLine
+        element="div"
+        politeness="assertive"
+        className="meridian-inspection__note"
+        words={failure.words}
+      />
+    );
+  if (memory === undefined) {
+    return (
+      <>
+        <UnreadAutoMemory />
+        {explanation}
+      </>
+    );
+  }
+  const { reading, enabledAtNextTurn } = memory.autoMemory;
+  const choice = autoMemoryChoice(memory.autoMemory);
+  if (reading.state === "listedAtNextStart" && choice === undefined) {
+    return (
+      <>
+        <span className="meridian-inspection__note">Listed from the next message</span>
+        {explanation}
+      </>
+    );
   }
   return (
     <>
-      {reading.state === "unread" ? (
+      {choice === undefined ? (
         <UnreadAutoMemory />
       ) : (
         <div className="meridian-inspection__switch">
           <Switch
             label="Auto memory"
-            checked={pending ?? reading.enabled}
-            disabled={saving || changed === memory.autoMemory || !reading.canChange}
-            onCheckedChange={() => void toggle()}
+            checked={choice}
+            disabled={saving || changed === memory.autoMemory}
+            onCheckedChange={() => void toggle(memory)}
           />
-          <span>{memorySetting(reading.enabled, pending, isWorking)}</span>
+          <span>{memorySetting(reading.enabled, choice, enabledAtNextTurn, isWorking)}</span>
         </div>
       )}
-      {reading.state === "read" && !reading.canChange && reading.status !== undefined ? (
-        <span className="meridian-inspection__note">{reading.status}</span>
-      ) : null}
-      {failure === undefined ? null : (
-        <AnnouncedLine
-          element="div"
-          politeness="assertive"
-          className="meridian-inspection__note"
-          words={failure}
-        />
-      )}
+      {explanation}
       {memory.entries.map(({ path }) => (
         <SourcePath key={path} path={path} fileRefs={fileRefs} />
       ))}
@@ -98,7 +126,7 @@ export function MemorySection({
 }
 
 /** The row stays in place until the next opening can ask the provider again. */
-export function UnreadAutoMemory(): React.JSX.Element {
+function UnreadAutoMemory(): React.JSX.Element {
   return (
     <div className="meridian-inspection__switch">
       <span>Auto memory</span>
@@ -107,8 +135,16 @@ export function UnreadAutoMemory(): React.JSX.Element {
   );
 }
 
-function memorySetting(enabled: boolean, pending: boolean | undefined, isWorking: boolean): string {
-  if (pending === undefined) return enabled ? "On" : "Off";
+function memorySetting(
+  enabled: boolean | undefined,
+  choice: boolean,
+  pending: boolean | undefined,
+  isWorking: boolean,
+): string {
+  if (pending === undefined) {
+    const current = enabled === undefined ? "State unavailable" : enabled ? "On" : "Off";
+    return choice === enabled ? current : current + (choice ? " · On saved" : " · Off saved");
+  }
   if (isWorking) return pending ? "on when this run ends" : "off when this run ends";
   return pending ? "On from the next turn" : "Off from the next turn";
 }

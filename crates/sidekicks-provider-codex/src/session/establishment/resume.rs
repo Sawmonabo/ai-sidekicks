@@ -71,7 +71,7 @@ impl CodexSessionEstablishment {
             let call = CodexCall::new(&service, &task.record.provider_account_id, &connection)?;
             let mut settings = task
                 .record
-                .fresh_thread_settings(&self.dependencies.services, None)
+                .fresh_thread_settings(&self.dependencies.services, call, None)
                 .await?;
             settings.skill_pack = service.load_skill_pack(task.record.session_id).await?;
             // Thread registrations survive a crash. Only a thread still loaded

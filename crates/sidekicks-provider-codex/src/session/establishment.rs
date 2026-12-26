@@ -9,15 +9,13 @@ use std::sync::Arc;
 use serde_json::Map;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, PermissionCheck, ProviderSessionHandle,
-    ResumeSessionParams,
+    CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
 };
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::tool_server_route::{ToolServerOpening, ToolServerRoute};
@@ -34,7 +32,7 @@ use crate::agent_list::CodexCallbackTools;
 use crate::app_server_protocol::THREAD_START_METHOD;
 use crate::auth_status::classify_codex_resume_recovery_condition;
 use crate::commands::CodexProviderCommandCache;
-use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
+use crate::compaction::bound::CodexCompactionRequest;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::exec_relay::session_environments::{SessionEnvironment, hold_codex_session_environment};
 use crate::hooks::tools::CodexHookTools;
@@ -55,8 +53,8 @@ use crate::session::establishment::mcp_read::{
     CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
 };
 use crate::session::establishment::settings::{
-    CodexSettingsRequest, compose_resume_settings_request, read_codex_personal_permissions,
-    require_execution_posture,
+    CodexProfileRefresh, CodexSettingsRequest, compose_resume_settings_request,
+    read_codex_personal_permissions, require_execution_posture,
 };
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::history::CodexListedTurn;
@@ -248,6 +246,7 @@ impl CodexSessionRecord {
             .expect("only a conversation with browser tools can owe a reopen");
         let connection = self.service.connection()?;
         let call = CodexCall::new(&self.service, &self.provider_account_id, &connection)?;
+        let settings = self.fresh_thread_settings(services, call, None).await?;
         let started = tokio::time::Instant::now();
         let _claim = self.service.begin_thread_claim();
         switch.begin_reopen();
@@ -263,7 +262,7 @@ impl CodexSessionRecord {
         let resumed = CodexSessionEstablishment::request_resume_with_settings(
             services,
             self,
-            &self.thread_settings,
+            &settings,
             &self.service,
             &connection,
             self.daemon_tool_servers.as_ref(),
@@ -277,6 +276,7 @@ impl CodexSessionRecord {
             return Ok(false);
         }
         let resumed = resumed?;
+        self.thread_settings = settings;
         self.thread_settings.applied_effort = self
             .settle_opening_settings(call, &resumed.reply, None)
             .await?;
@@ -300,47 +300,6 @@ impl CodexSessionRecord {
             self.is_fallback_level_owed = false;
         }
     }
-
-    /// Stages settings for a resume or fork. A failed permission read leaves the live record alone.
-    pub(crate) async fn fresh_thread_settings(
-        &self,
-        services: &CodexServiceRegistry,
-        destination: Option<&PermissionCheck>,
-    ) -> Result<CodexThreadSettings, CodexError> {
-        let mut settings = self.thread_settings.clone();
-        if let Some(selected) = destination.and_then(PermissionCheck::selected_settings) {
-            settings.select_model(selected);
-        }
-        (settings.compaction, settings.personal_effort) = settings
-            .profile_folders
-            .refresh_permissions(
-                services,
-                &self.provider_account_id,
-                self.service.dependencies().guest.as_ref(),
-                Some(CodexCompactionRequest {
-                    model: &settings.model,
-                    larger_window: settings.model_context_window,
-                    reported_window: settings.compaction.reported_window,
-                    percent: settings.compaction.percent,
-                    fixed_start_tokens: settings.compaction.fixed_start_tokens,
-                }),
-            )
-            .await?;
-        let roles = self
-            .service
-            .dependencies()
-            .data_folder
-            .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
-        let service = self.service.dependencies();
-        let guest = service
-            .guest
-            .as_deref()
-            .map(|home| (home, service.data_folder.as_path()));
-        settings
-            .apply_agent_memory(self.session_id, &roles, guest, false)
-            .await?;
-        Ok(settings)
-    }
 }
 
 impl CodexProfileFolders {
@@ -352,7 +311,7 @@ impl CodexProfileFolders {
         account: &ProviderAccountId,
         guest: Option<&Arc<sidekicks_provider::wsl::GuestHome>>,
         compaction: Option<CodexCompactionRequest<'_>>,
-    ) -> Result<(CodexCompactionSettings, Option<ProviderToken>), CodexError> {
+    ) -> Result<CodexProfileRefresh, CodexError> {
         let profile_id = CodexProfileId::new()?;
         let permissions = read_codex_personal_permissions(
             services,
@@ -371,7 +330,7 @@ impl CodexProfileFolders {
         self.personal_denies = permissions.denies;
         self.additional_writable_folders = permissions.writable_roots;
         self.profile_id = profile_id;
-        Ok((permissions.compaction, permissions.personal_effort))
+        Ok(permissions.refreshed)
     }
 }
 
@@ -437,7 +396,8 @@ impl CodexSessionEstablishment {
         service.check_takes_new_work(THREAD_START_METHOD)?;
         let connection = service.connection()?;
         let call = CodexCall::new(&service, &params.provider_account_id, &connection)?;
-        settings.skill_pack = service.load_skill_pack(params.session_id).await?;
+        self.prepare_launch(&mut settings, params.session_id, call)
+            .await?;
         // Held until the conversation is established, so a start that fails retires it.
         let environment = hold_codex_session_environment(
             &service,
@@ -642,8 +602,8 @@ impl CodexSessionEstablishment {
     }
 
     /// The service of the home holding a resting session's stored conversation, started, and the
-    /// settings it runs under, composed from its resume material as a resume composes them. Fails
-    /// as the composition or the service's start fails.
+    /// settings composed from its resume material, awaiting the copy's payer before reading
+    /// agent notes. Fails as the composition or the service's start fails.
     pub(crate) async fn compose_resting_conversation(
         &self,
         params: &ResumeSessionParams,

@@ -17,7 +17,7 @@ use crate::app_server_protocol::{
 };
 use crate::attachments::compose_codex_text_input;
 use crate::capabilities::read_codex_service_model_catalog;
-use crate::config_read::read_codex_config;
+use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::service::command::CommandHome;
 use crate::service::command_line::compose_own_thread_unload;
 use crate::service::home::CodexHomeKind;
@@ -26,6 +26,9 @@ use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexTurnStartParams;
+use crate::thread::settings::memories::{
+    CODEX_LEGACY_MEMORIES_FEATURE_KEY, is_codex_legacy_memories_key_set,
+};
 use crate::thread::view::{read_thread, read_thread_sandbox_type};
 use crate::transport::connection::{CodexAppServerConnection, CodexRequests};
 
@@ -181,10 +184,23 @@ pub(crate) async fn compose_quiet_thread_config<'a>(
     folder: &Path,
 ) -> Result<Map<String, Value>, CodexError> {
     let config = read_codex_config::<Map<String, Value>>(connection, Some(folder), false).await?;
+    Ok(quiet_thread_config_from_read(&config))
+}
+
+/// Apply the same lockdown when a durable copy needs this read for its generation policy.
+pub(crate) fn quiet_thread_config_from_read(
+    config: &CodexConfigRead<Map<String, Value>>,
+) -> Map<String, Value> {
     let server_names = lockdown::read_config_server_names(&config.config);
     let mut overrides = lockdown::compose_lockdown_overrides(&server_names);
+    if is_codex_legacy_memories_key_set(config) {
+        overrides.push((
+            CODEX_LEGACY_MEMORIES_FEATURE_KEY.to_owned(),
+            Value::Bool(false),
+        ));
+    }
     overrides.push(compose_own_thread_unload());
-    Ok(overrides.into_iter().collect())
+    overrides.into_iter().collect()
 }
 
 /// Read the tool configuration before choosing a model. The same payer must still

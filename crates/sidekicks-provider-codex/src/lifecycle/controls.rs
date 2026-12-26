@@ -35,7 +35,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, ListModelsParams,
     ListModesParams, ListProviderCommandsParams,
 };
-use sidekicks_provider::driver::contract::settings::ProviderSettings;
+use sidekicks_provider::driver::contract::settings::{ProviderSettings, auto_memory_row};
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
@@ -590,7 +590,7 @@ impl CodexDriver {
 impl ProviderSettings for CodexDriver {
     fn read_rows<'a>(
         &'a self,
-        _app_values: ProviderRowValues,
+        app_values: ProviderRowValues,
         places: &'a [ProviderPlaceReading],
     ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>> {
         async move {
@@ -607,15 +607,18 @@ impl ProviderSettings for CodexDriver {
                     }
                 })
                 .collect();
-            Ok(vec![ProviderRow::Setting {
-                id: terminal_reach_row_id(),
-                label: written_text(TERMINAL_REACH_ROW_LABEL),
-                line: Some(written_text(TERMINAL_REACH_ROW_LINE)),
-                control: ProviderSettingControl::Switch {
-                    places: ProviderPlaceSwitches::new(switches)
-                        .expect("the command readings name at least one distinct place"),
+            Ok(vec![
+                auto_memory_row(&app_values),
+                ProviderRow::Setting {
+                    id: terminal_reach_row_id(),
+                    label: written_text(TERMINAL_REACH_ROW_LABEL),
+                    line: Some(written_text(TERMINAL_REACH_ROW_LINE)),
+                    control: ProviderSettingControl::Switch {
+                        places: ProviderPlaceSwitches::new(switches)
+                            .expect("the command readings name at least one distinct place"),
+                    },
                 },
-            }])
+            ])
         }
         .boxed()
     }

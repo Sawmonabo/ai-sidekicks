@@ -37,11 +37,11 @@ export function ProviderInspection({
           session={session}
           load={(signal) => callDaemon(bridge, "session.memory.read", id, { signal })}
         >
-          {({ value, fileRefs }) => (
+          {(reply) => (
             <MemorySection
               session={session}
-              memory={value}
-              fileRefs={fileRefs}
+              memory={reply?.value}
+              fileRefs={reply?.fileRefs}
               isWorking={isWorking}
             />
           )}

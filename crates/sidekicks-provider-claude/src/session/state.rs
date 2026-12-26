@@ -45,6 +45,7 @@ use crate::inbox::distribution::ProcessSocket;
 use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, ClaudeCommandChoices};
 use crate::session::controls::claude_full_model_id;
+use crate::session::inspector_reads::ClaudeInspectorReads;
 use crate::session::mcp_server_readings::ClaudeMcpServerReadings;
 use crate::session::naming::ClaudeSessionTitles;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
@@ -327,6 +328,8 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) callback_tool_binding: Arc<CallbackToolSpawnBinding>,
     /// Where each reading of the folders the person's own settings add is written on the record.
     pub(crate) added_folder_reports: Arc<ClaudeAddedFolderReports>,
+    /// The same process and payer's memory answer for the inspector and file permissions.
+    pub(crate) inspector_reads: Arc<ClaudeInspectorReads>,
     /// The daemon's in-process tool servers the spawn opened, admitted while the process lives;
     /// `None` before the tool-server front registered them.
     pub(crate) tool_servers: Option<Arc<dyn SpawnInProcessToolServers>>,

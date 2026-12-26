@@ -27,7 +27,6 @@ use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::side_question_refusal;
 use sidekicks_provider::driver::session_control::SideQuestionPurpose;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
@@ -54,13 +53,11 @@ use crate::session::answered_commands::{
     answer_claude_output_style, read_claude_answered_command, read_claude_attached_advisor,
 };
 use crate::session::arrivals::deliver_in_session_order;
-use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::errors::ClaudeSessionError;
 use crate::session::establishment::context::ClaudeSpawnContextError;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
-use crate::session::permissions::{
-    hold_claude_permission_sends, read_claude_session_rules, resend_claude_permissions,
-};
+use crate::session::permissions::read_claude_session_rules;
 use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
@@ -76,7 +73,6 @@ use crate::spawn::launch::installed_build::ClaudeProcessStarts;
 use crate::spawn::launch::one_turn::{
     ClaudeOneTurnOutcome, ClaudeOneTurnReply, ClaudeOneTurnRequest,
 };
-use crate::spawn::settings::launch_held::ClaudeRulesChange;
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
 mod command_list;
@@ -259,35 +255,6 @@ impl ClaudeSessionControls {
                 },
             )
             .await;
-        }
-    }
-
-    /// Resends the live session's permissions with its rules in force once a settings file
-    /// changed, so the folders the person's own settings add, and the allows they get, follow the
-    /// file; a failure is recorded, since nothing waits on it.
-    pub(crate) async fn follow_settings_change(&self, live: &LiveClaudeSession) {
-        let resent = async {
-            let turn = hold_claude_permission_sends(live.session_id).await;
-            let in_force = read_claude_session_rules(&self.session_rules, live.session_id)
-                .await
-                .map_err(DriverError::Internal)?;
-            resend_claude_permissions(
-                &turn,
-                live,
-                &in_force,
-                &ClaudeRulesChange::SettingsChanged,
-                PathRules::NATIVE,
-            )
-            .await
-            .map_err(DriverError::from)
-        };
-        if let Err(error) = resent.await {
-            record_unheard_claude_failure(
-                DriverDiagnosticKind::ProcessReportFailed,
-                live.session_id,
-                "a permissions send after a settings file changed",
-                &error,
-            );
         }
     }
 
@@ -724,7 +691,7 @@ pub(crate) fn one_turn_legs(
 ) -> ClaudeSpawnBoundLegs {
     let settings = lock(&live.settings).clone();
     let legs = &live.spawn_bound_legs;
-    ClaudeSpawnBoundLegs {
+    let mut copy = ClaudeSpawnBoundLegs {
         command_channel,
         model: claude_full_model_id(&live.initialize, &settings.running_model),
         effort: settings.effort,
@@ -734,7 +701,10 @@ pub(crate) fn one_turn_legs(
         working_directory: working_directory.unwrap_or_else(|| legs.working_directory.clone()),
         ..legs.clone()
     }
-    .at_auto_memory(auto_memory, PathRules::NATIVE)
+    .at_auto_memory(auto_memory, legs.path_rules());
+    // A copy can use a different model or folder. Leave its parent's prepared notes behind.
+    copy.disable_agent_memory();
+    copy
 }
 
 /// `legs` for a process that may ask no one for a credential, a side question's copy: no command

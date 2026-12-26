@@ -17,14 +17,9 @@ use sidekicks_provider::wsl::GuestHome;
 use tokio::runtime::Handle;
 
 use crate::account::CodexAccountLegs;
-use crate::app_server_protocol::{EXPERIMENTAL_FEATURE_LIST_METHOD, ExperimentalFeatureListParams};
-use crate::config_read::read_codex_config;
+use crate::config_read::{read_codex_config, read_feature_switch};
 use crate::service::registry::CodexServiceRegistry;
-use crate::session::errors::CodexError;
 use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE;
-use crate::transport::connection::{
-    CodexAppServerConnection, CodexPageCursors, read_codex_object, unreadable_reply,
-};
 
 /// One of a Codex home's two memory stores: the first, `memories/`, which
 /// `memories.version = "v1"` names, or the second, `memories_v2/`, which `"v2"` names.
@@ -50,21 +45,6 @@ struct CodexMemoryConfig {
 struct CodexMemoryTable {
     version: Option<CodexMemoryStore>,
     dual_write: Option<bool>,
-}
-
-// One page of `experimentalFeature/list`, as far as each feature's name and whether it is on.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CodexFeaturePage {
-    data: Vec<CodexFeatureRow>,
-    next_cursor: Option<String>,
-}
-
-// One feature as Codex lists it: its name and whether Codex has it on.
-#[derive(Deserialize)]
-struct CodexFeatureRow {
-    name: String,
-    enabled: bool,
 }
 
 /// The three settings Codex picks a home's memory store by: the two its config sets and the
@@ -183,52 +163,12 @@ async fn read_personal_memory_settings(
     let config = read_codex_config::<Value>(&connection, None, false)
         .await
         .map_err(io::Error::other)?;
-    let enabled = read_memory_feature_switch(&connection, None)
+    let enabled = read_feature_switch(&connection, None, CODEX_MEMORIES_FEATURE)
         .await
-        .map_err(io::Error::other)?;
+        .map_err(io::Error::other)?
+        .unwrap_or(false);
     let settings = CodexMemorySettings::read(config.config, enabled)?;
     Ok(Some((profile, identity, settings)))
-}
-
-/// Whether Codex has the memory feature on, as the `memories` row of the feature list it gives for
-/// the loaded conversation `thread_id` reports it, that conversation's config deciding, or for no
-/// conversation, the config it loads for no project folder deciding; off where the
-/// list ends with no such row, since Codex lists every feature it has. Fails as a request fails,
-/// and with `CodexError::Transport` for a page it cannot read or a page naming the cursor it was
-/// sent.
-pub(crate) async fn read_memory_feature_switch(
-    connection: &CodexAppServerConnection,
-    thread_id: Option<String>,
-) -> Result<bool, CodexError> {
-    let mut cursor = None;
-    let mut cursors = CodexPageCursors::default();
-    loop {
-        let reply = connection
-            .request(
-                EXPERIMENTAL_FEATURE_LIST_METHOD,
-                &ExperimentalFeatureListParams {
-                    compact: None,
-                    cursor: cursor.clone(),
-                    limit: None,
-                    names: None,
-                    thread_id: thread_id.clone(),
-                },
-            )
-            .await?;
-        let page = read_codex_object::<CodexFeaturePage>(reply.get())
-            .ok_or_else(|| unreadable_reply(EXPERIMENTAL_FEATURE_LIST_METHOD))?;
-        if let Some(row) = page
-            .data
-            .iter()
-            .find(|row| row.name == CODEX_MEMORIES_FEATURE)
-        {
-            return Ok(row.enabled);
-        }
-        cursor = cursors.next(EXPERIMENTAL_FEATURE_LIST_METHOD, page.next_cursor)?;
-        if cursor.is_none() {
-            return Ok(false);
-        }
-    }
 }
 
 #[cfg(test)]

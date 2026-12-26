@@ -428,8 +428,8 @@ pub struct SessionSpawnContext {
     /// The session's own advisor: `None` where it has none of its own, `Some(None)` where it is
     /// off.
     pub advisor_model: Option<Option<String>>,
-    /// The session's own `Auto memory` switch: `None` where the person never set it, so the
-    /// provider's own settings decide.
+    /// The session's Auto memory choice or the app default for this provider. With neither
+    /// set, the provider's own settings decide.
     pub auto_memory: Option<bool>,
     /// The language selected for dictation and the provider's replies on this launch.
     pub dictation_language: Option<String>,

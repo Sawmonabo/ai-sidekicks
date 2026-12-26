@@ -44,6 +44,7 @@ use crate::mcp::sign_in::ClaudeMcpSignInStart;
 use crate::session::answered_commands::ClaudeAttachedAdvisor;
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::ignored_settings::ClaudeSettingsReport;
+use crate::session::inspector_reads::ClaudeMemoryAnswer;
 use crate::session::process::ClaudeProcessListener;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
@@ -332,6 +333,16 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 // A dropped sender releases the start too.
                 hold.await.unwrap_or(());
             }
+            crate::spawn::launch::bring_up::confirm_requested_model(
+                &*channel,
+                &initialize,
+                request
+                    .confirm_model_for
+                    .map(|agent| (agent, request.spawn.legs.model.as_str())),
+            )
+            .await?;
+            let memory =
+                ClaudeMemoryAnswer::ask(&*channel, request.spawn.legs.session_id, None).await;
             Ok(ClaudeStartedSession {
                 local_server_names: Vec::new(),
                 channel,
@@ -342,6 +353,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 },
                 initialize,
                 settings_readback: ClaudeSettingsReadback {
+                    memory,
                     mcp_restrictions: Default::default(),
                     settings_report: ClaudeSettingsReport::default(),
                     attached_advisor: ClaudeAttachedAdvisor::Unreported,
@@ -372,6 +384,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
     fn allows_agent_memory<'a>(
         &'a self,
         legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
+        _model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>> {
         async move {
             Ok(

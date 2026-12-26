@@ -193,6 +193,7 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
         &launcher,
         &executable,
         ClaudeBringUpRequest {
+            confirm_model_for: None,
             spawn: ClaudeSessionSpawn {
                 agent_pack: &[],
                 legs: &legs,
@@ -377,6 +378,7 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
         &launcher,
         &executable,
         ClaudeBringUpRequest {
+            confirm_model_for: None,
             spawn: ClaudeSessionSpawn {
                 agent_pack: &[],
                 legs: &legs,

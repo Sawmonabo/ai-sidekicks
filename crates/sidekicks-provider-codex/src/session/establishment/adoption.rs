@@ -145,7 +145,8 @@ impl CodexSessionEstablishment {
         // A dormant binding never changes the payer of a shared service.
         let connection = service.connection()?;
         let call = CodexCall::new(&service, &params.provider_account_id, &connection)?;
-        composed.thread_settings.skill_pack = service.load_skill_pack(session_id).await?;
+        self.prepare_launch(&mut composed.thread_settings, session_id, call)
+            .await?;
         let loaded = read_codex_loaded_threads(&connection).await?;
         let thread_id = params.resume_handle.clone();
         let is_loaded = loaded.contains(&thread_id);

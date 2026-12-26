@@ -265,6 +265,8 @@ impl ClaudeSessionEstablishment {
         let started = self
             .starts
             .start_session(ClaudeBringUpRequest {
+                confirm_model_for: matches!(model_check, super::ClaudeModelCheck::Requested(_))
+                    .then_some(agent_id),
                 spawn: ClaudeSessionSpawn {
                     agent_pack: if crate::agent_list::bridge_listing(&legs).offered.len()
                         == sidekicks_provider::driver::native_helpers::BRIDGE_TOOLS.len()
@@ -322,7 +324,6 @@ impl ClaudeSessionEstablishment {
                 &started,
                 &mut legs,
                 &permission_mode,
-                agent_id,
                 output_speed.as_deref(),
                 (model_check, ultracode),
             )
@@ -410,6 +411,7 @@ impl ClaudeSessionEstablishment {
             process_identity: started.identity,
             callback_tool_binding: callback_tools.into_shared(),
             added_folder_reports: Arc::clone(&self.task_services.added_folder_reports),
+            inspector_reads: Arc::clone(&self.inspector_reads),
             tool_servers,
             process_exit: OnceLock::new(),
             task_ended: SetOnce::new(),
@@ -468,7 +470,8 @@ impl ClaudeSessionEstablishment {
         self.task_services
             .idle_sleep
             .note_awake(session_id, &live.channel, began_at);
-        self.adopt(&live, stream, band, receiver, level_reports, &started);
+        self.inspector_reads
+            .keep_spawn(&live, &self.sources, started.settings_readback.memory);
         self.task_services.ignored_settings.follow(
             ClaudeSettingsWatch::new(
                 session_id,
@@ -476,10 +479,10 @@ impl ClaudeSessionEstablishment {
                 Arc::clone(&live.channel),
                 settings,
                 started.executable,
-                Arc::clone(&self.inspector_reads),
             ),
             started.settings_readback.settings_report,
         );
+        self.adopt(&live, stream, band, receiver, level_reports);
         (live.added_folder_reports)
             .report(session_id, &started.settings_readback.added_folders)
             .await;
@@ -500,7 +503,6 @@ impl ClaudeSessionEstablishment {
         band: Arc<Mutex<ClaudeSessionRoutingBand>>,
         receiver: ClaudeArrivalReceiver,
         level_reports: watch::Receiver<Option<ClaudePermissionMode>>,
-        started: &ClaudeStartedSession,
     ) {
         let session_id = live.session_id;
         // A native fork's bring-up left the channel on its predecessor's process until now.
@@ -509,7 +511,6 @@ impl ClaudeSessionEstablishment {
         {
             channel.follow(pinned);
         }
-        self.inspector_reads.keep_spawn(live, &self.sources);
         self.streams.insert(Arc::clone(&stream));
         // A resume reuses its predecessor's conversation id, which a held record would match.
         self.handshakes.forget_handshake(session_id);
@@ -519,7 +520,7 @@ impl ClaudeSessionEstablishment {
         self.handshakes.hold_fast_mode(
             session_id,
             &live.provider_session_id,
-            &started.initialize.fast_mode,
+            &live.initialize.fast_mode,
         );
         self.task_services.controls.send_live_list(session_id);
         let account = stream.account();

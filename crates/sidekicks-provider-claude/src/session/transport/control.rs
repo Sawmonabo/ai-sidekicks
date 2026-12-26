@@ -646,9 +646,6 @@ pub(crate) struct ClaudeFlagSettings {
     /// Replaces the session's native overrides, an empty map to restore the provider's defaults.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) skill_overrides: Option<BTreeMap<String, &'static str>>,
-    /// A press on the live process applies from its next turn.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) auto_memory_enabled: Option<bool>,
     /// Whether fast output is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) fast_mode: Option<bool>,

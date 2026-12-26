@@ -180,7 +180,9 @@ pub(crate) async fn place_codex_thread(
 
 /// An ancestry walk needs only ids from the index. Imports also need rollout metadata.
 #[derive(Clone, Copy)]
-pub(crate) enum ThreadListing {
+pub(crate) enum ThreadListing<'a> {
+    /// Check one conversation that no longer accepts metadata writes.
+    Archived(&'a str),
     /// All sub-agent kinds.
     Helpers,
     /// The person's own conversations in one of the two stores.
@@ -194,11 +196,12 @@ pub(crate) enum ThreadListing {
 pub(crate) async fn read_thread_list_page(
     connection: &CodexAppServerConnection,
     cursor: Option<String>,
-    listing: ThreadListing,
+    listing: ThreadListing<'_>,
 ) -> Result<ThreadListPage, CodexError> {
-    let (source_kinds, archived) = match listing {
-        ThreadListing::Helpers => (Some(SUB_AGENT_SOURCE_KINDS.to_vec()), None),
-        ThreadListing::Interactive { archived } => (None, Some(archived)),
+    let (source_kinds, archived, included_thread_ids) = match listing {
+        ThreadListing::Archived(id) => (None, Some(true), Some(vec![id.to_owned()])),
+        ThreadListing::Helpers => (Some(SUB_AGENT_SOURCE_KINDS.to_vec()), None, None),
+        ThreadListing::Interactive { archived } => (None, Some(archived), None),
     };
     let params = ThreadListParams {
         ancestor_thread_id: None,
@@ -209,9 +212,9 @@ pub(crate) async fn read_thread_list_page(
         cwd: None,
         excluded_thread_ids: None,
         include_attached_threads: None,
-        included_thread_ids: None,
+        included_thread_ids,
         limit: Some(THREAD_LIST_PAGE_LIMIT),
-        model_providers: None,
+        model_providers: matches!(listing, ThreadListing::Archived(_)).then(Vec::new),
         originators: None,
         parent_thread_id: None,
         project_id: None,

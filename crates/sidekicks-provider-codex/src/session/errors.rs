@@ -13,6 +13,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::SessionAutoMemoryFailure;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
@@ -338,10 +339,23 @@ impl CodexError {
         self.is_invalid_request_saying(CODEX_THREAD_NOT_FOUND_MESSAGE)
     }
 
-    /// An archived or deleted thread refuses a metadata update by naming that thread.
+    /// Codex could not find this thread. The refusal alone does not prove deletion.
     pub(crate) fn is_missing_thread(&self, thread_id: &str) -> bool {
         matches!(self, Self::ProviderRequest { code: CODEX_INVALID_REQUEST_CODE, message, .. }
             if message == &format!("{CODEX_THREAD_NOT_FOUND_MESSAGE}: {thread_id}"))
+    }
+
+    /// A metadata update can lose the active rollout before or after writing its index.
+    pub(crate) fn is_missing_metadata_target(&self, thread_id: &str) -> bool {
+        self.is_missing_thread(thread_id)
+            || matches!(self, Self::ProviderRequest { code: CODEX_INVALID_REQUEST_CODE, message, .. }
+            if message == &format!("no rollout found for thread id {thread_id}"))
+    }
+
+    /// The exact thread/read refusal after looking in both the active and archived stores.
+    pub(crate) fn is_absent_thread(&self, thread_id: &str) -> bool {
+        matches!(self, Self::ProviderRequest { code: CODEX_INVALID_REQUEST_CODE, message, .. }
+            if message == &format!("{CODEX_THREAD_NOT_LOADED_MESSAGE}: {thread_id}"))
     }
 
     /// Whether this history must be cut by forking before the turn.
@@ -357,12 +371,6 @@ impl CodexError {
                 if message.strip_prefix(CODEX_TURN_NOT_FOUND_MESSAGE) == Some(turn_id)
                     || message == &format!("beforeTurnId '{turn_id}' was not found in the source thread")
         )
-    }
-
-    /// Whether this is Codex's refusal to read a thread it holds neither loaded nor stored,
-    /// `thread not loaded: <id>`, which no listing or file will ever name.
-    pub(crate) fn is_thread_not_loaded(&self) -> bool {
-        self.is_invalid_request_saying(CODEX_THREAD_NOT_LOADED_MESSAGE)
     }
 
     // A `-32600` answer whose message holds `words`.
@@ -525,18 +533,26 @@ impl From<CodexError> for DriverError {
         match &error {
             CodexError::MemoryModeNotSet(_) | CodexError::MemoryModeNotMovedBack { .. } => {
                 let words = read_codex_failure_words(&error);
-                let message = if matches!(error, CodexError::MemoryModeNotMovedBack { .. }) {
+                let incomplete = matches!(error, CodexError::MemoryModeNotMovedBack { .. });
+                let message = if incomplete {
                     "Codex could not change memory or restore the previous setting."
                 } else {
                     "Codex could not change memory."
                 };
-                Self::from(provider_failure_refusal(
+                let mut refusal = provider_failure_refusal(
                     &DESCRIPTOR.provider_id(),
                     message,
                     RefusalCode::SessionChangeRefused,
                     words.as_ref().map(FreeFormText::as_str),
                     error,
-                ))
+                );
+                if incomplete {
+                    refusal.detail.get_or_insert_with(Default::default).insert(
+                        "reason".into(),
+                        json!(SessionAutoMemoryFailure::MemoryRestoreUnconfirmed),
+                    );
+                }
+                Self::from(refusal)
             }
             CodexError::Transport { .. } => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),

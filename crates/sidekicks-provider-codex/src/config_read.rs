@@ -17,10 +17,11 @@ use url::Url;
 
 use crate::app_server_protocol::{
     CONFIG_READ_METHOD, CONFIG_REQUIREMENTS_READ_METHOD, ConfigReadParams,
+    EXPERIMENTAL_FEATURE_LIST_METHOD, ExperimentalFeatureListParams,
 };
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
 use crate::transport::connection::{
-    CodexAppServerConnection, CodexRequests, read_codex_object, unreadable_reply,
+    CodexAppServerConnection, CodexPageCursors, CodexRequests, read_codex_object, unreadable_reply,
 };
 
 pub(crate) mod permission_profiles;
@@ -51,9 +52,6 @@ pub(crate) fn config_write_error_code(error: &CodexError) -> Option<&str> {
 
 /// Codex's code for a config write after which the config no longer validates.
 pub(crate) const CONFIG_VALIDATION_ERROR_CODE: &str = "configValidationError";
-
-/// Codex's code for a config write to a key a requirement holds read-only.
-pub(crate) const CONFIG_REQUIREMENT_READONLY_CODE: &str = "configRequirementReadonly";
 
 /// The API's own host, which processes requests with no regional processing.
 const OPENAI_API_HOST: &str = "api.openai.com";
@@ -207,6 +205,58 @@ pub(crate) async fn read_codex_config<'a, Config: DeserializeOwned>(
         )
         .await?;
     read_codex_object(reply.get()).ok_or_else(unreadable_config_reply)
+}
+
+// One page of `experimentalFeature/list`, as far as each feature's name and whether it is on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexFeaturePage {
+    data: Vec<CodexFeatureRow>,
+    next_cursor: Option<String>,
+}
+
+// One feature as Codex lists it: its name and whether Codex has it on.
+#[derive(Deserialize)]
+struct CodexFeatureRow {
+    name: String,
+    enabled: bool,
+}
+
+/// Whether Codex reports `name` enabled on the loaded conversation, or on the service's
+/// configuration without a project when no conversation is given. An absent row is
+/// distinct from a supported but disabled feature. Fails as a request fails,
+/// and with `CodexError::Transport` for a page it cannot read or a page naming the cursor it was
+/// sent.
+pub(crate) async fn read_feature_switch(
+    connection: &CodexAppServerConnection,
+    thread_id: Option<String>,
+    name: &str,
+) -> Result<Option<bool>, CodexError> {
+    let mut cursor = None;
+    let mut cursors = CodexPageCursors::default();
+    loop {
+        let reply = connection
+            .request(
+                EXPERIMENTAL_FEATURE_LIST_METHOD,
+                &ExperimentalFeatureListParams {
+                    compact: None,
+                    cursor: cursor.clone(),
+                    limit: None,
+                    names: None,
+                    thread_id: thread_id.clone(),
+                },
+            )
+            .await?;
+        let page = read_codex_object::<CodexFeaturePage>(reply.get())
+            .ok_or_else(|| unreadable_reply(EXPERIMENTAL_FEATURE_LIST_METHOD))?;
+        if let Some(row) = page.data.iter().find(|row| row.name == name) {
+            return Ok(Some(row.enabled));
+        }
+        cursor = cursors.next(EXPERIMENTAL_FEATURE_LIST_METHOD, page.next_cursor)?;
+        if cursor.is_none() {
+            return Ok(None);
+        }
+    }
 }
 
 /// The managed requirements Codex reports for this home, or `None` on an unrestricted home.

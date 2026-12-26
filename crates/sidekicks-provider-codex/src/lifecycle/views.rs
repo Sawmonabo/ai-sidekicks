@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::contract::params_and_results::{
     ObservedBinding, ProviderReportedLevel,
 };
@@ -42,6 +43,9 @@ struct CodexSessionView {
     working_directory: PathBuf,
     cwd: Option<String>,
     daybreak_enabled: bool,
+    memory_restriction: Option<ComposedText>,
+    loaded_memory: Option<bool>,
+    requested_memory: Option<bool>,
     model: String,
     run_id: Option<RunId>,
     reasoning_effort: Option<RequestedEffort>,
@@ -65,6 +69,12 @@ pub(crate) struct CodexConversationView {
     /// The folder the conversation's latest start, resume or fork reply named, `None` where it
     /// named none.
     pub(crate) cwd: Option<String>,
+    /// The managed setting that prevented this launch from enabling memory.
+    pub(crate) memory_restriction: Option<ComposedText>,
+    /// The effective switch the loaded conversation started with.
+    pub(crate) loaded_memory: Option<bool>,
+    /// The preference the session will carry through the next configuration fork.
+    pub(crate) requested_memory: Option<bool>,
     /// The session's model.
     pub(crate) model: String,
 }
@@ -90,6 +100,9 @@ impl CodexSessionView {
             working_directory: record.thread_settings.working_directory.clone(),
             cwd: record.thread_paths.cwd.clone(),
             daybreak_enabled: record.daybreak_enabled,
+            memory_restriction: record.thread_settings.memory_restriction.clone(),
+            loaded_memory: record.thread_settings.effective_auto_memory(),
+            requested_memory: record.thread_settings.auto_memory,
             model: record.thread_settings.model.clone(),
             run_id: record.sole_active_run(),
             reasoning_effort: record.thread_settings.applied_effort.clone(),
@@ -118,6 +131,10 @@ impl CodexSessionView {
             && self.cwd == record.thread_paths.cwd
             && self.model == record.thread_settings.model
             && self.daybreak_enabled == record.daybreak_enabled
+            && self.requested_memory == record.thread_settings.auto_memory
+            && (record.is_config_fork_owed
+                || (self.loaded_memory == record.thread_settings.effective_auto_memory()
+                    && self.memory_restriction == record.thread_settings.memory_restriction))
             && self.run_id == record.sole_active_run()
             && self.reasoning_effort == record.thread_settings.applied_effort
             && self.declared_output_speed == record.declared_output_speed
@@ -149,7 +166,16 @@ impl CodexSessionViews {
         {
             return;
         }
-        let previous = views.insert(record.session_id, CodexSessionView::of(record));
+        let mut next = CodexSessionView::of(record);
+        if record.is_config_fork_owed
+            && let Some(view) = views.get(&record.session_id)
+            && view.thread_id == record.thread_id
+            && Arc::ptr_eq(&view.service, &record.service)
+        {
+            next.loaded_memory = view.loaded_memory;
+            next.memory_restriction.clone_from(&view.memory_restriction);
+        }
+        let previous = views.insert(record.session_id, next);
         drop(views);
         if previous.is_none_or(|view| {
             view.model != record.thread_settings.model
@@ -242,6 +268,9 @@ impl CodexSessionViews {
                 provider_account_id: view.provider_account_id.clone(),
                 working_directory: view.working_directory.clone(),
                 cwd: view.cwd.clone(),
+                memory_restriction: view.memory_restriction.clone(),
+                loaded_memory: view.loaded_memory,
+                requested_memory: view.requested_memory,
                 model: view.model.clone(),
             })
     }

@@ -14,6 +14,7 @@ use sidekicks_provider::driver::skill::SkillLoadReport;
 use crate::app_server_protocol::THREAD_SETTINGS_UPDATE_METHOD;
 use crate::commands::request_skills;
 use crate::lifecycle::CodexDriver;
+use crate::service::registry::CodexServiceRegistry;
 use crate::session::calls::call_codex_session;
 use crate::session::errors::CodexError;
 use crate::session::fork::config_change::CodexConfigForks;
@@ -53,6 +54,7 @@ pub(crate) fn apply_skill_config(config: &mut Map<String, Value>, pack: &SkillPa
 pub(crate) async fn refresh_session(
     record: &mut CodexSessionRecord,
     forks: &Arc<CodexConfigForks>,
+    services: &CodexServiceRegistry,
     force_reload: bool,
 ) -> Result<bool, CodexError> {
     let pack = record.service.load_skill_pack(record.session_id).await?;
@@ -84,12 +86,15 @@ pub(crate) async fn refresh_session(
         .await?;
         record.thread_settings.skill_pack = pack;
     }
-    let agents = crate::agent_list::refresh_agents(record).await;
-    if needs_fork || matches!(agents, Ok(true)) {
+    let native = crate::agent_list::native_agents_changed(record, services).await;
+    let callbacks = crate::agent_list::refresh_callback_agents(record).await;
+    // A failed callback listing must not discard an owed change to memory access.
+    if needs_fork || matches!(native, Ok(true)) || matches!(callbacks, Ok(true)) {
         forks.owe(record);
     }
-    let agents_changed = agents?;
-    Ok(force_reload || changed || agents_changed)
+    let native = native?;
+    let callbacks = callbacks?;
+    Ok(force_reload || changed || native || callbacks)
 }
 
 impl CodexDriver {

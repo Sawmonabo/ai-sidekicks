@@ -115,6 +115,7 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     fn allows_agent_memory<'a>(
         &'a self,
         legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
+        model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>>;
 
     /// Reads Settings' local command replies without checking any model.
@@ -411,6 +412,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     fn allows_agent_memory<'a>(
         &'a self,
         legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
+        model: Option<&'a str>,
     ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>> {
         async move {
             let environment = crate::spawn::environment::without_interrupted_turn_resume(
@@ -425,13 +427,8 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     environment,
                 )
                 .await?;
-            super::control_only::read_agent_memory_switch(
-                &self.launcher,
-                &executable,
-                legs.working_directory.clone(),
-                legs.auto_memory,
-            )
-            .await
+            super::control_only::read_agent_memory_switch(&self.launcher, &executable, legs, model)
+                .await
         }
         .boxed()
     }

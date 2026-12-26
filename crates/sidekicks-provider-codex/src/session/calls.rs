@@ -212,6 +212,7 @@ pub(crate) async fn run_codex_session_call(
             let refreshed = crate::session_pack::refresh_session(
                 task.record,
                 &dependencies.runs.config_forks,
+                &dependencies.forks.services,
                 force_reload,
             )
             .await;

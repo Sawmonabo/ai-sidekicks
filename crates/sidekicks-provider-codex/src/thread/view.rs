@@ -310,7 +310,7 @@ pub(crate) async fn request_thread_file(
     };
     let reply = match connection.request(THREAD_READ_METHOD, &params).await {
         Ok(reply) => reply,
-        Err(error) if error.is_thread_not_loaded() => return Ok(CodexThreadFile::Never),
+        Err(error) if error.is_absent_thread(thread_id) => return Ok(CodexThreadFile::Never),
         Err(error) => return Err(error),
     };
     let path = read_codex_object::<ThreadReply>(reply.get())

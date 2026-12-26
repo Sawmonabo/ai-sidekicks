@@ -325,7 +325,7 @@ impl ClaudeSessionEstablishment {
         }
         legs.agent = sources.agent.clone();
         legs.agent_settings = request.agent_settings;
-        self.prepare_agent_memory(&mut legs).await?;
+        self.prepare_agent_memory(&mut legs, &conversation).await?;
         let (legs, binding) = bind_claude_callback_tools(
             legs,
             &ClaudeCallbackToolRegistry {
@@ -379,11 +379,13 @@ impl ClaudeSessionEstablishment {
     async fn prepare_agent_memory(
         &self,
         legs: &mut ClaudeSpawnBoundLegs,
+        conversation: &ClaudeConversationStart,
     ) -> Result<(), ClaudeEstablishmentError> {
         if !legs.uses_agent_memory() {
             return Ok(());
         }
-        if legs.auto_memory == Some(false) || !self.starts.allows_agent_memory(legs).await? {
+        let model = conversation.launch_model(&legs.model);
+        if legs.auto_memory == Some(false) || !self.starts.allows_agent_memory(legs, model).await? {
             legs.disable_agent_memory();
             return Ok(());
         }
@@ -399,7 +401,6 @@ impl ClaudeSessionEstablishment {
                 .await
                 .map_err(ClaudeEstablishmentError::AgentMemory)?;
         }
-        legs.set_agent_memory(&self.sources.data_folder);
         Ok(())
     }
 

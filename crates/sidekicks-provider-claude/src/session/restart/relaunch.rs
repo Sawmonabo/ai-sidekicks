@@ -5,13 +5,16 @@
 use std::error::Error;
 use std::sync::{Arc, Weak};
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::error_causes::{failed_resume, failed_resume_error};
+use sidekicks_provider::driver::error_causes::{
+    failed_resume, failed_resume_error, session_process_unavailable,
+};
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -27,7 +30,75 @@ use crate::session::slots::{ClaudeCloseStart, ClaudeSlotClose};
 use crate::session::state::LiveClaudeSession;
 use crate::session::ultracode::relaunch_claude_options;
 
+/// Which change needs a fresh process on the same conversation.
+pub(super) enum ClaudeRelaunch {
+    /// A build move opens a fresh binding.
+    Build,
+    /// Apply values held from the last start.
+    StartChange,
+    /// An unsent opening needs a different agent prompt on its selected model.
+    Model {
+        /// The selected model's full id.
+        model: ProviderToken,
+        /// The account admission that authorized the check.
+        admission: Weak<()>,
+        /// The session's turn before the check.
+        turn: u64,
+    },
+}
+
 impl ClaudeSessionRestarts {
+    /// Select the model at launch only when its memory decision changes the agent prompt.
+    /// No turn has been bound or message prepared. A live switch still reads its own dialog.
+    pub(crate) async fn select_opening_model(
+        &self,
+        live: Arc<LiveClaudeSession>,
+        model: String,
+    ) -> Result<Arc<LiveClaudeSession>, DriverError> {
+        let session_id = live.session_id;
+        let unavailable = || session_process_unavailable(session_id);
+        let legs = &live.spawn_bound_legs;
+        let (payer, admission) = live
+            .account
+            .admission()
+            .filter(|(id, _)| id == &legs.payer.id)
+            .ok_or_else(unavailable)?;
+        let turn = self.routes.turn_mark(session_id);
+        let allowed = self
+            .establishment
+            .upgrade()
+            .ok_or_else(unavailable)?
+            .starts
+            .allows_agent_memory(legs, Some(&model))
+            .await?;
+        if admission.strong_count() == 0 || self.routes.turn_mark(session_id) != turn {
+            return Err(unavailable().into());
+        }
+        if allowed == legs.has_active_agent_memory() {
+            return Ok(live);
+        }
+        let reason = ClaudeRelaunch::Model {
+            model: ProviderToken::new(model)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?,
+            admission,
+            turn,
+        };
+        let (_, answer) = self.relaunch(&live, reason).await.ok_or_else(unavailable)?;
+        let binding = self
+            .check_start_resume(session_id, answer.result)
+            .await?
+            .ok_or_else(unavailable)?;
+        self.slots
+            .live_session(session_id)
+            .filter(|current| {
+                current.resumed_binding_id.as_ref() == Some(&binding)
+                    && current.agent_id == live.agent_id
+                    && current.provider_session_id == live.provider_session_id
+                    && current.admitted_provider_account_id() == payer
+            })
+            .ok_or_else(|| unavailable().into())
+    }
+
     /// Applies launch-only changes before the next turn, keeping the conversation and binding.
     /// Skips a replaced process and reports any resume failure to the caller and the directory.
     pub(crate) async fn relaunch_for_start_change(
@@ -36,16 +107,29 @@ impl ClaudeSessionRestarts {
     ) -> Result<(), DriverError> {
         let session_id = live.session_id;
         // The runs keep their binding, so the session directory records no new one.
-        let Some((_, ClaudeResumeAnswer { result, .. })) = self.relaunch(live, false).await else {
+        let Some((_, answer)) = self.relaunch(live, ClaudeRelaunch::StartChange).await else {
             return Ok(());
         };
+        self.check_start_resume(session_id, answer.result)
+            .await
+            .map(drop)
+    }
+
+    async fn check_start_resume(
+        &self,
+        session_id: SessionId,
+        result: DriverResumeResult,
+    ) -> Result<Option<RuntimeBindingId>, DriverError> {
+        if let DriverResumeResult::Resumed { binding_id, .. } = result {
+            return Ok(Some(binding_id));
+        }
         let DriverResumeResult::Failed {
             failure,
             provider_failure_detail,
             ..
         } = &result
         else {
-            return Ok(());
+            return Ok(None);
         };
         self.report_gone(session_id);
         let failure = failed_resume_error(failure, provider_failure_detail.as_ref());
@@ -60,26 +144,43 @@ impl ClaudeSessionRestarts {
         Err(failure)
     }
 
-    /// Resumes the conversation after closing its process, opening a binding if `is_recorded`.
+    /// Resumes the conversation after closing its process, opening a binding for a build move.
     /// Keep the mark until the new binding is recorded. Returns `None` if the process was
     /// replaced or the daemon is stopping.
     pub(super) async fn relaunch(
         &self,
         live: &Arc<LiveClaudeSession>,
-        is_recorded: bool,
+        reason: ClaudeRelaunch,
     ) -> Option<(ClaudeRelaunchMark<'_>, ClaudeResumeAnswer)> {
+        let is_recorded = matches!(reason, ClaudeRelaunch::Build);
         // Installation can make the slot live before the stream and binding are registered.
         let (stream, relaunching, close) = self
             .after_settlement(live.session_id, |table, _| {
                 let stream = self.live_stream(live);
                 let draining = stream.as_ref().map(Arc::downgrade).unwrap_or_default();
-                let (mark, close) = self.reserve_relaunch_in(table, live, draining)?;
+                let reserve = || self.reserve_relaunch_in(table, live, draining);
+                let (mark, close) = if let ClaudeRelaunch::Model {
+                    admission, turn, ..
+                } = &reason
+                {
+                    if admission.strong_count() == 0
+                        || self.routes.turn_mark(live.session_id) != *turn
+                    {
+                        return None;
+                    }
+                    self.routes.with_idle_turn(live.session_id, reserve)??
+                } else {
+                    reserve()?
+                };
                 Some((stream, mark, close))
             })
             .await?;
         // Drain the original process first. Its last frames can settle the watch.
-        let relaunch = self.retire_for_relaunch(close, live).await;
-        if let Some(params) = &relaunch {
+        let mut relaunch = self.retire_for_relaunch(close, live).await;
+        if let Some(params) = &mut relaunch {
+            if let ClaudeRelaunch::Model { model, .. } = reason {
+                params.model = model;
+            }
             relaunching.carry_watch(|| {
                 let watch = stream.as_ref()?.take_first_request_watch()?;
                 Some(watch.on_relaunch(&params.binding_id, is_recorded))

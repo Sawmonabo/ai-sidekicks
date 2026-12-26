@@ -77,6 +77,10 @@ async fn a_reported_sandboxed_level_fails_closed_and_tells_only_where_the_sandbo
 ) {
     let fixture = ScriptedDriver::new();
     let channel = Arc::new(ScriptedChannel::default());
+    channel.answer(
+        "get_memory_dialog",
+        ScriptedAnswer::Reply(json!({"auto_memory": {"enabled": true, "toggleable": true}})),
+    );
     let session_id = fixture.create(&channel).await;
     let parts = fixture.driver.composed_parts().expect("composed");
     let live = parts

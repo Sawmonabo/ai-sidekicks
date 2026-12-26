@@ -18,9 +18,7 @@ use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::{
-    SessionAutoMemoryUpdateResponse, SessionHookListResponse, SessionMemoryReadResponse,
-};
+use sidekicks_contracts::session::inspector::{SessionHookListResponse, SessionMemoryReadResponse};
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::cloud::ProviderCloudTasks;
 use sidekicks_provider::command::channel::stop::StoppedCommandParties;
@@ -82,7 +80,9 @@ use sidekicks_provider::driver::session_control::{
     StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
     UpdateSessionModeParams,
 };
-use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
+use sidekicks_provider::driver::session_inspector::{
+    AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
+};
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
@@ -169,7 +169,7 @@ impl ProviderDriver for ClaudeDriver {
     fn update_auto_memory(
         &self,
         params: UpdateAutoMemoryParams,
-    ) -> BoxFuture<'_, Result<SessionAutoMemoryUpdateResponse, DriverError>> {
+    ) -> BoxFuture<'_, Result<AppliedAutoMemory<'_>, DriverError>> {
         async move { self.update_auto_memory(&params).await }.boxed()
     }
 

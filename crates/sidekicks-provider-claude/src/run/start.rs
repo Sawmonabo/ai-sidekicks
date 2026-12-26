@@ -274,8 +274,7 @@ impl ClaudeRunStart {
             )
         })?;
         assert_claude_session_realization(params, &live)?;
-        // Read before the turn is held, so a file that cannot be read holds nothing; a picture
-        // Claude Code refuses fails the run as that refusal.
+        // A file that cannot be read holds no turn. A refused picture fails the run.
         let attachment_blocks =
             compose_claude_attachment_blocks(&*self.attachments, &session_id, attachments)
                 .await
@@ -292,6 +291,7 @@ impl ClaudeRunStart {
             )
             .into());
         }
+        let live = self.prepare_opening_model(live, params).await?;
         let dispatch = self.prepare_message(session_id, opening.message_id).await?;
         self.open_turn(
             &live,
@@ -524,9 +524,10 @@ impl ClaudeRunStart {
         }
     }
 
-    /// A mode report or a failed correction can arrive while the writer is queued.
+    /// Recheck permission, memory and process changes while the frame was queued.
     pub(crate) fn accepts_frame(&self, live: &Arc<LiveClaudeSession>) -> bool {
         self.is_live(live)
+            && live.inspector_reads.accepts_turn(live)
             && !live.permission_mode.has_unapproved_auto()
             && !live.launch_held.requires_relaunch_before_next_turn()
     }

@@ -38,6 +38,12 @@ impl ClaudeSessionControls {
         let live = self.run_start.live_session(session_id)?;
         require_review_skill(&live)?;
         if target == SessionReviewTarget::Staged {
+            // Only staged review bypasses start_run. Its writer still checks the lead's prompt.
+            let original = live.process_identity;
+            let live = self.run_start.prepare_opening_model(live, params).await?;
+            if live.process_identity != original {
+                require_review_skill(&live)?;
+            }
             let (_, admission) = live.account.admission().ok_or_else(|| {
                 claude_session_unavailable(
                     ClaudeSessionUnavailableReason::ProviderAccountAmbiguous,

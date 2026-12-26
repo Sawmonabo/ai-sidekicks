@@ -73,7 +73,7 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) on_mcp_server_status: Option<McpServerStatusProducer>,
     /// The curated credential paths, canonical and absolute, denied to every file tool.
     pub(crate) credential_deny_paths: Vec<CredentialDenyPath>,
-    /// Each spelling of the agent-memory folder, which an agent reads and edits at Sandboxed.
+    /// Both spellings of the shared notes folder, retained for sandbox denials even when off.
     pub(crate) memory_folders: Vec<PathBuf>,
     /// Each spelling of the working folder, whose files an agent edits at Sandboxed.
     pub(crate) working_folders: Vec<PathBuf>,

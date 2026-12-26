@@ -93,7 +93,8 @@ pub(crate) async fn read_codex_loaded_servers(
 pub(crate) struct CodexCall<'a> {
     /// The session's original home.
     pub(super) service: &'a CodexService,
-    account: &'a ProviderAccountId,
+    /// The selected service's confirmed payer.
+    pub(super) account: &'a ProviderAccountId,
     /// The primary connection on which the conversation was requested.
     pub(super) connection: &'a CodexAppServerConnection,
 }

@@ -25,6 +25,7 @@ use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+use sidekicks_provider::driver::contract::settings::resolve_auto_memory;
 use sidekicks_provider::driver::session_control::{
     ForkSessionParams, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
     SessionConversation,
@@ -48,6 +49,7 @@ use super::{ChatBeingCreated, CreateTarget, SessionCreation, created_prelude};
 use crate::changes::renamed_event;
 use crate::checkpoints::put_back::{CheckpointFiles, HeldFilePlan};
 use crate::checkpoints::restore_cuts::FilesPutBack;
+use crate::console_state::auto_memory_change_statement;
 use crate::run::agent::SessionLead as StoredLead;
 
 mod errors;
@@ -333,8 +335,25 @@ impl SessionForks {
         if let Some(tree) = &destination.tree {
             tree.require_current(&self.git).await?;
         }
+        // The provider copy and the durable override must use the same source snapshot.
+        let auto_memory = if source.auto_memory.is_some() {
+            source.auto_memory
+        } else {
+            let settings = self
+                .creation
+                .settings
+                .read_machine_settings()
+                .await
+                .map_err(super::SessionCreateError::Settings)?;
+            resolve_auto_memory(
+                None,
+                &settings.provider_settings,
+                &source.binding.provider_name,
+            )
+        };
         let handle = driver
             .fork_session(ForkSessionParams {
+                auto_memory,
                 session_id,
                 source: resume,
                 source_version: SpawnedVersionBindingCarriers {
@@ -450,6 +469,13 @@ impl SessionForks {
         birth.place = source.session.place.clone();
         let created_at = WireInstant::now();
         let mut prelude = created_prelude(&birth, &account, &created_at);
+        if let Some(enabled) = source.auto_memory {
+            prelude.push(auto_memory_change_statement(
+                &session_id,
+                enabled,
+                created_at.as_str(),
+            ));
+        }
         prelude.push(WriteStatement {
             sql: Cow::Borrowed("UPDATE session_create_requests SET fork_result = @result WHERE session_id = @session"),
             bindings: StatementBindings::Named(vec![

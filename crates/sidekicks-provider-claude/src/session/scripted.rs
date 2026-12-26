@@ -262,6 +262,7 @@ pub(crate) fn scripted_live_session(
         added_folder_reports: Arc::new(ClaudeAddedFolderReports::new(Arc::new(
             RecordingRunEngine::default(),
         ))),
+        inspector_reads: Arc::default(),
         tool_servers: None,
         process_exit: OnceLock::new(),
         task_ended: SetOnce::new(),

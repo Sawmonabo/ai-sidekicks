@@ -2,23 +2,23 @@
 //! session's live process and what its processes showed, never starting one.
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::inspector::{
-    SessionAutoMemoryAppliesAt, SessionAutoMemoryUpdateResponse, SessionHookListResponse,
-    SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope, SessionMemoryReadResponse,
+    SessionAutoMemoryAppliesAt, SessionAutoMemoryReading, SessionAutoMemoryUpdateResponse,
+    SessionHookListResponse, SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope,
+    SessionMemoryReadResponse,
 };
-use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
-use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
-use sidekicks_std::mutex_lock::lock;
+use sidekicks_provider::driver::session_inspector::{
+    AppliedAutoMemory, AutoMemoryStore, FinishAutoMemory, InspectedSession, UpdateAutoMemoryParams,
+};
 
 use super::{ClaudeDriver, internal};
 use crate::DESCRIPTOR;
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::inspector_reads::ClaudeKeptHookListing;
 use crate::session::memory::read_claude_auto_memory;
-use crate::session::transport::control::{ClaudeControlRequest, ClaudeFlagSettings};
 
 impl ClaudeDriver {
     /// The session's Memory section: the memory files its last context read named and the store
@@ -71,7 +71,9 @@ impl ClaudeDriver {
                     .task_services
                     .context_readings
                     .read_for_opening(&live),
-                establishment.inspector_reads.retry_unread_memory(&live),
+                establishment
+                    .inspector_reads
+                    .retry_unread_memory(&live, &parts.run_start),
             );
         }
         let kept = match parts {
@@ -84,7 +86,8 @@ impl ClaudeDriver {
             }
             None => None,
         };
-        let auto_memory = read_claude_auto_memory(kept.as_ref(), session.auto_memory);
+        let is_live = parts.is_some_and(|parts| parts.slots().live_session(session_id).is_some());
+        let auto_memory = read_claude_auto_memory(kept.as_ref(), session.auto_memory, is_live);
         let home = FilesystemPath::new(folder.to_string_lossy().into_owned()).map_err(internal)?;
         let entries = kept
             .iter()
@@ -114,79 +117,98 @@ impl ClaudeDriver {
         })
     }
 
-    /// Applies a switch through Claude Code's live settings and reads its own answer back.
-    /// Fails if the process refuses the update or cannot be reached during a restart.
+    /// Queue a launch with the new setting without changing a running turn's prompts or grants.
+    /// A policy restriction leaves the saved choice available for a later eligible launch.
     pub(crate) async fn update_auto_memory(
         &self,
         params: &UpdateAutoMemoryParams,
-    ) -> Result<SessionAutoMemoryUpdateResponse, DriverError> {
+    ) -> Result<AppliedAutoMemory<'_>, DriverError> {
         let session_id = params.session.session_id;
-        let switch = if params.is_rollback {
-            params.session.auto_memory
-        } else {
-            Some(params.is_enabled)
-        };
+        let enabled = params.is_enabled;
         let mut response = SessionAutoMemoryUpdateResponse {
             session_id,
-            enabled: switch.unwrap_or_default(),
-            applies_at: SessionAutoMemoryAppliesAt::Now,
+            enabled,
+            applies_at: SessionAutoMemoryAppliesAt::NextTurn {},
         };
-        match self.session_process_state(session_id) {
-            SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => {
-                return Ok(response);
-            }
-            SessionProcessState::Live | SessionProcessState::Restarting => {
-                response.applies_at = SessionAutoMemoryAppliesAt::NextTurn;
-            }
+        let mut finish: Option<FinishAutoMemory<'_>> = None;
+        if matches!(
+            self.session_process_state(session_id),
+            SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop
+        ) {
+            return Ok(AppliedAutoMemory::Ready {
+                response,
+                finish,
+                wrote_provider: false,
+            });
         }
         let parts = self.parts()?;
         let reads = &parts.establishment.inspector_reads;
         parts.restarts.settle(session_id).await?;
         while let Some(live) = parts.slots().live_session(session_id) {
-            // Finish startup's dialog first, so its reply cannot replace the changed value.
-            drop(reads.kept_memory(session_id).await);
-            if let Some(enabled) = switch.or_else(|| reads.initial_memory(&live)) {
-                live.channel
-                    .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
-                        settings: ClaudeFlagSettings {
-                            auto_memory_enabled: Some(enabled),
-                            ..ClaudeFlagSettings::default()
-                        },
-                    })
-                    .await?;
+            let Some(kept) = reads.kept_memory(session_id).await else {
+                return Ok(AppliedAutoMemory::Ready {
+                    response,
+                    finish,
+                    wrote_provider: false,
+                });
+            };
+            let pending = (live.spawn_bound_legs.auto_memory != Some(enabled)).then_some(enabled);
+            let mut applies_at = SessionAutoMemoryAppliesAt::NextTurn {};
+            let restriction = parts
+                .establishment
+                .task_services
+                .ignored_settings
+                .memory_restriction(&live, enabled)
+                .await;
+            if let Some(reason) = restriction {
+                applies_at = SessionAutoMemoryAppliesAt::Unavailable { reason };
+            } else if let SessionAutoMemoryReading::Read {
+                enabled: current,
+                can_change,
+                status,
+            } = kept.auto_memory
+            {
+                if current != enabled && (!can_change || pending.is_none()) {
+                    let mut reason = String::from("Choice saved · Claude Code kept Auto memory ");
+                    reason.push_str(if current { "on" } else { "off" });
+                    if !can_change && let Some(status) = status {
+                        reason.push_str(" · ");
+                        reason.push_str(status.as_str());
+                    }
+                    applies_at = SessionAutoMemoryAppliesAt::Unavailable {
+                        reason: ComposedText::new(reason).expect("a memory restriction has text"),
+                    };
+                } else if pending.is_none() {
+                    applies_at = SessionAutoMemoryAppliesAt::Now {};
+                }
             }
-            let legs = &live.spawn_bound_legs;
-            let inherits_switch = legs
-                .path_rules()
-                .environment_value(&legs.spawn_environment, DISABLE_AGENT_MEMORY)
-                .is_some();
-            let sandboxed = lock(&live.settings)
-                .execution_posture
-                .as_ref()
-                .is_some_and(|posture| posture.permission_level() == PermissionLevel::Sandboxed);
-            // A live setting cannot replace startup prompts, restore inherited defaults or
-            // revoke the launch-time sandbox grants.
-            let needs_relaunch = switch.is_none()
-                || (switch != legs.auto_memory
-                    && (legs.uses_agent_memory()
-                        || inherits_switch
-                        || (sandboxed
-                            && (switch == Some(false)) != legs.memory_folders.is_empty())));
-            reads.ask_auto_memory(&live, switch, needs_relaunch).await;
-            if parts
+            if !parts
                 .slots()
                 .live_session(session_id)
                 .is_some_and(|current| std::sync::Arc::ptr_eq(&current, &live))
             {
-                parts
-                    .establishment
-                    .task_services
-                    .ignored_settings
-                    .read_again(session_id);
-                break;
+                continue;
             }
+            response.applies_at = applies_at;
+            finish = Some(Box::new(move |stored| {
+                Box::pin(async move {
+                    if stored == AutoMemoryStore::Saved && !reads.set_pending_memory(&live, pending)
+                    {
+                        return Err(DriverError::Internal(
+                            "The Claude Code process changed before the saved choice reached it."
+                                .into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            }));
+            break;
         }
-        Ok(response)
+        Ok(AppliedAutoMemory::Ready {
+            response,
+            finish,
+            wrote_provider: false,
+        })
     }
 
     /// The session's Hooks section: the listing its last process gave after its start, waiting

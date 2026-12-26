@@ -26,6 +26,7 @@ import {
   PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
+import type { SessionAutoMemoryFailure } from "@ai-sidekicks/contracts/session/inspector";
 import {
   AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
   type AgentQueueItemChangeRefusedReason,
@@ -128,6 +129,11 @@ const RESOLUTION_CAUSES: Readonly<
   providerUnsupported: "Provider unavailable",
 };
 
+const MEMORY_FAILURES: Readonly<Record<SessionAutoMemoryFailure, string>> = {
+  memoryRestoreUnconfirmed: "Couldn't confirm the previous Auto memory setting",
+  memoryHandoffFailed: "Choice saved · The running session didn’t apply it",
+};
+
 // The provider took the answer in all four cases. Only the rule's fate differs.
 const RULE_FAILURES: Readonly<
   Record<ApprovalRuleSaveFailure, { readonly act: string; readonly cause: string }>
@@ -199,11 +205,18 @@ export function refusalCause(code: string, reason: string | undefined, message: 
 /** One cause suitable for a short refusal, without a service message or raw identifier. */
 export function refusedActCause(refusal: {
   readonly code: string;
+  readonly origin?: string | undefined;
+  readonly detail?: string | undefined;
   readonly reason?: string | undefined;
   readonly providerFailureDetail?: string | undefined;
 }): string | undefined {
   const { code, reason, providerFailureDetail } = refusal;
+  if (code === "memory-unavailable" && refusal.origin === "inspector") return refusal.detail;
   const words = providerFailureDetail === undefined ? "" : providerSentences(providerFailureDetail);
+  if (code === "session.changeRefused" && reason !== undefined) {
+    const failure = readFrozenRecord(MEMORY_FAILURES, reason);
+    if (failure !== undefined) return words.length > 0 ? failure + " · " + words : failure;
+  }
   return words.length > 0 ? words : knownRefusalCause(code, reason);
 }
 

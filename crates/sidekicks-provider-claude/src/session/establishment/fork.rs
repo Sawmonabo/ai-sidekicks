@@ -175,7 +175,14 @@ impl ClaudeSessionEstablishment {
             context.auto_memory,
             predecessor.spawn_bound_legs.path_rules(),
         );
-        if let Err(error) = self.prepare_agent_memory(&mut legs).await {
+        let forked_provider_session_id = mint_uuid_v7().to_string();
+        let conversation = ClaudeConversationStart::Fork {
+            resume_handle: predecessor.provider_session_id.clone(),
+            forked_provider_session_id: forked_provider_session_id.clone(),
+            resume_at_message_uuid,
+            dropped_turn_prompt_uuid,
+        };
+        if let Err(error) = self.prepare_agent_memory(&mut legs, &conversation).await {
             return Ok(degraded("rewind-adoption-failed", &describe_error(&error)));
         }
         if legs.command_channel.is_some()
@@ -205,17 +212,11 @@ impl ClaudeSessionEstablishment {
             }
         };
         legs.on_mcp_server_status = fork_legs.on_mcp_server_status;
-        let forked_provider_session_id = mint_uuid_v7().to_string();
         let start = ClaudeSessionStart {
             claim,
             agent_id: predecessor.agent_id,
-            provider_session_id: forked_provider_session_id.clone(),
-            conversation: ClaudeConversationStart::Fork {
-                resume_handle: predecessor.provider_session_id.clone(),
-                forked_provider_session_id,
-                resume_at_message_uuid,
-                dropped_turn_prompt_uuid,
-            },
+            provider_session_id: forked_provider_session_id,
+            conversation,
             saved_title: None,
             legs,
             callback_tools: ClaudeCallbackBinding::Shared(Arc::clone(

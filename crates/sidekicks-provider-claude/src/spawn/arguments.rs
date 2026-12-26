@@ -77,6 +77,11 @@ pub(crate) enum ClaudeConversationStart {
 }
 
 impl ClaudeConversationStart {
+    /// The model argument shared by the launch and its memory check.
+    pub(crate) fn launch_model<'a>(&self, requested: &'a str) -> Option<&'a str> {
+        (!self.uses_provider_model()).then_some(requested)
+    }
+
     /// Only an unpicked first opening leaves the model to the provider.
     pub(crate) fn uses_provider_model(&self) -> bool {
         matches!(
@@ -157,7 +162,7 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     .map(str::to_owned)
     .into();
     arguments.push(<&str>::from(request.permission_mode).to_owned());
-    let model = (!request.conversation.uses_provider_model()).then_some(request.model);
+    let model = request.conversation.launch_model(request.model);
     add_model_arguments(&mut arguments, model, request.effort);
     if let Some(instructions) = request.agent.map(AgentSettings::instructions)
         && !instructions.is_empty()

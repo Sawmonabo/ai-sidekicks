@@ -24,8 +24,13 @@ pub(crate) fn register_session_inspector(
         let hooks = Arc::clone(&hooks);
         async move { Ok(hooks.list_hooks(request.session_id).await?) }.boxed()
     })?;
-    registry.register::<SessionAutoMemoryUpdate, _>(move |request, _context: HandlerContext| {
+    registry.register::<SessionAutoMemoryUpdate, _>(move |request, context: HandlerContext| {
         let inspector = Arc::clone(&inspector);
-        async move { Ok(inspector.change_auto_memory(request).await?) }.boxed()
+        async move {
+            Ok(inspector
+                .change_auto_memory(request, context.cancellation)
+                .await?)
+        }
+        .boxed()
     })
 }

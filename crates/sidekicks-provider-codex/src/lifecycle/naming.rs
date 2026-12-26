@@ -49,7 +49,8 @@ mod one_shot;
 mod quiet;
 use quiet::{PassFolder, choose_title_model};
 pub(crate) use quiet::{
-    QuietPayer, compose_quiet_thread_config, compose_quiet_turn, start_quiet_thread,
+    QuietPayer, compose_quiet_thread_config, compose_quiet_turn, quiet_thread_config_from_read,
+    start_quiet_thread,
 };
 
 /// The longest answer a pass reads a title from, in UTF-8 bytes; a longer one names nothing.

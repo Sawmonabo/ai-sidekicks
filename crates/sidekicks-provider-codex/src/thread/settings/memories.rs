@@ -21,6 +21,9 @@ macro_rules! codex_legacy_memories_feature {
 /// Codex's name of its memories feature, the row its feature list reports the feature under.
 pub(crate) const CODEX_MEMORIES_FEATURE: &str = codex_memories_feature!();
 
+/// The native legacy name, also accepted as a managed feature requirement.
+pub(crate) const CODEX_LEGACY_MEMORIES_FEATURE: &str = codex_legacy_memories_feature!();
+
 /// Codex's config path of its memories feature, off by default, without which a conversation
 /// neither reads nor generates memories whatever its two memory keys say.
 pub(crate) const CODEX_MEMORIES_FEATURE_KEY: &str = concat!("features.", codex_memories_feature!());
@@ -58,22 +61,15 @@ pub(crate) fn compose_codex_memory_config(
     config
 }
 
-/// Whether the person's own layers, their user or a project layer, set the memories feature's
-/// legacy name in what Codex merged for `read`.
+/// Session flags override ordinary layers, including the system and MDM layers. Include
+/// untrusted project config that can become active when this conversation starts.
 pub(crate) fn is_codex_legacy_memories_key_set<Config>(read: &CodexConfigRead<Config>) -> bool {
-    read.origins
-        .get(CODEX_LEGACY_MEMORIES_FEATURE_KEY)
-        .is_some_and(|origin| {
-            matches!(
-                origin.name.kind.as_str(),
-                CodexConfigLayerSource::USER_KIND | CodexConfigLayerSource::PROJECT_KIND
-            )
-        })
+    read.origins.contains_key(CODEX_LEGACY_MEMORIES_FEATURE_KEY)
         || read.layers.iter().flatten().any(|layer| {
             layer.name.kind == CodexConfigLayerSource::PROJECT_KIND
                 && layer.disabled_reason.is_some()
                 && layer.config["features"]
-                    .get(codex_legacy_memories_feature!())
+                    .get(CODEX_LEGACY_MEMORIES_FEATURE)
                     .is_some()
         })
 }

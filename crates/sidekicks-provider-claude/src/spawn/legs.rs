@@ -20,6 +20,7 @@ use sidekicks_provider::callback_tools::host::{
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
+use sidekicks_provider::driver::agent_run::memory::AgentMemory;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
@@ -303,49 +304,67 @@ pub(crate) async fn build_claude_spawn_bound_legs(
 }
 
 impl ClaudeSpawnBoundLegs {
-    /// Whether the lead or one of its helpers asked for notes.
-    pub(crate) fn uses_agent_memory(&self) -> bool {
-        self.agent_settings
-            .as_ref()
-            .is_some_and(|agent| agent.memory.is_some())
-            || self.subagent_policy.as_ref().is_some_and(|policy| {
-                policy
-                    .definitions()
-                    .iter()
-                    .any(|helper| helper.memory.is_some())
-            })
-    }
-
-    /// Grant the agent and each helper their own notes alongside both user-memory spellings.
-    pub(crate) fn set_agent_memory(&mut self, data_folder: &Path) {
-        let home = crate::spawn::environment::claude_config_folder(
-            &self.spawn_environment,
-            self.path_rules(),
-        )
-        .expect("every Claude Code home names its config folder");
-        self.memory_folders =
-            compose_claude_memory_folders(&home, data_folder, self.guest.as_deref());
+    fn agent_memory(&self) -> impl Iterator<Item = &AgentMemory> {
         let helpers = self
             .subagent_policy
             .as_ref()
             .map_or(&[][..], SubagentPolicy::definitions);
-        self.memory_folders.extend(
-            self.agent_settings
-                .iter()
-                .filter_map(|agent| agent.memory_folder().map(Path::to_path_buf))
-                .chain(helpers.iter().filter_map(|helper| {
-                    helper
-                        .memory
-                        .as_ref()?
-                        .active_folder()
-                        .map(Path::to_path_buf)
-                })),
-        );
+        self.agent_settings
+            .iter()
+            .filter_map(|agent| agent.memory.as_ref())
+            .chain(helpers.iter().filter_map(|helper| helper.memory.as_ref()))
     }
 
-    /// Clear every grant and loaded index before relaunching with memory off.
+    /// Whether the lead or one of its helpers asked for notes.
+    pub(crate) fn uses_agent_memory(&self) -> bool {
+        self.agent_memory().next().is_some()
+    }
+
+    /// Whether this launch carries notes. An inactive declaration carries no prompt or grant.
+    pub(crate) fn has_active_agent_memory(&self) -> bool {
+        self.agent_memory()
+            .any(|memory| memory.active_folder().is_some())
+    }
+
+    /// Commands cannot write any declared memory folder, even with the switch off.
+    pub(crate) fn sandbox_memory_folders(&self) -> Vec<PathBuf> {
+        let guest = self
+            .guest
+            .as_ref()
+            .map(|home| (&home.place, home.mounted_data.as_path()));
+        let mut folders = self.memory_folders.clone();
+        folders.extend(
+            self.agent_memory()
+                .map(|memory| memory.declared_folder(guest)),
+        );
+        folders
+    }
+
+    /// Whether a positive dialog can authorize file grants on this launch.
+    pub(crate) fn can_grant_memory(&self) -> bool {
+        self.auto_memory != Some(false)
+            && if self.uses_agent_memory() {
+                self.has_active_agent_memory()
+            } else {
+                !self.memory_folders.is_empty()
+            }
+    }
+
+    /// File tools receive only active folders, after the process confirms memory.
+    pub(crate) fn file_memory_folders(&self, authorized: bool) -> Vec<PathBuf> {
+        if !authorized || !self.can_grant_memory() {
+            return Vec::new();
+        }
+        let mut folders = self.memory_folders.clone();
+        folders.extend(
+            self.agent_memory()
+                .filter_map(|memory| memory.active_folder().map(Path::to_path_buf)),
+        );
+        folders
+    }
+
+    /// Remove the grants and loaded indexes while retaining the folders protected from commands.
     pub(crate) fn disable_agent_memory(&mut self) {
-        self.memory_folders.clear();
         if let Some(memory) = self
             .agent_settings
             .as_mut()

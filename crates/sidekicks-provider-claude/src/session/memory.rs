@@ -61,19 +61,23 @@ pub(crate) fn read_claude_memory_dialog(reply: Option<&RawValue>) -> SessionAuto
 pub(crate) fn read_claude_auto_memory(
     kept: Option<&ClaudeKeptMemory>,
     stored_switch: Option<bool>,
+    is_live: bool,
 ) -> SessionAutoMemory {
     match kept {
         Some(kept) => SessionAutoMemory {
+            requested: stored_switch,
             reading: kept.auto_memory.clone(),
             enabled_at_next_turn: stored_switch.filter(|switch| {
-                let is_answered = matches!(
-                    kept.auto_memory,
-                    SessionAutoMemoryReading::Read { enabled, .. } if enabled == *switch
-                );
-                Some(*switch) != kept.applied_switch && !is_answered
+                if is_live {
+                    return kept.pending_switch == Some(*switch);
+                }
+                kept.applied_switch != Some(*switch) && !matches!(
+                    kept.auto_memory, SessionAutoMemoryReading::Read { enabled, .. } if enabled == *switch
+                )
             }),
         },
         None => SessionAutoMemory {
+            requested: stored_switch,
             reading: SessionAutoMemoryReading::ListedAtNextStart {
                 enabled: None,
                 can_change: None,
@@ -114,9 +118,10 @@ mod tests {
             stores: Vec::new(),
             auto_memory: read_claude_memory_dialog(Some(&*reply)),
             applied_switch: Some(true),
+            pending_switch: None,
         };
 
-        let switch = read_claude_auto_memory(Some(&kept), Some(true));
+        let switch = read_claude_auto_memory(Some(&kept), Some(true), false);
 
         assert_eq!(
             switch.reading,

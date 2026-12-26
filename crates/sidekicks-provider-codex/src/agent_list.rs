@@ -5,11 +5,15 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_provider::driver::agent_run::AgentSettings;
+use sidekicks_provider::driver::agent_run::memory::agent_memory_enabled;
 use sidekicks_provider::driver::native_helpers::{AGENT_RUN, PackAgent};
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
 
 use crate::DESCRIPTOR;
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::CodexThreadSettings;
 
@@ -78,19 +82,60 @@ fn list_agents(agents: &[PackAgent]) -> Arc<str> {
     listing.into()
 }
 
-/// Updates the list for the next connection. Codex caches its current listing until a fork.
-pub(crate) async fn refresh_agents(record: &mut CodexSessionRecord) -> Result<bool, CodexError> {
-    let has_changed = changed_definitions(record, &record.thread_settings)
-        .await?
-        .is_some();
+/// Check the existing grants and the native definitions before preparing any new roles.
+/// Fails if the current payer, policy or pack cannot be confirmed.
+pub(crate) async fn native_agents_changed(
+    record: &CodexSessionRecord,
+    services: &CodexServiceRegistry,
+) -> Result<bool, CodexError> {
+    let settings = &record.thread_settings;
+    let has_notes = settings
+        .agent_settings
+        .as_ref()
+        .is_some_and(|agent| agent.memory.is_some())
+        || settings.subagent_policy.as_ref().is_some_and(|policy| {
+            policy
+                .definitions()
+                .iter()
+                .any(|helper| helper.memory.is_some())
+        });
+    if has_notes && agent_memory_enabled(settings.auto_memory, &settings.command_environment) {
+        let connection = record.service.connection()?;
+        let call = CodexCall::new(&record.service, &record.provider_account_id, &connection)?;
+        let _payer = call.hold()?;
+        let allowed = call
+            .allows_agent_memory(services, &settings.working_directory)
+            .await?;
+        // A changed grant needs a fork even when every helper definition is unchanged.
+        // Let that fork prepare newly admitted notes under its own fresh policy.
+        let granted = !settings.profile_folders.memory_folders.is_empty();
+        let changed = allowed != granted
+            || changed_definitions(record, settings, allowed)
+                .await?
+                .is_some();
+        call.check()?;
+        Ok(changed)
+    } else {
+        // A newly declared memory folder is itself a definition change. Compare the
+        // declaration alone and leave its first index read to the checked fork.
+        Ok(changed_definitions(record, settings, false)
+            .await?
+            .is_some())
+    }
+}
+
+/// Updates the callback list for the next connection. Codex caches its listing until a fork.
+pub(crate) async fn refresh_callback_agents(
+    record: &mut CodexSessionRecord,
+) -> Result<bool, CodexError> {
     let Some(servers) = &mut record.daemon_tool_servers else {
-        return Ok(has_changed);
+        return Ok(false);
     };
     let Some(current) = &mut servers.callback_tools.agents else {
-        return Ok(has_changed);
+        return Ok(false);
     };
     let Some(source) = record.service.dependencies().session_packs.port() else {
-        return Ok(has_changed);
+        return Ok(false);
     };
     let agents = source
         .agents(record.session_id, DESCRIPTOR.provider_id())
@@ -98,7 +143,7 @@ pub(crate) async fn refresh_agents(record: &mut CodexSessionRecord) -> Result<bo
         .map_err(CodexError::Driver)?;
     let listing = list_agents(&agents);
     if *current == listing {
-        return Ok(has_changed);
+        return Ok(false);
     }
     *current = listing;
     Ok(true)
@@ -107,6 +152,7 @@ pub(crate) async fn refresh_agents(record: &mut CodexSessionRecord) -> Result<bo
 async fn changed_definitions(
     record: &CodexSessionRecord,
     settings: &CodexThreadSettings,
+    read_notes: bool,
 ) -> Result<Option<Vec<SubagentDefinition>>, CodexError> {
     let Some(SubagentPolicy::Enabled { definitions, .. }) = &settings.subagent_policy else {
         return Ok(None);
@@ -119,10 +165,7 @@ async fn changed_definitions(
             record.session_id,
             DESCRIPTOR.provider_id(),
             settings.working_directory.clone(),
-            sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
-                settings.auto_memory,
-                &settings.command_environment,
-            ),
+            read_notes,
         )
         .await
         .map_err(CodexError::Driver)?;
@@ -132,18 +175,22 @@ async fn changed_definitions(
 /// Keep the current thread's role files until the session can take its configuration fork.
 pub(crate) async fn refresh_native_agents(
     record: &CodexSessionRecord,
+    service: &CodexService,
     settings: &mut CodexThreadSettings,
 ) -> Result<(), CodexError> {
-    if let Some(next) = changed_definitions(record, settings).await?
+    let read_notes = agent_memory_enabled(
+        settings.effective_auto_memory(),
+        &settings.command_environment,
+    );
+    if let Some(next) = changed_definitions(record, settings, read_notes).await?
         && let Some(SubagentPolicy::Enabled { definitions, .. }) = &mut settings.subagent_policy
     {
-        let folder = record
-            .service
+        let folder = service
             .dependencies()
             .data_folder
             .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
         *definitions = next;
-        let service = record.service.dependencies();
+        let service = service.dependencies();
         let guest = service
             .guest
             .as_deref()

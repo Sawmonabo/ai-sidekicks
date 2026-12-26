@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::session_control::{
     RequestedEffort, SelectedModel, SessionToolServer, SubagentPolicy,
@@ -124,9 +125,10 @@ pub(crate) struct CodexThreadSettings {
     pub(crate) tool_servers: Vec<SessionToolServer>,
     /// The instructions the conversation runs under; sent on every start, resume and fork.
     pub(crate) base_instructions: Option<String>,
-    /// The session's `Auto memory` switch, sent as Codex's two memory keys on every start, resume
-    /// and fork; `None` where the person never set it, which sends neither.
+    /// The session choice or shared app default, preserved across a temporary restriction.
     pub(crate) auto_memory: Option<bool>,
+    /// Managed disablement on the applicable homes at the last launch or refresh.
+    pub(crate) memory_restriction: Option<ComposedText>,
 }
 
 // The command environment, tool servers and saved hook arguments can all hold credentials.
@@ -452,6 +454,15 @@ pub(crate) fn compose_codex_collaboration_mode(
 }
 
 impl CodexThreadSettings {
+    /// Apply the same restriction to native flags, agent prompts and writable folders.
+    pub(crate) fn effective_auto_memory(&self) -> Option<bool> {
+        if self.memory_restriction.is_some() {
+            Some(false)
+        } else {
+            self.auto_memory
+        }
+    }
+
     /// Capture the previous selection together for a checked rollback.
     pub(crate) fn selected_model(&self) -> SelectedModel {
         SelectedModel {
@@ -628,7 +639,7 @@ fn compose_thread_config(
         &settings.profile_folders,
     ));
     config.extend(memories::compose_codex_memory_config(
-        settings.auto_memory,
+        settings.effective_auto_memory(),
         is_legacy_memories_key_set,
     ));
     config

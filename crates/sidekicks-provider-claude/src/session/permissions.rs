@@ -16,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::session_control::RuleFileChange;
 use sidekicks_provider::driver::written_name::WrittenNameKind;
 use sidekicks_provider::port::session_rules::SessionRulePort;
@@ -23,18 +24,23 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use tokio::sync::OnceCell;
 
+use crate::run::start::ClaudeRunStart;
 use crate::session::added_folders::{
-    ClaudeAddedFolderPlaces, ClaudeAddedFoldersError, ask_claude_added_folders,
+    ClaudeAddedFolderPlaces, ClaudeAddedFoldersError, read_claude_added_folders,
 };
-use crate::session::errors::ClaudeSessionError;
+use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_managed_memory};
+use crate::session::inspector_reads::{ClaudeMemoryAnswer, ClaudeMemoryRead};
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRulesError, edit_kept_project_rule, remove_claude_project_rule,
     resolve_claude_local_settings_file, write_claude_project_rule,
 };
 use crate::session::state::LiveClaudeSession;
+use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionsDocument,
+    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionsDocument, ClaudeSettingsReply,
 };
 use crate::spawn::settings::launch_held::ClaudeRulesChange;
 use crate::spawn::settings::{ClaudePermissionsRequest, compose_claude_permissions};
@@ -115,6 +121,7 @@ pub(crate) async fn read_claude_session_rules(
 pub(crate) struct ClaudePermissionSendTurn {
     session_id: SessionId,
     _hold: KeyHold<'static, SessionId>,
+    settings: OnceCell<ClaudeSettingsReply>,
 }
 
 /// Takes `session_id`'s turn to send its permissions. Every permissions send of the session runs
@@ -126,6 +133,121 @@ pub(crate) async fn hold_claude_permission_sends(
     ClaudePermissionSendTurn {
         session_id,
         _hold: PERMISSION_SENDS.acquire(session_id).await,
+        settings: OnceCell::new(),
+    }
+}
+
+impl ClaudePermissionSendTurn {
+    /// Share this send's settings read between the policy check and the permissions document.
+    /// A refused request fails the read.
+    pub(crate) async fn settings(
+        &self,
+        live: &LiveClaudeSession,
+    ) -> Result<&ClaudeSettingsReply, ClaudeAddedFoldersError> {
+        debug_assert_eq!(self.session_id, live.session_id);
+        self.settings
+            .get_or_try_init(|| async {
+                let answer = live
+                    .channel
+                    .send_control_request(ClaudeControlRequest::GetSettings {})
+                    .await?;
+                Ok(ClaudeSettingsReply::read(answer.response.as_deref()))
+            })
+            .await
+    }
+}
+
+impl LiveClaudeSession {
+    /// Whether the current permissions document can include app-granted memory folders.
+    pub(crate) fn uses_memory_grants(&self) -> bool {
+        self.spawn_bound_legs.can_grant_memory()
+            && lock(&self.settings)
+                .execution_posture
+                .as_ref()
+                .is_some_and(|posture| posture.permission_level() == PermissionLevel::Sandboxed)
+    }
+}
+
+impl ClaudeRunStart {
+    /// Resend the live session's permissions after a settings or model change. A failure
+    /// that may leave an old grant in force requires a fresh launch before the next turn.
+    pub(crate) async fn follow_settings_change(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        turn: &ClaudePermissionSendTurn,
+    ) {
+        let resent = async {
+            if !self.is_live(live) {
+                return Ok(());
+            }
+            let in_force =
+                read_claude_session_rules(&self.restarts.ports.session_rules, live.session_id)
+                    .await
+                    .map_err(DriverError::Internal)?;
+            resend_claude_permissions(
+                turn,
+                live,
+                &in_force,
+                &ClaudeRulesChange::SettingsChanged,
+                live.spawn_bound_legs.path_rules(),
+            )
+            .await
+            .map_err(DriverError::from)
+        };
+        if let Err(error) = resent.await {
+            // A failed replacement may leave a previously granted memory folder writable.
+            if live.uses_memory_grants() {
+                live.launch_held.require_relaunch_before_next_turn();
+                self.restarts.start_owed_relaunch(live);
+            }
+            record_unheard_claude_failure(
+                DriverDiagnosticKind::ProcessReportFailed,
+                live.session_id,
+                "a permissions send after the model or settings changed",
+                &error,
+            );
+        }
+    }
+
+    /// Settle this revision's dialog and update its grants under the same permission turn.
+    /// A settings hook already withdrew the previous grant before its quiet period.
+    pub(crate) async fn refresh_memory(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        read: &ClaudeMemoryRead,
+        withdrawn: bool,
+    ) -> Option<ClaudeSettingsReport> {
+        let turn = hold_claude_permission_sends(live.session_id).await;
+        if !matches!(read.has_changed(), Ok(false)) {
+            return None;
+        }
+        if !self.is_live(live) {
+            live.inspector_reads
+                .keep_memory_answer(live, read, ClaudeMemoryAnswer::unread());
+            return None;
+        }
+        let (report, memory) = match turn.settings(live).await {
+            Ok(reply) => {
+                ClaudeMemoryAnswer::from_settings(&*live.channel, live.session_id, reply).await
+            }
+            Err(error) => {
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ProcessReportFailed,
+                    live.session_id,
+                    "a settings read after the model or settings changed",
+                    &error,
+                );
+                (None, ClaudeMemoryAnswer::unread())
+            }
+        };
+        let resend = live.uses_memory_grants() && (!withdrawn || memory.grants_memory());
+        if !live.inspector_reads.keep_memory_answer(live, read, memory) {
+            return None;
+        }
+        if resend {
+            self.follow_settings_change(live, &turn).await;
+        }
+        report
     }
 }
 
@@ -143,26 +265,33 @@ pub(crate) async fn compose_live_claude_permissions(
     stdio_servers_kept_out: &[String],
     session_rules: &[ProviderAskRule],
     path_rules: PathRules,
-) -> Result<ClaudePermissionsDocument, ClaudePermissionsError> {
-    debug_assert_eq!(
-        turn.session_id, live.session_id,
-        "the turn is the session's own"
-    );
+) -> Result<(ClaudePermissionsDocument, Option<ClaudeControlGuard>), ClaudePermissionsError> {
     let legs = &live.spawn_bound_legs;
-    let added_folders = ask_claude_added_folders(
-        &*live.channel,
+    let reply = turn
+        .settings(live)
+        .await
+        .map_err(ClaudePermissionsError::AddedFolders)?;
+    let added_folders = read_claude_added_folders(
+        reply,
         &ClaudeAddedFolderPlaces::of(
             &legs.working_folders,
             &legs.spawn_environment,
             legs.path_rules(),
         ),
     )
-    .await
     .map_err(ClaudePermissionsError::AddedFolders)?;
+    let grant = if level == Some(PermissionLevel::Sandboxed)
+        && legs.can_grant_memory()
+        && read_claude_managed_memory(reply) != Some(false)
+    {
+        live.inspector_reads.memory_grant(live)
+    } else {
+        None
+    };
     let mut permissions = compose_claude_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
-            memory_folders: &legs.memory_folders,
+            memory_folders: &legs.file_memory_folders(grant.is_some()),
             working_folders: &legs.working_folders,
             session_rules,
             path_rules,
@@ -190,7 +319,7 @@ pub(crate) async fn compose_live_claude_permissions(
     live.added_folder_reports
         .report(live.session_id, &added_folders)
         .await;
-    Ok(permissions)
+    Ok((permissions, grant))
 }
 
 /// Resends the live session's whole permissions document at the level it runs at, with the rules
@@ -209,7 +338,7 @@ pub(crate) async fn resend_claude_permissions(
         .as_ref()
         .map_or_default(ExecutionPosture::writable_roots);
     let level = posture.as_ref().map(ExecutionPosture::permission_level);
-    let permissions = compose_live_claude_permissions(
+    let (permissions, grant) = compose_live_claude_permissions(
         turn,
         live,
         writable_roots,
@@ -220,12 +349,16 @@ pub(crate) async fn resend_claude_permissions(
     )
     .await?;
     live.channel
-        .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
-            settings: ClaudeFlagSettings {
-                permissions: Some(permissions.clone()),
-                ..ClaudeFlagSettings::default()
+        .send_control_request_if(
+            ClaudeControlRequest::ApplyFlagSettings {
+                settings: ClaudeFlagSettings {
+                    permissions: Some(permissions.clone()),
+                    ..ClaudeFlagSettings::default()
+                },
             },
-        })
+            grant,
+            None,
+        )
         .await?;
     live.launch_held.record_owed(&permissions, level, change);
     Ok(())
