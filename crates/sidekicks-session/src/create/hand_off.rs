@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Weak};
 
 use futures::future::BoxFuture;
@@ -21,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plan::{PlanFreshSession, PlanHandOffStep, PlanId};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::{
@@ -39,11 +41,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::account::registry::RegisteredAccount;
-use sidekicks_provider::account::registry::record::query_registered_account;
-use sidekicks_provider::account::resolver::{
-    credential_guard, current_account_guard, select_current_account,
-};
-use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::account::resolver::{credential_guard, current_account_guard};
 use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -57,10 +55,12 @@ use tokio::sync::SetOnceError;
 use crate::changes::session_name_of;
 use crate::create::provisioning::{SessionFinishFailure, failed_at, finish_failure};
 use crate::create::{CreateTarget, SessionCreateError, SessionCreation};
+use crate::directory::provider_port::run_folder_guard;
 use crate::queue_store::plan_message::plan_message_item_sql;
 use crate::run::agent::{lead_binding_guard, read_lead_revision};
 
 use super::destination::level_guard;
+use super::lead::current_lead_account;
 
 const INSERT_HAND_OFF_SQL: &str = "INSERT INTO session_hand_offs
   (session_id, client_idempotency_key, plan_id, planning_session_id, lead, permission_level,
@@ -137,15 +137,9 @@ static SELECT_HAND_OFFS_IN_ORDER_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The planning session's project as it reads now, and the one its create record names, which
-// outlives a project forgotten since.
-static SELECT_PLANNING_PROJECT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT {live},
-        (SELECT project_id FROM session_create_requests WHERE session_id = @sessionId)",
-        live = session_project_sql("@sessionId"),
-    )
-});
+// The planning session's project, including its create record only while the project exists.
+static SELECT_PLANNING_PROJECT_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("SELECT {}", session_project_sql("@sessionId")));
 
 /// What a plan's verdict fixed for the fresh session it hands the plan to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +162,16 @@ pub struct SessionHandOff {
     pub device_id: DeviceId,
 }
 
-/// A copied lead keeps its model. A provider default belongs to one account's catalog.
+/// The exact checkout and installation used to resolve a new lead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandOffFolder {
+    pub(super) mount: RepoMountId,
+    pub(super) place: Option<Place>,
+    pub(super) path: PathBuf,
+}
+
+/// A copied lead keeps its model. A provider default belongs to one account and folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum HandOffLead {
@@ -178,7 +181,9 @@ pub enum HandOffLead {
     Default {
         /// The selected model.
         lead: SessionLead,
-        /// The account whose catalog was read.
+        /// The location whose project settings were read.
+        folder: HandOffFolder,
+        /// The account whose settings were read.
         account: ProviderAccountId,
         /// The credential revision at the time of the read.
         generation: CredentialGeneration,
@@ -407,7 +412,7 @@ impl SessionCreation {
                 let snapshot = reader.unchecked_transaction()?;
                 let planning = read_lead_revision(&snapshot, &session_id, read_bound)?
                     .ok_or_else(|| session_not_found(&session_id))?;
-                let payer = hand_off_account(&snapshot, &target)?;
+                let payer = current_lead_account(&snapshot, &target)?;
                 Ok::<_, SessionCreateError>((
                     planning,
                     planning_folder(&snapshot, session_id)?,
@@ -415,51 +420,38 @@ impl SessionCreation {
                 ))
             })
             .await?;
-        let account = payer.account_id;
+        let account = payer.account_id.clone();
         let generation = payer.credential_generation;
         let driver = self.lead_driver(planning.agent_id, provider)?;
-        let selection = if planning.binding.provider_name == *provider {
-            self.check_destination_model(driver.as_ref(), session_id, &planning, &account)
-                .await?;
-            HandOffLead::Inherited(super::session_lead(&planning.binding))
+        let same_provider = planning.binding.provider_name == *provider;
+        let inherited = same_provider.then(|| super::session_lead(&planning.binding));
+        let (source, folder_guard) = self.checked_planning_folder(session_id, &folder).await?;
+        let (lead, reading) = self
+            .read_initial_lead(&payer, source.place.clone(), source.path.clone(), inherited)
+            .await?;
+        self.check_destination_model(
+            driver.as_ref(),
+            session_id,
+            planning.agent_id,
+            &lead,
+            &payer,
+            Some(&reading),
+        )
+        .await?;
+        let mut settings = reading.response;
+        self.check_lead(planning.agent_id, &lead, driver.as_ref())
+            .await?;
+        let chat_mount = (folder.shape == SessionShape::Chat).then_some(source.mount);
+        let selection = if same_provider {
+            HandOffLead::Inherited(lead)
         } else {
-            let lead = self
-                .default_session_lead(provider.clone(), account.clone(), Some(session_id))
-                .await?;
             HandOffLead::Default {
                 lead,
+                folder: source,
                 account: account.clone(),
                 generation,
             }
         };
-        let lead = selection.selected();
-        self.check_lead(planning.agent_id, lead, driver.as_ref())
-            .await?;
-        let (Some(repository), Some(root)) = (folder.repository, folder.working_folder) else {
-            return Err(DomainError::new(
-                "The planning session's folder is no longer attached.",
-                RefusalCode::RepoMountNotFound,
-            )
-            .with_detail(json!({ "sessionId": session_id }))
-            .into());
-        };
-        self.workspaces
-            .check_binding(repository.repo_mount_id, &root)
-            .await?;
-        // The destination shares the folder, but the planning process may use another account.
-        let mut settings = driver
-            .read_lead(LeadReadParams {
-                requested_level: None,
-                place: folder.place,
-                provider_account_id: account.clone(),
-                working_folder: Some(root),
-                model_id: Some(lead.model_id.clone()),
-                larger_window: lead.larger_window,
-                auto_compact_percent: None,
-            })
-            .await?
-            .response;
-        self.enabled_settings(provider).await?;
         if !payer
             .health
             .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated)
@@ -472,14 +464,42 @@ impl SessionCreation {
             lead: selection,
             source: session_id,
             settings,
-            chat_mount: (folder.shape == SessionShape::Chat).then_some(repository.repo_mount_id),
+            chat_mount,
             guards: vec![
                 lead_binding_guard(&session_id, sequence, read_bound),
+                folder_guard,
                 current_account_guard(&account, provider),
             ],
             account,
             generation,
         })
+    }
+
+    async fn checked_planning_folder(
+        &self,
+        session_id: SessionId,
+        folder: &SessionWorkingFolder,
+    ) -> Result<(HandOffFolder, WriteStatement), SessionCreateError> {
+        let (Some(repository), Some(root)) = (&folder.repository, &folder.working_folder) else {
+            return Err(DomainError::new(
+                "The planning session's folder is no longer attached.",
+                RefusalCode::RepoMountNotFound,
+            )
+            .with_detail(json!({ "sessionId": session_id }))
+            .into());
+        };
+        let path = self
+            .workspaces
+            .check_binding(repository.repo_mount_id, Some(root))
+            .await?;
+        Ok((
+            HandOffFolder {
+                mount: repository.repo_mount_id,
+                path,
+                place: folder.place.clone(),
+            },
+            run_folder_guard(session_id, folder.place.as_ref(), root),
+        ))
     }
 
     /// Hands the creation the daemon's seeding port, once, while the daemon wires its services and
@@ -597,13 +617,13 @@ impl SessionCreation {
         let Some(hand_off) = hand_off else {
             return self.finish_at_starting_level(session).await;
         };
-        let Some(working_folder) = self
+        if !self
             .bind_session(session)
             .await
             .map_err(failed_at(PlanHandOffStep::Bind))?
-        else {
+        {
             return Ok(SessionState::Provisioning);
-        };
+        }
         let seeding = self
             .hand_off_seeding()
             .map_err(failed_at(PlanHandOffStep::TranscriptFile))?;
@@ -621,7 +641,6 @@ impl SessionCreation {
             session,
             Some(hand_off.permission_level),
             Some(SessionMode::Build),
-            working_folder,
         )
         .await
         .map_err(failed_at(PlanHandOffStep::Activation))
@@ -680,25 +699,57 @@ impl SessionCreation {
                 read_hand_off_birth(reader, &read_key)
             })
             .await?;
-        let selected = hand_off.lead.selected();
-        let replacement;
-        let lead = match &hand_off.lead {
-            HandOffLead::Default {
-                account,
-                generation,
-                ..
-            } if account != &payer.account_id || *generation != payer.credential_generation => {
-                replacement = self
-                    .default_session_lead(
-                        selected.provider_name.clone(),
-                        payer.account_id.clone(),
-                        Some(hand_off.planning_session_id),
-                    )
-                    .await?;
-                &replacement
-            }
-            _ => selected,
+        // A copied lead keeps the planning checkout. A new default must
+        // resolve in the mount held for the fresh session.
+        let owner = match &hand_off.lead {
+            HandOffLead::Inherited(_) => hand_off.planning_session_id,
+            HandOffLead::Default { .. } => hand_off.session_id,
         };
+        let mount = self.read_session_mount(owner, project_id).await?;
+        let mut directory = planning_folder.working_folder.clone();
+        let mut folder_guards = Vec::new();
+        let place = match &mount {
+            Some(selected) => {
+                folder_guards.push(selected.guard(owner, project_id));
+                if directory
+                    .as_deref()
+                    .is_some_and(|path| selected.names_default(path))
+                {
+                    directory = None;
+                }
+                selected.place.clone()
+            }
+            None => match project_id {
+                Some(id) => self.read_project_place(id).await?,
+                None => return Err(SessionCreateError::ChatWithoutMount { session_id: owner }),
+            },
+        };
+        let mut replacement = None;
+        if let HandOffLead::Default {
+            account,
+            generation,
+            folder,
+            ..
+        } = &hand_off.lead
+        {
+            let selected = mount.ok_or_else(|| {
+                let project = project_id.expect("only a cloning project can lack a mount");
+                super::project_folder_not_attached(project)
+            })?;
+            let destination = self.hand_off_folder(selected, &mut directory).await?;
+            if account != &payer.account_id
+                || *generation != payer.credential_generation
+                || *folder != destination
+            {
+                replacement = Some(
+                    self.read_initial_lead(&payer, destination.place, destination.path, None)
+                        .await?,
+                );
+            }
+        }
+        let lead = replacement
+            .as_ref()
+            .map_or_else(|| hand_off.lead.selected(), |(lead, _)| lead);
         let target = CreateTarget {
             key,
             lead,
@@ -708,7 +759,7 @@ impl SessionCreation {
             project_id,
             execution_mode: ExecutionMode::BoundRoot,
             group_id: None,
-            directory: directory_in_mount(&planning_folder),
+            directory: directory.map(|path| path.to_string_lossy().into_owned()),
         };
         let (mut new_session, account) = self
             .prepare_birth(target, hand_off.session_id, None)
@@ -716,19 +767,37 @@ impl SessionCreation {
         // A blank title leaves the session for the naming pass to name after its first exchange.
         new_session.name = session_name_of(&hand_off.title)
             .expect("a plan's title holds no NUL, and the name is cut to its bound");
-        new_session.place = match project_id {
-            Some(project_id) => self.read_project_place(project_id).await?,
-            None => planning_folder.place,
-        };
+        new_session.place = place;
         if account.provider_account_id != payer.account_id {
             return Err(SessionCreateError::LeadAccountChanged);
+        }
+        if let Some((_, reading)) = &replacement {
+            let driver = self.lead_driver(new_session.agent.agent_id, &payer.provider)?;
+            self.check_destination_model(
+                driver.as_ref(),
+                hand_off.planning_session_id,
+                new_session.agent.agent_id,
+                lead,
+                &payer,
+                Some(reading),
+            )
+            .await?;
         }
         let guard = credential_guard(
             &payer.account_id,
             payer.credential_generation,
             hand_off.permission_level == PermissionLevel::Reviewed,
         );
-        self.append_created_once(&new_session, account, Some(guard))
+        if let (Some(root), Some(_)) =
+            (&planning_folder.working_folder, &planning_folder.repository)
+        {
+            folder_guards.push(run_folder_guard(
+                hand_off.planning_session_id,
+                planning_folder.place.as_ref(),
+                root,
+            ));
+        }
+        self.append_created_once(&new_session, account, Some(guard), folder_guards)
             .await?;
         Ok(())
     }
@@ -759,20 +828,6 @@ fn hand_off_of_row(row: &Row<'_>) -> rusqlite::Result<SessionHandOff> {
     })
 }
 
-fn hand_off_account(
-    reader: &Connection,
-    provider: &ProviderId,
-) -> Result<RegisteredAccount, SessionCreateError> {
-    let id = select_current_account(reader, provider)?.into_required()?;
-    query_registered_account(reader, &id)?.ok_or_else(|| {
-        DomainError::new(
-            "The provider account is not registered",
-            RefusalCode::ProviderAccountNotRegistered,
-        )
-        .into()
-    })
-}
-
 fn planning_folder(
     reader: &Connection,
     planning_session_id: SessionId,
@@ -795,33 +850,26 @@ fn read_hand_off_birth(
     };
     let planning_session_id = hand_off.planning_session_id;
     let planning_folder = planning_folder(&snapshot, planning_session_id)?;
-    let (live_project, recorded_project) = snapshot
-        .prepare_cached(&SELECT_PLANNING_PROJECT_SQL)?
-        .query_row(
-        named_params! { "@sessionId": planning_session_id.text().as_str() },
-        |row| {
-            Ok((
-                optional_text_column(row, 0, |text| ProjectId::new(&text))?,
-                optional_text_column(row, 1, |text| ProjectId::new(&text))?,
-            ))
-        },
-    )?;
-    // A project forgotten since leaves its id on the create record, whose place read refuses it.
-    let project_id = match (planning_folder.shape, live_project.or(recorded_project)) {
-        (SessionShape::Chat, _) => None,
-        (SessionShape::Project, Some(project_id)) => Some(project_id),
-        // Neither the session's folder nor its create record names a project.
-        (SessionShape::Project, None) => {
-            return Err(DomainError::new(
-                "The planning session's project is no longer here.",
-                RefusalCode::ProjectNotFound,
-            )
-            .with_detail(json!({ "sessionId": planning_session_id }))
-            .into());
+    let project_id = match planning_folder.shape {
+        SessionShape::Chat => None,
+        SessionShape::Project => {
+            let project = snapshot
+                .prepare_cached(&SELECT_PLANNING_PROJECT_SQL)?
+                .query_row(
+                    named_params! { "@sessionId": planning_session_id.text().as_str() },
+                    |row| optional_text_column(row, 0, |text| ProjectId::new(&text)),
+                )?;
+            Some(project.ok_or_else(|| {
+                DomainError::new(
+                    "The planning session's project is no longer here.",
+                    RefusalCode::ProjectNotFound,
+                )
+                .with_detail(json!({ "sessionId": planning_session_id }))
+            })?)
         }
     };
     Ok(HandOffBirth {
-        payer: hand_off_account(&snapshot, &hand_off.lead.selected().provider_name)?,
+        payer: current_lead_account(&snapshot, &hand_off.lead.selected().provider_name)?,
         hand_off,
         planning_folder,
         project_id,
@@ -834,16 +882,6 @@ fn hand_off_session_not_found(key: &ClientUuid) -> DomainError {
         "This daemon holds no such session.",
         json!({ "sessionId": key }),
     )
-}
-
-// Where in its mount the planning session works: its folder's text, `None` at the repository's own
-// root or while no folder is in place.
-fn directory_in_mount(planning_folder: &SessionWorkingFolder) -> Option<String> {
-    let working_folder = planning_folder.working_folder.as_ref()?;
-    match &planning_folder.repository {
-        Some(repository) if *working_folder == repository.repository_root => None,
-        Some(_) | None => Some(working_folder.to_string_lossy().into_owned()),
-    }
 }
 
 #[cfg(test)]

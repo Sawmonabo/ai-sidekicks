@@ -5,7 +5,7 @@
 //! permission level stored on it, using the session's working folder.
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
@@ -102,31 +102,34 @@ static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// The run's execution place and folder, including before its first turn prepares a workspace.
 pub(crate) struct RunFolder {
-    place: Option<Place>,
+    /// The installation place of this run.
+    pub(crate) place: Option<Place>,
     vcs_type: VcsType,
     /// The prepared or bound root.
     pub(crate) path: PathBuf,
 }
 
-impl RunFolder {
-    /// Require a session's non-workflow runs to still use this folder and place at commit.
-    pub(crate) fn guard(&self, session_id: SessionId) -> WriteStatement {
-        static SQL: LazyLock<String> = LazyLock::new(|| {
-            format!(
-                "SELECT 1 FROM ({}) WHERE place IS ?3 AND root = ?4",
-                *RUN_FOLDER_SQL
-            )
-        });
-        WriteStatement {
-            sql: std::borrow::Cow::Borrowed(&SQL),
-            bindings: StatementBindings::Positional(vec![
-                session_id.to_string().into(),
-                rusqlite::types::Value::Null,
-                place_value(self.place.as_ref()),
-                self.path.to_string_lossy().into_owned().into(),
-            ]),
-            expected_row_count: Some(1),
-        }
+/// Require a session's non-workflow runs to still use this folder and place at commit.
+pub(crate) fn run_folder_guard(
+    session_id: SessionId,
+    place: Option<&Place>,
+    path: &Path,
+) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM ({}) WHERE place IS ?3 AND root = ?4",
+            *RUN_FOLDER_SQL
+        )
+    });
+    WriteStatement {
+        sql: std::borrow::Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Positional(vec![
+            session_id.to_string().into(),
+            rusqlite::types::Value::Null,
+            place_value(place),
+            path.to_string_lossy().into_owned().into(),
+        ]),
+        expected_row_count: Some(1),
     }
 }
 

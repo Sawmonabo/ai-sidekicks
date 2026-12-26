@@ -1,14 +1,16 @@
 //! Resolving the lead, account and provider settings for a new session.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use rusqlite::Connection;
 use serde_json::json;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
@@ -16,13 +18,14 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::{current_account_guard, select_current_account};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
-    LeadBindingCheckParams, ListModelsParams,
+    LeadBindingCheckParams, LeadReadParams, LeadReading,
 };
-use sidekicks_provider::driver::default_model::read_default_model;
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -146,33 +149,59 @@ impl SessionCreation {
         Ok(app_values)
     }
 
-    /// Reads the account's default model where the source session runs, or at the provider's
-    /// preferred installation without a source. Fails for a catalog with no default.
-    pub(super) async fn default_session_lead(
+    /// Read the destination model and controls in this folder, preserving inherited
+    /// choices and leaving reported effort out of the binding. Fails when the
+    /// provider is disabled or its settings cannot be read.
+    pub(super) async fn read_initial_lead(
         &self,
-        provider: ProviderId,
-        account: ProviderAccountId,
-        session_id: Option<SessionId>,
-    ) -> Result<SessionLead, SessionCreateError> {
-        self.enabled_settings(&provider).await?;
-        let models = self
+        payer: &RegisteredAccount,
+        place: Option<Place>,
+        folder: PathBuf,
+        inherited: Option<SessionLead>,
+    ) -> Result<(SessionLead, LeadReading), SessionCreateError> {
+        let settings = self.enabled_settings(&payer.provider).await?;
+        let knobs = settings.provider_knobs.knobs_of(&payer.provider);
+        let reading = self
             .providers
-            .lookup(&provider)?
-            .list_models(ListModelsParams {
-                session_id,
-                provider_account_id: Some(account),
+            .lookup(&payer.provider)?
+            .read_lead(LeadReadParams {
+                requested_level: None,
+                place,
+                provider_account_id: payer.account_id.clone(),
+                working_folder: Some(folder),
+                model_id: inherited.as_ref().map(|lead| lead.model_id.clone()),
+                larger_window: inherited.as_ref().and_then(|lead| lead.larger_window),
+                auto_compact_percent: knobs.auto_compact_percent,
             })
             .await?;
-        let model = read_default_model(&provider, &models)?;
-        Ok(SessionLead {
-            provider_name: provider,
-            model_id: model.id.clone(),
+        let lead = inherited.unwrap_or_else(|| SessionLead {
+            provider_name: payer.provider.clone(),
+            model_id: reading.response.model_id.clone(),
             effort: None,
             output_speed: None,
             options: None,
-            larger_window: None,
-        })
+            larger_window: reading.response.larger_window,
+        });
+        Ok((lead, reading))
     }
+}
+
+/// Read the current payer and its credential revision in the same snapshot.
+/// Fails when the provider has no registered current account.
+pub(super) fn current_lead_account(
+    reader: &Connection,
+    provider: &ProviderId,
+) -> Result<RegisteredAccount, SessionCreateError> {
+    let id = select_current_account(reader, provider)?.into_required()?;
+    query_registered_account(reader, &id)?
+        .filter(|account| account.provider == *provider)
+        .ok_or_else(|| {
+            DomainError::new(
+                "The provider account is not registered",
+                RefusalCode::ProviderAccountNotRegistered,
+            )
+            .into()
+        })
 }
 
 /// The provider's own lead, following its current account.

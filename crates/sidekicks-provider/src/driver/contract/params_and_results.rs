@@ -282,6 +282,9 @@ pub struct ListProviderCommandsParams {
 /// The provider's choice before policy and the control values the client may show.
 #[derive(Clone, Debug)]
 pub struct LeadReading {
+    /// Whether this read's catalog offered the exact model and window in the
+    /// response. Absent if resolving the lead required no model list.
+    pub model_offered: Option<bool>,
     /// The provider's chosen level, even if its model or policy requires a fallback.
     pub requested_level: PermissionLevel,
     /// The effective choice, available levels and other controls.

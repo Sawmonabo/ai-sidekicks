@@ -125,7 +125,7 @@ static BIND_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
          @workflow_run_id, @now, @now
     FROM repo_mounts
    WHERE id = @repo_mount_id AND state = '{attached}'
-     AND canonical_root = @mount_root AND place IS @place
+     AND canonical_root = @mount_root AND local_path = @local_path AND place IS @place
      AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS @common
      AND {admitted} AND {verified}
      AND EXISTS (SELECT 1 FROM sessions WHERE id = @session_id)

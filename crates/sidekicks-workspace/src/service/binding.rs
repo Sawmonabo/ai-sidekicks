@@ -1,7 +1,7 @@
 //! Admission and the guarded insert for a session's first workspace, including an imported one.
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
@@ -20,7 +20,7 @@ use super::{
 use crate::event_emitter::{EmitWorkspaceEventInput, preparing_draft};
 use crate::git::worktree::occupancy::FolderWriteHold;
 use crate::repo::errors::RepoRefusal;
-use crate::trust_envelope::same_location;
+use crate::trust_envelope::{AdmittedExecutionRoot, same_location};
 
 /// A workspace ready to enter the same transaction as its imported session.
 /// Keep the folder hold alive until the append settles.
@@ -37,15 +37,32 @@ pub(super) struct PendingBinding {
 }
 
 impl WorkspaceService {
-    /// Verifies that an existing working folder can be reused by a new session on this mount.
+    /// The folder a new session would bind on this mount, using the attached
+    /// checkout when no directory is named. Fails if the mount or folder is unavailable.
     pub async fn check_binding(
         &self,
         repo_mount_id: RepoMountId,
-        directory: &Path,
-    ) -> Result<(), WorkspaceServiceError> {
+        directory: Option<&Path>,
+    ) -> Result<PathBuf, WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
-        self.admit_on_healthy_mount(&mount, directory, None).await?;
-        Ok(())
+        let (_, path) = self.resolve_binding(&mount, directory).await?;
+        Ok(path)
+    }
+
+    // A linked checkout can have a different root from the main repository.
+    async fn resolve_binding(
+        &self,
+        mount: &AttachedMount,
+        directory: Option<&Path>,
+    ) -> Result<(AdmittedExecutionRoot, PathBuf), WorkspaceServiceError> {
+        let picked = directory.unwrap_or(&mount.local_path);
+        let admitted = self.admit_on_healthy_mount(mount, picked, None).await?;
+        let root = if directory.is_some() {
+            admitted.execution_root.clone()
+        } else {
+            admitted.checkout_root.clone()
+        };
+        Ok((admitted, root))
     }
 
     /// Admit an imported project's working folder before the session exists. The ordinary bind
@@ -93,10 +110,7 @@ impl WorkspaceService {
             named_folder,
             workflow_run_id,
         } = *target;
-        // A bind that names no folder roots at the working tree the person attached, never at the
-        // repository's main checkout.
-        let picked = named_folder.unwrap_or(&mount.local_path);
-        let admitted = self.admit_on_healthy_mount(mount, picked, None).await?;
+        let (admitted, bound_root) = self.resolve_binding(mount, named_folder).await?;
         let place = mount.place.as_ref();
         let owner = self
             .bound_checkout(mount.id, place, &admitted.checkout_root, None)
@@ -108,7 +122,7 @@ impl WorkspaceService {
             .hold_folder_for_write(&self.resolver.git, place, &admitted.checkout_root)
             .await
             .map_err(WorkspaceServiceError::Folder)?;
-        let current = self.admit_on_healthy_mount(mount, picked, None).await?;
+        let (current, _) = self.resolve_binding(mount, named_folder).await?;
         if !same_location(place, &current.checkout_root, &admitted.checkout_root)
             || !same_location(place, &current.execution_root, &admitted.execution_root)
         {
@@ -127,16 +141,12 @@ impl WorkspaceService {
         {
             return Err(super::root_mismatch().into());
         }
-        let bound_root = if named_folder.is_some() {
-            &admitted.execution_root
-        } else {
-            &admitted.checkout_root
-        };
         let workspace_id = new_workspace_id();
         let workflow_run_text = workflow_run_id.map(|workflow_run_id| workflow_run_id.text());
         let mut bindings = Vec::from(owner_bindings(owner.as_ref()));
         bindings.extend([
             text_binding("@mount_root", &mount.canonical_root.to_string_lossy()),
+            text_binding("@local_path", &mount.local_path.to_string_lossy()),
             (Cow::Borrowed("@place"), place_value(place)),
             nullable_text_binding(
                 "@common",

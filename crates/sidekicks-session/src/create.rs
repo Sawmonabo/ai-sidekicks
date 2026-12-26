@@ -66,7 +66,9 @@ use sidekicks_store::events::session::appender::{
     SessionEventLinkage,
 };
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
-use sidekicks_workspace::managed::service::{ManagedWorkspaceError, ManagedWorkspaceService};
+use sidekicks_workspace::managed::service::{
+    ManagedWorkspace, ManagedWorkspaceError, ManagedWorkspaceService,
+};
 use sidekicks_workspace::repo::errors::RepoRefusal;
 use sidekicks_workspace::schema::MountOrigin;
 use sidekicks_workspace::service::{WorkspaceService, WorkspaceServiceError};
@@ -518,8 +520,6 @@ impl SessionCreation {
         new_session: &mut NewSession<'_>,
         account: ResolvedAccount,
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
-        let session_id = new_session.session_id;
-        let _being_created = ChatBeingCreated::enter(&self.chats_being_created, session_id);
         let place = match &new_session.place {
             Some(place) => Some(place.clone()),
             None => {
@@ -527,16 +527,31 @@ impl SessionCreation {
                     .await?
             }
         };
+        self.create_in_chat(new_session.session_id, place, async |workspace| {
+            new_session.place = workspace.place.clone();
+            self.append_created(new_session, account).await
+        })
+        .await
+    }
+
+    // A repair without an invoking lead must read its provider settings in this
+    // workspace. Keep the same ownership and cleanup through that read and birth.
+    async fn create_in_chat<T>(
+        &self,
+        session_id: SessionId,
+        place: Option<Place>,
+        append: impl AsyncFnOnce(&ManagedWorkspace) -> Result<T, SessionCreateError>,
+    ) -> Result<T, SessionCreateError> {
+        let _being_created = ChatBeingCreated::enter(&self.chats_being_created, session_id);
         let workspace = self
             .managed_workspaces
             .create(session_id, place.as_ref())
             .await?;
-        new_session.place = workspace.place;
-        match self.append_created(new_session, account).await {
+        match append(&workspace).await {
             Ok(born) => Ok(born),
             Err(creation) => match self
                 .managed_workspaces
-                .delete(session_id, new_session.place.as_ref())
+                .delete(session_id, workspace.place.as_ref())
                 .await
             {
                 Ok(()) => Err(creation),
@@ -557,7 +572,10 @@ impl SessionCreation {
         mut account: ResolvedAccount,
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
         loop {
-            match self.append_created_once(new_session, account, None).await {
+            match self
+                .append_created_once(new_session, account, None, Vec::new())
+                .await
+            {
                 Err(SessionCreateError::LeadAccountChanged)
                     if new_session.agent.resolved_configuration.is_none() =>
                 {
@@ -570,24 +588,26 @@ impl SessionCreation {
         }
     }
 
-    // A hand-off also guards its catalog generation. Only its caller knows how to
-    // resolve the lead again when the default model comes from another account.
+    // A hand-off or repair that used personal settings also guards the credential
+    // generation. Its caller knows how to resolve a lead again on another account.
     async fn append_created_once(
         &self,
         new_session: &NewSession<'_>,
         account: ResolvedAccount,
         credential: Option<WriteStatement>,
+        folder_guards: Vec<WriteStatement>,
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
         let target = &new_session.target;
         let (lead_binding, draft, mut linkage) = created_event(new_session, &account)?;
+        // A repair link is the final birth statement, before any credential check.
+        let birth_count = linkage.transactional_prelude.len();
         let credential_index = credential.map(|guard| {
-            let index = linkage.transactional_prelude.len();
             linkage.transactional_prelude.push(guard);
-            index
+            birth_count
         });
+        linkage.transactional_prelude.extend(folder_guards);
         #[cfg(test)]
         self.created_append_pause.pass().await;
-        let guard_count = linkage.transactional_prelude.len();
         let appended = self.appender.append(draft, linkage).await;
         let Err(error) = appended else {
             return Ok((lead_binding, account.provider_account_id));
@@ -620,7 +640,7 @@ impl SessionCreation {
             )
             .with_detail(json!({ "groupId": group_id }))
             .into(),
-            (Some(index), _, _) if new_session.repair.is_some() && index + 1 == guard_count => {
+            (Some(index), _, _) if new_session.repair.is_some() && index + 1 == birth_count => {
                 DomainError::new(
                     "The failed step is no longer available.",
                     RefusalCode::WorkflowStepNotFound,

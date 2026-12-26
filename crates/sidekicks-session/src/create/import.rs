@@ -192,6 +192,7 @@ impl SessionCreation {
         let LeadReading {
             requested_level,
             response: reading,
+            ..
         } = reading;
         let lead = SessionLead {
             provider_name: provider.clone(),

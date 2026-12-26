@@ -4,12 +4,12 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::account::record::{
-    ProviderAccountHealthState, ProviderAccountId,
-};
+use sidekicks_contracts::provider::account::record::ProviderAccountHealthState;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::directory::SessionLead as LeadSettings;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -20,7 +20,7 @@ use sidekicks_provider::account::resolver::{
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
+use sidekicks_provider::driver::contract::params_and_results::{LeadReading, ListModelsParams};
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::session_control::{
     StartingLevel, StartingLevelParams, permission_level_not_offered,
@@ -29,15 +29,15 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
 use super::{SessionCreateError, SessionCreation};
-use crate::directory::provider_port::read_run_folder_on;
+use crate::directory::provider_port::{read_run_folder_on, run_folder_guard};
 use crate::permission_level::{SessionPermission, read_session_permission_level};
 use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision};
 use crate::run::stored_leg::{read_lead_binding_on, runtime_payer_guard};
 
 /// Which choice governs the next step in the session.
 pub(super) enum StartChoice {
-    /// The draft folder and optional permission choice.
-    Draft(PathBuf, Option<PermissionLevel>),
+    /// The draft's optional permission choice.
+    Draft(Option<PermissionLevel>),
     /// The approved level at first activation.
     HandOff(PermissionLevel),
     /// The live session's own binding and current level before its seed.
@@ -106,32 +106,28 @@ impl StartTarget {
                     RefusalCode::ProviderAccountNotRegistered,
                 )
             })?;
-        let (folder, requested, exact) = match choice {
-            StartChoice::Draft(path, requested) => (path, requested, false),
-            StartChoice::HandOff(_) | StartChoice::Seed => {
-                let folder = read_run_folder_on(snapshot, id, None)?.ok_or_else(|| {
-                    DomainError::new(
-                        "The fresh session's folder is no longer attached.",
-                        RefusalCode::RepoMountNotFound,
-                    )
-                })?;
-                guards.push(folder.guard(id));
-                let level = if let StartChoice::HandOff(level) = choice {
-                    level
-                } else {
-                    let stored = read_session_permission_level(snapshot, &id)?;
-                    guards.push(level_guard(id, stored));
-                    stored
-                };
-                (folder.path, Some(level), true)
+        let folder = read_run_folder_on(snapshot, id, None)?.ok_or_else(|| {
+            DomainError::new(
+                "The fresh session's folder is no longer attached.",
+                RefusalCode::RepoMountNotFound,
+            )
+        })?;
+        let (requested, exact) = match choice {
+            StartChoice::Draft(requested) => (requested, false),
+            StartChoice::HandOff(level) => (Some(level), true),
+            StartChoice::Seed => {
+                let stored = read_session_permission_level(snapshot, &id)?;
+                guards.push(level_guard(id, stored));
+                (Some(stored), true)
             }
         };
+        guards.push(run_folder_guard(id, folder.place.as_ref(), &folder.path));
         Ok(Self {
             id,
             lead,
             payer,
             guards,
-            folder,
+            folder: folder.path,
             requested,
             exact,
         })
@@ -152,8 +148,10 @@ impl StartTarget {
                 .check_destination_model(
                     driver.as_ref(),
                     self.id,
-                    &self.lead,
-                    &self.payer.account_id,
+                    self.lead.agent_id,
+                    &super::session_lead(binding),
+                    &self.payer,
+                    None,
                 )
                 .await?;
             creation.enabled_settings(provider).await?;
@@ -218,28 +216,39 @@ pub struct SeedDestination {
 }
 
 impl SessionCreation {
-    /// Check a retained model on the destination account before carrying it over.
+    /// Require the selected model and window on the destination account. A
+    /// provider can resolve a personal model without offering it in the catalog.
     /// Some catalogs encode a larger window directly in the model id.
     pub(super) async fn check_destination_model(
         &self,
         driver: &dyn ProviderDriver,
         id: SessionId,
-        lead: &SessionLead,
-        payer: &ProviderAccountId,
+        agent_id: AgentId,
+        lead: &LeadSettings,
+        payer: &RegisteredAccount,
+        reading: Option<&LeadReading>,
     ) -> Result<(), SessionCreateError> {
-        let binding = &lead.binding;
-        self.enabled_settings(&binding.provider_name).await?;
-        let rows = driver
-            .list_models(ListModelsParams {
-                session_id: Some(id),
-                provider_account_id: Some(payer.clone()),
+        self.enabled_settings(&payer.provider).await?;
+        let offered = reading
+            .filter(|read| {
+                read.response.model_id == lead.model_id
+                    && read.response.larger_window == lead.larger_window
             })
-            .await?;
-        let model = binding.model_id.as_str();
-        let offered = rows.iter().any(|row| {
-            row.id.as_str() == model && (binding.larger_window.is_none() || row.larger_window)
-        });
-        ProviderAxisInvalid::check_model_listed(lead.agent_id, model, offered)
+            .and_then(|read| read.model_offered);
+        let offered = match offered {
+            Some(listed) => listed,
+            None => driver
+                .list_models(ListModelsParams {
+                    session_id: Some(id),
+                    provider_account_id: Some(payer.account_id.clone()),
+                })
+                .await?
+                .iter()
+                .any(|row| {
+                    row.id == lead.model_id && (lead.larger_window.is_none() || row.larger_window)
+                }),
+        };
+        ProviderAxisInvalid::check_model_listed(agent_id, lead.model_id.as_str(), offered)
             .map_err(DriverError::from)?;
         Ok(())
     }

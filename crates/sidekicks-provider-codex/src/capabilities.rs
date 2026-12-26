@@ -102,21 +102,39 @@ pub(crate) async fn read_codex_service_model_catalog<'a>(
     Ok(read_catalog(connection.into(), None).await?.models)
 }
 
+/// The lead selection and the evidence obtained while resolving it.
+pub(crate) struct CodexLeadModel {
+    /// The requested, personal or default model.
+    pub(crate) id: CatalogText,
+    /// The personal or model default effort.
+    pub(crate) effort: Option<CatalogText>,
+    /// Whether the selected model appeared when this read needed a catalog.
+    pub(crate) listed: Option<bool>,
+}
+
 /// The selected model and its default effort, using the catalog's default row only where no
 /// model was selected. Fails on an unreadable catalog or a missing default when one is needed.
 pub(crate) async fn read_codex_lead_model(
     connection: CodexRequests<'_>,
     selected: Option<CatalogText>,
     effort: Option<CatalogText>,
-) -> Result<(CatalogText, Option<CatalogText>), DriverError> {
+) -> Result<CodexLeadModel, DriverError> {
     if let (Some(model), Some(effort)) = (&selected, &effort) {
-        return Ok((model.clone(), Some(effort.clone())));
+        return Ok(CodexLeadModel {
+            id: model.clone(),
+            effort: Some(effort.clone()),
+            listed: None,
+        });
     }
     let catalog = read_catalog(connection, selected).await?;
     let Some(model) = catalog.selected_model else {
         return Err(catalog.unreadable("the catalog names no default model"));
     };
-    Ok((model, effort.or(catalog.selected_effort)))
+    Ok(CodexLeadModel {
+        listed: Some(catalog.seen_ids.contains(model.as_str())),
+        id: model,
+        effort: effort.or(catalog.selected_effort),
+    })
 }
 
 /// Reads the selected model’s access programs and speed choices in one catalog traversal.

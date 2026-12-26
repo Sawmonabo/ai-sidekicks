@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use futures::FutureExt as _;
@@ -36,7 +36,7 @@ use sidekicks_contracts::session::events::SessionLifecycleChangePayload;
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::id::{ClientUuid, UuidText};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -44,7 +44,9 @@ use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
+};
 use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::session_read_bound;
@@ -55,7 +57,7 @@ use sidekicks_workspace::service::WorkspaceServiceError;
 use super::destination::{StartChoice, StartTarget};
 use crate::changes::UnarchivedCreateListener;
 use crate::console_state::session_mode_change_statement;
-use crate::create::hand_off::HandOffStepFailure;
+use crate::create::hand_off::{HandOffFolder, HandOffStepFailure};
 use crate::create::{SessionCreateError, SessionCreation, project_folder_not_attached};
 use crate::groups::store::session_group_placement_statement;
 use crate::permission_level::{SessionPermission, permission_level_change_statement};
@@ -82,7 +84,9 @@ static SELECT_PROVISIONING_CREATES_SQL: LazyLock<String> = LazyLock::new(|| {
 // by a plan, or its project's attached mount, which a project still cloning has not yet.
 static SELECT_SESSION_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, canonical_root FROM repo_mounts
+        "SELECT id, canonical_root, local_path,
+          COALESCE(place, (SELECT place FROM projects WHERE id = @projectId)) AS mount_place
+   FROM repo_mounts
   WHERE state = '{attached}'
     AND CASE WHEN @projectId IS NULL
              THEN id IN (SELECT repo_mount_id FROM managed_folder_holds
@@ -264,6 +268,57 @@ pub struct SessionFinishFailure {
     pub failure: Box<SessionCreateError>,
 }
 
+// The mount that a fresh session will bind, even if its planning session
+// no longer has a live workspace.
+pub(super) struct SessionMount {
+    id: RepoMountId,
+    root: PathBuf,
+    local_path: PathBuf,
+    pub(super) place: Option<Place>,
+}
+
+impl SessionMount {
+    // Only an attachment made at the main root itself proves that its
+    // implicit checkout is the planning folder without another admission.
+    pub(super) fn names_default(&self, directory: &Path) -> bool {
+        self.local_path.as_os_str() == self.root.as_os_str()
+            && self.root.as_os_str() == directory.as_os_str()
+    }
+
+    pub(super) fn guard(
+        &self,
+        session_id: SessionId,
+        project_id: Option<ProjectId>,
+    ) -> WriteStatement {
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT 1 FROM ({}) WHERE id = @mountId
+                   AND canonical_root = @root AND local_path = @local AND mount_place IS @place",
+                *SELECT_SESSION_MOUNT_SQL
+            )
+        });
+        let project = project_id.map(|id| id.text());
+        WriteStatement {
+            sql: Cow::Borrowed(&SQL),
+            bindings: StatementBindings::Named(vec![
+                nullable_text_binding("@projectId", project.as_ref().map(UuidText::as_str)),
+                text_binding("@sessionId", session_id.text().as_str()),
+                text_binding("@mountId", self.id.text().as_str()),
+                text_binding("@root", &self.root.to_string_lossy()),
+                text_binding("@local", &self.local_path.to_string_lossy()),
+                (Cow::Borrowed("@place"), place_value(self.place.as_ref())),
+            ]),
+            expected_row_count: Some(1),
+        }
+    }
+}
+
+// Only a directory outside the live trees allows a bind at the mount root.
+fn optional_folder_gone(error: &WorkspaceServiceError) -> bool {
+    matches!(error, WorkspaceServiceError::Refused(refusal)
+        if refusal.code == RefusalCode::RepoMountOutsideTrustEnvelope)
+}
+
 impl SessionCreation {
     /// Finishes what a stop left of the creates: the managed workspace of each chat never born is
     /// removed with its mount, but for one whose create runs now, then every session left
@@ -324,14 +379,14 @@ impl SessionCreation {
         &self,
         session: &SessionToFinish,
     ) -> Result<SessionState, HandOffStepFailure> {
-        let Some(working_folder) = self
+        if !self
             .bind_session(session)
             .await
             .map_err(failed_at(PlanHandOffStep::Bind))?
-        else {
+        {
             return Ok(SessionState::Provisioning);
-        };
-        self.activate_at_level(session, None, session.session_mode, working_folder)
+        }
+        self.activate_at_level(session, None, session.session_mode)
             .await
             .map_err(failed_at(PlanHandOffStep::Activation))
     }
@@ -344,14 +399,13 @@ impl SessionCreation {
         session: &SessionToFinish,
         exact: Option<PermissionLevel>,
         mode: Option<SessionMode>,
-        working_folder: PathBuf,
     ) -> Result<SessionState, SessionCreateError> {
         let id = session.session_id;
         let mut retried = false;
         loop {
             let choice = match exact {
                 Some(level) => StartChoice::HandOff(level),
-                None => StartChoice::Draft(working_folder.clone(), session.permission_level),
+                None => StartChoice::Draft(session.permission_level),
             };
             let mut target = self
                 .reads
@@ -398,25 +452,53 @@ impl SessionCreation {
         }
     }
 
+    /// Resolve the same optional checkout as bind before reading a provider's
+    /// personal settings. Fails if the workspace service refuses the checkout.
+    pub(super) async fn hand_off_folder(
+        &self,
+        selected: SessionMount,
+        directory: &mut Option<PathBuf>,
+    ) -> Result<HandOffFolder, SessionCreateError> {
+        let mount = selected.id;
+        let path = match self
+            .workspaces
+            .check_binding(mount, directory.as_deref())
+            .await
+        {
+            Ok(path) => path,
+            Err(error) if directory.is_some() && optional_folder_gone(&error) => {
+                *directory = None;
+                self.workspaces.check_binding(mount, None).await?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(HandOffFolder {
+            mount,
+            place: selected.place,
+            path,
+        })
+    }
+
     /// Binds the session in the folder its create recorded, or at its mount's root when it
     /// recorded none or the bind refuses an optional folder `repoMount.outsideTrustEnvelope`, as it
-    /// refuses a folder no longer a live tree of the mount. Answers the bound folder or `None`
-    /// with nothing bound while its project is still cloning. Fails with
+    /// refuses a folder no longer a live tree of the mount. Returns false only
+    /// while the project is still cloning. Fails with
     /// [`SessionCreateError::ChatWithoutMount`] for a chat holding no managed folder, refuses
     /// `repoMount.notFound` for a project with no attached folder, and fails as the bind does, a
     /// folder whose read timed out among them.
     pub(super) async fn bind_session(
         &self,
         session: &SessionToFinish,
-    ) -> Result<Option<PathBuf>, SessionCreateError> {
+    ) -> Result<bool, SessionCreateError> {
         let session_id = session.session_id;
         let project_id = session.project_id;
-        let Some((repo_mount_id, working_folder)) =
-            self.read_session_mount(session_id, project_id).await?
+        let Some(SessionMount {
+            id: repo_mount_id, ..
+        }) = self.read_session_mount(session_id, project_id).await?
         else {
             return match project_id {
                 None => Err(SessionCreateError::ChatWithoutMount { session_id }),
-                Some(project_id) if self.is_project_cloning(project_id).await? => Ok(None),
+                Some(project_id) if self.is_project_cloning(project_id).await? => Ok(false),
                 Some(project_id) => Err(project_folder_not_attached(project_id).into()),
             };
         };
@@ -428,19 +510,17 @@ impl SessionCreation {
         };
         match self.workspaces.bind(&request).await {
             Ok(_) => {}
-            Err(WorkspaceServiceError::Refused(refusal))
+            Err(error)
                 if request.directory.is_some()
                     && !session.directory_required
-                    && refusal.code == RefusalCode::RepoMountOutsideTrustEnvelope =>
+                    && optional_folder_gone(&error) =>
             {
                 request.directory = None;
                 self.workspaces.bind(&request).await?;
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(Some(request.directory.map_or(working_folder, |path| {
-            PathBuf::from(path.as_str())
-        })))
+        Ok(true)
     }
 
     /// Sets the session active at `level` and `mode`, placed in the group it asked for, with
@@ -600,11 +680,11 @@ impl SessionCreation {
             .await
     }
 
-    async fn read_session_mount(
+    pub(super) async fn read_session_mount(
         &self,
         session_id: SessionId,
         project_id: Option<ProjectId>,
-    ) -> Result<Option<(RepoMountId, PathBuf)>, SessionCreateError> {
+    ) -> Result<Option<SessionMount>, SessionCreateError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
                 let project = project_id.map(|project_id| project_id.text().as_str().to_owned());
@@ -616,10 +696,12 @@ impl SessionCreation {
                             "@sessionId": session_id.text().as_str(),
                         },
                         |row| {
-                            Ok((
-                                text_column(row, 0, |text| RepoMountId::new(&text))?,
-                                PathBuf::from(row.get::<_, String>(1)?),
-                            ))
+                            Ok(SessionMount {
+                                id: text_column(row, 0, |text| RepoMountId::new(&text))?,
+                                root: PathBuf::from(row.get::<_, String>(1)?),
+                                local_path: PathBuf::from(row.get::<_, String>(2)?),
+                                place: place_column(row, 3)?,
+                            })
                         },
                     )
                     .optional()?)

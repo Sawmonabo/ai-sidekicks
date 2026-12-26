@@ -160,6 +160,7 @@ impl ClaudeDriver {
             .collect();
         let bound = context.and_then(|value| value.compaction);
         Ok(LeadReading {
+            model_offered: None,
             requested_level: starting.requested_level,
             response: ProviderLeadReadResponse {
                 model_id,

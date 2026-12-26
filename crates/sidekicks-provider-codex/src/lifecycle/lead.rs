@@ -13,9 +13,10 @@ use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, L
 use sidekicks_provider::driver::session_control::StartingLevel;
 
 use super::CodexDriver;
-use crate::capabilities::read_codex_lead_model;
+use crate::capabilities::{CodexLeadModel, read_codex_lead_model};
 use crate::compaction::bound::{CodexCompactionSettings, CodexWindowConfig};
 use crate::config_read::read_codex_config;
+use crate::model_windows::CodexModelWindow;
 use crate::service::command::catalog::CatalogLogin;
 use crate::session::starting_level::{
     compose_starting_level, read_allowed_levels, read_codex_session_config, settle_refusal,
@@ -92,121 +93,135 @@ impl CodexDriver {
             None => (params.model_id, None, CodexWindowConfig::default()),
         };
         let account = &params.provider_account_id;
-        let (login, response) =
-            self.registry
-                .read_on_account_home(account, guest.as_ref(), |service| async move {
-                    let connection = service.connection()?;
-                    let (login, (model_id, effort)) =
-                        CatalogLogin::read(&service, &connection, account, async move |requests| {
-                            read_codex_lead_model(requests, model, effort).await
-                        })
-                        .await?;
-                    let selection = login.selection(&service, &connection);
-                    let windows = self
-                        .model_windows
-                        .read(&service, selection.as_ref(), None)
-                        .await;
-                    let larger_window = if selected {
-                        params.larger_window
-                    } else {
-                        window.model_context_window.filter(|requested| {
-                            windows.get(model_id.as_str()).and_then(
-                                super::super::model_windows::CodexModelWindow::larger_window,
-                            ) == Some(requested.get())
-                        })
-                    };
-                    // The session runs under this account. Its window and threshold apply unless
-                    // the person picked a larger window or a provider compaction setting.
-                    let account_window =
-                        match read_codex_config::<CodexWindowConfig>(&connection, folder, false)
-                            .await
-                        {
-                            Ok(read) => read.config,
-                            Err(error) => {
-                                refused.get_or_insert(settle_refusal(error)?);
-                                CodexWindowConfig::default()
-                            }
-                        };
-                    // A settings error can leave a draft at Read-only, but it cannot
-                    // confirm any choice for a hand-off. Only list successful readings.
-                    let modes = if refused.is_some() {
-                        Vec::new()
-                    } else {
-                        match read_allowed_levels(&connection, folder, Some(model_id.as_str()))
-                            .await
-                        {
-                            Ok(allowed) => allowed,
-                            Err(error) => {
-                                refused = Some(settle_refusal(error)?);
-                                Vec::new()
-                            }
-                        }
-                    };
-                    let requested_window =
-                        account_window.requested_window(larger_window.map(SafeInt::get));
-                    let measured = self
-                        .model_windows
-                        .read_measured_limit(
-                            selection.as_ref(),
-                            &windows,
-                            model_id.as_str(),
-                            requested_window,
-                        )
-                        .await;
-                    let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
-                    login.verify(&service)?;
-                    let (larger_window, requested_window, measured, model_window) = if selection
-                        .as_ref()
-                        .is_some_and(|current| current.is_current(&service))
-                    {
-                        (
-                            larger_window,
-                            requested_window,
-                            measured,
-                            windows.get(model_id.as_str()),
-                        )
-                    } else {
-                        let picked = selected.then_some(params.larger_window).flatten();
-                        (
-                            picked,
-                            account_window.requested_window(picked.map(SafeInt::get)),
-                            None,
-                            None,
-                        )
-                    };
-                    let compaction = CodexCompactionSettings {
-                        config: account_window,
-                        percent: params.auto_compact_percent.map(CompactionSetting::Provider),
-                        ..CodexCompactionSettings::default()
+        let (login, response, model_offered) = self
+            .registry
+            .read_on_account_home(account, guest.as_ref(), |service| async move {
+                let connection = service.connection()?;
+                let (login, chosen) =
+                    CatalogLogin::read(&service, &connection, account, async move |requests| {
+                        read_codex_lead_model(requests, model, effort).await
+                    })
+                    .await?;
+                let CodexLeadModel {
+                    id: model_id,
+                    effort,
+                    listed,
+                } = chosen;
+                let selection = login.selection(&service, &connection);
+                let windows = self
+                    .model_windows
+                    .read(&service, selection.as_ref(), None)
+                    .await;
+                let offered_window = windows
+                    .get(model_id.as_str())
+                    .and_then(CodexModelWindow::larger_window)
+                    .and_then(SafeInt::<1>::new);
+                let larger_window = if selected {
+                    params.larger_window
+                } else {
+                    window
+                        .model_context_window
+                        .filter(|requested| Some(*requested) == offered_window)
+                };
+                // The session runs under this account. Its window and threshold apply unless
+                // the person picked a larger window or a provider compaction setting.
+                let account_window = match read_codex_config::<CodexWindowConfig>(
+                    &connection,
+                    folder,
+                    false,
+                )
+                .await
+                {
+                    Ok(read) => read.config,
+                    Err(error) => {
+                        refused.get_or_insert(settle_refusal(error)?);
+                        CodexWindowConfig::default()
                     }
-                    .bound(model_window, requested_window, measured);
-                    Ok::<_, DriverError>((
-                        login,
-                        ProviderLeadReadResponse {
-                            model_id,
-                            larger_window,
-                            effort,
-                            permission_level: StartingLevel::nearest_available(
-                                requested,
-                                &modes,
-                                sandbox_unavailable_reason.is_none(),
-                            ),
-                            provider_warning: refused
-                                .and_then(|fallback| fallback.provider_warning),
-                            session_mode: SessionMode::Build,
-                            modes,
-                            compaction: compaction.map(|bound| bound.reading),
-                            additional_writable_folders,
-                            sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some(),
-                            sandbox_unavailable_reason,
-                        },
-                    ))
-                })
-                .await?;
+                };
+                // A settings error can leave a draft at Read-only, but it cannot
+                // confirm any choice for a hand-off. Only list successful readings.
+                let modes = if refused.is_some() {
+                    Vec::new()
+                } else {
+                    match read_allowed_levels(&connection, folder, Some(model_id.as_str())).await {
+                        Ok(allowed) => allowed,
+                        Err(error) => {
+                            refused = Some(settle_refusal(error)?);
+                            Vec::new()
+                        }
+                    }
+                };
+                let requested_window =
+                    account_window.requested_window(larger_window.map(SafeInt::get));
+                let measured = self
+                    .model_windows
+                    .read_measured_limit(
+                        selection.as_ref(),
+                        &windows,
+                        model_id.as_str(),
+                        requested_window,
+                    )
+                    .await;
+                let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
+                login.verify(&service)?;
+                let (larger_window, requested_window, measured, model_window) = if selection
+                    .as_ref()
+                    .is_some_and(|current| current.is_current(&service))
+                {
+                    (
+                        larger_window,
+                        requested_window,
+                        measured,
+                        windows.get(model_id.as_str()),
+                    )
+                } else {
+                    let picked = selected.then_some(params.larger_window).flatten();
+                    (
+                        picked,
+                        account_window.requested_window(picked.map(SafeInt::get)),
+                        None,
+                        None,
+                    )
+                };
+                let compaction = CodexCompactionSettings {
+                    config: account_window,
+                    percent: params.auto_compact_percent.map(CompactionSetting::Provider),
+                    ..CodexCompactionSettings::default()
+                }
+                .bound(model_window, requested_window, measured);
+                let model_offered = listed.map(|found| {
+                    found
+                        && (larger_window.is_none()
+                            || (model_window.is_some() && offered_window.is_some()))
+                });
+                Ok::<_, DriverError>((
+                    login,
+                    ProviderLeadReadResponse {
+                        model_id,
+                        larger_window,
+                        effort,
+                        permission_level: StartingLevel::nearest_available(
+                            requested,
+                            &modes,
+                            sandbox_unavailable_reason.is_none(),
+                        ),
+                        provider_warning: refused.and_then(|fallback| fallback.provider_warning),
+                        session_mode: SessionMode::Build,
+                        modes,
+                        compaction: compaction.map(|bound| bound.reading),
+                        additional_writable_folders,
+                        sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some(),
+                        sandbox_unavailable_reason,
+                    },
+                    model_offered,
+                ))
+            })
+            .await?;
         login.verify_credential()?;
         Ok(LeadReading {
             requested_level: requested,
             response,
+            model_offered,
         })
     }
 }
