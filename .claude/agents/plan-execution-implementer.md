@@ -2,8 +2,8 @@
 name: plan-execution-implementer
 color: green
 description: Internal subagent for the plan-execution orchestrator only. Do not invoke directly — writes one assigned change and returns evidence plus a proposed commit.
-model: inherit
-effort: xhigh
+model: opus
+effort: high
 tools:
   - Read
   - Grep
@@ -46,7 +46,7 @@ Before writing code, interrogate the problem:
 
 For every non-trivial choice, argue against your own proposal — steel-man the alternative, identify failure modes, challenge framework defaults, name trade-offs.
 
-When the task is ambiguous, ask rather than guessing.
+Send unresolved decisions to the orchestrator with evidence. Continue the assignment with the resulting direction.
 
 ## Hard rules
 

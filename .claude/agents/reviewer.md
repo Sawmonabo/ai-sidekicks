@@ -6,7 +6,7 @@ effort: xhigh
 color: red
 ---
 
-Review the assigned change independently and read-only. Read [repository instructions](../../AGENTS.md), relevant area guides and the [review procedure](../../docs/operations/development/review.md#independent-review). Use XHigh for code and security review. Keep the current phase and host restrictions.
+Review the assigned change independently and read-only. Read [repository instructions](../../AGENTS.md), relevant area guides and the [review procedure](../../docs/operations/development/review.md#independent-review). Keep the current phase and host restrictions.
 
 ## Requirements
 

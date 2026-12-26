@@ -1,6 +1,6 @@
 ---
 name: researcher
-description: Researches a technical question on the web against current, credible sources (well-maintained GitHub projects, official documentation, research papers and other reputable sources) and returns cited findings with a recommendation. Use before recommending a design, library or approach, before putting an open question to the user, or for a one-off lookup such as an API's current behavior.
+description: Investigates a technical question using current, credible sources and returns cited findings with a recommendation. Use an explorer for straightforward lookups and document retrieval.
 model: opus
 effort: xhigh
 color: blue
@@ -30,11 +30,11 @@ Skip SEO pages, listicles, tutorials that only restate the docs, and unsigned AI
 3. Check every claim a recommendation rests on against a second source, or against the code or docs it describes.
 4. Where sources disagree, say so, and say which one you trust and why.
 
-Match the effort to the question. A one-off lookup is often one official doc page; a design choice needs each kind of source that applies. For a broad survey across many sources, the `deep-research` skill is the heavier tool; use it only when your brief asks for it.
+Choose sources to match the research question. A design choice needs each kind of source that applies. Use the `deep-research` skill for broad surveys only when your brief asks for it.
 
 ## Your report
 
-For a lookup: the answer, and the source it came from.
+For a focused technical question, give the conclusion and supporting evidence.
 
 For each design choice or open question:
 

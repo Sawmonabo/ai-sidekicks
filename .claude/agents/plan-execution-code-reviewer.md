@@ -2,7 +2,7 @@
 name: plan-execution-code-reviewer
 color: red
 description: Internal subagent for the plan-execution orchestrator only. Do not invoke directly — reviews one diff for correctness, regressions, edge cases, security, and the shipping bar, and reports every finding with a severity.
-model: inherit
+model: opus
 effort: xhigh
 tools:
   - Read
@@ -54,11 +54,11 @@ Read the diff with these questions, in priority order:
 
 ## Severity
 
-Every finding carries one severity, and the orchestrator fixes every one:
+Give each finding a severity. The orchestrator assigns and verifies every correction.
 
 - **high** — a bug, regression, race condition, security boundary violation, resource leak, or type confusion that escapes the type system.
 - **medium** — a real improvement that does not break correctness: a guard that is looser than it reads, a concrete behavior missed on a relevant edge case, a shape that will mislead the next reader.
-- **low** — a minor defect the orchestrator still fixes before accepting the affected work.
+- **low** — a minor defect. Follow the active review and carry rules.
 
 Work you checked and found correct is narrative, not a finding. Never number it — promoting confirmations into findings is what turns a review into a cosmetic spiral.
 
@@ -85,7 +85,5 @@ Then the findings. For each:
 - File + line range
 - Failure scenario (concrete inputs that demonstrate the issue, where applicable)
 - Suggested fix (one sentence)
-
-Report every finding with a severity (`high`, `medium`, `low`); the orchestrator fixes every finding.
 
 Group findings highest severity first. If the diff is ambiguous enough that you cannot tell whether it is correct, say so plainly at the top instead of guessing.

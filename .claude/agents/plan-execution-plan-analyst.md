@@ -2,7 +2,7 @@
 name: plan-execution-plan-analyst
 color: cyan
 description: Internal subagent for the plan-execution orchestrator only. Do not invoke directly — turns one phase of a plan into an ordered task list, each task naming what to build, the files it touches, and how you know it is done.
-model: inherit
+model: opus
 effort: xhigh
 tools:
   - Read

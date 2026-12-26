@@ -13,7 +13,7 @@ Follow these links when the condition applies, including from a root checkout. R
 - Under `crates/` read [Rust and bindings](crates/AGENTS.md) and the crate's own instructions. Under `apps/desktop/` read [desktop](apps/desktop/AGENTS.md).
 - Before writing or reviewing a screen, control, message or other visible behavior, follow the [design rules](#design-rules), including for text a service sends to the screen.
 - For code, read [code conventions](#code-conventions). For other decisions read the relevant [contract](docs/operations/development/changes.md#contracts), [removal](docs/operations/development/changes.md#removal), [dependency](docs/operations/development/changes.md#dependencies), [resource](docs/operations/development/changes.md#resources) or [documentation](docs/operations/development/changes.md#docs) rules.
-- For assignments, review, validation or integration, follow the relevant step of [working together](docs/operations/development/review.md). Give each agent the applicable instructions and decisions, file ownership, restrictions and proof owed.
+- For assignments, review, validation or integration, follow the relevant step of [working together](docs/operations/development/review.md). Use the user's current orchestration rules to select each role, model and effort. Give each agent the applicable instructions and decisions, file ownership, restrictions and proof owed.
 
 ## Engineering rules
 

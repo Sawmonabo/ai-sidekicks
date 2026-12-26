@@ -27,7 +27,7 @@ It checks four things (see [`references/preflight.md`](references/preflight.md))
 
 - **plan-analyst** turns the phase section into a task list: task, files, done-when. No YAML, no ids.
 - **implementer** writes one assigned change and proposes a commit message. Subagents do not run git; the orchestrator commits.
-- **code-reviewer** reviews the diff of one task and reports every finding with a severity. The orchestrator fixes every finding, nitpicks included. Trivial or docs-only tasks skip review.
+- **code-reviewer** independently reviews the assigned change and reports every finding with a severity. The orchestrator assigns corrections, including nits, to the original implementer and returns them to that reviewer for focused rechecks when possible.
 
 Dispatch one implementer per task. Follow the [assignment rules](../../../docs/operations/development/review.md#assignment). Order work by ownership, interface and file dependencies. Pass the current phase and user constraints to every role.
 

@@ -7,7 +7,7 @@ Use the section for the current step. The [root instructions](../../../AGENTS.md
 - Reconcile the current request, later decisions, relevant designs, existing source and expected outcomes. Give one person responsibility for the complete interaction across layers.
 - Split by dependencies and behavior first. Reserve exact files second. Search active assignments as well as the tree. Two agents editing different files can still implement the same decision. Agree on one writer for each shared change, its inputs, outputs, errors and consumers. Release dependent edits when that interface is settled. Integrate the change with all callers.
 - Give each agent the original request, controlling decisions and sources, role, phase, owner, relevant files and symbols, checkout and base revision, edit boundaries, expected behavior, permitted commands and proof owed. Include newer decisions that override older instructions. Point to the specific sections to read. Keep unrelated history out of the brief.
-- Choose the latest available model in the user's designated family. Use XHigh by default, including for architecture, research, uncertain work, reconciliation and review. High is suitable for repository search and straightforward work with a settled design. Reassign unresolved or complex work at XHigh. The lead controls dispatch and any change of role.
+- The lead selects the latest available model in the designated family and the effort specified for the role in the current orchestration instructions. Use explorers for factual lookups. Implementers return specific unresolved technical or architectural questions to the lead with evidence, then continue at their assigned effort once the decision is clear.
 - Parallel reads are safe. Keep independent work moving while the lead resolves overlap. The lead controls assignments, the Git index, shared build outputs and integration unless the user explicitly delegates them. Use one checkout where possible.
 
 ## Writing
@@ -19,7 +19,7 @@ Use the section for the current step. The [root instructions](../../../AGENTS.md
 
 ## Independent review
 
-A fresh reviewer reads the requirement and current design, the whole change and affected callers and callees. Check each interaction, including absence, denial, cancellation, retry, restart and durable result. Inspect security and resource boundaries. Apply [code conventions](conventions.md) and relevant area instructions to every reviewed file.
+Use fresh independent reviewers for new features and final integrated review. Keep the original implementer for corrections and the same reviewer for focused rechecks when possible. Read the requirement and current design, the whole change and affected callers and callees. Check each interaction, including absence, denial, cancellation, retry, restart and durable result. Inspect security and resource boundaries. Apply [code conventions](conventions.md) and relevant area instructions to every reviewed file.
 
 For each shared behavior, record a short trace in the existing report.
 
