@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::Child;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -26,11 +26,12 @@ use tokio::sync::watch;
 
 use super::{LineCapture, NotedWrapperCalls, RecordFollower, follow_channel_records, tail_output};
 use crate::command::channel::test_support::{
-    KeyPair, end_party, names_in, open_channel, own_party_test, party_command, ready_parties,
-    sealed, sent_requests, write_party_record,
+    KeyPair, admitted_party, end_party, names_in, open_channel, own_party_test, party_command,
+    ready_parties, sealed, sent_requests, write_party_record,
 };
 use crate::command::channel::{
-    ChannelKem, DaemonRequest, PartyId, PartyRecord, REQUESTS_FOLDER, record_name, write_record,
+    ChannelKem, DaemonRequest, PartyRecord, REQUESTS_FOLDER, mint_party_id, record_name,
+    write_record,
 };
 use crate::command::running_set::{
     CommandEndingAppender, CommandInput, RunningCommandFeed, RunningCommandSets, WrapperCommand,
@@ -104,7 +105,7 @@ fn acknowledged_and_go() -> Vec<DaemonRequest> {
 
 /// A party this test starts, its keys and its id, its own party under it holding `nested` where
 /// given.
-fn started_party(nested: Option<&KeyPair>) -> (Child, KeyPair, Vec<PartyId>) {
+fn started_party(nested: Option<&KeyPair>) -> (Child, KeyPair, Vec<u32>) {
     let keys = ChannelKem::gen_keypair();
     let mut party = party_command(&keys, nested, &own_party_test())
         .spawn()
@@ -180,9 +181,16 @@ fn row_start(id: &str) -> CommandStart {
     }
 }
 
-fn tailed_row(sets: &Arc<RunningCommandSets>, id: &str, party: PartyId) -> TailedRow {
+fn tailed_row(sets: &Arc<RunningCommandSets>, id: &str) -> TailedRow {
+    let party = mint_party_id();
     sets.command_started(row_start(id));
-    let paired = sets.wrapper_started(session(), party, None, WrapperCommand::Line(id.to_owned()));
+    let paired = sets.wrapper_started(
+        session(),
+        party,
+        None,
+        WrapperCommand::Line(id.to_owned()),
+        Weak::new(),
+    );
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().join("output");
     let file = std::fs::File::create(&path).expect("the output file is made");
@@ -248,7 +256,7 @@ async fn tail_ends(tail: tokio::task::JoinHandle<()>) {
 async fn the_output_tail_reads_every_byte_written_before_the_exit() {
     let sets = unbound_running_command_sets();
     let mut feed = sets.subscribe(session());
-    let mut row = tailed_row(&sets, "cmd", 7);
+    let mut row = tailed_row(&sets, "cmd");
     row.file.write_all(b"first \xE2\x82").expect("written");
     let mut output = next_output(&mut feed).await;
     row.file.write_all(b"\xAC last").expect("written");
@@ -262,7 +270,7 @@ async fn the_output_tail_reads_every_byte_written_before_the_exit() {
     assert_eq!(output, "first € last");
 
     // A file cut after the read, its writer then ended, ends the output with what was held back.
-    let mut row = tailed_row(&sets, "cut", 8);
+    let mut row = tailed_row(&sets, "cut");
     row.file.write_all(b"held \xE2").expect("written");
     assert_eq!(next_output(&mut feed).await, "held ");
     row.file.set_len(0).expect("the file is cut");
@@ -310,7 +318,7 @@ async fn a_wrapper_killed_after_its_start_is_let_go() {
     .await;
     party.kill().expect("the wrapper is killed");
     until("the wrapper is let go", || {
-        sets.unpaired_count(session()) == 0 && channel.party_process(party_id).is_none()
+        sets.unpaired_count(session()) == 0 && admitted_party(&channel, party_id).is_none()
     })
     .await;
     follower.abort();
@@ -373,7 +381,7 @@ async fn a_nested_wrapper_is_answered_go_and_let_go_at_its_end() {
     );
     end_party(outer);
     until("the nested wrapper is let go", || {
-        channel.party_process(nested_id).is_none()
+        admitted_party(&channel, nested_id).is_none()
             && sent_requests(&channel, &nested_keys).is_empty()
     })
     .await;
@@ -461,10 +469,11 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
                 names_in(&requests).contains(&answer),
                 "the answer went before the askpass read it"
             );
-            assert!(channel.party_process(askpass).is_some());
+            assert!(admitted_party(&channel, askpass).is_some());
             end_party(outer);
             until("the answered askpass is let go at its end", || {
-                !names_in(&requests).contains(&answer) && channel.party_process(askpass).is_none()
+                !names_in(&requests).contains(&answer)
+                    && admitted_party(&channel, askpass).is_none()
             })
             .await;
         } else {
@@ -474,7 +483,7 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
             assert!(askpass_process.kill().expect("the askpass is killed"));
             until_prompt_shown(&mut feed, row, false).await;
             until("the dead askpass is let go", || {
-                channel.party_process(askpass).is_none()
+                admitted_party(&channel, askpass).is_none()
             })
             .await;
             end_party(outer);
@@ -534,7 +543,8 @@ async fn a_wrapper_s_exit_written_just_before_its_end_settles_its_row() {
     for received in channel.take_records(arrivals).await {
         follower.take_record(received).await;
     }
-    let following = follower.wrappers[&party_id].following;
+    let admission = admitted_party(&channel, party_id).expect("wrapper admission");
+    let following = follower.wrappers[&admission].following;
     // The `Exited` is in the folder, unread, as the wrapper's process end is taken.
     write(
         2,
@@ -544,11 +554,11 @@ async fn a_wrapper_s_exit_written_just_before_its_end_settles_its_row() {
         },
     );
     follower
-        .process_ended(&mut watch, party_id, following)
+        .process_ended(&mut watch, admission, following)
         .await
         .expect("the folder reads");
     assert!(
-        channel.party_process(party_id).is_none(),
+        admitted_party(&channel, party_id).is_none(),
         "the wrapper is let go"
     );
     sets.provider_exited(session(), &sets.running_starts(session()));
@@ -634,7 +644,7 @@ async fn a_line_s_go_waits_for_its_window_which_closes_after_its_open() {
     assert_eq!(next_call(&mut called).await, CaptureCall::Open(2));
     write_party_record(&channel, &second_keys, second_id, 2, &exited);
     until("the exited wrapper is let go", || {
-        channel.party_process(second_id).is_none()
+        admitted_party(&channel, second_id).is_none()
     })
     .await;
     no_call(&mut called, "the window closed before its open").await;

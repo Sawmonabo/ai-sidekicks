@@ -110,7 +110,7 @@ impl CommandChannel {
                     ended?;
                 }
                 Err(_elapsed) => tracing::warn!(
-                    wrapper = parties.wrapper,
+                    wrapper = %parties.wrapper,
                     "the parties under a command's wrapper did not end in time; the stop goes on"
                 ),
             }

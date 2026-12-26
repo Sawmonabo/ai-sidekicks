@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
-use sidekicks_contracts::command::CommandId;
+use sidekicks_contracts::command::{CommandId, CommandPartyId};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::children::ChildStopOutcome;
 use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActor};
@@ -19,9 +19,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreStops;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::command::channel::PartyId;
 use sidekicks_provider::command::channel::stop::StoppedCommandParties;
-use sidekicks_provider::command::running_set::RunningCommandSets;
+use sidekicks_provider::command::running_set::{RunningCommandSets, WrapperAdmission};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::running_command_publisher::{CommandStopCause, RunningCommandStart};
 use sidekicks_session::agent_tree::read::AgentTreeReadError;
@@ -58,7 +57,7 @@ pub struct UndoStopSet {
     /// The running commands, in start order.
     pub commands: Vec<CommandId>,
     /// The wrappers admitted after the point's message whose command the provider has not named.
-    pub unpaired_wrappers: Vec<PartyId>,
+    pub unpaired_wrappers: Vec<CommandPartyId>,
     /// The agents, in dispatch order.
     pub agents: Vec<Descendant>,
 }
@@ -70,7 +69,7 @@ pub enum UndoStopWrapper {
     /// The wrapper of this running command.
     Command(CommandId),
     /// This wrapper, whose command the provider has not named.
-    Unpaired(PartyId),
+    Unpaired(CommandPartyId),
 }
 
 /// Why an undo's stops did not leave everything after its point ended.
@@ -162,10 +161,17 @@ pub struct UndoStops {
     sweep: Arc<AgentTreeSweep>,
 }
 
+// The names shown for consent and the original commands and wrappers they authorize.
+struct UndoTargets {
+    set: UndoStopSet,
+    starts: Vec<RunningCommandStart>,
+    wrappers: Vec<WrapperAdmission>,
+}
+
 // One stop's answer, with what it stopped.
 enum StopAnswer {
     Command(CommandId, Result<StoppedCommandParties, HandlerError>),
-    Unpaired(PartyId, io::Result<StoppedCommandParties>),
+    Unpaired(CommandPartyId, io::Result<StoppedCommandParties>),
 }
 
 // What the stops answered so far and what the wait still waits on.
@@ -218,7 +224,7 @@ impl UndoStops {
             self.read_bound(session_id, head),
         )
         .await
-        .map(|(set, _)| set)
+        .map(|targets| targets.set)
     }
 
     /// Stops everything [`UndoStops::read_started_after`] names, all at once: each command by the
@@ -241,7 +247,11 @@ impl UndoStops {
         let mut changes = self.event_log.change_count(&session_id);
         let head = self.read_head(session_id).await?;
         let read_bound = self.read_bound(session_id, head);
-        let (set, starts) = self
+        let UndoTargets {
+            set,
+            starts,
+            wrappers,
+        } = self
             .read_set(session_id, after_sequence, read_bound)
             .await?;
         if consented.is_some_and(|consented| set.has_grown_past(consented)) {
@@ -260,11 +270,8 @@ impl UndoStops {
                 StopAnswer::Command(start.command_id, stopped)
             });
         }
-        for &party in &set.unpaired_wrappers {
-            let running = Arc::clone(&self.running_commands);
-            stops.spawn(async move {
-                StopAnswer::Unpaired(party, running.stop_wrapper(session_id, party).await)
-            });
+        for wrapper in wrappers {
+            stops.spawn(async move { StopAnswer::Unpaired(wrapper.party(), wrapper.stop().await) });
         }
         let sweep = Arc::clone(&self.sweep);
         let mut swept = tokio::spawn(async move {
@@ -372,8 +379,8 @@ impl UndoStops {
         session_id: SessionId,
         after_sequence: i64,
         read_bound: i64,
-    ) -> Result<(UndoStopSet, Vec<RunningCommandStart>), UndoStopError> {
-        let starts = self.running_commands.running_starts(session_id);
+    ) -> Result<UndoTargets, UndoStopError> {
+        let (starts, mut wrappers) = self.running_commands.commands_and_wrappers(session_id);
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
         let (point_at, commands, agents) = self
             .pool
@@ -432,19 +439,19 @@ impl UndoStops {
                 },
             )
             .await?;
-        Ok((
-            UndoStopSet {
+        wrappers.retain(|wrapper| wrapper.admitted_at > point_at);
+        Ok(UndoTargets {
+            set: UndoStopSet {
                 commands: commands
                     .iter()
                     .map(|start| start.command_id.clone())
                     .collect(),
-                unpaired_wrappers: self
-                    .running_commands
-                    .unpaired_wrappers_after(session_id, point_at),
+                unpaired_wrappers: wrappers.iter().map(WrapperAdmission::party).collect(),
                 agents,
             },
-            commands,
-        ))
+            starts: commands,
+            wrappers,
+        })
     }
 
     // The commands with an ending past `head`, and which of `runs` still run.
@@ -560,9 +567,8 @@ impl UndoStopError {
 }
 
 impl UndoStopSet {
-    /// What the person is asked to agree to stop: the commands, a wrapper whose command the
-    /// provider has not named counted as a command by its process id, and the agents; the lead's
-    /// own turn is the caller's to add.
+    /// What the person agrees to stop. Each unnamed command is identified by its wrapper's
+    /// admission. The caller adds the lead's own turn.
     pub fn named_stops(&self) -> SessionRestoreStops {
         SessionRestoreStops {
             command_ids: self.commands.clone(),

@@ -12,8 +12,8 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{EXECUTOR_STOPS_RELAYED_COMMAND_TREE, harness_test_name};
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::command::channel::test_support::{
-    PARTY_PROCESS_TEST, end_party, local_party_channel, new_party_keys, party_command,
-    ready_parties, sent_requests, serve_as_party_process, write_party_record,
+    PARTY_PROCESS_TEST, admitted_party, end_party, local_party_channel, new_party_keys,
+    party_command, ready_parties, sent_requests, serve_as_party_process, write_party_record,
 };
 use sidekicks_provider::command::channel::{DaemonRequest, PartyRecord};
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
@@ -140,7 +140,10 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
         },
     );
     poll_until(
-        || sets.paired_wrapper(session_id, &command_id()) == Some(party),
+        || {
+            admitted_party(party_channel, party)
+                .is_some_and(|id| sets.paired_wrapper(session_id, &command_id()) == Some(id))
+        },
         |is_paired| *is_paired,
     )
     .await;

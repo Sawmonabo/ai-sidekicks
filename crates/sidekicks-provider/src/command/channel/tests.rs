@@ -9,11 +9,12 @@ use sidekicks_platforms::pin_running_process;
 
 use super::stop::COMMAND_STOP_WAIT;
 use super::test_support::{
-    KeyPair, end_party, named_party_command, names_in, new_party_keys, open_channel,
-    open_channel_bound_to, own_party_test, party_command, ready_parties, sealed, sent_requests,
+    KeyPair, admitted_party, end_party, named_party_command, names_in, new_party_keys,
+    open_channel, open_channel_bound_to, own_party_test, party_command, ready_parties, sealed,
+    sent_requests,
 };
 use super::{
-    ChannelKem, CommandChannel, DaemonRequest, Direction, PartyId, PartyProgram, PartyRecord,
+    ChannelKem, CommandChannel, DaemonRequest, Direction, PartyProgram, PartyRecord,
     REQUESTS_FOLDER, command_channel_root, record_context, record_name, remove_channel_folders,
     seal, write_record,
 };
@@ -67,7 +68,7 @@ async fn hard_linked_helpers_can_only_speak_for_their_own_mode() {
         let wrong_result = channel
             .open_record(&keys.1, 1, &sealed(&channel, &keys, party, 1, &wrong))
             .await;
-        let admitted_before_correct_record = channel.party_process(party).is_some();
+        let admitted_before_correct_record = admitted_party(&channel, party).is_some();
         let correct_result = channel
             .open_record(&keys.1, 1, &sealed(&channel, &keys, party, 1, &correct))
             .await;
@@ -242,15 +243,18 @@ async fn a_party_under_an_admitted_party_speaks_only_its_prompt() {
     let asking = open(&nested_keys, nested_id, 3, PartyRecord::Asking {})
         .await
         .expect("a nested askpass's prompt is taken");
-    assert_eq!(asking.wrapper, Some(outer_id));
+    assert_eq!(
+        asking.wrapper,
+        Some(admitted_party(&channel, outer_id).expect("outer admission"))
+    );
     end_party(outer);
 }
 
 // A wrapper started with a party of its own under it, each admitted to `channel` by its start,
-// the wrapper's first: the wrapper, its id, its keys, and the nested party's id and keys.
+// the wrapper's first: the wrapper, its pid, its keys, and the nested party's pid and keys.
 async fn admitted_wrapper_with_nested(
     channel: &CommandChannel,
-) -> (Child, PartyId, KeyPair, PartyId, KeyPair) {
+) -> (Child, u32, KeyPair, u32, KeyPair) {
     let (keys, nested_keys) = (new_party_keys(), new_party_keys());
     let mut wrapper = party_command(&keys, Some(&nested_keys), &own_party_test())
         .spawn()
@@ -300,7 +304,9 @@ async fn a_stop_reaches_the_wrapper_and_each_nested_party() {
         let channel = Arc::clone(&channel);
         async move {
             let parties = channel
-                .read_command_parties(stopped_id)
+                .read_command_parties(
+                    admitted_party(&channel, stopped_id).expect("wrapper admission"),
+                )
                 .expect("the wrapper is admitted");
             channel
                 .stop_command_parties(parties, COMMAND_STOP_WAIT)
@@ -392,11 +398,12 @@ async fn a_forgotten_party_leaves_no_request_and_a_closed_channel_no_folder() {
     let party_id = ready_parties(&mut lines, 1)[0];
     let channel = open_channel(folder.path(), std::process::id());
     let start = sealed(&channel, &keys, party_id, 1, &starting());
-    channel
+    let party_id = channel
         .open_record(&keys.1, 1, &start)
         .await
         .expect("the party's place reads")
-        .expect("the party is admitted");
+        .expect("the party is admitted")
+        .party;
     for request in [
         super::DaemonRequest::Go { memory_group: None },
         super::DaemonRequest::Stop {},
@@ -445,10 +452,11 @@ async fn a_wrapper_let_go_after_its_read_still_stops_and_answers_its_parties() {
     let channel = open_channel(folder.path(), std::process::id());
     let (wrapper, wrapper_id, _keys, nested_id, nested_keys) =
         admitted_wrapper_with_nested(&channel).await;
+    let wrapper_party = admitted_party(&channel, wrapper_id).expect("wrapper admission");
     let parties = channel
-        .read_command_parties(wrapper_id)
+        .read_command_parties(wrapper_party)
         .expect("the wrapper is admitted");
-    channel.forget_party(wrapper_id).await;
+    channel.forget_party(wrapper_party).await;
 
     let parties = channel
         .stop_command_parties(parties, Duration::from_millis(100))
@@ -473,8 +481,9 @@ async fn a_party_that_never_ends_holds_the_stop_no_longer_than_its_wait() {
     let channel = open_channel(folder.path(), std::process::id());
     let (wrapper, wrapper_id, keys, _nested_id, _nested_keys) =
         admitted_wrapper_with_nested(&channel).await;
+    let wrapper_party = admitted_party(&channel, wrapper_id).expect("wrapper admission");
     let parties = channel
-        .read_command_parties(wrapper_id)
+        .read_command_parties(wrapper_party)
         .expect("the wrapper is admitted");
 
     tokio::time::timeout(

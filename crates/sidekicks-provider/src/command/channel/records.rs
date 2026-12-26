@@ -49,8 +49,7 @@ struct FollowedWrapper {
     last_output_tail: String,
     /// Waits for the wrapper's process to end, which lets the wrapper go where it said nothing.
     process_end: Option<JoinHandle<()>>,
-    /// Which following of its id this is, so the end of a process whose id it reused is told
-    /// apart.
+    /// Which watch still owns this admission after repeated records.
     following: u64,
     /// The calls on its command's capture window, which the window's own task makes in order;
     /// `None` where it has no window or the window was closed. Dropped unclosed, the window
@@ -139,7 +138,6 @@ pub async fn follow_channel_records(
     line_capture: LineCapture,
 ) -> io::Result<()> {
     let channel = Arc::new(endpoint.into());
-    set.channel_followed(session_id, apart_run, &channel);
     // Bounded by the parties followed: each sends its end once, and its watch is stopped when an
     // `Exited` lets it go first.
     let (process_ended, mut ended_parties) = mpsc::unbounded_channel();
@@ -261,13 +259,16 @@ impl RecordFollower {
                     // A missing or ambiguous match cannot route output or input by line alone.
                     let command = match process {
                         Some(process) => WrapperCommand::Process(process),
-                        None if notes.is_some() => {
-                            WrapperCommand::ToolCall(noted.map(|call| call.tool_call_id))
-                        }
+                        None if notes.is_some() => WrapperCommand::ToolCall(noted),
                         None => WrapperCommand::Line(command),
                     };
-                    self.set
-                        .wrapper_started(session_id, party, self.apart_run, command)
+                    self.set.wrapper_started(
+                        session_id,
+                        party,
+                        self.apart_run,
+                        command,
+                        Arc::downgrade(&self.channel),
+                    )
                 });
                 let (exited, ended) = watch::channel(false);
                 let tail = paired.zip(stdout_path).map(|(paired, path)| {
@@ -362,14 +363,14 @@ impl RecordFollower {
             }
             PartyRecord::Warning { message } => {
                 tracing::warn!(
-                    party,
+                    %party,
                     message,
                     "a command's party could not do what it meant to"
                 );
             }
             PartyRecord::Stopped {} => {
                 tracing::debug!(
-                    party,
+                    %party,
                     "a command wrapper stopped its command at the daemon's stop"
                 );
                 if self
@@ -442,7 +443,7 @@ impl RecordFollower {
         {
             self.take_record(received).await;
         }
-        // A party its `Exited` let go is no longer followed, and its id may be another's.
+        // The final records may have ended or replaced the watch already.
         if self
             .wrappers
             .get(&party)
@@ -476,7 +477,7 @@ impl RecordFollower {
             match process.wait_for_end().await {
                 Ok(()) => process_ended.send((party, following)).unwrap_or_default(),
                 Err(error) => tracing::warn!(
-                    party,
+                    %party,
                     error = &error as &(dyn std::error::Error + 'static),
                     "a command party's process end could not be watched"
                 ),
@@ -523,8 +524,7 @@ impl RecordFollower {
             }
         }
         self.wrappers.remove(&party);
-        self.set
-            .wrapper_ended(self.session_id, self.apart_run, party);
+        self.set.wrapper_ended(self.session_id, party);
         self.channel.forget_party(party).await;
     }
 }
@@ -545,8 +545,7 @@ impl Drop for RecordFollower {
             if let Some(tail) = wrapper.tail {
                 tail.abort();
             }
-            self.set
-                .wrapper_ended(self.session_id, self.apart_run, party);
+            self.set.wrapper_ended(self.session_id, party);
         }
     }
 }
@@ -576,7 +575,7 @@ fn open_window(
             Ok(window) => window,
             Err(CommandWindowOpenError::Refused(refusal)) => {
                 tracing::debug!(
-                    party,
+                    %party,
                     error = &refusal as &(dyn std::error::Error + 'static),
                     "a command runs with no capture window to cover"
                 );
@@ -584,7 +583,7 @@ fn open_window(
             }
             Err(error @ CommandWindowOpenError::CaptureFailed(_)) => {
                 tracing::warn!(
-                    party,
+                    %party,
                     error = &error as &(dyn std::error::Error + 'static),
                     "a command runs with no capture window"
                 );

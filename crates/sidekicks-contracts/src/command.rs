@@ -13,6 +13,7 @@ use crate::event::declared_variants::with_machine_content_descriptor;
 use crate::event::envelope::{
     SourceEpoch, SourcePosition, check_epoch_stamp, epoch_stamp_dependent_required,
 };
+use crate::internal::branded::branded_uuid_id;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -35,6 +36,11 @@ ts_constants! {
     pub const COMMAND_ID_MAX_LEN: usize = 256;
     /// The most bytes a command's live tail keeps. The whole output lands as the tool result.
     pub const COMMAND_OUTPUT_TAIL_BYTES: usize = 65_536;
+}
+
+branded_uuid_id! {
+    /// One admission of a command wrapper or askpass on its original channel.
+    CommandPartyId
 }
 
 branded_text! {
@@ -419,6 +425,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           write and end input.",
     definitions: &[
         Definition::read::<CommandId>(),
+        Definition::read::<CommandPartyId>(),
         Definition::read::<CommandPrompt>(),
         Definition::read::<RunningCommand>(),
         Definition::read::<AgentCommandSubscribeRequest>(),

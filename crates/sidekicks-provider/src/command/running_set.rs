@@ -16,7 +16,6 @@ use sidekicks_contracts::command::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -32,6 +31,7 @@ use tokio::time::Instant;
 use crate::command::channel::PartyId;
 use crate::command::channel::endpoint::CommandEndpoint;
 use crate::command::channel::memory::ToolMemoryLimits;
+use crate::command::channel::records::NotedWrapperCall;
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::waiting_checks::WaitingState;
 use crate::driver::capabilities::DriverCapabilityFlag;
@@ -83,10 +83,10 @@ pub trait CommandEndingAppender: Send + Sync {
 }
 
 /// The wrapper a channel record comes from, and what it says of its command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WrapperCommand {
     /// A command on a channel with pre-tool notes. Without a unique caller it stays unpaired.
-    ToolCall(Option<ToolCallId>),
+    ToolCall(Option<NotedWrapperCall>),
     /// A command whose shell line runs this text.
     Line(String),
     /// A command the provider's executor names by this process.
@@ -129,9 +129,6 @@ struct SessionCommands {
     /// The runs of the session's processes apart from its own, such as a staged review's, whose
     /// rows its own process's whole list and its end leave alone.
     apart_runs: HashSet<RunId>,
-    /// The channel each of the session's processes is followed on, by the run it runs alone, `None`
-    /// for the session's own, which a stop of a wrapper reaches it through.
-    channels: HashMap<Option<RunId>, Weak<CommandEndpoint>>,
 }
 
 struct CommandRow {
@@ -172,6 +169,8 @@ enum RowState {
 
 #[derive(Default)]
 struct WrapperFacts {
+    // A session can follow several providers and relay executors at once.
+    channel: Weak<CommandEndpoint>,
     // Set once the wrapper reported its command exited.
     exit: Option<WrapperExit>,
     waiting: Option<WaitingState>,
@@ -202,6 +201,15 @@ struct UnpairedWrapper {
     facts: WrapperFacts,
     // Raised once the wrapper pairs with its row.
     paired: watch::Sender<bool>,
+}
+
+/// A wrapper seen before its command was named, through the channel that admitted it.
+pub struct WrapperAdmission {
+    party: PartyId,
+    /// When the wrapper's start reached the set.
+    pub admitted_at: Timestamp,
+    // Keep the original endpoint through the stop even if its record follower leaves.
+    channel: Option<Arc<CommandEndpoint>>,
 }
 
 // Why a row ends.
@@ -389,13 +397,29 @@ impl RunningCommandSets {
     pub fn running_starts(&self, session_id: SessionId) -> Vec<RunningCommandStart> {
         self.lock()
             .get(&session_id)
-            .map_or_else(Vec::new, |commands| {
-                commands
-                    .rows
-                    .iter()
-                    .map(|row| RunningCommandStart::from(&row.start))
-                    .collect()
+            .map_or_else(Vec::new, SessionCommands::running_starts)
+    }
+
+    /// Reads starts and unnamed wrappers together so that a wrapper pairing with a new row
+    /// between the read and a stop cannot disappear from both lists.
+    pub fn commands_and_wrappers(
+        &self,
+        session_id: SessionId,
+    ) -> (Vec<RunningCommandStart>, Vec<WrapperAdmission>) {
+        let sessions = self.lock();
+        let Some(commands) = sessions.get(&session_id) else {
+            return Default::default();
+        };
+        let wrappers = commands
+            .unpaired
+            .iter()
+            .map(|wrapper| WrapperAdmission {
+                party: wrapper.party,
+                admitted_at: wrapper.admitted_at,
+                channel: wrapper.facts.channel.upgrade(),
             })
+            .collect();
+        (commands.running_starts(), wrappers)
     }
 
     /// The session's current binding for an otherwise unattributed usage reading.
@@ -417,7 +441,6 @@ impl RunningCommandSets {
     pub fn apart_run_ended(&self, session_id: SessionId, run_id: RunId) {
         if let Some(commands) = self.lock().get_mut(&session_id) {
             commands.apart_runs.remove(&run_id);
-            commands.channels.remove(&Some(run_id));
         }
     }
 
@@ -773,23 +796,22 @@ impl Default for SessionCommands {
             commands_version: 0,
             changed: watch::Sender::new(()),
             apart_runs: HashSet::new(),
-            channels: HashMap::new(),
         }
     }
 }
 
 impl SessionCommands {
+    fn running_starts(&self) -> Vec<RunningCommandStart> {
+        self.rows
+            .iter()
+            .map(|row| RunningCommandStart::from(&row.start))
+            .collect()
+    }
+
     fn index(&self, command_id: &CommandId) -> Option<usize> {
         self.rows
             .iter()
             .position(|row| &row.start.command_id == command_id)
-    }
-
-    // The channel of the process that runs `run` apart from the session's own where one does,
-    // else the session's own; `None` while that channel is not followed.
-    fn run_channel(&self, run: Option<RunId>) -> Option<Arc<CommandEndpoint>> {
-        let apart_run = run.filter(|run| self.apart_runs.contains(run));
-        self.channels.get(&apart_run)?.upgrade()
     }
 
     fn row(&self, command_id: &CommandId) -> Option<&CommandRow> {
@@ -847,7 +869,12 @@ impl SessionCommands {
 // Whether `row` is the command a wrapper reports running.
 fn row_runs(row: &CommandRow, command: &WrapperCommand) -> bool {
     match command {
-        WrapperCommand::ToolCall(id) => id.is_some() && *id == row.start.tool_call_id,
+        WrapperCommand::ToolCall(call) => call.as_ref().is_some_and(|call| {
+            row.start.tool_call_id.as_ref() == Some(&call.tool_call_id)
+                && call
+                    .executing_run_id
+                    .is_none_or(|run| run == row.start.run_id)
+        }),
         WrapperCommand::Line(line) => row.start.line.as_deref() == Some(line),
         WrapperCommand::Process(process) => row.start.process_id.as_deref() == Some(process),
     }

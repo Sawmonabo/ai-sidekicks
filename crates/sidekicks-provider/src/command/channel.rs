@@ -17,6 +17,7 @@ use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
 use hpke::{Deserializable, Kem as _, OpModeR, OpModeS, Serializable};
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::{
     EntryIdentity, FolderArrivalWatch, PinnedProcess, ProcessClaim, TerminalDevice,
@@ -42,6 +43,7 @@ pub mod stop;
 pub mod test_support;
 
 pub(crate) use files::record_name;
+pub(crate) use sidekicks_contracts::command::CommandPartyId as PartyId;
 
 /// How long a command helper waits for acknowledgment before giving up on the channel.
 pub(crate) const ACKNOWLEDGMENT_WAIT: Duration = if cfg!(test) {
@@ -78,9 +80,6 @@ const ENCAPSULATED_KEY_BYTES: usize = 32;
 type ChannelKem = X25519HkdfSha256;
 type ChannelPrivateKey = <ChannelKem as hpke::Kem>::PrivateKey;
 type ChannelPublicKey = <ChannelKem as hpke::Kem>::PublicKey;
-
-/// A party: the process id of the wrapper or askpass that writes records.
-pub type PartyId = u32;
 
 /// A record a party writes to the daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +233,8 @@ pub struct CommandChannel {
 #[derive(Default)]
 struct Parties {
     by_key: HashMap<Vec<u8>, PartyId>,
+    // OS ids are local to this channel. Only ancestry and duplicate checks use them.
+    by_process: HashMap<u32, PartyId>,
     by_id: HashMap<PartyId, AdmittedParty>,
 }
 
@@ -277,6 +278,11 @@ pub async fn remove_channel_folders(data_folder: &Path) -> io::Result<()> {
 /// The folder every conversation's command channel opens under, in the daemon's data folder.
 pub fn command_channel_root(data_folder: &Path) -> PathBuf {
     data_folder.join("command-channels")
+}
+
+/// A new identity for one admission, retained until the party leaves its channel.
+pub(crate) fn mint_party_id() -> PartyId {
+    PartyId::try_from(mint_uuid_v7()).expect("a minted UUID is a command party id")
 }
 
 impl CommandChannel {
@@ -459,6 +465,7 @@ impl CommandChannel {
             let Some(admitted) = parties.by_id.remove(&party) else {
                 return;
             };
+            parties.by_process.remove(&admitted.process.id());
             let key = admitted.inspected.public_key;
             parties.by_key.remove(&key.to_bytes()[..]);
             key
@@ -471,7 +478,7 @@ impl CommandChannel {
             .and_then(|removed| removed)
         {
             tracing::warn!(
-                party,
+                %party,
                 error = &error as &(dyn std::error::Error + 'static),
                 "a command party's unread requests could not be removed"
             );
@@ -524,14 +531,17 @@ impl CommandChannel {
             let Some(mut admitted) = self.admit(claim, key, &record).await? else {
                 return Ok(None);
             };
-            let party = admitted.process.id();
-            let Some(first) = admitted.receive_record(sequence, record) else {
+            let party = mint_party_id();
+            let Some(first) = admitted.receive_record(party, sequence, record) else {
                 return Ok(None);
             };
             let mut parties = lock(&self.parties);
-            if parties.by_id.contains_key(&party) || parties.by_key.contains_key(&address[..]) {
+            if parties.by_process.contains_key(&admitted.process.id())
+                || parties.by_key.contains_key(&address[..])
+            {
                 return Ok(None);
             }
+            parties.by_process.insert(admitted.process.id(), party);
             parties.by_key.insert(address.to_vec(), party);
             parties.by_id.insert(party, admitted);
             return Ok(Some(first));
@@ -548,7 +558,7 @@ impl CommandChannel {
                 .by_id
                 .get_mut(&party)
                 .expect("each key has an admitted party");
-            let Some(received) = admitted.receive_record(sequence, record) else {
+            let Some(received) = admitted.receive_record(party, sequence, record) else {
                 return Ok(None);
             };
             (admitted.claim, received)
@@ -569,11 +579,15 @@ impl CommandChannel {
 }
 
 impl AdmittedParty {
-    fn receive_record(&mut self, sequence: u64, record: PartyRecord) -> Option<ReceivedRecord> {
+    fn receive_record(
+        &mut self,
+        party: PartyId,
+        sequence: u64,
+        record: PartyRecord,
+    ) -> Option<ReceivedRecord> {
         if sequence <= self.last_sequence {
             return None;
         }
-        let party = self.process.id();
         let is_asking = matches!(record, PartyRecord::Asking {});
         if (is_asking && !self.inspected.can_ask)
             || (!is_asking && !self.inspected.can_wrap_command)
@@ -587,7 +601,7 @@ impl AdmittedParty {
                 PartyRecord::Starting { .. } | PartyRecord::Asking {}
             )
         {
-            tracing::debug!(party, "a nested command party's record was dropped");
+            tracing::debug!(%party, "a nested command party's record was dropped");
             return None;
         }
         // A nested wrapper speaks for no command, so an askpass under it reaches the one above.

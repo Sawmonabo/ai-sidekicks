@@ -112,7 +112,7 @@ impl CodexExecRelay {
             Ok(Ok(parties)) => (WrapperStop::Ended, parties),
             Ok(Err(error)) => {
                 tracing::warn!(
-                    party,
+                    %party,
                     error = &error as &(dyn std::error::Error + 'static),
                     "a relayed command's wrapper could not be asked to stop it"
                 );

@@ -103,16 +103,21 @@ impl CommandChannel {
             if parent.id() <= 1 {
                 return Ok(None);
             }
-            let admitted_ancestor = lock(&self.parties)
-                .by_id
-                .get(&parent.id())
-                .map(|ancestor| (ancestor.process.clone(), ancestor.is_wrapper));
+            let admitted_ancestor = {
+                let parties = lock(&self.parties);
+                parties.by_process.get(&parent.id()).and_then(|id| {
+                    let ancestor = parties.by_id.get(id)?;
+                    Some((*id, ancestor.process.clone(), ancestor.is_wrapper))
+                })
+            };
             match admitted_ancestor {
-                Some((ancestor, is_wrapper)) if is_same_running_process(&parent, &ancestor)? => {
+                Some((id, ancestor, is_wrapper))
+                    if is_same_running_process(&parent, &ancestor)? =>
+                {
                     ancestry.is_nested = true;
-                    ancestry.parent.get_or_insert(parent.id());
+                    ancestry.parent.get_or_insert(id);
                     if is_wrapper {
-                        ancestry.wrapper.get_or_insert(parent.id());
+                        ancestry.wrapper.get_or_insert(id);
                     }
                 }
                 // An ancestor whose first record is not taken yet is a party all the same.

@@ -361,7 +361,7 @@ async fn follow(
             }
             writer.reply(&Event::Record(received)).await?;
         }
-        // A process id may have been reused while its final records were in flight.
+        // The final records may have replaced the watch for this admission.
         if let Some((party, generation)) = ended
             && generations.get(&party) == Some(&generation)
         {

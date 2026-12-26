@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -25,8 +25,8 @@ use super::{
     CommandEndingAppender, CommandInput, PromptAnswer, RunningCommandSets, WrapperCommand,
     next_sent_frame, next_sent_set_where,
 };
-use crate::command::channel::PartyId;
 use crate::command::channel::stop::StoppedCommandParties;
+use crate::command::channel::{PartyId, mint_party_id};
 use crate::command::waiting_checks::WaitingState;
 use crate::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
@@ -382,13 +382,15 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     fixture
         .sets
         .command_started(start("time-limit", "sleep 9999"));
+    let timed = mint_party_id();
     fixture.sets.wrapper_started(
         session(),
-        3,
+        timed,
         None,
         WrapperCommand::Line("sleep 9999".to_owned()),
+        Weak::new(),
     );
-    fixture.sets.wrapper_exited(session(), 3, exit_code(0));
+    fixture.sets.wrapper_exited(session(), timed, exit_code(0));
     let summary = "Stopped after 30 minutes";
     let stopped = ProviderCommandEnd {
         outcome: Some(ProviderCommandOutcome::Stopped),
@@ -469,11 +471,13 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         .expect("written");
     assert_eq!(acts.asked().last(), Some(&"write"));
     // A wrapper that starts before its row pairs once the row comes.
+    let push = mint_party_id();
     let paired = fixture.sets.wrapper_started(
         session(),
-        7,
+        push,
         None,
         WrapperCommand::Line("git push".to_owned()),
+        Weak::new(),
     );
     assert!(!*paired.borrow());
     fixture.sets.command_started(start("asking", "git push"));
@@ -483,7 +487,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         is_waiting: true,
         is_echo_off: true,
     };
-    fixture.sets.waiting_read(session(), 7, reading);
+    fixture.sets.waiting_read(session(), push, reading);
     let set = next_sent_set_where(&mut feed, |set| {
         set.iter()
             .any(|row| row.command_id == command("asking") && row.waiting_for_input)
@@ -492,7 +496,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     assert!(row(&set, "asking").echo_off && row(&set, "asking").prompt.is_none());
     fixture.sets.waiting_read(
         session(),
-        7,
+        push,
         WaitingState {
             is_waiting: false,
             is_echo_off: false,
@@ -502,8 +506,8 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     let answer = Arc::clone(&answered);
     fixture.sets.prompt_opened(
         session(),
-        7,
-        70,
+        push,
+        mint_party_id(),
         NonEmptyText::new("Password for 'https://me@example.com': ".to_owned()).expect("text"),
         true,
         PromptAnswer::new(move |text| {
@@ -559,13 +563,15 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         )
         .await
         .expect("stopped");
+    let missed = mint_party_id();
     fixture.sets.wrapper_started(
         session(),
-        8,
+        missed,
         None,
         WrapperCommand::Line("npm run dev".to_owned()),
+        Weak::new(),
     );
-    fixture.sets.wrapper_exited(session(), 8, exit_code(5));
+    fixture.sets.wrapper_exited(session(), missed, exit_code(5));
     fixture.sets.commands_listed(
         session(),
         &fixture.sets.running_starts(session()),
@@ -613,7 +619,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         )
         .await
         .expect("stopped");
-    fixture.sets.wrapper_exited(session(), 7, exit_code(128));
+    fixture.sets.wrapper_exited(session(), push, exit_code(128));
     fixture
         .sets
         .provider_exited(session(), &fixture.sets.running_starts(session()));
@@ -671,15 +677,17 @@ async fn two_runs_of_one_command_each_settle_their_own_row() {
     fixture.sets.command_started(start("second", "npm test"));
     let mut feed = fixture.sets.subscribe(session());
     next_sent_set_where(&mut feed, |_| true).await;
-    for party in [11, 12] {
+    let [first, second] = std::array::from_fn(|_| mint_party_id());
+    for party in [first, second] {
         fixture.sets.wrapper_started(
             session(),
             party,
             None,
             WrapperCommand::Line("npm test".to_owned()),
+            Weak::new(),
         );
     }
-    fixture.sets.wrapper_output(session(), 12, "second's");
+    fixture.sets.wrapper_output(session(), second, "second's");
     assert_eq!(
         next_sent_frame(&mut feed).await,
         AgentCommandSubscribeFrame::Output {
@@ -688,8 +696,8 @@ async fn two_runs_of_one_command_each_settle_their_own_row() {
             data: "second's".to_owned(),
         }
     );
-    fixture.sets.wrapper_exited(session(), 11, exit_code(0));
-    fixture.sets.wrapper_exited(session(), 12, exit_code(3));
+    fixture.sets.wrapper_exited(session(), first, exit_code(0));
+    fixture.sets.wrapper_exited(session(), second, exit_code(3));
     fixture
         .sets
         .provider_exited(session(), &fixture.sets.running_starts(session()));
@@ -715,6 +723,7 @@ async fn a_wrapper_pairs_only_with_a_row_of_its_own_channels_process() {
     let fixture = fixture();
     let apart_run = RunId::new("0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d10").expect("a run id");
     fixture.sets.apart_run_started(session(), apart_run);
+    let [review, own, again] = std::array::from_fn(|_| mint_party_id());
     let line = || WrapperCommand::Line("git status".to_owned());
     // The session's own row comes first, so a line alone pairs the review's wrapper with it.
     fixture.sets.command_started(start("own", "git status"));
@@ -725,22 +734,26 @@ async fn a_wrapper_pairs_only_with_a_row_of_its_own_channels_process() {
     fixture.sets.command_started(apart_start("review"));
     fixture
         .sets
-        .wrapper_started(session(), 21, Some(apart_run), line());
+        .wrapper_started(session(), review, Some(apart_run), line(), Weak::new());
     assert_eq!(
         fixture.sets.paired_wrapper(session(), &command("review")),
-        Some(21)
+        Some(review)
     );
     assert_eq!(
         fixture.sets.paired_wrapper(session(), &command("own")),
         None
     );
-    fixture.sets.wrapper_started(session(), 22, None, line());
+    fixture
+        .sets
+        .wrapper_started(session(), own, None, line(), Weak::new());
     assert_eq!(
         fixture.sets.paired_wrapper(session(), &command("own")),
-        Some(22)
+        Some(own)
     );
     // A wrapper of the session's own channel waits past the review's next row for its own.
-    let paired = fixture.sets.wrapper_started(session(), 23, None, line());
+    let paired = fixture
+        .sets
+        .wrapper_started(session(), again, None, line(), Weak::new());
     fixture.sets.command_started(apart_start("review-again"));
     assert!(!*paired.borrow());
     fixture
@@ -750,7 +763,7 @@ async fn a_wrapper_pairs_only_with_a_row_of_its_own_channels_process() {
         fixture
             .sets
             .paired_wrapper(session(), &command("own-again")),
-        Some(23)
+        Some(again)
     );
     assert_eq!(
         fixture
@@ -779,11 +792,13 @@ async fn a_task_listed_before_its_start_pairs_with_its_wrapper_at_the_start() {
         ReseedScope::BackgroundCommands,
         vec![listed],
     );
+    let task = mint_party_id();
     let paired = fixture.sets.wrapper_started(
         session(),
-        31,
+        task,
         None,
         WrapperCommand::Line("npm test".to_owned()),
+        Weak::new(),
     );
     assert!(!*paired.borrow());
     let mut feed = fixture.sets.subscribe(session());
@@ -798,7 +813,7 @@ async fn a_task_listed_before_its_start_pairs_with_its_wrapper_at_the_start() {
     assert_eq!(row(&linked, "task-1").tool_call_id.as_ref(), Some(&call));
     assert_eq!(
         fixture.sets.paired_wrapper(session(), &command("task-1")),
-        Some(31)
+        Some(task)
     );
     fixture
         .sets
@@ -816,18 +831,20 @@ async fn after_the_input_ends_a_commands_later_prompts_answer_empty_at_once() {
     let acts = Arc::new(DriverScript::default());
     let driver = scripted_driver(&acts, true);
     fixture.sets.command_started(start("push", "git push"));
+    let push_wrapper = mint_party_id();
     fixture.sets.wrapper_started(
         session(),
-        7,
+        push_wrapper,
         None,
         WrapperCommand::Line("git push".to_owned()),
+        Weak::new(),
     );
     let answers = Arc::new(Mutex::new(Vec::new()));
     let prompt = |askpass: PartyId| {
         let answers = Arc::clone(&answers);
         fixture.sets.prompt_opened(
             session(),
-            7,
+            push_wrapper,
             askpass,
             NonEmptyText::new("Enter passphrase: ".to_owned()).expect("text"),
             true,
@@ -848,22 +865,23 @@ async fn after_the_input_ends_a_commands_later_prompts_answer_empty_at_once() {
             },
         )
     };
-    prompt(70);
+    let [first, second, third] = std::array::from_fn(|_| mint_party_id());
+    prompt(first);
     write(Some("wrong"), false).await.expect("answered");
-    prompt(71);
+    prompt(second);
     assert_eq!(
         lock(&answers).len(),
         1,
         "a prompt after a typed answer stays open"
     );
     write(None, true).await.expect("answered");
-    prompt(72);
+    prompt(third);
     assert_eq!(
         *lock(&answers),
         [
-            (70, "wrong".to_owned()),
-            (71, String::new()),
-            (72, String::new())
+            (first, "wrong".to_owned()),
+            (second, String::new()),
+            (third, String::new())
         ]
     );
     assert_eq!(acts.asked(), Vec::<&str>::new());

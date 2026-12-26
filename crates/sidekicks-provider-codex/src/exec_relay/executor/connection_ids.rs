@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use tokio::time::Instant;
 
 use super::RelayConnectionId;
@@ -91,12 +92,19 @@ impl ConnectionIds {
             Some((relay_id, IdState::Live)) => return IdMint::Live(relay_id.clone()),
             Some((_, IdState::Closed)) | None => {}
         }
-        self.minted += 1;
         let relay_id = match self.kind {
-            RelayIdKind::Process => format!("sidekicks-process-{}", self.minted),
+            // A session can still hold a wrapper from a sibling or retired executor.
+            // The client's own process id stays in the connection's mapping.
+            RelayIdKind::Process => mint_uuid_v7().to_string(),
             // In hex, so the handle stays within the executor's 32 bytes.
-            RelayIdKind::FileHandle => format!("sidekicks-file-{:x}", self.minted),
-            RelayIdKind::HttpRequest => format!("sidekicks-http-{}", self.minted),
+            RelayIdKind::FileHandle => {
+                self.minted += 1;
+                format!("sidekicks-file-{:x}", self.minted)
+            }
+            RelayIdKind::HttpRequest => {
+                self.minted += 1;
+                format!("sidekicks-http-{}", self.minted)
+            }
         };
         self.relay_ids
             .entry(connection)

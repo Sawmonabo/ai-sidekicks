@@ -88,8 +88,8 @@ pub(crate) fn named_party_command(
     command
 }
 
-/// The ids of the next `count` parties that print `ready`.
-pub fn ready_parties(lines: &mut Lines<BufReader<ChildStdout>>, count: usize) -> Vec<PartyId> {
+/// The process ids of the next `count` parties that print `ready`.
+pub fn ready_parties(lines: &mut Lines<BufReader<ChildStdout>>, count: usize) -> Vec<u32> {
     let mut ready = Vec::new();
     while ready.len() < count {
         let line = lines.next().expect("the party prints").expect("a line");
@@ -110,7 +110,7 @@ pub fn end_party(mut party: Child) {
 pub(crate) fn sealed(
     channel: &CommandChannel,
     keys: &KeyPair,
-    party: PartyId,
+    party: u32,
     sequence: u64,
     record: &PartyRecord,
 ) -> Vec<u8> {
@@ -153,6 +153,14 @@ pub(crate) fn open_channel(folder: &Path, provider: u32) -> CommandChannel {
     open_channel_bound_to(folder, Some(provider))
 }
 
+/// The admission that currently owns this test process.
+pub fn admitted_party(channel: &CommandChannel, process_id: u32) -> Option<PartyId> {
+    sidekicks_std::mutex_lock::lock(&channel.parties)
+        .by_process
+        .get(&process_id)
+        .copied()
+}
+
 /// Names a request to an admitted party by its key.
 #[cfg(test)]
 pub(crate) fn request_name(channel: &CommandChannel, party: PartyId, sequence: u64) -> String {
@@ -184,7 +192,7 @@ pub fn local_party_channel(endpoint: &CommandEndpoint) -> &CommandChannel {
 pub fn write_party_record(
     channel: &CommandChannel,
     keys: &KeyPair,
-    party: PartyId,
+    party: u32,
     sequence: u64,
     record: &PartyRecord,
 ) {

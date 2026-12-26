@@ -4,7 +4,7 @@
 //! followed on, paired or not.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use jiff::Timestamp;
 use sidekicks_contracts::command::{CommandId, ExitCode};
@@ -14,8 +14,8 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use tokio::sync::watch;
 
 use super::{
-    OpenPrompt, PromptAnswer, RowWrapper, RunningCommandSets, UnpairedWrapper, WrapperCommand,
-    WrapperExit, WrapperFacts, is_channel_row, row_runs,
+    OpenPrompt, PromptAnswer, RowWrapper, RunningCommandSets, UnpairedWrapper, WrapperAdmission,
+    WrapperCommand, WrapperExit, WrapperFacts, is_channel_row, row_runs,
 };
 use crate::command::channel::PartyId;
 use crate::command::channel::endpoint::CommandEndpoint;
@@ -35,6 +35,7 @@ impl RunningCommandSets {
         party: PartyId,
         apart_run: Option<RunId>,
         command: WrapperCommand,
+        channel: Weak<CommandEndpoint>,
     ) -> watch::Receiver<bool> {
         let mut sessions = self.lock();
         let commands = sessions.entry(session_id).or_default();
@@ -45,13 +46,19 @@ impl RunningCommandSets {
         });
         let (paired, is_paired) = watch::channel(found.is_some());
         match found {
-            Some(row) => row.wrapper = RowWrapper::Paired(party),
+            Some(row) => {
+                row.wrapper = RowWrapper::Paired(party);
+                row.facts.channel = channel;
+            }
             None => commands.unpaired.push(UnpairedWrapper {
                 party,
                 admitted_at: Timestamp::now(),
                 apart_run,
                 command,
-                facts: WrapperFacts::default(),
+                facts: WrapperFacts {
+                    channel,
+                    ..WrapperFacts::default()
+                },
                 paired,
             }),
         }
@@ -192,40 +199,8 @@ impl RunningCommandSets {
         }
     }
 
-    /// Notes `channel` as the one the process of `session_id` that runs `apart_run` alone, or for
-    /// `None` its own, is followed on, so a stop of its wrappers reaches them.
-    pub(crate) fn channel_followed(
-        &self,
-        session_id: SessionId,
-        apart_run: Option<RunId>,
-        channel: &Arc<CommandEndpoint>,
-    ) {
-        self.lock()
-            .entry(session_id)
-            .or_default()
-            .channels
-            .insert(apart_run, Arc::downgrade(channel));
-    }
-
-    /// The wrappers of `session_id` that wait for the provider to name their command, admitted
-    /// after `after`.
-    pub fn unpaired_wrappers_after(&self, session_id: SessionId, after: Timestamp) -> Vec<PartyId> {
-        self.lock()
-            .get(&session_id)
-            .map_or_else(Vec::new, |commands| {
-                commands
-                    .unpaired
-                    .iter()
-                    .filter(|unpaired| unpaired.admitted_at > after)
-                    .map(|unpaired| unpaired.party)
-                    .collect()
-            })
-    }
-
-    /// The wrapper that runs the original command and the channel it reaches the daemon
-    /// on, that of the process that runs the command's run apart from the session's own where one
-    /// does; `None` before a wrapper pairs with the command's row, once it ended, and while its
-    /// channel is not followed.
+    /// The wrapper and the endpoint that admitted it. Returns `None` before it pairs,
+    /// after it ends or once its original channel is gone.
     pub fn command_wrapper(
         &self,
         start: &RunningCommandStart,
@@ -238,62 +213,18 @@ impl RunningCommandSets {
         let RowWrapper::Paired(party) = row.wrapper else {
             return None;
         };
-        let channel = commands.run_channel(Some(row.start.run_id))?;
+        let channel = row.facts.channel.upgrade()?;
         Some((channel, party))
     }
 
-    /// Stops the command the wrapper `party` of `session_id` runs, paired with its row or not,
-    /// through its channel's `Stop` to it and to every party under it, and answers the parties it
-    /// reached; none for a wrapper already let go. Fails with the channel's write or wait error.
-    pub async fn stop_wrapper(
-        &self,
-        session_id: SessionId,
-        party: PartyId,
-    ) -> io::Result<StoppedCommandParties> {
-        let channel = {
-            let sessions = self.lock();
-            sessions.get(&session_id).and_then(|commands| {
-                match commands
-                    .unpaired
-                    .iter()
-                    .find(|unpaired| unpaired.party == party)
-                {
-                    Some(unpaired) => commands.channels.get(&unpaired.apart_run)?.upgrade(),
-                    None => commands
-                        .rows
-                        .iter()
-                        .find(|row| row.wrapper == RowWrapper::Paired(party))
-                        .and_then(|row| commands.run_channel(Some(row.start.run_id))),
-                }
-            })
-        };
-        let Some(channel) = channel else {
-            return Ok(StoppedCommandParties::default());
-        };
-        match channel.prepare_stop(party).await? {
-            Some(parties) => parties.stop(COMMAND_STOP_WAIT).await,
-            None => Ok(StoppedCommandParties::default()),
-        }
-    }
-
-    /// Forgets the wrapper `party`, whose command ended or whose process did, so a later process
-    /// that reuses its id reaches no row of its.
-    pub(crate) fn wrapper_ended(
-        &self,
-        session_id: SessionId,
-        apart_run: Option<RunId>,
-        party: PartyId,
-    ) {
+    /// Forgets the original wrapper even if its run has already left the session.
+    pub(crate) fn wrapper_ended(&self, session_id: SessionId, party: PartyId) {
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session_id) {
-            commands
-                .unpaired
-                .retain(|unpaired| unpaired.party != party || unpaired.apart_run != apart_run);
+            commands.unpaired.retain(|unpaired| unpaired.party != party);
             let mut changed = false;
             for row in &mut commands.rows {
-                if row.wrapper == RowWrapper::Paired(party)
-                    && is_channel_row(row, apart_run, &commands.apart_runs)
-                {
+                if row.wrapper == RowWrapper::Paired(party) {
                     row.wrapper = RowWrapper::Ended;
                     changed |= row.facts.prompt.take().is_some();
                     if let Some(waiting) = &mut row.facts.waiting {
@@ -333,6 +264,24 @@ impl RunningCommandSets {
             if !matches!(unpaired.command, WrapperCommand::ToolCall(None)) {
                 change(&mut unpaired.facts);
             }
+        }
+    }
+}
+
+impl WrapperAdmission {
+    /// The identity of this admission, unchanged when the wrapper pairs with a command.
+    pub fn party(&self) -> PartyId {
+        self.party
+    }
+
+    /// Stops this wrapper and every party under it through its original channel. Returns the
+    /// pinned parties to wait on, none if the channel confirms release. Fails if the channel
+    /// was already gone or its write or wait fails.
+    pub async fn stop(self) -> io::Result<StoppedCommandParties> {
+        let channel = self.channel.ok_or(io::ErrorKind::NotConnected)?;
+        match channel.prepare_stop(self.party).await? {
+            Some(parties) => parties.stop(COMMAND_STOP_WAIT).await,
+            None => Ok(StoppedCommandParties::default()),
         }
     }
 }

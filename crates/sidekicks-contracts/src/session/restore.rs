@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::AgentTreeMember;
 use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
-use crate::command::CommandId;
+use crate::command::{CommandId, CommandPartyId};
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::KeyedRequest;
@@ -218,8 +218,8 @@ pub struct SessionRestoreStops {
     /// The running commands.
     pub command_ids: Vec<CommandId>,
     /// The commands whose wrapper started after the point and whose command the provider has not
-    /// named yet, each by its wrapper's process id.
-    pub unnamed_command_wrappers: Vec<u32>,
+    /// named yet, each by its wrapper's admission.
+    pub unnamed_command_wrappers: Vec<CommandPartyId>,
     /// The running agents.
     pub agents: Vec<AgentTreeMember>,
     /// The lead run whose live turn a restore of the files alone ends, counted with the agents.
