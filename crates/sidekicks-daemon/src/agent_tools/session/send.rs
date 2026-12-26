@@ -14,9 +14,10 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::working_folder::read_working_folder;
 use sidekicks_workspace::wsl::{distribution_place, join};
 
+use super::start::{StartedSession, require_checkout};
 use super::{
     CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
-    ToolResult,
+    ToolResult, tool_error,
 };
 use crate::agent_tools::AgentToolError;
 use crate::orchestration::session_messages::send::{
@@ -29,7 +30,7 @@ pub(super) struct Prompt {
     pub(super) body: String,
     pub(super) files: Vec<FilesystemPath>,
     pub(super) wait: bool,
-    pub(super) started: Option<String>,
+    pub(super) started: Option<StartedSession>,
 }
 
 impl SessionToolExecutor {
@@ -97,6 +98,19 @@ impl SessionToolExecutor {
         } else {
             None
         };
+        // Registration can wait while the new session moves. A refusal drops the ticket
+        // through the same path as a failed send.
+        if let Some(start) = &prompt.started
+            && let Some(request) = &start.checkout
+        {
+            let disposition = self
+                .actions
+                .folders
+                .disposition(request, start.result.branch.as_deref(), start.fork_tree)
+                .await
+                .map_err(tool_error)?;
+            require_checkout(target_session_id, disposition)?;
+        }
         let send = SessionMessageSend {
             context,
             message_id,
@@ -137,7 +151,9 @@ impl SessionToolExecutor {
         if let Some(ticket) = ticket {
             self.wait_answer(ticket).await
         } else {
-            Ok(prompt.started.unwrap_or_else(|| result.to_string()))
+            Ok(prompt
+                .started
+                .map_or_else(|| result.to_string(), |start| start.result.to_string()))
         }
     }
 

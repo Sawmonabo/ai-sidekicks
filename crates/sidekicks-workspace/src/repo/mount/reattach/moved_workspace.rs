@@ -84,7 +84,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                     }) =>
             {
                 self.workspaces
-                    .begin_root_preparation(&workspace, ExecutionMode::BoundRoot, None)
+                    .begin_root_preparation(&workspace, ExecutionMode::BoundRoot, None, None)
                     .await?;
                 self.admit_root(
                     &workspace,

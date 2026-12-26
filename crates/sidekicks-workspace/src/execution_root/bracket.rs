@@ -15,6 +15,7 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::bind::{MaterializedRoot, RootMaterialization, RootProvenance, last_error_detail};
 use super::{ExecutionRootError, ExecutionRootService, PreparedExecutionRoot};
@@ -62,13 +63,13 @@ static UNADOPTED_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Whether a preparation passes the write gate first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum BracketGate {
     /// A prepare: the workspace must take writes, or, inside a bracket already open, its mount
     /// must still be reachable and hold its repository.
     Gated,
     /// A move, which is how a `rootLost` workspace leaves a folder that went away.
-    Ungated,
+    Ungated(Option<AppendCancellation>),
 }
 
 impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
@@ -99,16 +100,20 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         // A first bind already opened the bracket. A subsequent selection
         // still records its own checkout before reading a branch or root.
         let preparing = workspace.state == WorkspaceState::Preparing;
-        if gate == BracketGate::Gated {
-            if preparing {
-                self.workspaces.assert_mount_healthy(workspace_id).await?;
-            } else {
-                self.workspaces.assert_writable(workspace_id).await?;
+        let cancel_before_queue = match gate {
+            BracketGate::Gated => {
+                if preparing {
+                    self.workspaces.assert_mount_healthy(workspace_id).await?;
+                } else {
+                    self.workspaces.assert_writable(workspace_id).await?;
+                }
+                None
             }
-        }
+            BracketGate::Ungated(cancel) => cancel,
+        };
         if !preparing || selected.is_some() {
             self.workspaces
-                .begin_root_preparation(workspace, execution_mode, selected)
+                .begin_root_preparation(workspace, execution_mode, selected, cancel_before_queue)
                 .await?;
         }
 

@@ -114,6 +114,7 @@ impl<'a> CreatingRow<'a> {
                 event_input(self.input, worktree_id),
                 None,
                 SessionEventLinkage {
+                    cancel_before_queue: self.input.cancel_before_queue.clone(),
                     occurred_at: Some(now),
                     correlation_id: self.input.correlation_id.clone(),
                     transactional_prelude: vec![insert_worktree_statement(&row)],

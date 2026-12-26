@@ -33,7 +33,7 @@ pub(crate) fn register_session_working_folder(
     registry.register::<SessionWorkingFolderUpdate, _>(
         move |request: SessionWorkingFolderUpdateRequest, _context: HandlerContext| {
             let working_folders = Arc::clone(&working_folders);
-            async move { Ok(working_folders.set(&request).await?) }.boxed()
+            async move { Ok(working_folders.set(&request, None).await?) }.boxed()
         },
     )?;
     registry.register_subscription::<SessionWorkingFolderSubscribe, _>(

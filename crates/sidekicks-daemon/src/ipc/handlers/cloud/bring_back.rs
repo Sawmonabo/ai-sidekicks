@@ -488,6 +488,7 @@ impl CloudMethods {
             .bring_back
             .creator
             .create(CreateWorktreeInput {
+                cancel_before_queue: None,
                 worktree_id,
                 repo_mount_id: repository.repo_mount_id,
                 session_id: session.session_id,

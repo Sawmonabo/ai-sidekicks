@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use sidekicks_agent::tools::session::start::{
     LevelOrigin, SessionStartArguments, SessionStartResult,
@@ -16,7 +18,8 @@ use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType};
 use sidekicks_contracts::session::directory::{
     ChatBindingKind, ProjectBindingKind, SessionChatBinding, SessionCreateChatRequest,
     SessionCreateProjectRequest, SessionCreateRequest, SessionForkRequest, SessionForkResponse,
-    SessionLead, SessionProjectBinding, SessionWorkingFolderUpdateRequest,
+    SessionLead, SessionProjectBinding, SessionWorkingFolderDisposition,
+    SessionWorkingFolderUpdateRequest,
 };
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
@@ -26,16 +29,23 @@ use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
+use sidekicks_provider::driver::callback_tool::{
+    CallbackToolInvocation, CallbackToolSessionLink, CallbackToolStanding, CallbackWrite,
+};
 use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
 use sidekicks_session::create::fork::SessionForkSettings;
 use sidekicks_session::create::session_lead;
 use sidekicks_session::run::agent::read_session_lead;
+use sidekicks_session::working_folder::SessionWorkingFolderError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::appender::{SessionEventAppendError, SessionEventEmitError};
 use sidekicks_store::events::session::read::session_read_bound;
+use sidekicks_workspace::execution_root::ExecutionRootError;
 use sidekicks_workspace::git::worktree::creation::{
-    CreateWorktreeInput, NameCollision, WorktreeNameRequest,
+    CreateWorktreeInput, NameCollision, WorktreeCreationError, WorktreeNameRequest,
 };
 use sidekicks_workspace::git::worktree::occupancy::read_standing_in_repository;
 use sidekicks_workspace::git::worktree::reads::{
@@ -44,6 +54,8 @@ use sidekicks_workspace::git::worktree::reads::{
 use sidekicks_workspace::project::records::{
     read_project_root_on, read_roots_on, session_project_sql,
 };
+use sidekicks_workspace::service::WorkspaceServiceError;
+use tokio_util::sync::CancellationToken;
 
 use super::read::READ_PAGE_MAX_BYTES;
 use super::send::Prompt;
@@ -51,6 +63,16 @@ use super::{
     CallerReference, SessionDirectoryListing, SessionToolExecutor, ToolResult, tool_error,
 };
 use crate::agent_tools::AgentToolError;
+
+/// The first prompt keeps the requested checkout through wait registration.
+pub(super) struct StartedSession {
+    /// The session and branch reported when the prompt is accepted.
+    pub(super) result: SessionStartResult,
+    /// The chosen checkout, including the one a fresh fork already uses.
+    pub(super) checkout: Option<SessionWorkingFolderUpdateRequest>,
+    /// The fork receipt when the request keeps the checkout it created.
+    pub(super) fork_tree: Option<WorktreeId>,
+}
 
 impl SessionToolExecutor {
     /// Start or fork at the caller's level or a stricter one, then hand over the first message.
@@ -78,7 +100,7 @@ impl SessionToolExecutor {
             .await?;
         let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id");
         let mut origin = LevelOrigin::Yours;
-        let id = if let Some(reference) = &request.from_session {
+        let (id, fork_tree) = if let Some(reference) = &request.from_session {
             let source = listing.resolve(call, reference, CallerReference::AnySession)?;
             let session_id = source.hosted_id()?;
             if let Some(project) = request.project.as_ref()
@@ -118,7 +140,7 @@ impl SessionToolExecutor {
                 )
                 .await
                 .map_err(tool_error)?;
-            let id = copy_for_prompt(copied, row)?;
+            let (id, tree) = copy_for_prompt(copied, row)?;
             if self.stored_level(id).await? != level {
                 origin = LevelOrigin::CopiedSession {
                     name: source.label(),
@@ -129,7 +151,15 @@ impl SessionToolExecutor {
                 target_session_id: session_id,
                 kind: SessionLinkKind::CopiedFrom,
             });
-            id
+            // Keep the fork's tree unless the caller expressly chooses another checkout.
+            let tree = tree.filter(|_| {
+                request.worktree.is_none()
+                    && request
+                        .branch
+                        .as_ref()
+                        .is_none_or(|branch| branch.as_str() == "new")
+            });
+            (id, tree)
         } else {
             let project = self.project(call, &request).await?;
             let lead = self.lead(call, listing, &request, None).await?;
@@ -178,9 +208,9 @@ impl SessionToolExecutor {
             if let Some(name) = request.name.take() {
                 self.rename_session(call, id, name).await?;
             }
-            id
+            (id, None)
         };
-        let branch = self.bind_folder(call, id, &request).await?;
+        let (branch, checkout) = self.bind_folder(call, id, &request, fork_tree).await?;
         if let Some(group) = request.group {
             self.file_session(call, id, group).await?;
         }
@@ -217,7 +247,11 @@ impl SessionToolExecutor {
                 body: request.message.into_string(),
                 files,
                 wait: request.wait.unwrap_or(false),
-                started: Some(result.to_string()),
+                started: Some(StartedSession {
+                    result,
+                    checkout,
+                    fork_tree,
+                }),
             },
             links,
         )
@@ -416,7 +450,8 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         session: SessionId,
         request: &SessionStartArguments,
-    ) -> ToolResult<Option<String>> {
+        fork_tree: Option<WorktreeId>,
+    ) -> ToolResult<(Option<String>, Option<SessionWorkingFolderUpdateRequest>)> {
         let caller = call.session_id;
         let inherit =
             request.from_session.is_none() && request.project.is_none() && call.terminal.is_none();
@@ -433,160 +468,276 @@ impl SessionToolExecutor {
                 };
                 // Creation binds a checkout before any run has an execution root.
                 let standing = read_standing_in_repository(reader, root.repo_mount_id)?;
-                let folder = |id| {
+                let selected = |id| {
                     standing
                         .iter()
                         .rev()
                         .find(|workspace| workspace.session_id == id && !workspace.is_run_owned)
-                        .map(|workspace| workspace.folder.clone())
                 };
-                let current = folder(session).unwrap_or_else(|| root.canonical_root.clone());
-                let inherited = if inherit { folder(caller) } else { None };
+                let current = selected(session);
+                if fork_tree.is_some() && current.and_then(|row| row.worktree_id) != fork_tree {
+                    return Err(checkout_changed(session));
+                }
+                let current =
+                    current.map_or_else(|| root.canonical_root.clone(), |row| row.folder.clone());
+                let inherited = if inherit {
+                    selected(caller).map(|row| row.folder.clone())
+                } else {
+                    None
+                };
                 Ok(Some((root, current, inherited)))
             })
             .await?;
         let branch = request.branch.as_ref().map(FreeFormText::as_str);
         let worktree = request.worktree.as_ref().map(FreeFormText::as_str);
         let Some((repo, current, parent)) = checkout else {
+            if fork_tree.is_some() {
+                return Err(checkout_changed(session));
+            }
             if branch.is_some() || worktree.is_some() {
                 return Err(AgentToolError::Refused(
                     "Choose a project with a Git repository.".into(),
                 ));
             }
-            return Ok(None);
+            return Ok((None, None));
         };
         let git = &self.actions.forks.git;
         let place = repo.place.as_ref();
         let inherited = parent.unwrap_or_else(|| current.clone());
-        let chosen =
-            if branch == Some("new") && request.from_session.is_some() && worktree.is_none() {
-                // Forking already checked out a fresh branch at the copied conversation.
-                current.clone()
-            } else if branch == Some("new") {
-                let base = read_current_branch(git, place, &inherited)
+        // A project fork already checked out its fresh branch at the copied conversation.
+        let forked = fork_tree.is_some();
+        let (chosen, selected_branch) = if branch == Some("new") && !forked {
+            let base = read_current_branch(git, place, &inherited)
+                .await
+                .map_err(AgentToolError::failed)?
+                .map(GitRefName::new)
+                .transpose()
+                .map_err(AgentToolError::failed)?;
+            let name = match worktree {
+                Some(name) => name.to_owned(),
+                None => self
+                    .actions
+                    .forks
+                    .creator
+                    .fork_name(&repo.repo_mount_id, &session, request.message.as_str())
                     .await
                     .map_err(AgentToolError::failed)?
-                    .map(GitRefName::new)
-                    .transpose()
-                    .map_err(AgentToolError::failed)?;
-                let name = match worktree {
-                    Some(name) => name.to_owned(),
-                    None => self
-                        .actions
-                        .forks
-                        .creator
-                        .fork_name(&repo.repo_mount_id, &session, request.message.as_str())
-                        .await
+                    .as_str()
+                    .to_owned(),
+            };
+            self.make_tree(
+                call,
+                session,
+                repo.repo_mount_id,
+                WorktreeNameRequest::BranchName(name),
+                if worktree.is_some() {
+                    NameCollision::Refuse
+                } else {
+                    NameCollision::Suffix
+                },
+                base,
+            )
+            .await?
+        } else if !forked && (branch.is_some() || worktree.is_some()) {
+            let mut found = None;
+            for tree in read_listed_worktrees(git, place, &repo.canonical_root, None)
+                .await
+                .map_err(AgentToolError::failed)?
+            {
+                if tree.is_bare
+                    || tree.is_prunable
+                    || !tree.is_path_exact
+                    || branch.is_some_and(|name| tree.branch_name.as_deref() != Some(name))
+                {
+                    continue;
+                }
+                if let Some(name) = worktree
+                    && tree_name_of(&tree.path)
                         .map_err(AgentToolError::failed)?
                         .as_str()
-                        .to_owned(),
-                };
-                self.make_tree(
-                    session,
-                    repo.repo_mount_id,
-                    WorktreeNameRequest::BranchName(name),
-                    if worktree.is_some() {
-                        NameCollision::Refuse
-                    } else {
-                        NameCollision::Suffix
-                    },
-                    base,
-                )
-                .await?
-            } else if branch.is_some() || worktree.is_some() {
-                let mut found = None;
-                for tree in read_listed_worktrees(git, place, &repo.canonical_root, None)
-                    .await
-                    .map_err(AgentToolError::failed)?
+                        != name
                 {
-                    if tree.is_bare
-                        || tree.is_prunable
-                        || !tree.is_path_exact
-                        || branch.is_some_and(|name| tree.branch_name.as_deref() != Some(name))
-                    {
-                        continue;
-                    }
-                    if let Some(name) = worktree
-                        && tree_name_of(&tree.path)
-                            .map_err(AgentToolError::failed)?
-                            .as_str()
-                            != name
-                    {
-                        continue;
-                    }
-                    if found.replace(tree.path).is_some() {
-                        return Err(AgentToolError::Refused(
-                            "Choose one worktree by its branch.".into(),
-                        ));
-                    }
+                    continue;
                 }
-                match (found, branch, worktree) {
-                    (Some(path), _, _) => path,
-                    (None, Some(branch), None) => {
-                        let name =
-                            GitRefName::new(branch.to_owned()).map_err(AgentToolError::failed)?;
-                        self.make_tree(
-                            session,
-                            repo.repo_mount_id,
-                            WorktreeNameRequest::ExistingBranch(name),
-                            NameCollision::Refuse,
-                            None,
-                        )
-                        .await?
-                    }
-                    _ => {
-                        return Err(AgentToolError::Refused(
-                            "No worktree matches that name and branch.".into(),
-                        ));
-                    }
+                if found.replace((tree.path, tree.branch_name)).is_some() {
+                    return Err(AgentToolError::Refused(
+                        "Choose one worktree by its branch.".into(),
+                    ));
                 }
-            } else {
-                inherited
-            };
-        if current != chosen {
-            self.actions
-                .folders
-                .set(&SessionWorkingFolderUpdateRequest {
-                    session_id: session,
-                    path: FilesystemPath::new(chosen.to_string_lossy().into_owned())
-                        .map_err(AgentToolError::failed)?,
-                })
+            }
+            match (found, branch, worktree) {
+                (Some(selection), _, _) => selection,
+                (None, Some(branch), None) => {
+                    let name =
+                        GitRefName::new(branch.to_owned()).map_err(AgentToolError::failed)?;
+                    self.make_tree(
+                        call,
+                        session,
+                        repo.repo_mount_id,
+                        WorktreeNameRequest::ExistingBranch(name),
+                        NameCollision::Refuse,
+                        None,
+                    )
+                    .await?
+                }
+                _ => {
+                    return Err(AgentToolError::Refused(
+                        "No worktree matches that name and branch.".into(),
+                    ));
+                }
+            }
+        } else {
+            let selected = read_current_branch(git, place, &inherited)
                 .await
-                .map_err(tool_error)?;
+                .map_err(AgentToolError::failed)?;
+            (inherited, selected)
+        };
+        let update = SessionWorkingFolderUpdateRequest {
+            session_id: session,
+            path: FilesystemPath::new(chosen.to_string_lossy().into_owned())
+                .map_err(AgentToolError::failed)?,
+        };
+        if current != chosen {
+            let folders = Arc::clone(&self.actions.folders);
+            let request = update.clone();
+            let result = settle_placement(call, move |cancel| async move {
+                folders
+                    .set(&request, Some(cancel))
+                    .await
+                    .map_err(folder_error)
+            })
+            .await?;
+            require_checkout(session, result.disposition)?;
         }
-        read_current_branch(git, place, &chosen)
-            .await
-            .map_err(AgentToolError::failed)
+        Ok((selected_branch, Some(update)))
     }
 
     async fn make_tree(
         &self,
+        call: &CallbackToolInvocation,
         session_id: SessionId,
         repo_mount_id: RepoMountId,
         name: WorktreeNameRequest,
         on_collision: NameCollision,
         base_ref: Option<GitRefName>,
-    ) -> ToolResult<std::path::PathBuf> {
-        Ok(self
-            .actions
-            .forks
-            .creator
-            .create(CreateWorktreeInput {
-                worktree_id: WorktreeId::try_from(mint_uuid_v7()).expect("a minted worktree id"),
-                repo_mount_id,
-                session_id,
-                run_id: None,
-                name,
-                on_collision,
-                base_ref,
-                carry_uncommitted_from: None,
-                actor: None,
-                correlation_id: None,
-            })
-            .await
-            .map_err(|error| AgentToolError::Refused(error.to_string()))?
-            .fs_root)
+    ) -> ToolResult<(PathBuf, Option<String>)> {
+        let creator = Arc::clone(&self.actions.forks.creator);
+        settle_placement(call, move |cancel| async move {
+            creator
+                .create(CreateWorktreeInput {
+                    cancel_before_queue: Some(cancel),
+                    worktree_id: WorktreeId::try_from(mint_uuid_v7())
+                        .expect("a minted worktree id"),
+                    repo_mount_id,
+                    session_id,
+                    run_id: None,
+                    name,
+                    on_collision,
+                    base_ref,
+                    carry_uncommitted_from: None,
+                    actor: None,
+                    correlation_id: None,
+                })
+                .await
+                .map(|tree| (tree.fs_root, Some(tree.branch_name.as_str().to_owned())))
+                .map_err(|error| match error {
+                    WorktreeCreationError::Record(ref record) if canceled(record) => {
+                        AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())
+                    }
+                    other => AgentToolError::Refused(other.to_string()),
+                })
+        })
+        .await
     }
+}
+
+// Only this placement survives a lost waiter. The store still refuses its first write
+// on caller loss, including a terminal call with no hosted standing. Once admitted,
+// the task owns the reservation through completion or cleanup, never the next step.
+async fn settle_placement<T, F>(
+    call: &CallbackToolInvocation,
+    submit: impl FnOnce(AppendCancellation) -> F + Send + 'static,
+) -> ToolResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = ToolResult<T>> + Send + 'static,
+{
+    super::acting_level(call)?;
+    let abandoned = CancellationToken::new();
+    let _caller = abandoned.clone().drop_guard();
+    let standing = call.standing.clone().map(|standing| {
+        let abandoned = abandoned.clone();
+        standing.requiring(move || !abandoned.is_cancelled())
+    });
+    let session = call.session_id;
+    tokio::spawn(async move {
+        let result = CallbackWrite::Action
+            .submit(standing.as_ref(), |cancel| {
+                submit(cancel.unwrap_or_else(|| abandoned.clone().into()))
+            })
+            .await;
+        if abandoned.is_cancelled()
+            && let Err(error @ (AgentToolError::Failed(_) | AgentToolError::Refused(_))) = &result
+        {
+            tracing::error!(
+                session_id = %session,
+                error = error as &(dyn std::error::Error + 'static),
+                "session placement failed after its caller disconnected"
+            );
+        }
+        result
+    })
+    .await
+    .map_err(AgentToolError::failed)?
+}
+
+fn canceled(error: &SessionEventEmitError) -> bool {
+    matches!(
+        error,
+        SessionEventEmitError::Append(SessionEventAppendError::Append(EventAppendError::Canceled))
+    )
+}
+
+fn folder_error(error: SessionWorkingFolderError) -> AgentToolError {
+    let denied = match &error {
+        SessionWorkingFolderError::Append(event) => canceled(event),
+        SessionWorkingFolderError::Root(root) => matches!(
+            root.as_ref(),
+            ExecutionRootError::Workspace(WorkspaceServiceError::Append(event)) if canceled(event)
+        ),
+        SessionWorkingFolderError::Refused(_)
+        | SessionWorkingFolderError::Read(_)
+        | SessionWorkingFolderError::Row(_)
+        | SessionWorkingFolderError::Folder(_)
+        | SessionWorkingFolderError::Branch(_)
+        | SessionWorkingFolderError::Write(_)
+        | SessionWorkingFolderError::Sweep(_) => false,
+    };
+    if denied {
+        AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())
+    } else {
+        tool_error(error)
+    }
+}
+
+/// A move that has not taken effect must leave the new session without its first prompt.
+pub(super) fn require_checkout(
+    session: SessionId,
+    disposition: SessionWorkingFolderDisposition,
+) -> ToolResult<()> {
+    match disposition {
+        SessionWorkingFolderDisposition::Applied => Ok(()),
+        SessionWorkingFolderDisposition::Pending => Err(AgentToolError::Refused(format!(
+            "Session {session} created · First message not sent\nThe folder change is still pending"
+        ))),
+        SessionWorkingFolderDisposition::Dropped => Err(checkout_changed(session)),
+    }
+}
+
+fn checkout_changed(session: SessionId) -> AgentToolError {
+    AgentToolError::Refused(format!(
+        "Session {session} created · First message not sent\nThe selected folder or branch changed"
+    ))
 }
 
 // The fork already exists. Leave it at its original checkout for inspection
@@ -594,20 +745,20 @@ impl SessionToolExecutor {
 fn copy_for_prompt(
     copy: SessionForkResponse,
     row: Option<&mut SessionToolUpdatedPayload>,
-) -> ToolResult<SessionId> {
+) -> ToolResult<(SessionId, Option<WorktreeId>)> {
     const RESULT: &str = "Fork created · First message not sent";
-    let (session_id, files, failure) = match copy {
-        SessionForkResponse::Chat { session_id } => return Ok(session_id),
+    let (session_id, worktree_id, files, failure) = match copy {
+        SessionForkResponse::Chat { session_id } => return Ok((session_id, None)),
         SessionForkResponse::Project {
             session_id,
+            worktree_id,
             files,
             failure,
-            ..
-        } => (session_id, files, failure),
+        } => (session_id, worktree_id, files, failure),
     };
     let skipped = files.map(|files| files.skipped).unwrap_or_default();
     if failure.is_none() && skipped.is_empty() {
-        return Ok(session_id);
+        return Ok((session_id, Some(worktree_id)));
     }
     let mut report = format!("{RESULT} · {session_id}\n");
     let body_limit = READ_PAGE_MAX_BYTES - report.len();

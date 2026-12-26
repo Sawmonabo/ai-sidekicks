@@ -40,6 +40,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, Databa
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventEmitError, SessionEventLinkage,
 };
@@ -153,6 +154,8 @@ pub enum NameCollision {
 /// What [`WorktreeCreator::create`] makes.
 #[derive(Clone, Debug)]
 pub struct CreateWorktreeInput {
+    /// Authority for the first name reservation. Once held, setup and cleanup own the tree.
+    pub cancel_before_queue: Option<AppendCancellation>,
     /// The tree's id, minted by the caller before git runs, so a workspace can name the tree it is
     /// making before it exists.
     pub worktree_id: WorktreeId,

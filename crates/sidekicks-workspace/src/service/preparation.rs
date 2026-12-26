@@ -19,6 +19,7 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::checkout::{BOUND_OWNER_GUARD, CheckoutOwner, owner_bindings};
 use super::{
@@ -194,6 +195,7 @@ impl WorkspaceService {
         row: &WorkspaceRow,
         target_mode: ExecutionMode,
         selected: Option<(&Path, Option<&CheckoutOwner>)>,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<(), WorkspaceServiceError> {
         let workspace_id = row.id;
         let mount = self.require_attached_mount(row.repo_mount_id).await?;
@@ -229,16 +231,14 @@ impl WorkspaceService {
             bindings: StatementBindings::Named(bindings),
             expected_row_count: Some(1),
         };
+        let mut linkage = prelude(statement);
+        linkage.cancel_before_queue = cancel_before_queue;
         let appended = self
-            .write_transition(
-                row.is_run_owned || continuing,
-                prelude(statement),
-                async |linkage| {
-                    self.events
-                        .emit_workspace_preparing(event_input(row), linkage)
-                        .await
-                },
-            )
+            .write_transition(row.is_run_owned || continuing, linkage, async |linkage| {
+                self.events
+                    .emit_workspace_preparing(event_input(row), linkage)
+                    .await
+            })
             .await;
         expect_single_row_changed(appended, workspace_id, "begin preparing", "it")?;
         Ok(())

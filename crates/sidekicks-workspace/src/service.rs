@@ -59,6 +59,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::log_service::{EventAppendError, EventLogAppendReceipt};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventEmitError, SessionEventLinkage,
@@ -733,6 +734,13 @@ impl WorkspaceService {
     ) -> Result<(), SessionEventEmitError> {
         if !without_event {
             return emit(linkage).await.map(drop);
+        }
+        if linkage
+            .cancel_before_queue
+            .as_ref()
+            .is_some_and(AppendCancellation::is_canceled)
+        {
+            return Err(SessionEventAppendError::Append(EventAppendError::Canceled).into());
         }
         self.writer
             .write(linkage.transactional_prelude)

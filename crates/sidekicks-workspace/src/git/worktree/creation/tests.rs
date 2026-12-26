@@ -161,6 +161,7 @@ impl CreationFixture {
 
     fn input(&self, name: &str, collision: NameCollision) -> CreateWorktreeInput {
         CreateWorktreeInput {
+            cancel_before_queue: None,
             worktree_id: WorktreeId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
             repo_mount_id: self.mount.id,
             session_id: self.session_id,

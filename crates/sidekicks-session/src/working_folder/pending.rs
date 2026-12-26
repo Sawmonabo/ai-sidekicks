@@ -25,11 +25,12 @@ use sidekicks_store::database::statement::{
     StatementBindings, StatementResult, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::append_lock::{SESSION_APPEND_LOCK, SessionAppendHold};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
-
 use sidekicks_workspace::execution_root::AdmittedMove;
 
 use super::{SessionWorkingFolderError, SessionWorkingFolders};
@@ -180,6 +181,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         &self,
         session_id: SessionId,
         pending: Option<(&FilesystemPath, WorkspaceId, &AdmittedMove<'_>)>,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<(), SessionWorkingFolderError> {
         let workspace_text = pending.map(|(_, id, _)| id.text());
         let tree = pending
@@ -210,7 +212,12 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         // refused store and the workspace's write while this hold is taken.
         let append_hold = SESSION_APPEND_LOCK.acquire(session_id).await;
         match self
-            .append_pending(event, prelude, Some(&append_hold))
+            .append_pending(
+                event,
+                prelude,
+                Some(&append_hold),
+                cancel_before_queue.clone(),
+            )
             .await
         {
             Ok(()) => Ok(()),
@@ -219,6 +226,17 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                 Some(STORE_CHANGE_INDEX) => {
                     let mut updates = vec![statement(STORE_PENDING_WORKSPACE_SQL, None)];
                     updates.extend(guard);
+                    // The refused append committed nothing. This eventless update is its
+                    // own admission while we still hold the session append lock.
+                    if cancel_before_queue
+                        .as_ref()
+                        .is_some_and(AppendCancellation::is_canceled)
+                    {
+                        return Err(SessionEventEmitError::from(SessionEventAppendError::Append(
+                            EventAppendError::Canceled,
+                        ))
+                        .into());
+                    }
                     self.writer.write(updates).await?;
                     Ok(())
                 }
@@ -237,7 +255,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     ) -> Result<bool, SessionWorkingFolderError> {
         let clear = PendingClear::of(session_id, pending, cause)?;
         match self
-            .append_pending(clear.event, vec![clear.statement], None)
+            .append_pending(clear.event, vec![clear.statement], None, None)
             .await
         {
             Ok(()) => Ok(true),
@@ -316,8 +334,10 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         event: SessionEventDraft,
         prelude: Vec<WriteStatement>,
         append_hold: Option<&SessionAppendHold>,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<(), SessionEventAppendError> {
         let linkage = SessionEventLinkage {
+            cancel_before_queue,
             transactional_prelude: prelude,
             ..SessionEventLinkage::default()
         };

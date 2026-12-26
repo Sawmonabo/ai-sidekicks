@@ -413,6 +413,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
     ) -> Result<ForkWorktree, WorktreeCreationError> {
         let worktree_id = WorktreeId::try_from(mint_uuid_v7()).expect("a minted tree id");
         let input = CreateWorktreeInput {
+            cancel_before_queue: None,
             worktree_id,
             session_id,
             repo_mount_id,

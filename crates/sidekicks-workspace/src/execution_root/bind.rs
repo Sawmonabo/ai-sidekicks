@@ -395,6 +395,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         let created = self
             .creator
             .create(CreateWorktreeInput {
+                cancel_before_queue: None,
                 worktree_id,
                 repo_mount_id: mount.id,
                 session_id: workspace.session_id,

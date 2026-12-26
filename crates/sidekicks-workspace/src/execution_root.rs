@@ -46,6 +46,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use self::bind::{NewWorktree, RootMaterialization};
 use self::bracket::BracketGate;
@@ -400,7 +401,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         folder: &Path,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         let admitted = self.admit_move_held(hold, folder).await?;
-        self.move_admitted(admitted).await
+        self.move_admitted(admitted, None).await
     }
 
     /// Admits `folder`, any tree git lists for the held workspace's repository, as the move's
@@ -441,15 +442,17 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
 
     /// Moves the workspace into the tree `admitted` names, inside the bracket. Ungated, since a
     /// move is how a `rootLost` workspace leaves a folder that went away; a failure inside the
-    /// bracket parks the workspace `rootLost`.
+    /// bracket parks the workspace `rootLost`. Cancellation only applies until the selection
+    /// is recorded at the start of preparation.
     pub async fn move_admitted(
         &self,
         admitted: AdmittedMove<'_>,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<PreparedExecutionRoot, ExecutionRootError> {
         self.run_bracket(
             &admitted.workspace,
             &admitted.mount,
-            BracketGate::Ungated,
+            BracketGate::Ungated(cancel_before_queue),
             admitted.materialization,
         )
         .await
