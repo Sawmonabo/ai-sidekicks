@@ -16,7 +16,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_session::agent_tree::agent_queue_handle;
-use sidekicks_session::interventions::interrupt_queue::InterruptQueue;
+use sidekicks_session::interventions::interrupt_queue::{InterruptQueue, QueuedChildStop};
 use sidekicks_session::queue_store::RecordedQueueItemState;
 
 use super::{Fixture, client_key, fixture};
@@ -217,12 +217,13 @@ async fn stopping_a_queued_helper_cancels_its_edited_opening_alone() {
     else {
         panic!("the edited message still waits");
     };
-    assert!(
+    assert_eq!(
         fixture
             .queue
-            .stop_queued_child(child)
+            .stop_queued_child(child, None)
             .await
-            .expect("the helper stops before admission")
+            .expect("the helper stops before admission"),
+        QueuedChildStop::Stopped
     );
     assert_eq!(fixture.run_state(child), "stopped");
     assert_eq!(

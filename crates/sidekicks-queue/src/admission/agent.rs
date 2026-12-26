@@ -43,6 +43,7 @@ use sidekicks_session::run::start_request::{
     DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
 };
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workspace::run_setup_gates::{ChildPostureSource, ParentRun};
@@ -136,7 +137,9 @@ impl QueueAdmission {
         mut agent: AgentSubscribeEntry,
         admitted: Option<ProviderAccountId>,
         task: Option<&BridgeTask>,
+        cancel: Option<&AppendCancellation>,
     ) -> Result<Dispatch, QueueError> {
+        QueueError::check_admission(cancel)?;
         if let Some(task) = task {
             if let Some(model) = &task.model {
                 agent.binding.model_id = model.clone();
@@ -157,6 +160,7 @@ impl QueueAdmission {
                 .await?
             }
         };
+        QueueError::check_admission(cancel)?;
         let agent_id = agent.agent_id;
         let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
         let (working_folder, workflow) = self
@@ -176,6 +180,7 @@ impl QueueAdmission {
             })
             .await
             .map_err(QueueError::AgentStart)?;
+        QueueError::check_admission(cancel)?;
         if let Some(opening) = workflow {
             let mut prepared = self
                 .prepare_agent(session_id, &agent, account.clone(), &opening, None)
@@ -204,6 +209,7 @@ impl QueueAdmission {
                 OpeningSource::Composed,
             )
             .await?;
+        QueueError::check_admission(cancel)?;
         let session = &mut prepared.create_params;
         session.output_schema = task.and_then(|task| task.output_schema.clone());
         prepare_agent_tools(
@@ -294,17 +300,21 @@ impl QueueAdmission {
             .or_default();
     }
 
-    /// Releases the bridge's last binding. Fails if the driver cannot close its conversation.
+    /// Releases the bridge's last binding. Returns false only when the caller lost authority
+    /// before the release, and fails if the driver cannot close its conversation.
     pub async fn release_bridge(
         &self,
         session_id: SessionId,
         agent_id: AgentId,
-    ) -> Result<(), QueueError> {
-        let binding = self
-            .lock()
-            .bridges
-            .remove(&(session_id, agent_id))
-            .flatten();
+        cancel: Option<&AppendCancellation>,
+    ) -> Result<bool, QueueError> {
+        let binding = {
+            let mut state = self.lock();
+            if cancel.is_some_and(AppendCancellation::is_canceled) {
+                return Ok(false);
+            }
+            state.bridges.remove(&(session_id, agent_id)).flatten()
+        };
         if let Some(binding) = binding {
             // Stopping the calling turn must not cancel the driver's close midway.
             self.tasks
@@ -312,7 +322,7 @@ impl QueueAdmission {
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))??;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Releases conversations of finished agents whose close timers have already disarmed.
@@ -324,7 +334,7 @@ impl QueueAdmission {
             .filter_map(|&(session, agent)| (session == session_id).then_some(agent))
             .collect();
         for agent in agents {
-            if let Err(error) = self.release_bridge(session_id, agent).await {
+            if let Err(error) = self.release_bridge(session_id, agent, None).await {
                 tracing::error!(
                     %session_id,
                     agent_id = %agent,
@@ -506,7 +516,7 @@ impl QueueAdmission {
                     ))
                 })
                 .await?;
-            self.prepare_dispatch(session_id, agent, Some(account), task.as_ref())
+            self.prepare_dispatch(session_id, agent, Some(account), task.as_ref(), None)
                 .await?
         };
         let is_continue = read_run_through::<QueueError>(&self.deps.pool, run_id)

@@ -50,6 +50,7 @@ use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::sync::oneshot;
 
@@ -67,7 +68,7 @@ pub enum AgentRunSender {
     Device(DeviceId),
     /// An agent invoking a peer. Dropping the registration before the handle is ready
     /// prevents the run from starting without an owner.
-    Bridge(BridgeTask, oneshot::Receiver<()>),
+    Bridge(BridgeTask, oneshot::Receiver<()>, AppendCancellation),
 }
 
 // A new turn in an existing child conversation keeps its parent, including a workflow parent.
@@ -276,7 +277,7 @@ impl RunQueue {
         };
         let saved = self
             .sends
-            .send_child(&hold, item, replaces_queue_item_id, route, release)
+            .send_child(&hold, item, replaces_queue_item_id, route, release, None)
             .await?;
         if self.admission.reached_limit(session_id).await?.is_some() {
             return Ok(created_response_of(saved));
@@ -342,6 +343,7 @@ impl RunQueue {
         agent_id: AgentId,
         run_id: RunId,
         content: MessageContent,
+        cancel: AppendCancellation,
     ) -> Result<QueueItemId, QueueError> {
         let hold = self.session_lock.hold_checked(session_id).await?;
         let key = sidekicks_session::interventions::mint_client_key();
@@ -356,7 +358,7 @@ impl RunQueue {
         );
         let saved = self
             .sends
-            .send_child(&hold, item, None, SendRoute::LiveRun, None)
+            .send_child(&hold, item, None, SendRoute::LiveRun, None, Some(cancel))
             .await?;
         let run = read_run_through::<QueueError>(&self.pool, run_id).await?;
         if run.is_some_and(|run| !matches!(run.state, RunState::Queued | RunState::Starting)) {
@@ -408,24 +410,34 @@ impl RunQueue {
             return Ok(saved);
         }
         self.refuse_unchangeable(session_id).await?;
-        let (device_id, mut task, registered) = match sender {
-            AgentRunSender::Device(id) => (Some(id), None, None),
-            AgentRunSender::Bridge(task, registered) => (None, Some(task), Some(registered)),
+        let (device_id, mut task, registered, cancel) = match sender {
+            AgentRunSender::Device(id) => (Some(id), None, None, None),
+            AgentRunSender::Bridge(task, registered, cancel) => {
+                (None, Some(task), Some(registered), Some(cancel))
+            }
         };
-        let prepared = self
-            .resolve_dispatch(
-                session_id,
-                requested_parent,
-                target,
-                definition,
-                task.as_ref(),
-                followup.as_ref().map(|followup| followup.previous),
-            )
-            .await;
+        let preparation = self.resolve_dispatch(
+            session_id,
+            requested_parent,
+            target,
+            definition,
+            task.as_ref().zip(cancel.as_ref()),
+            followup.as_ref().map(|followup| followup.previous),
+        );
+        // Account, model and tool discovery can each suspend inside the resolver.
+        // Stop polling it on caller loss, but always settle an admitted queue write.
+        let prepared = match &cancel {
+            Some(guard) => guard
+                .prepare(preparation)
+                .await
+                .ok_or(QueueError::Canceled)?,
+            None => preparation.await,
+        };
         let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
             return Ok(saved);
         }
+        QueueError::check_admission(cancel.as_ref())?;
         let release = followup
             .as_ref()
             .and_then(|request| request.release.as_ref());
@@ -465,6 +477,7 @@ impl RunQueue {
                             detail: bound_provider_words(&error.to_string()),
                         },
                         release,
+                        cancel,
                     )
                     .await?;
                 return Err(error);
@@ -530,7 +543,14 @@ impl RunQueue {
         }
         let saved = self
             .sends
-            .send_child(&hold, item, replaces, SendRoute::NewRun { queued }, release)
+            .send_child(
+                &hold,
+                item,
+                replaces,
+                SendRoute::NewRun { queued },
+                release,
+                cancel,
+            )
             .await?;
         dispatch.registered = registered;
         self.admission
@@ -594,7 +614,7 @@ impl RunQueue {
         requested_parent: Option<RunId>,
         target: Option<AgentId>,
         definition: Option<(AgentDefinitionId, Option<AgentBindingOverrides>)>,
-        task: Option<&BridgeTask>,
+        bridge: Option<(&BridgeTask, &AppendCancellation)>,
         previous: Option<RunId>,
     ) -> Result<(RunId, Dispatch), QueueError> {
         let (parent, ancestry, agent) = self
@@ -645,6 +665,8 @@ impl RunQueue {
                 Ok((parent, ancestry, agent))
             })
             .await?;
+        let (task, cancel) = bridge.unzip();
+        QueueError::check_admission(cancel)?;
         let agent = if let Some(agent) = agent {
             agent
         } else {
@@ -659,6 +681,7 @@ impl RunQueue {
             .await
             .map_err(AgentResolutionError::into_refusal)?
             .agent;
+            QueueError::check_admission(cancel)?;
             agent.ancestry = ancestry;
             agent
         };
@@ -667,7 +690,7 @@ impl RunQueue {
             .await?;
         let dispatch = self
             .admission
-            .prepare_dispatch(session_id, agent, None, task)
+            .prepare_dispatch(session_id, agent, None, task, cancel)
             .await?;
         Ok((parent, dispatch))
     }

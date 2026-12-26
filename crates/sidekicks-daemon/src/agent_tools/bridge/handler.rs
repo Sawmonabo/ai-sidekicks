@@ -7,39 +7,49 @@ use sidekicks_agent::tools::bridge::{
     AgentHandleArguments, AgentMessageArguments, AgentRunArguments, AgentWaitArguments,
 };
 use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::orchestration::{
     AgentRunCreateRequest, DefinitionRunCreateRequest, LiveAgentRunCreateRequest,
 };
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::MessageContent;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{
     AGENT_CLOSE, AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT,
 };
+use sidekicks_queue::error::QueueError;
 use sidekicks_queue::service::AgentRunSender;
 use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::queue_store::BridgeTask;
 use sidekicks_session::run::read::read_run_provider;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::FollowStart;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_workspace::lost_folder::LostFolderError;
 use tokio::sync::oneshot;
 
+use super::close::StopOutcome;
 use super::handles::{
     BridgeHandleCloseReason, list_open_bridge_handles, mint_bridge_handle, resolve_bridge_handle,
 };
 use super::wait::WaitDeadline;
 use super::{AgentBridge, BridgeResult, Peer};
+use crate::agent_tools::{AgentToolError, settle_action};
 
-fn completed(text: String) -> CallbackToolResult {
-    CallbackToolResult::Completed {
-        output: Some(Value::String(text)),
-        session_links: Vec::new(),
-    }
+enum Submission {
+    Task(AgentRunArguments),
+    Message(MessageContent),
 }
 
-fn failed(error: String) -> CallbackToolResult {
-    CallbackToolResult::Failed { error: Some(error) }
+enum Operation {
+    Submit(Submission),
+    Stop,
+    Close,
 }
 
 impl AgentBridge {
@@ -68,95 +78,137 @@ impl AgentBridge {
                 lines.join("\n")
             }));
         }
-        let operation = match tool {
-            AGENT_RUN => {
-                let request: AgentRunArguments = serde_json::from_value(arguments)?;
-                if request.agent.is_some() {
-                    return self.run(&call, Submission::Task(request), None).await;
-                }
-                Operation::Submit(Submission::Task(request))
+        if tool == AGENT_WAIT {
+            let request: AgentWaitArguments = serde_json::from_value(arguments)?;
+            let Some(standing) = call.standing.as_ref() else {
+                return Ok(CallbackToolResult::expired());
+            };
+            if !standing.is_current() {
+                return Ok(CallbackToolResult::expired());
             }
-            AGENT_WAIT => {
-                let request: AgentWaitArguments = serde_json::from_value(arguments)?;
-                Operation::Wait(request.handle, WaitDeadline::new(request.timeout_seconds))
+            let Some(number) = handle_number(&request.handle) else {
+                return Ok(unknown_handle(&request.handle));
+            };
+            let deadline = WaitDeadline::new(request.timeout_seconds);
+            let _waiting = self.begin_wait((session, number));
+            let resolved = deadline.read(self, self.resolve(session, number)).await?;
+            if !standing.is_current() {
+                return Ok(CallbackToolResult::expired());
+            }
+            let Some(peer) = resolved else {
+                return Ok(unknown_handle(&request.handle));
+            };
+            if let Some(closed) = &peer.handle.close {
+                return Ok(
+                    if closed.reason == BridgeHandleCloseReason::CloseClockRanOut {
+                        completed(super::close::timed_out(&peer.label()))
+                    } else {
+                        closed_handle(&request.handle)
+                    },
+                );
+            }
+            return self.wait(&peer, deadline, standing).await;
+        }
+        let tool = call.tool_name.clone();
+        let bridge = Arc::clone(self);
+        let caller = call.run_id;
+        let action = settle_action(&call, move |cancel| async move {
+            bridge
+                .act(session, caller, tool.as_str(), arguments, cancel)
+                .await
+                .map_err(AgentToolError::Failed)
+        })
+        .await;
+        match action {
+            Ok(answer) => Ok(answer),
+            Err(AgentToolError::Denied(error)) => {
+                Ok(CallbackToolResult::Denied { error: Some(error) })
+            }
+            Err(AgentToolError::Refused(error)) => Ok(failed(error)),
+            Err(AgentToolError::Failed(error)) => Err(error),
+        }
+    }
+
+    async fn act(
+        self: &Arc<Self>,
+        session: SessionId,
+        caller: RunId,
+        tool: &str,
+        arguments: Value,
+        cancel: AppendCancellation,
+    ) -> BridgeResult<CallbackToolResult> {
+        let (handle, operation) = match tool {
+            AGENT_RUN => {
+                let mut request: AgentRunArguments = serde_json::from_value(arguments)?;
+                let Some(handle) = request.handle.take() else {
+                    return self
+                        .run(session, caller, Submission::Task(request), None, cancel)
+                        .await;
+                };
+                (handle, Operation::Submit(Submission::Task(request)))
             }
             AGENT_MESSAGE => {
-                Operation::Submit(Submission::Message(serde_json::from_value(arguments)?))
+                let AgentMessageArguments { handle, message } = serde_json::from_value(arguments)?;
+                (handle, Operation::Submit(Submission::Message(message)))
             }
-            AGENT_STOP => Operation::Stop(serde_json::from_value(arguments)?),
-            AGENT_CLOSE => Operation::Close(serde_json::from_value(arguments)?),
+            AGENT_STOP | AGENT_CLOSE => {
+                let AgentHandleArguments { handle } = serde_json::from_value(arguments)?;
+                (
+                    handle,
+                    if tool == AGENT_STOP {
+                        Operation::Stop
+                    } else {
+                        Operation::Close
+                    },
+                )
+            }
             _ => return Err("an unregistered agent tool reached the callback host".into()),
         };
-        let handle = operation.handle();
-        let number = handle
-            .strip_prefix("h-")
-            .and_then(|digits| digits.parse::<u64>().ok())
-            .and_then(SafeInt::<1>::new);
-        // Read the handle under the same hold as its mutation so a close wins over later work.
-        let Some(number) = number else {
-            return Ok(unknown_handle(handle));
+        let Some(number) = handle_number(&handle) else {
+            return Ok(unknown_handle(&handle));
         };
-        let key = (session, number);
-        let (hold, _waiting) = if matches!(&operation, Operation::Wait(..)) {
-            (None, self.begin_wait(key))
-        } else {
-            (Some(self.callers.operations.acquire(key).await), None)
-        };
-        let resolve = async {
-            let Some(stored) = resolve_bridge_handle(&self.reads, session, number).await? else {
-                return Ok(None);
-            };
-            Ok(Some(self.peer(session, stored).await?))
-        };
-        let peer = if let Operation::Wait(_, deadline) = &operation {
-            deadline.read(self, resolve).await?
-        } else {
-            resolve.await?
-        };
-        let Some(peer) = peer else {
-            return Ok(unknown_handle(handle));
+        // The task owns the handle hold until an accepted operation settles.
+        let hold = self.callers.operations.acquire((session, number)).await;
+        let Some(peer) = self.resolve(session, number).await? else {
+            return Ok(unknown_handle(&handle));
         };
         let label = peer.label();
-        if let Some(closed) = &peer.handle.close {
+        if peer.handle.close.is_some() {
             return Ok(match operation {
-                Operation::Close(_) => completed(format!("{label} was already closed.")),
-                Operation::Wait(..)
-                    if closed.reason == BridgeHandleCloseReason::CloseClockRanOut =>
-                {
-                    completed(super::close::timed_out(&label))
-                }
-                Operation::Submit(_) | Operation::Wait(..) | Operation::Stop(_) => {
-                    closed_handle(handle)
-                }
+                Operation::Close => completed(format!("{label} was already closed.")),
+                Operation::Submit(_) | Operation::Stop => closed_handle(&handle),
             });
         }
-        if !matches!(&operation, Operation::Wait(..)) && call.acting_level().is_none() {
+        if cancel.is_canceled() {
             return Ok(CallbackToolResult::expired());
         }
         let text = match operation {
-            Operation::Wait(_, deadline) => self.wait(&peer, deadline).await?,
-            Operation::Stop(_) => {
-                if self.interrupt(&peer).await? {
-                    format!("Stopped {label}.")
-                } else {
-                    format!("Nothing stopped: {label} is not working.")
+            Operation::Stop | Operation::Close => {
+                let reason = matches!(operation, Operation::Close)
+                    .then_some(BridgeHandleCloseReason::CallerClosed);
+                match self.stop(&peer, reason, Some(&cancel)).await? {
+                    StopOutcome::Stopped => format!("Stopped {label}."),
+                    StopOutcome::Idle => format!("Nothing stopped: {label} is not working."),
+                    StopOutcome::Closed => format!("Closed {label}."),
+                    StopOutcome::Canceled => return Ok(CallbackToolResult::expired()),
                 }
             }
-            Operation::Close(_) => {
-                self.close(&peer, BridgeHandleCloseReason::CallerClosed)
-                    .await?;
-                format!("Closed {label}.")
-            }
-            Operation::Submit(Submission::Message(request)) if !peer.state.is_terminal() => {
-                let item = self
+            Operation::Submit(Submission::Message(message)) if !peer.state.is_terminal() => {
+                let item = match self
                     .queue()?
                     .steer_peer(
                         session,
                         peer.handle.bridged_agent_id,
                         peer.run_id,
-                        request.message,
+                        message,
+                        cancel,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(item) => item,
+                    Err(error) if error.is_canceled() => return Ok(CallbackToolResult::expired()),
+                    Err(error) => return Err(error.into()),
+                };
                 drop(hold);
                 if self.wait_for_delivery(session, item).await? {
                     format!("Delivered to {label} while it works.")
@@ -165,7 +217,9 @@ impl AgentBridge {
                 }
             }
             Operation::Submit(submission) => {
-                return self.run(&call, submission, Some(peer)).await;
+                return self
+                    .run(session, caller, submission, Some(peer), cancel)
+                    .await;
             }
         };
         Ok(completed(text))
@@ -173,12 +227,12 @@ impl AgentBridge {
 
     async fn run(
         self: &Arc<Self>,
-        call: &CallbackToolInvocation,
+        session: SessionId,
+        caller: RunId,
         submission: Submission,
         peer: Option<Peer>,
+        cancel: AppendCancellation,
     ) -> BridgeResult<CallbackToolResult> {
-        let session = call.session_id;
-        let caller = call.run_id;
         let (name, content, mut task, is_message) = match submission {
             Submission::Task(request) => (
                 request.agent,
@@ -191,7 +245,7 @@ impl AgentBridge {
                 },
                 false,
             ),
-            Submission::Message(request) => (None, request.message, BridgeTask::default(), true),
+            Submission::Message(message) => (None, message, BridgeTask::default(), true),
         };
         let request = if let Some(peer) = &peer {
             AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
@@ -214,6 +268,9 @@ impl AgentBridge {
                     )
                 })
                 .await?;
+            if cancel.is_canceled() {
+                return Ok(CallbackToolResult::expired());
+            }
             let providers = self
                 .providers
                 .upgrade()
@@ -223,6 +280,9 @@ impl AgentBridge {
                 .require_port()?
                 .agents(session, provider)
                 .await?;
+            if cancel.is_canceled() {
+                return Ok(CallbackToolResult::expired());
+            }
             let Some(agent) = pack.into_iter().find(|agent| agent.name == name) else {
                 return Ok(failed(format!(
                     "No agent named \"{name}\" runs on another provider. \
@@ -247,17 +307,25 @@ impl AgentBridge {
             .log
             .read_follow_start(session, FollowStart::Newest)
             .await?;
-        let queue = self.queue()?;
-        let (register, registered) = oneshot::channel();
-        if call.acting_level().is_none() {
+        if cancel.is_canceled() {
             return Ok(CallbackToolResult::expired());
         }
+        let queue = self.queue()?;
+        let (register, registered) = oneshot::channel();
+        // The queue's write admits the run. Its handle, registration and watcher
+        // complete that same action even if the caller leaves before the receipt.
         let created = match queue
-            .create_agent_run(request, AgentRunSender::Bridge(task, registered))
+            .create_agent_run(request, AgentRunSender::Bridge(task, registered, cancel))
             .await
         {
             Ok(created) => created,
-            Err(error) => return Ok(denied(&error)),
+            Err(error) if error.is_canceled() => return Ok(CallbackToolResult::expired()),
+            Err(error) if start_refused(&error) => {
+                return Ok(CallbackToolResult::Denied {
+                    error: Some(format!("Not started: {error}")),
+                });
+            }
+            Err(error) => return Err(error.into()),
         };
         let is_new = peer.is_none();
         let (stored, _minted_hold) = if let Some(peer) = peer {
@@ -311,32 +379,29 @@ impl AgentBridge {
         }
         Ok(completed(answer))
     }
-}
 
-enum Submission {
-    Task(AgentRunArguments),
-    Message(AgentMessageArguments),
-}
-
-enum Operation {
-    Submit(Submission),
-    Wait(String, WaitDeadline),
-    Stop(AgentHandleArguments),
-    Close(AgentHandleArguments),
-}
-
-impl Operation {
-    fn handle(&self) -> &str {
-        match self {
-            Self::Submit(Submission::Task(task)) => task
-                .handle
-                .as_deref()
-                .expect("a task without a name has a handle"),
-            Self::Submit(Submission::Message(request)) => &request.handle,
-            Self::Wait(handle, _) => handle,
-            Self::Stop(request) | Self::Close(request) => &request.handle,
-        }
+    async fn resolve(&self, session: SessionId, number: SafeInt<1>) -> BridgeResult<Option<Peer>> {
+        let Some(stored) = resolve_bridge_handle(&self.reads, session, number).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.peer(session, stored).await?))
     }
+}
+
+fn handle_number(handle: &str) -> Option<SafeInt<1>> {
+    SafeInt::new(handle.strip_prefix("h-")?.parse().ok()?)
+}
+
+/// A successful bridge reply carries its text and no session links.
+pub(super) fn completed(text: String) -> CallbackToolResult {
+    CallbackToolResult::Completed {
+        output: Some(Value::String(text)),
+        session_links: Vec::new(),
+    }
+}
+
+fn failed(error: String) -> CallbackToolResult {
+    CallbackToolResult::Failed { error: Some(error) }
 }
 
 fn unknown_handle(handle: &str) -> CallbackToolResult {
@@ -351,8 +416,25 @@ fn closed_handle(handle: &str) -> CallbackToolResult {
     ))
 }
 
-fn denied(error: &sidekicks_queue::error::QueueError) -> CallbackToolResult {
-    CallbackToolResult::Denied {
-        error: Some(format!("Not started: {error}")),
+// A missing target and infrastructure failures are failed calls. Only a
+// resolved target's own admission refusal is a denial.
+fn start_refused(error: &QueueError) -> bool {
+    if let QueueError::Refused(refusal) = error {
+        return !matches!(
+            refusal.code,
+            RefusalCode::AgentDefinitionNotFound
+                | RefusalCode::AgentDefinitionUnreadable
+                | RefusalCode::AgentNotFound
+                | RefusalCode::AgentRunNotFound
+                | RefusalCode::AgentQueueItemPersistenceUnavailable
+                | RefusalCode::AgentQueueItemRunChanged
+                | RefusalCode::ProviderUnavailable
+                | RefusalCode::SessionNotFound
+        );
     }
+    matches!(
+        error,
+        QueueError::Driver(DriverError::Refused(_))
+            | QueueError::LostFolder(LostFolderError::Refused(_))
+    )
 }

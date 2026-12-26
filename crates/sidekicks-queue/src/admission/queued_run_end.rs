@@ -18,16 +18,21 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::draft_store::returned_messages_statement;
+use sidekicks_session::interventions::interrupt_queue::QueuedChildStop;
 use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::{DaemonStopRefusal, RunningCompanions};
-use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
+use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::settle_all::SettleFailures;
 use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::appender::SessionEventAppendError;
 
 use super::opening::PendingReservation;
 use super::{QueueAdmission, TIMED_OUT_DETAIL, is_invalid_transition, log_failure};
@@ -263,7 +268,7 @@ impl QueueAdmission {
         outcomes: Vec<(QueueItemRecord, QueueItemOutcome)>,
         statements: Vec<WriteStatement>,
     ) -> Result<(), QueueError> {
-        self.end_queued_run(hold, emptied_run(run_id), outcomes, statements)
+        self.end_queued_run(hold, emptied_run(run_id), outcomes, statements, None)
             .await
     }
 
@@ -287,7 +292,8 @@ impl QueueAdmission {
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
-    ) -> Result<bool, QueueError> {
+        cancel: Option<AppendCancellation>,
+    ) -> Result<QueuedChildStop, QueueError> {
         let stopped = RunStateEntry::Stopped {
             intended_close: None,
             trigger: Some(StopTrigger::StopAll),
@@ -304,13 +310,30 @@ impl QueueAdmission {
                 RunStateChange::new(run_id, stopped),
                 outcomes,
                 Vec::new(),
+                cancel,
             )
             .await
         {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(QueuedChildStop::Stopped),
+            Err(QueueError::Engine(error)) if failed_after_end(&error) => {
+                tracing::error!(
+                    %run_id,
+                    error = &error as &(dyn Error + 'static),
+                    "the queued run stopped but releasing its resources failed"
+                );
+                Ok(QueuedChildStop::StoppedWithCleanupFailure)
+            }
+            Err(QueueError::Engine(RunEngineError::Change(RunWriteError::Append(error))))
+                if matches!(
+                    error.as_ref(),
+                    SessionEventAppendError::Append(EventAppendError::Canceled)
+                ) =>
+            {
+                Ok(QueuedChildStop::Canceled)
+            }
             Err(QueueError::Engine(RunEngineError::Refused(
                 RunRefusal::InvalidTransition { .. } | RunRefusal::AlreadyEnded { .. },
-            ))) => Ok(false),
+            ))) => Ok(QueuedChildStop::Started),
             Err(error) => Err(error),
         }
     }
@@ -329,7 +352,9 @@ impl QueueAdmission {
             trigger: Some(StopTrigger::TurnTaken),
         };
         let end = RunStateChange::new(run_id, stopped);
-        let ended = self.end_queued_run(hold, end, Vec::new(), Vec::new()).await;
+        let ended = self
+            .end_queued_run(hold, end, Vec::new(), Vec::new(), None)
+            .await;
         if let Err(QueueError::Engine(RunEngineError::Refused(
             RunRefusal::InvalidTransition { .. } | RunRefusal::AlreadyEnded { .. },
         ))) = &ended
@@ -385,7 +410,8 @@ impl QueueAdmission {
             failure_category: Some(RunFailureCategory::SetupFailure),
             ..RunStateChange::new(run_id, failed)
         };
-        self.end_queued_run(hold, end, outcomes, statements).await?;
+        self.end_queued_run(hold, end, outcomes, statements, None)
+            .await?;
         if let Some(returned) = returned {
             self.deps.delivery.forget(&[returned]);
         }
@@ -438,12 +464,14 @@ impl QueueAdmission {
         end: RunStateChange,
         outcomes: Vec<(QueueItemRecord, QueueItemOutcome)>,
         statements: Vec<WriteStatement>,
+        cancel: Option<AppendCancellation>,
     ) -> Result<(), QueueError> {
         let mut companions = outcome_companions(
             outcomes.iter().map(|(item, outcome)| (item, outcome)),
             &WireInstant::now(),
         )
         .map_err(QueueRecordError::from)?;
+        companions.cancel_before_queue = cancel;
         companions.statements.extend(statements);
         let items: Vec<QueueItemRecord> = outcomes.into_iter().map(|(item, _)| item).collect();
         self.commit_queued_end(hold, end, companions, &items).await
@@ -458,11 +486,28 @@ impl QueueAdmission {
     ) -> Result<(), QueueError> {
         end.expected_state = Some(RunState::Queued);
         let run_id = end.run_id;
-        self.deps.engine.transition(end, companions).await?;
-        self.release(run_id);
-        self.deps.recorder.raise_committed(items, false);
-        Ok(())
+        let result = self.deps.engine.transition(end, companions).await;
+        if result.is_ok() || result.as_ref().is_err_and(failed_after_end) {
+            self.release(run_id);
+            self.deps.recorder.raise_committed(items, false);
+        }
+        result.map(drop).map_err(QueueError::from)
     }
+}
+
+// The terminal transition writes the run and its queue items before it releases
+// interrupt holds or runs terminal hooks. Multiple failures can be nested.
+fn failed_after_end(error: &RunEngineError) -> bool {
+    if let RunEngineError::Several(failures) = error {
+        return match failures.as_ref() {
+            SettleFailures::One(error) => failed_after_end(error),
+            SettleFailures::Many { failures, .. } => failures.iter().all(failed_after_end),
+        };
+    }
+    matches!(
+        error,
+        RunEngineError::Released(_) | RunEngineError::InterruptRelease { .. }
+    )
 }
 
 fn emptied_run(run_id: RunId) -> RunStateChange {

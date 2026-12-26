@@ -222,6 +222,8 @@ enum HoldRelease {
 pub enum InterruptAdmission {
     /// A lead or a peer selected by session controls.
     Selected(InterruptScope),
+    /// An agent stopped a bridged run by id and version. Only its acceptance is durable.
+    Bridge(AppendCancellation),
     /// A message sender's explicit stop. Only the scope is durable.
     Tool {
         /// The target turn seen before waiting.
@@ -310,6 +312,7 @@ impl InterventionService {
         let (scope, cancel) = match admission {
             None => (None, None),
             Some(InterruptAdmission::Selected(scope)) => (Some(scope), None),
+            Some(InterruptAdmission::Bridge(cancel)) => (None, Some(cancel)),
             Some(InterruptAdmission::Tool { scope, cancel }) => (Some(scope), Some(cancel)),
         };
         let (run_id, lock) = match &request {

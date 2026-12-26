@@ -1,7 +1,9 @@
 //! Cancellation while an event write is waiting to join the writer queue.
 
 use std::fmt;
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::task::Poll;
 
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +34,20 @@ impl AppendCancellation {
         Self::while_current(self.token, move || {
             self.current.as_ref().is_none_or(|current| current()) && check()
         })
+    }
+
+    /// Stop a read-only preparation before it can resume on a lost grant.
+    /// Never wrap the append itself: an admitted write must finish even on cancellation.
+    pub async fn prepare<F: Future>(&self, work: F) -> Option<F::Output> {
+        let mut work = std::pin::pin!(work);
+        let mut lost = std::pin::pin!(self.token.cancelled());
+        poll_fn(|cx| {
+            if lost.as_mut().poll(cx).is_ready() || self.is_canceled() {
+                return Poll::Ready(None);
+            }
+            work.as_mut().poll(cx).map(Some)
+        })
+        .await
     }
 
     /// Refuse a new write if canceled or if its live check no longer holds.

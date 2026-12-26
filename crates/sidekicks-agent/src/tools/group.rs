@@ -17,6 +17,9 @@ use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::agent_tools::{AgentToolChanges, AgentToolLongCall};
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
+use sidekicks_provider::driver::native_helpers::{
+    AGENT_CLOSE, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT,
+};
 
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, ask, remind, send, start, stop, wait};
@@ -31,6 +34,11 @@ const CANCELABLE_SESSION_TOOLS: &[&str] = &[
     super::shell::RUN,
     super::shell::WAIT,
     super::tasks::OUTPUT,
+    AGENT_RUN,
+    AGENT_MESSAGE,
+    AGENT_WAIT,
+    AGENT_STOP,
+    AGENT_CLOSE,
     super::bridge::ATTACHED_TOOL.description.name,
 ];
 

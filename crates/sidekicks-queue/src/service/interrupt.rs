@@ -15,8 +15,8 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::InterruptPendingChoice;
 use sidekicks_session::interventions::interrupt_queue::{
-    InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, InterruptQueueError, SendNow,
-    SendNowOrder, SendNowOutcome,
+    InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, InterruptQueueError,
+    QueuedChildStop, SendNow, SendNowOrder, SendNowOutcome,
 };
 use sidekicks_session::interventions::store::{
     UnreleasedInterrupt, clear_unreleased_statement, read_unreleased_interrupts,
@@ -48,11 +48,18 @@ struct ReleaseSettle {
 }
 
 impl InterruptQueue for RunQueue {
-    fn stop_queued_child(&self, run_id: RunId) -> BoxFuture<'_, Result<bool, InterruptQueueError>> {
+    fn stop_queued_child(
+        &self,
+        run_id: RunId,
+        cancel: Option<AppendCancellation>,
+    ) -> BoxFuture<'_, Result<QueuedChildStop, InterruptQueueError>> {
         async move {
             let session_id = self.session_of_run(run_id).await?;
             let hold = self.session_lock.hold_checked(session_id).await?;
-            Ok(self.admission.stop_queued_child(&hold, run_id).await?)
+            Ok(self
+                .admission
+                .stop_queued_child(&hold, run_id, cancel)
+                .await?)
         }
         .boxed()
     }

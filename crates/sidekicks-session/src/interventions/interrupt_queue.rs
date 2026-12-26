@@ -134,11 +134,27 @@ pub enum SendNowOrder {
     Refused(DomainError),
 }
 
+/// What happened to the opening of a queued child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedChildStop {
+    /// The run and its waiting messages ended together.
+    Stopped,
+    /// The stop committed, but releasing a terminal hook or interrupt hold failed.
+    StoppedWithCleanupFailure,
+    /// A start won the race. A fresh read can decide whether to interrupt it.
+    Started,
+    /// The caller lost authority before the stop was queued.
+    Canceled,
+}
+
 /// The run queue as an interrupt uses it.
 pub trait InterruptQueue: Send + Sync {
     /// Cancels a queued child and its waiting messages in one write for a stop of the tree.
-    /// Answers false if the run has already started and needs a provider interrupt.
-    fn stop_queued_child(&self, run_id: RunId) -> BoxFuture<'_, Result<bool, InterruptQueueError>>;
+    fn stop_queued_child(
+        &self,
+        run_id: RunId,
+        cancel: Option<AppendCancellation>,
+    ) -> BoxFuture<'_, Result<QueuedChildStop, InterruptQueueError>>;
 
     /// Hands `send.item_id` to its run ahead of what the provider holds, with every waiting row
     /// taken back first and handed again after it, the request's key recorded on the message; a

@@ -20,8 +20,8 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use crate::interventions::interrupt_queue::{
-    InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, InterruptQueueError, SendNow,
-    SendNowOrder, SendNowOutcome,
+    InterruptCause, InterruptChoice, InterruptEnd, InterruptQueue, InterruptQueueError,
+    QueuedChildStop, SendNow, SendNowOrder, SendNowOutcome,
 };
 use crate::interventions::service::{InterventionService, InterventionServiceDeps};
 use crate::queue_store::send_now::{SentNow, mark_sent_now_statement, record_sent_now_statement};
@@ -94,7 +94,11 @@ impl EngineQueue {
 }
 
 impl InterruptQueue for EngineQueue {
-    fn stop_queued_child(&self, run_id: RunId) -> BoxFuture<'_, Result<bool, InterruptQueueError>> {
+    fn stop_queued_child(
+        &self,
+        run_id: RunId,
+        cancel: Option<AppendCancellation>,
+    ) -> BoxFuture<'_, Result<QueuedChildStop, InterruptQueueError>> {
         use crate::run::state_change::{RunStateChange, RunWriteCompanions};
         use sidekicks_contracts::run::control::StopTrigger;
         use sidekicks_contracts::run::state::RunState;
@@ -108,10 +112,12 @@ impl InterruptQueue for EngineQueue {
                 },
             );
             change.expected_state = Some(RunState::Queued);
-            self.engine
-                .transition(change, RunWriteCompanions::default())
-                .await?;
-            Ok(true)
+            let companions = RunWriteCompanions {
+                cancel_before_queue: cancel,
+                ..RunWriteCompanions::default()
+            };
+            self.engine.transition(change, companions).await?;
+            Ok(QueuedChildStop::Stopped)
         }
         .boxed()
     }

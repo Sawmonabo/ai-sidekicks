@@ -47,6 +47,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventLogService;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
@@ -104,6 +105,8 @@ pub type PlanVerdictWrite = (SessionEventDraft, SessionEventLinkage);
 /// are. A message's row names the device that sent it, and a plan message's the device whose
 /// verdict it carries out, the message's actor.
 pub(crate) struct RecordedSend {
+    /// The bridge caller must still own its action when the writer takes it.
+    pub(crate) cancel_before_queue: Option<AppendCancellation>,
     /// The controls confirmed for the message that started the session.
     pub(crate) first_send: Option<FirstSendDestination>,
     /// A Continue spends its end's release in this same write.
@@ -237,6 +240,7 @@ impl QueueRecorder {
         &self,
         rejected: AgentRunRejectedPayload,
         release: Option<&LimitRelease>,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<(), QueueRecordError> {
         let draft = SessionEventDraft::of_session(
             rejected.session_id,
@@ -244,6 +248,7 @@ impl QueueRecorder {
         )
         .map_err(QueueRecordError::Draft)?;
         let linkage = SessionEventLinkage {
+            cancel_before_queue,
             transactional_prelude: release.map(LimitRelease::consume).into_iter().collect(),
             ..SessionEventLinkage::default()
         };
@@ -259,6 +264,7 @@ impl QueueRecorder {
         send: RecordedSend,
     ) -> Result<QueueItemRecord, RecordSendError> {
         let RecordedSend {
+            cancel_before_queue,
             first_send,
             release,
             verdict,
@@ -418,6 +424,7 @@ impl QueueRecorder {
         };
         let linkage = SessionEventLinkage {
             correlation_id,
+            cancel_before_queue,
             transactional_prelude: statements,
             preceding_events,
             ..SessionEventLinkage::default()
@@ -579,8 +586,7 @@ impl QueueRecorder {
 
     /// Queues the run `queued` for the session's waiting `items`, pointing each at it, in one
     /// write with the move of each message among them. Fails as [`QueueRecordError`] says,
-    /// refused when a new lead would overlap a live one or an item left `queued`; nothing is written
-    /// then.
+    /// writing nothing when a new lead would overlap a live one or an item left the queue.
     pub(crate) async fn record_next_run(
         &self,
         queued: AgentRunQueuedPayload,

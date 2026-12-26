@@ -23,6 +23,9 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::writer::WriteError;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::session::appender::SessionEventAppendError;
 use sidekicks_store::events::session::read::SessionLogReadError;
 use sidekicks_workspace::lost_folder::LostFolderError;
 
@@ -93,6 +96,9 @@ pub enum QueueError {
     /// The original order must stand until the provider's receipt or the interrupt settles.
     #[error("the queue is still settling run {0}")]
     SettlementPending(RunId),
+    /// A bridge caller lost its authority while preparing the dispatch.
+    #[error("the bridge call was canceled")]
+    Canceled,
     /// The queue stopped before a driver's call it was asked to run.
     #[error("the run queue has stopped")]
     Stopped,
@@ -116,6 +122,27 @@ pub enum QueueError {
     Unsettled(Box<CleanupFailures<QueueError>>),
 }
 
+impl QueueError {
+    /// Refuse further dispatch preparation when the original caller has left.
+    pub(crate) fn check_admission(cancel: Option<&AppendCancellation>) -> Result<(), Self> {
+        if cancel.is_some_and(AppendCancellation::is_canceled) {
+            return Err(Self::Canceled);
+        }
+        Ok(())
+    }
+
+    /// The original caller lost authority before the writer accepted this send.
+    pub fn is_canceled(&self) -> bool {
+        matches!(
+            self,
+            Self::Canceled
+                | Self::Record(QueueRecordError::Append(SessionEventAppendError::Append(
+                    EventAppendError::Canceled
+                )))
+        )
+    }
+}
+
 impl From<RunRefusal> for QueueError {
     fn from(refusal: RunRefusal) -> Self {
         Self::Engine(refusal.into())
@@ -128,6 +155,7 @@ impl From<QueueError> for HandlerError {
     /// is a fault inside the daemon.
     fn from(error: QueueError) -> Self {
         match error {
+            QueueError::Canceled => Self::Canceled,
             QueueError::Refused(refusal) => Self::Refused(refusal),
             QueueError::Child(error) => (*error).into(),
             QueueError::Driver(driver) => driver_failure_answer(driver),

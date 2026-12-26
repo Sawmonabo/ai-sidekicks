@@ -19,6 +19,7 @@ use sidekicks_std::retry::waits::retry_wait;
 use sidekicks_std::settle_all::DescribeEach;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::EventReadAfterCursorRequest;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -27,10 +28,51 @@ use super::handles::{BridgeHandleCloseReason, close_bridge_handle};
 use super::{AgentBridge, BridgeResult, Caller, Peer};
 
 #[derive(Debug, thiserror::Error)]
-#[error("{}", DescribeEach(.reasons))]
+#[error("{}. {}. The handle remains open.", confirmed(*.stopped), DescribeEach(.reasons))]
 struct StopFailures {
+    stopped: usize,
     reasons: Vec<String>,
     can_retry: bool,
+}
+
+/// What a stop or close achieved on the selected handle.
+pub(super) enum StopOutcome {
+    Stopped,
+    Idle,
+    Closed,
+    Canceled,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}. Closing the handle failed. {source}", confirmed(*.stopped))]
+struct CloseFailure {
+    stopped: usize,
+    source: CallbackToolPortError,
+}
+
+impl StopFailures {
+    // Only a wholly unissued request is a refusal. Earlier receipts and
+    // failures belong to the caller even when the next action loses authority.
+    fn canceled(mut self, unissued: usize) -> BridgeResult<StopOutcome> {
+        if self.stopped == 0 && self.reasons.is_empty() {
+            return Ok(StopOutcome::Canceled);
+        }
+        self.can_retry = false;
+        self.reasons.push(match unissued {
+            0 => "The call ended before the handle could close".to_owned(),
+            1 => "The call ended before the last stop was sent".to_owned(),
+            count => format!("The call ended before the last {count} stops were sent"),
+        });
+        Err(self.into())
+    }
+}
+
+fn confirmed(stopped: usize) -> String {
+    match stopped {
+        0 => "No stops were confirmed".to_owned(),
+        1 => "Stopped one run".to_owned(),
+        count => format!("Stopped {count} runs"),
+    }
 }
 
 /// The provider's explanation when a caller left its working agent unattended.
@@ -60,53 +102,86 @@ impl AgentBridge {
             .await
     }
 
-    /// Cancels each follow-up before stopping the run that would release it for admission.
-    /// Reports every failed stop after trying all runs.
-    pub(super) async fn interrupt(&self, peer: &Peer) -> BridgeResult<bool> {
-        let service = self
-            .interventions
-            .upgrade()
-            .ok_or("the daemon has stopped")?;
-        let actor = InterventionActor::Daemon(DaemonInterventionActor::Value);
-        let mut stopped = false;
-        let mut failures = StopFailures {
+    /// Stop queued follow-ups before their parent can release them. Each stop
+    /// and the final close need the caller's grant until accepted. A failure
+    /// leaves earlier stops in force and the handle open for inspection.
+    pub(super) async fn stop(
+        &self,
+        peer: &Peer,
+        close: Option<BridgeHandleCloseReason>,
+        cancel: Option<&AppendCancellation>,
+    ) -> BridgeResult<StopOutcome> {
+        let mut report = StopFailures {
+            stopped: 0,
             reasons: Vec::new(),
             can_retry: true,
         };
-        for run in self.live_runs(peer).await? {
-            match stop_child_run(&self.reads, &service, run, &actor).await {
-                StopAnswer::Stopped(_) => stopped = true,
-                StopAnswer::AlreadyEnded => {}
-                StopAnswer::Retryable(error) => failures.reasons.push(error),
-                StopAnswer::Failed(error) => {
-                    failures.can_retry = false;
-                    failures.reasons.push(error);
+        if close != Some(BridgeHandleCloseReason::SessionEnded) {
+            let service = self
+                .interventions
+                .upgrade()
+                .ok_or("the daemon has stopped")?;
+            let actor = InterventionActor::Daemon(DaemonInterventionActor::Value);
+            let mut runs = self.live_runs(peer).await?.into_iter();
+            while let Some(run) = runs.next() {
+                match stop_child_run(&self.reads, &service, run, &actor, cancel.cloned()).await {
+                    StopAnswer::Stopped(_) => report.stopped += 1,
+                    StopAnswer::StoppedWithCleanupFailure(_) => {
+                        report.stopped += 1;
+                        report.can_retry = false;
+                        report
+                            .reasons
+                            .push("Releasing resources after a stop failed".to_owned());
+                    }
+                    StopAnswer::Canceled => return report.canceled(1 + runs.len()),
+                    StopAnswer::AlreadyEnded => {}
+                    StopAnswer::Retryable(error) => report.reasons.push(error),
+                    StopAnswer::Failed(error) => {
+                        report.can_retry = false;
+                        report.reasons.push(error);
+                    }
                 }
             }
+            if !report.reasons.is_empty() {
+                return Err(report.into());
+            }
         }
-        if !failures.reasons.is_empty() {
-            return Err(failures.into());
+        let Some(reason) = close else {
+            return Ok(if report.stopped == 0 {
+                StopOutcome::Idle
+            } else {
+                StopOutcome::Stopped
+            });
+        };
+        if report.stopped == 0 && reason == BridgeHandleCloseReason::CloseClockRanOut {
+            return Ok(StopOutcome::Idle);
         }
-        Ok(stopped)
+        match self.close(peer, reason, cancel).await {
+            Ok(true) => Ok(StopOutcome::Closed),
+            Ok(false) => report.canceled(0),
+            Err(source) => Err(CloseFailure {
+                stopped: report.stopped,
+                source,
+            }
+            .into()),
+        }
     }
 
-    /// Closes the handle only after its work has stopped. A failed stop leaves it open.
-    pub(super) async fn close(
+    // After release, the daemon owns the close through the handle write.
+    async fn close(
         &self,
         peer: &Peer,
         reason: BridgeHandleCloseReason,
-    ) -> BridgeResult<()> {
-        if reason != BridgeHandleCloseReason::SessionEnded {
-            let stopped = self.interrupt(peer).await?;
-            if !stopped && reason == BridgeHandleCloseReason::CloseClockRanOut {
-                // The agent finished before the timer could interrupt it.
-                return Ok(());
-            }
-        }
-        self.queue()?
+        cancel: Option<&AppendCancellation>,
+    ) -> BridgeResult<bool> {
+        if !self
+            .queue()?
             .admission()
-            .release_bridge(peer.session_id, peer.handle.bridged_agent_id)
-            .await?;
+            .release_bridge(peer.session_id, peer.handle.bridged_agent_id, cancel)
+            .await?
+        {
+            return Ok(false);
+        }
         close_bridge_handle(
             &self.writer,
             peer.session_id,
@@ -116,7 +191,7 @@ impl AgentBridge {
         )
         .await?;
         lock(&self.callers.active).remove(&peer.key());
-        Ok(())
+        Ok(true)
     }
 
     /// A follow-up replaces the old timer and keeps waits already in flight on the handle.
@@ -277,10 +352,7 @@ impl AgentBridge {
                 if idle && (waits.has_changed()? || *waits.borrow() != 0) {
                     return Ok(false);
                 }
-                match reason {
-                    Some(reason) => self.close(peer, reason).await,
-                    None => self.interrupt(peer).await.map(|_| ()),
-                }
+                self.stop(peer, reason, None).await
             };
             let Err(error) = result else {
                 return Ok(true);
@@ -295,7 +367,7 @@ impl AgentBridge {
             failed_tries = failed_tries.saturating_add(1);
             tracing::warn!(
                 run_id = %peer.run_id,
-                error = %error,
+                error = error.as_ref() as &(dyn std::error::Error + 'static),
                 "retrying the stop of an unattended agent"
             );
             tokio::select! {

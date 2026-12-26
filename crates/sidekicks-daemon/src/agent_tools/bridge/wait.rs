@@ -12,6 +12,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
+use sidekicks_provider::driver::callback_tool::{CallbackToolResult, CallbackToolStanding};
 use sidekicks_session::agent_tree::read::head::{
     read_run_final_message, read_run_structured_output,
 };
@@ -26,6 +27,7 @@ use sidekicks_store::events::session::read::readable_event_sql;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::handler::completed;
 use super::{AgentBridge, BridgeResult, HandleKey, Peer};
 
 // A report that reaches its deadline during commit keeps the hold until the writer answers.
@@ -160,7 +162,8 @@ impl AgentBridge {
         &self,
         peer: &Peer,
         deadline: &WaitDeadline,
-    ) -> BridgeResult<Option<String>> {
+        standing: &CallbackToolStanding,
+    ) -> BridgeResult<Option<CallbackToolResult>> {
         let (session, number) = peer.key();
         let run = peer.run_id;
         let bound = self.bound(session);
@@ -187,8 +190,9 @@ impl AgentBridge {
                 .await?;
             Ok((hold, steer))
         };
-        let (hold, Some((sequence, words))) = deadline.read(self, read).await? else {
-            return Ok(None);
+        let (hold, steer) = deadline.read(self, read).await?;
+        let Some((sequence, words)) = steer else {
+            return Ok((!standing.is_current()).then(CallbackToolResult::expired));
         };
         // Enqueue only once the words are ready to return. Dropping a pending write cannot
         // withdraw it, so a slow commit must still deliver the words to this caller.
@@ -208,7 +212,14 @@ impl AgentBridge {
             statements: vec![claim],
             events: Vec::new(),
         };
-        let mut pending = self.writer.enqueue(job, None)?;
+        if !standing.is_current() {
+            return Ok(Some(CallbackToolResult::expired()));
+        }
+        // The writer retains the reporting lock until commit or failure, even
+        // when the caller leaves before receiving the answer.
+        let mut pending = self
+            .writer
+            .enqueue(job, Some(Box::new(move |_| drop(hold))))?;
         let committed = wait_within(
             std::pin::Pin::new(&mut pending),
             deadline.remaining(),
@@ -219,17 +230,27 @@ impl AgentBridge {
             outcome?;
         } else {
             tokio::spawn(async move {
-                let _hold = hold;
                 if let Err(error) = pending.await {
-                    tracing::error!(run_id = %run, %error, "recording a reported steer failed");
+                    tracing::error!(
+                        run_id = %run,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "recording a reported steer failed"
+                    );
                 }
             });
         }
-        Ok(Some(words))
+        Ok(Some(completed(format!(
+            "The person sent it a message from its row: \"{words}\"."
+        ))))
     }
 
     /// Answers the current turn, including a question held for the person.
-    pub(super) async fn wait(&self, peer: &Peer, deadline: WaitDeadline) -> BridgeResult<String> {
+    pub(super) async fn wait(
+        &self,
+        peer: &Peer,
+        deadline: WaitDeadline,
+        standing: &CallbackToolStanding,
+    ) -> BridgeResult<CallbackToolResult> {
         let session = peer.session_id;
         let run = peer.run_id;
         let mut changes = self.log.change_count(&session);
@@ -243,16 +264,20 @@ impl AgentBridge {
                 changes.changed().await?;
             }
         };
-        if let Some(duration) = deadline.poll_until.checked_duration_since(Instant::now())
-            && let Some(result) =
-                wait_within(std::pin::pin!(terminal), duration, Some(&self.stop)).await
-        {
-            result?;
+        if let Some(duration) = deadline.poll_until.checked_duration_since(Instant::now()) {
+            let terminal = std::pin::pin!(terminal);
+            tokio::select! {
+                biased;
+                () = standing.until_lost() => return Ok(CallbackToolResult::expired()),
+                result = wait_within(terminal, duration, Some(&self.stop)) => {
+                    if let Some(answer) = result {
+                        answer?;
+                    }
+                }
+            }
         }
-        if let Some(words) = self.take_steer(peer, &deadline).await? {
-            return Ok(format!(
-                "The person sent it a message from its row: \"{words}\"."
-            ));
+        if let Some(answer) = self.take_steer(peer, &deadline, standing).await? {
+            return Ok(answer);
         }
         let bound = self.bound(session);
         let read = self.reads.read(ReadLength::Long, move |reader| {
@@ -289,9 +314,12 @@ impl AgentBridge {
             Ok::<_, CallbackToolPortError>((state, output, failure, actor, structured))
         });
         let (state, output, failure, actor, structured) = deadline.read(self, read).await?;
+        if !standing.is_current() {
+            return Ok(CallbackToolResult::expired());
+        }
         let label = peer.label();
         let output = output.unwrap_or_default();
-        Ok(match state {
+        Ok(completed(match state {
             RunState::WaitingForInput => format!(
                 "{label} asked the person a question and is waiting for their answer. Keep waiting."
             ),
@@ -325,6 +353,6 @@ impl AgentBridge {
             | RunState::WaitingForApproval
             | RunState::Pausing
             | RunState::Paused => format!("{label} is running. Output so far:\n{output}"),
-        })
+        }))
     }
 }

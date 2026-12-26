@@ -38,6 +38,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::schema::RUN_TERMINAL_EVENT_TYPES_SQL;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
@@ -347,6 +348,8 @@ pub(crate) type RunEventDraft =
 /// appended just before the write's own. A statement refusing refuses the whole write.
 #[derive(Clone, Default)]
 pub struct RunWriteCompanions {
+    /// A caller may lose the right to commit this change while a run end waits or retries.
+    pub cancel_before_queue: Option<AppendCancellation>,
     /// Statements run after the run write moves the run's row.
     pub statements: Vec<WriteStatement>,
     /// Events appended just before the run write's own.
@@ -638,6 +641,7 @@ impl RunWriter {
             }
         };
         let RunWriteCompanions {
+            cancel_before_queue,
             statements,
             mut preceding_events,
             leading_event,
@@ -657,6 +661,7 @@ impl RunWriter {
             .expect("every write records at least one event of its own");
         preceding_events.extend(events);
         let linkage = SessionEventLinkage {
+            cancel_before_queue,
             transactional_prelude,
             preceding_events,
             ..SessionEventLinkage::default()

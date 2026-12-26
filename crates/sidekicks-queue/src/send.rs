@@ -44,6 +44,7 @@ use sidekicks_session::run::read::{RunRead, read_run_through};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use self::item::{admitted_with, new_item};
 use crate::admission::QueueAdmission;
@@ -224,8 +225,10 @@ impl QueueSends {
             let (live_run_id, interrupted_run_id) = self.read_lead_runs(session_id).await?;
             // The route can change while admission is waiting for a provider or skills.
             // A parent's child dispatch has its own target checks.
-            if !matches!(&item, QueueSendItem::Message { message, .. } if message.body.followup.is_some())
-            {
+            let follows_child = matches!(
+                &item, QueueSendItem::Message { message, .. } if message.body.followup.is_some()
+            );
+            if !follows_child {
                 let target = self.deps.admission.work_target(session_id).await?;
                 if let QueueSendItem::PlanMessage { plan_message, .. } = &item
                     && plan_message.kind == PlanMessageKind::Seed
@@ -281,6 +284,7 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
+                cancel_before_queue: None,
                 first_send: first_send.clone(),
                 release: limit.clone(),
                 verdict: if let QueueSendItem::PlanMessage { verdict, .. } = &item {
@@ -373,8 +377,8 @@ impl QueueSends {
         }
     }
 
-    /// Replaces an item routed through the lead `replaces_queue_item_id`: a message still waiting is edited in its
-    /// place, and an item not delivered is sent again, a message with its own words and files, a
+    /// Replaces an item routed through the lead. Edit a waiting message in place,
+    /// or resend an undelivered item, a message with its own words and files, a
     /// review as the same review and a compaction as a compaction, the send's words unread, and a
     /// plan message as the same plan message. Called under `hold`; refuses an item the chosen queue
     /// of the session does not hold, an edit of a waiting review, compaction or plan message, one
@@ -552,6 +556,7 @@ impl QueueSends {
         replaces: Option<QueueItemId>,
         route: SendRoute,
         release: Option<LimitRelease>,
+        cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<QueueItemRecord, QueueError> {
         let session_id = *hold.key();
         let run_id = item.target_run_id;
@@ -591,6 +596,7 @@ impl QueueSends {
             None
         };
         let send = RecordedSend {
+            cancel_before_queue,
             first_send: None,
             release,
             verdict: None,
@@ -648,6 +654,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
+            cancel_before_queue: None,
             first_send: None,
             release: None,
             verdict: None,
@@ -736,9 +743,15 @@ impl QueueSends {
                     SendFailure::Error(Box::new(persistence_unavailable(None).into()))
                 })
             }
-            Err(RecordSendError::Record(error)) => Err(SendFailure::Error(Box::new(
-                persistence_unavailable(Some(error)).into(),
-            ))),
+            Err(RecordSendError::Record(error)) => {
+                let error = QueueError::Record(error);
+                let failure = if error.is_canceled() {
+                    error
+                } else {
+                    persistence_unavailable(Some(error)).into()
+                };
+                Err(SendFailure::Error(Box::new(failure)))
+            }
         }
     }
 
@@ -866,7 +879,7 @@ pub(crate) fn run_changed(session_id: SessionId) -> DomainError {
 }
 
 // The refusal of a send the store could not keep, with its cause where one is known.
-fn persistence_unavailable(cause: Option<QueueRecordError>) -> DomainError {
+fn persistence_unavailable(cause: Option<QueueError>) -> DomainError {
     let refusal = DomainError::new(
         "The queue could not store the message; nothing was queued",
         RefusalCode::AgentQueueItemPersistenceUnavailable,

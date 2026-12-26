@@ -1,10 +1,6 @@
 //! A workflow step creates its own agent, run and opening in one queue write. Only that run
 //! takes the opening. Its gate position and the workflow driver's observations have one lifetime.
 
-mod start;
-mod stored;
-mod tools;
-
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,6 +48,8 @@ use sidekicks_session::run::stored_state_change::StoredRunStateChange;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_workflow::engine::ports::attached::AgentStepScope;
 use sidekicks_workflow::engine::ports::{
     AdmissionOutcome, AgentStepOutcome, AgentStepRefusal, AgentStepRequest, AgentStepRun,
@@ -67,6 +65,10 @@ use crate::error::QueueError;
 use crate::memory_gate::MemoryAdmissionState;
 use crate::recorder::{RecordedSend, SendRoute};
 use crate::service::RunQueue;
+
+mod start;
+mod stored;
+mod tools;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,12 +162,12 @@ impl AgentStepRunner for RunQueue {
                 let lead = driver
                     .read_lead(LeadReadParams {
                         requested_level: Some(request.permission_level),
-                        place: deps.pool.read(
-                            sidekicks_store::database::connection::read_pool::ReadLength::Short,
-                            move |reader| Ok::<_, PortError>(
-                                sidekicks_store::database::session_place::read_session_place(reader, &session_id)?
-                            ),
-                        ).await?,
+                        place: deps
+                            .pool
+                            .read(ReadLength::Short, move |reader| {
+                                Ok::<_, PortError>(read_session_place(reader, &session_id)?)
+                            })
+                            .await?,
                         provider_account_id: account.clone(),
                         working_folder: Some(request.working_folder.clone()),
                         model_id: Some(binding.model_id.clone()),
@@ -242,6 +244,7 @@ impl AgentStepRunner for RunQueue {
             let message = deps
                 .recorder
                 .record_send(RecordedSend {
+                    cancel_before_queue: None,
                     first_send: None,
                     release: None,
                     verdict: None,
@@ -666,7 +669,7 @@ impl AgentRun {
             {
                 return turn.read_outcome(state).await;
             }
-            // Free the old process and its reservation before waiting for the raise on the same run.
+            // Free the old process and reservation before waiting for the same run's raise.
             turn.close().await?;
             self.enqueue(true).await?;
         }

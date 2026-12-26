@@ -113,7 +113,7 @@ impl SettleCaller<'_> {
     // ends no run failed, since only a restart's own table does.
     #[expect(
         clippy::option_option,
-        reason = "the outer none is a caller that fails no run, the inner a provider that said nothing"
+        reason = "outer None means no failed run, inner None means no provider words"
     )]
     fn restart_words(&self) -> Option<Option<&FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>> {
         match self {
@@ -468,10 +468,11 @@ impl RunEngine {
     /// `decide_restart_settlement` decides, a run it leaves returned as it is: its end or a lead's
     /// pause reached, every pending interrupt settled, and its open turns' ends, each a limit's
     /// row names with that limit and every other with `daemonRestart`, guarded on no interrupt
-    /// appearing since, a `failed` end carrying `provider_words`, the provider's own, where it gave any. `is_stopping` says whether a stop
-    /// wins over the run, read by the caller before any run of its session settled, since a lead's
-    /// own settle discharges the stop its helper waits on. An interrupt that moved or appeared
-    /// since the facts were read refuses the write, and the run and its facts are read again once.
+    /// appearing since, a `failed` end carrying `provider_words`, the provider's own, where the
+    /// provider gave any. The caller reads `is_stopping` before any run of the session settles,
+    /// since a lead's own settle discharges the stop its helper waits on. An interrupt that
+    /// moved or appeared since the facts were read refuses the write, and the run and its
+    /// facts are read again once.
     /// The caller's `companions` commit in the same write as the end.
     /// Every write goes under `hold` where the caller holds the run's session, and an end written
     /// under it owes its terminal hooks until the caller hands the hold to
@@ -842,6 +843,7 @@ pub(super) fn daemon_turn_outcome(uncut_end: RestartTurnEnd, cause: TurnEndCause
 // sets no leading event.
 fn add_caller_companions(companions: &mut RunWriteCompanions, added: RunWriteCompanions) {
     let RunWriteCompanions {
+        cancel_before_queue,
         statements,
         preceding_events,
         leading_event: _,
@@ -849,6 +851,9 @@ fn add_caller_companions(companions: &mut RunWriteCompanions, added: RunWriteCom
         interrupt_releases,
         settled_choices,
     } = added;
+    if cancel_before_queue.is_some() {
+        companions.cancel_before_queue = cancel_before_queue;
+    }
     companions.statements.extend(statements);
     companions.preceding_events.extend(preceding_events);
     companions

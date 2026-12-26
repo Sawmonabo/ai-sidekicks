@@ -27,15 +27,18 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
-    SessionEventAppender, SessionEventDraft, SessionEventLinkage,
+    SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
 
 use crate::agent_tree::read::AgentTreeReadError;
 use crate::agent_tree::sweep::{Descendant, DescendantStop, SweepRoot, read_descendants};
+use crate::interventions::interrupt_queue::QueuedChildStop;
 use crate::interventions::limit_stop::mint_client_key;
-use crate::interventions::service::InterventionService;
-use crate::interventions::service::errors::driver_failure_text;
+use crate::interventions::service::errors::{InterventionError, driver_failure_text};
+use crate::interventions::service::{InterruptAdmission, InterventionService};
 use crate::run::engine::errors::RunEngineError;
 use crate::run::read::{read_run_through, safe_run_version};
 
@@ -69,8 +72,12 @@ pub struct AgentTreeSweep {
 pub enum StopAnswer {
     /// Stopped, leaving it in this state.
     Stopped(ChildStoppedState),
+    /// The stop committed, but the run could not release all its resources.
+    StoppedWithCleanupFailure(ChildStoppedState),
     /// It had already ended, or was found interrupted.
     AlreadyEnded,
+    /// The original bridge caller lost its grant before admission.
+    Canceled,
     /// No stop is outstanding and the caller can retry with a fresh read of the run.
     Retryable(String),
     /// The stop was refused, or the provider got it without confirming the result.
@@ -192,7 +199,7 @@ impl AgentTreeSweep {
             }
             DescendantStop::Run { run_id } => (
                 run_id,
-                stop_child_run(&self.pool, &self.interventions, run_id, actor).await,
+                stop_child_run(&self.pool, &self.interventions, run_id, actor, None).await,
             ),
         };
         outcome_of(descendant.member, run_id, answer)
@@ -258,6 +265,7 @@ pub async fn stop_child_run(
     interventions: &InterventionService,
     run_id: RunId,
     actor: &InterventionActor,
+    cancel: Option<AppendCancellation>,
 ) -> StopAnswer {
     let mut run = match read_run_through::<RunEngineError>(pool, run_id).await {
         Ok(Some(run)) => run,
@@ -270,9 +278,17 @@ pub async fn stop_child_run(
         return StopAnswer::AlreadyEnded;
     }
     if run.state == RunState::Queued {
-        match interventions.queue.stop_queued_child(run_id).await {
-            Ok(true) => return StopAnswer::Stopped(ChildStoppedState::Stopped),
-            Ok(false) => {
+        match interventions
+            .queue
+            .stop_queued_child(run_id, cancel.clone())
+            .await
+        {
+            Ok(QueuedChildStop::Stopped) => return StopAnswer::Stopped(ChildStoppedState::Stopped),
+            Ok(QueuedChildStop::StoppedWithCleanupFailure) => {
+                return StopAnswer::StoppedWithCleanupFailure(ChildStoppedState::Stopped);
+            }
+            Ok(QueuedChildStop::Canceled) => return StopAnswer::Canceled,
+            Ok(QueuedChildStop::Started) => {
                 run = match read_run_through::<RunEngineError>(pool, run_id).await {
                     Ok(Some(run)) if !run.state.is_terminal() => run,
                     Ok(_) => return StopAnswer::AlreadyEnded,
@@ -292,7 +308,11 @@ pub async fn stop_child_run(
             deliver_first: None,
         });
     let answer = interventions
-        .apply_intervention(interrupt, actor.clone(), None)
+        .apply_intervention(
+            interrupt,
+            actor.clone(),
+            cancel.map(InterruptAdmission::Bridge),
+        )
         .await
         .map(|receipt| receipt.answer);
     match answer {
@@ -317,6 +337,9 @@ pub async fn stop_child_run(
         Ok(AgentRunInterveneResponse::Failed { failure_reason, .. }) => {
             StopAnswer::Retryable(failure_reason.as_str().to_owned())
         }
+        Err(InterventionError::Append(SessionEventAppendError::Append(
+            EventAppendError::Canceled,
+        ))) => StopAnswer::Canceled,
         Err(error) => StopAnswer::Failed(describe_error(&error)),
     }
 }
@@ -333,17 +356,25 @@ async fn unapplied(pool: &DatabaseReadPool, run_id: RunId, answer: StopAnswer) -
 // The outcome `answer` tells for `child`, with only a public cause leaving the service.
 fn outcome_of(child: AgentTreeMember, child_run_id: RunId, answer: StopAnswer) -> ChildStopOutcome {
     match answer {
-        StopAnswer::Stopped(state) => ChildStopOutcome::Stopped {
-            child,
-            child_run_id: None,
-            state,
-            reason: None,
-        },
+        StopAnswer::Stopped(state) | StopAnswer::StoppedWithCleanupFailure(state) => {
+            ChildStopOutcome::Stopped {
+                child,
+                child_run_id: None,
+                state,
+                reason: None,
+            }
+        }
         StopAnswer::AlreadyEnded => ChildStopOutcome::AlreadyEnded {
             child,
             child_run_id: None,
             state: None,
             reason: None,
+        },
+        StopAnswer::Canceled => ChildStopOutcome::Failed {
+            child,
+            child_run_id,
+            state: None,
+            reason: stop_failure_reason(RefusalCode::RequestCanceled.as_str()),
         },
         StopAnswer::Failed(text) | StopAnswer::Retryable(text) => ChildStopOutcome::Failed {
             child,
