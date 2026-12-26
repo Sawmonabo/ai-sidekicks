@@ -3,18 +3,19 @@
 //! follower reads the copies of its project from the newest list. A copy is sent when it starts, on
 //! a tick four times a second while it runs, and once more when it ends. Each tick counts the files
 //! the copy has finished and what has reached the destination of the one it is copying, so one
-//! large file moves the figure too. A copy's ticks run one after another on a task of its own, so
-//! two reads never overlap, and none runs once the copy ends.
+//! large file moves the figure too. Each tick reads the file selected by the copy worker.
 
 use std::error::Error;
-use std::future::Future;
-use std::io;
+use std::fs::File;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::copy_progress::{WorktreeCopy, WorktreeCopyProgress};
+use sidekicks_platforms::retain_file_attributes;
+use sidekicks_std::file::tree_copy::TreeCopyFollower;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -49,7 +50,9 @@ struct CopyEntry {
     copy: WorktreeCopy,
     // The bytes of the files the copy has finished.
     finished_bytes: u64,
-    // What the last tick read of the file the copy is on.
+    // The writer may have published a different file by the end of a tick.
+    stage: Option<Arc<File>>,
+    // Bytes written to the active stage, reset when the whole file is counted.
     bytes_in_flight: u64,
 }
 
@@ -82,27 +85,12 @@ impl Default for WorktreeCopiesUnderWay {
 }
 
 impl WorktreeCopiesUnderWay {
-    /// Lists `copy`, its total in its `total_bytes` and its `copied_bytes` 0, and sends the list,
-    /// then on each tick adds what `read_bytes_in_flight` answers for the file the copy is on; a
-    /// failed read counts nothing and is logged once per copy. Called inside a tokio runtime, whose
-    /// task runs the ticks.
-    pub(crate) fn begin<Read, Reading>(
-        &self,
-        copy: WorktreeCopy,
-        read_bytes_in_flight: Read,
-    ) -> WorktreeCopyReport
-    where
-        Read: FnMut() -> Reading + Send + 'static,
-        Reading: Future<Output = io::Result<u64>> + Send + 'static,
-    {
+    /// List this copy at once and send the latest totals four times a second
+    /// while its report is live. Call inside a Tokio runtime.
+    pub(crate) fn begin(&self, copy: WorktreeCopy) -> WorktreeCopyReport {
         let mut report = self.register(copy);
         report.ticking = Some(
-            tokio::spawn(tick_until_ended(
-                Arc::clone(&self.state),
-                report.entry_id,
-                read_bytes_in_flight,
-            ))
-            .abort_handle(),
+            tokio::spawn(tick_until_ended(Arc::clone(&self.state), report.entry_id)).abort_handle(),
         );
         report
     }
@@ -116,6 +104,7 @@ impl WorktreeCopiesUnderWay {
                 id: entry_id,
                 copy,
                 finished_bytes: 0,
+                stage: None,
                 bytes_in_flight: 0,
             });
             self.state.publish(&entries);
@@ -162,14 +151,32 @@ impl WorktreeCopiesUnderWay {
     }
 }
 
-impl WorktreeCopyReport {
-    /// Adds the bytes of a file the copy has finished; the next tick sends them.
-    pub(crate) fn add_copied(&self, bytes: u64) {
+impl TreeCopyFollower for WorktreeCopyReport {
+    fn file_began(&self, _destination: &Path, stage: &File) {
+        let stage = match retain_file_attributes(stage) {
+            Ok(stage) => Arc::new(stage),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "copy progress will count this file once it finishes"
+                );
+                return;
+            }
+        };
         let mut entries = self.state.lock_entries();
         let entry = entries
             .find_mut(self.entry_id)
             .expect("a copy stays listed until its report is dropped");
-        entry.finished_bytes += bytes;
+        entry.stage = Some(stage);
+    }
+
+    fn file_copied(&self, bytes: u64) {
+        let mut entries = self.state.lock_entries();
+        let entry = entries
+            .find_mut(self.entry_id)
+            .expect("a copy stays listed until its report is dropped");
+        entry.finished_bytes = entry.finished_bytes.saturating_add(bytes);
+        entry.stage = None;
         entry.bytes_in_flight = 0;
     }
 }
@@ -263,51 +270,51 @@ fn progress_in(project_id: Option<&ProjectId>, copies: &[WorktreeCopy]) -> Workt
     }
 }
 
-// Ends when the copy's report ends: its abort stops the task at its next wait, and a tick whose
-// read finished after the copy left the list sends nothing.
-async fn tick_until_ended<Read, Reading>(
-    state: Arc<CopiesState>,
-    entry_id: u64,
-    mut read_bytes_in_flight: Read,
-) where
-    Read: FnMut() -> Reading,
-    Reading: Future<Output = io::Result<u64>>,
-{
-    let mut has_logged_read_failure = false;
+// Read off the executor without holding the list lock. A completed or
+// superseded stage contributes nothing to the next file.
+async fn tick_until_ended(state: Arc<CopiesState>, entry_id: u64) {
+    let mut warned = false;
     loop {
         tokio::time::sleep(COPY_PROGRESS_TICK).await;
-        let Some(finished_before) = state
-            .lock_entries()
-            .find_mut(entry_id)
-            .map(|entry| entry.finished_bytes)
-        else {
-            return;
+        let stage = {
+            let mut entries = state.lock_entries();
+            let Some(entry) = entries.find_mut(entry_id) else {
+                return;
+            };
+            entry.stage.clone()
         };
-        let bytes_in_flight = match read_bytes_in_flight().await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                // The figure only lags until that file is finished, so the copy goes on.
-                if !has_logged_read_failure {
-                    has_logged_read_failure = true;
+        if let Some(stage) = stage {
+            let reading = Arc::clone(&stage);
+            let bytes = tokio::task::spawn_blocking(move || reading.metadata())
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|read| read);
+            match bytes {
+                Ok(metadata) => {
+                    let mut entries = state.lock_entries();
+                    if let Some(entry) = entries.find_mut(entry_id)
+                        && entry
+                            .stage
+                            .as_ref()
+                            .is_some_and(|file| Arc::ptr_eq(file, &stage))
+                    {
+                        entry.bytes_in_flight = metadata.len();
+                    }
+                }
+                Err(error) if !warned => {
+                    warned = true;
                     tracing::warn!(
                         error = &error as &(dyn Error + 'static),
-                        "A copy's progress could not read how much of a file is copied, so the \
-                         figure counts only finished files while the read fails"
+                        "copy progress could not read the staged file's size"
                     );
                 }
-                0
+                Err(_) => {}
             }
-        };
+        }
         let mut entries = state.lock_entries();
-        let Some(entry) = entries.find_mut(entry_id) else {
+        if entries.find_mut(entry_id).is_none() {
             return;
-        };
-        // A file finished during the read may be the one read, now counted whole.
-        entry.bytes_in_flight = if entry.finished_bytes == finished_before {
-            bytes_in_flight
-        } else {
-            0
-        };
+        }
         state.publish(&entries);
     }
 }

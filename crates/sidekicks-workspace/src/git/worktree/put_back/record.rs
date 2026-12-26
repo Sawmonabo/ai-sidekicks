@@ -177,6 +177,7 @@ impl WrittenRecord<'_> {
         self,
         tools: PutBackTools<'_>,
         writer: &PlacementWriter,
+        kept: &Path,
         path: &Path,
         identity: EntryIdentity,
     ) -> Result<(), FolderCopyError> {
@@ -215,6 +216,11 @@ impl WrittenRecord<'_> {
         }
         writer
             .refreshed(self)
+            .await
+            .map_err(FolderCopyError::Verification)?;
+        writer
+            .claim()
+            .verify_put_back(kept, path, identity)
             .await
             .map_err(FolderCopyError::Verification)
     }

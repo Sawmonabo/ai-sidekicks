@@ -28,7 +28,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
-use sidekicks_platforms::{entry_identity, rename_without_replacing};
+use sidekicks_platforms::{HeldFolder, entry_identity, rename_without_replacing};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyPolicy, copy_tree};
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -37,6 +37,7 @@ use tokio::task::JoinError;
 
 use crate::git::process::{GitError, GitRunner};
 use crate::git::turn_snapshot::capture_steps::{INDEX_LOCK_SUFFIX, IndexLock, joined};
+use crate::git::worktree::copy_progress::WorktreeCopyReport;
 use crate::git::worktree::kept_copy::folder_move::{
     FileSizeWalkError, FolderMoveError, FolderMoveTools, HardLinkCount, HeldLeftover, did_rename,
     prepare_copy, sum_file_sizes,
@@ -420,7 +421,7 @@ pub(crate) async fn move_worktree_aside(
 enum MoveStep {
     Moved,
     CrossesVolumes,
-    VerifyOriginal(Box<CopyIdentity>),
+    VerifyOriginal(Box<CopyIdentity>, Option<WorktreeCopyReport>),
 }
 
 // Never hold Git's lock over a recursive copy or removal. A copy remains under its temporary
@@ -445,6 +446,7 @@ async fn move_with_kept_index(
                     &aside.kept_folder.join(KEPT_TREE_ENTRY),
                     aside.copy.clone(),
                     *aside.removed_worktree_id,
+                    identity.original,
                     move |stage| identity.staging(&kept, stage),
                 )
                 .await?;
@@ -453,7 +455,7 @@ async fn move_with_kept_index(
                 saved.identity = joined(task.await).map_err(KeepFailure::Index)?;
                 staged = Some(copy);
             }
-            MoveStep::VerifyOriginal(published) => {
+            MoveStep::VerifyOriginal(published, _report) => {
                 saved.identity = *published;
                 return saved
                     .original
@@ -524,7 +526,7 @@ async fn place_under_lock(
                 let published = identity
                     .published(&folder, &to)
                     .map_err(KeepFailure::Unresolved)?;
-                Ok(MoveStep::VerifyOriginal(Box::new(published)))
+                Ok(MoveStep::VerifyOriginal(Box::new(published), copy.report))
             } else if did_rename(rename_without_replacing(&from, &to))? {
                 identity
                     .require_copy(&folder, &to, &live)
@@ -615,9 +617,17 @@ pub(crate) async fn delete_kept_copy(
 /// once. Fails with the walk's failure.
 pub(crate) async fn measure_kept_copy(kept_folder: &Path) -> Result<u64, FileSizeWalkError> {
     let kept_folder = kept_folder.to_path_buf();
-    tokio::task::spawn_blocking(move || sum_file_sizes(&kept_folder, HardLinkCount::OncePerFile))
-        .await
-        .map_err(FileSizeWalkError::Interrupted)?
+    tokio::task::spawn_blocking(move || {
+        let root = HeldFolder::open_stored(&kept_folder, &kept_folder).map_err(|source| {
+            FileSizeWalkError::Entry {
+                path: kept_folder.clone(),
+                source,
+            }
+        })?;
+        sum_file_sizes(&kept_folder, &root, HardLinkCount::OncePerFile)
+    })
+    .await
+    .map_err(FileSizeWalkError::Interrupted)?
 }
 
 // What the saved-state steps kept, for the row and the move.

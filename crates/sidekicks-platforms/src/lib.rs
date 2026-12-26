@@ -27,7 +27,8 @@
               Linux file and directory ACL reads (`fgetxattr`), \
               non-replacing renames on Linux (`renameat2`) and \
               macOS (`renameatx_np`), file moves and removal on Windows (`MoveFileExW`, \
-              `SetFileInformationByHandle`), the opening \
+              `SetFileInformationByHandle`), reading and assigning a Windows junction on held \
+              handles (`DeviceIoControl`), the opening \
               of an address (macOS's \
               `LSOpenCFURLRef`, Windows' `CoInitializeEx`, `ShellExecuteExW` and \
               `CoUninitialize`), the read of whether a browser reaches its person (macOS's \
@@ -224,7 +225,7 @@ pub use executable_search::{
     find_executables, is_native_command_path, is_path_command, user_programs_folder,
     visit_command_links,
 };
-pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts};
+pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, retain_file_attributes};
 pub use file_snapshot::MappedFileSnapshot;
 pub use file_watch::{
     DOES_WATCH_OUTLIVE_TREE_MOVE, WATCHES_TREES, file_change_clock_now, inotify_watch_ceiling,

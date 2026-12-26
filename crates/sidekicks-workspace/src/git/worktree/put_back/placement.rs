@@ -132,6 +132,11 @@ impl Reservation {
 }
 
 impl PlacementWriter {
+    /// The latest proof after this attempt's claim writes.
+    pub(super) fn claim(&self) -> CopyIdentity {
+        *lock(&self.current)
+    }
+
     fn update<T>(&self, change: impl FnOnce(&mut Placement) -> io::Result<T>) -> io::Result<T> {
         let mut current = lock(&self.current);
         let mut next = *current;
@@ -158,7 +163,7 @@ impl PlacementWriter {
             })
             .await,
         )?;
-        Ok(*lock(&self.current))
+        Ok(self.claim())
     }
 
     /// Record the private stage before writing any of its contents.
@@ -379,7 +384,7 @@ impl PlacementWriter {
     pub(super) async fn verify(&self, written: WrittenRecord<'_>) -> io::Result<CopyIdentity> {
         written
             .run(self, |writer, written| {
-                let copy = *lock(&writer.current);
+                let copy = writer.claim();
                 copy.require_captured_tree(&writer.kept)?;
                 let state = copy
                     .names

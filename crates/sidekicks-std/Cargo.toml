@@ -17,7 +17,6 @@ getrandom.workspace = true
 # The same grouped digits for a command and a transcript search in the reader's locale.
 icu_decimal.workspace = true
 icu_locale_core.workspace = true
-ignore.workspace = true
 reflink-copy.workspace = true
 # The outbound HTTP client's shared settings.
 reqwest = { workspace = true, optional = true }

@@ -3,7 +3,20 @@
 //! handle, which leaves any lock a process holds on the file alone, either by the file's path or
 //! through a file already open.
 
+use std::fs::File;
+use std::io;
+
 use crate::entry_identity::EntryIdentity;
+
+/// Retain the selected file for metadata reads through publication. On
+/// Windows the writer must close independently so its timestamps can settle.
+/// Return the system error if another handle cannot be retained.
+pub fn retain_file_attributes(file: &File) -> io::Result<File> {
+    #[cfg(unix)]
+    return file.try_clone();
+    #[cfg(windows)]
+    crate::windows::entry_identity::retain_attributes(file)
+}
 
 /// Whether file times may fail to record writes. Linux inode updates can share a coarse time,
 /// and another write through a dirty shared mapping can leave both times unchanged.

@@ -33,6 +33,7 @@ use crate::windows::wide_text::wide_text;
 
 enum ChildAccess {
     CreateDirectory,
+    CreateJunction,
     CreateFile { temporary: bool },
     Log(LogAccess),
     Read,
@@ -44,6 +45,12 @@ enum ChildAccess {
 /// Refuse an occupied name without opening it as a new selection.
 pub(crate) fn create_held_child(parent: &File, name: &OsStr) -> io::Result<File> {
     open_child(parent, &mut wide_text(name)?, ChildAccess::CreateDirectory)
+}
+
+/// Reserve a new, empty junction directory with inherited access. Allow
+/// setting the reparse point and renaming only through the creating handle.
+pub(super) fn create_junction(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(parent, &mut wide_text(name)?, ChildAccess::CreateJunction)
 }
 
 /// Make deletion part of the exclusive create, including on process exit.
@@ -243,6 +250,13 @@ fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<
             sharing,
             FILE_CREATE,
             FILE_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ),
+        ChildAccess::CreateJunction => (
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
             OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         ),
         ChildAccess::CreateFile { temporary } => (

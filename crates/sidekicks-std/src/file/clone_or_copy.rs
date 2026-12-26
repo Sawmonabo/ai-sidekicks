@@ -31,6 +31,7 @@ pub struct CopySource<'a> {
     facts: FileFacts,
     mode: u32,
     times: Option<FileTimes>,
+    progress: Option<&'a (dyn Fn(&File) + Sync)>,
 }
 
 /// A completed copy, held through its caller's decision to keep or remove it.
@@ -126,6 +127,7 @@ impl CopyRoot {
             facts,
             mode,
             times: None,
+            progress: None,
         }))
     }
 
@@ -153,6 +155,7 @@ impl CopyRoot {
         path: &'a Path,
         entry: &IdentifiedEntry,
         times: Option<FileTimes>,
+        progress: Option<&'a (dyn Fn(&File) + Sync)>,
     ) -> io::Result<CopySource<'a>> {
         let folder = parent(path)?;
         let held = self.folder(folder)?;
@@ -174,6 +177,7 @@ impl CopyRoot {
             facts,
             mode,
             times,
+            progress,
         })
     }
 }
@@ -261,6 +265,9 @@ impl CopySource<'_> {
                 clone.then_some(&self.file),
                 clone_bytes,
                 |file, cloned| {
+                    if let Some(progress) = self.progress {
+                        progress(file);
+                    }
                     if !cloned {
                         let mut source = &self.file;
                         source.rewind()?;

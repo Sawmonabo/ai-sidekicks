@@ -687,10 +687,7 @@ fn present(parent: &Path, name: &Path) -> io::Result<bool> {
 // The copy's failure as the system gave it, without the path the copy's own error names.
 fn copy_failure(error: TreeCopyError) -> io::Error {
     match error {
-        TreeCopyError::Entry { source, .. } => source,
-        TreeCopyError::Walk(walk) => walk
-            .into_io_error()
-            .unwrap_or_else(|| io::Error::other("a memory folder could not be walked")),
+        TreeCopyError::Entry { source, .. } | TreeCopyError::Walk(source) => source,
     }
 }
 

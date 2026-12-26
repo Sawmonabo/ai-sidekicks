@@ -374,10 +374,7 @@ impl HeldFolder {
                 };
                 file.rewind()?;
                 fill(file, cloned)?;
-                #[cfg(unix)]
-                let selected = file.try_clone()?;
-                #[cfg(target_os = "windows")]
-                let selected = crate::windows::entry_identity::retain_attributes(file)?;
+                let selected = crate::retain_file_attributes(file)?;
                 staged.set(selected).expect("the payload is written once");
                 Ok(())
             },

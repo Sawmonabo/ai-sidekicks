@@ -38,6 +38,7 @@ use crate::windows::real_path::verbatim_path;
 use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileChange};
 
 pub(crate) mod children;
+pub(crate) mod links;
 mod temporary;
 
 // Deny everyone file reads and directory listings.
@@ -173,8 +174,7 @@ pub fn is_folder_beneath(root: &Path, relative: &Path) -> io::Result<bool> {
     }
 }
 
-/// Keeps every folder from `root` through the parent of `relative` in place. Refuses junctions
-/// and links, and makes missing parents only when `create` is set.
+/// Pin real parents below `root`, creating missing ones only if requested.
 pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Result<Vec<File>> {
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
     check_stays_beneath(relative)?;

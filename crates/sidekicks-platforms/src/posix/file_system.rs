@@ -25,6 +25,7 @@ use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_ben
 use crate::regular_write::{WritePermissions, finish_regular_write, staging_name, verify_parent};
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
+pub(crate) mod links;
 pub(crate) mod private_stage;
 mod temporary;
 
@@ -371,8 +372,19 @@ fn empty_tree(root: &File, removal: FolderRemoval<'_>) -> io::Result<()> {
         if matches!(bytes, b"." | b"..") {
             continue;
         }
-        let FolderRemoval::Tree(reserved_child) = removal else {
-            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        let reserved_child = match removal {
+            FolderRemoval::EmptyOnly => return Err(io::ErrorKind::DirectoryNotEmpty.into()),
+            FolderRemoval::Tree(reserved) => reserved,
+            FolderRemoval::CopyStage => {
+                // Only change a directory we opened beneath the claimed
+                // unpublished stage. A file may have outside hard links.
+                let mut mode = folder.metadata()?.permissions();
+                if mode.mode() & 0o300 != 0o300 {
+                    mode.set_mode(mode.mode() | 0o300);
+                    folder.set_permissions(mode)?;
+                }
+                None
+            }
         };
         let name = Path::new(OsStr::from_bytes(bytes));
         check_child_name(name.as_os_str())

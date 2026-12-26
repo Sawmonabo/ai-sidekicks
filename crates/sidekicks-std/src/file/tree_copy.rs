@@ -4,14 +4,26 @@
 //! made again pointing where it pointed. A copy into a tree that has entries keeps them; a copy
 //! into a folder of its own keeps each file's and link's times.
 
-use std::fs::{self, FileTimes, Metadata, Permissions};
+use std::ffi::OsString;
+use std::fs::{File, FileTimes, Metadata, Permissions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
-use sidekicks_platforms::{HeldFolder, IdentifiedEntry, entry_identity, recreate_link};
+use sidekicks_platforms::{
+    DirectoryIdentity, EntryIdentity, HeldFolder, IdentifiedEntry, check_no_nested_mounts,
+    entry_identity, real_path, recreate_link,
+};
 
 use crate::file::clone_or_copy::{CopyPolicy, CopyRoot};
+use crate::missing_entry::MissingEntry as _;
+
+// Keep eight recent directory streams and selected pairs. Reserve room for
+// wider ancestors and filesystems without persistent directory identities.
+// At most 32 streams and 32 pairs stay open, independent of depth. Charge
+// pending names across the entire walk, including each string's storage.
+const OPEN_LEVELS: usize = 8;
+const MAX_OPEN_LEVELS: usize = 32;
+const PENDING_NAME_BYTES: usize = 2 * 1024 * 1024;
 
 /// What a copy does with what its destination already has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,8 +39,8 @@ pub enum TreeCopyPolicy {
 /// What a copy tells its follower as it goes, so a progress figure can read how much of the file
 /// under way has reached its destination.
 pub trait TreeCopyFollower: Sync {
-    /// The copy begins the file at `destination`.
-    fn file_began(&self, destination: &Path);
+    /// The active stage of a file. Read progress from this selection alone.
+    fn file_began(&self, destination: &Path, stage: &File);
 
     /// The file last begun is copied whole, `bytes` long as the source read when it began.
     fn file_copied(&self, bytes: u64);
@@ -39,7 +51,7 @@ pub trait TreeCopyFollower: Sync {
 pub enum TreeCopyError {
     /// The walk of the source failed.
     #[error("the folder to copy could not be read")]
-    Walk(#[source] ignore::Error),
+    Walk(#[source] io::Error),
     /// One entry could not be read or copied.
     #[error("{} could not be copied", .path.display())]
     Entry {
@@ -98,70 +110,276 @@ pub fn copy_tree_beneath(
     };
     let from = select(source_root)?;
     let to = select(destination_root)?;
-    let mut made_folders = Vec::new();
-    let mut roots: Option<(HeldFolder, HeldFolder)> = None;
+    let parents = FolderCopy::parents((&from, source), (&to, destination)).map_err(|failure| {
+        TreeCopyError::Entry {
+            path: source.to_owned(),
+            source: failure,
+        }
+    })?;
+    let mut folders: Vec<FolderCopy> = Vec::new();
     copy_entries(source, destination, |path, target, entry| {
-        if path == source
-            && let Some(select) = reserve.take()
+        // Leave one branch before entering its sibling. Only the ancestors
+        // of the current entry need handles, including for the final chmod.
+        while folders
+            .last()
+            .is_some_and(|folder| !path.starts_with(&folder.source))
         {
-            if !entry.is_folder || policy != TreeCopyPolicy::IntoEmpty {
-                return Err(io::ErrorKind::InvalidInput.into());
+            folders
+                .pop()
+                .expect("a selected folder")
+                .finish(&from, &to)?;
+        }
+        if let Some(parent) = folders.last_mut() {
+            parent.resume(&from, &to)?;
+        }
+        let current = folders.last().unwrap_or(&parents);
+        let check = || {
+            parents.verify()?;
+            for folder in &folders {
+                folder.verify()?;
             }
-            let held = from.folder(source)?;
-            if entry_identity(source)?.identity != entry.identity {
-                return Err(io::ErrorKind::InvalidData.into());
+            Ok::<_, io::Error>(())
+        };
+        // Regular file selection opens both parents below the original roots.
+        // Directory and link creation instead reuse the walk's retained handles.
+        if !entry.metadata.is_file() {
+            from.folder(&current.source)?;
+            to.folder(&current.destination)?;
+        }
+        check()?;
+        if reserve.is_some() && (!entry.is_folder || policy != TreeCopyPolicy::IntoEmpty) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if entry.is_folder {
+            let Some(folder) = current.enter((&from, path), (&to, target), entry, policy)? else {
+                return Ok(EntryCopy::Kept);
+            };
+            if let Some(select) = reserve.take() {
+                select(folder.to.held())?;
             }
-            let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            let name = destination.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-            let landing = to.folder(parent)?.create_held_private_child(parent, name)?;
-            select(&landing)?;
-            made_folders.push((destination.to_owned(), entry.metadata.permissions()));
-            roots = Some((held, landing));
+            check()?;
+            folder.verify()?;
+            if let Some(index) = folders.len().checked_sub(OPEN_LEVELS) {
+                folders[index].suspend()?;
+                if folders.iter().filter(|folder| folder.is_held()).count() >= MAX_OPEN_LEVELS {
+                    return Err(too_many_handles());
+                }
+            }
+            folders.push(folder);
             return Ok(EntryCopy::Copied);
         }
-        if let Some((from, to)) = &roots {
-            from.require_named_entry(source)?;
-            to.require_named_entry(destination)?;
-        }
-        let action = copy_entry(
-            (&from, path),
-            (&to, target),
-            entry,
-            policy,
-            follower,
-            &mut made_folders,
-            || {
-                if let Some((from, to)) = &roots {
-                    from.require_named_entry(source)?;
-                    to.require_named_entry(destination)?;
+        let result = if entry.metadata.is_symlink() {
+            recreate_link(
+                (source_root, current.from.held(), path),
+                (destination_root, current.to.held(), target),
+                entry,
+                policy == TreeCopyPolicy::IntoEmpty,
+                check,
+            )
+        } else if entry.metadata.is_file() {
+            let times = (policy == TreeCopyPolicy::IntoEmpty)
+                .then(|| times_of(&entry.metadata))
+                .transpose()?;
+            let report = |staged: &File| {
+                if let Some(follower) = follower {
+                    follower.file_began(target, staged);
                 }
-                Ok(())
-            },
-        )?;
-        if path == source && entry.is_folder && matches!(action, EntryCopy::Copied) {
-            let held = from.folder(source)?;
-            if entry_identity(source)?.identity != entry.identity {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let landing = to.folder(destination)?;
-            roots = Some((held, landing));
-        }
-        Ok(action)
-    })?;
-    // Apply folder modes deepest first so a read-only parent never blocks a child.
-    for (folder, permissions) in made_folders.into_iter().rev() {
-        let apply = || {
-            if let Some((_, to)) = &roots {
-                to.require_named_entry(destination)?;
-            }
-            fs::set_permissions(&folder, permissions)
+            };
+            let progress = follower.map(|_| &report as &(dyn Fn(&File) + Sync));
+            let file = from.tree_source(path, entry, times, progress)?;
+            file.clone_or_copy(&to, target, CopyPolicy::Create, check)
+                .map(|_| {
+                    if let Some(follower) = follower {
+                        follower.file_copied(entry.metadata.len());
+                    }
+                })
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the entry is neither a folder, a file nor a link",
+            ));
         };
-        apply().map_err(|source| TreeCopyError::Entry {
-            path: folder,
-            source,
-        })?;
+        match result {
+            Ok(()) => Ok(EntryCopy::Copied),
+            Err(error)
+                if keep_existing(&error, policy)
+                    && entry_identity(target).none_if_missing()?.is_some() =>
+            {
+                Ok(EntryCopy::Kept)
+            }
+            Err(error) => Err(error),
+        }
+    })?;
+    for mut folder in folders.into_iter().rev() {
+        folder
+            .finish(&from, &to)
+            .map_err(|source| TreeCopyError::Entry {
+                path: folder.destination,
+                source,
+            })?;
     }
     Ok(())
+}
+
+struct FolderCopy {
+    source: PathBuf,
+    destination: PathBuf,
+    from: Directory,
+    to: Directory,
+    permissions: Option<Permissions>,
+}
+
+impl FolderCopy {
+    fn parents(
+        (from, source): (&CopyRoot, &Path),
+        (to, destination): (&CopyRoot, &Path),
+    ) -> io::Result<Self> {
+        let source = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let destination = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(Self {
+            from: Directory::Open(from.folder(source)?),
+            to: Directory::Open(to.folder(destination)?),
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            permissions: None,
+        })
+    }
+
+    fn enter(
+        &self,
+        (from, source): (&CopyRoot, &Path),
+        (to, destination): (&CopyRoot, &Path),
+        entry: &IdentifiedEntry,
+        policy: TreeCopyPolicy,
+    ) -> io::Result<Option<Self>> {
+        let held = from.folder(source)?;
+        if held.identity()? != entry.identity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let name = destination.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let existing = |original: IdentifiedEntry| {
+            if !original.is_folder {
+                return Ok(None);
+            }
+            let child = to.folder(destination)?;
+            if child.identity()? != original.identity {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            Ok(Some((child, None)))
+        };
+        // Do not require a writable parent to merge into an existing directory.
+        let selected = if policy == TreeCopyPolicy::KeepExisting
+            && let Some(original) = entry_identity(destination).none_if_missing()?
+        {
+            existing(original)?
+        } else {
+            match self
+                .to
+                .held()
+                .create_held_private_child(&self.destination, name)
+            {
+                Ok(child) => Some((child, Some(entry.metadata.permissions()))),
+                Err(error) if keep_existing(&error, policy) => {
+                    existing(entry_identity(destination)?)?
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(selected.map(|(child, permissions)| Self {
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            from: Directory::Open(held),
+            to: Directory::Open(child),
+            permissions,
+        }))
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.from.verify(&self.source)?;
+        self.to.verify(&self.destination)
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        self.from.suspend(&self.source)?;
+        self.to.suspend(&self.destination)
+    }
+
+    fn is_held(&self) -> bool {
+        matches!(self.from, Directory::Open(_)) || matches!(self.to, Directory::Open(_))
+    }
+
+    fn resume(&mut self, from: &CopyRoot, to: &CopyRoot) -> io::Result<()> {
+        self.from.resume(from, &self.source)?;
+        self.to.resume(to, &self.destination)
+    }
+
+    fn finish(&mut self, from: &CopyRoot, to: &CopyRoot) -> io::Result<()> {
+        self.resume(from, to)?;
+        from.folder(&self.source)?;
+        to.folder(&self.destination)?;
+        self.verify()?;
+        if let Some(permissions) = &self.permissions {
+            let original = entry_identity(&self.source)?;
+            if original.identity != self.from.held().identity()?
+                || original.metadata.permissions() != *permissions
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.to
+                .held()
+                .set_permissions(&self.destination, permissions.clone())?;
+        }
+        self.verify()
+    }
+}
+
+enum Directory {
+    Open(HeldFolder),
+    Suspended(DirectoryIdentity),
+}
+
+impl Directory {
+    fn held(&self) -> &HeldFolder {
+        let Self::Open(held) = self else {
+            unreachable!("the current directory was resumed")
+        };
+        held
+    }
+
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Open(held) => held.require_named_entry(path),
+            Self::Suspended(id) if DirectoryIdentity::read(path)? == *id => Ok(()),
+            Self::Suspended(_) => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    fn suspend(&mut self, path: &Path) -> io::Result<()> {
+        if let Self::Open(held) = self {
+            let id = DirectoryIdentity::read(path)?;
+            if id.is_ambiguous() {
+                // Without a generation, only this continuous hold proves
+                // the directory number was not reused.
+                return held.require_named_entry(path);
+            }
+            held.require_identity(path, id)?;
+            *self = Self::Suspended(id);
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self, root: &CopyRoot, path: &Path) -> io::Result<()> {
+        if let Self::Suspended(id) = self {
+            let held = root.folder(path)?;
+            held.require_identity(path, *id)?;
+            *self = Self::Open(held);
+        }
+        Ok(())
+    }
+}
+
+fn keep_existing(error: &io::Error, policy: TreeCopyPolicy) -> bool {
+    policy == TreeCopyPolicy::KeepExisting && error.kind() == io::ErrorKind::AlreadyExists
 }
 
 /// Visit the root and every descendant once, without following links. The copier
@@ -173,121 +391,172 @@ pub fn copy_entries(
     mut copy: impl FnMut(&Path, &Path, &IdentifiedEntry) -> io::Result<EntryCopy>,
 ) -> Result<(), TreeCopyError> {
     let landing = destination.parent().unwrap_or(destination);
-    let mut visit = |path: &Path, to: &Path| {
+    walk(source, false, |path, entry| {
+        let relative = path
+            .strip_prefix(source)
+            .expect("descendant of the selected root");
+        let target = if relative.as_os_str().is_empty() {
+            destination.to_owned()
+        } else {
+            destination.join(relative)
+        };
+        let action = copy(path, &target, entry)?;
+        if matches!(action, EntryCopy::Kept) {
+            tracing::info!(
+                path = %target.strip_prefix(landing).unwrap_or(&target).display(),
+                "A copy kept an entry the destination already has rather than copying over it"
+            );
+        }
+        Ok(action)
+    })
+}
+
+/// Visit regular files in a selected tree for a size estimate. Ignore names
+/// that vanished after listing. Fail on a changed root, mount or read error.
+pub fn visit_file_sizes(
+    source: &Path,
+    held: &HeldFolder,
+    mut count: impl FnMut(EntryIdentity, u64),
+) -> Result<(), TreeCopyError> {
+    held.require_named_entry(source)
+        .map_err(TreeCopyError::Walk)?;
+    real_path(source)
+        .and_then(|folder| check_no_nested_mounts(&folder))
+        .map_err(TreeCopyError::Walk)?;
+    walk(source, true, |path, entry| {
+        if path == source && held.identity()? != entry.identity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if entry.metadata.is_file() {
+            count(entry.identity, entry.metadata.len());
+        }
+        Ok(EntryCopy::Copied)
+    })?;
+    held.require_named_entry(source)
+        .map_err(TreeCopyError::Walk)
+}
+
+fn too_many_handles() -> io::Error {
+    io::Error::other("the copy cannot safely release another open directory")
+}
+
+struct Names<I: Iterator> {
+    stream: Option<std::iter::Peekable<I>>,
+    queued: std::vec::IntoIter<OsString>,
+    bytes: usize,
+}
+
+impl<I: Iterator<Item = io::Result<OsString>>> Names<I> {
+    fn new(stream: I) -> Self {
+        Self {
+            stream: Some(stream.peekable()),
+            queued: Default::default(),
+            bytes: 0,
+        }
+    }
+
+    // A wide ancestor keeps its exact stream and at most one lookahead
+    // name. Consume the buffered prefix before continuing that stream.
+    fn suspend(&mut self, available: usize) -> io::Result<()> {
+        let Some(stream) = &mut self.stream else {
+            return Ok(());
+        };
+        if self.bytes != 0 {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        while let Some(next) = stream.peek() {
+            if let Ok(name) = next {
+                let bytes = size_of::<OsString>() + name.capacity();
+                if bytes > available - self.bytes {
+                    break;
+                }
+                self.bytes += bytes;
+            }
+            names.push(stream.next().expect("the entry just observed")?);
+        }
+        if stream.peek().is_none() {
+            self.stream = None;
+        }
+        self.queued = names.into_boxed_slice().into_vec().into_iter();
+        Ok(())
+    }
+
+    fn next(&mut self) -> io::Result<Option<OsString>> {
+        if let Some(name) = self.queued.next() {
+            if self.queued.len() == 0 {
+                self.queued = Default::default();
+                self.bytes = 0;
+            }
+            return Ok(Some(name));
+        }
+        self.stream.as_mut().and_then(Iterator::next).transpose()
+    }
+}
+
+fn walk(
+    source: &Path,
+    tolerate_missing: bool,
+    mut visit: impl FnMut(&Path, &IdentifiedEntry) -> io::Result<EntryCopy>,
+) -> Result<(), TreeCopyError> {
+    let mut folders = Vec::new();
+    let mut path = source.to_owned();
+    loop {
         let failure = |source| TreeCopyError::Entry {
             path: path.to_owned(),
             source,
         };
-        let entry = entry_identity(path).map_err(failure)?;
-        let action = copy(path, to, &entry).map_err(failure)?;
-        if matches!(action, EntryCopy::Kept) {
-            tracing::info!(
-                path = %to.strip_prefix(landing).unwrap_or(to).display(),
-                "A copy kept an entry the destination already has rather than copying over it"
-            );
-        }
-        Ok::<_, TreeCopyError>((entry.is_folder, action))
-    };
-    if let (true, EntryCopy::Copied) = visit(source, destination)? {
-        // Folders the destination kept as some other entry, whose entries are left out.
-        let mut kept_folders: Vec<PathBuf> = Vec::new();
-        let walk = WalkBuilder::new(source)
-            .standard_filters(false)
-            .follow_links(false)
-            .build();
-        for entry in walk {
-            let entry = entry.map_err(TreeCopyError::Walk)?;
-            let path = entry.path();
-            if entry.depth() == 0 || kept_folders.iter().any(|kept| path.starts_with(kept)) {
-                continue;
+        let entry = if tolerate_missing && path != source {
+            entry_identity(&path).none_if_missing().map_err(failure)?
+        } else {
+            Some(entry_identity(&path).map_err(failure)?)
+        };
+        if let Some(entry) = entry
+            && matches!(visit(&path, &entry).map_err(failure)?, EntryCopy::Copied)
+            && entry.is_folder
+        {
+            let folder = HeldFolder::open_stored(source, &path).map_err(TreeCopyError::Walk)?;
+            if folder.identity().map_err(failure)? != entry.identity {
+                return Err(failure(io::ErrorKind::InvalidData.into()));
             }
-            let entry_destination = destination.join(
-                path.strip_prefix(source)
-                    .expect("the walk yields only entries under its root"),
-            );
-            if let (true, EntryCopy::Kept) = visit(path, &entry_destination)? {
-                kept_folders.push(path.to_path_buf());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn copy_entry(
-    (from, source): (&CopyRoot, &Path),
-    (to, destination): (&CopyRoot, &Path),
-    entry: &IdentifiedEntry,
-    policy: TreeCopyPolicy,
-    follower: Option<&dyn TreeCopyFollower>,
-    made_folders: &mut Vec<(PathBuf, Permissions)>,
-    check_roots: impl Fn() -> io::Result<()>,
-) -> io::Result<EntryCopy> {
-    let metadata = &entry.metadata;
-    let file_type = metadata.file_type();
-    if file_type.is_dir() {
-        return match fs::create_dir(destination) {
-            Ok(()) => {
-                made_folders.push((destination.to_path_buf(), metadata.permissions()));
-                Ok(EntryCopy::Copied)
-            }
-            Err(error)
-                if policy == TreeCopyPolicy::KeepExisting
-                    && error.kind() == io::ErrorKind::AlreadyExists =>
-            {
-                if fs::symlink_metadata(destination)?.is_dir() {
-                    Ok(EntryCopy::Copied)
-                } else {
-                    Ok(EntryCopy::Kept)
+            let names = folder.entry_names().map_err(TreeCopyError::Walk)?;
+            folders.push((path, entry.identity, Names::new(names)));
+            if let Some(index) = folders.len().checked_sub(OPEN_LEVELS + 1) {
+                let used = folders
+                    .iter()
+                    .map(|(_, _, names)| names.bytes)
+                    .sum::<usize>();
+                folders[index]
+                    .2
+                    .suspend(PENDING_NAME_BYTES - used)
+                    .map_err(TreeCopyError::Walk)?;
+                if folders
+                    .iter()
+                    .filter(|(_, _, names)| names.stream.is_some())
+                    .count()
+                    > MAX_OPEN_LEVELS
+                {
+                    return Err(TreeCopyError::Walk(too_many_handles()));
                 }
             }
-            Err(error) => Err(error),
-        };
-    }
-    if file_type.is_symlink() {
-        return match recreate_link(source, destination) {
-            Ok(()) => {
-                if policy == TreeCopyPolicy::IntoEmpty {
-                    fs::set_times_nofollow(destination, times_of(metadata)?)?;
+        }
+        loop {
+            let Some((parent, identity, names)) = folders.last_mut() else {
+                return Ok(());
+            };
+            if let Some(next) = names.next().map_err(TreeCopyError::Walk)? {
+                // Even a buffered name belongs to the directory that yielded it.
+                // Refuse a substituted parent before reading the child's metadata.
+                let current =
+                    HeldFolder::open_stored(source, parent).map_err(TreeCopyError::Walk)?;
+                if current.identity().map_err(TreeCopyError::Walk)? != *identity {
+                    return Err(TreeCopyError::Walk(io::ErrorKind::InvalidData.into()));
                 }
-                Ok(EntryCopy::Copied)
+                path = parent.join(next);
+                break;
             }
-            Err(error) => keep_or_fail(error, policy),
-        };
-    }
-    if !file_type.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the entry is neither a folder, a file nor a link",
-        ));
-    }
-    let times = (policy == TreeCopyPolicy::IntoEmpty)
-        .then(|| times_of(metadata))
-        .transpose()?;
-    check_roots()?;
-    let file = from.tree_source(source, entry, times)?;
-    let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let selected = to.folder(parent)?;
-    if let Some(follower) = follower {
-        follower.file_began(destination);
-    }
-    if let Err(error) = file.clone_or_copy(to, destination, CopyPolicy::Create, || {
-        check_roots()?;
-        selected.require_named_entry(parent)
-    }) {
-        return keep_or_fail(error, policy);
-    }
-    if let Some(follower) = follower {
-        follower.file_copied(metadata.len());
-    }
-    Ok(EntryCopy::Copied)
-}
-
-// An entry the destination already has is kept under `KeepExisting`; every other failure stands.
-fn keep_or_fail(error: io::Error, policy: TreeCopyPolicy) -> io::Result<EntryCopy> {
-    if policy == TreeCopyPolicy::KeepExisting && error.kind() == io::ErrorKind::AlreadyExists {
-        Ok(EntryCopy::Kept)
-    } else {
-        Err(error)
+            folders.pop();
+        }
     }
 }
 
@@ -316,7 +585,7 @@ mod tests {
     }
 
     impl TreeCopyFollower for RecordedFiles {
-        fn file_began(&self, destination: &Path) {
+        fn file_began(&self, destination: &Path, _stage: &fs::File) {
             self.began
                 .lock()
                 .expect("the record is not poisoned")

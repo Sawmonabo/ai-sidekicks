@@ -5,7 +5,7 @@
 //! could put its owner in the trash.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -51,6 +51,9 @@ pub(crate) enum FolderRemoval<'a> {
     EmptyOnly,
     /// Remove descendants, refusing an optional reserved child of the root.
     Tree(Option<&'a OsStr>),
+    /// An unpublished copy may already contain read-only directories.
+    #[cfg(unix)]
+    CopyStage,
 }
 
 /// Where a held folder is now, as [`HeldFolder::read_place`] reads it.
@@ -224,6 +227,20 @@ impl HeldFolder {
         remove_held_folder(self, path, FolderRemoval::Tree(reserved_child))
     }
 
+    /// Discard an unpublished copy owned by the caller. On POSIX only,
+    /// regain owner access to copied directories during removal. Fail on a
+    /// changed root, a nested mount or any incomplete cleanup.
+    pub fn remove_copy_stage(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.require_removable(path)?;
+            crate::check_no_nested_mounts(&crate::real_path(path)?)?;
+            remove_held_folder(self, path, FolderRemoval::CopyStage)
+        }
+        #[cfg(windows)]
+        self.remove_tree(path, None)
+    }
+
     /// Open a disposable read/write file on this directory's filesystem. Where a name is
     /// needed, the caller supplies one recoverable by its usual orphan cleanup.
     /// Never reuse an occupied entry or return a file that needs caller cleanup.
@@ -388,6 +405,44 @@ impl HeldFolder {
         self.require_named_entry(parent)?;
         child.require_named_entry(&parent.join(name))?;
         Ok(child)
+    }
+
+    /// Apply a copied directory's permissions by handle. Refuse a displaced
+    /// name or a mode that would prevent the owner from reopening the copy.
+    pub fn set_permissions(&self, path: &Path, permissions: Permissions) -> io::Result<()> {
+        self.require_named_entry(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // Group or other access to the original does not transfer to
+            // the new owner. Verification and cleanup need read and search.
+            if permissions.mode() & 0o500 != 0o500 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            self.folder.set_permissions(permissions.clone())?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+            };
+
+            crate::windows::entry_identity::reopen_with_access(
+                &self.folder,
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            )?
+            .set_permissions(permissions.clone())?;
+        }
+        let applied = self.folder.metadata()?.permissions();
+        #[cfg(unix)]
+        let matches = applied == permissions;
+        #[cfg(windows)]
+        let matches = applied.readonly() == permissions.readonly();
+        if !matches {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        self.require_named_entry(path)
     }
 
     /// Create a private child in one step without leaving staging entries beside it.

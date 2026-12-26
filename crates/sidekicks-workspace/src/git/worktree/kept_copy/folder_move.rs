@@ -6,21 +6,18 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use ignore::WalkBuilder;
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, HeldFolder, entry_identity, is_held_file_error,
-    rename_without_replacing,
+    DirectoryIdentity, EntryIdentity, HeldFolder, is_held_file_error, rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::tree_copy::{
-    TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree_beneath,
+    TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree_beneath, visit_file_sizes,
 };
-use sidekicks_std::mutex_lock::lock;
 use tokio::task::JoinError;
 
 use super::KEPT_TREE_ENTRY;
@@ -57,6 +54,8 @@ pub(super) struct HeldLeftover {
     pub(super) path: PathBuf,
     selected: Option<(DirectoryIdentity, HeldFolder)>,
     _hold: PathHold,
+    /// Stays live until the owner verifies the published tree.
+    pub(super) report: Option<WorktreeCopyReport>,
 }
 
 impl HeldLeftover {
@@ -69,7 +68,7 @@ impl HeldLeftover {
         tokio::task::spawn_blocking(move || {
             let _hold = self._hold;
             held.require_identity(&self.path, identity)?;
-            held.remove_tree(&self.path, None)
+            held.remove_copy_stage(&self.path)
         })
         .await
         .map_err(io::Error::other)?
@@ -129,7 +128,7 @@ pub(crate) enum FolderMoveError {
 pub(crate) enum FileSizeWalkError {
     /// The walk of the folder failed.
     #[error("the folder could not be walked")]
-    Walk(#[source] ignore::Error),
+    Walk(#[from] TreeCopyError),
     /// One entry's size could not be read.
     #[error("{} could not be read", path.display())]
     Entry {
@@ -181,45 +180,17 @@ pub(crate) async fn take_folder_name(
 /// thread. Fails with the walk's failure or an entry's read other than its absence.
 pub(crate) fn sum_file_sizes(
     folder: &Path,
+    root: &HeldFolder,
     hard_links: HardLinkCount,
 ) -> Result<u64, FileSizeWalkError> {
     let mut counted = HashSet::new();
     let mut total: u64 = 0;
-    let walk = WalkBuilder::new(folder)
-        .standard_filters(false)
-        .follow_links(false)
-        .build();
-    for entry in walk {
-        let entry = entry.map_err(FileSizeWalkError::Walk)?;
-        if !entry
-            .file_type()
-            .is_some_and(|file_type| file_type.is_file())
-        {
-            continue;
+    visit_file_sizes(folder, root, |identity, size| {
+        if hard_links == HardLinkCount::OncePerPath || counted.insert(identity) {
+            total = total.saturating_add(size);
         }
-        let identified = match entry_identity(entry.path()) {
-            Ok(identified) => identified,
-            Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(FileSizeWalkError::Entry {
-                    path: entry.path().to_path_buf(),
-                    source,
-                });
-            }
-        };
-        let is_counted_already =
-            hard_links == HardLinkCount::OncePerFile && !counted.insert(identified.identity);
-        if !is_counted_already {
-            total = total.saturating_add(identified.metadata.len());
-        }
-    }
+    })?;
     Ok(total)
-}
-
-async fn folder_at(path: &Path) -> Result<EntryIdentity, FolderMoveError> {
-    sidekicks_std::file::bounded_read::read_within_ceiling(path, super::identity::folder_identity)
-        .await
-        .map_err(FolderMoveError::Rename)
 }
 
 /// Transfers the verified folder to an unused name. A copy keeps the original
@@ -233,9 +204,9 @@ pub(in super::super) async fn rename_or_copy_folder(
     expected: EntryIdentity,
     reserve: impl FnOnce(ChildFolderIdentity) -> io::Result<()> + Send + 'static,
     authorize_copy: impl AsyncFnOnce(&Path, EntryIdentity) -> Result<(), FolderCopyError>,
-) -> Result<(FolderPlacement, EntryIdentity), FolderMoveError> {
+) -> Result<(FolderPlacement, EntryIdentity, Option<WorktreeCopyReport>), FolderMoveError> {
     if did_rename(take_folder_name(from, to, expected).await)? {
-        return Ok((FolderPlacement::Renamed, expected));
+        return Ok((FolderPlacement::Renamed, expected, None));
     }
     let WorktreeCopy::PuttingBack {
         removed_worktree_id,
@@ -244,7 +215,16 @@ pub(in super::super) async fn rename_or_copy_folder(
     else {
         return Err(FolderMoveError::Rename(io::ErrorKind::InvalidInput.into()));
     };
-    let (staged, ()) = prepare_copy(tools, from, to, copy, removed_worktree_id, reserve).await?;
+    let (staged, ()) = prepare_copy(
+        tools,
+        from,
+        to,
+        copy,
+        removed_worktree_id,
+        expected,
+        reserve,
+    )
+    .await?;
     let (identity, _) = *staged
         .selected
         .as_ref()
@@ -252,15 +232,20 @@ pub(in super::super) async fn rename_or_copy_folder(
     if let Err(error) = authorize_copy(&staged.path, identity.identity).await {
         return Err(staged.discard(error).await);
     }
-    if folder_at(from).await? != expected {
-        return Err(FolderMoveError::Rename(io::Error::other(
-            "the source folder changed",
-        )));
+    if let Err(error) = sidekicks_std::file::bounded_read::read_within_ceiling(from, move |path| {
+        if super::identity::folder_identity(path)? != expected {
+            return Err(super::original::changed());
+        }
+        Ok(())
+    })
+    .await
+    {
+        return Err(staged.discard(FolderCopyError::Verification(error)).await);
     }
     if let Err(error) = take_folder_name(&staged.path, to, identity.identity).await {
         return Err(staged.discard(FolderCopyError::Place(error)).await);
     }
-    Ok((FolderPlacement::Copied, identity.identity))
+    Ok((FolderPlacement::Copied, identity.identity, staged.report))
 }
 
 /// Reads a folder rename result. Only a volume boundary calls for a copy. A held folder
@@ -392,6 +377,7 @@ pub(super) async fn prepare_copy<Proof: Send + 'static>(
     to: &Path,
     copy: WorktreeCopy,
     id: RemovedWorktreeId,
+    expected: EntryIdentity,
     reserve: impl FnOnce(ChildFolderIdentity) -> io::Result<Proof> + Send + 'static,
 ) -> Result<(HeldLeftover, Proof), FolderMoveError> {
     let path = to.with_file_name(stage_name(id));
@@ -399,41 +385,53 @@ pub(super) async fn prepare_copy<Proof: Send + 'static>(
         _hold: tools.names_in_use.hold(&path),
         path,
         selected: None,
+        report: None,
     };
-    let in_flight: Arc<Mutex<Option<PathBuf>>> = Arc::default();
-    let report = begin_report(tools.copies, from, copy, Arc::clone(&in_flight)).await;
-    let follower = CopyProgress { report, in_flight };
+    let copies = tools.copies.clone();
     let (from, copy_folder) = (from.to_path_buf(), staged.path.clone());
     // The worker retains the original hold even if the caller leaves.
     let (staged, copied) = tokio::task::spawn_blocking(move || {
-        let mut reserve = Some(reserve);
-        let mut proof = None;
-        let result = copy_tree_beneath(
-            (from.parent().expect("a checkout has a parent"), &from),
-            (
-                copy_folder.parent().expect("a staged name has a parent"),
-                &copy_folder,
-            ),
-            TreeCopyPolicy::IntoEmpty,
-            Some(&follower),
-            Some(&mut |held| {
-                let selected = ChildFolderIdentity::read(&copy_folder)?;
-                let held_stage = HeldFolder::open_stored(&copy_folder, &copy_folder)?;
-                held.require_identity(&copy_folder, selected.folder)?;
-                held_stage.require_identity(&copy_folder, selected.folder)?;
-                staged.selected = Some((selected.folder, held_stage));
-                let save = reserve.take().ok_or(io::ErrorKind::InvalidInput)?;
-                proof = Some(save(selected)?);
-                Ok(())
-            }),
-        );
-        (
-            staged,
-            result.map_err(FolderCopyError::Copy).and_then(|()| {
-                proof
-                    .ok_or_else(|| FolderCopyError::Verification(io::ErrorKind::InvalidData.into()))
-            }),
-        )
+        let result = (|| {
+            let source =
+                HeldFolder::open_stored(&from, &from).map_err(FolderCopyError::Verification)?;
+            if source.identity().map_err(FolderCopyError::Verification)? != expected {
+                return Err(FolderCopyError::Verification(super::original::changed()));
+            }
+            staged.report = begin_report(&copies, &from, &source, copy);
+            source
+                .require_named_entry(&from)
+                .map_err(FolderCopyError::Verification)?;
+            let mut reserve = Some(reserve);
+            let mut proof = None;
+            copy_tree_beneath(
+                (from.parent().expect("a checkout has a parent"), &from),
+                (
+                    copy_folder.parent().expect("a staged name has a parent"),
+                    &copy_folder,
+                ),
+                TreeCopyPolicy::IntoEmpty,
+                staged
+                    .report
+                    .as_ref()
+                    .map(|copy| copy as &dyn TreeCopyFollower),
+                Some(&mut |held| {
+                    let selected = ChildFolderIdentity::read(&copy_folder)?;
+                    let held_stage = HeldFolder::open_stored(&copy_folder, &copy_folder)?;
+                    held.require_identity(&copy_folder, selected.folder)?;
+                    held_stage.require_identity(&copy_folder, selected.folder)?;
+                    staged.selected = Some((selected.folder, held_stage));
+                    source.require_named_entry(&from)?;
+                    let save = reserve.take().ok_or(io::ErrorKind::InvalidInput)?;
+                    proof = Some(save(selected)?);
+                    Ok(())
+                }),
+            )?;
+            source
+                .require_named_entry(&from)
+                .map_err(FolderCopyError::Verification)?;
+            proof.ok_or_else(|| FolderCopyError::Verification(io::ErrorKind::InvalidData.into()))
+        })();
+        (staged, result)
     })
     .await
     .map_err(|error| {
@@ -451,18 +449,13 @@ pub(super) async fn prepare_copy<Proof: Send + 'static>(
 
 // Lists the copy with its total from one walk of the source; a walk that fails leaves the copy
 // unreported, since its progress never costs the move.
-async fn begin_report(
+fn begin_report(
     copies: &WorktreeCopiesUnderWay,
     from: &Path,
+    source: &HeldFolder,
     copy: WorktreeCopy,
-    in_flight: Arc<Mutex<Option<PathBuf>>>,
 ) -> Option<WorktreeCopyReport> {
-    let source = from.to_path_buf();
-    let total =
-        tokio::task::spawn_blocking(move || sum_file_sizes(&source, HardLinkCount::OncePerPath))
-            .await
-            .map_err(FileSizeWalkError::Interrupted)
-            .and_then(|walked| walked);
+    let total = sum_file_sizes(from, source, HardLinkCount::OncePerPath);
     let total = match total {
         Ok(total) => total,
         Err(error) => {
@@ -478,10 +471,7 @@ async fn begin_report(
     // No disk holds 2^53 bytes, so a total past it is reported at the bound.
     let total =
         SafeInt::new(total.min(MAX_SAFE_INTEGER)).expect("a figure capped at the bound is safe");
-    Some(copies.begin(with_total(copy, total), move || {
-        let in_flight = lock(&in_flight).clone();
-        async move { read_bytes_in_flight(in_flight.as_deref()).await }
-    }))
+    Some(copies.begin(with_total(copy, total)))
 }
 
 // `copy` with its total set and nothing copied yet.
@@ -502,38 +492,6 @@ fn with_total(mut copy: WorktreeCopy, total: SafeInt<0>) -> WorktreeCopy {
         }
     }
     copy
-}
-
-// What has reached the destination of the file the copy is on; nothing before it is made.
-async fn read_bytes_in_flight(destination: Option<&Path>) -> io::Result<u64> {
-    let Some(destination) = destination else {
-        return Ok(0);
-    };
-    match tokio::fs::symlink_metadata(destination).await {
-        Ok(metadata) => Ok(metadata.len()),
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(failure) => Err(failure),
-    }
-}
-
-// The copy's follower: the file it is on, for the progress ticks, and each file done, for the
-// report.
-struct CopyProgress {
-    report: Option<WorktreeCopyReport>,
-    in_flight: Arc<Mutex<Option<PathBuf>>>,
-}
-
-impl TreeCopyFollower for CopyProgress {
-    fn file_began(&self, destination: &Path) {
-        *lock(&self.in_flight) = Some(destination.to_path_buf());
-    }
-
-    fn file_copied(&self, bytes: u64) {
-        *lock(&self.in_flight) = None;
-        if let Some(report) = &self.report {
-            report.add_copied(bytes);
-        }
-    }
 }
 
 #[cfg(test)]

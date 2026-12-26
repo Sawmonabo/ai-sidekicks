@@ -197,6 +197,7 @@ async fn undo_move(
         tree,
         moved.copy.clone(),
         identity.id,
+        identity.copy,
         move |stage| identity.staging(&destination, stage),
     )
     .await?;

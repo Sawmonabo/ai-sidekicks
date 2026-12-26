@@ -38,6 +38,7 @@ use self::unmarked_names::Reservation;
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitCall, GitError, GitRunner, background_read, in_folder};
 use crate::git::worktree::claims::{KeptCopyClaims, KeptCopyClaimsReadError};
+use crate::git::worktree::copy_progress::WorktreeCopyReport;
 use crate::git::worktree::kept_copy::folder_move::{
     FolderMoveError, FolderPlacement, rename_or_copy_folder,
 };
@@ -689,9 +690,10 @@ async fn place_tree_back(
         .release_target(input.target_folder, record_folder)
         .await
         .map_err(PutBackFailure::TargetFolder)?;
-    let (placement, pointer) = place_tree(tools, input, &linking, source, writer.clone(), record)
-        .await
-        .map_err(|failure| PutBackFailure::Steps(Box::new(SettleFailures::One(failure))))?;
+    let (placement, pointer, _report) =
+        place_tree(tools, input, &linking, source, writer.clone(), record)
+            .await
+            .map_err(|failure| PutBackFailure::Steps(Box::new(SettleFailures::One(failure))))?;
     let selected = writer
         .ready(input.target_folder, record, pointer)
         .await
@@ -727,6 +729,17 @@ async fn place_tree_back(
     .ok_or_else(|| {
         PutBackFailure::TargetFolder(io::Error::other("the restored worktree changed"))
     })?;
+    if placement == FolderPlacement::Copied {
+        writer
+            .claim()
+            .verify_put_back(
+                input.kept_folder,
+                input.target_folder,
+                selected.tree.identity,
+            )
+            .await
+            .map_err(PutBackFailure::TargetFolder)?;
+    }
     owner
         .require_placed(input.target_folder, selected.tree, selected.record, pointer)
         .await
@@ -771,17 +784,21 @@ async fn place_tree(
     expected: EntryIdentity,
     writer: PlacementWriter,
     record: record::WrittenRecord<'_>,
-) -> Result<(FolderPlacement, FileFacts), PutBackStepError> {
+) -> Result<(FolderPlacement, FileFacts, Option<WorktreeCopyReport>), PutBackStepError> {
     let reserve = writer.clone();
     let staged = writer.clone();
-    let placement = rename_or_copy_folder(
+    let (placement, identity, report) = rename_or_copy_folder(
         tools.kept.folder_moves,
         &input.kept_folder.join(KEPT_TREE_ENTRY),
         input.target_folder,
         input.copy.clone(),
         expected,
         move |stage| reserve.stage(stage),
-        async move |path, identity| record.refresh(tools, &staged, path, identity).await,
+        async move |path, identity| {
+            record
+                .refresh(tools, &staged, input.kept_folder, path, identity)
+                .await
+        },
     )
     .await
     .map_err(PutBackStepError::Move)?;
@@ -792,7 +809,7 @@ async fn place_tree(
         writer.landed(&folder)?;
         super::tree_records::links::relink_checkout(
             &folder,
-            placement.1,
+            identity,
             &contents,
             |before, staged| writer.issue(&folder, before, staged, &contents),
         )
@@ -800,7 +817,7 @@ async fn place_tree(
     .await
     .map_err(PutBackStepError::Interrupted)?
     .map_err(at(&git_file))?;
-    Ok((placement.0, pointer))
+    Ok((placement, pointer, report))
 }
 
 /// Why a tree put back does not stand sound.

@@ -185,7 +185,7 @@ impl CopyIdentity {
         if claim.identity != self {
             return Err(changed());
         }
-        held.remove_tree(path, None)
+        held.remove_copy_stage(path)
     }
 
     fn hold_stage(self, path: &Path) -> io::Result<HeldFolder> {
@@ -347,6 +347,47 @@ impl CopyIdentity {
             return Err(changed());
         }
         Ok(())
+    }
+
+    /// Compare the entire staged checkout after Git refresh and the
+    /// published one again at registration. Only the latter may have a
+    /// different Git pointer, which the registration checks separately.
+    /// Fail if either tree or this kept claim changes during comparison.
+    pub(in super::super) async fn verify_put_back(
+        self,
+        kept: &Path,
+        tree: &Path,
+        expected: EntryIdentity,
+    ) -> io::Result<()> {
+        let kept = kept.to_owned();
+        let tree = tree.to_owned();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let check = || {
+                    self.require_captured_tree(&kept)?;
+                    if folder_identity(&tree)? != expected
+                        || self.stage.is_some_and(|s| s.folder.identity != expected)
+                    {
+                        return Err(changed());
+                    }
+                    if let Some(stage) = self.stage
+                        && ChildFolderIdentity::read(&tree)? != stage
+                    {
+                        return Err(changed());
+                    }
+                    Ok(())
+                };
+                check()?;
+                let saved = kept.join(KEPT_TREE_ENTRY);
+                if self.stage.is_some() {
+                    super::original::verify_tree(&saved, &tree)?;
+                } else {
+                    super::original::verify_copied_checkout(&tree, &saved, false)?;
+                }
+                check()
+            })
+            .await,
+        )
     }
 
     /// Checks the retained tree and the live record together, including all Git pointers.
@@ -613,9 +654,14 @@ impl SelectedCopy {
                         return Err(changed());
                     }
                 }
+                let stage = super::folder_move::stage_name(claim.identity.id);
                 for (path, child) in children {
                     claim.verify(&kept)?;
-                    child.remove_tree(&path, None)?;
+                    if path.file_name() == Some(OsStr::new(&stage)) {
+                        child.remove_copy_stage(&path)?;
+                    } else {
+                        child.remove_tree(&path, None)?;
+                    }
                 }
                 for entry in claim.directory(&kept)?.entry_names()? {
                     if entry? != COPY_IDENTITY {
