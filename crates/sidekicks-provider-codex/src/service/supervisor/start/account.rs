@@ -218,7 +218,8 @@ async fn start_account_home_service(
             connection,
             version,
             physical_socket,
-            is_restart_owed: false,
+            terminal: super::TerminalVerification::default(),
+            telemetry_moved: false,
             earlier_record_file,
         }),
         Err(error) => Err(StartFailure {

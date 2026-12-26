@@ -24,7 +24,6 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
-use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{EarlierRecordFile, retire_own_record};
 use crate::service::supervisor::refusals::SharedCodexError;
@@ -37,6 +36,7 @@ use crate::service::supervisor::transition::action::SupervisorAction;
 use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::supervisor::transition::state::SupervisorState;
 use crate::service::threads::CodexServiceThreads;
+use crate::service::trust::TerminalVerification;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
@@ -83,7 +83,7 @@ enum Parked {
     Dialed {
         connection: Arc<CodexAppServerConnection>,
         version: Option<SpawnedProviderVersionReading>,
-        is_restart_owed: bool,
+        terminal: TerminalVerification,
     },
 }
 
@@ -512,6 +512,7 @@ impl ServiceRunner {
         }
         *service.lock_live() = super::LiveService {
             connection: Some(started.connection),
+            hook_commands: started.terminal.commands,
             process: started
                 .process
                 .as_ref()
@@ -523,7 +524,8 @@ impl ServiceRunner {
             version: Some(started.version),
         };
         self.process = started.process;
-        if started.is_restart_owed && !service.is_retiring_terminal() {
+        if (started.terminal.restart || started.telemetry_moved) && !service.is_retiring_terminal()
+        {
             service.request_planned_restart();
         }
     }
@@ -533,7 +535,7 @@ impl ServiceRunner {
         let Some(Parked::Dialed {
             connection,
             version,
-            is_restart_owed,
+            terminal,
         }) = self.parked.remove(&dial)
         else {
             return;
@@ -546,8 +548,9 @@ impl ServiceRunner {
             live.version = version;
         }
         live.connection = Some(connection);
+        live.hook_commands = terminal.commands;
         drop(live);
-        if is_restart_owed && !service.is_retiring_terminal() {
+        if terminal.restart && !service.is_retiring_terminal() {
             service.request_planned_restart();
         }
     }
@@ -559,6 +562,7 @@ impl ServiceRunner {
                 live.process = None;
                 live.version = None;
             }
+            live.hook_commands = None;
             live.connection.take()
         };
         // The connection's end unloads every conversation on it.

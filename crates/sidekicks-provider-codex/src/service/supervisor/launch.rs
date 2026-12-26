@@ -2,13 +2,35 @@
 //! runs and the log its lasting process writes.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_std::mutex_lock::lock;
 
 use crate::native_program::CodexNativeCommand;
 use crate::service::command_line::CodexHookCommands;
 use crate::service::home::CodexServiceKind;
-use crate::service::supervisor::CodexService;
+use crate::service::supervisor::{CodexService, LiveService};
+use crate::service::trust::{TerminalVerification, inherited_commands, verify_retained_terminal};
+use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
+
+/// The retiring connection and the result of its own hook check.
+pub(in crate::service) struct TerminalReclaim {
+    connection: Arc<CodexAppServerConnection>,
+    verification: TerminalVerification,
+}
+
+impl LiveService {
+    fn open_connection(&self) -> Result<&Arc<CodexAppServerConnection>, CodexError> {
+        self.connection
+            .as_ref()
+            .filter(|connection| !connection.is_closed())
+            .ok_or_else(|| CodexError::Transport {
+                detail: "The Codex service connection is closed.".to_owned(),
+                cause: None,
+            })
+    }
+}
 
 impl CodexService {
     /// Only a transient credential operation uses a Windows home from a distribution. Every
@@ -53,15 +75,74 @@ impl CodexService {
         *lock(&self.native_command) = command;
     }
 
-    /// The daemon's command hooks the last start ran the service with; `None` before any start
-    /// and where it runs none.
+    /// Commands verified on the current connection, unavailable as soon as it closes.
     pub(crate) fn hook_commands(&self) -> Option<CodexHookCommands> {
-        lock(&self.hook_commands).clone()
+        let live = self.lock_live();
+        let commands = live.hook_commands.as_ref()?;
+        live.open_connection().ok()?;
+        Some(commands.clone())
     }
 
-    /// Records `hook_commands` as the daemon's command hooks the service runs with.
-    pub(crate) fn set_hook_commands(&self, hook_commands: Option<CodexHookCommands>) {
-        *lock(&self.hook_commands) = hook_commands;
+    /// Pair a hook listing with its own commands. Fails when the connection has closed.
+    pub(crate) fn connection_with_hooks(
+        &self,
+    ) -> Result<(Arc<CodexAppServerConnection>, Option<CodexHookCommands>), CodexError> {
+        let live = self.lock_live();
+        Ok((
+            Arc::clone(live.open_connection()?),
+            live.hook_commands.clone(),
+        ))
+    }
+
+    /// Recheck before restoring terminal access. A passive guest selection cannot
+    /// launch hook discovery, so it may only reuse an already verified connection.
+    pub(in crate::service) async fn prepare_terminal_reclaim(
+        &self,
+        may_start: bool,
+    ) -> Result<TerminalReclaim, CodexError> {
+        let connection = {
+            let mut live = self.lock_live();
+            if may_start {
+                // A failed or canceled check must leave the old commands unavailable.
+                live.hook_commands = None;
+            }
+            Arc::clone(live.open_connection()?)
+        };
+        let verification = if may_start && self.kind() == CodexServiceKind::Terminal {
+            verify_retained_terminal(self, &connection).await?
+        } else {
+            TerminalVerification {
+                commands: inherited_commands(self)?,
+                restart: false,
+            }
+        };
+        Ok(TerminalReclaim {
+            connection,
+            verification,
+        })
+    }
+
+    /// Cancel retirement only for the connection just checked. A redial must
+    /// verify itself before the registry can resume this terminal.
+    pub(in crate::service) fn resume_terminal(
+        &self,
+        reclaim: TerminalReclaim,
+    ) -> Result<(), CodexError> {
+        let mut live = self.lock_live();
+        if !Arc::ptr_eq(live.open_connection()?, &reclaim.connection) {
+            return Err(CodexError::Transport {
+                detail: "The Codex terminal reconnected during its hook check.".to_owned(),
+                cause: None,
+            });
+        }
+        live.hook_commands = reclaim.verification.commands;
+        if let Some(retiring) = lock(&self.retiring_terminal).take() {
+            retiring.cancel();
+        }
+        if reclaim.verification.restart {
+            self.request_planned_restart();
+        }
+        Ok(())
     }
 
     /// The log of the lasting process a start named; `None` before any such start.

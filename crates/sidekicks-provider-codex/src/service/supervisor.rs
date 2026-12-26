@@ -190,10 +190,11 @@ pub(crate) struct CodexServiceSocket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CodexServiceId(u64);
 
-/// The connection, version and process of the service while it is up.
+/// Only an adopted connection can publish the commands it verified.
 #[derive(Default)]
 struct LiveService {
     connection: Option<Arc<CodexAppServerConnection>>,
+    hook_commands: Option<CodexHookCommands>,
     version: Option<SpawnedProviderVersionReading>,
     // Minted where the process is pinned, so a later process on a reused pid is another.
     process: Option<ProviderProcessIdentity>,
@@ -227,8 +228,6 @@ pub(crate) struct CodexService {
     lasting_log_file: Mutex<Option<PathBuf>>,
     // Codex's native command the last start launched or, for a service only joined, resolved.
     native_command: Mutex<Option<CodexNativeCommand>>,
-    // The daemon's command hooks the last start ran the service with; `None` where it runs none.
-    hook_commands: Mutex<Option<CodexHookCommands>>,
     /// Provider-reported hook identities, shared only within this service's launch.
     pub(super) hook_identities: crate::service::trust::HookCache,
     // An off switch may join a retained process solely to wait for its work to end.
@@ -283,7 +282,6 @@ impl CodexService {
             owned_record: Mutex::default(),
             lasting_log_file: Mutex::default(),
             native_command: Mutex::default(),
-            hook_commands: Mutex::default(),
             hook_identities: Default::default(),
             retiring_terminal: Mutex::default(),
             holds_home_link: AtomicBool::new(false),
@@ -350,13 +348,6 @@ impl CodexService {
         lock(&self.retiring_terminal)
             .get_or_insert_default()
             .clone()
-    }
-
-    /// Withdraw the wait for its last user before reusing the same process and connection.
-    pub(crate) fn resume_terminal(&self) {
-        if let Some(retiring) = lock(&self.retiring_terminal).take() {
-            retiring.cancel();
-        }
     }
 
     /// Whether this terminal connection is now only waiting for its existing users to leave.

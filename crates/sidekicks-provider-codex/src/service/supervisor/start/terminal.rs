@@ -275,7 +275,8 @@ async fn join_listener(
         } else {
             read_physical_socket(socket).await?
         },
-        is_restart_owed: false,
+        terminal: super::TerminalVerification::default(),
+        telemetry_moved: false,
         connection,
         earlier_record_file: None,
     })
@@ -329,7 +330,7 @@ pub(super) async fn launch_terminal_service(
     )
     .await?;
     let trusted = async {
-        hooks.confirm(service, &connection).await?;
+        let terminal = hooks.confirm(&connection).await?;
         let version = read_service_version(&reply, &executable.resolved_executable_path)?;
         // Only a start that succeeded takes the link. A plain `codex` that waited on Codex's
         // start lock re-reads the link once it is free, so the link names this service first.
@@ -343,18 +344,19 @@ pub(super) async fn launch_terminal_service(
         }
         // Held only for the seconds the start takes.
         drop(start_lock);
-        Ok::<_, StartFailure>(version)
+        Ok::<_, StartFailure>((version, terminal))
     };
     let trusted = while_starting(cancel, deadline, trusted).await;
     let earlier_record_file = Some(Box::new(earlier_record_file));
     match trusted {
-        Ok(version) => Ok(StartedService {
+        Ok((version, terminal)) => Ok(StartedService {
             kind: CodexServiceKind::Terminal,
             process: Some(process),
             connection,
             version,
             physical_socket,
-            is_restart_owed: false,
+            terminal,
+            telemetry_moved: false,
             earlier_record_file,
         }),
         // Its process is handed back with the name before the launch's, put back once it ends.

@@ -17,9 +17,8 @@ use super::distribution::personal_folder;
 use super::retire::retire_service;
 use super::{CodexServiceRegistry, home_socket_path, is_terminal_reach_home};
 use crate::DESCRIPTOR;
-use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
+use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::supervisor::CodexService;
-use crate::service::trust::terminal_restart_owed;
 use crate::session::errors::CodexError;
 
 pub(crate) mod read;
@@ -242,23 +241,16 @@ impl CodexServiceRegistry {
         } else {
             service.join_start(bound).await?;
         }
-        let restart = may_start
-            && service.kind() == CodexServiceKind::Terminal
-            && terminal_restart_owed(&service, &*service.connection()?).await?;
-        {
-            let mut services = self.lock();
-            if services.is_shutting_down {
-                return Err(internal(io::Error::other("The service is shutting down.")));
-            }
-            service.resume_terminal();
-            services.replaced.retain(|old| !Arc::ptr_eq(old, &service));
-            services
-                .by_home
-                .insert(service.home().codex_home.clone(), Arc::clone(&service));
+        let reclaim = service.prepare_terminal_reclaim(may_start).await?;
+        let mut services = self.lock();
+        if services.is_shutting_down {
+            return Err(internal(io::Error::other("The service is shutting down.")));
         }
-        if restart {
-            service.request_planned_restart();
-        }
+        service.resume_terminal(reclaim)?;
+        services.replaced.retain(|old| !Arc::ptr_eq(old, &service));
+        services
+            .by_home
+            .insert(service.home().codex_home.clone(), service);
         Ok(())
     }
 

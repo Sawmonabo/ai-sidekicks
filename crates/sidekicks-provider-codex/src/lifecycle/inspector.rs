@@ -26,7 +26,7 @@ impl CodexDriver {
         let folder = session.working_folder.to_string_lossy().into_owned();
         let live = self.sessions.views.conversation(session.session_id);
         let service = self.inspected_service(session, live.as_ref()).await?;
-        let hook_commands = service.hook_commands();
+        let (connection, hook_commands) = service.connection_with_hooks()?;
         // A conversation whose reply named no folder is listed by the session's folder alone.
         let conversation = live.as_ref().and_then(|view| {
             view.cwd.as_deref().map(|cwd| CodexListedConversation {
@@ -34,13 +34,9 @@ impl CodexDriver {
                 cwd,
             })
         });
-        let source = list_session_hooks_on(
-            &*service.connection()?,
-            conversation,
-            &folder,
-            hook_commands.as_ref(),
-        )
-        .await?;
+        let source =
+            list_session_hooks_on(&connection, conversation, &folder, hook_commands.as_ref())
+                .await?;
         Ok(SessionHookListResponse::ByFolder {
             session_id: session.session_id,
             provider: DESCRIPTOR.provider_id(),

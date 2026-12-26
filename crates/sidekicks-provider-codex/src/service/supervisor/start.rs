@@ -54,7 +54,7 @@ use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::service::telemetry_switches::{
     CodexLaunchTelemetry, compose_telemetry_switches, restore_daemon_export,
 };
-use crate::service::trust::{TerminalHooks, terminal_restart_owed};
+use crate::service::trust::{TerminalHooks, TerminalVerification, verify_retained_terminal};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
@@ -107,9 +107,10 @@ pub(super) struct StartedService {
     /// Where its socket really is: the target of the link at the path it was dialed on, or that
     /// path where it is no link.
     pub(super) physical_socket: PathBuf,
-    /// Whether a terminal service a former daemon left runs other hooks than this daemon's, so a
-    /// planned restart is owed once it is up.
-    pub(super) is_restart_owed: bool,
+    /// The hook check on this connection, published only upon adoption.
+    pub(super) terminal: TerminalVerification,
+    /// A retained exporter cannot change its destination without a restart.
+    pub(super) telemetry_moved: bool,
     /// The name the start's launch or join published its own over, which a failure or a teardown
     /// before the service is adopted puts back once it stopped `process`; `None` where the start
     /// published no name.
@@ -200,7 +201,6 @@ pub(super) async fn start_codex_service(
 ) -> Result<StartedService, StartFailure> {
     let prepare = async {
         service.hook_identities.clear().await;
-        service.set_hook_commands(None);
         service
             .dependencies()
             .program
@@ -413,9 +413,10 @@ async fn start_own_child_service(
     let started = async {
         let (connection, reply) = opening.await?;
         let version = read_service_version(&reply, &executable.resolved_executable_path)?;
-        if let Some(hooks) = hooks {
-            hooks.confirm(service, &connection).await?;
-        }
+        let verification = match hooks {
+            Some(hooks) => hooks.confirm(&connection).await?,
+            None => TerminalVerification::default(),
+        };
         let physical_socket = if executable.guest.is_some() {
             service.socket_path().to_owned()
         } else {
@@ -439,10 +440,10 @@ async fn start_own_child_service(
         if let Some(reserved) = reserved {
             reserved.confirm();
         }
-        Ok::<_, StartFailure>((connection, version, physical_socket))
+        Ok::<_, StartFailure>((connection, version, physical_socket, verification))
     };
     match while_starting(cancel, deadline, started).await {
-        Ok((connection, version, physical_socket)) => Ok(StartedService {
+        Ok((connection, version, physical_socket, verification)) => Ok(StartedService {
             kind: if terminal {
                 CodexServiceKind::Terminal
             } else {
@@ -452,7 +453,8 @@ async fn start_own_child_service(
             connection,
             version,
             physical_socket,
-            is_restart_owed: false,
+            terminal: verification,
+            telemetry_moved: false,
             earlier_record_file: None,
         }),
         Err(failure) => Err(StartFailure {
@@ -552,12 +554,14 @@ pub(super) async fn join_former_service(
         other => other?,
     };
     let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
-    let is_restart_owed = kind == CodexServiceKind::Terminal
-        && !service.is_retiring_terminal()
-        && while_starting(cancel, deadline, async {
-            Ok(terminal_restart_owed(service, &connection).await?)
+    let terminal = if kind == CodexServiceKind::Terminal && !service.is_retiring_terminal() {
+        while_starting(cancel, deadline, async {
+            Ok(verify_retained_terminal(service, &connection).await?)
         })
-        .await?;
+        .await?
+    } else {
+        TerminalVerification::default()
+    };
     let version = read_service_version(&reply, &executable.resolved_executable_path)?;
     Ok(StartedService {
         kind,
@@ -565,7 +569,8 @@ pub(super) async fn join_former_service(
         connection,
         version,
         physical_socket,
-        is_restart_owed: is_restart_owed || moved,
+        terminal,
+        telemetry_moved: moved,
         earlier_record_file: Some(Box::new(published.hand_back().joining(joining))),
     })
 }

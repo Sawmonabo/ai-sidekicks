@@ -15,7 +15,7 @@ use crate::service::supervisor::reconnect::reconnect_wait;
 use crate::service::supervisor::start::lasting_launch::connect;
 use crate::service::supervisor::start::{CodexServiceProcess, read_service_version};
 use crate::service::supervisor::transition::event::SupervisorEvent;
-use crate::service::trust::terminal_restart_owed;
+use crate::service::trust::{TerminalVerification, verify_retained_terminal};
 use crate::transport::socket::CodexDial;
 
 impl ServiceRunner {
@@ -45,19 +45,18 @@ impl ServiceRunner {
                 let connected = async {
                     let (connection, reply) =
                         connect(&dialing, &socket, dial, target, None, &cancel).await?;
-                    let is_restart_owed = if dialing.kind() == CodexServiceKind::Terminal {
+                    let terminal = if dialing.kind() == CodexServiceKind::Terminal {
                         // A responsive process can refuse the hook read. It is not silent.
                         dialing.send(SupervisorEvent::Answered { dial });
-                        !dialing.is_retiring_terminal()
-                            && terminal_restart_owed(&dialing, &connection).await?
+                        if dialing.is_retiring_terminal() {
+                            TerminalVerification::default()
+                        } else {
+                            verify_retained_terminal(&dialing, &connection).await?
+                        }
                     } else {
-                        false
+                        TerminalVerification::default()
                     };
-                    Ok::<_, crate::session::errors::CodexError>((
-                        connection,
-                        reply,
-                        is_restart_owed,
-                    ))
+                    Ok::<_, crate::session::errors::CodexError>((connection, reply, terminal))
                 };
                 let timeout = dialing.dependencies.startup_timeout;
                 match tokio::time::timeout(timeout, connected).await {
@@ -68,7 +67,7 @@ impl ServiceRunner {
                         );
                         failed_dial(dial, true)
                     }
-                    Ok(Ok((connection, reply, is_restart_owed))) => {
+                    Ok(Ok((connection, reply, terminal))) => {
                         let version = dialing.version_reading().and_then(|original| {
                             read_service_version(&reply, &original.resolved_executable_path)
                                 .inspect_err(|error| report_version_unread(error))
@@ -84,7 +83,7 @@ impl ServiceRunner {
                                 Parked::Dialed {
                                     connection,
                                     version,
-                                    is_restart_owed,
+                                    terminal,
                                 },
                             )),
                             exit: None,

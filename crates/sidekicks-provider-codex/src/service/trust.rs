@@ -113,14 +113,9 @@ impl ThreadHooks {
     /// work there unless the live process has the expected commands. Independent services
     /// keep their own settings and have no app commands to verify.
     pub(crate) async fn inherited(service: &CodexService) -> Result<Option<Self>, CodexError> {
-        if service.kind() != CodexServiceKind::Terminal
-            || !service.dependencies().dispatches_hook_mode
-        {
+        let Some(commands) = inherited_commands(service)? else {
             return Ok(None);
-        }
-        let commands = service
-            .hook_commands()
-            .ok_or_else(|| refusal("Codex has not confirmed the terminal session's hooks."))?;
+        };
         Ok(Some(Self {
             expected: discovery::discover(service, commands.rows(), false).await?,
             inherited: true,
@@ -201,21 +196,37 @@ impl TerminalHooks {
         Ok(Self { commands, expected })
     }
 
-    /// Fails without publishing the hooks if the running process cannot confirm them.
+    /// Fails if this connection cannot confirm the launch's commands.
     pub(super) async fn confirm(
         self,
-        service: &CodexService,
         connection: &CodexAppServerConnection,
-    ) -> Result<(), CodexError> {
+    ) -> Result<TerminalVerification, CodexError> {
         if self.commands.is_some() {
             let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder)
                 .await
                 .map_err(list_failure)?;
             self.expected.confirm(&reply)?;
         }
-        service.set_hook_commands(self.commands);
-        Ok(())
+        Ok(TerminalVerification {
+            commands: self.commands,
+            restart: false,
+        })
     }
+}
+
+/// A managed terminal must have verified commands before it can accept new work.
+/// Independent services and installations without hook mode need none.
+pub(super) fn inherited_commands(
+    service: &CodexService,
+) -> Result<Option<CodexHookCommands>, CodexError> {
+    if service.kind() != CodexServiceKind::Terminal || !service.dependencies().dispatches_hook_mode
+    {
+        return Ok(None);
+    }
+    service
+        .hook_commands()
+        .map(Some)
+        .ok_or_else(|| refusal("Codex has not confirmed the terminal session's hooks."))
 }
 
 /// The terminal commands for the service's place. Fails if a command cannot be composed.
@@ -232,33 +243,42 @@ fn terminal_commands(service: &CodexService) -> Result<TerminalServiceHooks, Cod
     })
 }
 
-/// Whether a retained terminal service needs a planned replacement. A failed listing refuses
-/// the join without taking ownership of the process. Never publish commands from the listing.
-pub(super) async fn terminal_restart_owed(
+/// Hook commands retained only if the supervisor adopts this connection.
+#[derive(Default)]
+pub(super) struct TerminalVerification {
+    /// Commands composed for this installation and verified by the listing.
+    pub(super) commands: Option<CodexHookCommands>,
+    /// The existing service cannot take new threads with this daemon's hooks.
+    pub(super) restart: bool,
+}
+
+/// Checks one retained terminal. A failed listing refuses the join without
+/// taking ownership of the process. Never publish commands from the listing.
+pub(super) async fn verify_retained_terminal(
     service: &CodexService,
     connection: &CodexAppServerConnection,
-) -> Result<bool, CodexError> {
+) -> Result<TerminalVerification, CodexError> {
     let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder)
         .await
         .map_err(list_failure)?;
     let listed = listed_rows(&reply, SESSION_FLAGS_HOOK_SOURCE)?;
     let commands = match terminal_commands(service)? {
-        TerminalServiceHooks::NoHooks if listed.is_empty() => None,
+        TerminalServiceHooks::NoHooks if listed.is_empty() => {
+            return Ok(TerminalVerification::default());
+        }
         TerminalServiceHooks::Daemon(commands) => {
             let expected = discovery::discover(service, commands.rows(), false).await?;
-            if expected.confirm_listed(&reply, &listed).is_err() {
-                service.set_hook_commands(None);
-                return Ok(true);
-            }
-            Some(commands)
+            expected
+                .confirm_listed(&reply, &listed)
+                .ok()
+                .map(|()| commands)
         }
-        TerminalServiceHooks::NoHooks | TerminalServiceHooks::ProgramReplaced => {
-            service.set_hook_commands(None);
-            return Ok(true);
-        }
+        TerminalServiceHooks::NoHooks | TerminalServiceHooks::ProgramReplaced => None,
     };
-    service.set_hook_commands(commands);
-    Ok(false)
+    Ok(TerminalVerification {
+        restart: commands.is_none(),
+        commands,
+    })
 }
 
 impl HookRows {
