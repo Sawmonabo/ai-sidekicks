@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use serde_json::value::RawValue;
-use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
@@ -17,13 +16,13 @@ use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::{
-    MoveSessionToForkParams, MoveSessionToForkResult, PermissionCheck,
+    MoveSessionToForkParams, MoveSessionToForkResult, PermissionCheck, SelectedModel,
+    permission_level_not_offered,
 };
-use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::port::tool_server_route::{ToolServerOpening, ToolServerRoute};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
-use sidekicks_provider::runtime_binding::store::{RuntimeBindingRebind, mint_runtime_binding_id};
+use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::port_registration::PortRegistration;
 
@@ -38,12 +37,10 @@ use crate::notification_routing::CodexRoutedFrames;
 use crate::output_speed::{
     compose_codex_service_tier, read_codex_declared_tier, resolve_codex_output_speed_level,
 };
-use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::trust::ThreadHooks;
 use crate::session::calls::CodexSessionTask;
-use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, classify_rewind_fork_failure};
@@ -54,7 +51,6 @@ use crate::session::establishment::mcp_read::{
 use crate::session::history::read_codex_turns;
 use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::tool_servers::recovery::live_route;
 use crate::thread::settings::tool_servers::{CodexDaemonToolServers, CodexToolHost};
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_fork_params,
@@ -64,10 +60,11 @@ use crate::thread::view::{assert_active_permission_profile, read_thread, read_th
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
+pub(crate) mod binding;
 pub(crate) mod config_change;
 
-/// The port name a failed binding write is reported under.
-const RUNTIME_BINDING_STORE_PORT: &str = "runtime binding store";
+pub(crate) use binding::bind_codex_first_run;
+use binding::record_fork_in_binding;
 
 /// The fallbacks a rewind's fork takes instead of moving the session.
 const REWIND_NOT_FORKED: &str = "rewind-not-forked";
@@ -240,8 +237,16 @@ pub(crate) async fn establish_codex_fork(
     let was_config_fork_owed = task.record.is_config_fork_owed;
     task.record.is_config_fork_owed = false;
     let level = task.record.thread_settings.level;
-    let forked =
-        fork_onto_settings(task, dependencies, before_turn_id, binding_id, level, None).await;
+    let forked = fork_onto_settings(
+        task,
+        dependencies,
+        before_turn_id,
+        binding_id,
+        level,
+        None,
+        None,
+    )
+    .await;
     if forked.is_err() {
         task.record.is_config_fork_owed |= was_config_fork_owed;
     }
@@ -337,53 +342,6 @@ pub(crate) async fn move_codex_session_to_fork(
         },
         routed,
     ))
-}
-
-/// Points the binding of the session's first run at the conversation the session is on, keeping
-/// on it what is known of the session's context reading and its conversation's home where either
-/// is there, which every later binding of the session carries on, and recording with it each
-/// conversation a fork left before the session had a binding, each row keeping the same data.
-/// Fails as a binding's write does, those conversations still owed to the next write.
-pub(crate) async fn bind_codex_first_run(
-    record: &mut CodexSessionRecord,
-    context_readings: &CodexSessionContextReadings,
-    bindings: &dyn RuntimeBindingWriter,
-    binding_id: &RuntimeBindingId,
-) -> Result<(), CodexError> {
-    context_readings
-        .keep_on_first_binding(
-            bindings,
-            binding_id,
-            CodexConversationHome::of_service(record.service.home()),
-        )
-        .await
-        .map_err(|cause| CodexError::PortFailed {
-            port: RUNTIME_BINDING_STORE_PORT,
-            cause,
-        })?;
-    if record.left_thread_ids_awaiting_binding.is_empty() {
-        return Ok(());
-    }
-    rebind(
-        bindings,
-        RuntimeBindingRebind {
-            live_route: live_route(
-                record,
-                &record.thread_id,
-                record.daemon_tool_servers.as_ref(),
-            ),
-            binding_id: binding_id.clone(),
-            resume_handle: record.thread_id.clone(),
-            left_conversations: compose_left_conversations(
-                record,
-                &context_readings.recovery_data(record),
-                &record.left_thread_ids_awaiting_binding,
-            ),
-        },
-    )
-    .await?;
-    record.left_thread_ids_awaiting_binding.clear();
-    Ok(())
 }
 
 // Read the permissions once per fork, including a retry after a tool server changes.
@@ -516,6 +474,18 @@ async fn read_codex_fork(
         assert_active_permission_profile(&forked.reply, &asked, THREAD_FORK_METHOD)?;
     }
     let profile_fallback = read_codex_profile_fallback(connection, &forked.reply, settings).await?;
+    // The run's grant is already fixed. A manual reviewer is the only change
+    // that can be admitted without a new grant for an independent conversation.
+    if settings.agent.is_some()
+        && let Some(actual) = profile_fallback
+            .as_ref()
+            .and_then(|fallback| fallback.level)
+        && !(settings.level == PermissionLevel::Reviewed && actual == PermissionLevel::Ask)
+    {
+        return Err(CodexError::Driver(
+            permission_level_not_offered(settings.level).into(),
+        ));
+    }
     // A fork starts in the session's mode before the session moves onto it.
     update_codex_session_mode(
         connection,
@@ -545,6 +515,7 @@ pub(super) async fn fork_onto_settings(
     binding_id: Option<RuntimeBindingId>,
     level: PermissionLevel,
     destination: Option<&PermissionCheck>,
+    agent_selection: Option<&SelectedModel>,
 ) -> Result<CodexRoutedFrames, CodexError> {
     let service = Arc::clone(&task.record.service);
     let connection = service.connection()?;
@@ -557,9 +528,12 @@ pub(super) async fn fork_onto_settings(
     let mut tool_servers = open_fork_tool_servers(task.record, dependencies).await?;
     let moved = async {
         let call = CodexCall::new(&service, &task.record.provider_account_id, &connection)?;
+        let selected = destination
+            .and_then(PermissionCheck::selected_settings)
+            .or(agent_selection);
         let mut settings = task
             .record
-            .fresh_thread_settings(&dependencies.services, call, destination)
+            .fresh_thread_settings(&dependencies.services, call, selected)
             .await?;
         settings.level = level;
         let forked = request_codex_fork(
@@ -788,75 +762,6 @@ async fn open_fork_legs(
         port: session_relaunched.port_name(),
         cause,
     })
-}
-
-// Points the binding at the fork, recording the conversation the session leaves in the same write,
-// so a daemon restart never resumes it. Before the session's first run there is no binding, so
-// the first run's binding records it. A failed write lets the fork go.
-async fn record_fork_in_binding(
-    record: &mut CodexSessionRecord,
-    context: &CodexSessionContextReadings,
-    tool_servers: Option<&CodexDaemonToolServers>,
-    dependencies: &CodexForkDependencies,
-    binding_id: Option<&RuntimeBindingId>,
-    forked_thread_id: &str,
-) -> Result<(), CodexError> {
-    let pre_fork_thread_id = record.thread_id.as_str();
-    let Some(binding_id) = binding_id else {
-        record
-            .left_thread_ids_awaiting_binding
-            .push(pre_fork_thread_id.to_owned());
-        return Ok(());
-    };
-    let mut left_thread_ids = record.left_thread_ids_awaiting_binding.clone();
-    left_thread_ids.push(pre_fork_thread_id.to_owned());
-    rebind(
-        dependencies.bindings.as_ref(),
-        RuntimeBindingRebind {
-            live_route: live_route(record, forked_thread_id, tool_servers),
-            binding_id: binding_id.clone(),
-            resume_handle: forked_thread_id.to_owned(),
-            left_conversations: compose_left_conversations(
-                record,
-                &context.recovery_data(record),
-                &left_thread_ids,
-            ),
-        },
-    )
-    .await?;
-    record.left_thread_ids_awaiting_binding.clear();
-    Ok(())
-}
-
-async fn rebind(
-    bindings: &dyn RuntimeBindingWriter,
-    rebind: RuntimeBindingRebind,
-) -> Result<(), CodexError> {
-    bindings
-        .rebind(rebind)
-        .await
-        .map_err(|cause| CodexError::PortFailed {
-            port: RUNTIME_BINDING_STORE_PORT,
-            cause,
-        })
-}
-
-// The conversations a session left, on the account its record runs on, each keeping
-// `runtime_metadata` as its recovery data.
-fn compose_left_conversations(
-    record: &CodexSessionRecord,
-    runtime_metadata: &Map<String, Value>,
-    thread_ids: &[String],
-) -> Vec<LeftConversation> {
-    thread_ids
-        .iter()
-        .map(|conversation_id| LeftConversation {
-            session_id: record.session_id,
-            provider_account_id: record.provider_account_id.clone(),
-            conversation_id: conversation_id.clone(),
-            runtime_metadata: runtime_metadata.clone(),
-        })
-        .collect()
 }
 
 fn degraded(fallback_action: &str) -> MoveSessionToForkResult {

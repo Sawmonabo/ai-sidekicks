@@ -17,11 +17,13 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::SessionSpawnContext;
+use sidekicks_provider::driver::agent_run::AgentRunSettings;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::default_model::read_default_model;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, PermissionCheck, RequestedEffort, ResolvedModel, ResumeSessionParams,
+    CreateSessionParams, RequestedEffort, ResolvedModel, ResumeSessionParams, SelectedModel,
     SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
@@ -114,20 +116,16 @@ impl CodexSessionEstablishment {
         provider_account_id: &ProviderAccountId,
     ) -> Result<SessionSpawnContext, CodexError> {
         let spawn_contexts = &self.dependencies.spawn_contexts;
-        let resolver = spawn_contexts
-            .require_port()
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
         match &self.dependencies.agent {
-            Some(agent) => resolver.resolve_agent_spawn_context(
-                session_id,
-                provider_account_id.clone(),
-                agent.working_folder.clone(),
-                agent.git_common_folder.clone(),
-                agent.workspace.clone(),
-            ),
-            None => resolver.resolve_spawn_context(session_id, provider_account_id.clone()),
+            Some(agent) => agent.resolve_context(session_id, provider_account_id).await,
+            None => {
+                spawn_contexts
+                    .require_port()
+                    .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
+                    .resolve_spawn_context(session_id, provider_account_id.clone())
+                    .await
+            }
         }
-        .await
         .map_err(|cause| CodexError::PortFailed {
             port: spawn_contexts.port_name(),
             cause,
@@ -298,6 +296,34 @@ impl CodexSessionEstablishment {
 }
 
 impl CodexCall<'_> {
+    /// Reconnects and account moves can prepare a thread before its next run arrives.
+    /// Fail if the payer, checkout or settings cannot be confirmed.
+    pub(in crate::session) async fn current_agent_memory(
+        self,
+        agent: &AgentRunSettings,
+        session_id: SessionId,
+        directory: &Path,
+    ) -> Result<Option<bool>, CodexError> {
+        let _payer = self.hold()?;
+        let context = agent
+            .resolve_context(session_id, self.account)
+            .await
+            .map_err(|cause| CodexError::Driver(DriverError::Internal(cause)))?;
+        self.check()?;
+        if context.working_directory != directory
+            || !agent.matches_storage(
+                directory,
+                self.service.dependencies().guest.as_deref(),
+                context.guest.as_deref(),
+            )
+        {
+            return Err(CodexError::Driver(
+                session_process_unavailable(session_id).into(),
+            ));
+        }
+        Ok(context.auto_memory)
+    }
+
     /// A pack refresh has no launch readings. Check the selected service first,
     /// then the other homes that supply managed settings for its current payer.
     pub(crate) async fn allows_agent_memory(
@@ -381,10 +407,15 @@ impl CodexSessionRecord {
         &self,
         services: &CodexServiceRegistry,
         call: CodexCall<'_>,
-        destination: Option<&PermissionCheck>,
+        destination: Option<&SelectedModel>,
     ) -> Result<CodexThreadSettings, CodexError> {
         let mut settings = self.thread_settings.clone();
-        if let Some(selected) = destination.and_then(PermissionCheck::selected_settings) {
+        if let Some(agent) = &settings.agent {
+            settings.auto_memory = call
+                .current_agent_memory(agent, self.session_id, &settings.working_directory)
+                .await?;
+        }
+        if let Some(selected) = destination {
             settings.select_model(selected);
         }
         let selected = call.service.settings_guest(call.account).await?;

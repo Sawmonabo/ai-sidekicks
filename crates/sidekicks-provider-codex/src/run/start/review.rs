@@ -10,6 +10,7 @@ use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
+use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::InboundDelivery;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -33,6 +34,7 @@ impl CodexRunStart {
         self: &Arc<Self>,
         params: &StartRunParams,
         target: SessionReviewTarget,
+        agent_opening: Option<Arc<ProviderSessionHandle>>,
     ) -> Result<(), CodexError> {
         let opening = &params.opening;
         let session_id = opening.session_id;
@@ -49,6 +51,7 @@ impl CodexRunStart {
             step_bound: params.step_bound,
         };
         let begin = CodexTurnBegin {
+            agent_opening,
             delivery: params.delivery.clone(),
             run_id,
             turn: CodexTurnKind::Review {

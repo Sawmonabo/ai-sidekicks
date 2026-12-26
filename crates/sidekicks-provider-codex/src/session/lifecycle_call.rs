@@ -11,10 +11,12 @@ use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::session_control::{
-    AskSideQuestionParams, SessionToolServer, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    AskSideQuestionParams, ProviderSessionHandle, SelectedModel, SessionToolServer,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::port::running_command_publisher::RunningCommandStart;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::turn::CodexCompactionWithdrawal;
@@ -24,6 +26,22 @@ use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::side_questions::CodexSideQuestionStart;
 use crate::transport::connection::CodexAppServerConnection;
+
+/// A queued change can expire up to the instant the actor accepts it. Once accepted,
+/// the caller keeps the session and turn holds until the actor answers.
+pub(crate) struct CodexChangeAdmission {
+    /// One deadline across every wait and retry.
+    pub(crate) until: Instant,
+    /// Acceptance fails if the caller stopped waiting in the meantime.
+    pub(crate) accepted: oneshot::Sender<()>,
+}
+
+impl CodexChangeAdmission {
+    /// Claim the change before making any native or durable mutation.
+    pub(crate) fn begin(self) -> bool {
+        Instant::now() < self.until && self.accepted.send(()).is_ok()
+    }
+}
 
 /// A driver call on a session's record. When a call expects an answer, a dropped
 /// `reply` means the session's task let the record go first.
@@ -41,6 +59,21 @@ pub(crate) enum CodexLifecycleCall {
         connection: Arc<CodexAppServerConnection>,
         /// False when this live connection refused the conversation.
         reply: oneshot::Sender<bool>,
+    },
+    /// Admit another run to a live independent agent under its current settings.
+    PrepareAgent {
+        /// The actor's authority to start this change.
+        admission: CodexChangeAdmission,
+        /// The payer admitted for the new run.
+        account: ProviderAccountId,
+        /// A model and window can require a new compaction point on the same fork.
+        selected: SelectedModel,
+        /// The permission level and roots requested by this run.
+        params: UpdatePermissionLevelParams,
+        /// The original handle, whose route and build may have changed.
+        handle: Box<ProviderSessionHandle>,
+        /// The settled conversation to bind, or why it cannot be used.
+        reply: oneshot::Sender<Result<ProviderSessionHandle, CodexError>>,
     },
     /// Marks the session's close intended, so a turn that ends now ends as closed, and answers the
     /// runs the record still holds.
@@ -62,6 +95,8 @@ pub(crate) enum CodexLifecycleCall {
     },
     /// Moves the conversation to another permission level from its next turn.
     MoveLevel {
+        /// The actor's authority to start this change.
+        admission: CodexChangeAdmission,
         /// The posture it moves to.
         params: UpdatePermissionLevelParams,
         /// Where the move's failure goes.

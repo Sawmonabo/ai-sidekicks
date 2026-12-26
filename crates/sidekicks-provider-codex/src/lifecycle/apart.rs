@@ -6,10 +6,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::agent_run::{
     AgentConversationStart, AgentRunDriver, OpenAgentRunParams, report_initial_goal,
     resumed_agent_handle,
@@ -18,16 +16,13 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, ProviderSessionHandle, SessionGoalAction, SessionGoalParams,
-    SessionGoalTarget, UpdatePermissionLevelParams,
+    CreateSessionParams, ProviderSessionHandle, SelectedModel, SessionGoalAction,
+    SessionGoalParams, SessionGoalTarget, UpdatePermissionLevelParams,
 };
-use sidekicks_provider::run::posture::compose_execution_posture;
 
 use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
 use crate::run::turn_end_waiters::CodexRecordExit;
-use crate::session::calls::call_codex_session;
-use crate::session::inbound::CodexSessionCall;
-use crate::session::lifecycle_call::let_go_codex_session_record;
+use crate::session::lifecycle_call::{CodexLifecycleCall, let_go_codex_session_record};
 
 impl AgentRunDriver for CodexDriver {
     fn open_agent_run(
@@ -70,53 +65,42 @@ impl CodexDriver {
         self.parts()?;
         let binding = params.binding_id.clone();
         let has_initial_goal = params.goal.is_some();
+        let resolver = self.ports.spawn_contexts.require_port().map_err(internal)?;
         self.agents
-            .open(params, |agent, start, existing| async move {
+            .open(params, resolver, |agent, start, existing| async move {
                 // The thread accepts the new schema on turn/start.
                 if let (Some(parts), AgentConversationStart::Resume(resume)) = (existing, &start) {
                     let (params, handle) = &**resume;
-                    let mut handle = handle.clone();
                     let session_id = params.session_id;
+                    // Hook checks are bound to the definition this driver was composed with.
+                    if params.agent_settings != agent.agent_settings {
+                        return Err(session_process_unavailable(session_id).into());
+                    }
                     let desired = params
                         .execution_posture
                         .clone()
                         .ok_or_else(|| session_process_unavailable(session_id))?;
-                    let read = async || {
-                        parts.config_forks.join(session_id).await;
-                        let (inbound, _hold) = parts.slots.require_live_settled(session_id).await?;
-                        call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-                            thread_id: None,
-                            reply,
-                        })
-                        .await
-                    };
-                    let mut reading = read().await?;
-                    if reading.execution_posture != desired {
-                        let mut change = UpdatePermissionLevelParams {
-                            session_id,
-                            execution_posture: desired,
-                            is_provider_reported: false,
-                            check: None,
-                        };
-                        match parts.move_level(change.clone()).await {
-                            Err(DriverError::Refused(refusal))
-                                if change.execution_posture.permission_level()
-                                    == PermissionLevel::Reviewed
-                                    && refusal.code
-                                        == RefusalCode::SessionPermissionLevelNotOffered =>
-                            {
-                                change.execution_posture =
-                                    compose_execution_posture(PermissionLevel::Ask, None);
-                                if reading.execution_posture != change.execution_posture {
-                                    parts.move_level(change).await?;
-                                }
+                    let handle = parts
+                        .change_before_turn(session_id, |admission, reply| {
+                            CodexLifecycleCall::PrepareAgent {
+                                admission,
+                                account: params.provider_account_id.clone(),
+                                selected: SelectedModel {
+                                    model: params.model.as_str().to_owned(),
+                                    larger_window: params.larger_window,
+                                    effort: params.effort.clone(),
+                                },
+                                params: UpdatePermissionLevelParams {
+                                    session_id,
+                                    execution_posture: desired.clone(),
+                                    is_provider_reported: false,
+                                    check: None,
+                                },
+                                handle: Box::new(handle.clone()),
+                                reply,
                             }
-                            result => result?,
-                        }
-                        // Leaving full access can have forked to a fresh conversation.
-                        reading = read().await?;
-                    }
-                    handle.resume_handle = reading.thread_id;
+                        })
+                        .await?;
                     return Ok((parts, handle));
                 }
                 let ports = self.ports.for_agent();
@@ -175,7 +159,7 @@ impl CodexDriver {
         if let Some((session, parts)) = self.agents.live(agent_id)
             && let Some(service) = parts.views.service(session)
         {
-            return service.connection().is_err();
+            return !service.serves_account(&account);
         }
         match self.registry.service_for(&account).await {
             Ok(service) => service.connection().is_err(),
@@ -247,7 +231,16 @@ impl CodexDriver {
             .inbound_dispatch
             .require_port()
             .map_err(internal)?;
-        parts.run_start.start_run(params).await?;
+        let agent_opening = if parts.independent_agent == Some(params.opening.agent_id) {
+            Some(
+                self.agents
+                    .opened_handle(run_id, &params.opening.binding_id)
+                    .ok_or_else(|| session_process_unavailable(params.opening.session_id))?,
+            )
+        } else {
+            None
+        };
+        parts.run_start.start_run(params, agent_opening).await?;
         if let Some(goal) = self.agents.take_goal(run_id) {
             let result = parts
                 .goals

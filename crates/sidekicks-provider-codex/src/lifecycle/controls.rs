@@ -46,6 +46,8 @@ use sidekicks_provider::driver::session_control::{
     StartingLevel, StartingLevelParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::installation::same_place;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::CodexDriver;
@@ -65,7 +67,9 @@ use crate::service::registry::personal_folder::TerminalCommand;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
-use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
+use crate::session::lifecycle_call::{
+    CodexChangeAdmission, CodexLifecycleCall, call_codex_lifecycle,
+};
 use crate::session::recovery::build_move::CodexServiceRestart;
 use crate::session::side_questions::{CodexSideQuestionStart, wait_for_side_question_answer};
 use crate::session::starting_level::{read_allowed_levels, read_codex_starting_level};
@@ -123,37 +127,72 @@ impl CodexDriver {
         &self,
         params: UpdatePermissionLevelParams,
     ) -> Result<(), DriverError> {
-        self.parts()?.move_level(params).await
+        self.parts()?
+            .change_before_turn(params.session_id, |admission, reply| {
+                CodexLifecycleCall::MoveLevel {
+                    admission,
+                    params: params.clone(),
+                    reply,
+                }
+            })
+            .await
     }
 }
 
 impl super::CodexDriverParts {
-    /// Uses this conversation's own slots and forks, including for retained agents.
-    pub(super) async fn move_level(
+    /// Serialize a permission move or an independent agent's next opening with turn starts.
+    /// Wait outside the slot for an interrupted turn to release a required fork.
+    /// Fails if the session closes, the wait expires or the change fails.
+    pub(super) async fn change_before_turn<Answer>(
         &self,
-        params: UpdatePermissionLevelParams,
-    ) -> Result<(), DriverError> {
-        let deadline = CodexTurnEndDeadline::for_request();
+        session_id: SessionId,
+        change: impl Fn(
+            CodexChangeAdmission,
+            oneshot::Sender<Result<Answer, CodexError>>,
+        ) -> CodexLifecycleCall,
+    ) -> Result<Answer, DriverError> {
+        let until = CodexTurnEndDeadline::for_request().at();
+        let busy = || CodexError::SessionTurnInFlight { session_id };
         loop {
-            self.config_forks.join(params.session_id).await;
-            // A starting turn has chosen its reviewer but may still be waiting
-            // for the writer. Take the send hold before the slot as a fork does.
-            let (inbound, moved) = self
-                .run_start
-                .send_apart_from_turn_starts(params.session_id, async {
-                    let (inbound, _turn) =
-                        self.slots.require_live_settled(params.session_id).await?;
-                    let moved =
-                        call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveLevel {
-                            params: params.clone(),
-                            reply,
-                        })
-                        .await?;
-                    Ok::<_, CodexError>((inbound, moved))
-                })
-                .await?;
+            if Instant::now() >= until {
+                return Err(busy().into());
+            }
+            let (accepted, mut receipt) = oneshot::channel();
+            let admission = CodexChangeAdmission { until, accepted };
+            let attempt = async {
+                self.config_forks.join(session_id).await;
+                // Take the send hold before the slot as a fork does.
+                self.run_start
+                    .send_apart_from_turn_starts(session_id, async {
+                        let (inbound, _turn) = self.slots.require_live_settled(session_id).await?;
+                        let moved =
+                            call_codex_lifecycle(&inbound, |reply| change(admission, reply))
+                                .await?;
+                        Ok::<_, CodexError>((inbound, moved))
+                    })
+                    .await
+            };
+            tokio::pin!(attempt);
+            let (inbound, moved) = match timeout_at(until, &mut attempt).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    // Close before checking. An acceptance racing the timeout either
+                    // left its receipt here or failed before touching the record.
+                    receipt.close();
+                    if receipt.try_recv().is_err() {
+                        return Err(busy().into());
+                    }
+                    attempt.await?
+                }
+            };
             if !matches!(moved, Err(CodexError::SessionTurnInFlight { .. }))
-                || !wait_for_codex_turns(&inbound, CodexTurnWait::Idle, Some(&deadline)).await?
+                || Instant::now() >= until
+                || !timeout_at(
+                    until,
+                    wait_for_codex_turns(&inbound, CodexTurnWait::Idle, None),
+                )
+                .await
+                .unwrap_or(Ok(false))?
             {
                 return moved.map_err(DriverError::from);
             }

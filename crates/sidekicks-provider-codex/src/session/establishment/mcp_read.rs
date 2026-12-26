@@ -96,7 +96,7 @@ pub(crate) struct CodexCall<'a> {
     /// The selected service's confirmed payer.
     pub(super) account: &'a ProviderAccountId,
     /// The primary connection on which the conversation was requested.
-    pub(super) connection: &'a CodexAppServerConnection,
+    pub(in crate::session) connection: &'a CodexAppServerConnection,
 }
 
 impl<'a> CodexCall<'a> {

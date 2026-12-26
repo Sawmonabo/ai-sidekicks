@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use futures::future::{BoxFuture, ready};
+use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -25,7 +25,7 @@ use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::ClaudeSessionUnavailableReason;
-use crate::session::establishment::resume::{ClaudeResumedConversation, runs_as_asked};
+use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::state::ClaudeToolCallThread;
 use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
@@ -49,19 +49,29 @@ impl AgentRunDriver for ClaudeDriver {
 
     fn starts_agent_process(
         &self,
-        _agent_id: AgentId,
-        _provider_account_id: ProviderAccountId,
+        agent_id: AgentId,
+        provider_account_id: ProviderAccountId,
         opening: Option<&CreateSessionParams>,
     ) -> BoxFuture<'_, bool> {
-        let reuses = opening
-            .and_then(|session| self.agents.live_resume(session))
-            .is_some_and(|(parts, resume)| {
-                parts
-                    .slots()
-                    .live_session(resume.session_id)
-                    .is_some_and(|live| runs_as_asked(&live, &resume))
-            });
-        ready(!reuses).boxed()
+        let current = opening
+            .filter(|session| {
+                session.agent_id == agent_id && session.provider_account_id == provider_account_id
+            })
+            .and_then(|session| self.agents.live_resume(session));
+        async move {
+            let Some((parts, resume)) = current else {
+                return true;
+            };
+            let Some(live) = parts.slots().live_session(resume.session_id) else {
+                return true;
+            };
+            live.provider_session_id != resume.resume_handle
+                || !matches!(
+                    parts.establishment.reuse_admission(&live, &resume).await,
+                    Ok(Some(admission)) if admission.strong_count() > 0 && parts.run_start.is_live(&live)
+                )
+        }
+        .boxed()
     }
 
     fn agent_process_id(&self, agent_id: AgentId) -> Option<u32> {
@@ -78,8 +88,14 @@ impl ClaudeDriver {
         let session_id = params.session.session_id;
         let run_id = params.run_id;
         let initial_goal = params.goal.clone();
+        let resolver = self
+            .sources
+            .ports
+            .spawn_contexts
+            .require_port()
+            .map_err(internal)?;
         self.agents
-            .open(params, |agent, start, existing| async move {
+            .open(params, resolver, |agent, start, existing| async move {
                 let parts = if let Some(parts) = existing {
                     // An interrupt can settle the run before its turn releases the process.
                     let routes = &parts.run_start.routes;

@@ -220,6 +220,13 @@ impl CodexSessionEstablishment {
                 .zip(tool_servers.as_ref())
                 .is_some_and(|(prior, next)| prior.same_addresses(next));
         let changed = loaded && !verified;
+        // A loaded thread can ignore the resume overrides. Keep the new preference,
+        // but require a fork before a turn can inherit the previous notes or grant.
+        let prior = &task.record.thread_settings;
+        let memory_changed = settings.agent.is_some()
+            && (resumed.was_held || loaded)
+            && (prior.effective_auto_memory() != settings.effective_auto_memory()
+                || prior.profile_folders.memory_folders != settings.profile_folders.memory_folders);
         let runs = answer_codex_resumed_turns(
             resumed.status,
             &resumed.listed_turns,
@@ -230,7 +237,7 @@ impl CodexSessionEstablishment {
             let call = CodexCall::new(&service, &record.provider_account_id, &connection)?;
             let needs_fork = resumed.needs_fork(
                 (resumed.was_held || loaded) && should_continue,
-                changed || record.is_config_fork_owed,
+                changed || memory_changed || record.is_config_fork_owed,
             );
             if rejoining && needs_fork {
                 // A new conversation needs a live listener during initialization.
@@ -282,9 +289,9 @@ impl CodexSessionEstablishment {
         {
             hooks.bind_lead(&record.thread_id);
         }
-        if changed && fork.is_none() {
-            record.is_config_fork_owed = true;
-            record.needs_hook_fork = true;
+        if fork.is_none() {
+            record.is_config_fork_owed |= changed || memory_changed;
+            record.needs_hook_fork |= changed;
         }
         record.install_thread_settings(settings);
         record.has_daemon_hook_rows = resumed.has_daemon_hook_rows;

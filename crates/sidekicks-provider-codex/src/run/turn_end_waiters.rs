@@ -165,7 +165,8 @@ impl CodexTurnEndDeadline {
         self.at().saturating_duration_since(Instant::now())
     }
 
-    fn at(&self) -> Instant {
+    /// The same absolute limit for queue admission and all subsequent waits.
+    pub(crate) fn at(&self) -> Instant {
         *self.at.get_or_init(|| Instant::now() + self.timeout)
     }
 }

@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 use serde_json::value::RawValue;
-use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -16,11 +15,9 @@ use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionRe
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::{
-    RequestedEffort, SelectedModel, UpdatePermissionLevelParams, permission_level_not_offered,
+    ProviderSessionHandle, RequestedEffort, SelectedModel, permission_level_not_offered,
 };
-use sidekicks_provider::run::posture::{
-    ExecutionPostureService, RunDelivery, compose_execution_posture,
-};
+use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -39,10 +36,10 @@ use crate::run::routes::CodexRunRoutes;
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::{move_codex_level_in_place, update_codex_session_mode};
+use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
 use crate::session::establishment::answer_steer::CodexAnswerTarget;
-use crate::session::fork::bind_codex_first_run;
+use crate::session::fork::binding::bind_codex_opening;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::slots::no_live_session_refusal;
 use crate::session::starting_level::read_allowed_levels;
@@ -99,6 +96,8 @@ pub(crate) enum CodexTurnKind {
 /// A turn's run, its opening and the binding the session takes for it.
 #[derive(Clone)]
 pub(crate) struct CodexTurnBegin {
+    /// The independent opening recorded before any last-minute repair.
+    pub(crate) agent_opening: Option<Arc<ProviderSessionHandle>>,
     /// An opening's gate and receipt. Turns of an existing run have no new opening.
     pub(crate) delivery: Option<RunDelivery>,
     /// The run.
@@ -364,14 +363,15 @@ pub(crate) async fn begin_codex_turn_start(
     let adoption = dependencies
         .adoptions
         .adopt(record, begin.binding_id.clone());
-    if adoption.is_first_binding()
-        && let Err(error) = bind_codex_first_run(
-            record,
-            task.context_readings,
-            dependencies.bindings.as_ref(),
-            &begin.binding_id,
-        )
-        .await
+    if let Err(error) = bind_codex_opening(
+        record,
+        task.context_readings,
+        dependencies.bindings.as_ref(),
+        &begin.binding_id,
+        adoption.previous_binding_id.as_ref(),
+        begin.agent_opening.as_deref(),
+    )
+    .await
     {
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);
@@ -429,14 +429,6 @@ impl CodexSessionRecord {
     pub(crate) fn needs_turn_repair(&self) -> bool {
         self.is_config_fork_owed || self.needs_browser_reopen()
     }
-
-    /// The provider's effective posture, including a fallback not yet stored by the daemon.
-    pub(crate) fn running_posture(&self) -> ExecutionPosture {
-        self.fallback_level.map_or_else(
-            || self.execution_posture.clone(),
-            |level| compose_execution_posture(level, None),
-        )
-    }
 }
 
 /// Whether the current thread can use the checked permissions.
@@ -493,20 +485,7 @@ pub(crate) async fn check_turn_authority(
                 permission_level_not_offered(level).into(),
             ));
         }
-        let session_id = record.session_id;
-        move_codex_level_in_place(
-            record,
-            config_forks,
-            &UpdatePermissionLevelParams {
-                session_id,
-                execution_posture: compose_execution_posture(PermissionLevel::Ask, None),
-                is_provider_reported: false,
-                check: None,
-            },
-        )
-        .await?;
-        record.fallback_level = Some(PermissionLevel::Ask);
-        record.is_fallback_level_owed = true;
+        record.require_manual_review(config_forks).await?;
     }
     // Recheck after the provider waits. Browser settings can change during
     // the read and a new apps reviewer takes effect only on a fresh thread.

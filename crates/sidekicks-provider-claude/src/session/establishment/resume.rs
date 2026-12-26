@@ -7,7 +7,7 @@
 //! every run in progress waits on the person, is pausing, or stops, no process is started and the
 //! resume is deferred.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use jiff::Timestamp;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -33,16 +33,20 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistrationError;
 use tokio::sync::watch;
 
+use super::context::resolve_claude_spawn_context;
 use super::errors::ClaudeEstablishmentError;
 use super::{
     ClaudeResumeAnswer, ClaudeSessionEstablishment, ClaudeSessionStart, ClaudeSpawnRequest,
 };
 use crate::output_speed::resolve_claude_output_speed;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes};
+use crate::run::start::claude_session_unavailable;
 use crate::session::controls::claude_full_model_id;
 use crate::session::conversation_file::read_resume_state;
 use crate::session::conversation_home::read_claude_conversation_home;
-use crate::session::errors::{ClaudeSessionError, ClaudeSessionSlotState};
+use crate::session::errors::{
+    ClaudeSessionError, ClaudeSessionSlotState, ClaudeSessionUnavailableReason,
+};
 use crate::session::slots::ClaudeResumeSlot;
 use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::ultracode::requested_claude_ultracode;
@@ -194,6 +198,12 @@ impl ClaudeSessionEstablishment {
         let began_at = Timestamp::now();
         let answer = match self.try_resume(params, began_at, conversation).await {
             Ok(answer) => answer,
+            Err(
+                error @ ClaudeEstablishmentError::Session(ClaudeSessionError::Unavailable {
+                    reason: ClaudeSessionUnavailableReason::AgentFolderChanged,
+                    ..
+                }),
+            ) => return Err(error.into()),
             Err(error) => {
                 let mut result = failed_resume(RecoveryCondition::RecoveryNeeded, &error);
                 if let Some((run, dispatch)) = hand
@@ -273,8 +283,13 @@ impl ClaudeSessionEstablishment {
             resume_handle: params.resume_handle.clone(),
             source,
         };
-        let read_home =
-            || read_claude_conversation_home(&params.runtime_metadata).map_err(unreadable);
+        let conversation_home =
+            read_claude_conversation_home(&params.runtime_metadata).map_err(unreadable)?;
+        // The admitted account may have changed while this agent was disconnected.
+        // Only the recorded home identifies its original conversation across sign-ins.
+        if self.sources.agent.is_some() && conversation_home.is_none() {
+            return Err(unreadable(std::io::ErrorKind::InvalidData.into()));
+        }
         let claim = loop {
             match self.slots.claim_resume(session_id).await? {
                 ClaudeResumeSlot::Claimed(claim) => break claim,
@@ -289,7 +304,7 @@ impl ClaudeSessionEstablishment {
                 }
                 ClaudeResumeSlot::CameUp(live) => {
                     let legs = &live.spawn_bound_legs;
-                    if let Some(recorded) = read_home()? {
+                    if let Some(recorded) = &conversation_home {
                         let actual = legs.config_folder();
                         if actual.as_deref().map(std::path::Path::as_os_str)
                             != Some(recorded.as_os_str())
@@ -298,7 +313,7 @@ impl ClaudeSessionEstablishment {
                         }
                         let checked = self
                             .sources
-                            .check_conversation_home(&recorded, legs.guest.as_deref())
+                            .check_conversation_home(recorded, legs.guest.as_deref())
                             .await;
                         if self
                             .slots
@@ -309,12 +324,21 @@ impl ClaudeSessionEstablishment {
                         }
                         checked.map_err(|error| unreadable(std::io::Error::other(error)))?;
                     }
-                    let Some((_, admission)) = live.account.admission().filter(|(id, _)| {
-                        id == &params.provider_account_id && runs_as_asked(&live, &params)
-                    }) else {
-                        self.end_came_up(&live).await;
+                    let reuse = self.reuse_admission(&live, &params).await;
+                    if self
+                        .slots
+                        .live_session(session_id)
+                        .is_none_or(|current| !Arc::ptr_eq(&current, &live))
+                    {
+                        continue;
+                    }
+                    let Some(admission) = reuse? else {
+                        self.end_came_up(&live).await?;
                         continue;
                     };
+                    if admission.strong_count() == 0 {
+                        continue;
+                    }
                     let binding_id = live.resumed_binding_id.clone().unwrap_or(binding_id);
                     let mut runs = answer_held_turns(&self.routes, session_id, &params.live_runs);
                     // A held lead the live process is told to continue runs again on it.
@@ -362,7 +386,6 @@ impl ClaudeSessionEstablishment {
                 held.dispatch.clone(),
             )
         });
-        let conversation_home = read_home()?;
         let resume_handle = params.resume_handle.clone();
         let request = ClaudeSpawnRequest {
             session_id,
@@ -486,22 +509,111 @@ impl ClaudeSessionEstablishment {
         })
     }
 
+    /// The same process and payer must still own the requested settings. An independent
+    /// run also needs the latest app switch and the live dialog's current folder grant.
+    /// An unreadable context or a conflicting account leaves the original process alone.
+    pub(crate) async fn reuse_admission(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        params: &ResumeSessionParams,
+    ) -> Result<Option<Weak<()>>, ClaudeEstablishmentError> {
+        let admission = live.account.admission();
+        let Some(agent) = &self.sources.agent else {
+            return Ok(admission
+                .filter(|(id, _)| id == &params.provider_account_id && runs_as_asked(live, params))
+                .map(|(_, admission)| admission));
+        };
+        let unavailable = || {
+            claude_session_unavailable(
+                ClaudeSessionUnavailableReason::ProviderAccountAmbiguous,
+                params.session_id,
+                None,
+            )
+        };
+        let legs = &live.spawn_bound_legs;
+        let (active, admission) = admission
+            .filter(|(id, _)| {
+                id == &legs.payer.id
+                    && live.agent_id == agent.agent_id
+                    && agent.agent_id == params.agent_id
+            })
+            .ok_or_else(unavailable)?;
+        let same_payer = active == params.provider_account_id;
+        let reads = &live.inspector_reads;
+        if reads.refreshing_memory(live) {
+            reads.wait_for_memory(params.session_id).await;
+        }
+        let context = resolve_claude_spawn_context(
+            &self.sources,
+            None,
+            params.session_id,
+            params.provider_account_id.clone(),
+            &params.row_values,
+        )
+        .await?;
+        if same_payer && legs.payer.folders != context.payer.folders {
+            return Err(unavailable().into());
+        }
+        if context.working_directory != legs.working_directory
+            || !agent.matches_storage(
+                &legs.working_directory,
+                legs.guest.as_deref(),
+                context.guest.as_deref(),
+            )
+        {
+            return Err(claude_session_unavailable(
+                ClaudeSessionUnavailableReason::AgentFolderChanged,
+                params.session_id,
+                None,
+            )
+            .into());
+        }
+        let may_read = legs.auto_memory != Some(false) && reads.memory_grant(live).is_some();
+        let reusable = same_payer
+            && context.auto_memory == legs.auto_memory
+            && (!legs.uses_agent_memory() || legs.has_active_agent_memory() == may_read)
+            && reads.accepts_turn(live)
+            && !live.launch_held.requires_relaunch_before_next_turn()
+            && runs_as_asked(live, params);
+        if admission.strong_count() == 0 {
+            return Err(unavailable().into());
+        }
+        Ok(reusable.then_some(admission))
+    }
+
     // Ends a process the resume found on other settings than it asks for, the way a relaunch ends
     // one: a frame read before the close still reaches its run, and the runs stay bound for the
     // process brought up next. Nothing once the slot no longer holds it.
-    async fn end_came_up(&self, live: &Arc<LiveClaudeSession>) {
-        let Some(close) = self.slots.begin_close_of(live) else {
-            return;
+    async fn end_came_up(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+    ) -> Result<(), ClaudeEstablishmentError> {
+        let take = || self.slots.begin_close_of(live);
+        let close = if self.sources.agent.is_some() {
+            self.routes
+                .with_idle_turn(live.session_id, take)
+                .ok_or_else(|| {
+                    claude_session_unavailable(
+                        ClaudeSessionUnavailableReason::SessionTurnInFlight,
+                        live.session_id,
+                        None,
+                    )
+                })?
+        } else {
+            take()
         };
-        close
-            .retire_for_bring_up(&self.routes, &self.sources.ports)
-            .await;
+        if let Some(close) = close {
+            close
+                .retire_for_bring_up(&self.routes, &self.sources.ports)
+                .await;
+        }
+        Ok(())
     }
 }
 
 /// Whether a resume can reuse this process. Compare tools and rows before launch overrides,
 /// and speed as the level the process actually takes.
-pub(crate) fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool {
+fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool {
     let legs = &live.spawn_bound_legs;
     let requested = &live.requested_spawn;
     let settings = lock(&live.settings);

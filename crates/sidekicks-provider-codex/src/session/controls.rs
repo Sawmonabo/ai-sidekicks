@@ -10,12 +10,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::run_control::OverrideDenialParams;
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, RequestedEffort, SelectedModel, UpdatePermissionLevelParams,
     UpdateSessionModeParams, permission_level_not_offered,
 };
+use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture};
 
 use crate::app_server_protocol::{
     CollaborationMode, THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_SETTINGS_UPDATE_METHOD,
@@ -31,6 +35,7 @@ use crate::permission_level::{
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
+use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::fork::fork_onto_settings;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
@@ -117,9 +122,55 @@ impl CodexSessionRecord {
         self.fallback_level.unwrap_or(self.thread_settings.level)
     }
 
+    /// A temporary downgrade can outlive the process that made it. The installed
+    /// configuration and any provider fallback decide what a turn actually inherits.
+    pub(crate) fn running_posture(&self) -> ExecutionPosture {
+        let level = self.effective_level();
+        if self.execution_posture.permission_level() == level {
+            self.execution_posture.clone()
+        } else {
+            compose_execution_posture(level, None)
+        }
+    }
+
+    /// Apply a late loss of automatic review before dispatch. A retained agent
+    /// keeps its request even across the ensuing configuration fork. Fails if
+    /// the service cannot install the manual reviewer.
+    pub(crate) async fn require_manual_review(
+        &mut self,
+        config_forks: &Arc<CodexConfigForks>,
+    ) -> Result<(), CodexError> {
+        let requested = self
+            .thread_settings
+            .agent
+            .as_ref()
+            .map(|_| self.execution_posture.clone());
+        let params = UpdatePermissionLevelParams {
+            session_id: self.session_id,
+            execution_posture: compose_execution_posture(PermissionLevel::Ask, None),
+            is_provider_reported: false,
+            check: None,
+        };
+        move_codex_level_in_place(self, config_forks, &params).await?;
+        if let Some(requested) = requested {
+            self.execution_posture = requested;
+        }
+        self.fallback_level = Some(PermissionLevel::Ask);
+        self.is_fallback_level_owed = true;
+        Ok(())
+    }
+
     /// The approval policy a new turn inherits, including a managed profile fallback.
     pub(crate) fn approval_policy(&self) -> CodexApprovalPolicy {
         compose_codex_approval_policy(self.effective_level())
+    }
+
+    // These settings take effect only on a new conversation.
+    fn changes_level_config(&self, next: PermissionLevel) -> bool {
+        let settings = &self.thread_settings;
+        next != settings.level
+            && compose_codex_level_config(settings.level, &settings.profile_folders)
+                != compose_codex_level_config(next, &settings.profile_folders)
     }
 
     /// Leaving requested or reported full access requires new profile names.
@@ -224,6 +275,106 @@ fn review_destination(params: &UpdatePermissionLevelParams) -> Option<&Permissio
         .filter(|check| !params.is_provider_reported && check.selected_settings().is_some())
 }
 
+impl CodexCall<'_> {
+    // Check whether a retained thread still has the requested memory settings.
+    // A required fork reads the actual switch and policies again before loading notes.
+    // Fails if the payer, checkout or settings could not be confirmed.
+    async fn agent_memory_changed(
+        self,
+        record: &CodexSessionRecord,
+        services: &crate::service::registry::CodexServiceRegistry,
+    ) -> Result<bool, CodexError> {
+        let settings = &record.thread_settings;
+        let agent = settings.agent.as_deref().ok_or_else(|| {
+            CodexError::Driver(session_process_unavailable(record.session_id).into())
+        })?;
+        let choice = self
+            .current_agent_memory(agent, record.session_id, &settings.working_directory)
+            .await?;
+        Ok(choice != settings.auto_memory
+            || (choice != Some(false)
+                && self
+                    .allows_agent_memory(services, &settings.working_directory)
+                    .await?
+                    != settings.memory_restriction.is_none()))
+    }
+}
+
+/// Admit one retained agent on the new run's model and posture. When any setting
+/// needs a fork, send the complete selection there before changing the live record.
+/// A refused fork leaves the previous grants and pending work in place.
+pub(crate) async fn prepare_codex_agent(
+    task: &mut CodexSessionTask<'_>,
+    parts: &CodexDriverParts,
+    call: CodexCall<'_>,
+    selected: &SelectedModel,
+    mut params: UpdatePermissionLevelParams,
+) -> Result<CodexRoutedFrames, CodexError> {
+    let record = &mut *task.record;
+    let settings = &record.thread_settings;
+    let requested = params.execution_posture.clone();
+    let mut level = requested.permission_level();
+    let running = record.running_posture();
+    let changes_model = settings.model != selected.model;
+    let needs_fork = record.is_config_fork_owed
+        || settings.needs_model_fork(&selected.model, selected.larger_window)
+        || record.leaves_full_access(level)
+        || call
+            .agent_memory_changed(record, &parts.calls.forks.services)
+            .await?;
+    // Automatic review can disappear while an agent is idle. Check the selected
+    // model before handing even an otherwise unchanged route to the binding writer.
+    if level == PermissionLevel::Reviewed
+        || (level == PermissionLevel::Ask
+            && (running != requested || settings.level != level || changes_model || needs_fork))
+    {
+        call.check()?;
+        let allowed = read_allowed_levels(
+            call.connection,
+            Some(&settings.working_directory),
+            Some(&selected.model),
+        )
+        .await?;
+        if !allowed.contains(&level) {
+            let manual = compose_execution_posture(PermissionLevel::Ask, None);
+            if !allowed.contains(&PermissionLevel::Ask)
+                || !RunDelivery::is_manual_fallback(&requested, &manual)
+            {
+                return Err(CodexError::Driver(
+                    permission_level_not_offered(level).into(),
+                ));
+            }
+            params.execution_posture = manual;
+            level = PermissionLevel::Ask;
+        }
+    }
+    call.check()?;
+    let routed = if needs_fork || record.changes_level_config(level) {
+        let binding = record.binding_id.clone();
+        let routed = fork_onto_settings(
+            task,
+            &parts.calls.forks,
+            None,
+            binding,
+            level,
+            None,
+            Some(selected),
+        )
+        .await?;
+        task.record.is_config_fork_owed = false;
+        routed
+    } else {
+        if running != params.execution_posture || settings.level != level {
+            move_codex_level_in_place(record, &parts.config_forks, &params).await?;
+        }
+        CodexRoutedFrames::default()
+    };
+    // Keep the request distinct from the installed connector and profile defaults.
+    // Returning from a temporary Ask to Reviewed needs a fork back onto those defaults.
+    task.record.execution_posture = requested;
+    Ok(routed)
+}
+
 /// Changes the level from the next turn. Leaving full access waits for an idle conversation and
 /// a confirmed fork under fresh names, with the old binding and level retained on failure.
 pub(crate) async fn move_codex_permission_level(
@@ -286,15 +437,22 @@ pub(crate) async fn move_codex_permission_level(
             });
         }
         let binding = record.binding_id.clone();
-        let routed =
-            fork_onto_settings(task, &parts.calls.forks, None, binding, level, destination)
-                .await
-                .map_err(|error| {
-                    error.refused_as(
-                        RefusalCode::SessionPermissionLevelNotOffered,
-                        "Codex refused the permission level",
-                    )
-                })?;
+        let routed = fork_onto_settings(
+            task,
+            &parts.calls.forks,
+            None,
+            binding,
+            level,
+            destination,
+            None,
+        )
+        .await
+        .map_err(|error| {
+            error.refused_as(
+                RefusalCode::SessionPermissionLevelNotOffered,
+                "Codex refused the permission level",
+            )
+        })?;
         task.record.execution_posture = params.execution_posture.clone();
         task.record.is_config_fork_owed = false;
         return Ok(routed);
@@ -320,7 +478,7 @@ pub(crate) async fn move_codex_permission_level(
 
 /// Apply a move after the actor checked authority and ruled out a full-access fork.
 /// Fails if the active service cannot apply it.
-pub(crate) async fn move_codex_level_in_place(
+async fn move_codex_level_in_place(
     record: &mut CodexSessionRecord,
     config_forks: &Arc<CodexConfigForks>,
     params: &UpdatePermissionLevelParams,
@@ -328,8 +486,7 @@ pub(crate) async fn move_codex_level_in_place(
     let level = params.execution_posture.permission_level();
     let folders = &record.thread_settings.profile_folders;
     let posture = compose_codex_level_settings(level, folders);
-    let config_before = compose_codex_level_config(record.thread_settings.level, folders);
-    let config_after = compose_codex_level_config(level, folders);
+    let config_changed = record.changes_level_config(level);
     let is_coming_back = record.service.is_coming_back();
     if !is_coming_back && !params.is_provider_reported {
         let destination = review_destination(params).and_then(PermissionCheck::selected_settings);
@@ -379,7 +536,7 @@ pub(crate) async fn move_codex_level_in_place(
     record.fallback_level = None;
     record.is_fallback_level_owed = false;
     record.execution_posture = params.execution_posture.clone();
-    if config_before != config_after {
+    if config_changed {
         if is_coming_back {
             record.is_config_fork_owed = true;
         } else {
@@ -529,6 +686,8 @@ mod tests {
 
     use serde_json::json;
     use serde_json::value::RawValue;
+    use sidekicks_provider::driver::contract::error::DriverError;
+    use sidekicks_provider::driver::error_causes::session_process_unavailable;
     use sidekicks_provider::driver::run_control::OverrideDenialParams;
     use sidekicks_provider::driver::test_registry::new_run_id;
 

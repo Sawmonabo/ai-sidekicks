@@ -40,6 +40,8 @@ pub(crate) enum ClaudeSessionUnavailableReason {
     SessionTurnInFlight,
     /// The run's execution posture differs from the one the session was spawned with.
     ExecutionPostureMismatch,
+    /// The independent agent's prepared root or memory storage changed.
+    AgentFolderChanged,
     /// The run requires schema-constrained output and the session was spawned without a schema.
     OutputSchemaUnbound,
     /// The run's output schema differs from the one the session was spawned with.
@@ -157,6 +159,9 @@ impl ClaudeSessionUnavailableReason {
             }
             Self::ExecutionPostureMismatch => {
                 "The run's execution posture does not match the posture the Claude session runs at."
+            }
+            Self::AgentFolderChanged => {
+                "This Sidekick’s working folder or memory location changed."
             }
             Self::OutputSchemaUnbound => {
                 "The run requires schema-constrained output but the Claude session was spawned \

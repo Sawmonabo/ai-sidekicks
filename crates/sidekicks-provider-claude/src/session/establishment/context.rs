@@ -78,31 +78,24 @@ pub(crate) async fn resolve_claude_spawn_context(
         .ok_or_else(|| ClaudeSpawnContextError::Place(Box::new(AccountFoldersError::NotFound)))?;
     let spawn_contexts = &sources.ports.spawn_contexts;
     // A hook already knows the agent's working folder. The parent session may have no folder.
-    let folder = working_folder.map(|folder| (folder, None)).or_else(|| {
-        sources.agent.as_ref().map(|agent| {
-            (
-                agent.working_folder.clone(),
-                agent.git_common_folder.clone(),
-            )
-        })
-    });
-    let context = match folder {
-        Some((working_folder, git_common_folder)) => spawn_contexts
+    let context = match (working_folder, sources.agent.as_ref()) {
+        (Some(folder), agent) => spawn_contexts
             .require_port()
             .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?
             .resolve_agent_spawn_context(
                 session_id,
                 provider_account_id.clone(),
-                working_folder,
-                git_common_folder,
-                sources
-                    .agent
-                    .as_ref()
-                    .and_then(|agent| agent.workspace.clone()),
+                folder,
+                None,
+                agent.and_then(|agent| agent.workspace.clone()),
             )
             .await
             .map_err(ClaudeSpawnContextError::Place)?,
-        None => {
+        (None, Some(agent)) => agent
+            .resolve_context(session_id, &provider_account_id)
+            .await
+            .map_err(ClaudeSpawnContextError::Place)?,
+        (None, None) => {
             resolve_session_spawn_context(spawn_contexts, session_id, provider_account_id.clone())
                 .await?
         }

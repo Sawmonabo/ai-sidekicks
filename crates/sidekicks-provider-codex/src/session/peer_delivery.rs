@@ -423,35 +423,38 @@ impl CodexPeerDelivery {
                         .await?;
                     sent.track(session_id, run_id, Arc::clone(&message), true);
                     run_start
-                        .start_run(StartRunParams {
-                            run_id,
-                            opening: RunOpening {
-                                session_id,
-                                binding_id: binding.binding_id,
-                                agent_id: binding.agent_id,
-                                message_id: message.message_id,
-                                item: RunOpeningItem::Message {
-                                    content: compose_codex_message(
-                                        &message,
-                                        CodexArrivalMoment::Idle,
-                                    )
-                                    .into(),
-                                    attachments: Vec::new(),
-                                    skills: Vec::new(),
+                        .start_run(
+                            StartRunParams {
+                                run_id,
+                                opening: RunOpening {
+                                    session_id,
+                                    binding_id: binding.binding_id,
+                                    agent_id: binding.agent_id,
+                                    message_id: message.message_id,
+                                    item: RunOpeningItem::Message {
+                                        content: compose_codex_message(
+                                            &message,
+                                            CodexArrivalMoment::Idle,
+                                        )
+                                        .into(),
+                                        attachments: Vec::new(),
+                                        skills: Vec::new(),
+                                    },
                                 },
+                                origin: OutboundTextOrigin::HumanText,
+                                model: None,
+                                larger_window: None,
+                                effort: None,
+                                conversation_history: None,
+                                output_speed: None,
+                                options: Vec::new(),
+                                output_speed_for_turn: None,
+                                delivery: Some(binding.delivery.clone()),
+                                output_schema: None,
+                                step_bound: binding.step_bound,
                             },
-                            origin: OutboundTextOrigin::HumanText,
-                            model: None,
-                            larger_window: None,
-                            effort: None,
-                            conversation_history: None,
-                            output_speed: None,
-                            options: Vec::new(),
-                            output_speed_for_turn: None,
-                            delivery: Some(binding.delivery.clone()),
-                            output_schema: None,
-                            step_bound: binding.step_bound,
-                        })
+                            None,
+                        )
                         .await
                         .inspect_err(|_| {
                             sent.settle(session_id, message.message_id);

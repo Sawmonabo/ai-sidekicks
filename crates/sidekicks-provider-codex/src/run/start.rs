@@ -19,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
+use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReadingPublisher;
@@ -141,6 +142,7 @@ impl CodexRunStart {
     pub(crate) async fn start_run(
         self: &Arc<Self>,
         params: StartRunParams,
+        agent_opening: Option<Arc<ProviderSessionHandle>>,
     ) -> Result<(), CodexError> {
         let (content, attachments, skills) = match &params.opening.item {
             RunOpeningItem::Message {
@@ -149,7 +151,9 @@ impl CodexRunStart {
                 skills,
             } => (content, attachments, skills),
             RunOpeningItem::Review { target } => {
-                return self.start_queued_review(&params, *target).await;
+                return self
+                    .start_queued_review(&params, *target, agent_opening)
+                    .await;
             }
         };
         let opening = &params.opening;
@@ -193,6 +197,7 @@ impl CodexRunStart {
             output_schema: params.output_schema.map(serde_json::Value::Object),
         };
         let begin = CodexTurnBegin {
+            agent_opening,
             delivery: params.delivery,
             run_id,
             binding_id: opening.binding_id.clone(),
@@ -222,6 +227,7 @@ impl CodexRunStart {
         deadline: &CodexTurnEndDeadline,
     ) -> Result<(), CodexError> {
         let begin = CodexTurnBegin {
+            agent_opening: None,
             delivery: None,
             run_id,
             turn: CodexTurnKind::Message(turn),

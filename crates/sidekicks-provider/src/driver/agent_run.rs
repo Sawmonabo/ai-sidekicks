@@ -2,8 +2,8 @@
 //! A run holds the conversation through its close. Opening and last close serialize per agent.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::{AgentHooks, AgentId, ToolName};
@@ -25,8 +25,11 @@ use crate::driver::session_control::{
     CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
     ResumeSessionParams, SessionGoalTarget,
 };
+use crate::driver::{SessionSpawnContext, SessionSpawnContextResolver};
+use crate::installation::same_place;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::InboundDelivery;
+use crate::wsl::GuestHome;
 
 pub mod memory;
 
@@ -146,6 +149,9 @@ pub struct OpenAgentRunParams {
 pub struct AgentRunSettings {
     /// The agent holding the conversation.
     pub agent_id: AgentId,
+    // Recovery can run without an opening request. Keep the driver's resolver reachable
+    // without retaining the daemon or a snapshot of its account and memory settings.
+    resolver: Weak<dyn SessionSpawnContextResolver>,
     /// The prepared root that remains fixed even if the parent session moves.
     pub working_folder: PathBuf,
     /// Present when a workflow binds a workspace independently of the session.
@@ -154,6 +160,61 @@ pub struct AgentRunSettings {
     pub git_common_folder: Option<PathBuf>,
     /// Settings captured when the agent started.
     pub agent_settings: Option<AgentSettings>,
+}
+
+impl AgentRunSettings {
+    /// Resolve fresh session settings at the agent's own fixed checkout. Fails if the
+    /// daemon is gone or the session, account or workspace cannot be read.
+    pub async fn resolve_context(
+        &self,
+        session_id: SessionId,
+        account: &ProviderAccountId,
+    ) -> Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>> {
+        self.resolver
+            .upgrade()
+            .ok_or_else(|| session_process_unavailable(session_id))?
+            .resolve_agent_spawn_context(
+                session_id,
+                account.clone(),
+                self.working_folder.clone(),
+                self.git_common_folder.clone(),
+                self.workspace.clone(),
+            )
+            .await
+    }
+
+    fn matches_checkout(
+        &self,
+        working_folder: &Path,
+        git_common_folder: Option<&Path>,
+        workspace: Option<&AgentWorkspace>,
+    ) -> bool {
+        self.working_folder == working_folder
+            && self.git_common_folder.as_deref() == git_common_folder
+            && match (self.workspace.as_deref(), workspace) {
+                (None, None) => true,
+                (Some(active), Some(next)) => {
+                    same_place(active.place.as_ref(), next.place.as_ref())
+                        && active.project_rows == next.project_rows
+                }
+                _ => false,
+            }
+    }
+
+    /// Confirm the same prepared checkout and notes mount after resolving the new run.
+    pub fn matches_storage(
+        &self,
+        directory: &Path,
+        active: Option<&GuestHome>,
+        selected: Option<&GuestHome>,
+    ) -> bool {
+        self.working_folder == directory
+            && match (active, selected) {
+                (None, None) => true,
+                (Some(owner), Some(next)) => owner.shares_storage(next),
+                _ => false,
+            }
+    }
 }
 
 // Instructions, memory and saved hooks can all carry private text.
@@ -363,15 +424,23 @@ fn agent_resume(
 
 struct Conversation<Parts> {
     session_id: SessionId,
-    account: ProviderAccountId,
-    handle: ProviderSessionHandle,
+    settings: Arc<AgentRunSettings>,
+    handle: Arc<ProviderSessionHandle>,
     parts: Arc<Parts>,
     goal: Option<String>,
 }
 
+// Each run keeps the handle passed to its binding writer. A later opening of
+// the same agent can return a different thread before this run's first turn.
+struct AgentBinding {
+    agent_id: AgentId,
+    binding_id: RuntimeBindingId,
+    handle: Arc<ProviderSessionHandle>,
+}
+
 struct Routes<Parts> {
     agents: HashMap<AgentId, Conversation<Parts>>,
-    runs: HashMap<RunId, (AgentId, RuntimeBindingId)>,
+    runs: HashMap<RunId, AgentBinding>,
 }
 
 /// The running agents of one driver, each with its own live state and normalizer.
@@ -394,10 +463,11 @@ impl<Parts> Default for AgentRuns<Parts> {
 
 impl<Parts> AgentRuns<Parts> {
     /// Binds an admitted run to its agent's conversation. Fails as the prepared root's read,
-    /// launch or resume fails, or if a live conversation belongs to another session or account.
+    /// launch or resume fails, or if another session, account or checkout owns the conversation.
     pub async fn open<Opening>(
         &self,
         params: OpenAgentRunParams,
+        resolver: &Arc<dyn SessionSpawnContextResolver>,
         launch: impl FnOnce(
             Arc<AgentRunSettings>,
             AgentConversationStart,
@@ -420,25 +490,36 @@ impl<Parts> AgentRuns<Parts> {
         let agent_id = session.agent_id;
         let session_id = session.session_id;
         let _hold = self.transitions.acquire(agent_id).await;
-        let account = session.provider_account_id.clone();
-        let (existing, resume) = {
+        let (settings, existing, resume) = {
             let routes = lock(&self.routes);
             if let Some(live) = routes.agents.get(&agent_id) {
-                if live.session_id != session_id || live.account != account {
+                // A relaunch still reads the original prepared checkout from its driver parts.
+                if live.session_id != session_id
+                    || !live.settings.matches_checkout(
+                        &working_folder,
+                        git_common_folder.as_deref(),
+                        workspace.as_deref(),
+                    )
+                {
                     return Err(session_process_unavailable(session_id).into());
                 }
-                (Some(Arc::clone(&live.parts)), Some(live.handle.clone()))
+                (
+                    Arc::clone(&live.settings),
+                    Some(Arc::clone(&live.parts)),
+                    Some((*live.handle).clone()),
+                )
             } else {
-                (None, resume)
+                let settings = Arc::new(AgentRunSettings {
+                    agent_id,
+                    resolver: Arc::downgrade(resolver),
+                    working_folder,
+                    workspace,
+                    git_common_folder,
+                    agent_settings: session.agent_settings.clone(),
+                });
+                (settings, None, resume)
             }
         };
-        let settings = Arc::new(AgentRunSettings {
-            agent_id,
-            working_folder,
-            workspace,
-            git_common_folder,
-            agent_settings: session.agent_settings.clone(),
-        });
         let goal = goal.filter(|_| resume.is_none());
         let start = match resume {
             None => AgentConversationStart::Create(Box::new(session)),
@@ -447,19 +528,34 @@ impl<Parts> AgentRuns<Parts> {
                 handle,
             ))),
         };
-        let (parts, handle) = launch(settings, start, existing).await?;
+        let (parts, handle) = launch(Arc::clone(&settings), start, existing).await?;
+        let opened = Arc::new(handle.clone());
         let mut routes = lock(&self.routes);
-        routes.agents.insert(
-            agent_id,
-            Conversation {
-                session_id,
-                account,
-                handle: handle.clone(),
-                parts,
-                goal,
+        if let Some(live) = routes.agents.get_mut(&agent_id) {
+            // The previous run could have taken its goal while the resume was in flight.
+            // Only the first successful turn takes it, even across a process replacement.
+            live.handle = Arc::clone(&opened);
+            live.parts = parts;
+        } else {
+            routes.agents.insert(
+                agent_id,
+                Conversation {
+                    session_id,
+                    settings,
+                    handle: Arc::clone(&opened),
+                    parts,
+                    goal,
+                },
+            );
+        }
+        routes.runs.insert(
+            run_id,
+            AgentBinding {
+                agent_id,
+                binding_id,
+                handle: opened,
             },
         );
-        routes.runs.insert(run_id, (agent_id, binding_id));
         Ok(handle)
     }
 
@@ -471,14 +567,17 @@ impl<Parts> AgentRuns<Parts> {
         let (parts, binding, handle) = {
             let routes = lock(&self.routes);
             let live = routes.agents.get(&opening.agent_id)?;
-            let (_, binding) = routes
+            if live.session_id != opening.session_id {
+                return None;
+            }
+            let binding = routes
                 .runs
                 .values()
-                .find(|(id, _)| *id == opening.agent_id)?;
+                .find(|binding| binding.agent_id == opening.agent_id)?;
             (
                 Arc::clone(&live.parts),
-                binding.clone(),
-                live.handle.clone(),
+                binding.binding_id.clone(),
+                (*live.handle).clone(),
             )
         };
         Some((parts, agent_resume(opening.clone(), binding, &handle)))
@@ -492,7 +591,11 @@ impl<Parts> AgentRuns<Parts> {
     ) where
         Closing: Future<Output = ()>,
     {
-        let Some(agent_id) = lock(&self.routes).runs.get(&run_id).map(|(id, _)| *id) else {
+        let Some(agent_id) = lock(&self.routes)
+            .runs
+            .get(&run_id)
+            .map(|binding| binding.agent_id)
+        else {
             return;
         };
         let _hold = self.transitions.acquire(agent_id).await;
@@ -501,7 +604,11 @@ impl<Parts> AgentRuns<Parts> {
             if routes.runs.remove(&run_id).is_none() {
                 return;
             }
-            if routes.runs.values().any(|(agent, _)| *agent == agent_id) {
+            if routes
+                .runs
+                .values()
+                .any(|binding| binding.agent_id == agent_id)
+            {
                 return;
             }
             routes.agents.remove(&agent_id)
@@ -541,18 +648,30 @@ impl<Parts> AgentRuns<Parts> {
     /// The conversation bound to this run, absent on the session's own provider leg.
     pub fn running(&self, run_id: RunId) -> Option<Arc<Parts>> {
         let routes = lock(&self.routes);
-        let (agent_id, _) = routes.runs.get(&run_id)?;
-        Some(Arc::clone(&routes.agents.get(agent_id)?.parts))
+        let binding = routes.runs.get(&run_id)?;
+        Some(Arc::clone(&routes.agents.get(&binding.agent_id)?.parts))
+    }
+
+    /// The handle recorded for this run's opening, even if the agent has since
+    /// moved to a different conversation. A replacement binding owns its own route.
+    pub fn opened_handle(
+        &self,
+        run_id: RunId,
+        binding_id: &RuntimeBindingId,
+    ) -> Option<Arc<ProviderSessionHandle>> {
+        let routes = lock(&self.routes);
+        let binding = routes.runs.get(&run_id)?;
+        (&binding.binding_id == binding_id).then(|| Arc::clone(&binding.handle))
     }
 
     /// Command control arrives by binding even after a different agent started in this session.
     pub fn for_binding(&self, binding_id: &RuntimeBindingId) -> Option<Arc<Parts>> {
         let routes = lock(&self.routes);
-        let (agent_id, _) = routes
+        let binding = routes
             .runs
             .values()
-            .find(|(_, binding)| binding == binding_id)?;
-        Some(Arc::clone(&routes.agents.get(agent_id)?.parts))
+            .find(|binding| &binding.binding_id == binding_id)?;
+        Some(Arc::clone(&routes.agents.get(&binding.agent_id)?.parts))
     }
 
     /// Finds the conversation that owns a provider's tool call or a native helper's run.
@@ -574,7 +693,7 @@ impl<Parts> AgentRuns<Parts> {
     /// Takes the preflighted objective for installation once the first turn has started.
     pub fn take_goal(&self, run_id: RunId) -> Option<String> {
         let mut routes = lock(&self.routes);
-        let agent_id = routes.runs.get(&run_id)?.0;
+        let agent_id = routes.runs.get(&run_id)?.agent_id;
         routes.agents.get_mut(&agent_id)?.goal.take()
     }
 }

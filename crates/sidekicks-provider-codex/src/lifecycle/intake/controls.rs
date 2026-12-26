@@ -3,20 +3,26 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::command::running_set::RunningCommandSets;
-use sidekicks_provider::driver::session_control::DriverResumeResult;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
+use sidekicks_provider::driver::session_control::{
+    DriverResumeResult, ProviderSessionHandle, SelectedModel, UpdatePermissionLevelParams,
+};
 use sidekicks_provider::port::running_command_publisher::RunningCommandStart;
+use sidekicks_provider::spawned_version::to_binding_version_carriers;
 
 use super::CodexSessionIntake;
 use crate::compaction::turn::CodexCompaction;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::mcp::live_switch::switch_codex_session_servers;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::move_codex_permission_level;
+use crate::session::controls::{move_codex_permission_level, prepare_codex_agent};
 use crate::session::errors::CodexError;
 use crate::session::establishment::continuation::settle_owed_codex_continuation;
+use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::lifecycle_call::{
     CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
 };
@@ -24,6 +30,7 @@ use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
 };
 use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::tool_servers::recovery::live_route;
 
 impl CodexSessionIntake {
     /// Applies each driver call in order with this session’s frames.
@@ -83,6 +90,25 @@ impl CodexSessionIntake {
                         || matches!(outcome.result, DriverResumeResult::Resumed { .. }),
                 );
             }
+            CodexLifecycleCall::PrepareAgent {
+                admission,
+                account,
+                selected,
+                params,
+                handle,
+                reply,
+            } => {
+                if !admission.begin() {
+                    let _unheard = reply.send(Err(CodexError::SessionTurnInFlight {
+                        session_id: self.session_id,
+                    }));
+                    return;
+                }
+                let prepared = self
+                    .prepare_agent(&account, &selected, params, *handle)
+                    .await;
+                let _unheard = reply.send(prepared);
+            }
             CodexLifecycleCall::BeginClose { reply } => {
                 self.routing.gate().signal_intended_close();
                 let _unheard = reply.send(read_held_runs(record));
@@ -100,7 +126,17 @@ impl CodexSessionIntake {
                 }
                 let _unheard = reply.send(answer);
             }
-            CodexLifecycleCall::MoveLevel { params, reply } => {
+            CodexLifecycleCall::MoveLevel {
+                admission,
+                params,
+                reply,
+            } => {
+                if !admission.begin() {
+                    let _unheard = reply.send(Err(CodexError::SessionTurnInFlight {
+                        session_id: self.session_id,
+                    }));
+                    return;
+                }
                 let mut task = CodexSessionTask {
                     record,
                     routing: &mut self.routing,
@@ -249,6 +285,53 @@ impl CodexSessionIntake {
                 let _unheard = reply.send(reading);
             }
         }
+    }
+
+    // Keep the payer and the exact connection through the setting reads, any permission
+    // move and the resulting binding. Leaving full access already forks onto fresh settings.
+    async fn prepare_agent(
+        &mut self,
+        account: &ProviderAccountId,
+        selected: &SelectedModel,
+        params: UpdatePermissionLevelParams,
+        mut handle: ProviderSessionHandle,
+    ) -> Result<ProviderSessionHandle, CodexError> {
+        let session_id = self.session_id;
+        let unavailable = || CodexError::Driver(session_process_unavailable(session_id).into());
+        let record = self.record.as_mut().ok_or_else(unavailable)?;
+        let parts = &self.parts;
+        if parts.independent_agent != Some(record.lead_agent_id)
+            || account != &record.provider_account_id
+        {
+            return Err(unavailable());
+        }
+        if record.is_turn_in_flight(None) {
+            return Err(CodexError::SessionTurnInFlight { session_id });
+        }
+        let service = Arc::clone(&record.service);
+        let connection = service.connection()?;
+        let call = CodexCall::new(&service, account, &connection)?;
+        let _payer = call.hold()?;
+        let version = service.version_reading().ok_or_else(unavailable)?;
+        let mut task = CodexSessionTask {
+            record,
+            routing: &mut self.routing,
+            waiters: &mut self.waiters,
+            context_readings: &self.context_readings,
+        };
+        let routed = prepare_codex_agent(&mut task, parts, call, selected, params).await?;
+        self.apply(routed).await;
+        call.check()?;
+        let record = self.record.as_ref().ok_or_else(unavailable)?;
+        handle.resume_handle.clone_from(&record.thread_id);
+        handle.spawned_version = to_binding_version_carriers(&version);
+        live_route(
+            record,
+            &record.thread_id,
+            record.daemon_tool_servers.as_ref(),
+        )
+        .apply(&mut handle.runtime_metadata);
+        Ok(handle)
     }
 }
 
