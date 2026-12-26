@@ -12,7 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::error_description::describe_error;
 
 use crate::driver::diagnostics::{
-    DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
+    DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::{InboundDelivery, InboundOutcome, SessionScopedRow};
@@ -73,7 +73,7 @@ pub fn dispatch_delivery<'d>(
         provider_account_id,
         raw_wire_type,
     } = origin;
-    let raw_wire_type = raw_wire_type.map(str::to_owned);
+    let raw_wire_type = raw_wire_type.map(|name| bound_diagnostic_token(name).to_owned());
     // Called before any await, so the dispatch attributes it in this call's order.
     let dispatched = dispatch.dispatch(delivery);
     async move {

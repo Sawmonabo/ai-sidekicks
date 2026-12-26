@@ -875,6 +875,7 @@ fn record_hand_off_failure(session_id: SessionId, kind: &str, error: &(dyn Error
 // A request with no run to hold, or of a kind the daemon does not answer, stays pending at Claude
 // Code; the record says so.
 fn record_unattributed(session: &ClaudeRequestSession<'_>, subtype: &str, request_id: &str) {
+    let request_id = sidekicks_provider::driver::diagnostics::bound_diagnostic_token(request_id);
     emit_driver_diagnostic(&DriverDiagnosticRecord {
         provider: DESCRIPTOR.provider_id(),
         provider_account_id: Some(session.stream.provider_account_id()),

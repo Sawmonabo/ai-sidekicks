@@ -7,7 +7,9 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_std::text_cut::cut_to_code_points;
 use strum::IntoStaticStr;
 
 /// How many distinct diagnostics one provider connection logs; their wire types are named by the
@@ -258,6 +260,11 @@ pub struct DriverDiagnosticRecord {
     pub details: Map<String, Value>,
 }
 
+/// Limits a wire name or ID kept for diagnostics to one token. Routing uses the full value.
+pub fn bound_diagnostic_token(value: &str) -> &str {
+    cut_to_code_points(value, PROVIDER_WIRE_TOKEN_MAX_LEN)
+}
+
 /// Writes `record` to the service log as one warning, its counter name a field of its own and its
 /// details one field of JSON text.
 pub fn emit_driver_diagnostic(record: &DriverDiagnosticRecord) {
@@ -271,7 +278,7 @@ pub fn emit_driver_diagnostic(record: &DriverDiagnosticRecord) {
             .provider_account_id
             .as_ref()
             .map(ProviderAccountId::as_str),
-        raw_wire_type = record.raw_wire_type.as_deref(),
+        raw_wire_type = record.raw_wire_type.as_deref().map(bound_diagnostic_token),
         disposition_reason = record.disposition_reason.as_str(),
         details = details.as_str(),
         "driver diagnostic"
@@ -290,14 +297,14 @@ pub struct OnceReportedDiagnostics {
 }
 
 impl OnceReportedDiagnostics {
-    /// Logs `record` the first time its kind arrives with its `raw_wire_type` on this connection;
-    /// one already logged is not logged again. The first new one past the limit logs one record
-    /// saying so, and later ones log nothing. Answers whether `record` itself was logged.
+    /// Logs `record` once per kind and bounded wire name on this connection. The first new one
+    /// past the limit logs one final notice. Answers whether `record` itself was logged.
     pub fn report(&mut self, record: &DriverDiagnosticRecord) -> bool {
-        let key = (
-            record.kind,
-            record.raw_wire_type.clone().unwrap_or_default(),
-        );
+        if self.is_limit_reported {
+            return false;
+        }
+        let wire_type = record.raw_wire_type.as_deref().map(bound_diagnostic_token);
+        let key = (record.kind, wire_type.unwrap_or_default().to_owned());
         if self.reported.contains(&key) {
             return false;
         }
@@ -306,22 +313,23 @@ impl OnceReportedDiagnostics {
             emit_driver_diagnostic(record);
             return true;
         }
-        if !self.is_limit_reported {
-            self.is_limit_reported = true;
-            let mut details = Map::new();
-            details.insert(
-                "reportedDiagnostics".to_owned(),
-                json!(ONCE_REPORTED_DIAGNOSTICS_LIMIT),
-            );
-            emit_driver_diagnostic(&DriverDiagnosticRecord {
-                disposition_reason: format!(
-                    "{ONCE_REPORTED_DIAGNOSTICS_LIMIT} diagnostics already reported on this \
-                     connection; later new ones on it are not reported"
-                ),
-                details,
-                ..record.clone()
-            });
-        }
+        self.is_limit_reported = true;
+        let mut details = Map::new();
+        details.insert(
+            "reportedDiagnostics".to_owned(),
+            json!(ONCE_REPORTED_DIAGNOSTICS_LIMIT),
+        );
+        emit_driver_diagnostic(&DriverDiagnosticRecord {
+            provider: record.provider.clone(),
+            provider_account_id: record.provider_account_id.clone(),
+            kind: record.kind,
+            raw_wire_type: wire_type.map(|_| key.1),
+            disposition_reason: format!(
+                "{ONCE_REPORTED_DIAGNOSTICS_LIMIT} diagnostics already reported on this \
+                 connection; later new ones on it are not reported"
+            ),
+            details,
+        });
         false
     }
 }

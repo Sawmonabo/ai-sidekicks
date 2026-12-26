@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::value::RawValue;
 use sidekicks_provider::driver::diagnostics::{
-    DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics, emit_driver_diagnostic,
+    DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics, bound_diagnostic_token,
+    emit_driver_diagnostic,
 };
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
@@ -54,7 +55,7 @@ pub(crate) enum ClaudeInboundRequestBody {
     Elicitation(ClaudeElicitation),
     /// A request of a subtype the daemon does not know, which stays pending at the provider.
     Unrouted {
-        /// Its subtype, as sent.
+        /// Its subtype, bounded for diagnostics.
         subtype: String,
     },
 }
@@ -299,6 +300,7 @@ impl ClaudeControlFrameReader {
             self.report_malformed("control_request");
             return None;
         };
+        let diagnostic_subtype = bound_diagnostic_token(&subtype);
         let body = match subtype.as_str() {
             "can_use_tool" => read_body(&request, ClaudeInboundRequestBody::CanUseTool),
             "hook_callback" => read_body(&request, ClaudeInboundRequestBody::HookCallback),
@@ -307,16 +309,18 @@ impl ClaudeControlFrameReader {
             }
             "mcp_message" => read_body(&request, ClaudeInboundRequestBody::McpMessage),
             "elicitation" => read_body(&request, ClaudeInboundRequestBody::Elicitation),
-            unknown => {
+            _ => {
                 self.once_reported.report(&self.record(
                     DriverDiagnosticKind::UnmappedWireKind,
-                    format!("control_request/{unknown}"),
+                    format!("control_request/{diagnostic_subtype}"),
                     "a control request of a subtype the daemon does not know stays pending",
                 ));
                 None
             }
         }
-        .unwrap_or(ClaudeInboundRequestBody::Unrouted { subtype });
+        .unwrap_or_else(|| ClaudeInboundRequestBody::Unrouted {
+            subtype: diagnostic_subtype.to_owned(),
+        });
         Some(ClaudeInboundRequestEvent::Request(ClaudeInboundRequest {
             request_id,
             body,

@@ -36,7 +36,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use tokio::time::Instant;
 
 use crate::driver::diagnostics::{
-    DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics, emit_driver_diagnostic,
+    DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics, bound_diagnostic_token,
+    emit_driver_diagnostic,
 };
 
 /// The capability a thread-scoped frame carries, which selects its carve-out: `Usage` and
@@ -505,16 +506,18 @@ impl<Frame: RoutableProviderFrame + Clone> ThreadFrameRouter<Frame> {
     // Quarantines `frame`, reporting the first of its family and the first shed of each family;
     // one the build sends every turn would otherwise log on every frame.
     fn quarantine(&mut self, frame: &Frame, reason: &str) -> ThreadFrameRoute {
+        let wire_type = bound_diagnostic_token(frame.raw_wire_type());
+        let thread_id = frame.thread_id().map(bound_diagnostic_token);
         let record = self.record(
             DriverDiagnosticKind::ThreadFrameQuarantined,
-            Some(frame.raw_wire_type()),
+            Some(wire_type),
             reason,
-            [("threadId", Value::from(frame.thread_id()))],
+            [("threadId", Value::from(thread_id))],
         );
         self.quarantine_reports.report(&record);
         self.quarantined_frames.push_back(QuarantinedFrame {
-            raw_wire_type: frame.raw_wire_type().to_owned(),
-            thread_id: frame.thread_id().map(str::to_owned),
+            raw_wire_type: wire_type.to_owned(),
+            thread_id: thread_id.map(str::to_owned),
         });
         if self.quarantined_frames.len() > self.config.max_quarantined_frames
             && let Some(shed_frame) = self.quarantined_frames.pop_front()
