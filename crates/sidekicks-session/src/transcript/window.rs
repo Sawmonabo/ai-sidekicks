@@ -54,7 +54,6 @@ use sidekicks_store::events::session::read::{
 };
 use sidekicks_store::transcript::rejoin::RowReads;
 
-use crate::service::ProviderDriverLookup;
 use crate::transcript::block_cut::BlockParse;
 use crate::transcript::child_run::stamp_child_run_summaries;
 use crate::transcript::projector::{TranscriptProjectionError, project_window};
@@ -140,12 +139,10 @@ where
 /// newest event, and with [`TranscriptReadError::Refused`] (`transcript.row.notFound`) for an
 /// `aroundCursor` at which no row stands. A page whose one row alone is over the page budget is
 /// returned as that row, for the reply's check to refuse. A reply's body is cut into blocks by
-/// `parse`, and a task-list call the driver `driver_of` answers for the session's provider reads
-/// as one stands as no row.
+/// `parse`. Native task-list calls are omitted.
 pub fn read_transcript_window<DamagedFrom>(
     reader: &Connection,
     read_damaged_from_sequence: &DamagedFrom,
-    driver_of: &ProviderDriverLookup,
     request: &TranscriptReadRequest,
     parse: BlockParse,
 ) -> Result<TranscriptReadResponse, TranscriptReadError>
@@ -156,7 +153,6 @@ where
     let window = WindowReads {
         reader,
         read_damaged_from_sequence,
-        driver_of,
         session_id: &request.session_id,
         observed_at: WireInstant::now(),
         parse,
@@ -193,8 +189,6 @@ where
 struct WindowReads<'window, DamagedFrom: ?Sized> {
     reader: &'window Connection,
     read_damaged_from_sequence: &'window DamagedFrom,
-    // The driver that answers a provider, which reads the session's task-list calls.
-    driver_of: &'window ProviderDriverLookup,
     session_id: &'window SessionId,
     // When the read began, the time a child row's summary is marked incomplete as of.
     observed_at: WireInstant,
@@ -484,7 +478,6 @@ where
         let mut rows = project_window(
             self.reader,
             self.read_damaged_from_sequence,
-            self.driver_of,
             self.session_id,
             stretch,
             head,

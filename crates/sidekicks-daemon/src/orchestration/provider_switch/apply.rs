@@ -725,7 +725,6 @@ mod tests {
             let sessions = SessionService::new(
                 Arc::clone(&fixture.switches.pool),
                 Arc::clone(&fixture.switches.read_damaged_from_sequence),
-                Arc::new(|_| None),
             );
             let body = sessions
                 .read_row_body(fixture.session_id, id, 0)

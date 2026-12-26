@@ -460,6 +460,14 @@ macro_rules! tool_activity_payload {
                 )]
                 #[schemars(with = "ToolArgumentSummary")]
                 pub tool_argument_summary: Option<ToolArgumentSummary>,
+                /// Only for a native operation on the issuing agent's task list.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "True")]
+                pub task_list: Option<True>,
                 /// Only for a native advisor consultation.
                 #[serde(
                     default,
@@ -572,6 +580,7 @@ impl ToolActivityPayload {
             run_id: self.run_id,
             tool_name: self.tool_name,
             tool_word: self.tool_word,
+            task_list: self.task_list,
             advisor: self.advisor,
             mcp_server_label: self.mcp_server_label,
             tool_argument_summary: self.tool_argument_summary,

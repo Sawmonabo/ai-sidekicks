@@ -91,7 +91,6 @@ use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAuto
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording, compose_waiting_on_text,
 };
-use sidekicks_provider::driver::task_list::{TaskListChange, ToolCallRecord};
 use sidekicks_provider::port::running_command_publisher::{
     RunningCommandStart, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
 };
@@ -99,7 +98,6 @@ use sidekicks_provider::port::session_inbox_address::SessionInboxProvider;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
 
-use crate::delivery::turn_readings::read_codex_task_list_change;
 use crate::lifecycle::CodexDriver;
 use crate::mcp::compose_codex_mcp_entry;
 use crate::mcp::sign_in::{
@@ -661,10 +659,6 @@ impl ProviderDriver for CodexDriver {
         _session_id: SessionId,
     ) -> BoxFuture<'_, Result<SessionSleepState, DriverError>> {
         ready(Ok(SessionSleepState::Awake)).boxed()
-    }
-
-    fn task_list_change(&self, call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
-        read_codex_task_list_change(call)
     }
 
     fn stop_helper_at_token_limit(

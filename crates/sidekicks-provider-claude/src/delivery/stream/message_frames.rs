@@ -52,7 +52,7 @@ impl ClaudeDeliveryStream {
             .observe_assistant_error(lead.run_id, frame.error())
             .await;
         let provider_account_id = session.provider_account_id();
-        let (pieces, rows, counts_step, tasks, opened_writes) = {
+        let (pieces, rows, counts_step, opened_writes) = {
             let mut guard = session.lock();
             let readings = &mut *guard;
             readings.has_turn_message = true;
@@ -62,7 +62,6 @@ impl ClaudeDeliveryStream {
                 .file_tool_writes
                 .open_calls(frame, session.session_id);
             readings.command_tasks.observe_calls(frame);
-            let tasks = readings.turn_readings.observe_calls(frame);
             // As Claude Code reads a turn, its last refused message is the turn's refusal.
             if let Some(refusal) = frame.refusal() {
                 readings.refusal = Some(refusal);
@@ -79,6 +78,9 @@ impl ClaudeDeliveryStream {
                 own_names,
                 Some(Timestamp::now()),
             );
+            readings
+                .turn_readings
+                .observe_calls(&rows, &readings.open_tool_calls);
             // A goal line draws the goal row alone, never a message in the agent's own words.
             if frame.text().is_some_and(is_goal_line) {
                 rows.retain(|row| !is_message(row));
@@ -99,13 +101,10 @@ impl ClaudeDeliveryStream {
                 .into_iter()
                 .map(|row| ClaudeRowDelivery::of_message(&lead.binding_id, row, key.clone()))
                 .collect::<Vec<_>>();
-            (pieces, rows, counts_step, tasks, opened_writes)
+            (pieces, rows, counts_step, opened_writes)
         };
         open_file_tool_writes(&self.dependencies.file_tool_writes, opened_writes).await;
         session.tool_call_arguments.spill_past_bounds().await;
-        if let Some(tasks) = tasks {
-            self.publish_turn_tasks(session, tasks);
-        }
         self.send_pieces(session, &lead.binding_id, pieces).await;
         if let Some(text) = frame.text() {
             self.classify_goal(session, GoalEndingInput::LeadText(text), "assistant")
@@ -163,7 +162,7 @@ impl ClaudeDeliveryStream {
             for (call_id, words) in reading.failed_results {
                 readings.failed_call_words.entry(call_id).or_insert(words);
             }
-            let tasks = readings.turn_readings.observe_results(frame);
+            let tasks = readings.turn_readings.observe_results(frame, &reading.rows);
             let key = frame
                 .uuid()
                 .map(|uuid| ClaudeMessageKey::Uuid(uuid.to_owned()));

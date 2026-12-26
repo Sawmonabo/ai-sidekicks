@@ -1,19 +1,15 @@
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use garde::Validate as _;
 use rstest::rstest;
 use rusqlite::params;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::event_cursor::encode_event_cursor;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::limits::TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES;
 use sidekicks_contracts::transcript::operations::{TranscriptReadRequest, TranscriptReadResponse};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
-use sidekicks_provider::driver::task_list::TaskListChange;
 use sidekicks_store::database::writer::test_file::{TestDatabase, insert_lead, test_session_id};
 use sidekicks_store::events::test_log::AT;
 
@@ -68,7 +64,6 @@ fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
     let TranscriptReadResponse::Continuing(page) = read_transcript_window(
         &reader,
         &no_damage,
-        &|_| None,
         &anchored_read(&session_id, 3),
         MARKDOWN_PARSE,
     )
@@ -91,7 +86,6 @@ fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
         refusal_code(read_transcript_window(
             &reader,
             &no_damage,
-            &|_| None,
             &anchored_read(&session_id, 2),
             MARKDOWN_PARSE,
         )),
@@ -101,7 +95,6 @@ fn an_anchored_read_lands_a_standing_row_and_refuses_one_that_left() {
         refusal_code(read_transcript_window(
             &reader,
             &no_damage,
-            &|_| None,
             &anchored_read(&test_session_id(), 3),
             MARKDOWN_PARSE,
         )),
@@ -185,7 +178,6 @@ fn a_page_of_asks_a_child_stop_and_a_moved_message_files_each_row_under_its_run(
     let response = read_transcript_window(
         &log.session_log.reader(),
         &|_: &SessionId| None,
-        &|_| None,
         &request,
         MARKDOWN_PARSE,
     )
@@ -377,20 +369,19 @@ fn a_read_past_its_cap_of_task_list_stretches_continues_empty_after_them() {
         "test-provider",
     );
     let tool_row = |event_type: &str, tool_name: &str, call: usize, body: &str| {
-        session_log
-            .write(
-                json!({
-                    "type": event_type,
-                    "payload": {
-                        "sessionId": session_log.session_id,
-                        "runId": session_log.run_id,
-                        "toolName": tool_name,
-                        "toolCallId": format!("{tool_name}-call-{call}"),
-                    },
-                }),
-                Some(body),
-            )
-            .0
+        let mut event = json!({
+            "type": event_type,
+            "payload": {
+                "sessionId": session_log.session_id,
+                "runId": session_log.run_id,
+                "toolName": tool_name,
+                "toolCallId": format!("{tool_name}-call-{call}"),
+            },
+        });
+        if tool_name == "task-list" {
+            event["payload"]["taskList"] = json!(true);
+        }
+        session_log.write(event, Some(body)).0
     };
     let task_list_events = super::PASSED_OVER_STRETCHES_MAX * LIMIT;
     let mut last_task_list_event = 0;
@@ -404,17 +395,10 @@ fn a_read_past_its_cap_of_task_list_stretches_continues_empty_after_them() {
         last_task_list_event = tool_row("agent.toolCall.completed", "task-list", call, "Updated.");
     }
     let read_opening = tool_row("agent.toolCall.invoked", "read", 0, "{}");
-    let mut driver = MockProviderDriver::new();
-    driver
-        .expect_task_list_change()
-        .returning(|call| (call.tool_name == "task-list").then_some(TaskListChange::Nothing));
-    let driver: Arc<dyn ProviderDriver> = Arc::new(driver);
-    let driver_of = move |_: &ProviderId| Some(Arc::clone(&driver));
     let read_after = |after: Value| {
         read_transcript_window(
             &session_log.reader(),
             &|_: &SessionId| None,
-            &driver_of,
             &serde_json::from_value(json!({
                 "sessionId": session_log.session_id,
                 "afterCursor": after,
@@ -598,7 +582,6 @@ fn read_with_attachments(
     let response = read_transcript_window(
         &log.session_log.reader(),
         &|_: &SessionId| None,
-        &|_| None,
         &request,
         parse,
     )

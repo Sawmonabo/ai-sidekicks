@@ -16,7 +16,6 @@ use sidekicks_artifact::plans::service::PlansService;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
 use sidekicks_artifact::publish::ArtifactPublishService;
 use sidekicks_artifact::validation::ArtifactPipeline;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -697,10 +696,6 @@ pub(crate) fn build_session_services(
         sessions: Arc::new(SessionService::new(
             Arc::clone(&reads),
             read_damaged_from_sequence,
-            Arc::new({
-                let providers = Arc::clone(&providers);
-                move |provider: &ProviderId| providers.lookup(provider).ok()
-            }),
         )),
         list_feed,
         drafts,

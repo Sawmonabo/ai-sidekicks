@@ -1,10 +1,8 @@
 //! `session.event.subscribe`: a session's events, caught up from after `afterCursor` (from the
 //! start of its log when absent) and then followed, in batched frames, each change carrying its
-//! cursor and, for an event of a run, the run stamp its transcript row carries. A tool call the
-//! session's driver reads as a change to the agent's task list is left out, as the transcript
-//! leaves it, and the stream reads on past it; the driver is the lead's provider's, resolved again
-//! when the lead moves to another provider. The stream reads its first frame when the call is taken
-//! and every later one from the log at its cursor only once the subscription's lane has credit and
+//! cursor and, for an event of a run, the run stamp its transcript row carries. Native task-list
+//! calls are skipped as in a transcript window. The stream reads its first frame on entry
+//! and each later one from the log at its cursor only once the subscription's lane has credit and
 //! the connection has room, so the catch-up goes at the connection's pace and nothing is dropped;
 //! a stream far behind the log's head is sent the head instead and follows on from it. A
 //! session the daemon does not hold, a cursor it cannot read, or a first frame that cannot be read
@@ -20,7 +18,6 @@ use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::directory::SessionEventSubscribe;
 use sidekicks_contracts::session::event_cursor::{
     EventCursor, decode_event_cursor, encode_event_cursor,
@@ -35,9 +32,6 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
-use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::transcript::block_cut::{BlockParse, MARKDOWN_PARSE};
 use sidekicks_session::transcript::stream_state::{
     StreamedPiece, TranscriptStreamState, load_piece_texts, read_streamed_pieces,
@@ -72,12 +66,7 @@ enum SessionEventStreamError {
 /// stored in are no events, so the log's reads never hand them to the stream.
 struct SessionEventRecord {
     log: Arc<EventLogService>,
-    providers: Arc<ProviderRegistry>,
     session_id: SessionId,
-    /// The driver that reads the session's task-list calls, kept with the lead's provider it was
-    /// resolved for and resolved again when the lead's provider changes; `None` as the driver
-    /// when no driver answers its provider, which keeps every call.
-    task_list_driver: Arc<Mutex<Option<TaskListDriver>>>,
     /// The stream's attribution, fed every page in order; it holds one fold per run until the
     /// run's terminal event.
     attribution: Arc<Mutex<SessionTurnAttribution>>,
@@ -98,14 +87,6 @@ struct SessionEventRecord {
 /// One page of the stream's changes, read through its cursor.
 type SessionStreamPage = RecordPage<EventCursor, SessionStreamChange>;
 
-/// The driver a stream asks about task-list calls, with the lead's provider it answers for.
-struct TaskListDriver {
-    /// The lead's provider when the driver was resolved.
-    provider: ProviderId,
-    /// That provider's driver, `None` when the daemon has none.
-    driver: Option<Arc<dyn ProviderDriver>>,
-}
-
 /// Registers `session.event.subscribe` over `log`. Refuses a session the daemon does not hold
 /// `session.notFound` and a cursor it cannot read `session.event.cursorUnresolvable`, and fails the
 /// call when its first page cannot be read, each opening nothing. Fails the start when the method
@@ -113,14 +94,12 @@ struct TaskListDriver {
 pub(crate) fn register_session_event_subscribe(
     registry: &mut MethodRegistryBuilder,
     log: Arc<EventLogService>,
-    providers: Arc<ProviderRegistry>,
 ) -> Result<(), RegistrationError> {
     registry.register_subscription::<SessionEventSubscribe, _>(
         move |request: SessionEventSubscribeRequest,
               _context: HandlerContext,
               subscription_id: SubscriptionId| {
             let log = Arc::clone(&log);
-            let providers = Arc::clone(&providers);
             async move {
                 let start = request
                     .after_cursor
@@ -128,7 +107,6 @@ pub(crate) fn register_session_event_subscribe(
                 let cursor = log.read_follow_start(request.session_id, start).await?;
                 let record = Arc::new(SessionEventRecord::new(
                     log,
-                    providers,
                     request.session_id,
                     MARKDOWN_PARSE,
                 ));
@@ -142,17 +120,10 @@ pub(crate) fn register_session_event_subscribe(
 }
 
 impl SessionEventRecord {
-    fn new(
-        log: Arc<EventLogService>,
-        providers: Arc<ProviderRegistry>,
-        session_id: SessionId,
-        parse: BlockParse,
-    ) -> Self {
+    fn new(log: Arc<EventLogService>, session_id: SessionId, parse: BlockParse) -> Self {
         Self {
             log,
-            providers,
             session_id,
-            task_list_driver: Arc::new(Mutex::new(None)),
             attribution: Arc::new(Mutex::new(SessionTurnAttribution::new(session_id))),
             rows: Arc::new(Mutex::new(TranscriptStreamState::new(parse))),
             skipped: Arc::new(Mutex::new(0)),
@@ -196,8 +167,6 @@ impl ChangeRecord for SessionEventRecord {
         max: usize,
     ) -> BoxFuture<'_, Result<SessionStreamPage, SessionEventStreamError>> {
         let cursor = cursor.clone();
-        let providers = Arc::clone(&self.providers);
-        let task_list_driver = Arc::clone(&self.task_list_driver);
         let attribution = Arc::clone(&self.attribution);
         let rows = Arc::clone(&self.rows);
         let skipped = Arc::clone(&self.skipped);
@@ -225,27 +194,6 @@ impl ChangeRecord for SessionEventRecord {
                         };
                         let read_bound =
                             session_read_bound(read_damaged_from_sequence, &session_id, None);
-                        let task_list_driver =
-                            match read_session_lead(connection, &session_id, read_bound)? {
-                                Some(lead) => {
-                                    let provider = lead.binding.provider_name;
-                                    let mut kept = lock(&task_list_driver);
-                                    match kept.as_ref() {
-                                        Some(kept) if kept.provider == provider => {
-                                            kept.driver.clone()
-                                        }
-                                        Some(_) | None => {
-                                            let driver = providers.lookup(&provider).ok();
-                                            *kept = Some(TaskListDriver {
-                                                provider,
-                                                driver: driver.clone(),
-                                            });
-                                            driver
-                                        }
-                                    }
-                                }
-                                None => None,
-                            };
                         let sequences: Vec<i64> = page
                             .events
                             .iter()
@@ -306,13 +254,7 @@ impl ChangeRecord for SessionEventRecord {
                             // Every event read is folded once, a left-out one too, as the
                             // transcript's window folds the whole log.
                             let attributed = attribution.attribute(&reads, &event)?;
-                            let is_left_out = task_list_driver.as_deref().is_some_and(|driver| {
-                                let body = stored
-                                    .get(&i64::from(event.sequence))
-                                    .and_then(StreamedPiece::body_text);
-                                is_task_list_call(driver, &event, body)
-                            });
-                            if is_left_out {
+                            if is_task_list_call(&event) {
                                 *skipped += 1;
                                 continue;
                             }

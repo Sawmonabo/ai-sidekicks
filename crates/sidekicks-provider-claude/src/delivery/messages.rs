@@ -38,6 +38,7 @@ use crate::delivery::mcp_tasks::ClaudeToolServerTasks;
 use crate::delivery::patches::read_claude_patch_file;
 use crate::delivery::peer_arrival::{ClaudeMessageOrigin, read_boxed_origin};
 use crate::delivery::tool_call_action::ClaudeToolHeading;
+use crate::delivery::turn_readings::ClaudeTaskTool;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::declarations::ClaudeMcpToolCalls;
 
@@ -629,7 +630,9 @@ pub(crate) fn read_claude_assistant_rows(
         let mut opened = ClaudeOpenToolCall::new(tool_name, run.clone(), now);
         opened.origin = origin;
         opened.message_id.clone_from(&message_id);
-        if is_advisor {
+        if origin == CallOrigin::Tool {
+            opened.heading.task_tool = ClaudeTaskTool::read(opened.tool_name.as_str());
+        } else if is_advisor {
             opened.heading.advisor = Some(AdvisorCall {
                 model: advisor_model.clone(),
                 outcome: None,

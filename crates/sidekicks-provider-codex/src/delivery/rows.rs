@@ -476,6 +476,7 @@ fn tool_activity(
         session_id: run.session_id,
         run_id: run.run_id,
         tool_word: word,
+        task_list: None,
         advisor: None,
         mcp_server_label,
         tool_argument_summary,

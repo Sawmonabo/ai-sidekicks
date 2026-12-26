@@ -1,24 +1,7 @@
-//! The agent's own task list as a driver reads it from its provider's tool calls: what one call
-//! does to the list, and the list folded from those changes. The transcript adds no row for a call
-//! that reads as a task-list change, and the working line reads the folded list.
+//! The agent's task list as the working line reads it, folded from provider updates.
 
-use serde_json::Value;
 use sidekicks_contracts::turn::{TurnTask, TurnTaskState};
 use sidekicks_contracts::wire::text::NonEmptyText;
-
-/// One tool call as the transcript holds it: the tool's name, its input, and, once it ended, its
-/// result and whether it succeeded.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToolCallRecord<'call> {
-    /// The tool's name, as the provider sent it.
-    pub tool_name: &'call str,
-    /// The call's input, where the record holds it.
-    pub input: Option<&'call Value>,
-    /// The call's result, `None` until the call ended.
-    pub result: Option<&'call Value>,
-    /// Whether the call ended and succeeded.
-    pub is_success: bool,
-}
 
 /// One task as the provider lists it: its id where the provider gives one, and the task.
 #[derive(Clone, Debug, PartialEq, Eq)]

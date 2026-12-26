@@ -15,7 +15,6 @@ use sidekicks_artifact::plans::store::StoredPlanHolds;
 use sidekicks_artifact::schema::ARTIFACT_STATEMENT_CAPACITY;
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -275,7 +274,6 @@ pub(crate) async fn test_purge(
         sessions: Arc::new(SessionService::new(
             Arc::clone(&reads),
             Arc::new(|_: &SessionId| None),
-            Arc::new(|_: &ProviderId| None),
         )),
         open_sessions: OpenSessions::new(&log.followers),
         execution_postures: Arc::new(ExecutionPostureService::new(

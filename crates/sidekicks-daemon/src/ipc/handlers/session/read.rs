@@ -127,7 +127,6 @@ mod tests {
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::method::Method as _;
     use sidekicks_contracts::place::{Place, WindowsPlace};
-    use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::session::draft::SessionDraftUpdate;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::session::methods::SessionRead;
@@ -277,7 +276,6 @@ mod tests {
             Arc::new(SessionService::new(
                 reads,
                 Arc::new(|_session_id: &SessionId| None),
-                Arc::new(|_: &ProviderId| None),
             )),
             drafts,
             Arc::new(NoStagedAttachments),

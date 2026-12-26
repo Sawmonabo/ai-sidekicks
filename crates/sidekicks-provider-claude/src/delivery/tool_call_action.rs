@@ -13,6 +13,7 @@ use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind, ToolCallId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -26,6 +27,7 @@ use sidekicks_provider::tool_call_action::{
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 
 use crate::delivery::ask_action::read_action;
+use crate::delivery::turn_readings::ClaudeTaskTool;
 use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 
 type EventText = FreeFormText<EVENT_FIELD_MAX_LEN>;
@@ -34,6 +36,8 @@ type ArgumentSummary = BoundedVec<EventText, 1, EVENT_FIELD_MAX_LEN>;
 /// The display facts that follow an opening into its result, even after a background handoff.
 #[derive(Clone, Default)]
 pub(super) struct ClaudeToolHeading {
+    /// The task operation identified at the native opening.
+    pub(super) task_tool: Option<ClaudeTaskTool>,
     /// The native advisor's identity and its result, if one has arrived.
     pub(super) advisor: Option<AdvisorCall>,
     facts: HeldToolHeading,
@@ -311,6 +315,7 @@ impl ClaudeToolHeading {
             run_id,
             tool_name,
             tool_word: self.facts.word.clone(),
+            task_list: self.task_tool.map(|_| True::default()),
             advisor: self.advisor.clone(),
             mcp_server_label: self.facts.server.clone(),
             tool_argument_summary: self.facts.parts.clone(),

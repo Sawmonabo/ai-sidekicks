@@ -13,13 +13,16 @@ use sidekicks_contracts::turn::{
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_provider::driver::task_list::{
-    ListedTask, TaskListChange, TaskListFold, ToolCallRecord,
-};
+use sidekicks_provider::driver::record_reading::ReorderItemId;
+use sidekicks_provider::driver::task_list::{ListedTask, TaskListChange, TaskListFold};
 use sidekicks_provider::lenient_json::{Lenient, read_lenient};
 use sidekicks_provider::lenient_object;
+use sidekicks_provider::run::delivery::LateAppendableRow;
 
-use crate::delivery::messages::ClaudeMessageFrame;
+use crate::delivery::messages::{
+    ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow, ClaudeMessageRowKind,
+    ClaudeOpenToolCall,
+};
 
 #[derive(Deserialize)]
 struct ClaudeStreamEventFrame {
@@ -63,7 +66,7 @@ pub(crate) struct ClaudeTurnReadings {
     open_message: Option<String>,
     output_tokens: HashMap<String, u64>,
     tasks: TaskListFold,
-    task_calls: HashMap<String, (String, Option<Value>)>,
+    task_calls: HashMap<ReorderItemId, (ClaudeTaskTool, Option<Value>)>,
 }
 
 /// Whether the streamed event `text` is a `message_start`, which opens the reply to a model request
@@ -77,71 +80,86 @@ pub(crate) fn is_claude_message_start(text: &str) -> bool {
         .is_some_and(|event_type| event_type == "message_start")
 }
 
-/// What one task-list call of Claude Code does to the agent's list: `None` for any other tool, and
-/// `Nothing` for a call that changes nothing, a call's opening, whose change needs its result, a
-/// failed call and a read of one task among them.
-pub(crate) fn read_claude_task_list_change(call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
-    if !matches!(
-        call.tool_name,
-        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet"
-    ) {
-        return None;
+/// A native task operation, identified when the call opens.
+#[derive(Clone, Copy)]
+pub(super) enum ClaudeTaskTool {
+    /// Replace the list.
+    TodoWrite,
+    /// Add a task.
+    Create,
+    /// Edit or delete a task.
+    Update,
+    /// Read the entire list.
+    List,
+    /// Read a single task.
+    Get,
+}
+
+impl ClaudeTaskTool {
+    /// Recognize a native Claude Code tool use.
+    pub(super) fn read(name: &str) -> Option<Self> {
+        match name {
+            "TodoWrite" => Some(Self::TodoWrite),
+            "TaskCreate" => Some(Self::Create),
+            "TaskUpdate" => Some(Self::Update),
+            "TaskList" => Some(Self::List),
+            "TaskGet" => Some(Self::Get),
+            _ => None,
+        }
     }
-    if !call.is_success {
-        return Some(TaskListChange::Nothing);
+
+    fn change(self, input: Option<&Value>, result: Option<&Value>) -> TaskListChange {
+        let change = match self {
+            Self::TodoWrite => input
+                .and_then(|input| input.get("todos"))
+                .and_then(Value::as_array)
+                .map(|todos| {
+                    TaskListChange::Reseeded(
+                        todos
+                            .iter()
+                            .filter_map(|todo| listed_task(None, todo, "content"))
+                            .collect(),
+                    )
+                }),
+            Self::Create => result
+                .and_then(|result| result.get("task"))
+                .and_then(|task| {
+                    let task_id = task.get("id").and_then(Value::as_str)?.to_owned();
+                    listed_task(Some(task_id), task, "subject").map(TaskListChange::Created)
+                }),
+            Self::Update => input.and_then(|input| {
+                let task_id = input.get("taskId").and_then(Value::as_str)?.to_owned();
+                let status = input.get("status").and_then(Value::as_str);
+                if status == Some("deleted") {
+                    return Some(TaskListChange::Deleted { task_id });
+                }
+                Some(TaskListChange::Updated {
+                    task_id,
+                    text: input
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .and_then(|subject| NonEmptyText::new(subject.to_owned())),
+                    state: status.and_then(task_state),
+                })
+            }),
+            Self::List => result
+                .and_then(|result| result.get("tasks"))
+                .and_then(Value::as_array)
+                .map(|tasks| {
+                    TaskListChange::Reseeded(
+                        tasks
+                            .iter()
+                            .filter_map(|task| {
+                                let task_id = task.get("id").and_then(Value::as_str)?.to_owned();
+                                listed_task(Some(task_id), task, "subject")
+                            })
+                            .collect(),
+                    )
+                }),
+            Self::Get => None,
+        };
+        change.unwrap_or(TaskListChange::Nothing)
     }
-    let result = call.result;
-    let change = match call.tool_name {
-        "TodoWrite" => call
-            .input
-            .and_then(|input| input.get("todos"))
-            .and_then(Value::as_array)
-            .map(|todos| {
-                TaskListChange::Reseeded(
-                    todos
-                        .iter()
-                        .filter_map(|todo| listed_task(None, todo, "content"))
-                        .collect(),
-                )
-            }),
-        "TaskCreate" => result
-            .and_then(|result| result.get("task"))
-            .and_then(|task| {
-                let task_id = task.get("id").and_then(Value::as_str)?.to_owned();
-                listed_task(Some(task_id), task, "subject").map(TaskListChange::Created)
-            }),
-        "TaskUpdate" => call.input.and_then(|input| {
-            let task_id = input.get("taskId").and_then(Value::as_str)?.to_owned();
-            let status = input.get("status").and_then(Value::as_str);
-            if status == Some("deleted") {
-                return Some(TaskListChange::Deleted { task_id });
-            }
-            Some(TaskListChange::Updated {
-                task_id,
-                text: input
-                    .get("subject")
-                    .and_then(Value::as_str)
-                    .and_then(|subject| NonEmptyText::new(subject.to_owned())),
-                state: status.and_then(task_state),
-            })
-        }),
-        "TaskList" => result
-            .and_then(|result| result.get("tasks"))
-            .and_then(Value::as_array)
-            .map(|tasks| {
-                TaskListChange::Reseeded(
-                    tasks
-                        .iter()
-                        .filter_map(|task| {
-                            let task_id = task.get("id").and_then(Value::as_str)?.to_owned();
-                            listed_task(Some(task_id), task, "subject")
-                        })
-                        .collect(),
-                )
-            }),
-        _ => None,
-    };
-    Some(change.unwrap_or(TaskListChange::Nothing))
 }
 
 impl ClaudeTurnReadings {
@@ -190,48 +208,66 @@ impl ClaudeTurnReadings {
         }
     }
 
-    /// The turn's task list, where a call the assistant `frame` starts changes it.
-    pub(crate) fn observe_calls(&mut self, frame: &ClaudeMessageFrame) -> Option<TurnTasksUpdate> {
-        let mut is_changed = false;
-        for (call_id, tool_name, input) in frame.tool_uses() {
-            let input = input.and_then(|input| serde_json::from_str::<Value>(input.get()).ok());
-            let record = ToolCallRecord {
-                tool_name,
-                input: input.as_ref(),
-                result: None,
-                is_success: false,
-            };
-            let Some(change) = read_claude_task_list_change(&record) else {
+    /// Remember only accepted native openings. A change takes effect on success.
+    pub(super) fn observe_calls(
+        &mut self,
+        rows: &[ClaudeMessageRow],
+        open: &HashMap<String, ClaudeOpenToolCall>,
+    ) {
+        for row in rows {
+            let Some(id) = &row.tool_call_id else {
                 continue;
             };
-            is_changed |= self.tasks.apply(change);
-            self.task_calls
-                .insert(call_id.to_owned(), (tool_name.to_owned(), input));
+            let ClaudeMessageRowKind::Session {
+                row: LateAppendableRow::AgentToolCallInvoked(payload),
+                body,
+            } = &row.row
+            else {
+                continue;
+            };
+            if payload.task_list.is_none() {
+                continue;
+            }
+            let Some(tool) = open
+                .get(&id.provider_id)
+                .and_then(|call| call.heading.task_tool)
+            else {
+                continue;
+            };
+            let input = match body {
+                ClaudeMessageBody::Text(text) => serde_json::from_str(text).ok(),
+                _ => None,
+            };
+            self.task_calls.insert(id.clone(), (tool, input));
         }
-        is_changed.then(|| self.tasks_update()).flatten()
     }
 
-    /// The turn's task list, where a result the user `frame` carries changes it.
-    pub(crate) fn observe_results(
+    /// Apply only results paired with a native task opening in this turn.
+    pub(super) fn observe_results(
         &mut self,
         frame: &ClaudeMessageFrame,
+        rows: &[ClaudeMessageRow],
     ) -> Option<TurnTasksUpdate> {
-        let structured = frame
-            .tool_use_result()
-            .and_then(|result| serde_json::from_str::<Value>(result.get()).ok());
         let mut is_changed = false;
-        for (call_id, is_error) in frame.tool_results() {
-            let Some((tool_name, input)) = self.task_calls.remove(call_id) else {
+        for row in rows {
+            let Some(id) = &row.tool_call_id else {
                 continue;
             };
-            let record = ToolCallRecord {
-                tool_name: &tool_name,
-                input: input.as_ref(),
-                result: structured.as_ref(),
-                is_success: !is_error,
+            let Some((tool, input)) = self.task_calls.remove(id) else {
+                continue;
             };
-            if let Some(change) = read_claude_task_list_change(&record) {
-                is_changed |= self.tasks.apply(change);
+            if let ClaudeMessageRowKind::Session {
+                row: LateAppendableRow::AgentToolCallCompleted(payload),
+                ..
+            } = &row.row
+                && payload.task_list.is_some()
+            {
+                let result = frame
+                    .tool_use_result()
+                    .and_then(|result| serde_json::from_str(result.get()).ok());
+                is_changed |= self
+                    .tasks
+                    .apply(tool.change(input.as_ref(), result.as_ref()));
             }
         }
         is_changed.then(|| self.tasks_update()).flatten()

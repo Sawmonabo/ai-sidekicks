@@ -6,8 +6,8 @@
 //! patched files is one row the same way. Every row carries its body, read for the whole
 //! window in one statement; a large body is read as its size alone, so a page of large outputs
 //! costs no more than their lengths. A reply drawn as markdown carries its block starts, only
-//! those no later text can move while it is still arriving, or why its cut failed. A row of a tool
-//! call the session's driver reads as a change to the agent's task list stands as no row.
+//! those no later text can move while it is still arriving, or why its cut failed. Native task
+//! operations are omitted.
 
 use std::sync::LazyLock;
 
@@ -34,8 +34,6 @@ use sidekicks_store::transcript::whole_patch::{
 };
 
 use crate::messaging::exchanges::ended_exchange_sql;
-use crate::run::agent::read_session_lead;
-use crate::service::ProviderDriverLookup;
 use crate::transcript::block_cut::{BlockParse, prose_body_of, with_block_starts};
 use crate::transcript::task_list_call::is_task_list_call;
 use crate::transcript::turn_attribution::{
@@ -88,17 +86,13 @@ pub enum TranscriptProjectionError {
 /// One row per event of `rows`, events of `session_id`'s log that each stand as a row, in
 /// ascending order, each stamped and carrying its body joined through `head`, read on `reader`, a
 /// reply's cut into blocks by `parse`; `read_damaged_from_sequence` answers where a damaged
-/// session's reads stop. An event of a tool call the driver `driver_of` answers for the session's
-/// provider reads as a task-list change stands as no row; a session whose provider no driver
-/// answers keeps every row. Fails with [`TranscriptProjectionError::Attribution`] on an
-/// `agent.run.rolledBack` that does not match its contract or a seed read that fails, with
-/// [`TranscriptProjectionError::Database`] when the bodies' or the session's provider's read
-/// fails, and with [`TranscriptProjectionError::Malformed`] on a tool completion whose list of
-/// left-out files does not read.
+/// session's reads stop. Native task-list calls are omitted. Fails with
+/// [`TranscriptProjectionError::Attribution`] on a malformed `agent.run.rolledBack` or a failed
+/// seed read, [`TranscriptProjectionError::Database`] on a failed database read, and
+/// [`TranscriptProjectionError::Malformed`] on an unreadable list of omitted files.
 pub(crate) fn project_window<DamagedFrom>(
     reader: &Connection,
     read_damaged_from_sequence: DamagedFrom,
-    driver_of: &ProviderDriverLookup,
     session_id: &SessionId,
     rows: &[EventEnvelope],
     head: i64,
@@ -132,8 +126,6 @@ where
         .collect();
     let unended_rows = row_reads.unended_rows(&prose_rows, head)?;
     let read_bound = session_read_bound(&read_damaged_from_sequence, session_id, None);
-    let task_list_driver = read_session_lead(reader, session_id, read_bound)?
-        .and_then(|lead| driver_of(&lead.binding.provider_name));
     let reads = RunTurnReads::new(reader, &read_damaged_from_sequence);
     let mut attribution = SessionTurnAttribution::new(*session_id);
     rows.iter()
@@ -156,17 +148,7 @@ where
                 Ok(false) => {}
                 Err(error) => return Some(Err(error.into())),
             }
-            // A body too large to travel is not loaded, so the call is asked without it.
-            let body = match &content {
-                TranscriptRowContent::Available { body, .. } => Some(body.as_str()),
-                TranscriptRowContent::Unavailable { .. } | TranscriptRowContent::Large { .. } => {
-                    None
-                }
-            };
-            let is_dropped = task_list_driver
-                .as_deref()
-                .is_some_and(|driver| is_task_list_call(driver, event, body));
-            (!is_dropped).then(|| row_of(event, attributed, content))
+            (!is_task_list_call(event)).then(|| row_of(event, attributed, content))
         })
         .collect()
 }

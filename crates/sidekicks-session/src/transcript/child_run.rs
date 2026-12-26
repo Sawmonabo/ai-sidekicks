@@ -43,7 +43,6 @@ use sidekicks_store::transcript::rejoin::{row_condition_sql, stored_patch_part_s
 use crate::run::agent::queued_run_agent_sql;
 use crate::run::read::{FailureCauseRead, RUN_FAILURE_CAUSE_SQL, RunStateReader};
 use crate::run::refusals::RunRefusal;
-use crate::service::ProviderDriverLookup;
 use crate::transcript::block_cut::BlockParse;
 use crate::transcript::projector::project_window;
 use crate::transcript::window::{
@@ -321,7 +320,7 @@ fn set_child_run_summary(row: &mut TranscriptReadRow, summary: ChildRunSummary) 
 
 /// Reads one page of `request`'s child run's rows on `reader`, oldest first, each child-creation
 /// row among them summarized as of `observed_at`, each reply cut into blocks by `parse` and each
-/// task-list call the driver `driver_of` answers for the session's provider reads as one left out;
+/// native task-list call omitted.
 /// `read_damaged_from_sequence` answers where a damaged session's reads stop. Fails with
 /// [`TranscriptReadError::Refused`] for a run this daemon does not hold (`agent.run.notFound`)
 /// or one with no parent (`agent.run.notChild`), and with
@@ -329,7 +328,6 @@ fn set_child_run_summary(row: &mut TranscriptReadRow, summary: ChildRunSummary) 
 pub(crate) fn expand_child_run<DamagedFrom>(
     reader: &Connection,
     read_damaged_from_sequence: &DamagedFrom,
-    driver_of: &ProviderDriverLookup,
     request: &TranscriptChildRunExpandRequest,
     observed_at: &WireInstant,
     parse: BlockParse,
@@ -389,7 +387,6 @@ where
         let rows = project_window(
             reader,
             read_damaged_from_sequence,
-            driver_of,
             &session_id,
             &stretch,
             head,
@@ -493,7 +490,6 @@ mod tests {
         expand_child_run(
             &log.session_log.reader(),
             &|_: &SessionId| None,
-            &|_| None,
             &request,
             &WireInstant::now(),
             MARKDOWN_PARSE,
@@ -544,13 +540,7 @@ mod tests {
                     }
                 }))
                 .expect("the test sets its authorizer");
-            read_transcript_window(
-                &reader,
-                &|_: &SessionId| None,
-                &|_| None,
-                &request,
-                MARKDOWN_PARSE,
-            )
+            read_transcript_window(&reader, &|_: &SessionId| None, &request, MARKDOWN_PARSE)
         };
         let refused = read_refusing(true);
         assert!(

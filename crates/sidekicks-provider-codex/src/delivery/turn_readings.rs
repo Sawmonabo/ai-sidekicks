@@ -7,16 +7,11 @@ use std::collections::HashMap;
 use serde_json::{Map, Value};
 use sidekicks_contracts::turn::{ProviderTurnId, TurnTask, TurnTaskState, TurnTasksUpdate};
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_provider::driver::task_list::{
-    ListedTask, TaskListChange, TaskListFold, ToolCallRecord,
-};
+use sidekicks_provider::driver::task_list::{ListedTask, TaskListChange, TaskListFold};
 use sidekicks_provider::record_readers::read_non_empty_string;
 
 use crate::delivery::frames::{CodexFrameDispatch, find_turn_run_id};
 use crate::session::state::CodexSessionRecord;
-
-/// Codex's plan tool, whose call carries the whole plan as its input.
-const CODEX_PLAN_TOOL_NAME: &str = "update_plan";
 
 /// The readings of each live turn of a session's own conversation, by turn id; each leaves with
 /// its turn's end.
@@ -98,22 +93,6 @@ pub(crate) fn deliver_codex_plan_update(
             tasks,
         });
     }
-}
-
-/// What one Codex tool call does to the agent's task list: an `update_plan` call reseeds the list
-/// from the plan its input carries, a failed call or one with no readable plan changing nothing;
-/// `None` for any other tool.
-pub(crate) fn read_codex_task_list_change(call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
-    if call.tool_name != CODEX_PLAN_TOOL_NAME {
-        return None;
-    }
-    let is_failed = call.result.is_some() && !call.is_success;
-    let plan = call.input.and_then(|input| input.get("plan"));
-    Some(
-        plan.filter(|_| !is_failed)
-            .and_then(read_codex_plan)
-            .map_or(TaskListChange::Nothing, TaskListChange::Reseeded),
-    )
 }
 
 // A plan as Codex sends it, `[{step, status}]`, read as the whole list it sets; an entry with no

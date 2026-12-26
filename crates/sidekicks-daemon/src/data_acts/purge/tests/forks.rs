@@ -6,7 +6,6 @@ use std::sync::Arc;
 use rusqlite::Connection;
 use serde_json::json;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::event_cursor::encode_event_cursor;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
@@ -125,7 +124,6 @@ async fn rebuild_directory_row(fixture: &PurgeFixture, session_id: SessionId) {
     let session_events = Arc::new(SessionService::new(
         Arc::clone(&reads),
         Arc::new(|_: &SessionId| None),
-        Arc::new(|_: &ProviderId| None),
     ));
     ProjectionRebuildService::new(
         reads,

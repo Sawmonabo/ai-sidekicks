@@ -108,6 +108,7 @@ type ToolCallHeading = {
   mcpServerLabel?: string; // the server as reported separately by the provider
   toolArgumentSummary?: string[]; // ordered parts for arguments without a typed subject
   taskId?: string; // only a held call's ending, including stop or failure
+  taskList?: true; // only a native operation on the issuing agent's task list
   advisor?: AdvisorCall; // only a native consultation
   action?: ToolCallAction;
 };

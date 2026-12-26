@@ -13,7 +13,6 @@ use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
 use sidekicks_ipc::registry::{Dispatch, MethodRegistry, MethodRegistryBuilder, RegistrationError};
 use sidekicks_mcp::client::McpClient;
-use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_queue::provider_session::auto_memory::SessionInspector;
 use sidekicks_recovery::damaged_history::DamagedHistory;
 use sidekicks_recovery::status::RecoveryStatusTracker;
@@ -172,8 +171,6 @@ pub(crate) struct MethodTableServices {
     pub(crate) tool_call_statuses: Arc<ToolCallStatuses>,
     /// Each session's latest context reading, which the context subscription follows.
     pub(crate) context_readings: Arc<ContextReadings>,
-    /// Every driver, which the session event subscription reads each provider's descriptor from.
-    pub(crate) providers: Arc<ProviderRegistry>,
     /// Provider command checks shared with install jobs.
     pub(crate) installations: Arc<crate::ipc::handlers::driver::installation::Installations>,
     /// The event log, which the session and run-state subscriptions read.
@@ -364,7 +361,7 @@ pub(crate) fn register_method_tables(
     register_import_methods(builder, services.imports)?;
     register_session_list(builder, services.list_feed)?;
     register_mcp_methods(builder, services.mcp_methods)?;
-    register_session_event_subscribe(builder, services.event_log, Arc::clone(&services.providers))?;
+    register_session_event_subscribe(builder, services.event_log)?;
     register_session_draft(builder, Arc::clone(&services.drafts))?;
     register_session_read(
         builder,

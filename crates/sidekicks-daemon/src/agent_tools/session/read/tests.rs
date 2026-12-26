@@ -8,7 +8,6 @@ use sidekicks_agent::tools::session::SessionReference;
 use sidekicks_agent::tools::session::errors::{SharedNameHolder, shared_name};
 use sidekicks_agent::tools::session::read::{SessionReadArguments, position_unknown, rest_of_row};
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::content::TranscriptBodyReadResponse;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -459,11 +458,7 @@ fn directory_and_sessions(database: &TestDatabase) -> (SessionDirectory, Session
         ])),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
     };
-    let sessions = SessionService::new(
-        pool,
-        Arc::new(|_: &SessionId| None),
-        Arc::new(|_: &ProviderId| None),
-    );
+    let sessions = SessionService::new(pool, Arc::new(|_: &SessionId| None));
     (directory, sessions)
 }
 

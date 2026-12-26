@@ -338,6 +338,7 @@ impl BackgroundResult {
             session_id,
             run_id: held.run_id,
             tool_name: held.tool_name.clone(),
+            task_list: None,
             advisor: None,
             tool_word: held.heading.word.clone(),
             mcp_server_label: held.heading.server.clone(),

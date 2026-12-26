@@ -5,9 +5,7 @@ use sidekicks_contracts::method::Method as _;
 use sidekicks_ipc::call_fixtures::{context, request};
 use sidekicks_ipc::registry::{Dispatch as _, EncodedFeed, Reply};
 use sidekicks_ipc::stream::feed::CreditGate;
-use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::task_list::TaskListChange;
-use sidekicks_provider::driver::test_registry::{new_run_id, registry_of_first_provider};
+use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_session::run::engine::test_fixture::insert_run;
 use sidekicks_session::transcript::test_log::{
     STALLING_TEXT, stalling_parse, wire_block_starts, wire_message,
@@ -34,8 +32,7 @@ async fn the_catch_up_reads_past_its_first_page_only_once_the_lane_has_credit_th
         pin(&log, session_id).await;
     }
     let mut builder = MethodRegistryBuilder::new();
-    register_session_event_subscribe(&mut builder, Arc::clone(&log), no_drivers())
-        .expect("the method registers");
+    register_session_event_subscribe(&mut builder, Arc::clone(&log)).expect("the method registers");
     let reply = builder
         .freeze()
         .dispatch(
@@ -105,8 +102,7 @@ async fn event_subscribe_places_pieces_in_their_row_across_cut_frames_and_from_i
         (row_id.clone(), offset, json!(body))
     };
 
-    let record =
-        SessionEventRecord::new(Arc::clone(&log), no_drivers(), session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
     let first = record
         .read_after(&start, 64)
         .await
@@ -122,8 +118,7 @@ async fn event_subscribe_places_pieces_in_their_row_across_cut_frames_and_from_i
         .expect("the frame reads");
     assert_eq!(pieces_of(&next)[0], placed(kept));
 
-    let opened_inside =
-        SessionEventRecord::new(Arc::clone(&log), no_drivers(), session_id, MARKDOWN_PARSE);
+    let opened_inside = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
     let inside = opened_inside
         .read_after(&first.changes[2].cursor, 1)
         .await
@@ -176,8 +171,7 @@ async fn event_subscribe_sends_a_patch_bearing_completion_once_whole_and_no_part
         .await
         .expect("the session's start reads");
 
-    let record =
-        SessionEventRecord::new(Arc::clone(&log), no_drivers(), session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
     let page = record
         .read_after(&start, 64)
         .await
@@ -209,8 +203,7 @@ async fn event_subscribe_sends_each_rows_block_starts_and_a_failed_cut_fails_its
         .await
         .expect("the session's start reads");
 
-    let record =
-        SessionEventRecord::new(Arc::clone(&log), no_drivers(), session_id, stalling_parse);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, stalling_parse);
     let page = record
         .read_after(&start, 64)
         .await
@@ -269,8 +262,7 @@ async fn event_subscribe_sends_a_message_rows_starts_once_across_a_plan_block_in
         .read_follow_start(session_id, FollowStart::StartOfLog)
         .await
         .expect("the session's start reads");
-    let record =
-        SessionEventRecord::new(Arc::clone(&log), no_drivers(), session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
     let before = record
         .read_after(&start, 64)
         .await
@@ -289,8 +281,7 @@ async fn event_subscribe_sends_a_message_rows_starts_once_across_a_plan_block_in
         .read_after(between_cursor, 64)
         .await
         .expect("the frame reads");
-    let opened_between =
-        SessionEventRecord::new(Arc::clone(&log), no_drivers(), session_id, MARKDOWN_PARSE);
+    let opened_between = SessionEventRecord::new(Arc::clone(&log), session_id, MARKDOWN_PARSE);
     let inside = opened_between
         .read_after(between_cursor, 64)
         .await
@@ -352,19 +343,7 @@ async fn a_read_ending_in_a_task_list_call_reads_through_it() {
     let log = open_log(&database, None).await.service;
     let session_id = test_session_id();
     let run_id = new_run_id();
-    let providers = {
-        let mut driver = MockProviderDriver::new();
-        driver
-            .expect_task_list_change()
-            .returning(|call| (call.tool_name == "task-list").then_some(TaskListChange::Nothing));
-        Arc::new(registry_of_first_provider(Arc::new(driver)))
-    };
-    let provider = providers
-        .drivers()
-        .next()
-        .map(|(provider, _)| provider.clone())
-        .expect("the table has a provider");
-    insert_lead(&database, session_id, provider.as_str());
+    insert_lead(&database, session_id, "test-provider");
     insert_run(&database, session_id, run_id, "running");
     pin(&log, session_id).await;
     let task_list_call = serde_json::from_value(json!({
@@ -373,6 +352,7 @@ async fn a_read_ending_in_a_task_list_call_reads_through_it() {
             "sessionId": session_id,
             "runId": run_id,
             "toolName": "task-list",
+            "taskList": true,
             "toolCallId": "task-list-call",
         },
     }))
@@ -389,7 +369,7 @@ async fn a_read_ending_in_a_task_list_call_reads_through_it() {
         .expect("the session's start reads");
     // The lead's creation, the pin, then the call.
     let through_task_list = encode_event_cursor(2).expect("a sequence is a cursor");
-    let record = SessionEventRecord::new(log, providers, session_id, MARKDOWN_PARSE);
+    let record = SessionEventRecord::new(log, session_id, MARKDOWN_PARSE);
 
     let whole = record.read_after(&start, 64).await.expect("the page reads");
     let tail = record
@@ -407,13 +387,6 @@ async fn a_read_ending_in_a_task_list_call_reads_through_it() {
     assert_eq!(tail.changes, []);
     assert_eq!(tail.read_through, Some(through_task_list));
     assert!(tail.is_cut_short);
-}
-
-/// A table of providers no session in these tests runs on.
-fn no_drivers() -> Arc<ProviderRegistry> {
-    Arc::new(registry_of_first_provider(Arc::new(
-        MockProviderDriver::new(),
-    )))
 }
 
 async fn pin(log: &EventLogService, session_id: SessionId) {
@@ -525,7 +498,6 @@ fn window_starts(database: &TestDatabase, session_id: SessionId) -> HashMap<Stri
     let page = read_transcript_window(
         &database.reader(),
         &|_: &SessionId| None,
-        &|_| None,
         &request,
         MARKDOWN_PARSE,
     )

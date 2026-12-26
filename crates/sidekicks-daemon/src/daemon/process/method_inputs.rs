@@ -758,7 +758,6 @@ pub(crate) async fn register_method_inputs(
             turn_readings: Arc::clone(&session.turn_readings),
             tool_call_statuses: Arc::clone(&session.tool_call_statuses),
             context_readings: Arc::clone(&session.context_readings),
-            providers: Arc::clone(&registry),
             installations: Arc::clone(&providers.installations),
             event_log: Arc::clone(&database.event_log),
             mcp_methods: McpMethodSources {
