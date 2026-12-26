@@ -35,7 +35,7 @@ const WHEN_PANE_FOCUSED = "sessionActive && paneFocused";
 
 /** The session header's pane commands. */
 const TOGGLE_REVIEW_COMMAND_ID = "paneLayout.toggleReview";
-const OPEN_PREVIEW_COMMAND_ID = "paneLayout.openPreview";
+const PREVIEW_COMMAND_ID = "paneLayout.openPreview";
 const TOGGLE_AGENTS_COMMAND_ID = "paneLayout.toggleAgents";
 const WHEN_AGENTS_VISIBLE = "sessionActive && sidekicksBadgeVisible";
 
@@ -69,7 +69,7 @@ const PANE_LAYOUT_KEY_BINDINGS: readonly Keybinding[] = [
   },
   ...[
     { chord: "$mod+Shift+g", commandId: TOGGLE_REVIEW_COMMAND_ID },
-    { chord: "$mod+Shift+b", commandId: OPEN_PREVIEW_COMMAND_ID },
+    { chord: "$mod+Shift+b", commandId: PREVIEW_COMMAND_ID },
     { chord: "$mod+Shift+t", commandId: "paneLayout.toggleTerminal" },
     { chord: "$mod+i", commandId: OPEN_INSPECTOR_COMMAND.id },
   ].map((binding) => ({ ...binding, when: WHEN_SESSION_ACTIVE, allowInTextInput: true })),
@@ -204,10 +204,10 @@ function paneLayoutPaletteCommands(mounted: MountedPaneLayouts): readonly Comman
       run: perform("toggleAgents"),
     },
     paneCommand("preview", {
-      id: OPEN_PREVIEW_COMMAND_ID,
+      id: PREVIEW_COMMAND_ID,
       title: "Preview",
-      description: "Opens the Preview pane for this session.",
-      name: "Open Preview",
+      description: "Opens or closes the Preview pane, while this session has a page to show.",
+      actPhrase: "opens or closes Preview",
       group: PANE_LAYOUT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       keywords: ["pane", "browser", "dev server"],

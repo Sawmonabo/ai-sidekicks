@@ -4,7 +4,8 @@ import type { GitDiffSummaryResponse } from "@ai-sidekicks/contracts/git/local";
 export interface SessionPaneControl {
   readonly button?: React.RefObject<HTMLButtonElement | null>;
   readonly reason: string | undefined;
-  readonly run: () => void;
+  /** Only a header press supplies its button. A command keeps its own opener. */
+  readonly run: (opener?: HTMLButtonElement) => void;
 }
 
 /** The header button and the command share the same checkout and availability. */

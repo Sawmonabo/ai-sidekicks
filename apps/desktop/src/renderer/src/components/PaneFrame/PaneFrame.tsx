@@ -101,15 +101,16 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
       {hasHeader ? (
         <header className="meridian-pane__head" ref={registerDragHandle}>
           {props.onBack ? (
-            <button
-              type="button"
-              className="meridian-pane__control"
-              aria-label="Back"
-              data-reveal-control="back"
-              onClick={props.onBack}
-            >
-              <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
-            </button>
+            <HoverLabel text="Back" textRole="name">
+              <button
+                type="button"
+                className="meridian-pane__control"
+                data-reveal-control="back"
+                onClick={props.onBack}
+              >
+                <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} />
+              </button>
+            </HoverLabel>
           ) : (
             <span className="meridian-pane__kind">
               <Glyph name={GLYPH_BY_PANE_KIND[props.kind]} />
@@ -135,16 +136,13 @@ export function PaneFrame(props: PaneFrameProps): React.JSX.Element {
               </HoverLabel>
             ) : null}
             {fullWidth === undefined ? null : (
-              // A toggle keeps one name and carries its state in `aria-pressed`; only the hover
-              // title flips, and while held its words are spoken as the description.
               <HoverLabel
                 text={fullWidth.isHeld ? "Back to the side (Esc)" : "Full width"}
-                textRole={fullWidth.isHeld ? "description" : "spoken"}
+                textRole="name"
               >
                 <button
                   type="button"
                   className="meridian-pane__control"
-                  aria-label="Full width"
                   data-reveal-control="width"
                   aria-pressed={fullWidth.isHeld}
                   onClick={fullWidth.toggle}

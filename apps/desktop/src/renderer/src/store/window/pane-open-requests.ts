@@ -41,9 +41,11 @@ export interface PaneOpenRequest {
     | {
         readonly kind: "inspect-session";
         readonly action: "open" | "close" | "toggle";
-        /** A menu can navigate before the destination layout mounts. */
-        readonly isCurrent?: () => boolean;
       };
+  /** The originating press can expire before navigation or restore finishes. */
+  readonly isCurrent?: () => boolean;
+  /** Apply the press's side effects once its destination accepts it. */
+  readonly onTake?: () => void;
   readonly restoreFocus?: (() => void) | undefined;
   /** Only until the requested section or field mounts for this press. */
   readonly inspectorFocus?: InspectorFocus | undefined;
@@ -134,10 +136,10 @@ export class PaneOpenRequests {
    * while a toggle after an explicit open or close reverses it regardless of the save. */
   public request(press: PaneOpenRequest): void {
     const { sessionId, address } = press;
-    const held = this.#held.get(sessionId)?.address;
+    const held = this.#held.get(sessionId);
     const previous =
-      held?.kind === "inspect-session" && held.isCurrent?.() !== false
-        ? held.action
+      held?.address.kind === "inspect-session" && held.isCurrent?.() !== false
+        ? held.address.action
         : this.#inspectorReads.has(sessionId)
           ? "open"
           : undefined;
@@ -167,9 +169,17 @@ export class PaneOpenRequests {
       return undefined;
     }
     this.#held.delete(sessionId);
-    if (held.address.kind === "inspect-session" && held.address.isCurrent?.() === false)
-      return undefined;
+    if (held.isCurrent?.() === false) return undefined;
+    held.onTake?.();
     return held;
+  }
+
+  /** A canceled navigation may release only the press that started it, without delivering it. */
+  public discardRequest(request: PaneOpenRequest): void {
+    if (this.#held.get(request.sessionId) !== request) return;
+    this.#held.delete(request.sessionId);
+    if (this.#inspectorFocus.get(request.sessionId) === request)
+      this.#inspectorFocus.delete(request.sessionId);
   }
 
   /** The restored layout has taken the open and is now resolving its checkout. */
@@ -181,9 +191,9 @@ export class PaneOpenRequests {
 
   /** Retire the same press whether it is waiting for restore, reading, or awaiting focus. */
   public retireInspector(sessionId: string, leavingMount = false): void {
-    const held = this.#held.get(sessionId)?.address;
+    const held = this.#held.get(sessionId);
     // The destination can remount while this exact menu navigation is still current.
-    if (held?.kind === "inspect-session" && !(leavingMount && held.isCurrent?.()))
+    if (held?.address.kind === "inspect-session" && !(leavingMount && held.isCurrent?.()))
       this.#held.delete(sessionId);
     this.#inspectorFocus.delete(sessionId);
     const read = this.#inspectorReads.get(sessionId);

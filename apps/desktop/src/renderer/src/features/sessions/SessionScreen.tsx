@@ -10,6 +10,7 @@ import {
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { useReviewMenu } from "./header/hooks/useReviewMenu.js";
+import type { SessionPaneControls } from "./header/panes.js";
 import { usePreview } from "#renderer/services/daemon/session/hooks/usePreview.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type Clock } from "#renderer/lib/clock.js";
@@ -28,7 +29,7 @@ import { RunningCommands } from "./components/RunningCommands.js";
 import { SessionCatchUpLine } from "./components/SessionCatchUpLine.js";
 import { PaneBody } from "./pane-layout/components/PaneBody.js";
 import { usePaneLayoutStore } from "./pane-layout/hooks/usePaneLayoutStore.js";
-import { terminalPane, type SessionPane } from "./pane-layout/state.js";
+import type { SessionPane } from "./pane-layout/state.js";
 import { usePaneLayoutPersistence } from "./pane-layout/hooks/usePaneLayoutPersistence.js";
 import { usePaneOpenRequests } from "./pane-layout/hooks/usePaneOpenRequests.js";
 import {
@@ -163,12 +164,22 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   const terminalReason = isChat
     ? "Chats have no repository for a terminal. Convert to a project to open one."
     : undefined;
-  const showPane = useCallback(
-    (kind: "browser" | "terminal") => {
+  const togglePane = useCallback(
+    (kind: "browser" | "terminal", opener: HTMLButtonElement | undefined) => {
+      const docked = layout.snapshot().panes.find((pane) => pane.kind === kind);
+      if (docked) {
+        layout.close(docked.paneId);
+        return;
+      }
       const { sessionsTrackList } = props.frameStore.getState();
       if (sessionsTrackList !== undefined)
         props.frameStore.toggleSessionsTrackList(sessionsTrackList);
-      layout.open({ kind });
+      layout.open(
+        { kind },
+        {
+          restoreFocus: opener ? () => opener.focus({ preventScroll: true }) : undefined,
+        },
+      );
     },
     [layout, props.frameStore],
   );
@@ -179,26 +190,22 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     isReadOnly ? undefined : sessionStore,
     entry,
   );
-  const controls = useMemo(
+  const controls = useMemo<SessionPaneControls | undefined>(
     () =>
       entry === undefined
         ? undefined
         : {
             sessionId: entry.sessionId,
             review: isWorkflow ? undefined : review,
-            preview: { reason: previewReason, run: () => showPane("browser") },
+            preview: { reason: previewReason, run: (opener) => togglePane("browser", opener) },
             terminal: isWorkflow
               ? undefined
               : {
                   reason: terminalReason,
-                  run: () => {
-                    const pane = terminalPane(layout.snapshot().panes);
-                    if (pane) layout.close(pane.paneId);
-                    else showPane("terminal");
-                  },
+                  run: (opener) => togglePane("terminal", opener),
                 },
           },
-    [entry, review, isWorkflow, previewReason, terminalReason, layout, showPane],
+    [entry, review, isWorkflow, previewReason, terminalReason, togglePane],
   );
   const WorkflowSession = workflowSession.renderer();
   const composer = findComposerRenderers();

@@ -141,8 +141,10 @@ describe("the block's own keys", () => {
     act(() => {
       layout.setFullWidth(preview);
     });
-    // The toggle keeps its name and carries its state; only its hover title flips.
-    const toggle = within(paneFrameOf(block, preview)).getByRole("button", { name: "Full width" });
+    // The width control names the action it offers in both states.
+    const toggle = within(paneFrameOf(block, preview)).getByRole("button", {
+      name: "Back to the side (Esc)",
+    });
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     expect(toggle.getAttribute("data-hover-label")).toBe("Back to the side (Esc)");
 
@@ -154,6 +156,7 @@ describe("the block's own keys", () => {
 
     expect(layout.snapshot().fullWidthPaneId).toBeUndefined();
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("aria-label")).toBe("Full width");
     expect(toggle.getAttribute("data-hover-label")).toBe("Full width");
     expect(layout.snapshot().focusedPaneId).toBe(preview);
     expect([escapeEvent, focusEvent].map((event) => event.defaultPrevented)).toEqual([true, true]);

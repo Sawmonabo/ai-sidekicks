@@ -13,6 +13,7 @@ import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js
 import { projectOfSession } from "#renderer/store/projects/list.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { PaneLayoutStore } from "../../pane-layout/store.js";
 
 /** Keep only line counts in the header, leaving the whole patch to the open pane. */
@@ -33,7 +34,8 @@ export function useReviewMenu(
       ? entry.sessionId
       : undefined;
   const { state, read } = useWorkingChanges(bridge, store, sessionId, false);
-  const scope = useReadScope(store ?? frame, sessionId);
+  const { isCommandTarget } = useSessionViews();
+  const scope = useReadScope(store ?? frame, isCommandTarget ? sessionId : undefined);
   const host = useChangeRequests(
     bridge,
     sessionId,
@@ -57,6 +59,10 @@ export function useReviewMenu(
     async (requestNumber?: number) => {
       if (!store || !sessionId) return;
       const owner = scope.openRound();
+      const { lastOpened, focusedPaneId } = layout.snapshot();
+      const { sessionsTrackList, isModalDialogOpen } = frame.getState();
+      const document = button.current?.ownerDocument;
+      const origin = document?.activeElement;
       const refusal = await openReview(
         bridge,
         store,
@@ -64,6 +70,20 @@ export function useReviewMenu(
         owner.signal,
         requestNumber === undefined ? "resume" : { requestNumber },
         {
+          isCurrent: () => {
+            const latest = layout.snapshot();
+            if (
+              !owner.isCurrent ||
+              frame.getState().sessionsTrackList !== sessionsTrackList ||
+              latest.lastOpened !== lastOpened ||
+              (focusedPaneId !== undefined && latest.focusedPaneId !== focusedPaneId)
+            )
+              return false;
+            return (
+              document?.activeElement === origin ||
+              (isModalDialogOpen && (!origin?.isConnected || origin === document?.body))
+            );
+          },
           restoreFocus: () => button.current?.focus({ preventScroll: true }),
           refresh: () => read?.refresh("user-request"),
         },
@@ -71,7 +91,7 @@ export function useReviewMenu(
       if (owner.isCurrent && current.current === store)
         frame.reportAct("open Review", refusal, sessionId);
     },
-    [store, sessionId, bridge, current, frame, read, scope],
+    [store, sessionId, bridge, current, frame, layout, read, scope],
   );
   const toggle = useCallback(() => {
     if (canRetry) {

@@ -172,7 +172,6 @@ export class PaneLayoutStore {
       nextFocus = focusedPaneId;
     }
     this.#commit({ panes: survivors, focusedPaneId: nextFocus, fullWidthPaneId: undefined });
-    if (focusedPaneId === paneId) closing.restoreFocus?.();
   }
 
   /** Focuses a pane. A pane id the layout does not hold changes nothing. */

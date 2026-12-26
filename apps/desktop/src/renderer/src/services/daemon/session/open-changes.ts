@@ -18,15 +18,20 @@ export function showReview(
   session: SessionStore,
   checkout: InspectedCheckout,
   destination: ReviewDestination,
-  restoreFocus?: () => void,
+  press?: ReviewPress,
 ): void {
-  session.composerRequests.review(destination);
-  const { sessionsTrackList } = frame.getState();
-  if (sessionsTrackList !== undefined) frame.toggleSessionsTrackList(sessionsTrackList);
+  const deliver = (): void => {
+    session.composerRequests.review(destination);
+    const { sessionsTrackList } = frame.getState();
+    if (sessionsTrackList !== undefined) frame.toggleSessionsTrackList(sessionsTrackList);
+  };
+  // A header press can still expire during restore. Closing the list earlier
+  // would move focus to the rail before the layout can check the opener.
+  if (!press) deliver();
   frame.paneOpenRequests.request({
     sessionId: session.sessionId,
     address: { kind: "diff", entity: checkout },
-    restoreFocus,
+    ...(press && { restoreFocus: press.restoreFocus, isCurrent: press.isCurrent, onTake: deliver }),
   });
 }
 
@@ -37,17 +42,17 @@ export function openReview(
   frame: WindowStore,
   owner: AbortSignal,
   destination: Exclude<ReviewDestination, { readonly value: unknown }>,
-  options?: { restoreFocus: () => void; refresh: () => void },
+  options?: ReviewPress & { refresh: () => void },
 ): Promise<Refusal | undefined> {
   return frame.paneOpenRequests.readFileOpen(session.sessionId, owner, async (signal) => {
     const checkout = await readSessionWorkspace(bridge, session.sessionId, { signal });
-    if (isReadAbandoned(signal)) return;
+    if (isReadAbandoned(signal) || options?.isCurrent() === false) return;
     if (checkout.status === "refused") return checkout.refusal;
     if (!checkout.value) {
       options?.refresh();
       return missingWorkingFolderRefusal();
     }
-    showReview(frame, session, checkout.value, destination, options?.restoreFocus);
+    showReview(frame, session, checkout.value, destination, options);
   });
 }
 
@@ -90,4 +95,10 @@ export async function openChanges(
     { kind: "workspace", id: checkout.workspaceId },
     { ...reply, checkout, ...(file && { file }) },
   );
+}
+
+/** The header press must still own the open at checkout and again after layout restore. */
+interface ReviewPress {
+  readonly isCurrent: () => boolean;
+  readonly restoreFocus: () => void;
 }

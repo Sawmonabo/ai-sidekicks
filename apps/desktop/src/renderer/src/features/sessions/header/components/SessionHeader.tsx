@@ -7,6 +7,7 @@ import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { SessionConversion } from "../../components/SessionConversion.js";
 import { SessionName } from "../../components/SessionName.js";
@@ -65,7 +66,7 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
         )}
         {review && (
           <PaneButton
-            label="Review"
+            kind="diff"
             control={review}
             hint={review.canRetry ? "Couldn't load review · Try again" : undefined}
           >
@@ -86,12 +87,12 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
           </PaneButton>
         )}
         {controls && (
-          <PaneButton label="Preview" control={controls.preview}>
+          <PaneButton kind="browser" control={controls.preview}>
             <Glyph name="globe" />
           </PaneButton>
         )}
         {controls?.terminal && (
-          <PaneButton label="Terminal" control={controls.terminal}>
+          <PaneButton kind="terminal" control={controls.terminal}>
             <Glyph name="terminal" />
           </PaneButton>
         )}
@@ -117,28 +118,34 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
 }
 
 function PaneButton({
-  label,
+  kind,
   control,
   hint,
   children,
 }: {
-  readonly label: string;
+  readonly kind: "diff" | "browser" | "terminal";
   readonly hint?: string | undefined;
   readonly control: SessionPaneControl;
   readonly children: ReactNode;
 }): React.JSX.Element {
+  const { paneWindows } = useSessionViews();
+  const title = TITLE_BY_PANE_KIND[kind];
+  const help = control.reason ?? hint;
+  const label =
+    help === undefined && paneWindows?.detachedAddress(kind)
+      ? `${title} · in its own window`
+      : title;
   return (
-    <HoverLabel
-      textRole={control.reason || hint ? "description" : "spoken"}
-      text={control.reason ?? hint ?? label}
-    >
+    <HoverLabel textRole={help === undefined ? "name" : "description"} text={help ?? label}>
       <button
         ref={control.button}
         type="button"
-        aria-label={label}
+        aria-label={help === undefined ? undefined : label}
         className="meridian-session-header__pane"
         aria-disabled={control.reason !== undefined}
-        onClick={control.reason === undefined ? control.run : undefined}
+        onClick={
+          control.reason === undefined ? (event) => control.run(event.currentTarget) : undefined
+        }
       >
         {children}
       </button>

@@ -27,7 +27,7 @@ export function openSessionPane(
         const route = destination.getState().route;
         destination.paneOpenRequests.request({
           ...request,
-          address: { ...address, isCurrent: () => destination.getState().route === route },
+          isCurrent: () => destination.getState().route === route,
         });
       },
       pressedControl,

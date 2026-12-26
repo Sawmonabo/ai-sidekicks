@@ -77,7 +77,7 @@ export interface SessionPaneLayoutProps {
 export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Element {
   const { layout } = props;
   const state = usePaneLayoutState(layout);
-  const { paneWindows, isFocused } = useSessionViews();
+  const { paneWindows, isFocused, isCommandTarget } = useSessionViews();
   const detach = useCallback(
     (pane: SessionPane) => {
       const address = parsePaneAddress(pane.kind, pane.entity);
@@ -222,11 +222,9 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   // the view never moves the focus.
   const lastOpened = state.lastOpened;
   const drawnSinceSerialRef = useRef(lastOpened?.serial ?? 0);
-  const returnToConversation = useRef<{ paneId: string; element: HTMLElement } | undefined>(
-    undefined,
-  );
-  const openedInspector =
-    state.panes.find((pane) => pane.paneId === lastOpened?.paneId)?.kind === "inspector";
+  const liveOpeners = useRef(new Map<string, HTMLElement>());
+  const openedPane = state.panes.find((pane) => pane.paneId === lastOpened?.paneId);
+  const waitsForFocusReturn = keepsLiveOpener(openedPane?.kind);
   // Capture the opener synchronously. A mounted heading can take focus as soon
   // as the request is delivered, before the next React commit.
   useLayoutEffect(() => {
@@ -234,22 +232,28 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     return layout.subscribe(({ panes, lastOpened: next }) => {
       if (next === opened) return;
       opened = next;
-      if (!next || !panes.some((pane) => pane.paneId === next.paneId && pane.kind === "inspector"))
+      if (!next) return;
+      const pane = panes.find((candidate) => candidate.paneId === next.paneId);
+      if (!pane || !keepsLiveOpener(pane.kind)) return;
+      if (pane.restoreFocus) {
+        liveOpeners.current.delete(next.paneId);
         return;
-      const conversation = conversationRef.current;
-      const active = conversation?.ownerDocument.activeElement;
-      if (isHTMLElement(active) && conversation?.contains(active)) {
-        returnToConversation.current = { paneId: next.paneId, element: active };
+      }
+      const view = layoutRef.current;
+      const active = view?.ownerDocument.activeElement;
+      if (!isHTMLElement(active) || !view?.contains(active)) {
+        liveOpeners.current.delete(next.paneId);
       } else if (
-        !blockRef.current?.querySelector(paneSlotSelector(next.paneId))?.contains(active ?? null)
+        !blockRef.current?.querySelector(paneSlotSelector(next.paneId))?.contains(active)
       ) {
-        returnToConversation.current = undefined;
+        // A command can start in a sibling pane's field just as it can in the draft.
+        liveOpeners.current.set(next.paneId, active);
       }
     });
   }, [layout]);
   useLayoutEffect(() => {
     const block = blockRef.current;
-    if (lastOpened === undefined || block === null || openedInspector) {
+    if (lastOpened === undefined || block === null || waitsForFocusReturn) {
       return;
     }
     const slot = block.querySelector(paneSlotSelector(lastOpened.paneId));
@@ -260,20 +264,20 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       return;
     }
     revealInRow(block, slot, "pane-reveal");
-  }, [lastOpened, focusPaneFrame, openedInspector]);
+  }, [lastOpened, focusPaneFrame, waitsForFocusReturn]);
 
-  // Follow the palette's own focus restoration. If a section or a limit field
-  // already has focus in Inspector, leave the caret there.
-  useLayoutEffect(() => {
+  // The palette and the closing list restore focus in or just after their layout effects.
+  // Follow them once. A field that has already taken focus in the pane keeps it.
+  useEffect(() => {
     const block = blockRef.current;
     if (
       !block ||
-      !openedInspector ||
+      !waitsForFocusReturn ||
       !lastOpened ||
       lastOpened.serial <= drawnSinceSerialRef.current
     )
       return;
-    if (!isFocused) {
+    if (!isFocused || !isCommandTarget) {
       drawnSinceSerialRef.current = lastOpened.serial;
       return;
     }
@@ -282,6 +286,8 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     queueMicrotask(() => {
       if (!current) return;
       drawnSinceSerialRef.current = lastOpened.serial;
+      const latest = layout.snapshot();
+      if (latest.lastOpened !== lastOpened || latest.focusedPaneId !== lastOpened.paneId) return;
       const slot = block.querySelector(paneSlotSelector(lastOpened.paneId));
       if (!slot) return;
       const active = block.ownerDocument.activeElement;
@@ -289,41 +295,68 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         revealInRow(block, slot, "pane-reveal");
         return;
       }
-      if (isHTMLElement(active) && conversationRef.current?.contains(active)) {
-        returnToConversation.current = { paneId: lastOpened.paneId, element: active };
+      if (
+        !openedPane?.restoreFocus &&
+        isHTMLElement(active) &&
+        layoutRef.current?.contains(active)
+      ) {
+        liveOpeners.current.set(lastOpened.paneId, active);
       }
       focusPaneFrame(lastOpened.paneId);
     });
     return () => {
       current = false;
     };
-  }, [lastOpened, focusPaneFrame, isFocused, openedInspector, props.isModalDialogOpen]);
+  }, [
+    layout,
+    lastOpened,
+    focusPaneFrame,
+    isFocused,
+    isCommandTarget,
+    openedPane,
+    waitsForFocusReturn,
+    props.isModalDialogOpen,
+  ]);
 
-  // A pane closed while it held the window's focus hands it to the pane the layout now focuses,
-  // rather than leaving it on the document's body.
+  // Only after the close commits is the opener visible again under a full-width pane.
   const focusedPaneId = state.focusedPaneId;
+  const mountedLayout = useRef(state);
   useLayoutEffect(() => {
+    const before = mountedLayout.current;
+    mountedLayout.current = state;
+    if (before.panes === state.panes) return;
     const holder = focusHolderPaneIdRef.current;
-    const activeElement = layoutRef.current?.ownerDocument.activeElement;
+    const opener = holder && liveOpeners.current.get(holder);
+    for (const id of liveOpeners.current.keys()) {
+      if (!state.panes.some((pane) => pane.paneId === id)) liveOpeners.current.delete(id);
+    }
+    if (!holder || state.panes.some((pane) => pane.paneId === holder)) return;
+    focusHolderPaneIdRef.current = undefined;
+    const owner = layoutRef.current?.ownerDocument;
     if (
-      holder === undefined ||
-      state.panes.some((pane) => pane.paneId === holder) ||
+      !owner ||
+      !isFocused ||
+      !isCommandTarget ||
       // Focus the person already moved elsewhere stays where they put it.
-      (activeElement?.isConnected === true && activeElement !== activeElement.ownerDocument.body)
+      (owner.activeElement && owner.activeElement !== owner.body)
     ) {
       return;
     }
-    focusHolderPaneIdRef.current = undefined;
-    const previous = returnToConversation.current;
-    if (previous?.paneId === holder) {
-      returnToConversation.current = undefined;
-      if (previous.element.isConnected) {
-        previous.element.focus({ preventScroll: true });
-        return;
+    // A divider can have selected a neighbor without moving the old pane's caret.
+    if (before.focusedPaneId === holder) {
+      const closed = before.panes.find((pane) => pane.paneId === holder);
+      if (closed?.restoreFocus) closed.restoreFocus();
+      else if (opener && layoutRef.current?.contains(opener)) {
+        opener.focus({ preventScroll: true });
+        const source = opener.closest(paneSlotSelector());
+        const block = blockRef.current;
+        if (source && block?.contains(source) && owner.activeElement === opener)
+          revealInRow(block, source, "pane-reveal");
       }
     }
-    if (focusedPaneId !== undefined) focusPaneFrame(focusedPaneId);
-  }, [state.panes, focusedPaneId, focusPaneFrame]);
+    if (focusedPaneId !== undefined && (!owner.activeElement || owner.activeElement === owner.body))
+      focusPaneFrame(focusedPaneId);
+  }, [state, isFocused, isCommandTarget, focusedPaneId, focusPaneFrame]);
 
   const onBlockFocus = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     focusHolderPaneIdRef.current =
@@ -564,4 +597,8 @@ const LIVE_TERMINAL_HEIGHT_PROPERTY = "--meridian-terminal-pane-height-live";
 interface PaneBlockStyle extends React.CSSProperties {
   readonly "--meridian-pane-row-floor": string;
   readonly "--meridian-terminal-pane-height"?: string;
+}
+
+function keepsLiveOpener(kind: SessionPane["kind"] | undefined): boolean {
+  return kind === "inspector" || kind === "browser" || kind === "terminal" || kind === "diff";
 }

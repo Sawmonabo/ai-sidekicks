@@ -335,7 +335,8 @@ export class WindowStores {
     };
     hold();
     const stopFollowing = openWindows.subscribe(hold);
-    const stopForwarding = this.#requests.onArrival(({ sessionId, address, returnToEnd }) => {
+    const stopForwarding = this.#requests.onArrival((request) => {
+      const { sessionId, address, returnToEnd } = request;
       if (returnToEnd) return;
       const origin = this.#usedLastFirst[0]?.store;
       if (!origin?.getState().detachedPane || origin.activeSessionId !== sessionId) return;
@@ -346,9 +347,7 @@ export class WindowStores {
         return;
       }
       origin.navigate(sessionRoute(sessionId, undefined), {
-        afterCancel: () => {
-          this.#requests.takeRequest(sessionId);
-        },
+        afterCancel: () => this.#requests.discardRequest(request),
       });
     });
     return () => {
