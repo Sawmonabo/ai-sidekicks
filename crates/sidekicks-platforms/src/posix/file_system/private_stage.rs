@@ -187,6 +187,61 @@ impl<'a> StagingFolder<'a> {
     }
 }
 
+impl HeldFolder {
+    /// Read a socket in this private directory, refusing links, another owner,
+    /// a mount crossing or a changed directory.
+    pub fn socket_facts(&self, folder: &Path, name: &Path) -> io::Result<FileFacts> {
+        crate::held_folder::check_child_name(name.as_os_str())?;
+        self.require_named_entry(folder)?;
+        verify_private_parent(&self.folder)?;
+        let facts = socket_facts_at(&self.folder, name)?;
+        self.require_named_entry(folder)?;
+        Ok(facts)
+    }
+
+    /// Claim only the selected socket after rechecking its authorization.
+    /// Restore a displaced entry when possible and fail on any change.
+    pub fn remove_selected_socket(
+        &self,
+        folder: &Path,
+        name: &Path,
+        expected: FileFacts,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        verify_facts(expected, self.socket_facts(folder, name)?, false)?;
+        let stage = StagingFolder::create(&self.folder, staging_name()?)?;
+        check()?;
+        stage.retire_checked(name, Some(expected), |parent, entry, moved| {
+            self.require_named_entry(folder)?;
+            verify_private_parent(&self.folder)?;
+            verify_facts(expected, socket_facts_at(parent, entry)?, moved)
+        })
+    }
+}
+
+fn socket_facts_at(parent: &File, name: &Path) -> io::Result<FileFacts> {
+    use crate::posix::file_facts::nanoseconds;
+
+    let entry = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if entry.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        || entry.st_uid != nix::unistd::getuid().as_raw()
+        || entry.st_nlink != 1
+        || entry.st_dev != nix::sys::stat::fstat(parent)?.st_dev
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(FileFacts {
+        identity: EntryIdentity {
+            volume: crate::open_file_identity(parent)?.volume,
+            file: u128::from(entry.st_ino),
+        },
+        size: u64::try_from(entry.st_size).map_err(io::Error::other)?,
+        link_count: 1,
+        modified: nanoseconds(entry.st_mtime, entry.st_mtime_nsec),
+        changed: nanoseconds(entry.st_ctime, entry.st_ctime_nsec),
+    })
+}
+
 impl WritePermissions<'_> {
     fn is_private_stage(self) -> bool {
         match self {

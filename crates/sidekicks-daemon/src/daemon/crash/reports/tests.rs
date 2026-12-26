@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rstest::rstest;
 use sidekicks_contracts::machine::settings::MachineSettingsChange;
-use sidekicks_platforms::harness_test_name;
+use sidekicks_platforms::{create_missing_private_folders, harness_test_name};
 use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio_util::sync::CancellationToken;
 
@@ -18,8 +18,8 @@ use super::{
     read_crash_reports,
 };
 use crate::daemon::crash::monitor::{
-    CRASH_DUMPS_FOLDER_NAME, DUMP_EXTENSION, PANIC_RECORD_SUFFIX, attach_crash_handler,
-    connect_crash_monitor, crash_monitor_socket_path, partial_dump_name, serve_crash_monitor,
+    CRASH_DUMPS_FOLDER_NAME, DUMP_EXTENSION, MonitorRun, MonitorSocket, PANIC_RECORD_SUFFIX,
+    attach_crash_handler, connect_crash_monitor, partial_dump_name, serve_crash_monitor,
 };
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::panic_hook::{install_panic_hook, send_panics_to_monitor};
@@ -28,6 +28,7 @@ use crate::daemon::service_log::CRASH_REPORTS_FOLDER_NAME;
 // The child's crash, its monitor's socket and its data folder, passed to the crashing child; the
 // socket alone marks the monitor child, which serves it as the daemon's own monitor process does.
 const CHILD_CRASH: &str = "SIDEKICKS_TEST_CRASH";
+const CHILD_MONITOR: &str = "SIDEKICKS_TEST_CRASH_MONITOR_PID";
 const CHILD_SOCKET: &str = "SIDEKICKS_TEST_CRASH_SOCKET";
 const CHILD_DATA_FOLDER: &str = "SIDEKICKS_TEST_CRASH_DATA_FOLDER";
 
@@ -61,7 +62,8 @@ async fn crashes_become_stripped_reports_and_none_while_off() {
         let data_folder =
             PathBuf::from(std::env::var_os(CHILD_DATA_FOLDER).expect("the folder is passed"));
         let data = RemovalRoot::open(&data_folder).expect("the data folder opens");
-        serve_crash_monitor(Path::new(&socket), &data).expect("the monitor serves its child");
+        let socket = MonitorSocket::open(Path::new(&socket)).expect("the attempt opens");
+        serve_crash_monitor(&socket, &data).expect("the monitor serves its child");
         return;
     }
     let scratch = tempfile::tempdir().expect("a scratch folder");
@@ -372,16 +374,19 @@ fn child_command() -> Command {
 fn crash_a_child(crash: &str, data_folder: &Path) {
     // A folder per child, so each monitor has its own socket.
     let run_folder = data_folder.join(crash);
-    fs::create_dir_all(&run_folder).expect("the run folder is made");
-    let socket = crash_monitor_socket_path(&run_folder, std::process::id());
+    create_missing_private_folders(&run_folder).expect("the run folder is made");
+    let socket = MonitorRun::new(run_folder)
+        .create(&CancellationToken::new())
+        .expect("the socket is reserved");
     let mut monitor = child_command()
-        .env(CHILD_SOCKET, &socket)
+        .env(CHILD_SOCKET, socket.path())
         .env(CHILD_DATA_FOLDER, data_folder)
         .spawn()
         .expect("the monitor runs");
     let status = child_command()
         .env(CHILD_CRASH, crash)
-        .env(CHILD_SOCKET, &socket)
+        .env(CHILD_MONITOR, monitor.id().to_string())
+        .env(CHILD_SOCKET, socket.path())
         .env(CHILD_DATA_FOLDER, data_folder)
         .status()
         .expect("the child runs");
@@ -410,13 +415,19 @@ fn crash_as_the_child(crash: &str) -> ! {
         thread::sleep(CHILD_CONNECT_WAIT);
         give_up.cancel();
     });
-    let client =
-        Arc::new(connect_crash_monitor(&socket, &connect_stop).expect("the monitor answers"));
-    let _handler = attach_crash_handler(Arc::clone(&client)).expect("the handler attaches");
+    let socket = MonitorSocket::open(&socket).expect("the attempt opens");
+    let monitor = std::env::var(CHILD_MONITOR)
+        .expect("a monitor pid")
+        .parse()
+        .expect("the pid reads");
+    let client = Arc::new(
+        connect_crash_monitor(&socket, monitor, &connect_stop).expect("the monitor answers"),
+    );
+    let handler = attach_crash_handler(Arc::clone(&client), monitor).expect("the handler attaches");
     if crash == "panic" {
         let root = RemovalRoot::open(&data_folder).expect("the data folder opens");
         install_panic_hook(&root, None);
-        send_panics_to_monitor(client);
+        let _monitor = send_panics_to_monitor(handler, client);
         panic!(
             "session {SESSION_ID} failed reading {PRIVATE_FOLDER}/main.rs:12:5 with key \
              {PLANTED_API_KEY} and Authorization: Bearer {PLANTED_BEARER_TOKEN} from \

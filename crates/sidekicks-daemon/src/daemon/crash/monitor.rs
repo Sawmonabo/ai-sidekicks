@@ -1,4 +1,5 @@
-//! The service starts its crash monitor with `minidump <socket> <data identity>`
+//! The service starts its crash monitor with
+//! `minidump <socket> <data identity> <socket folder identity>`
 //! to write its dump when it crashes. The service connects
 //! to it in the background, however long its start takes, and attaches the crash handler, which
 //! asks the monitor for the dump on a crash; a panic first sends its message and place, which the
@@ -10,7 +11,6 @@
 //! port is named, and a service that reaches it in between is dropped by the handshake and tries
 //! again.
 
-use std::error::Error;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,20 +25,21 @@ use crash_handler::{CrashContext, CrashEventResult, CrashHandler, make_crash_eve
 use minidumper::{Client, Server, SocketName};
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    EntryIdentity, HeldTemporary, SocketPathEntry, SocketPathRefused,
-    check_unix_domain_socket_path, pin_running_process, read_unix_domain_socket_path_entry,
+    EntryIdentity, HeldTemporary, SocketPathRefused, check_unix_domain_socket_path,
 };
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use tokio_util::sync::CancellationToken;
 
 mod dump;
+mod socket;
+
+pub(crate) use socket::{MonitorRun, MonitorSocket, crash_monitor_socket_path};
 
 /// Start the daemon's own program as the crash monitor. The socket path and
-/// the identity of the service's open data folder follow this word.
+/// the identities of the held data and socket folders follow this word.
 pub(crate) const CRASH_MONITOR_MODE: &str = "minidump";
 
 /// The folder of crash dumps in the data folder, the service's and the app's alike.
@@ -65,9 +66,6 @@ pub(crate) const PANIC_RECORD_MAX_BYTES: usize = 60 * 1024;
 
 // The suffix of a dump being written.
 const DUMP_IN_PROGRESS_SUFFIX: &str = ".partial";
-
-// The start of a monitor socket's name; the process id of the service it serves follows.
-const MONITOR_SOCKET_PREFIX: &str = "crash-";
 
 // How often the service tries to reach a monitor that is still starting.
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -119,6 +117,15 @@ pub(crate) enum CrashMonitorError {
         /// Why.
         #[source]
         source: io::Error,
+    },
+    /// Both publication and removal of the known socket failed.
+    #[error("the crash monitor could not record its bind and cleanup failed: {removal}")]
+    BindingCleanup {
+        /// Why publication failed.
+        #[source]
+        source: io::Error,
+        /// Why the bound socket could not be removed.
+        removal: io::Error,
     },
     /// The dumps folder could not be made.
     #[error("the crash dumps folder {} could not be made", path.display())]
@@ -173,8 +180,8 @@ struct DumpWriter {
 /// Run the monitor for a socket and the data directory held by its parent.
 /// Exit with a diagnostic for invalid arguments or a failed selection or server.
 pub(crate) fn run_crash_monitor(arguments: &[OsString]) -> ExitCode {
-    let [socket_path, identity] = arguments else {
-        write_error_line("the crash monitor needs its socket path and data folder identity");
+    let [socket_path, identity, socket_folder] = arguments else {
+        write_error_line("the crash monitor needs its socket path and both folder identities");
         return ExitCode::FAILURE;
     };
     let Some(identity) = identity
@@ -182,6 +189,13 @@ pub(crate) fn run_crash_monitor(arguments: &[OsString]) -> ExitCode {
         .and_then(|text| text.parse::<EntryIdentity>().ok())
     else {
         write_error_line("the crash monitor received an invalid data folder identity");
+        return ExitCode::FAILURE;
+    };
+    let Some(socket_folder) = socket_folder
+        .to_str()
+        .and_then(|text| text.parse::<EntryIdentity>().ok())
+    else {
+        write_error_line("the crash monitor received an invalid socket folder identity");
         return ExitCode::FAILURE;
     };
     let Some(home) = std::env::home_dir() else {
@@ -197,7 +211,21 @@ pub(crate) fn run_crash_monitor(arguments: &[OsString]) -> ExitCode {
             Ok(data)
         })
         .map_err(|source| CrashMonitorError::Folder { path, source });
-    match data.and_then(|data| serve_crash_monitor(Path::new(socket_path), &data)) {
+    match data.and_then(|data| {
+        let path = Path::new(socket_path);
+        let socket = MonitorSocket::open(path)
+            .and_then(|socket| {
+                if socket.identity()? != socket_folder {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(socket)
+            })
+            .map_err(|source| CrashMonitorError::SocketEntry {
+                path: path.to_owned(),
+                source,
+            })?;
+        serve_crash_monitor(&socket, &data)
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             write_error_line(&format!(
@@ -209,23 +237,31 @@ pub(crate) fn run_crash_monitor(arguments: &[OsString]) -> ExitCode {
     }
 }
 
-/// Serves the monitor's socket at `socket_path`, writing each dump under `data`, until it
+/// Serves the monitor's selected socket, writing each dump under `data`, until it
 /// has written one, its connected service has gone, or no service has said it is connected within
 /// the monitor's wait. Fails when the path or the folder cannot be used, the wait cannot start or
 /// the server fails.
 pub(crate) fn serve_crash_monitor(
-    socket_path: &Path,
+    socket: &MonitorSocket,
     data: &RemovalRoot,
 ) -> Result<(), CrashMonitorError> {
-    let name = socket_name(socket_path)?;
+    let name = socket_name(socket.path())?;
     let path = data.path().join(CRASH_DUMPS_FOLDER_NAME);
     let dumps_folder = data
         .ensure_diagnostic_folder(&path)
         .map_err(|source| CrashMonitorError::Folder { path, source })?;
-    // The minidumper server unlinks its path before binding.
-    check_monitor_socket_available(socket_path)?;
-    let mut server =
-        Server::with_name(SocketName::path(name)).map_err(CrashMonitorError::Channel)?;
+    socket
+        .require_vacant()
+        .map_err(|error| socket.error(error))?;
+    // Only in this one-shot child. Server::run takes and closes the listener,
+    // but minidumper 0.11's Drop unlinks whatever later occupies the name.
+    // Leave its remaining resources to process exit, including on unwind.
+    let mut server = std::mem::ManuallyDrop::new(
+        Server::with_name(SocketName::path(name)).map_err(CrashMonitorError::Channel)?,
+    );
+    let binding = socket
+        .binding(std::process::id())
+        .map_err(|error| socket.error(error))?;
     let is_service_connected = Arc::new(AtomicBool::new(false));
     let is_ended = Arc::new(AtomicBool::new(false));
     let handler = DumpWriter {
@@ -235,6 +271,25 @@ pub(crate) fn serve_crash_monitor(
         writing: Mutex::new(None),
         is_service_connected: Arc::clone(&is_service_connected),
     };
+    if let Err(failure) = socket.record(binding) {
+        // Run takes ownership of the listener even with shutdown already
+        // requested. Close it before retiring the selected endpoint, without
+        // letting the library's name-only destructor run.
+        is_ended.store(true, Ordering::Relaxed);
+        if let Err(error) = server.run(Box::new(handler), &is_ended, None) {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the unpublished crash monitor listener could not finish"
+            );
+        }
+        return Err(match socket.remove_endpoint(binding, None) {
+            Ok(()) => socket.error(failure),
+            Err(removal) => CrashMonitorError::BindingCleanup {
+                source: failure,
+                removal,
+            },
+        });
+    }
     end_unless_a_service_connects(is_service_connected, Arc::clone(&is_ended))
         .map_err(CrashMonitorError::ServiceWait)?;
     server
@@ -242,72 +297,29 @@ pub(crate) fn serve_crash_monitor(
         .map_err(CrashMonitorError::Channel)
 }
 
-/// The socket a service with process id `daemon_pid` reaches its monitor at, in its run folder:
-/// one per service, since a crashed service's monitor still serves its own while the next starts.
-pub(crate) fn crash_monitor_socket_path(run_folder: &Path, daemon_pid: u32) -> PathBuf {
-    run_folder.join(format!("{MONITOR_SOCKET_PREFIX}{daemon_pid}"))
-}
-
-/// Removes each monitor socket in `run_folder` whose service has ended, as a crashed service's
-/// monitor leaves it; this service's and a running one's stay. An entry that cannot be read or
-/// removed is logged and left, since a start needs nothing of it.
-pub(crate) async fn remove_dead_monitor_sockets(run_folder: &Path) {
-    let run_folder = run_folder.to_path_buf();
-    if let Err(ended) =
-        tokio::task::spawn_blocking(move || remove_dead_monitor_sockets_in(&run_folder)).await
-    {
-        tracing::warn!(
-            error = &ended as &(dyn Error + 'static),
-            "the removal of ended services' crash monitor sockets ended before it finished"
-        );
-    }
-}
-
-/// Removes the monitor's socket after its child exits. Other entries at the path are preserved.
-/// Fails when the entry cannot be inspected or the socket cannot be removed.
-pub(crate) async fn remove_ended_monitor_socket(socket_path: &Path) -> io::Result<()> {
-    let socket_path = socket_path.to_path_buf();
-    tokio::task::spawn_blocking(move || remove_monitor_socket_file(&socket_path, None))
-        .await
-        .map_err(io::Error::other)?
-}
-
-/// Requires a free monitor path before a new child is launched or binds its socket.
-pub(crate) fn check_monitor_socket_available(socket_path: &Path) -> Result<(), CrashMonitorError> {
-    let source = match read_unix_domain_socket_path_entry(socket_path) {
-        Ok(SocketPathEntry::Absent) => return Ok(()),
-        Ok(SocketPathEntry::Socket(_) | SocketPathEntry::NamedPipe | SocketPathEntry::Other) => {
-            io::Error::from(io::ErrorKind::AddrInUse)
-        }
-        Err(source) => source,
-    };
-    Err(CrashMonitorError::SocketEntry {
-        path: socket_path.to_path_buf(),
-        source,
-    })
-}
-
-/// Connects the service to its monitor at `socket_path`, trying again while the monitor starts
+/// Connects the service to its selected monitor, trying again while the monitor starts
 /// until `stop` is canceled, and tells the monitor it is connected. Blocking. Fails when the path
 /// cannot be used, when `stop` is canceled before a monitor answers, or when the message fails.
 pub(crate) fn connect_crash_monitor(
-    socket_path: &Path,
+    socket: &MonitorSocket,
+    monitor: u32,
     stop: &CancellationToken,
 ) -> Result<Client, CrashMonitorError> {
-    let name = socket_name(socket_path)?;
+    let name = socket_name(socket.path())?;
     loop {
         if stop.is_cancelled() {
             return Err(CrashMonitorError::ConnectStopped);
         }
-        match Client::with_name(SocketName::path(name)) {
-            Ok(client) => {
-                client
-                    .send_message(SERVICE_CONNECTED_MESSAGE_KIND, [])
-                    .map_err(CrashMonitorError::Channel)?;
-                return Ok(client);
-            }
-            Err(_not_yet) => thread::sleep(CONNECT_RETRY_INTERVAL),
+        if socket.ready(monitor).map_err(|error| socket.error(error))?
+            && let Ok(client) = Client::with_name(SocketName::path(name))
+            && socket.ready(monitor).map_err(|error| socket.error(error))?
+        {
+            client
+                .send_message(SERVICE_CONNECTED_MESSAGE_KIND, [])
+                .map_err(CrashMonitorError::Channel)?;
+            return Ok(client);
         }
+        thread::sleep(CONNECT_RETRY_INTERVAL);
     }
 }
 
@@ -330,6 +342,7 @@ pub(crate) fn is_crashing() -> bool {
 )]
 pub(crate) fn attach_crash_handler(
     client: Arc<Client>,
+    monitor: u32,
 ) -> Result<CrashHandler, crash_handler::Error> {
     // SAFETY: the closure runs in the crashed process's handler, where it only sends the dump
     // request over the monitor's already open channel and allocates nothing beyond it, as the
@@ -339,7 +352,7 @@ pub(crate) fn attach_crash_handler(
             CrashEventResult::Handled(client.request_dump(context).is_ok())
         })
     };
-    CrashHandler::attach(on_crash)
+    sidekicks_platforms::attach_monitor_handler(on_crash, monitor)
 }
 
 /// Sends `record`, cut under 64 KiB, to the monitor `client` reaches, and waits until the monitor
@@ -450,76 +463,6 @@ fn end_unless_a_service_connects(
         .map(drop)
 }
 
-// Removes the ended services' monitor sockets in `run_folder`, on the calling thread.
-fn remove_dead_monitor_sockets_in(run_folder: &Path) {
-    let entries = match std::fs::read_dir(run_folder) {
-        Ok(entries) => entries,
-        Err(failure) => {
-            log_unremoved_socket(run_folder, &failure);
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(failure) => {
-                log_unremoved_socket(run_folder, &failure);
-                continue;
-            }
-        };
-        let Some(service_pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix(MONITOR_SOCKET_PREFIX))
-            .and_then(|pid| pid.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let path = entry.path();
-        if service_pid == std::process::id()
-            || path != crash_monitor_socket_path(run_folder, service_pid)
-        {
-            continue;
-        }
-        let identity = match read_unix_domain_socket_path_entry(&path) {
-            Ok(SocketPathEntry::Socket(identity)) => identity,
-            Ok(SocketPathEntry::Absent | SocketPathEntry::NamedPipe | SocketPathEntry::Other) => {
-                continue;
-            }
-            Err(failure) => {
-                log_unremoved_socket(&path, &failure);
-                continue;
-            }
-        };
-        match pin_running_process(service_pid) {
-            Ok(Some(_running)) => {}
-            Ok(None) => {
-                if let Err(failure) = remove_monitor_socket_file(&path, Some(identity)) {
-                    log_unremoved_socket(&path, &failure);
-                }
-            }
-            Err(failure) => log_unremoved_socket(&path, &failure),
-        }
-    }
-}
-
-fn remove_monitor_socket_file(path: &Path, expected: Option<EntryIdentity>) -> io::Result<()> {
-    if let SocketPathEntry::Socket(identity) = read_unix_domain_socket_path_entry(path)?
-        && expected.is_none_or(|expected| expected == identity)
-    {
-        return std::fs::remove_file(path).none_if_missing().map(drop);
-    }
-    Ok(())
-}
-
-fn log_unremoved_socket(path: &Path, failure: &io::Error) {
-    tracing::warn!(
-        path = %path.display(),
-        error = failure as &(dyn Error + 'static),
-        "an ended service's crash monitor socket could not be removed"
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs::{self, TryLockError};
@@ -534,26 +477,36 @@ mod tests {
     use rstest::rstest;
     use sidekicks_platforms::{
         CAN_BIND_A_SOCKET_LISTENER, LocalSocketListenerExt as _, bind_socket_listener,
-        entry_identity, open_file_identity, replace_socket_link, short_socket_folder,
+        create_missing_private_folders, entry_identity, open_file_identity, replace_socket_link,
+        short_socket_folder,
     };
     use sidekicks_store::data_folder::removal::RemovalRoot;
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        CrashMonitorError, DumpWriter, PANIC_RECORD_MAX_BYTES, PanicRecord, PanicRecordSendError,
-        SERVICE_CONNECTED_MESSAGE_KIND, connect_crash_monitor, crash_monitor_socket_path,
-        panic_record_bytes, remove_dead_monitor_sockets, send_within, serve_crash_monitor,
+        CrashMonitorError, DumpWriter, MonitorRun, PANIC_RECORD_MAX_BYTES, PanicRecord,
+        PanicRecordSendError, SERVICE_CONNECTED_MESSAGE_KIND, connect_crash_monitor,
+        panic_record_bytes, send_within, serve_crash_monitor,
     };
+
+    fn monitor_run(scratch: &std::path::Path) -> Arc<MonitorRun> {
+        let path = scratch.join("run");
+        create_missing_private_folders(&path).expect("a private run folder");
+        MonitorRun::new(path)
+    }
 
     #[test]
     fn the_crash_monitor_preserves_a_file_at_its_socket_path() {
         let scratch = short_socket_folder().expect("a short scratch folder");
-        let socket_path = crash_monitor_socket_path(scratch.path(), std::process::id());
-        fs::write(&socket_path, b"user file").expect("the socket path holds a file");
+        let socket = monitor_run(scratch.path())
+            .create(&CancellationToken::new())
+            .expect("a socket reservation");
+        let socket_path = socket.path();
+        fs::write(socket_path, b"user file").expect("the socket path holds a file");
 
         let data = RemovalRoot::open(scratch.path()).expect("the data folder opens");
-        let failure = serve_crash_monitor(&socket_path, &data)
-            .expect_err("the monitor refuses the occupied path");
+        let failure =
+            serve_crash_monitor(&socket, &data).expect_err("the monitor refuses the occupied path");
 
         assert!(matches!(
             failure,
@@ -561,13 +514,13 @@ mod tests {
                 if source.kind() == io::ErrorKind::AddrInUse
         ));
         assert_eq!(
-            fs::read(&socket_path).expect("the file is kept"),
+            fs::read(socket_path).expect("the file is kept"),
             b"user file"
         );
     }
 
-    #[tokio::test]
-    async fn the_monitor_sweep_removes_a_stale_socket_and_preserves_files_and_links() {
+    #[test]
+    fn the_monitor_sweep_removes_a_stale_socket_and_preserves_files_and_links() {
         if !CAN_BIND_A_SOCKET_LISTENER {
             return;
         }
@@ -579,13 +532,16 @@ mod tests {
         .stdout(std::process::Stdio::null())
         .spawn()
         .expect("the stand-in service starts");
-        let socket_path = crash_monitor_socket_path(scratch.path(), ended.id());
+        let run = monitor_run(scratch.path());
+        let stop = CancellationToken::new();
+        let socket = run.create(&stop).expect("a socket reservation");
+        let socket_path = socket.path();
         ended.wait().expect("the stand-in service exits");
 
-        fs::write(&socket_path, b"user file").expect("the socket name holds a file");
-        remove_dead_monitor_sockets(scratch.path()).await;
+        fs::write(socket_path, b"user file").expect("the socket name holds a file");
+        run.sweep(&stop);
         assert_eq!(
-            fs::read(&socket_path).expect("the file is kept"),
+            fs::read(socket_path).expect("the file is kept"),
             b"user file"
         );
 
@@ -593,15 +549,21 @@ mod tests {
         let mut listener = bind_socket_listener(&target).expect("the target binds");
         listener.do_not_reclaim_name_on_drop();
         drop(listener);
-        replace_socket_link(&socket_path, &target).expect("the socket name is now a link");
-        remove_dead_monitor_sockets(scratch.path()).await;
+        replace_socket_link(socket_path, &target).expect("the socket name is now a link");
+        run.sweep(&stop);
         assert_eq!(
-            fs::read_link(&socket_path).expect("the link is kept"),
+            fs::read_link(socket_path).expect("the link is kept"),
             target
         );
 
-        fs::rename(&target, &socket_path).expect("the socket name now holds the stale socket");
-        remove_dead_monitor_sockets(scratch.path()).await;
+        fs::rename(&target, socket_path).expect("the socket name now holds the stale socket");
+        let binding = socket
+            .binding(ended.id())
+            .expect("the stale socket is selected");
+        socket
+            .record(binding)
+            .expect("the socket's bind is recorded");
+        run.sweep(&stop);
         assert!(!socket_path.exists(), "the stale socket is removed");
     }
 
@@ -735,13 +697,19 @@ mod tests {
     #[test]
     fn a_connect_with_no_monitor_gives_up_once_its_stop_is_canceled() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
-        let socket_path = crash_monitor_socket_path(scratch.path(), std::process::id());
+        let socket = monitor_run(scratch.path())
+            .create(&CancellationToken::new())
+            .expect("a socket reservation");
         let stop = CancellationToken::new();
         let connect_stop = stop.clone();
         let (outcome_sender, outcome) = sync_channel(1);
         thread::spawn(move || {
             outcome_sender
-                .send(connect_crash_monitor(&socket_path, &connect_stop))
+                .send(connect_crash_monitor(
+                    &socket,
+                    std::process::id(),
+                    &connect_stop,
+                ))
                 .expect("the test waits for the outcome");
         });
 

@@ -54,6 +54,22 @@ pub fn contain_daemon_descendants(instance: &DaemonInstance) -> io::Result<Taken
     Ok(TakenInOrphans { _taken: () })
 }
 
+/// Attach a crash event or propagate the system's refusal. Linux designates
+/// this monitor as the tracer only during a dump. The library restores the
+/// daemon's memory protection when the event returns.
+#[cfg(feature = "crash-handler")]
+pub fn attach_monitor_handler(
+    event: Box<dyn crash_handler::CrashEvent>,
+    monitor: u32,
+) -> Result<crash_handler::CrashHandler, crash_handler::Error> {
+    let handler = crash_handler::CrashHandler::attach(event)?;
+    #[cfg(target_os = "linux")]
+    handler.set_ptracer(Some(monitor));
+    #[cfg(not(target_os = "linux"))]
+    let _ = monitor;
+    Ok(handler)
+}
+
 /// Makes this process take in the orphans below it, so a command's processes that outlive their
 /// parent stay where a walk down from it finds them: a child subreaper on Linux; nothing elsewhere,
 /// where no system offers one. Fails with the system's error.

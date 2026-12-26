@@ -9289,6 +9289,7 @@ dependencies = [
  "block2",
  "bytes",
  "command-fds",
+ "crash-handler",
  "dispatch2",
  "futures-util",
  "getrandom 0.4.3",

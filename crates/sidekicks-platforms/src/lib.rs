@@ -546,6 +546,8 @@ pub use powershell_literal::quote_powershell_literal;
 pub use process::claim::ProcessClaim;
 #[cfg(any(test, feature = "test-support"))]
 pub use process::containment::CAN_TAKE_IN_ORPHANS;
+#[cfg(feature = "crash-handler")]
+pub use process::containment::attach_monitor_handler;
 pub use process::containment::{
     ShellContainment, TakenInOrphans, contain_daemon_descendants, end_leftover_shell_containments,
     reap_taken_in_orphans_except, stable_working_folder, take_in_orphans,

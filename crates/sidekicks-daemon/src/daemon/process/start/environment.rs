@@ -13,7 +13,7 @@ use sidekicks_store::data_folder::{data_folder, tools_folder};
 use super::error::DaemonStartError;
 use crate::daemon::backup::run::{backup_folder, default_backup_folder};
 use crate::daemon::bun::BunInstall;
-use crate::daemon::crash::monitor::{crash_monitor_socket_path, remove_dead_monitor_sockets};
+use crate::daemon::crash::monitor::crash_monitor_socket_path;
 use crate::daemon::machine_settings::file::{MachineSettingsFile, machine_settings_file_path};
 use crate::daemon::process::DaemonProcess;
 use crate::daemon::process::crash_monitor::CrashMonitor;
@@ -39,8 +39,7 @@ impl DaemonProcess {
         daemon_program: &Path,
         is_isolated: bool,
     ) -> Result<PreparedEnvironment, DaemonStartError> {
-        let monitor_socket_path =
-            crash_monitor_socket_path(&run_folder.folder_path, std::process::id());
+        let monitor_socket_path = crash_monitor_socket_path(&run_folder.folder_path, 0);
         check_socket_path(&run_folder.socket_path).map_err(|source| {
             DaemonStartError::SocketPathRefused {
                 path: run_folder.socket_path.clone(),
@@ -72,7 +71,6 @@ impl DaemonProcess {
                 .map_err(DaemonStartError::BunProgram)?;
         }
         prepare_run_folder(run_folder).await?;
-        remove_dead_monitor_sockets(&run_folder.folder_path).await;
         // Under the data folder's lock and before the socket binds, so no export runs meanwhile;
         // the folder is renamed aside here and removed once the socket serves.
         let cut_short_export = set_aside_cut_short_export(&data_folder).await;
@@ -80,7 +78,7 @@ impl DaemonProcess {
         self.crash_monitor = Some(CrashMonitor::start(
             &self.spawner,
             daemon_program,
-            monitor_socket_path,
+            run_folder.folder_path.clone(),
             home_folder,
             self.data_folder_lock
                 .as_ref()

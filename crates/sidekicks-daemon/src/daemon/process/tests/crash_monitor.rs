@@ -8,7 +8,7 @@ use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio_util::sync::CancellationToken;
 
 use super::TestHome;
-use crate::daemon::crash::monitor::connect_crash_monitor;
+use crate::daemon::crash::monitor::{MonitorSocket, connect_crash_monitor};
 use crate::daemon::panic_hook::panic_monitor;
 use crate::daemon::process::crash_monitor::{CrashMonitor, RESTART_GAP_MIN};
 
@@ -43,14 +43,13 @@ async fn a_killed_crash_monitor_is_replaced_by_one_that_answers() {
     let home = TestHome::new();
     create_missing_private_folders(&home.run_folder.folder_path).expect("the run folder is made");
     let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
-    let socket_path = home.monitor_socket_path();
     let deadline = tokio::time::Instant::now() + TEST_WAIT;
     create_missing_private_folders(&home.data_folder()).expect("the data folder is made");
     let data = RemovalRoot::open(&home.data_folder()).expect("the data folder opens");
     let monitor = CrashMonitor::start(
         &spawner,
         &home.daemon_program,
-        socket_path.clone(),
+        home.run_folder.folder_path.clone(),
         home.home.path(),
         &data,
     );
@@ -84,6 +83,11 @@ async fn a_killed_crash_monitor_is_replaced_by_one_that_answers() {
     .await
     .expect("the watch connects to a new monitor")
     .expect("the watch counts it");
+    let socket_path = progress.borrow().socket_path.clone();
+    let monitor_id = progress
+        .borrow()
+        .newest_child_id
+        .expect("the new monitor runs");
     let new_client = panic_monitor().expect("panics go to a monitor");
     assert!(
         !Arc::ptr_eq(&killed_client, &new_client),
@@ -96,11 +100,13 @@ async fn a_killed_crash_monitor_is_replaced_by_one_that_answers() {
         tokio::time::sleep_until(give_up_at).await;
         give_up.cancel();
     });
-    let client =
-        tokio::task::spawn_blocking(move || connect_crash_monitor(&socket_path, &connect_stop))
-            .await
-            .expect("the connect ends")
-            .expect("a new monitor answers");
+    let client = tokio::task::spawn_blocking(move || {
+        let socket = MonitorSocket::open(&socket_path).expect("the new socket opens");
+        connect_crash_monitor(&socket, monitor_id, &connect_stop)
+    })
+    .await
+    .expect("the connect ends")
+    .expect("a new monitor answers");
 
     let failures = monitor.end().await;
     drop(client);

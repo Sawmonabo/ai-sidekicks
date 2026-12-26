@@ -200,6 +200,16 @@ impl IsolatedDaemonHome {
     }
 }
 
+impl HeldFolder {
+    /// Confirm that this private run directory still has its original name,
+    /// owner and access. Preserve the filesystem error or report denied access.
+    pub fn verify_private_run_folder(&self, path: &Path) -> io::Result<()> {
+        self.require_named_entry(path)?;
+        check_privacy(path)?;
+        self.require_named_entry(path)
+    }
+}
+
 impl DaemonRunFolder {
     /// A writer tag and a fresh nonce for each manual stop.
     pub const MANUAL_STOP_BYTES: usize = 1 + ManualStopSource::NONCE_BYTES;
@@ -250,9 +260,7 @@ impl DaemonRunFolder {
     /// Recheck that this private folder is still the one held by the caller.
     /// Fail on a change of name, owner or access.
     pub fn verify_parent(&self, parent: &HeldFolder) -> io::Result<()> {
-        parent.require_named_entry(&self.folder_path)?;
-        check_privacy(&self.folder_path)?;
-        parent.require_named_entry(&self.folder_path)
+        parent.verify_private_run_folder(&self.folder_path)
     }
 
     /// Check the selected folder and one direct child by identity and access before use.

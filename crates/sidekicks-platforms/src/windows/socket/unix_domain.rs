@@ -2,6 +2,7 @@
 //! `uds_windows`' blocking connect run on the blocking pool, then the socket driven by `async-io`
 //! and handed to tokio through `tokio_util`'s compatibility layer.
 
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::windows::io::{AsRawSocket as _, AsSocket, BorrowedSocket, RawSocket};
@@ -20,6 +21,7 @@ use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 use crate::socket::path::SocketPathEntry;
 use crate::windows::entry_identity::{open_entry, open_file_identity};
 use crate::windows::file_information::read_information;
+use crate::{FileFacts, HeldFolder};
 
 /// An open `AF_UNIX` stream to a local socket, read and written as tokio's streams are.
 #[derive(Debug)]
@@ -67,14 +69,64 @@ pub fn read_unix_domain_socket_path_entry(path: &Path) -> io::Result<SocketPathE
         }
         Err(error) => return Err(error),
     };
-    let attributes: FILE_ATTRIBUTE_TAG_INFO = read_information(&entry, FileAttributeTagInfo)?;
-    if attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        && attributes.ReparseTag == IO_REPARSE_TAG_AF_UNIX
-    {
+    if is_socket(&entry)? {
         Ok(SocketPathEntry::Socket(open_file_identity(&entry)?))
     } else {
         Ok(SocketPathEntry::Other)
     }
+}
+
+fn is_socket(entry: &File) -> io::Result<bool> {
+    let attributes: FILE_ATTRIBUTE_TAG_INFO = read_information(entry, FileAttributeTagInfo)?;
+    Ok(
+        attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && attributes.ReparseTag == IO_REPARSE_TAG_AF_UNIX,
+    )
+}
+
+impl HeldFolder {
+    /// Read one AF_UNIX entry under this private directory without following
+    /// a reparse point. Refuse a changed parent, another tag or a second link.
+    pub fn socket_facts(&self, folder: &Path, name: &Path) -> io::Result<FileFacts> {
+        let entry = self.open_socket_entry(folder, name)?;
+        socket_facts_of(&entry)
+    }
+
+    fn open_socket_entry(&self, folder: &Path, name: &Path) -> io::Result<File> {
+        crate::held_folder::check_child_name(name.as_os_str())?;
+        self.verify_private_run_folder(folder)?;
+        let entry = open_entry(&folder.join(name))?;
+        self.require_named_entry(folder)?;
+        Ok(entry)
+    }
+
+    /// Remove only this socket through a pinned handle. Refuse a changed
+    /// identity, tag, link count or authorization.
+    pub fn remove_selected_socket(
+        &self,
+        folder: &Path,
+        name: &Path,
+        expected: FileFacts,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let entry = self.open_socket_entry(folder, name)?;
+        crate::windows::file_system::remove_selected_file(self, folder, name, &entry, || {
+            check()?;
+            if socket_facts_of(&entry)? != expected {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
+}
+
+fn socket_facts_of(entry: &File) -> io::Result<FileFacts> {
+    let facts = crate::file_facts_of(entry)?;
+    if !is_socket(entry)? || facts.link_count != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(facts)
 }
 
 impl AsyncRead for UnixDomainStream {

@@ -29,6 +29,14 @@ static CRASH_RECORD_COUNT: AtomicU64 = AtomicU64::new(0);
 // The crash monitor each panic's record is sent to, once the service has connected to one.
 static CRASH_MONITOR: Mutex<Option<Arc<minidumper::Client>>> = Mutex::new(None);
 
+/// Keep the active handler and its panic destination together. Dropping it
+/// clears only this registration, before the next handler can attach.
+#[must_use]
+pub(crate) struct PanicMonitor {
+    _handler: crash_handler::CrashHandler,
+    client: Arc<minidumper::Client>,
+}
+
 /// Installs the hook every panic runs before it unwinds: it logs the panic, its place, its thread
 /// and its backtrace, writes them to a new record in `data_folder`'s crash reports folder, flushes
 /// `log_file` and aborts the process, the one place the service ends itself.
@@ -77,8 +85,27 @@ pub(crate) fn install_panic_hook(data_folder: &RemovalRoot, log_file: Option<Arc
 
 /// Sends each later panic's message and place to the crash monitor `client` reaches, before the
 /// abort that asks it for a dump, in place of the monitor an earlier call named.
-pub(crate) fn send_panics_to_monitor(client: Arc<minidumper::Client>) {
-    *lock(&CRASH_MONITOR) = Some(client);
+pub(crate) fn send_panics_to_monitor(
+    handler: crash_handler::CrashHandler,
+    client: Arc<minidumper::Client>,
+) -> PanicMonitor {
+    *lock(&CRASH_MONITOR) = Some(Arc::clone(&client));
+    PanicMonitor {
+        _handler: handler,
+        client,
+    }
+}
+
+impl Drop for PanicMonitor {
+    fn drop(&mut self) {
+        let mut current = lock(&CRASH_MONITOR);
+        if current
+            .as_ref()
+            .is_some_and(|client| Arc::ptr_eq(client, &self.client))
+        {
+            *current = None;
+        }
+    }
 }
 
 /// The crash monitor's client each later panic's record is sent to, once one is named.

@@ -30,8 +30,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::{
     CAN_BIND_A_SOCKET_LISTENER, CredentialStore, DaemonRunFolder, LeftoverSweep, SocketPathRefused,
-    askpass_socket_path, check_socket_path, create_missing_private_folders, pin_running_process,
-    process_identity, replace_file_atomically, short_socket_folder,
+    check_socket_path, create_missing_private_folders, pin_running_process, process_identity,
+    replace_file_atomically, short_socket_folder,
 };
 use sidekicks_provider::account::credential_home::HomesSignOut;
 use sidekicks_provider::driver::ProviderRegistration;
@@ -51,7 +51,6 @@ use sidekicks_store::credential_store::items::{SecretItems, SecretItemsStart};
 use sidekicks_store::credential_store::os::TestStoreAccess;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::data_folder::lock::DataFolderLock;
-use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::test_session_id;
@@ -66,7 +65,7 @@ use super::database::DatabaseFileOpenError;
 use super::start::error::{DaemonStartError, DaemonStartFailure};
 use super::stop::DaemonStopReason;
 use crate::daemon::crash::monitor::{
-    CRASH_MONITOR_MODE, crash_monitor_socket_path, serve_crash_monitor,
+    CRASH_MONITOR_MODE, crash_monitor_socket_path, run_crash_monitor,
 };
 use crate::daemon::process::start::options::{DaemonStartOptions, ProviderBaseEnvironment};
 use crate::daemon::release_version::this_build_release_version;
@@ -83,8 +82,10 @@ mod status_record;
 mod stop_intent;
 mod tool_servers;
 
-// The variable the stand-in crash monitor reads its socket's path from.
+// Forward the actual helper arguments through the test harness.
 const MONITOR_SOCKET_VARIABLE: &str = "SIDEKICKS_TEST_CRASH_MONITOR_SOCKET";
+const MONITOR_DATA_ID: &str = "SIDEKICKS_TEST_CRASH_MONITOR_DATA_ID";
+const MONITOR_FOLDER_ID: &str = "SIDEKICKS_TEST_CRASH_MONITOR_FOLDER_ID";
 
 // The longest a started daemon's test waits for the erase to end the process.
 const ERASE_WAIT: Duration = Duration::from_secs(30);
@@ -135,15 +136,15 @@ struct TestHome {
 // other mode, the search index's build among them. Run only that way.
 #[test]
 #[ignore = "the started daemon's crash monitor, run through its script"]
-fn crash_monitor_stand_in() {
-    let Some(socket_path) = std::env::var_os(MONITOR_SOCKET_VARIABLE).map(PathBuf::from) else {
-        return;
+fn crash_monitor_stand_in() -> std::process::ExitCode {
+    let Some(socket_path) = std::env::var_os(MONITOR_SOCKET_VARIABLE) else {
+        return std::process::ExitCode::SUCCESS;
     };
-    let folder = socket_path
-        .parent()
-        .expect("the socket sits in its run folder");
-    let data = RemovalRoot::open(folder).expect("the run folder opens");
-    serve_crash_monitor(&socket_path, &data).expect("the stand-in monitor serves");
+    run_crash_monitor(&[
+        socket_path,
+        std::env::var_os(MONITOR_DATA_ID).expect("the fixture data identity is passed"),
+        std::env::var_os(MONITOR_FOLDER_ID).expect("the socket folder identity is passed"),
+    ])
 }
 
 impl TestHome {
@@ -151,6 +152,15 @@ impl TestHome {
         let home = short_socket_folder().expect("a home with room for account sockets");
         let run_folder_path = home.path().join("run");
         Self::with_run_folder(home, run_folder_path)
+    }
+
+    fn run_folder(folder_path: PathBuf) -> DaemonRunFolder {
+        DaemonRunFolder {
+            socket_path: folder_path.join("daemon.sock"),
+            token_path: folder_path.join(DaemonRunFolder::TOKEN_FILE_NAME),
+            status_path: folder_path.join(DaemonRunFolder::STATUS_FILE_NAME),
+            folder_path,
+        }
     }
 
     fn with_run_folder(home: TempDir, run_folder_path: PathBuf) -> Self {
@@ -163,19 +173,15 @@ impl TestHome {
         write_daemon_program(
             &daemon_program,
             &format!(
-                "{MONITOR_SOCKET_VARIABLE}=\"$2\" exec '{}' --exact \
+                "{MONITOR_SOCKET_VARIABLE}=\"$2\" {MONITOR_DATA_ID}=\"$3\" \
+                 {MONITOR_FOLDER_ID}=\"$4\" exec '{}' --exact \
                  {test_path}::crash_monitor_stand_in --include-ignored >/dev/null",
                 program.display()
             ),
         );
         Self {
             home,
-            run_folder: DaemonRunFolder {
-                socket_path: run_folder_path.join("daemon.sock"),
-                token_path: run_folder_path.join("daemon.token"),
-                status_path: run_folder_path.join("service-status.json"),
-                folder_path: run_folder_path,
-            },
+            run_folder: Self::run_folder(run_folder_path),
             daemon_program,
             provider_registrations: &[],
             provider_environment: Arc::from([]),
@@ -207,10 +213,6 @@ impl TestHome {
 
     fn data_folder(&self) -> PathBuf {
         data_folder(self.home.path())
-    }
-
-    fn monitor_socket_path(&self) -> PathBuf {
-        crash_monitor_socket_path(&self.run_folder.folder_path, std::process::id())
     }
 
     // Starts the daemon on this home, its providers in its providers' environment, its stop
@@ -304,8 +306,8 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
         .start(CancellationToken::new())
         .await
         .expect("the daemon starts");
-    wait_for_crash_monitor(&process).await;
-    assert!(home.run_folder.socket_path.exists() && home.monitor_socket_path().exists());
+    let monitor_socket = wait_for_crash_monitor(&process).await;
+    assert!(home.run_folder.socket_path.exists() && monitor_socket.exists());
     let end_process = process.accept_stop();
     let erase = Arc::new(DataErase::new(DataEraseDeps {
         spawner: process.spawner.clone(),
@@ -351,7 +353,7 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
     assert_eq!(reason, DaemonStopReason::Erase);
     assert!(!home.run_folder.socket_path.exists(), "the socket is gone");
     assert!(
-        !home.monitor_socket_path().exists(),
+        !monitor_socket.exists(),
         "the crash monitor's socket is gone"
     );
     assert!(!home.data_folder().join(DAEMON_DATABASE_FILE_NAME).exists());
@@ -396,11 +398,16 @@ async fn a_run_folder_too_long_for_its_sockets_fails_the_start_before_any_step()
     else {
         panic!("a path of 4096 bytes is past every system's bound");
     };
-    let longest_name = crash_monitor_socket_path(Path::new(""), std::process::id())
-        .as_os_str()
-        .len()
-        .max("daemon.sock".len())
-        .max(askpass_socket_path(Path::new("")).as_os_str().len());
+    let run = TestHome::run_folder(PathBuf::new());
+    let longest_name = [
+        run.socket_path.clone(),
+        crash_monitor_socket_path(&run.folder_path, 0),
+    ]
+    .into_iter()
+    .chain(run.askpass_socket_path())
+    .map(|path| path.as_os_str().len())
+    .max()
+    .expect("the daemon and monitor both have sockets");
     let home = tempfile::tempdir().expect("a temporary home");
     // The folder, a separator and the longest name come to one byte past the bound.
     let padding = (limit - longest_name)
@@ -438,14 +445,14 @@ async fn a_run_folder_too_long_for_its_sockets_fails_the_start_before_any_step()
         .start(CancellationToken::new())
         .await
         .expect("a run folder one byte shorter starts");
-    wait_for_crash_monitor(&process).await;
-    assert!(started.monitor_socket_path().exists());
+    let monitor_socket = wait_for_crash_monitor(&process).await;
+    assert!(monitor_socket.exists());
     process
         .stop(DaemonStopReason::Stop)
         .await
         .expect("the stop fails nothing");
     assert!(!started.run_folder.socket_path.exists());
-    assert!(!started.monitor_socket_path().exists());
+    assert!(!monitor_socket.exists());
 }
 
 // A stop asked for before the daemon is ready fails the start as stopped, and the socket it may
@@ -465,7 +472,11 @@ async fn a_stop_before_ready_fails_the_start_as_stopped_and_leaves_no_socket() {
         failure.failures
     );
     assert!(!home.run_folder.socket_path.exists());
-    assert!(!home.monitor_socket_path().exists());
+    if home.run_folder.folder_path.exists() {
+        let mut entries =
+            std::fs::read_dir(&home.run_folder.folder_path).expect("the run folder lists");
+        assert!(!entries.any(|entry| entry.expect("a run entry").path().is_dir()));
+    }
 }
 
 // The started daemon registers its tool servers' client as the `/` list's prompt reader, and its
@@ -813,7 +824,7 @@ fn write_daemon_program(path: &Path, monitor_command: &str) {
 }
 
 // Waits until the started daemon's watch has reached its crash monitor.
-async fn wait_for_crash_monitor(process: &DaemonProcess) {
+async fn wait_for_crash_monitor(process: &DaemonProcess) -> PathBuf {
     let mut progress = process
         .crash_monitor
         .as_ref()
@@ -825,5 +836,7 @@ async fn wait_for_crash_monitor(process: &DaemonProcess) {
     )
     .await
     .expect("the crash monitor answers")
-    .expect("the watch counts it");
+    .expect("the watch counts it")
+    .socket_path
+    .clone()
 }
