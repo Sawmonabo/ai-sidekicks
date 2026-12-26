@@ -12,7 +12,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{SessionReference, ToolDescription, require_one_of, text_field};
 
-/// How `session_update` is gated: it acts, so the calling session's level decides it.
+/// How `session_update` is gated: it acts, so the calling run's level decides it.
 pub const GATE: CallbackToolGate = CallbackToolGate::Level;
 
 /// What a model reads about `session_update`.

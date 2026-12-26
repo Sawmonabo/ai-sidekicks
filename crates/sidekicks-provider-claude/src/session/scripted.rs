@@ -497,8 +497,7 @@ pub(crate) fn hand_scripted_frame(
     let text = frame.to_string();
     let read = ClaudeStreamFrameRead::read(&text).expect("a test frame is an object");
     read.report_declarations(listener);
-    let observation = read.into_observation();
-    let frame = ClaudeStreamFrame { text, observation };
+    let frame = ClaudeStreamFrame::read(text, read, listener);
     release_ended_turn(listener, routes, session_id, &frame);
     listener.take_frame(frame);
 }

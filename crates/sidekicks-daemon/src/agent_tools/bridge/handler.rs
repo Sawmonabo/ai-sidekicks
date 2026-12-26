@@ -10,8 +10,6 @@ use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
 use sidekicks_contracts::orchestration::{
     AgentRunCreateRequest, DefinitionRunCreateRequest, LiveAgentRunCreateRequest,
 };
-use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
@@ -48,11 +46,10 @@ impl AgentBridge {
     /// Answers a checked and approved call. Only a tool result carries an expected refusal.
     pub(crate) async fn execute(
         self: &Arc<Self>,
-        call: CallbackToolInvocation,
+        mut call: CallbackToolInvocation,
     ) -> BridgeResult<CallbackToolResult> {
         let session = call.session_id;
-        let caller = call.run_id;
-        let arguments = Value::Object(call.arguments);
+        let arguments = Value::Object(std::mem::take(&mut call.arguments));
         let tool = call.tool_name.as_str();
         if tool == AGENT_LIST {
             let mut lines = Vec::new();
@@ -75,9 +72,7 @@ impl AgentBridge {
             AGENT_RUN => {
                 let request: AgentRunArguments = serde_json::from_value(arguments)?;
                 if request.agent.is_some() {
-                    return self
-                        .run(session, caller, Submission::Task(request), None)
-                        .await;
+                    return self.run(&call, Submission::Task(request), None).await;
                 }
                 Operation::Submit(Submission::Task(request))
             }
@@ -135,6 +130,9 @@ impl AgentBridge {
                 }
             });
         }
+        if !matches!(&operation, Operation::Wait(..)) && call.acting_level().is_none() {
+            return Ok(CallbackToolResult::expired());
+        }
         let text = match operation {
             Operation::Wait(_, deadline) => self.wait(&peer, deadline).await?,
             Operation::Stop(_) => {
@@ -167,7 +165,7 @@ impl AgentBridge {
                 }
             }
             Operation::Submit(submission) => {
-                return self.run(session, caller, submission, Some(peer)).await;
+                return self.run(&call, submission, Some(peer)).await;
             }
         };
         Ok(completed(text))
@@ -175,11 +173,12 @@ impl AgentBridge {
 
     async fn run(
         self: &Arc<Self>,
-        session: SessionId,
-        caller: RunId,
+        call: &CallbackToolInvocation,
         submission: Submission,
         peer: Option<Peer>,
     ) -> BridgeResult<CallbackToolResult> {
+        let session = call.session_id;
+        let caller = call.run_id;
         let (name, content, mut task, is_message) = match submission {
             Submission::Task(request) => (
                 request.agent,
@@ -250,6 +249,9 @@ impl AgentBridge {
             .await?;
         let queue = self.queue()?;
         let (register, registered) = oneshot::channel();
+        if call.acting_level().is_none() {
+            return Ok(CallbackToolResult::expired());
+        }
         let created = match queue
             .create_agent_run(request, AgentRunSender::Bridge(task, registered))
             .await

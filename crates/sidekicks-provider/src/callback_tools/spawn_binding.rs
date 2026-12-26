@@ -198,6 +198,7 @@ mod tests {
     /// Calls `binding`'s dispatcher; the test doubles answer at once, so one poll settles it.
     fn call(binding: &CallbackToolSpawnBinding) -> CallbackToolResult {
         let invocation = CallbackToolInvocation {
+            standing: None,
             terminal: None,
             browser: None,
             tool_name: FreeFormText::new(TOOL.to_owned()).expect("the name is in bounds"),

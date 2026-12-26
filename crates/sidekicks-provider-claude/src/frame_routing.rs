@@ -358,6 +358,9 @@ impl ClaudeFrameRouting {
             let route = band.router.route_frame(&frame, now);
             if let Some((deadline, registered)) = frame.call_registration.take() {
                 if now < deadline && matches!(route, ThreadFrameRoute::ChildTranscript { .. }) {
+                    if let Some(opening) = &frame.frame.callback {
+                        opening.register_helper(band, &frame.frame.observation);
+                    }
                     registered.send_replace(true);
                 } else {
                     // A late announcement cannot reopen the expired call on replay.

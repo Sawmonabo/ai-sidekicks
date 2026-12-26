@@ -60,6 +60,7 @@ impl SessionToolExecutor {
         }
         let group = request.group.as_str().to_owned();
         let (existing, members) = self.group_members(sessions, &group).await?;
+        super::acting_level(call)?;
         let groups = &self.actions.groups;
         let id = match existing {
             Some(id) => id,

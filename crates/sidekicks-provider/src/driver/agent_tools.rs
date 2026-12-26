@@ -7,6 +7,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::driver::callback_tool::CallbackToolStanding;
 use crate::driver::mcp_server::status::McpBindingLifetime;
 use crate::port::tool_server_route::{ToolServerConversation, ToolServerOwner};
 
@@ -83,8 +84,9 @@ pub struct AgentToolRoute {
 }
 
 /// The run behind one call of the daemon's tools on the admitted conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentToolCaller {
+    /// The original run, payer and provider approval context.
+    pub standing: CallbackToolStanding,
     /// The run whose turn made the call: the lead's running run, or a helper's child run.
     pub run_id: RunId,
     /// The provider's own id for the call, where its `_meta` carries one; the tool server names the

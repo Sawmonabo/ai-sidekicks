@@ -14,7 +14,7 @@ use sidekicks_provider::driver::session_messages::PERSON_CLOCK_TIME_FORMAT;
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, text_field};
 
-/// How `session_remind` is gated: it acts, so the calling session's level decides it.
+/// How `session_remind` is gated: it acts, so the calling run's level decides it.
 pub const GATE: CallbackToolGate = CallbackToolGate::Level;
 
 /// What a model reads about `session_remind`.

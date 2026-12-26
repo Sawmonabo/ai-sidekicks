@@ -13,7 +13,7 @@ use sidekicks_policy::shell_commands::ShellVisit;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome,
 };
-use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 
 use super::{
@@ -30,6 +30,7 @@ impl PermissionCheck {
         invocation: &CallbackToolInvocation,
         provider: &ProviderId,
         level: PermissionLevel,
+        standing: &CallbackToolStanding,
     ) -> Result<ToolCallVerdict, PermissionCheckError> {
         let deny = |reason: &str| Ok(ToolCallVerdict::Settled(deny_by_policy(reason)));
         let choices = self.deps.live_settings.borrow().command_approvals;
@@ -92,6 +93,7 @@ impl PermissionCheck {
             return deny("The terminal and command must fit in full on one approval.");
         }
         self.ask_by_daemon_card(DaemonCardAsk {
+            standing: Some(standing.clone()),
             session_id: invocation.session_id,
             holder: ApprovalHolder::Run {
                 run_id: invocation.run_id,

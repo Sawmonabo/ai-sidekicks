@@ -7,7 +7,7 @@
 //!   allowed), a block in force, a correction carried out once, an allow in force where an allow
 //!   may stand; else its card is raised, and no level answers it in the reviewer's place. Its
 //!   command line is read once, and that reading serves every step.
-//! - A call of the app's own tools is gated by the session's level: refused when its run is not
+//! - A call of the app's own tools is gated by the run's level: refused when its run is not
 //!   running, allowed at the levels that never ask, answered by the session rule over the tool the
 //!   daemon keeps where one is in force, and else its card is raised, offering that rule. A
 //!   provider's ask reads only the rules the providers keep, and a tool call only the daemon's.
@@ -49,13 +49,13 @@ use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome,
 };
-use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::port::permission_ask::{
     DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision, ProviderAskAction, ProviderPermissionAsk,
 };
-use sidekicks_provider::run::posture::{ExecutionPostureService, PendingShellAccess};
-use sidekicks_session::permission_level::read_session_permission_level;
+use sidekicks_provider::run::posture::{ExecutionPostureService, PendingToolAccess};
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
+use sidekicks_std::keyed_wait::WaitInUse;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -70,14 +70,14 @@ use crate::ask_description::{
     ProviderAskDescription, bounded_wire_text, describe_provider_ask, may_allow_stand_over,
     read_command_line, rule_action,
 };
-use crate::callback_tool_approvals::decided_outcome;
+use crate::callback_tool_approvals::{CANCELED_REFUSAL, decided_outcome, deny_by_policy};
 use crate::permission_asks::REMOVED_SERVER_REFUSAL;
 use crate::provider_ask_answers::{ProviderAskAnswer, answer_provider_ask};
 use crate::request_create::{
     ApprovalRequestCreateRequest, ApprovalRequestOrigin, ApprovalResourceDescriptor,
 };
 use crate::rules::{ApprovalRuleError, ApprovalRules};
-use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard};
+use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard, RaisedCardKey};
 use crate::store::StoredApprovalRequest;
 
 mod shared_shell;
@@ -172,7 +172,7 @@ pub enum PermissionCheckError {
 
 /// What the check reads and raises cards through.
 pub struct PermissionCheckDeps {
-    /// Where the session's level and a run's agent are read.
+    /// Where a run's agent is read.
     pub reads: Arc<DatabaseReadPool>,
     /// Where cards are raised and corrections taken.
     pub approvals: Arc<ApprovalService>,
@@ -202,6 +202,7 @@ pub struct PermissionCheck {
 
 // One ask the daemon raises its own card for, on the session and run the card names.
 struct DaemonCardAsk {
+    standing: Option<CallbackToolStanding>,
     session_id: SessionId,
     holder: ApprovalHolder,
     category: ApprovalCategory,
@@ -363,55 +364,39 @@ impl PermissionCheck {
                     tool_call_id: card_tool_call_id(ask),
                     input_digest,
                 },
+                None,
             )
             .await?;
         Ok(ProviderAskVerdict::CardRaised(card))
     }
 
-    /// Decides one call of the app's own tools by the session's level: refused when its run is
-    /// not running, allowed at a level that never asks, answered by the session rule over the tool
-    /// the daemon keeps where one is in force, and else its card is raised, offering that rule.
-    /// Fails as a read fails and as the card's create does.
+    /// Apply the acting run's own level. At levels that ask, a matching provider
+    /// decision covers this call. Otherwise the daemon looks up the rule or card.
     pub(crate) async fn check_tool_call(
         &self,
         invocation: &CallbackToolInvocation,
+        access: &PendingToolAccess,
+        covered: Option<PermissionLevel>,
+        standing: &CallbackToolStanding,
     ) -> Result<ToolCallVerdict, PermissionCheckError> {
         let session_id = invocation.session_id;
-        if self
-            .deps
-            .postures
-            .resolved_posture_for(&invocation.run_id)
-            .is_none()
-        {
+        let level = access.level();
+        let asks = match level {
+            PermissionLevel::Sandboxed | PermissionLevel::Yolo => false,
+            PermissionLevel::Readonly | PermissionLevel::Ask | PermissionLevel::Reviewed => {
+                covered != Some(level)
+            }
+        };
+        if !asks {
             return Ok(ToolCallVerdict::Settled(
-                CallbackToolApprovalOutcome::Deny {
+                CallbackToolApprovalOutcome::Allow {
                     basis: CallbackToolApprovalBasis::Policy,
-                    reason: NO_LEVEL_REFUSAL.to_owned(),
                 },
             ));
         }
-        let level = self
-            .deps
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, PermissionCheckError>(read_session_permission_level(
-                    connection,
-                    &session_id,
-                )?)
-            })
-            .await?;
-        match level {
-            PermissionLevel::Sandboxed | PermissionLevel::Yolo => {
-                return Ok(ToolCallVerdict::Settled(
-                    CallbackToolApprovalOutcome::Allow {
-                        basis: CallbackToolApprovalBasis::Policy,
-                    },
-                ));
-            }
-            PermissionLevel::Readonly | PermissionLevel::Ask | PermissionLevel::Reviewed => {}
-        }
         let tool_name = invocation.tool_name.as_str();
         self.ask_by_daemon_card(DaemonCardAsk {
+            standing: Some(standing.clone()),
             session_id,
             holder: ApprovalHolder::Run {
                 run_id: invocation.run_id,
@@ -430,9 +415,16 @@ impl PermissionCheck {
         .await
     }
 
-    /// Bind the shell request to the permission in force before any card is raised.
-    pub(crate) fn capture_shell_access(&self, run: RunId) -> Option<PendingShellAccess> {
-        PendingShellAccess::capture(Arc::clone(&self.deps.postures), run)
+    /// Bind the tool to this session's run before a provider answer or card can stand.
+    pub(crate) fn capture_tool_access(
+        &self,
+        call: &CallbackToolInvocation,
+    ) -> Option<PendingToolAccess> {
+        PendingToolAccess::capture(
+            Arc::clone(&self.deps.postures),
+            call.session_id,
+            call.run_id,
+        )
     }
 
     /// The service that owns a card this check raised and withdraws it on cancellation.
@@ -506,6 +498,7 @@ impl PermissionCheck {
             )),
             StepGate::Card => {
                 self.ask_by_daemon_card(DaemonCardAsk {
+                    standing: None,
                     session_id: check.session_id,
                     holder: ApprovalHolder::Wait {
                         workflow_run_id: check.step.workflow_run_id,
@@ -628,6 +621,7 @@ impl PermissionCheck {
                     tool_call_id: ask.tool_call_id,
                     input_digest: ask.input_digest,
                 },
+                ask.standing,
             )
             .await?;
         Ok(ToolCallVerdict::CardRaised(card))
@@ -659,12 +653,25 @@ impl PermissionCheck {
         let pending = approvals
             .read_pending_call_requests(run_id, ask.tool_call_id.clone(), ask.input_digest.clone())
             .await?;
-        let unawaited = pending.into_iter().filter(is_same_call).find_map(|card| {
-            approvals
-                .arm_unawaited_card(run_id, card.approval_request_id)
-                .map(|settled| (card.approval_request_id, settled))
-        });
-        if let Some((approval_request_id, settled)) = unawaited {
+        for card in pending.into_iter().filter(is_same_call) {
+            let approval_request_id = card.approval_request_id;
+            let key = RaisedCardKey {
+                run_id: Some(run_id),
+                approval_request_id,
+            };
+            let settled = match approvals.arm_card(key, ask.standing.clone()) {
+                Ok(settled) => settled,
+                // A digest can also identify a separate call. Only an exact
+                // call id carries a withdrawal back to the same request.
+                Err(WaitInUse::Settling)
+                    if ask.tool_call_id.is_some() && card.tool_call_id == ask.tool_call_id =>
+                {
+                    return Ok(Some(ToolCallVerdict::Settled(deny_by_policy(
+                        CANCELED_REFUSAL,
+                    ))));
+                }
+                Err(WaitInUse::Armed | WaitInUse::Settling) => continue,
+            };
             let read_back = approvals.read_request(approval_request_id).await?;
             let is_canceled = read_back
                 .as_ref()
@@ -686,6 +693,7 @@ impl PermissionCheck {
                     settled,
                 })));
             }
+            break;
         }
         let Some(input_digest) = ask.input_digest.clone() else {
             return Ok(None);

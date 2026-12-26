@@ -383,6 +383,17 @@ impl ClaudeProcessListener for ClaudeSessionListener {
         Some(Arc::clone(&lock(&self.band).commands))
     }
 
+    fn callback_at_read(
+        &self,
+        observation: &super::transport::declarations::ClaudeInboundFrameObservation,
+    ) -> Option<super::mcp_server_readings::ClaudeCallbackAtRead> {
+        let callback = self
+            .stream
+            .callback_at_read(observation.subagent_id.is_none())?;
+        callback.register_helper(&lock(&self.band), observation);
+        Some(callback)
+    }
+
     fn note_permission_mode(&self, word: &str, kind: &str) {
         self.stream
             .permission_mode()
@@ -408,6 +419,7 @@ impl ClaudeProcessListener for ClaudeSessionListener {
             self.routing
                 .route_frame(&mut band, self.session_id, &self.provider_session_id, frame)
         };
+        self.stream.note_helper_frame(&routed, &frame.observation);
         let is_lead_result = frame.observation.subagent_id.is_none()
             && is_claude_result_frame_kind(&frame.observation.frame_kind);
         // A result belongs to the turn at read time, even if a new turn has taken the route.

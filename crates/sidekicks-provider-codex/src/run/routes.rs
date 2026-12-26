@@ -117,7 +117,7 @@ pub(crate) struct CodexRunRoutes {
     /// Told each time a goal's claim on a session's next turn is let go.
     goal_turn_claims_taken: Notify,
     /// A saved hook may reach the daemon before its run or turn registration.
-    hook_ready: Notify,
+    pub(crate) hook_ready: Arc<Notify>,
 }
 
 // Each by run.
@@ -147,6 +147,15 @@ enum HookRegistration {
     Denied,
     Refused(RunId),
     Ready(CodexHookCallRun),
+}
+
+/// The native turn that admitted a callback. A helper can resume under the same run id.
+#[derive(PartialEq, Eq)]
+pub(crate) struct CodexCallbackTurn {
+    /// The gate to consult for this turn.
+    pub(crate) run_id: RunId,
+    turn_id: String,
+    helper: Option<McpBindingLifetime>,
 }
 
 /// The exact turn's run, after waiting for registration.
@@ -209,6 +218,18 @@ impl Routes {
             return HelperLookup::Refused(run_id, route.turn_id.as_deref());
         }
         HelperLookup::Admitted(run_id, route)
+    }
+
+    fn lead_turns<'a>(
+        &'a self,
+        session: SessionId,
+        thread: &'a str,
+    ) -> impl Iterator<Item = (&'a str, RunId)> {
+        self.turn_runs
+            .iter()
+            .filter_map(move |((id, turn), (name, owner))| {
+                (*id == session && name == thread).then_some((turn.as_str(), owner.run_id))
+            })
     }
 
     fn hook_registration(
@@ -337,6 +358,8 @@ impl CodexRunRoutes {
         self.background_tasks.end_run(run_id);
         routes.bindings.remove(&run_id);
         routes.output_schemas.remove(&run_id);
+        drop(routes);
+        self.hook_ready.notify_waiters();
     }
 
     /// Undo only the routes published by an adoption canceled before installation.
@@ -468,6 +491,7 @@ impl CodexRunRoutes {
     ) {
         let mut routes = self.lock();
         routes.bind_proxy(record);
+        self.hook_ready.notify_waiters();
         let Some((previous, proxy)) = previous.zip(record.mcp_proxy()) else {
             return;
         };
@@ -510,7 +534,45 @@ impl CodexRunRoutes {
         matches.then_some(proxy)
     }
 
-    /// The live owner of a command or tool call. Without a turn, every lead
+    /// Capture the original turn even if the request omitted it. A run with
+    /// several open turns cannot fill in that omission.
+    pub(crate) fn callback_turn(
+        &self,
+        session_id: SessionId,
+        thread_id: &str,
+        turn_id: Option<&str>,
+    ) -> Option<CodexCallbackTurn> {
+        let routes = self.lock();
+        let (turn, helper) = match routes.helper_on(session_id, thread_id) {
+            HelperLookup::Admitted(_, route) => {
+                (route.turn_id.as_deref()?, route.admission.clone())
+            }
+            HelperLookup::Denied | HelperLookup::Refused(..) => return None,
+            HelperLookup::Missing => {
+                let turn = turn_id.or_else(|| {
+                    let mut turns = routes.lead_turns(session_id, thread_id);
+                    let (only, _) = turns.next()?;
+                    turns.next().is_none().then_some(only)
+                })?;
+                (turn, None)
+            }
+        };
+        if turn.trim().is_empty() || turn_id.is_some_and(|id| id != turn) {
+            return None;
+        }
+        let HookRegistration::Ready(run) =
+            routes.hook_registration(session_id, thread_id, Some(turn))
+        else {
+            return None;
+        };
+        Some(CodexCallbackTurn {
+            run_id: run.run_id,
+            turn_id: turn.to_owned(),
+            helper,
+        })
+    }
+
+    /// The live owner of a command. Without a turn, every lead
     /// turn must name the same run, or a single helper must own the thread.
     pub(crate) fn command_run(
         &self,
@@ -522,14 +584,7 @@ impl CodexRunRoutes {
         let turn = if turn_id.is_some() {
             turn_id
         } else {
-            let mut leads =
-                routes
-                    .turn_runs
-                    .iter()
-                    .filter_map(|((session, turn), (thread, owner))| {
-                        (*session == session_id && thread == thread_id)
-                            .then_some((turn.as_str(), owner.run_id))
-                    });
+            let mut leads = routes.lead_turns(session_id, thread_id);
             match leads.next() {
                 Some((turn, run)) if leads.all(|(_, other)| other == run) => Some(turn),
                 Some(_) => return None,

@@ -19,14 +19,18 @@ impl ClaudeRunRoutes {
 
     /// The child run of the helper Claude Code named `agent_id` on a session, waiting for its
     /// binding when the helper's frames came ahead of it; dropping the future ends the wait.
-    pub(crate) async fn bound_child_run_for(&self, session_id: SessionId, agent_id: &str) -> RunId {
+    pub(crate) async fn bound_child_run_for(
+        &self,
+        session_id: SessionId,
+        agent_id: &str,
+    ) -> (RunId, ClaudeChildRunRoute) {
         loop {
             let bound = self.child_bound.notified();
             pin!(bound);
             // Registered before the read, so a binding between the two still wakes it.
             bound.as_mut().enable();
-            if let Some(run_id) = self.child_run_for(session_id, agent_id) {
-                return run_id;
+            if let Some(child) = self.child_route_for(session_id, agent_id) {
+                return child;
             }
             bound.await;
         }
@@ -49,6 +53,8 @@ impl ClaudeRunRoutes {
             .is_some_and(|current| Arc::ptr_eq(&current.backgrounded, &prior.backgrounded))
         {
             tables.children.remove(&run_id);
+            drop(tables);
+            self.child_bound.notify_waiters();
             return true;
         }
         false
@@ -116,6 +122,26 @@ impl ClaudeRunRoutes {
         self.lock()
             .children
             .retain(|_, route| route.session_id != session_id);
+        self.child_bound.notify_waiters();
+    }
+
+    /// The reader sees a replacement before its child run is bound.
+    pub(crate) fn helper_changed(&self) {
+        self.child_bound.notify_waiters();
+    }
+
+    /// Wait for a helper change without racing the original control check.
+    pub(crate) async fn until_helper_released(
+        &self,
+        current: crate::session::transport::channel::ClaudeControlGuard,
+    ) {
+        loop {
+            let changed = self.child_bound.notified();
+            if !current() {
+                return;
+            }
+            changed.await;
+        }
     }
 }
 

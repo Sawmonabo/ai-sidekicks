@@ -15,6 +15,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
@@ -58,6 +59,14 @@ struct CodexToolCallMeta {
     turn_id: Option<String>,
     #[serde(rename = "callId")]
     call_id: Option<String>,
+    #[serde(rename = "x-codex-turn-metadata")]
+    turn: Option<CodexTurnMeta>,
+}
+
+#[derive(Deserialize)]
+struct CodexTurnMeta {
+    thread_id: String,
+    turn_id: String,
 }
 
 impl CodexDriver {
@@ -453,20 +462,65 @@ impl CodexDriver {
         let owner = owner?;
         let meta: CodexToolCallMeta = serde_json::from_value(Value::Object(call_meta)).ok()?;
         let thread_id = filter_non_empty(meta.thread_id)?;
+        // Codex puts its native turn in the nested MCP metadata. Never
+        // choose between two conflicting accounts of the requesting turn.
+        let turn_id = match meta.turn {
+            Some(turn) => {
+                if turn.thread_id != thread_id || meta.turn_id.is_some_and(|id| id != turn.turn_id)
+                {
+                    return None;
+                }
+                Some(turn.turn_id)
+            }
+            None => meta.turn_id,
+        };
         let independent = self.agents.live(owner.agent_id);
         let (views, routes) = match &independent {
             Some((session, parts)) if *session == session_id => (&parts.views, &parts.run_routes),
             Some(_) => return None,
             None => (&self.sessions.views, &self.sessions.run_routes),
         };
-        if !views.owns_tools(session_id, &owner)
-            || routes.proxy(session_id, &thread_id)?.generation() != owner.generation
-        {
-            return None;
-        }
-        let run_id = routes.command_run(session_id, &thread_id, meta.turn_id.as_deref())?;
+        // A retained listener must still name the same live payer, turn and caller
+        // after a tool waits. Never resolve a replacement by agent id alone.
+        let mut view = views.watch_tools(session_id, &owner)?;
+        let authority = view.clone();
+        let (retired, disconnected) = routes.proxy(session_id, &thread_id)?.callback_lifetime()?;
+        let changed = routes.hook_ready.clone();
+        let routes = Arc::downgrade(routes);
+        let identify = move || {
+            let routes = routes.upgrade()?;
+            let proxy = routes.proxy(session_id, &thread_id)?;
+            if !matches!(authority.has_changed(), Ok(false))
+                || proxy.generation() != owner.generation
+                || !proxy.is_live()
+            {
+                return None;
+            }
+            routes.callback_turn(session_id, &thread_id, turn_id.as_deref())
+        };
+        let turn = identify()?;
+        let run_id = turn.run_id;
+        let standing = CallbackToolStanding::new(None, move || identify().as_ref() == Some(&turn))
+            .on_service(disconnected);
+        let original = standing.clone();
+        let standing = standing.until(async move {
+            loop {
+                // Arm before rechecking the exact caller. An unrelated turn
+                // may also have changed on the same driver's routes.
+                let notified = changed.notified();
+                if !original.is_current() {
+                    return;
+                }
+                tokio::select! {
+                    _ = view.changed() => return,
+                    _ = notified => {}
+                    () = retired.cancelled() => return,
+                }
+            }
+        });
         Some(AgentToolCaller {
             run_id,
+            standing,
             tool_call_id: filter_non_empty(meta.call_id)
                 .and_then(|call_id| ToolCallId::new(call_id).ok()),
         })

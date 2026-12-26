@@ -28,7 +28,9 @@ use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolLoading};
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_provider::driver::callback_tool::{
+    CallbackToolInvocation, CallbackToolResult, CallbackToolStanding,
+};
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{new_run_id, registry_of_first_providers};
@@ -358,6 +360,7 @@ fn driver_answering(run_id: RunId) -> MockProviderDriver {
     driver.expect_calling_run().returning(move |_, _, _| {
         async move {
             Some(AgentToolCaller {
+                standing: CallbackToolStanding::new(None, || true),
                 run_id,
                 tool_call_id: None,
             })

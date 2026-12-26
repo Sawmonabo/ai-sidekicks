@@ -173,6 +173,7 @@ impl CheckFixture {
                     tool_call_id: None,
                     input_digest: None,
                 },
+                None,
             )
             .await
             .expect("the rule's card is raised");

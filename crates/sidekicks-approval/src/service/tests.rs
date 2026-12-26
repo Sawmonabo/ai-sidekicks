@@ -273,6 +273,7 @@ impl ApprovalFixture {
                     })),
                 },
                 ApprovalRequestOrigin::default(),
+                None,
             )
             .await
     }
@@ -729,6 +730,7 @@ async fn a_card_offers_the_project_scope_only_for_a_providers_ask_on_a_project(
                 tool_call_id: None,
                 input_digest: None,
             },
+            None,
         )
         .await
         .expect("the card is raised");

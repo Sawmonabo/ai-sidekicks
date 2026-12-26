@@ -151,9 +151,8 @@ struct TurnState {
     changes: u64,
     // A completed delivery can wake waiters without changing the holder.
     holder_generation: u64,
-    // A lead result may leave its holder and pending input receipt intact.
-    // Only controls for the turn that ended expire in that case.
-    ends_in_place: u64,
+    // A lead result can retire controls even when the holder stays.
+    invocation: watch::Sender<()>,
     opening: Option<Arc<continuation::ClaudeContinuationOpening>>,
 }
 
@@ -193,7 +192,7 @@ pub(crate) struct ClaudeRunRoutes {
     /// Each process's live foreground waits, including calls whose route is opening.
     pub(crate) routing_bands:
         Mutex<HashMap<SessionId, Arc<Mutex<crate::session::state::ClaudeSessionRoutingBand>>>>,
-    // Woken each time a helper's child run is bound.
+    // Woken on each helper invocation change.
     child_bound: Notify,
 }
 
@@ -211,12 +210,11 @@ impl RouteTables {
             Entry::Occupied(turn) => {
                 let mut answer = None;
                 turn.get().send_if_modified(|state| {
+                    let prior = state.holder;
                     let (is_changed, outcome) = change(state);
                     answer = Some(outcome);
                     if is_changed {
-                        state.changes += 1;
-                        state.holder_generation += 1;
-                        state.opening = None;
+                        state.changed_from(prior);
                     }
                     is_changed
                 });
@@ -709,13 +707,13 @@ impl ClaudeRunRoutes {
                 }
                 Some(TurnHolder::Run { is_carried, .. }) if *is_carried => {
                     *is_carried = false;
-                    state.ends_in_place += 1;
+                    state.invocation.send_replace(());
                     (false, ())
                 }
                 Some(TurnHolder::Command { command_uuid })
                     if ended_input_uuid != Some(*command_uuid) =>
                 {
-                    state.ends_in_place += 1;
+                    state.invocation.send_replace(());
                     (false, ())
                 }
                 Some(TurnHolder::Run {
@@ -731,7 +729,7 @@ impl ClaudeRunRoutes {
                 }
                 Some(TurnHolder::ClaudeCodeOpening { .. }) => (false, ()),
                 None => {
-                    state.ends_in_place += 1;
+                    state.invocation.send_replace(());
                     (false, ())
                 }
             });

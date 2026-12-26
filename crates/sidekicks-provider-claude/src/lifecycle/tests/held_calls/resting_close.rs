@@ -70,12 +70,10 @@ async fn stop_task_a_in_the_resumed_process(
             if resume_handle == STORED_CONVERSATION
     ));
     let text = helper_started("task-A", "mcp_task", "call-A").to_string();
-    let observation = ClaudeStreamFrameRead::read(&text)
-        .expect("a test frame is an object")
-        .into_observation();
+    let read = ClaudeStreamFrameRead::read(&text).expect("a test frame is an object");
     start
         .listener
-        .take_frame(ClaudeStreamFrame { text, observation });
+        .take_frame(ClaudeStreamFrame::read(text, read, &*start.listener));
     poll_until(|| stopped_tasks(channel), |stopped| *stopped == ["task-A"]).await;
     write_kept_files(
         &fixture.default_folders().configuration_folder,

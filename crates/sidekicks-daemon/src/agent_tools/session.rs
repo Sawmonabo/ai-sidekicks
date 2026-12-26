@@ -7,7 +7,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::changes::SessionChanges;
 use sidekicks_session::create::fork::SessionForks;
@@ -118,14 +118,14 @@ impl SessionDirectoryEntry {
     }
 }
 
-impl SessionToolExecutor {
-    async fn level(&self, call: &CallbackToolInvocation) -> ToolResult<PermissionLevel> {
-        if let Some(terminal) = &call.terminal {
-            return Ok(terminal.level);
-        }
-        self.stored_level(call.session_id).await
-    }
+// A tool can wait for a target after its approval. Use the same grant for
+// the sender's level, never the session lead's stored preference.
+pub(super) fn acting_level(call: &CallbackToolInvocation) -> ToolResult<PermissionLevel> {
+    call.acting_level()
+        .ok_or_else(|| AgentToolError::Refused(CallbackToolStanding::REFUSAL.into()))
+}
 
+impl SessionToolExecutor {
     async fn stored_level(&self, session: SessionId) -> ToolResult<PermissionLevel> {
         self.actions
             .messages

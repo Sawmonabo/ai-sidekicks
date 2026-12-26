@@ -34,7 +34,7 @@ use crate::tools::normalize_claude_mcp_status_reply;
 mod routes;
 mod tool_calls;
 
-pub(crate) use tool_calls::ClaudeMcpCallName;
+pub(crate) use tool_calls::{ClaudeCallbackAtRead, ClaudeMcpCallName};
 
 /// What one process's leg holds: the last reading of each server it reported, by name, the
 /// person's own servers of the last read in its order, `None` before the first, and whether the

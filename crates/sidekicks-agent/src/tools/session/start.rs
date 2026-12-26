@@ -19,7 +19,7 @@ use crate::tools::session::{
     SessionReference, ToolDescription, path_limits, permission_level_words, text_field,
 };
 
-/// How `session_start` is gated: it acts, so the calling session's level decides it.
+/// How `session_start` is gated: it acts, so the calling run's level decides it.
 pub const GATE: CallbackToolGate = CallbackToolGate::Level;
 
 /// What a model reads about `session_start`.

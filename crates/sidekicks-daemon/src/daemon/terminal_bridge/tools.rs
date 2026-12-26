@@ -258,6 +258,7 @@ impl Tools {
             .and_then(|read| read(request.permission_mode.as_deref()?))
             .unwrap_or(PermissionLevel::Readonly);
         let invocation = CallbackToolInvocation {
+            standing: None,
             terminal: Some(TerminalCaller {
                 provider: entry.provider.clone(),
                 folder: entry.folder.clone(),

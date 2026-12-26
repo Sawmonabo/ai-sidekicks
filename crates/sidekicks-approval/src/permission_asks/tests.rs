@@ -604,6 +604,7 @@ async fn a_resend_records_the_rule_a_daemon_card_failed_to_record() {
                     })),
                 },
                 ApprovalRequestOrigin::default(),
+                None,
             )
             .await
             .expect("the daemon raises its card")

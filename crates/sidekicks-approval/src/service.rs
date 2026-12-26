@@ -30,8 +30,6 @@ use sidekicks_contracts::approval::{
     ApprovalScope, ApprovalState, RememberedRuleSense, RememberedScope, RememberedScopeKind,
 };
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -40,6 +38,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_std::keyed_wait::{ArmedWait, KeyedWaits};
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{
@@ -72,6 +71,7 @@ use crate::store::{
 };
 use crate::workflow_gate::{ApprovalWaitAnswer, ApprovalWaits, wait_holder_statement};
 
+mod callback;
 pub mod cancel;
 pub mod session_sweep;
 #[cfg(any(test, feature = "test-support"))]
@@ -126,13 +126,16 @@ pub(crate) enum RaisedRequestSettlement {
     Stopped,
 }
 
+type RaisedCards = KeyedWaits<RaisedCardKey, RaisedRequestSettlement, Option<CallbackToolStanding>>;
+type CardWait = ArmedWait<RaisedCardKey, RaisedRequestSettlement, Option<CallbackToolStanding>>;
+
 /// A card just raised: its id and the wait for how it settles. Dropping the wait withdraws it and
 /// leaves the card standing.
 pub(crate) struct RaisedCard {
     /// The card.
     pub(crate) approval_request_id: ApprovalRequestId,
     /// How it settles.
-    pub(crate) settled: ArmedWait<RaisedCardKey, RaisedRequestSettlement>,
+    pub(crate) settled: CardWait,
 }
 
 /// One answer as [`ApprovalService::resolve`] settled it: what the caller is answered, the ask as
@@ -250,7 +253,7 @@ pub struct ApprovalService {
     /// The answers kept while no live call held their card.
     orphaned_answers: OrphanedAnswers,
     /// Whoever waits on a raised card, until it settles.
-    raised_cards: KeyedWaits<RaisedCardKey, RaisedRequestSettlement>,
+    raised_cards: RaisedCards,
     /// Closed sessions whose pending asks the sweep has yet to cancel.
     closed_sessions: PendingSessions,
     /// Where an answer to a workflow wait's card goes, registered once by the workflow engine.
@@ -298,6 +301,7 @@ impl ApprovalService {
         &self,
         request: ApprovalRequestCreateRequest,
         origin: ApprovalRequestOrigin,
+        standing: Option<CallbackToolStanding>,
     ) -> Result<RaisedCard, ApprovalServiceError> {
         let ApprovalRequestCreateRequest {
             session_id,
@@ -347,11 +351,17 @@ impl ApprovalService {
             ..SessionEventLinkage::default()
         };
         // Armed before the write, so an answer that lands the moment it commits finds its waiter.
-        let settled = self.raised_cards.arm(RaisedCardKey {
+        let key = RaisedCardKey {
             run_id,
             approval_request_id,
-        });
+        };
+        let settled = self
+            .arm_card(key, standing)
+            .expect("a newly minted card has no earlier waiter");
         if let Err(failure) = self.events.append(draft, linkage).await {
+            // No card was written for run cleanup to settle.
+            self.raised_cards
+                .settle_all(&key, RaisedRequestSettlement::Canceled);
             let refusal = match failure.refused_statement_index() {
                 Some(SESSION_OPEN_GUARD_INDEX) => approval_late_create(
                     session_id,
@@ -489,21 +499,24 @@ impl ApprovalService {
             transactional_prelude,
             ..SessionEventLinkage::default()
         };
-        let append = if let Some(scope) = answer.remembered_scope
+        let mut appends = vec![(draft, linkage)];
+        if let Some(scope) = answer.remembered_scope
             && stored.ask_id.is_none()
         {
             let hold = rule_write.expect("a rule answer holds the writer");
-            let mut appends = vec![(draft, linkage)];
             appends.extend(
                 hold.daemon_rule_appends(&stored, scope)
                     .await
                     .map_err(approval_persistence_unavailable)?,
             );
-            self.events.append_together(appends).await.map(drop)
-        } else {
-            self.events.append(draft, linkage).await.map(drop)
-        };
-        if let Err(failure) = append {
+        }
+        if let Err(failure) = self.append_answer(&raised_key, appends).await {
+            if matches!(
+                failure,
+                SessionEventAppendError::Append(EventAppendError::Canceled)
+            ) {
+                return Err(approval_request_canceled(approval_request_id).into());
+            }
             return match failure.refused_statement_index() {
                 // Settled between the read and the write; the ask reads back while its session
                 // stands.
@@ -640,20 +653,6 @@ impl ApprovalService {
         Ok(!pending.is_empty())
     }
 
-    /// Arms a wait on how the run's standing card `approval_request_id` settles, for a call made
-    /// again that returns to it, only while no one waits on it, so two calls never take one card;
-    /// `None` where a wait is armed already. A settlement before the arm finds no waiter.
-    pub(crate) fn arm_unawaited_card(
-        &self,
-        run_id: RunId,
-        approval_request_id: ApprovalRequestId,
-    ) -> Option<ArmedWait<RaisedCardKey, RaisedRequestSettlement>> {
-        self.raised_cards.arm_unless_armed(RaisedCardKey {
-            run_id: Some(run_id),
-            approval_request_id,
-        })
-    }
-
     /// The ask under `approval_request_id`, or `None` when the daemon holds none. Fails as the
     /// read fails.
     pub(crate) async fn read_request(
@@ -673,32 +672,6 @@ impl ApprovalService {
     ) -> Result<Option<StoredApprovalRequest>, ApprovalServiceError> {
         self.read(move |reader| reader.read_ask_request(&run_id, &ask_id))
             .await
-    }
-
-    /// The run's pending asks a call made again may return to, in one read: the oldest that holds
-    /// `tool_call_id` where one does, else every one of `input_digest`, oldest first. Fails as the
-    /// read fails.
-    pub(crate) async fn read_pending_call_requests(
-        &self,
-        run_id: RunId,
-        tool_call_id: Option<ToolCallId>,
-        input_digest: Option<Sha256Hex>,
-    ) -> Result<Vec<StoredApprovalRequest>, ApprovalServiceError> {
-        let mut pending = self
-            .read(move |reader| reader.list_pending_for_run(&run_id))
-            .await?;
-        if let Some(tool_call_id) = tool_call_id
-            && let Some(at) = pending
-                .iter()
-                .position(|stored| stored.tool_call_id.as_ref() == Some(&tool_call_id))
-        {
-            return Ok(vec![pending.swap_remove(at)]);
-        }
-        let Some(input_digest) = input_digest else {
-            return Ok(Vec::new());
-        };
-        pending.retain(|stored| stored.input_digest.as_ref() == Some(&input_digest));
-        Ok(pending)
     }
 
     /// Marks the session's working folder stale once an action was allowed, since work the person

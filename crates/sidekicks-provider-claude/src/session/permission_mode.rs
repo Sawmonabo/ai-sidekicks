@@ -199,6 +199,9 @@ struct LaunchLogin {
 struct ClaudePermissionModeSends {
     running: ClaudePermissionMode,
     in_flight: HashMap<ClaudePermissionMode, usize>,
+    // Calls opened under one uninterrupted mode. Repeating that status is harmless.
+    callbacks: watch::Sender<()>,
+    unknown: bool,
     // A process already running at Ask can owe a move even without a mode notification.
     owes_ask: bool,
 }
@@ -220,6 +223,8 @@ impl ClaudePermissionModeRecord {
             sends: Mutex::new(ClaudePermissionModeSends {
                 running,
                 in_flight: HashMap::new(),
+                callbacks: watch::Sender::new(()),
+                unknown: false,
                 owes_ask: false,
             }),
             newest_report: watch::Sender::new(None),
@@ -263,6 +268,7 @@ impl ClaudePermissionModeRecord {
     /// `mode` becomes the mode the process runs; dropped, as on a failed send, it only settles.
     pub(crate) fn begin_send(&self, mode: ClaudePermissionMode) -> ClaudePermissionModeSend<'_> {
         let mut sends = lock(&self.sends);
+        sends.callbacks.send_replace(());
         *sends.in_flight.entry(mode).or_default() += 1;
         ClaudePermissionModeSend {
             record: self,
@@ -284,10 +290,22 @@ impl ClaudePermissionModeRecord {
         match word.parse::<ClaudePermissionMode>() {
             Ok(mode) => {
                 // Serialize a status with the acknowledgment's watch comparison and update.
-                let _sends = lock(&self.sends);
+                let mut sends = lock(&self.sends);
+                sends.unknown = false;
+                if mode != sends.running {
+                    sends.callbacks.send_replace(());
+                }
                 self.newest_report.send_replace(Some(mode));
             }
             Err(_) => {
+                {
+                    let mut sends = lock(&self.sends);
+                    sends.callbacks.send_replace(());
+                    sends.unknown = true;
+                    // An earlier reply cannot restore coverage. Keep the last
+                    // recognized mode for the process's existing Auto fence.
+                    self.newest_report.send_modify(|_| {});
+                }
                 lock(&self.unknown_reports).report(&DriverDiagnosticRecord {
                     provider: DESCRIPTOR.provider_id(),
                     provider_account_id: Some(provider_account_id.clone()),
@@ -305,6 +323,22 @@ impl ClaudePermissionModeRecord {
     /// The mode the process runs, as last acknowledged or followed.
     pub(crate) fn running(&self) -> ClaudePermissionMode {
         lock(&self.sends).running
+    }
+
+    /// A pending send can hide its own report from the level follower. Only
+    /// a settled mode can authorize a callback, until the first transition.
+    pub(crate) fn callback_mode(&self) -> Option<(ClaudePermissionMode, watch::Receiver<()>)> {
+        let sends = lock(&self.sends);
+        if sends.unknown
+            || sends.owes_ask
+            || !sends.in_flight.is_empty()
+            || self
+                .newest_report()
+                .is_some_and(|reported| reported != sends.running)
+        {
+            return None;
+        }
+        Some((sends.running, sends.callbacks.subscribe()))
     }
 
     /// Takes `mode`, which Claude Code reported running and the daemon followed, as the mode the
@@ -336,6 +370,7 @@ impl ClaudePermissionModeRecord {
     /// Plan where the process itself stays in plan mode.
     pub(crate) fn owe_ask(&self) {
         let mut sends = lock(&self.sends);
+        sends.callbacks.send_replace(());
         sends.owes_ask = true;
         self.newest_report.send_modify(|_| {});
     }
@@ -405,6 +440,7 @@ impl ClaudePermissionModeRecord {
             let has_newer = reports.has_changed().unwrap_or(true);
             self.newest_report.send_modify(|report| {
                 if !has_newer {
+                    sends.unknown = false;
                     *report = Some(mode);
                 }
             });

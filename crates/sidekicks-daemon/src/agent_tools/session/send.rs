@@ -86,13 +86,6 @@ impl SessionToolExecutor {
             composer_mentions: None,
             composer_attachments: Vec::new(),
         };
-        let send = SessionMessageSend {
-            context,
-            message_id,
-            sender_level: self.level(call).await?,
-            body: prompt.body,
-            files: prompt.files,
-        };
         let ticket = if prompt.wait {
             Some(
                 self.begin_wait(
@@ -105,7 +98,20 @@ impl SessionToolExecutor {
         } else {
             None
         };
-        let result = match self.actions.messages.send(send).await.map_err(send_error)? {
+        let send = SessionMessageSend {
+            context,
+            message_id,
+            sender_level: super::acting_level(call)?,
+            body: prompt.body,
+            files: prompt.files,
+        };
+        let result = match self
+            .actions
+            .messages
+            .send(send, call.standing.as_ref())
+            .await
+            .map_err(send_error)?
+        {
             SessionSendAnswer::NotSent(words) => return Err(AgentToolError::Refused(words)),
             SessionSendAnswer::State { result, .. } => result,
         };

@@ -11,6 +11,7 @@ use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::WorkflowAgentOpening;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
@@ -136,8 +137,10 @@ impl RunQueue {
         let _guard = cancel.clone().drop_guard();
         let queue = Arc::clone(self);
         let task = admission.tasks.spawn(async move {
-            let arguments = serde_json::from_value(Value::Object(invocation.arguments))?;
-            queue.run_tool(&turn, arguments, cancel).await
+            let mut invocation = invocation;
+            let arguments =
+                serde_json::from_value(Value::Object(std::mem::take(&mut invocation.arguments)))?;
+            queue.run_tool(&turn, arguments, &invocation, cancel).await
         });
         match task.await {
             Ok(Ok(reply)) => reply,
@@ -160,8 +163,12 @@ impl RunQueue {
         &self,
         turn: &WorkflowTurn,
         arguments: WorkflowToolArguments,
+        invocation: &CallbackToolInvocation,
         cancel: CancellationToken,
     ) -> Result<CallbackToolResult, PortError> {
+        let Some(level) = invocation.acting_level() else {
+            return Ok(CallbackToolResult::expired());
+        };
         let WorkflowToolArguments { target, input } = arguments;
         let wait_for_tool = || {
             let place = turn.admission.lock().places.get(&turn.run_id).cloned();
@@ -178,15 +185,7 @@ impl RunQueue {
                 .needs_admission(&node_id)
                 .then(wait_for_tool)
                 .flatten();
-            match edges
-                .call(
-                    turn.opening.permission_level,
-                    node_id,
-                    input,
-                    cancel.clone(),
-                )
-                .await?
-            {
+            match edges.call(level, node_id, input, cancel.clone()).await? {
                 AttachedToolResult::Output(output) => return Ok(turn.completed(output)),
                 AttachedToolResult::Mcp(reply) => {
                     // The workflow scrubbed the JSON and the decoded media before encoding.
@@ -195,13 +194,16 @@ impl RunQueue {
                 AttachedToolResult::Peer { request, tools } => (request, tools, waiting),
             }
         } else if let Some(index) = target.strip_prefix(HELPER) {
-            let request = turn.member_task(index.parse()?, input)?;
+            let request = turn.member_task(index.parse()?, input, level)?;
             (request, None, wait_for_tool())
         } else {
             return Err("Choose one of the attached tools.".into());
         };
         if cancel.is_cancelled() {
             return Err("The tool call was canceled.".into());
+        }
+        if invocation.acting_level().is_none() {
+            return Ok(CallbackToolResult::expired());
         }
         let peer = self
             .run(
@@ -249,6 +251,7 @@ impl WorkflowTurn {
         &self,
         index: usize,
         input: Map<String, Value>,
+        permission_level: PermissionLevel,
     ) -> Result<AgentStepRequest, PortError> {
         let member = self
             .opening
@@ -274,7 +277,7 @@ impl WorkflowTurn {
             step: self.opening.step.clone(),
             node_key: self.node_key.clone(),
             working_folder: self.opening.working_folder.as_str().into(),
-            permission_level: self.opening.permission_level,
+            permission_level,
             params,
         })
     }

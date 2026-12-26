@@ -19,14 +19,11 @@ use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, ProviderSessionHandle, SessionCloseCause,
 };
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
-use tokio::time::timeout_at;
 
 use super::{ClaudeDriver, ClaudeSessionParts, internal};
-use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::establishment::resume::ClaudeResumedConversation;
-use crate::session::state::ClaudeToolCallThread;
 use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 
@@ -238,39 +235,12 @@ impl ClaudeDriver {
         } else {
             self.agents.find_map(sender)?
         };
-        let routes = &parts.run_start.routes;
-        let (thread, registration) = live.mcp_tool_call_thread(tool_use_id, &opening)?;
-        let run_id = match &thread {
-            ClaudeToolCallThread::Session(Some(run_id)) => {
-                (routes.lead_run_on(session_id)?.run_id == *run_id).then_some(*run_id)?
-            }
-            ClaudeToolCallThread::Helper(agent_id) => {
-                let run_id = timeout_at(registration.deadline, async {
-                    if let Some(mut held) = registration.held
-                        && held.wait_for(|registered| *registered).await.is_err()
-                    {
-                        return None;
-                    }
-                    Some(routes.bound_child_run_for(session_id, agent_id).await)
-                })
-                .await
-                .ok()??;
-                if !routes.controls_child(run_id, session_id, agent_id)
-                    || !matches!(routes.route_of(run_id), Some(ClaudeRunRoute::Child(child)) if !child.is_refused)
-                {
-                    return None;
-                }
-                run_id
-            }
-            ClaudeToolCallThread::Session(None) | ClaudeToolCallThread::UnresolvedParent(_) => {
-                return None;
-            }
-        };
-        if !parts.run_start.is_live(&live) || !opening.is_current() {
-            return None;
-        }
+        let (run_id, standing) = live
+            .mcp_tool_caller(&parts.run_start, tool_use_id, opening)
+            .await?;
         Some(AgentToolCaller {
             run_id,
+            standing,
             tool_call_id: ToolCallId::new(tool_use_id.to_owned()).ok(),
         })
     }

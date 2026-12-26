@@ -109,7 +109,7 @@ impl ExecutionPostureService {
                 LiveRunPosture {
                     session_id: session,
                     workflow_run_id: workflow,
-                    shell_access: None,
+                    tool_access: None,
                     posture,
                 },
             );

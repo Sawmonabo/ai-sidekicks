@@ -28,7 +28,7 @@ use crate::driver::callback_tool::{
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use crate::run::posture::SharedShellAccess;
+use crate::run::posture::{PendingToolAccess, SharedShellAccess};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_host;
@@ -75,6 +75,13 @@ pub enum CallbackToolApprovalOutcome {
 pub enum CallbackToolDecision {
     /// A regular call or a refusal.
     Ordinary(CallbackToolApprovalOutcome),
+    /// An acting call that still requires its original run at effect admission.
+    Acting {
+        /// The approval that covered this exact call.
+        basis: CallbackToolApprovalBasis,
+        /// Revoked when the calling run or its grant changes.
+        access: PendingToolAccess,
+    },
     /// An authorized command in a particular run's terminal.
     Shell(SharedShellAccess),
 }
@@ -206,6 +213,8 @@ pub enum CallbackToolAdmission {
 
 /// One session's installed registry: the tool names its calls may use.
 struct InstalledRegistry {
+    // A rollback restores the installation, not an outstanding approval.
+    changes: tokio::sync::watch::Sender<()>,
     token: CallbackToolRegistryToken,
     tool_names: HashSet<String>,
     /// The installation this one replaced, for a rollback. One deep: an older one was replaced by
@@ -373,6 +382,7 @@ impl CallbackToolHost {
             .by_session
             .remove(&session_id)
             .map(|mut superseded| {
+                superseded.changes.send_replace(());
                 superseded.superseded = None;
                 Box::new(superseded)
             });
@@ -382,6 +392,7 @@ impl CallbackToolHost {
         registries.by_session.insert(
             session_id,
             InstalledRegistry {
+                changes: tokio::sync::watch::Sender::new(()),
                 token: token.clone(),
                 tool_names,
                 superseded,
@@ -460,7 +471,7 @@ impl CallbackToolHost {
         &self,
         invocation: &CallbackToolInvocation,
         token: &CallbackToolRegistryToken,
-    ) -> Result<(), (Refusal, &'static str)> {
+    ) -> Result<tokio::sync::watch::Receiver<()>, (Refusal, &'static str)> {
         let registries = self.lock_registries();
         match registries.by_session.get(&invocation.session_id) {
             None => Err((
@@ -480,7 +491,7 @@ impl CallbackToolHost {
                     || (invocation.browser == Some(BrowserToolCall::Page)
                         && !installed.tool_names.is_empty()) =>
             {
-                Ok(())
+                Ok(installed.changes.subscribe())
             }
             Some(_) => Err((
                 Refusal::UnknownTool,
@@ -493,8 +504,8 @@ impl CallbackToolHost {
     /// adjudication, then the executor. `token` scopes the call to one spawn's installation, whose
     /// provider its diagnostics name.
     pub(super) async fn dispatch(
-        &self,
-        invocation: CallbackToolInvocation,
+        self: &Arc<Self>,
+        mut invocation: CallbackToolInvocation,
         token: &CallbackToolRegistryToken,
     ) -> CallbackToolResult {
         let standing = self.standing_of(&invocation, token);
@@ -509,7 +520,17 @@ impl CallbackToolHost {
                     .to_owned(),
             )),
             (Some(_), Err((refusal, detail))) => Err((refusal, detail.to_owned())),
-            (Some(seam), Ok(())) => {
+            (Some(seam), Ok(mut registration)) => {
+                if let Some(standing) = invocation.standing.take() {
+                    let original = registration.clone();
+                    invocation.standing = Some(
+                        standing
+                            .requiring(move || matches!(original.has_changed(), Ok(false)))
+                            .until(async move {
+                                let _ = registration.changed().await;
+                            }),
+                    );
+                }
                 seam.evaluate(&invocation, &token.0.provider)
                     .await
                     .map_err(|error| {
@@ -543,6 +564,19 @@ impl CallbackToolHost {
             CallbackToolDecision::Ordinary(CallbackToolApprovalOutcome::Allow { basis }) => {
                 (basis, None)
             }
+            CallbackToolDecision::Acting { basis, access } => {
+                let Some(standing) = invocation.standing.take() else {
+                    let record = activity_of(
+                        &invocation,
+                        CallbackToolActivityDisposition::DeniedByPolicy,
+                        Some(basis),
+                    );
+                    self.record_activity(provider, &record).await;
+                    return CallbackToolResult::expired();
+                };
+                invocation.standing = Some(standing.under(access));
+                (basis, None)
+            }
             CallbackToolDecision::Shell(access) => (access.basis, Some(access)),
         };
         // A provider may have replaced this installation while the card was open.
@@ -559,11 +593,28 @@ impl CallbackToolHost {
             CallbackToolActivityDisposition::FailedInExecution,
             Some(basis),
         );
-        let result = match self.executor.execute(invocation, access).await {
-            Ok(result) => result,
-            Err(error) => CallbackToolResult::Failed {
-                error: Some(error.to_string()),
-            },
+        let result = if invocation
+            .standing
+            .as_ref()
+            .is_some_and(|held| !held.is_current())
+        {
+            CallbackToolResult::expired()
+        } else {
+            // A withdrawal during adjudication must reach the card owner. Only
+            // after that wait is over may a cancelable executor be dropped.
+            let cancel = invocation.standing.as_mut().and_then(|held| held.accept());
+            let execution = self.executor.execute(invocation, access);
+            let executed = match cancel {
+                Some(cancel) => cancel.run_until_cancelled(execution).await,
+                None => Some(execution.await),
+            };
+            match executed {
+                None => CallbackToolResult::expired(),
+                Some(Ok(result)) => result,
+                Some(Err(error)) => CallbackToolResult::Failed {
+                    error: Some(error.to_string()),
+                },
+            }
         };
         if matches!(&result, CallbackToolResult::Mcp(reply) if reply.is_error != Some(true)) {
             record.disposition = CallbackToolActivityDisposition::Completed;

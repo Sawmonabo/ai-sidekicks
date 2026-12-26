@@ -16,10 +16,11 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::port::in_process_tool_servers::{
-    InProcessToolServerError, InProcessToolServerOutbound, SpawnInProcessToolServers,
-    compose_in_band_reply,
+    InProcessOpening, InProcessToolServerError, InProcessToolServerOutbound,
+    SpawnInProcessToolServers, compose_in_band_reply,
 };
 use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::hooks::callbacks::answer_claude_request;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -31,7 +32,19 @@ use crate::session::transport::inbound::{
 /// One process's in-process tool-server calls still running, by the request id each answers.
 #[derive(Clone, Default)]
 pub(crate) struct ClaudeToolServerCalls {
-    running: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    running: Arc<Mutex<HashMap<String, ServerCall>>>,
+}
+
+struct ServerCall {
+    task: AbortHandle,
+    withdrawal: CancellationToken,
+}
+
+impl ServerCall {
+    fn withdraw(&self) {
+        self.withdrawal.cancel();
+        self.task.abort();
+    }
 }
 
 /// Who one call is for, and the channel its answer goes back on.
@@ -69,17 +82,18 @@ impl ClaudeToolServerCalls {
         // The entry is written under the same lock the task's removal takes, so a call that ends
         // at once never leaves its handle behind.
         let mut running = self.lock();
+        let withdrawal = message.withdrawal.clone();
         let task = tokio::spawn(async move {
             let reply = tokio::select! {
                 biased;
                 () = request_id.withdrawn.cancelled() => None,
-                reply = call_server(&context, message) => Some(reply),
+                reply = call_server(&context, message, request_id.withdrawn.child_token()) => Some(reply),
             };
             {
                 let mut running = calls.lock();
                 if running
                     .get(&request_id.wire)
-                    .is_some_and(|task| task.id() == tokio::task::id())
+                    .is_some_and(|call| call.task.id() == tokio::task::id())
                 {
                     running.remove(&request_id.wire);
                 }
@@ -99,8 +113,14 @@ impl ClaudeToolServerCalls {
             )
             .await;
         });
-        if let Some(previous) = running.insert(wire, task.abort_handle()) {
-            previous.abort();
+        if let Some(previous) = running.insert(
+            wire,
+            ServerCall {
+                task: task.abort_handle(),
+                withdrawal,
+            },
+        ) {
+            previous.withdraw();
         }
     }
 
@@ -109,18 +129,18 @@ impl ClaudeToolServerCalls {
     pub(crate) fn cancel(&self, request_id: &str) -> bool {
         self.lock()
             .remove(request_id)
-            .inspect(AbortHandle::abort)
+            .inspect(ServerCall::withdraw)
             .is_some()
     }
 
     /// Cancels every running call, as the process exited.
     pub(crate) fn cancel_all(&self) {
         for (_, call) in self.lock().drain() {
-            call.abort();
+            call.task.abort();
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, AbortHandle>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, ServerCall>> {
         self.running
             .lock()
             .expect("the calls' lock is never held across a panic")
@@ -131,6 +151,7 @@ impl ClaudeToolServerCalls {
 async fn call_server(
     context: &ClaudeToolServerCallContext,
     message: ClaudeMcpMessage,
+    disconnected: CancellationToken,
 ) -> Box<RawValue> {
     // A message that names no server, or carries none, is answered as one to a server the
     // session lacks, echoing the message's id where it has one.
@@ -149,7 +170,16 @@ async fn call_server(
                 channel: Arc::clone(&context.channel),
             });
             servers
-                .handle(server_name, sent.clone(), context.opening.clone(), outbound)
+                .handle(
+                    server_name,
+                    sent.clone(),
+                    Some(InProcessOpening {
+                        binding: context.opening.clone(),
+                        withdrawal: message.withdrawal,
+                        disconnected,
+                    }),
+                    outbound,
+                )
                 .await
         }
         None => Err(InProcessToolServerError::ServerNotFound { server_name }),
@@ -242,7 +272,7 @@ mod tests {
             &self,
             server_name: String,
             message: Box<RawValue>,
-            _opening: Option<sidekicks_provider::driver::mcp_server::status::McpBindingLifetime>,
+            _opening: Option<sidekicks_provider::port::in_process_tool_servers::InProcessOpening>,
             _outbound: Arc<dyn InProcessToolServerOutbound>,
         ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>> {
             if server_name != "sidekicks" {

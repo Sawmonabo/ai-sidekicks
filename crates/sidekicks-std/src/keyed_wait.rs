@@ -4,6 +4,7 @@
 //! - A key holds any number of waiters; a settlement reaches every waiter of its key, or of every
 //!   key a predicate picks, and takes them out.
 //! - A wait dropped before it settles withdraws itself alone and settles no one.
+//!   An exclusive waiter can leave its key reserved for a pending settlement.
 //! - The map's lock is held only while the map changes, never across an await or a send, so a
 //!   settler on another task never waits on a waiter.
 
@@ -17,36 +18,52 @@ use tokio::sync::oneshot;
 use crate::mutex_lock::lock;
 
 /// Each key's waiters by their id, and the id the next waiter takes.
-struct ArmedWaits<Key, Settlement> {
-    /// Each key's waiters; a key goes with its last waiter.
-    by_key: HashMap<Key, HashMap<u64, oneshot::Sender<Settlement>>>,
+struct ArmedWaits<Key, Settlement, Context> {
+    /// Each key's waiters and any context reserved until settlement.
+    by_key: HashMap<Key, Waiters<Settlement, Context>>,
     /// The id the next armed waiter takes.
     next_waiter_id: u64,
 }
 
+struct Waiters<Settlement, Context> {
+    context: Context,
+    senders: HashMap<u64, oneshot::Sender<Settlement>>,
+}
+
+/// Why an exclusive waiter cannot take a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitInUse {
+    /// Another waiter holds the key.
+    Armed,
+    /// An existing settlement must finish before the key can be used again.
+    Settling,
+}
+
 /// The armed waits on keys of one kind; clones share the same waits.
-pub struct KeyedWaits<Key, Settlement> {
+pub struct KeyedWaits<Key, Settlement, Context = ()> {
     /// The waits every clone shares. No holder panics while it changes the map, so a poisoned
     /// lock still holds whole waits.
-    waits: Arc<Mutex<ArmedWaits<Key, Settlement>>>,
+    waits: Arc<Mutex<ArmedWaits<Key, Settlement, Context>>>,
 }
 
 /// One armed wait. Dropping it before it settles withdraws it without settling any other waiter,
 /// so a caller drops it when the action failed or answered first, and awaits [`Self::settled`]
 /// otherwise.
 #[must_use = "dropping the wait withdraws it"]
-pub struct ArmedWait<Key: Eq + Hash, Settlement> {
+pub struct ArmedWait<Key: Eq + Hash, Settlement, Context = ()> {
     /// The waits this one is registered in.
-    waits: Arc<Mutex<ArmedWaits<Key, Settlement>>>,
+    waits: Arc<Mutex<ArmedWaits<Key, Settlement, Context>>>,
     /// The key the wait was armed on.
     key: Key,
     /// This waiter's id among the key's waiters.
     waiter_id: u64,
+    // Only a synchronously recognized settlement may outlive an exclusive waiter.
+    retain_until_settled: fn(&Context) -> bool,
     /// Where the settlement arrives; taken once the wait is awaited.
     receiver: Option<oneshot::Receiver<Settlement>>,
 }
 
-impl<Key, Settlement> Clone for KeyedWaits<Key, Settlement> {
+impl<Key, Settlement, Context> Clone for KeyedWaits<Key, Settlement, Context> {
     fn clone(&self) -> Self {
         Self {
             waits: Arc::clone(&self.waits),
@@ -54,7 +71,7 @@ impl<Key, Settlement> Clone for KeyedWaits<Key, Settlement> {
     }
 }
 
-impl<Key, Settlement> Default for KeyedWaits<Key, Settlement> {
+impl<Key, Settlement, Context> Default for KeyedWaits<Key, Settlement, Context> {
     fn default() -> Self {
         Self {
             waits: Arc::new(Mutex::new(ArmedWaits {
@@ -69,37 +86,68 @@ impl<Key: Eq + Hash + Clone, Settlement: Clone> KeyedWaits<Key, Settlement> {
     /// Arms a wait on `key`. Arm before the action whose result settles it: a settlement sent
     /// before the wait is armed finds no waiter.
     pub fn arm(&self, key: Key) -> ArmedWait<Key, Settlement> {
-        self.arm_held(&mut lock(&self.waits), key)
+        self.arm_held(&mut lock(&self.waits), key, (), |_| false)
+    }
+}
+
+impl<Key: Eq + Hash + Clone, Settlement: Clone, Context> KeyedWaits<Key, Settlement, Context> {
+    /// Attach context for the settler under the same lock that admits the first waiter.
+    /// A later waiter cannot replace that context. If the waiter drops,
+    /// `retain_until_settled` may reserve the key until an explicit settlement.
+    /// It runs under the map lock and must not block or enter the waits.
+    pub fn arm_unless_armed(
+        &self,
+        key: Key,
+        context: Context,
+        retain_until_settled: fn(&Context) -> bool,
+    ) -> Result<ArmedWait<Key, Settlement, Context>, WaitInUse> {
+        let mut waits = lock(&self.waits);
+        if let Some(previous) = waits.by_key.get(&key) {
+            return Err(if retain_until_settled(&previous.context) {
+                WaitInUse::Settling
+            } else {
+                WaitInUse::Armed
+            });
+        }
+        Ok(self.arm_held(&mut waits, key, context, retain_until_settled))
     }
 
-    /// Arms a wait on `key` as [`Self::arm`] does, only while no wait is armed on it, the check and
-    /// the arm under one lock: `None` where another wait holds the key.
-    pub fn arm_unless_armed(&self, key: Key) -> Option<ArmedWait<Key, Settlement>> {
-        let mut waits = lock(&self.waits);
-        if waits.by_key.contains_key(&key) {
-            return None;
-        }
-        Some(self.arm_held(&mut waits, key))
+    /// Snapshot the context of the current wait without holding the map lock for delivery.
+    pub fn context(&self, key: &Key) -> Option<Context>
+    where
+        Context: Clone,
+    {
+        lock(&self.waits)
+            .by_key
+            .get(key)
+            .map(|waiters| waiters.context.clone())
     }
 
     // Arms a wait on `key` in `waits`, the map's lock held by the caller.
     fn arm_held(
         &self,
-        waits: &mut ArmedWaits<Key, Settlement>,
+        waits: &mut ArmedWaits<Key, Settlement, Context>,
         key: Key,
-    ) -> ArmedWait<Key, Settlement> {
+        context: Context,
+        retain_until_settled: fn(&Context) -> bool,
+    ) -> ArmedWait<Key, Settlement, Context> {
         let (sender, receiver) = oneshot::channel();
         let waiter_id = waits.next_waiter_id;
         waits.next_waiter_id += 1;
         waits
             .by_key
             .entry(key.clone())
-            .or_default()
+            .or_insert_with(|| Waiters {
+                context,
+                senders: HashMap::new(),
+            })
+            .senders
             .insert(waiter_id, sender);
         ArmedWait {
             waits: Arc::clone(&self.waits),
             key,
             waiter_id,
+            retain_until_settled,
             receiver: Some(receiver),
         }
     }
@@ -112,7 +160,9 @@ impl<Key: Eq + Hash + Clone, Settlement: Clone> KeyedWaits<Key, Settlement> {
     {
         let waiters = lock(&self.waits).by_key.remove(key);
         send_to_each(
-            waiters.into_iter().flat_map(HashMap::into_values),
+            waiters
+                .into_iter()
+                .flat_map(|waiters| waiters.senders.into_values()),
             &settlement,
         );
     }
@@ -129,13 +179,13 @@ impl<Key: Eq + Hash + Clone, Settlement: Clone> KeyedWaits<Key, Settlement> {
         let waiters: Vec<_> = settled_keys
             .iter()
             .filter_map(|key| waits.by_key.remove(key))
-            .flat_map(HashMap::into_values)
+            .flat_map(|waiters| waiters.senders.into_values())
             .collect();
         drop(waits);
         send_to_each(waiters, &settlement);
     }
 
-    /// Whether any wait is armed on `key`, read at this instant.
+    /// Whether `key` is awaiting settlement, including a reserved key.
     pub fn is_armed<Lookup>(&self, key: &Lookup) -> bool
     where
         Key: Borrow<Lookup>,
@@ -145,7 +195,7 @@ impl<Key: Eq + Hash + Clone, Settlement: Clone> KeyedWaits<Key, Settlement> {
     }
 }
 
-impl<Key: Eq + Hash, Settlement> ArmedWait<Key, Settlement> {
+impl<Key: Eq + Hash, Settlement, Context> ArmedWait<Key, Settlement, Context> {
     /// Waits for the wait's settlement. Dropping the future before it ends withdraws the wait.
     pub async fn settled(mut self) -> Settlement {
         let receiver = self
@@ -158,12 +208,12 @@ impl<Key: Eq + Hash, Settlement> ArmedWait<Key, Settlement> {
     }
 }
 
-impl<Key: Eq + Hash, Settlement> Drop for ArmedWait<Key, Settlement> {
+impl<Key: Eq + Hash, Settlement, Context> Drop for ArmedWait<Key, Settlement, Context> {
     fn drop(&mut self) {
         let mut waits = lock(&self.waits);
         if let Some(waiters) = waits.by_key.get_mut(&self.key) {
-            waiters.remove(&self.waiter_id);
-            if waiters.is_empty() {
+            waiters.senders.remove(&self.waiter_id);
+            if waiters.senders.is_empty() && !(self.retain_until_settled)(&waiters.context) {
                 waits.by_key.remove(&self.key);
             }
         }

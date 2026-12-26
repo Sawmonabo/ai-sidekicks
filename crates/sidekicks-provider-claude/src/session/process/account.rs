@@ -64,6 +64,7 @@ struct ClaudeProcessSignIn {
     launch_account: Option<ProviderAccountId>,
     // A queued event loses authority permanently on a move, even a move back.
     admission: Arc<()>,
+    moved: tokio::sync::watch::Sender<()>,
     provider_account_id: Option<ProviderAccountId>,
     account_before_moves: Option<ProviderAccountId>,
     moves: VecDeque<(u64, ProviderAccountId)>,
@@ -75,6 +76,7 @@ impl ClaudeProcessAccount {
         Self(Arc::new(Mutex::new(ClaudeProcessSignIn {
             launch_account: provider_account_id.clone(),
             admission: Arc::new(()),
+            moved: Default::default(),
             account_before_moves: provider_account_id.clone(),
             provider_account_id,
             moves: VecDeque::new(),
@@ -101,6 +103,13 @@ impl ClaudeProcessAccount {
         ))
     }
 
+    /// Wake pending decisions on the same move that replaces the admission.
+    pub(crate) fn watch_admission(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let sign_in = lock(&self.0);
+        sign_in.provider_account_id.as_ref()?;
+        Some(sign_in.moved.subscribe())
+    }
+
     /// The account the process ran on at `at_ms`, in Unix milliseconds.
     pub(crate) fn read_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
         let sign_in = lock(&self.0);
@@ -125,6 +134,7 @@ impl ClaudeProcessAccount {
             .moves
             .push_back((read_unix_time_ms(), provider_account_id.clone()));
         sign_in.admission = Arc::new(());
+        sign_in.moved.send_replace(());
         sign_in.provider_account_id = Some(provider_account_id);
     }
 }

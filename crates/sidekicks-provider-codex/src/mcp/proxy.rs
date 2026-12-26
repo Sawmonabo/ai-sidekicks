@@ -229,6 +229,15 @@ impl CodexProxy {
         self.source.get().and_then(RouteSource::live).is_some()
     }
 
+    /// The payer and conversation can be revoked independently of socket loss.
+    pub(crate) fn callback_lifetime(&self) -> Option<(CancellationToken, CancellationToken)> {
+        let source = self.source.get()?;
+        Some((
+            source.retired.child_token(),
+            source.connection.upgrade()?.disconnected(),
+        ))
+    }
+
     /// A native server can report before the route is bound. Only cancellation retires it.
     pub(crate) fn is_retired(&self) -> bool {
         self.source

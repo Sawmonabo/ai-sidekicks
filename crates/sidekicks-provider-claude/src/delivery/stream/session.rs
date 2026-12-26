@@ -793,6 +793,30 @@ impl ClaudeSessionStream {
         &self.permission_mode
     }
 
+    /// Hold payer, permission and invocation evidence from before raw recording.
+    pub(crate) fn callback_at_read(
+        &self,
+        lead: bool,
+    ) -> Option<crate::session::mcp_server_readings::ClaudeCallbackAtRead> {
+        use crate::session::mcp_server_readings::ClaudeCallbackAtRead;
+        Some(ClaudeCallbackAtRead::new(
+            self.account.watch_admission()?,
+            self.permission_mode.callback_mode()?,
+            lead.then(|| self.routes.watch_lead(self.session_id)),
+        ))
+    }
+
+    /// A new native invocation retires pending decisions before the run is bound.
+    pub(crate) fn note_helper_frame(
+        &self,
+        routed: &crate::frame_routing::ClaudeRoutedObservation,
+        observation: &crate::session::transport::declarations::ClaudeInboundFrameObservation,
+    ) {
+        if !routed.helper_lifecycle.is_empty() || observation.helper_task_runs.is_some() {
+            self.routes.helper_changed();
+        }
+    }
+
     /// When the stream's timed work next comes due: a streamed piece's interval or a held tool
     /// result's pairing timeout.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {

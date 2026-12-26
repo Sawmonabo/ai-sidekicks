@@ -77,7 +77,6 @@ impl SessionToolExecutor {
         let files = self
             .message_files(call, request.files.take().unwrap_or_default())
             .await?;
-        let level = self.level(call).await?;
         let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id");
         let mut origin = LevelOrigin::Yours;
         let id = if let Some(reference) = &request.from_session {
@@ -101,13 +100,15 @@ impl SessionToolExecutor {
             } else {
                 None
             };
+            let anchor_cursor = self.last_message(session_id).await?;
+            let level = super::acting_level(call)?;
             let copied = self
                 .actions
                 .forks
                 .fork(
                     SessionForkRequest {
                         session_id,
-                        anchor_cursor: self.last_message(session_id).await?,
+                        anchor_cursor,
                         name: request.name.take(),
                         client_idempotency_key: key,
                     },
@@ -133,6 +134,7 @@ impl SessionToolExecutor {
         } else {
             let project = self.project(call, &request).await?;
             let lead = self.lead(call, listing, &request, None).await?;
+            let level = super::acting_level(call)?;
             let create = if let Some(project_id) = project {
                 SessionCreateRequest::Project(SessionCreateProjectRequest {
                     client_idempotency_key: key,

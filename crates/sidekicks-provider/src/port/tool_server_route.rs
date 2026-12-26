@@ -358,7 +358,7 @@ impl FromStr for ToolServerConversation {
 /// reopen leaves the conversation owing a retry even if the person switches back meanwhile.
 pub struct BrowserToolSwitch {
     settings: watch::Receiver<MachineSettings>,
-    enabled: AtomicBool,
+    enabled: watch::Sender<bool>,
     reopening: AtomicBool,
 }
 
@@ -367,14 +367,21 @@ impl BrowserToolSwitch {
     pub fn new(settings: &watch::Receiver<MachineSettings>) -> Self {
         Self {
             settings: settings.clone(),
-            enabled: AtomicBool::new(settings.borrow().browser_tools_for_agents),
+            enabled: watch::Sender::new(settings.borrow().browser_tools_for_agents),
             reopening: AtomicBool::new(false),
         }
     }
 
     /// Whether the current turn can list and call browser tools.
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        *self.enabled.borrow()
+    }
+
+    /// A callback keeps only one uninterrupted interval with the browser enabled.
+    pub fn admission(&self) -> Option<watch::Receiver<bool>> {
+        let current = self.enabled.subscribe();
+        let enabled = *current.borrow();
+        enabled.then_some(current)
     }
 
     /// Whether the next turn must wait for a conversation to reopen.
@@ -386,7 +393,8 @@ impl BrowserToolSwitch {
     /// Applies the latest value when the driver can notify a live client.
     pub fn apply(&self) -> bool {
         let enabled = self.settings.borrow().browser_tools_for_agents;
-        self.enabled.swap(enabled, Ordering::AcqRel) != enabled
+        self.enabled
+            .send_if_modified(|prior| std::mem::replace(prior, enabled) != enabled)
     }
 
     /// Selects the value that the provider's next listing sees, until the following turn ends.

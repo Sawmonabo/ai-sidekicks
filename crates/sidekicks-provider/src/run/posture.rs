@@ -75,10 +75,10 @@ pub struct ResolvedCredentialPolicy {
     pub deny_env_vars: &'static [&'static str],
 }
 
-/// A run's permission at the start of a shell request. A move revokes this request
+/// A run's permission at the start of a tool request. A move revokes this request
 /// even when the run moves back before the person answers.
 #[derive(Clone)]
-pub struct PendingShellAccess {
+pub struct PendingToolAccess {
     revoked: CancellationToken,
     service: Arc<ExecutionPostureService>,
     run: RunId,
@@ -89,19 +89,26 @@ pub struct PendingShellAccess {
 /// decisions, even when neither prompts the person.
 #[derive(Clone)]
 pub struct SharedShellAccess {
-    captured: PendingShellAccess,
+    captured: PendingToolAccess,
     pub(crate) basis: CallbackToolApprovalBasis,
 }
 
-impl PendingShellAccess {
+impl PendingToolAccess {
     /// Capture a live run before the approval wait. A run without a posture cannot ask.
-    pub fn capture(service: Arc<ExecutionPostureService>, run: RunId) -> Option<Self> {
+    pub fn capture(
+        service: Arc<ExecutionPostureService>,
+        session: SessionId,
+        run: RunId,
+    ) -> Option<Self> {
         let (level, revoked) = {
             let mut postures = service.postures();
-            let live = postures.by_run.get_mut(&run)?;
+            let live = postures
+                .by_run
+                .get_mut(&run)
+                .filter(|live| live.session_id == session)?;
             (
                 live.posture.permission_level(),
-                live.shell_access
+                live.tool_access
                     .get_or_insert_with(CancellationToken::new)
                     .clone(),
             )
@@ -119,8 +126,25 @@ impl PendingShellAccess {
         self.level
     }
 
+    /// A posture change or run end permanently withdraws this grant.
+    pub(crate) fn is_current(&self) -> bool {
+        self.admit(|| ()).is_some()
+    }
+
+    /// Stop waiting for a card once its original run grant no longer stands.
+    pub async fn revoked(&self) {
+        self.revoked.cancelled().await;
+    }
+
+    fn admit<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
+        let live = self.service.postures();
+        (!self.revoked.is_cancelled()
+            && live.by_run.get(&self.run)?.posture.permission_level() == self.level)
+            .then(submit)
+    }
+
     /// Only a matching, still-current decision grants authority to run a command.
-    pub fn authorize(self, basis: CallbackToolApprovalBasis) -> Option<SharedShellAccess> {
+    pub fn authorize_shell(self, basis: CallbackToolApprovalBasis) -> Option<SharedShellAccess> {
         let allowed = matches!(
             (self.level, basis),
             (
@@ -135,7 +159,7 @@ impl PendingShellAccess {
                     CallbackToolApprovalBasis::UserGrant,
                 )
         );
-        (allowed && !self.revoked.is_cancelled()).then_some(SharedShellAccess {
+        (allowed && self.is_current()).then_some(SharedShellAccess {
             captured: self,
             basis,
         })
@@ -153,16 +177,12 @@ impl SharedShellAccess {
 
     /// Wake a private terminal owner even if permissions changed back before the next check.
     pub async fn revoked(&self) {
-        self.captured.revoked.cancelled().await;
+        self.captured.revoked().await;
     }
 
     /// Serialize the synchronous admission point with permission changes and run teardown.
     pub fn admit<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
-        let access = &self.captured;
-        let live = access.service.postures();
-        (!access.revoked.is_cancelled()
-            && live.by_run.get(&access.run)?.posture.permission_level() == access.level)
-            .then(submit)
+        self.captured.admit(submit)
     }
 }
 
@@ -257,7 +277,7 @@ impl RunDelivery {
             if !Self::is_manual_fallback(&live.posture, actual) {
                 return false;
             }
-            live.revoke_shell_access();
+            live.revoke_tool_access();
             live.posture.clone_from(actual);
         }
         self.sent.set(actual.clone()).is_ok()
@@ -278,7 +298,7 @@ impl ResolvedPostures {
                 && live.workflow_run_id.is_none()
                 && live.posture != *resolved
             {
-                live.revoke_shell_access();
+                live.revoke_tool_access();
                 live.posture.clone_from(resolved);
             }
         }
@@ -287,15 +307,15 @@ impl ResolvedPostures {
 }
 
 struct LiveRunPosture {
-    shell_access: Option<CancellationToken>,
+    tool_access: Option<CancellationToken>,
     session_id: SessionId,
     workflow_run_id: Option<WorkflowRunId>,
     posture: ExecutionPosture,
 }
 
 impl LiveRunPosture {
-    fn revoke_shell_access(&mut self) {
-        if let Some(token) = self.shell_access.take() {
+    fn revoke_tool_access(&mut self) {
+        if let Some(token) = self.tool_access.take() {
             token.cancel();
         }
     }
@@ -303,7 +323,7 @@ impl LiveRunPosture {
 
 impl Drop for LiveRunPosture {
     fn drop(&mut self) {
-        self.revoke_shell_access();
+        self.revoke_tool_access();
     }
 }
 

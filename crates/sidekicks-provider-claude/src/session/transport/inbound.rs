@@ -171,6 +171,9 @@ pub(crate) struct ClaudeUserDialog {
 /// The members of an `mcp_message` request.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClaudeMcpMessage {
+    /// Unlike the outer request lifetime, this ends only on an explicit cancellation or replay.
+    #[serde(skip)]
+    pub(crate) withdrawal: CancellationToken,
     /// The server, as `initialize` or `mcp_set_servers` named it.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) server_name: Option<String>,

@@ -387,6 +387,7 @@ impl BackgroundTasks {
         if let Some(outcome) = task.result() {
             return Ok(outcome.text(&task.id, &task.label));
         }
+        super::session::acting_level(call)?;
         task.request_stop().await.map_err(AgentToolError::Refused)?;
         if let Some(outcome) = task.result() {
             return Ok(outcome.text(&task.id, &task.label));

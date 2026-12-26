@@ -7,12 +7,48 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
 
-use super::{ClaudeChildRunRoute, ClaudeRunRoutes, TurnHolder};
+use super::{ClaudeChildRunRoute, ClaudeRunRoutes, ClaudeTurnOpener, TurnHolder, TurnState};
 use crate::run::start::ClaudeRunStart;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeControlGuard;
 
+impl TurnState {
+    pub(super) fn changed_from(&mut self, prior: Option<TurnHolder>) {
+        // Claude can send the first tool use before its self-started turn
+        // receives a run. Carry that opening only into its native admission.
+        if !matches!(
+            (prior, self.holder),
+            (
+                None | Some(TurnHolder::Command { .. } | TurnHolder::ClaudeCodeOpening { .. }),
+                Some(
+                    TurnHolder::ClaudeCodeOpening { .. }
+                        | TurnHolder::Run {
+                            opener: ClaudeTurnOpener::ClaudeCode,
+                            ..
+                        }
+                )
+            )
+        ) {
+            self.invocation.send_replace(());
+        }
+        self.changes += 1;
+        self.holder_generation += 1;
+        self.opening = None;
+    }
+}
+
 impl ClaudeRunRoutes {
+    /// Keep the invocation alive across an ordinary self-start, never a replacement turn.
+    pub(crate) fn watch_lead(&self, session: SessionId) -> tokio::sync::watch::Receiver<()> {
+        self.lock()
+            .turns
+            .entry(session)
+            .or_default()
+            .borrow()
+            .invocation
+            .subscribe()
+    }
+
     /// A paused lead keeps its binding after its turn has released the session.
     pub(crate) fn owns_idle_lead(&self, session: SessionId, run: RunId) -> bool {
         let tables = self.lock();
@@ -66,7 +102,7 @@ impl ClaudeRunStart {
             (
                 turn.subscribe(),
                 state.holder_generation,
-                state.ends_in_place,
+                state.invocation.subscribe(),
                 binding,
             )
         };
@@ -77,7 +113,7 @@ impl ClaudeRunStart {
                 let state = current.borrow();
                 turn.same_channel(&current.subscribe())
                     && state.holder_generation == mark
-                    && state.ends_in_place == ends
+                    && matches!(ends.has_changed(), Ok(false))
             }) && run.and_then(|id| tables.bindings.get(&id)) == binding.as_ref()
         })
     }

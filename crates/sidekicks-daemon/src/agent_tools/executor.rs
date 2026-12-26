@@ -22,12 +22,12 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::git::worktree::branch_list::BranchListReader;
 
 use crate::agent_tools::AgentToolError;
-use crate::agent_tools::session::SessionActions;
 use crate::agent_tools::session::list::{SessionLineReads, list_sessions};
 use crate::agent_tools::session::options::list_session_options;
 use crate::agent_tools::session::read::output::LineCursorKey;
 use crate::agent_tools::session::read::read_session;
 use crate::agent_tools::session::search::{SessionSearchSources, search_sessions};
+use crate::agent_tools::session::{SessionActions, acting_level};
 use crate::orchestration::session_directory::SessionDirectory;
 
 /// Each session tool a handler answers, in the tools' order.
@@ -301,6 +301,7 @@ impl SessionToolExecutor {
                 .await;
         }
         if name == session::remind::DESCRIPTION.name {
+            acting_level(call)?;
             return self.remind(call, arguments_of(arguments)?, row).await;
         }
         let listing = self
@@ -308,6 +309,9 @@ impl SessionToolExecutor {
             .read_entries()
             .await
             .map_err(AgentToolError::failed)?;
+        if name != session::wait::DESCRIPTION.name {
+            acting_level(call)?;
+        }
         match name {
             name if name == session::update::DESCRIPTION.name => {
                 self.update(call, &listing, arguments_of(arguments)?).await

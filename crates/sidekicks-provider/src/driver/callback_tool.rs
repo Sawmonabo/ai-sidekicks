@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Shared, select};
 use serde_json::{Map, Value};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
@@ -16,6 +17,145 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::text::FreeFormText;
+use tokio_util::sync::CancellationToken;
+
+use crate::run::posture::PendingToolAccess;
+
+/// The original provider route and, after approval, its acting run's revocable grant.
+#[derive(Clone)]
+pub struct CallbackToolStanding {
+    /// The level at which the provider covered this call, if known.
+    pub provider_level: Option<PermissionLevel>,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+    withdrawal: CancellationToken,
+    request_lost: CancellationToken,
+    service_lost: CancellationToken,
+    revoked: Shared<BoxFuture<'static, ()>>,
+    cancel_execution: bool,
+    pub(crate) access: Option<PendingToolAccess>,
+}
+
+impl CallbackToolStanding {
+    /// The run or its route changed before an approved action could start.
+    pub const REFUSAL: &str = "The run or its permissions changed. Request this action again.";
+
+    /// Keep the original process, payer and calling turn as the authority for this request.
+    pub fn new(
+        provider_level: Option<PermissionLevel>,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            provider_level,
+            current: Arc::new(current),
+            withdrawal: CancellationToken::new(),
+            request_lost: CancellationToken::new(),
+            service_lost: CancellationToken::new(),
+            revoked: std::future::pending().boxed().shared(),
+            cancel_execution: false,
+            access: None,
+        }
+    }
+
+    /// Keep the provider service's own disconnect distinct from the request
+    /// transport. Either can close first while a call is awaiting approval.
+    pub fn on_service(mut self, disconnected: CancellationToken) -> Self {
+        self.service_lost = disconnected;
+        self
+    }
+
+    /// A caller can withdraw an approval request. Once accepted, only tools
+    /// declared cancelable can abandon their in-progress work.
+    pub fn with_caller(
+        mut self,
+        withdrawal: CancellationToken,
+        disconnected: CancellationToken,
+        cancel_execution: bool,
+    ) -> Self {
+        self.withdrawal = withdrawal;
+        self.request_lost = disconnected;
+        self.cancel_execution = cancel_execution;
+        self
+    }
+
+    /// Retain one authority's loss signal alongside its synchronous admission check.
+    pub fn until(mut self, revoked: impl Future<Output = ()> + Send + 'static) -> Self {
+        self.revoked = select(self.revoked, revoked.boxed())
+            .map(drop)
+            .boxed()
+            .shared();
+        self
+    }
+
+    /// Hold a card under exactly the grant it was raised against.
+    pub fn under(mut self, access: PendingToolAccess) -> Self {
+        self.access = Some(access.clone());
+        self.until(async move { access.revoked().await })
+    }
+
+    /// Direct cancellation of a pending decision follows the caller up to the
+    /// store's enqueue boundary, even if the owner is waiting on an append lock.
+    pub fn before_answer(&self) -> CancellationToken {
+        self.withdrawal.child_token()
+    }
+
+    /// Once withdrawal wins, a later disconnect cannot turn this decision
+    /// into a recoverable orphan. The token belongs to this call alone.
+    pub fn is_withdrawn(&self) -> bool {
+        self.withdrawal.is_cancelled()
+    }
+
+    fn disconnected(&self) -> bool {
+        self.request_lost.is_cancelled() || self.service_lost.is_cancelled()
+    }
+
+    /// A closed transport alone leaves a durable card for restart. Explicit
+    /// withdrawal and loss of the original grant cancel it instead.
+    pub async fn end_of_wait(&self) -> bool {
+        if self.is_current() {
+            tokio::select! {
+                biased;
+                () = self.withdrawal.cancelled() => {}
+                () = self.request_lost.cancelled() => {}
+                () = self.service_lost.cancelled() => {}
+                () = self.revoked.clone() => {}
+            }
+        }
+        if !self.disconnected() {
+            self.withdrawal.cancel();
+        }
+        self.is_withdrawn()
+    }
+
+    /// A noncancelable operation keeps its receipt once admitted. The caller
+    /// can no longer abandon it, but its route and run remain authoritative.
+    pub(crate) fn accept(&mut self) -> Option<CancellationToken> {
+        if self.cancel_execution {
+            Some(self.withdrawal.clone())
+        } else {
+            self.withdrawal = CancellationToken::new();
+            self.request_lost = CancellationToken::new();
+            None
+        }
+    }
+
+    /// Require the original grant as well as the entry that relayed it.
+    pub fn requiring(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let current = self.current;
+        self.current = Arc::new(move || check() && current());
+        self
+    }
+
+    /// Recheck without retaining the process, taking a new grant or raising another card.
+    pub fn is_current(&self) -> bool {
+        !self.is_withdrawn()
+            && !self.disconnected()
+            && (self.current)()
+            && self
+                .access
+                .as_ref()
+                .is_none_or(PendingToolAccess::is_current)
+    }
+}
 
 /// How the current conversation admitted a browser call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,8 +183,10 @@ pub struct TerminalCaller {
 /// One callback-tool call the provider made, built by the `sidekicks` tool route from arguments it
 /// has already checked against the tool's input schema. The host answers an unknown tool `failed`
 /// and copies `tool_call_id` onto its answer unchanged, since a tool's start and end pair on it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CallbackToolInvocation {
+    /// Hosted calls keep the route and grant that admitted them through target selection.
+    pub standing: Option<CallbackToolStanding>,
     /// Present only for a caller outside the hosted session store.
     pub terminal: Option<TerminalCaller>,
     /// Present only for a tool resolved against this conversation's current browser group.
@@ -59,6 +201,17 @@ pub struct CallbackToolInvocation {
     pub session_id: SessionId,
     /// The run whose turn made the call.
     pub run_id: RunId,
+}
+
+impl CallbackToolInvocation {
+    /// Only a current acting grant may supply a level to a downstream action.
+    pub fn acting_level(&self) -> Option<PermissionLevel> {
+        if let Some(terminal) = &self.terminal {
+            return Some(terminal.level);
+        }
+        let standing = self.standing.as_ref().filter(|held| held.is_current())?;
+        Some(standing.access.as_ref()?.level())
+    }
 }
 
 /// One link between two sessions that a completed call made, for the daemon to record in the
@@ -97,6 +250,15 @@ pub enum CallbackToolResult {
         /// Why, for the provider.
         error: Option<String>,
     },
+}
+
+impl CallbackToolResult {
+    /// A call lost its original grant before reaching its selected target.
+    pub fn expired() -> Self {
+        Self::Denied {
+            error: Some(CallbackToolStanding::REFUSAL.to_owned()),
+        }
+    }
 }
 
 /// The token-bound dispatcher for one spawn: the `sidekicks` tool route calls it for each

@@ -38,6 +38,7 @@ struct CodexSessionView {
     agent_id: AgentId,
     service: Arc<CodexService>,
     proxy: Option<Weak<CodexProxy>>,
+    tools: tokio::sync::watch::Sender<()>,
     thread_id: String,
     provider_account_id: ProviderAccountId,
     working_directory: PathBuf,
@@ -95,6 +96,7 @@ impl CodexSessionView {
             agent_id: record.lead_agent_id,
             service: Arc::clone(&record.service),
             proxy: record.mcp_proxy().map(Arc::downgrade),
+            tools: Default::default(),
             thread_id: record.thread_id.clone(),
             provider_account_id: record.provider_account_id.clone(),
             working_directory: record.thread_settings.working_directory.clone(),
@@ -116,7 +118,7 @@ impl CodexSessionView {
         }
     }
 
-    fn shows(&self, record: &CodexSessionRecord) -> bool {
+    fn same_caller(&self, record: &CodexSessionRecord) -> bool {
         let same_proxy = match (&self.proxy, record.mcp_proxy()) {
             (None, None) => true,
             (Some(old), Some(current)) => old.as_ptr() == Arc::as_ptr(current),
@@ -128,6 +130,10 @@ impl CodexSessionView {
             && self.thread_id == record.thread_id
             && self.provider_account_id == record.provider_account_id
             && self.working_directory == record.thread_settings.working_directory
+    }
+
+    fn shows(&self, record: &CodexSessionRecord) -> bool {
+        self.same_caller(record)
             && self.cwd == record.thread_paths.cwd
             && self.model == record.thread_settings.model
             && self.daybreak_enabled == record.daybreak_enabled
@@ -174,6 +180,13 @@ impl CodexSessionViews {
         {
             next.loaded_memory = view.loaded_memory;
             next.memory_restriction.clone_from(&view.memory_restriction);
+        }
+        // Model, speed and open-turn reports on the same listener do not
+        // replace its authority. Dropping the original view closes its watch.
+        if let Some(previous) = views.get(&record.session_id)
+            && previous.same_caller(record)
+        {
+            next.tools = previous.tools.clone();
         }
         let previous = views.insert(record.session_id, next);
         drop(views);
@@ -276,13 +289,16 @@ impl CodexSessionViews {
     }
 
     /// Check the accepted conversation and grant, including same-agent replacements.
-    pub(crate) fn owns_tools(&self, session_id: SessionId, owner: &ToolServerOwner) -> bool {
-        let proxy = self
-            .lock()
-            .get(&session_id)
-            .filter(|view| view.agent_id == owner.agent_id)
-            .and_then(|view| view.proxy.as_ref()?.upgrade());
-        proxy.is_some_and(|proxy| proxy.generation() == owner.generation && proxy.is_live())
+    pub(crate) fn watch_tools(
+        &self,
+        session_id: SessionId,
+        owner: &ToolServerOwner,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        let views = self.lock();
+        let view = views.get(&session_id)?;
+        let proxy = view.proxy.as_ref()?.upgrade()?;
+        (view.agent_id == owner.agent_id && proxy.generation() == owner.generation)
+            .then(|| view.tools.subscribe())
     }
 
     /// Every live turn of `session_id`'s conversation, oldest first; none with no live record.

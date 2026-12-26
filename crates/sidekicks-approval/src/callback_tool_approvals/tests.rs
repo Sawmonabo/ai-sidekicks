@@ -24,7 +24,9 @@ use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
     CallbackToolDecision, CallbackToolPortError,
 };
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_provider::driver::callback_tool::{
+    CallbackToolInvocation, CallbackToolResult, CallbackToolStanding,
+};
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
 };
@@ -109,6 +111,10 @@ impl SeamFixture {
 
     fn invocation(&self, tool: &str) -> CallbackToolInvocation {
         CallbackToolInvocation {
+            standing: Some(CallbackToolStanding::new(
+                Some(PermissionLevel::Ask),
+                || true,
+            )),
             terminal: None,
             browser: None,
             tool_name: FreeFormText::new(tool.to_owned()).expect("a short tool name"),
@@ -232,23 +238,19 @@ impl SeamFixture {
     }
 
     fn set_level(&self, level: &str) {
-        self.asks
-            .check
-            .approvals
-            .execute(&format!("UPDATE sessions SET permission_level = '{level}'"));
+        let check = &self.asks.check;
+        check
+            .postures
+            .move_session(&check.approvals.session_id, posture_at(level));
     }
 }
 
-// A call of the app's own tools is gated by the calling session's stored level, never its run's
-// posture: a tool with no gate is refused, a read runs, a provider that asks itself has asked,
-// a level that asks raises the card, whose decline sends the person's words and whose "Always
-// allow" keeps a session rule the daemon alone keeps, hands no provider and answers no provider's
-// ask, Sandboxed runs the call, and a card's wait settled stopped fails the call. Killed by
-// dropping the refusal of a tool with no gate, by reading the run's posture in place of the
-// session's level, by not recording the daemon card's rule, by inverting which keeper a rule
-// has, and by handing a rule the daemon keeps to a provider.
+// Acting tools follow the calling run's level. An undeclared tool is refused, a read runs,
+// and a matching provider decision stands. Otherwise the daemon raises its own card.
+// A decline carries the person's words. Only the daemon keeps and uses its session rule.
+// Switching the run to Sandboxed lets the call through, and stopping the card fails the call.
 #[tokio::test]
-async fn a_call_of_the_apps_own_tools_is_gated_by_the_sessions_level() {
+async fn a_call_of_the_apps_own_tools_is_gated_by_the_runs_level() {
     let fixture = SeamFixture::new().await;
     let check = &fixture.asks.check;
     fixture.set_level("ask");
@@ -571,10 +573,11 @@ async fn settled<T>(call: JoinHandle<T>) -> T {
 }
 
 fn ordinary(decision: CallbackToolDecision) -> CallbackToolApprovalOutcome {
-    let CallbackToolDecision::Ordinary(outcome) = decision else {
-        panic!("a session call never grants terminal access")
-    };
-    outcome
+    match decision {
+        CallbackToolDecision::Ordinary(outcome) => outcome,
+        CallbackToolDecision::Acting { basis, .. } => allow(basis),
+        CallbackToolDecision::Shell(_) => panic!("a session call never grants terminal access"),
+    }
 }
 
 fn allow(basis: CallbackToolApprovalBasis) -> CallbackToolApprovalOutcome {

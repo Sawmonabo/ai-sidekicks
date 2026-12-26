@@ -19,7 +19,9 @@ use sidekicks_contracts::workflow::run::tool::{
     WORKFLOW_RUN_DESCRIPTION, WORKFLOW_RUN_NAME, WorkflowRunToolInput,
 };
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_provider::driver::callback_tool::{
+    CallbackToolInvocation, CallbackToolResult, CallbackToolStanding,
+};
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_workflow::agent_tools::callback::{WorkflowCaller, WorkflowToolError, WorkflowTools};
@@ -30,7 +32,7 @@ use sidekicks_workflow::agent_tools::inputs::{
     WorkflowValidateToolInput,
 };
 
-/// Answers one call after its received check and session-level approval.
+/// Answers one call after its received check and run-level approval.
 pub(super) type Answer = for<'call> fn(
     &'call WorkflowTools,
     &'call WorkflowCaller,
@@ -242,7 +244,16 @@ impl WorkflowExecutor {
             device_id: self.device_id.clone(),
             authorize: Box::new(move |action| {
                 let approvals = Arc::clone(&approvals);
-                async move { approvals.check_workflow_action(action, run_id).await }.boxed()
+                let standing = invocation.standing.clone();
+                async move {
+                    let denial = approvals.check_workflow_action(action, run_id).await?;
+                    if denial.is_none() && standing.as_ref().is_some_and(|held| !held.is_current())
+                    {
+                        return Ok(Some(CallbackToolStanding::REFUSAL));
+                    }
+                    Ok(denial)
+                }
+                .boxed()
             }),
         };
         Ok(

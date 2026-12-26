@@ -114,7 +114,7 @@ impl SessionMessageService {
                     self.files(sender, ids).await.map_err(send_error)?
                 },
             };
-            match self.send(send).await.map_err(send_error)? {
+            match self.send(send, None).await.map_err(send_error)? {
                 SessionSendAnswer::NotSent(reason)
                 | SessionSendAnswer::State {
                     result: SessionSendResult::Refused { reason, .. },

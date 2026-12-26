@@ -10,7 +10,7 @@ use crate::tools::{bridge, session, tasks};
 pub enum CallbackToolGate {
     /// It only reads what the calling session may already read.
     Read,
-    /// It acts, gated first by the calling session's level.
+    /// It acts, gated first by the calling run's level.
     Level,
     /// It writes an exact command to a shared login shell outside the provider process.
     SharedShell,

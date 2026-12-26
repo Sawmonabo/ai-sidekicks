@@ -7,12 +7,11 @@ use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_std::keyed_wait::KeyedWaits;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use super::{ApprovalService, RaisedCardKey, RaisedRequestSettlement};
+use super::{ApprovalService, RaisedCards, RaisedRequestSettlement};
 
 /// The task that cancels closed sessions' asks and its follower of closes, from
 /// [`ApprovalService::start`] until [`ApprovalSweep::stop`].
@@ -24,7 +23,7 @@ pub struct ApprovalSweep {
     /// The task that cancels the asks.
     task: JoinHandle<()>,
     /// Whoever still waits on a raised card, told of the stop.
-    raised_cards: KeyedWaits<RaisedCardKey, RaisedRequestSettlement>,
+    raised_cards: RaisedCards,
 }
 
 impl ApprovalSweep {

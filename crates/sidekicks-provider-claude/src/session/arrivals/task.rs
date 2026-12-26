@@ -300,7 +300,7 @@ impl ClaudeSessionTask {
                     .keep_memory_stores(session_id, handshake.memory_stores.clone());
             }
         }
-        live.observe_mcp_tool_calls(&routed, &services.self_started.start.routes);
+        live.observe_mcp_tool_calls(&routed, &services.self_started.start);
         for emission in &routed.routed.helper_lifecycle {
             if emission.event_type == SubagentLifecycleEventType::Completed {
                 let helper = ClaudeCommandOwner::Helper(emission.subagent_id.clone());

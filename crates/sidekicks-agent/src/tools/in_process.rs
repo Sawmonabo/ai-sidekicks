@@ -7,6 +7,7 @@
 //! stream.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +25,7 @@ use rmcp::{Peer, RoleServer, ServiceExt as _};
 use serde_json::json;
 use serde_json::value::RawValue;
 use sidekicks_provider::bearer_token::BearerToken;
-use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
+use sidekicks_provider::port::in_process_tool_servers::InProcessOpening;
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, InProcessToolServers,
     SpawnInProcessToolServers, ToolServerSecretError,
@@ -34,6 +35,7 @@ use sidekicks_provider::port::tool_server_route::{
 };
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::tools::entries::{
@@ -47,7 +49,12 @@ use crate::tools::server::{AgentToolServer, ToolServerPath};
 const CONNECTION_BUFFER: usize = 8;
 
 /// The requests a connection's server has yet to answer, by request id.
-type PendingCalls = Mutex<HashMap<RequestId, oneshot::Sender<Box<RawValue>>>>;
+type PendingCalls = Mutex<HashMap<RequestId, PendingCall>>;
+
+struct PendingCall {
+    answer: oneshot::Sender<Box<RawValue>>,
+    withdrawal: CancellationToken,
+}
 
 /// The daemon's server as a provider reaches it in process, each spawn's connection admitted by
 /// that spawn's own entry.
@@ -95,6 +102,10 @@ struct Connection {
 /// A request handed to the server and not yet answered: dropped before its answer, it tells the
 /// server the call was canceled, which drops the call's work.
 struct OpenCall {
+    /// This occurrence alone can retire its pending entry.
+    withdrawal: CancellationToken,
+    /// Local loss still reaches the server if its notification queue fills.
+    disconnected: CancellationToken,
     /// The request.
     id: RequestId,
     /// Where its answer is awaited.
@@ -218,7 +229,7 @@ impl SpawnInProcessToolServers for SpawnToolServers {
         &self,
         server_name: String,
         message: Box<RawValue>,
-        opening: Option<McpBindingLifetime>,
+        opening: Option<InProcessOpening>,
         outbound: Arc<dyn InProcessToolServerOutbound>,
     ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>> {
         let Some(channel) = lock(&self.channels).get(&server_name).cloned() else {
@@ -238,22 +249,48 @@ impl SpawnInProcessToolServers for SpawnToolServers {
             JsonRpcMessage::Request(mut request) => {
                 let extensions = request.request.extensions_mut();
                 extensions.insert(channel.route.clone());
-                if let Some(opening) = opening {
-                    extensions.insert(opening);
-                }
+                let opening = opening.unwrap_or_default();
+                let withdrawal = opening.withdrawal.clone();
+                let disconnected = opening.disconnected.clone();
+                extensions.insert(opening);
                 let (answer, answered) = oneshot::channel();
-                lock(&pending).insert(request.id.clone(), answer);
+                // Both the server and its reply channel correlate by id alone.
+                // Refuse a collision before either one can replace the live call.
+                {
+                    let mut calls = lock(&pending);
+                    let Entry::Vacant(slot) = calls.entry(request.id.clone()) else {
+                        return ready(Err(InProcessToolServerError::Failed(
+                            "a tool server request with this id is already pending".into(),
+                        )))
+                        .boxed();
+                    };
+                    slot.insert(PendingCall {
+                        answer,
+                        withdrawal: withdrawal.clone(),
+                    });
+                }
                 let call = OpenCall {
+                    disconnected,
+                    withdrawal,
                     id: request.id.clone(),
                     pending,
                     incoming: incoming.clone(),
                     is_settled: false,
                 };
                 async move {
-                    incoming
-                        .send(JsonRpcMessage::Request(request))
-                        .await
-                        .map_err(connection_closed)?;
+                    // A cancellation can reach the server before this future
+                    // is first polled. Enqueue only the original admission.
+                    {
+                        let calls = lock(&call.pending);
+                        if calls
+                            .get(&call.id)
+                            .is_some_and(|slot| slot.withdrawal == call.withdrawal)
+                        {
+                            incoming
+                                .try_send(JsonRpcMessage::Request(request))
+                                .map_err(|error| connection_closed(error.into_send_error()))?;
+                        }
+                    }
                     let reply = answered.await.map_err(|unanswered| {
                         InProcessToolServerError::Failed(Box::new(unanswered))
                     })?;
@@ -271,7 +308,16 @@ impl SpawnInProcessToolServers for SpawnToolServers {
                         &notification.notification
                     && let Some(request_id) = &cancelled.params.request_id
                 {
-                    lock(&pending).remove(request_id);
+                    // The fresh sender has a slot of its own. Queue this
+                    // cancellation before releasing the id to another request.
+                    let mut calls = lock(&pending);
+                    if let Some(call) = calls.remove(request_id) {
+                        call.withdrawal.cancel();
+                    }
+                    let sent = incoming
+                        .try_send(other)
+                        .map_err(|error| connection_closed(error.into_send_error()));
+                    return ready(sent.map(|()| None)).boxed();
                 }
                 async move {
                     incoming.send(other).await.map_err(connection_closed)?;
@@ -335,11 +381,23 @@ impl OpenCall {
 impl Drop for OpenCall {
     fn drop(&mut self) {
         // An answer already taken off the table needs no cancellation.
-        if self.is_settled || lock(&self.pending).remove(&self.id).is_none() {
+        if self.is_settled {
             return;
         }
-        let notice = match cancellation_of(&self.id) {
-            Ok(notice) => notice,
+        self.disconnected.cancel();
+        let notice = cancellation_of(&self.id);
+        let mut pending = lock(&self.pending);
+        if pending
+            .get(&self.id)
+            .is_none_or(|call| call.withdrawal != self.withdrawal)
+        {
+            return;
+        }
+        pending.remove(&self.id);
+        let sent = notice.map(|frame| self.incoming.try_send(frame));
+        drop(pending);
+        let sent = match sent {
+            Ok(result) => result,
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
@@ -348,7 +406,7 @@ impl Drop for OpenCall {
                 return;
             }
         };
-        if let Err(error) = self.incoming.try_send(notice) {
+        if let Err(error) = sent {
             tracing::debug!(
                 error = &error.into_send_error() as &(dyn Error + 'static),
                 "a dropped call's cancellation did not reach its server"
@@ -461,7 +519,7 @@ async fn route_outgoing(
                 let waiting = id.and_then(|id| lock(&pending).remove(&id));
                 match (waiting, written) {
                     (Some(waiting), Ok(reply)) => {
-                        if waiting.send(reply).is_err() {
+                        if waiting.answer.send(reply).is_err() {
                             tracing::debug!("an answer came for a call its caller dropped");
                         }
                     }

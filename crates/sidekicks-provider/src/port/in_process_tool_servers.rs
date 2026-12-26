@@ -71,6 +71,17 @@ pub trait InProcessToolServers: Send + Sync {
     ) -> Result<Arc<dyn SpawnInProcessToolServers>, ToolServerSecretError>;
 }
 
+/// Local evidence accompanying a native request. The provider's JSON never supplies it.
+#[derive(Clone, Default)]
+pub struct InProcessOpening {
+    /// The original tool-use frame, if the request identifies one.
+    pub binding: Option<McpBindingLifetime>,
+    /// Explicit withdrawal by the provider, separate from losing the process.
+    pub withdrawal: tokio_util::sync::CancellationToken,
+    /// The caller can no longer receive an answer, including after a process exit.
+    pub disconnected: tokio_util::sync::CancellationToken,
+}
+
 /// One spawn's open in-process tool servers.
 pub trait SpawnInProcessToolServers: Send + Sync {
     /// Updates this spawn's tool list between turns if the switch has changed.
@@ -99,7 +110,7 @@ pub trait SpawnInProcessToolServers: Send + Sync {
         &self,
         server_name: String,
         message: Box<RawValue>,
-        opening: Option<McpBindingLifetime>,
+        opening: Option<InProcessOpening>,
         outbound: Arc<dyn InProcessToolServerOutbound>,
     ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>>;
 }

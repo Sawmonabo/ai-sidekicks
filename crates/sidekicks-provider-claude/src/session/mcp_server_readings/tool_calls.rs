@@ -1,10 +1,12 @@
 //! Matches calls to the server and tool Claude Code reports separately from its delivered name.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName};
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::driver::mcp_server::status::{McpBindingLifetime, McpServerReading};
 use sidekicks_provider::port::permission_ask::{
     DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision,
@@ -12,14 +14,16 @@ use sidekicks_provider::port::permission_ask::{
 use sidekicks_provider::thread_frame_router::SubagentLifecycleEventType;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
-use tokio::time::Instant;
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 
 use super::ClaudeMcpServerReadings;
 use crate::delivery::requests::answers::compose_pre_tool_use_allow;
 use crate::frame_routing::ClaudeCallRegistration;
 use crate::hooks::pause::ClaudeHookAnswer;
-use crate::run::routes::ClaudeRunRoutes;
+use crate::run::start::ClaudeRunStart;
 use crate::session::arrivals::ClaudeRoutedFrame;
+use crate::session::permission_level::claude_level_of_mode;
 use crate::session::state::{
     CLAUDE_THREAD_FRAME_ROUTER_CONFIG, ClaudeToolCallThread, LiveClaudeSession,
 };
@@ -30,9 +34,57 @@ use crate::session::transport::declarations::ClaudeMcpTool;
 #[derive(Debug)]
 pub(super) struct ClaudeMcpOpening {
     owner: Arc<()>,
+    // A repeated frame may clarify the name but never renew the grant.
+    callback: Option<ClaudeCallbackAtRead>,
+    answered: watch::Sender<()>,
     tool: Option<ClaudeMcpTool>,
     conflicted: bool,
     registration: ClaudeCallRegistration,
+}
+
+/// The original frame and the router's held copy share a single helper registration.
+#[derive(Clone, Debug)]
+pub(crate) struct ClaudeCallbackAtRead {
+    payer: watch::Receiver<()>,
+    mode: (ClaudePermissionMode, watch::Receiver<()>),
+    lead: Option<watch::Receiver<()>>,
+    helper: Arc<OnceLock<Arc<OnceLock<()>>>>,
+}
+
+impl ClaudeCallbackAtRead {
+    /// Bind the original uninterrupted payer and permission windows.
+    pub(crate) fn new(
+        payer: watch::Receiver<()>,
+        mode: (ClaudePermissionMode, watch::Receiver<()>),
+        lead: Option<watch::Receiver<()>>,
+    ) -> Self {
+        Self {
+            payer,
+            mode,
+            lead,
+            helper: Arc::default(),
+        }
+    }
+
+    /// A call may precede its native start. A repeated registration must not
+    /// transfer it to a later invocation of the same task.
+    pub(crate) fn register_helper(
+        &self,
+        band: &crate::session::state::ClaudeSessionRoutingBand,
+        observation: &crate::session::transport::declarations::ClaudeInboundFrameObservation,
+    ) {
+        let Some(id) = observation.subagent_id.as_deref() else {
+            return;
+        };
+        let helper = if observation.unresolved_parent {
+            band.helper_started_by(id)
+        } else {
+            Some(id)
+        };
+        if let Some(start) = helper.and_then(|id| band.active_helper(id)) {
+            self.helper.get_or_init(|| start.backgrounded.clone());
+        }
+    }
 }
 
 impl ClaudeMcpOpening {
@@ -84,12 +136,20 @@ impl ClaudeMcpServerReadings {
         room
     }
 
-    fn resolve_parent(&mut self, parent: &str, thread: ClaudeToolCallThread) {
+    fn resolve_parent(
+        &mut self,
+        parent: &str,
+        thread: ClaudeToolCallThread,
+        invocation: &Arc<OnceLock<()>>,
+    ) {
         self.prune_pending_calls();
         let pending = ClaudeToolCallThread::UnresolvedParent(parent.to_owned());
         if let Some(held) = self.calls.remove(&pending) {
             let calls = self.calls.entry(thread).or_default();
             for (id, call) in held {
+                if let Some(callback) = &call.callback {
+                    callback.helper.get_or_init(|| invocation.clone());
+                }
                 // An explicit opening retains its lifetime and any compatible name.
                 calls
                     .entry(id)
@@ -113,9 +173,9 @@ impl LiveClaudeSession {
     /// The session task takes each frame before the following request, even for a helper
     /// whose registration has not yet released the frame to the transcript.
     pub(crate) fn observe_mcp_tool_calls(
-        &self,
+        self: &Arc<Self>,
         frame: &ClaudeRoutedFrame,
-        routes: &ClaudeRunRoutes,
+        start: &ClaudeRunStart,
     ) {
         let observation = &frame.frame.observation;
         if observation.handshake.is_some() {
@@ -131,8 +191,13 @@ impl LiveClaudeSession {
                     readings.calls.remove(&thread);
                 }
                 SubagentLifecycleEventType::Started => {
-                    if let Some(parent) = &frame.routed.original_parent {
-                        readings.resolve_parent(parent, thread);
+                    if let Some(parent) = &frame.routed.original_parent
+                        && let Some(invocation) = observation
+                            .subagent_lifecycle
+                            .as_ref()
+                            .and_then(|start| start.backgrounded.as_ref())
+                    {
+                        readings.resolve_parent(parent, thread, invocation);
                     }
                 }
             }
@@ -156,13 +221,13 @@ impl LiveClaudeSession {
                     .turn_at_read
                     .lead
                     .clone()
-                    .or_else(|| routes.lead_run_on(self.session_id));
+                    .or_else(|| start.routes.lead_run_on(self.session_id));
                 ClaudeToolCallThread::Session(lead.map(|run| run.run_id))
             }
         };
+        let registration = &frame.routed.call_registration;
         let mut readings = lock(&self.mcp_server_readings);
         let room = readings.prune_pending_calls();
-        let registration = &frame.routed.call_registration;
         if registration.was_shed()
             || (observation.unresolved_parent && Instant::now() >= registration.deadline)
         {
@@ -183,6 +248,8 @@ impl LiveClaudeSession {
                     id.clone(),
                     ClaudeMcpOpening {
                         owner: Arc::new(()),
+                        callback: frame.frame.callback.clone(),
+                        answered: watch::Sender::new(()),
                         tool: name.clone(),
                         conflicted: false,
                         registration: registration.clone(),
@@ -234,18 +301,74 @@ impl LiveClaudeSession {
         Some((thread.clone(), call.lifetime()))
     }
 
-    /// Look up only the original entry on this process, even after the same id opens again.
-    pub(crate) fn mcp_tool_call_thread(
-        &self,
+    /// Use only the original opening. A continued helper can keep both ids,
+    /// and a lead can retake a turn while its earlier call awaits an answer.
+    pub(crate) async fn mcp_tool_caller(
+        self: &Arc<Self>,
+        start: &ClaudeRunStart,
         id: &str,
-        opening: &McpBindingLifetime,
-    ) -> Option<(ClaudeToolCallThread, ClaudeCallRegistration)> {
-        let mut readings = lock(&self.mcp_server_readings);
-        readings.prune_pending_calls();
-        readings.calls.iter().find_map(|(thread, calls)| {
-            let call = calls.get(id)?;
-            (call.lifetime() == *opening).then(|| (thread.clone(), call.registration.clone()))
-        })
+        opening: McpBindingLifetime,
+    ) -> Option<(RunId, CallbackToolStanding)> {
+        let (thread, registration, callback, answered) = {
+            let mut readings = lock(&self.mcp_server_readings);
+            readings.prune_pending_calls();
+            readings.calls.iter().find_map(|(thread, calls)| {
+                let call = calls.get(id)?;
+                if call.lifetime() != opening {
+                    return None;
+                }
+                Some((
+                    thread.clone(),
+                    call.registration.clone(),
+                    call.callback.clone()?,
+                    call.answered.subscribe(),
+                ))
+            })?
+        };
+        let (mode, permission) = callback.mode;
+        let mut evidence = vec![answered, callback.payer, permission];
+        let (run_id, current) = match thread {
+            ClaudeToolCallThread::Session(Some(run)) => {
+                evidence.push(callback.lead.clone()?);
+                (run, start.lead_control(self, Some(run))?)
+            }
+            ClaudeToolCallThread::Helper(agent) => {
+                let (run, route) = timeout_at(registration.deadline, async {
+                    if let Some(mut held) = registration.held {
+                        held.wait_for(|registered| *registered).await.ok()?;
+                    }
+                    let original = callback.helper.get()?;
+                    let (run, route) = start
+                        .routes
+                        .bound_child_run_for(self.session_id, &agent)
+                        .await;
+                    Arc::ptr_eq(original, &route.backgrounded).then_some((run, route))
+                })
+                .await
+                .ok()??;
+                (run, start.helper_control(self, run, &route)?)
+            }
+            _ => return None,
+        };
+        let helper = callback
+            .lead
+            .is_none()
+            .then(|| (start.routes.clone(), current.clone()));
+        let mut standing = CallbackToolStanding::new(claude_level_of_mode(mode).0, move || {
+            opening.is_current() && current()
+        });
+        if let Some((routes, current)) = helper {
+            standing = standing.until(async move { routes.until_helper_released(current).await });
+        }
+        for mut event in evidence {
+            let original = event.clone();
+            standing = standing
+                .requiring(move || matches!(original.has_changed(), Ok(false)))
+                .until(async move {
+                    let _ = event.changed().await;
+                });
+        }
+        standing.is_current().then_some((run_id, standing))
     }
 
     /// Reads the tool on its original binding. A missing own name leaves all matching

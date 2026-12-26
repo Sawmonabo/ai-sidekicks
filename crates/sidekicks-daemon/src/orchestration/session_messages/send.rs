@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::attachments::{ProviderAttachment, compose_attachment_text};
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -138,6 +139,7 @@ impl SessionMessageService {
     pub(crate) async fn send(
         &self,
         send: SessionMessageSend,
+        standing: Option<&CallbackToolStanding>,
     ) -> Result<SessionSendAnswer, SessionSendError> {
         let context = send.context;
         let target_id = context.target_session_id;
@@ -199,6 +201,11 @@ impl SessionMessageService {
                     *file = file_path(&path)?;
                 }
             }
+        }
+        if standing.is_some_and(|held| !held.is_current()) {
+            return Err(SessionSendError::Refused(
+                CallbackToolStanding::REFUSAL.into(),
+            ));
         }
         let message_id = send.message_id;
         let id = target_id.to_string();

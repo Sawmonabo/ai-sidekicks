@@ -181,6 +181,7 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
                 tool_call_id: None,
                 input_digest: None,
             },
+            None,
         )
         .await
         .expect("the rule's card is raised");

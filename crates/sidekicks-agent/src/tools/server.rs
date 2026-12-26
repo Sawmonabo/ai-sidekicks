@@ -9,18 +9,15 @@
 //! client of an older one hears it on its standing stream: every change since the spawn's entry
 //! was made at the open, since such a client holds no listing mark, then each as it comes.
 
-use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use http::header::AUTHORIZATION;
 use http::request::Parts;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
-    Extensions, Implementation, InitializeRequestParams, InitializeResult, JsonObject,
-    ListToolsResult, MetaObject, PaginatedRequestParams, ProgressNotificationParam,
-    ServerCapabilities, SubscriptionFilter, Tool,
+    CallToolRequestParams, CallToolResponse, DiscoverResult, Extensions, Implementation,
+    InitializeRequestParams, InitializeResult, JsonObject, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ServerCapabilities, SubscriptionFilter, Tool,
 };
 use rmcp::model::{
     ClientRequest, CompleteRequest, CompleteRequestParams, CompleteResult, GetPromptRequest,
@@ -33,26 +30,17 @@ use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::ProviderDescriptor;
-use sidekicks_provider::driver::agent_tools::{
-    AgentToolInstructions, AgentToolLoading, AgentToolRoute,
-};
-use sidekicks_provider::driver::callback_tool::{
-    BrowserToolCall, CallbackToolInvocation, CallbackToolResult,
-};
+use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
+use sidekicks_provider::driver::callback_tool::BrowserToolCall;
 use sidekicks_provider::driver::native_helpers::{AGENT_RUN, WORKFLOW_TOOL};
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
 use sidekicks_provider::port::tool_server_route::{FrontedConnection, ToolServerConversation};
 use sidekicks_provider::tool_server_name::{
     DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
 };
-use tokio::time::{Instant, interval_at};
-use tokio_util::sync::CancellationToken;
 
 use crate::tools::entries::{
     SentListingMark, StandingStreamEvent, ToolServerClient, ToolServerEntries, ToolServerEntry,
@@ -60,18 +48,10 @@ use crate::tools::entries::{
 use crate::tools::group::{AgentTool, AgentToolGroup, ToolGroupLoading};
 use crate::tools::session::rules::SHARED_RULES;
 
-/// How often a held call tells its caller it is still running, inside both providers' idle limits.
-const PROGRESS_PERIOD: Duration = Duration::from_secs(45);
+mod call;
 
 /// The first segment of every tool server's path on the daemon's listener.
 pub(crate) const TOOL_SERVER_PATH_ROOT: &str = "tools";
-
-/// What a call is answered when its `_meta` names no run of its session.
-const NO_CALLING_RUN: &str =
-    "The daemon could not tell which run made this call, so the call was not run.";
-
-/// What a denied or failed call is answered when the host gave no words of its own.
-const NO_WORDS: &str = "The call was not run.";
 
 /// Where a request reached the daemon's tool servers: the session, the conversation of it and the
 /// tool server its path names, `/tools/<session id>/<conversation>/<server name>`.
@@ -415,190 +395,6 @@ impl AgentToolServer {
             .then_some(call)
             .ok_or_else(|| no_such_tool(name))
     }
-
-    // Answers one call on `route`: its run, its arguments' check, then the entry's dispatcher.
-    async fn answer_call(
-        &self,
-        route: &AdmittedRoute,
-        tool: Option<AgentTool>,
-        request: CallToolRequestParams,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let session_id = route.path.session_id;
-        let driver = self
-            .providers
-            .lookup(route.entry.provider())
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-        let calling_run = || {
-            driver.calling_run(
-                session_id,
-                AgentToolRoute {
-                    conversation: route.path.conversation,
-                    listener: route.entry.owner.clone(),
-                    opening: context.extensions.get().cloned(),
-                },
-                context.meta.0.0.clone(),
-            )
-        };
-        let Some(caller) = calling_run().await else {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                NO_CALLING_RUN,
-            )]));
-        };
-        route.check()?;
-        let tool_call_id = match caller.tool_call_id.clone() {
-            Some(tool_call_id) => tool_call_id,
-            None => ToolCallId::new(context.id.to_string()).map_err(|error| {
-                McpError::invalid_params(
-                    format!("the call's request id is no call id: {error}"),
-                    None,
-                )
-            })?,
-        };
-        if let Some(server) = &route.external {
-            let (progress, mut latest) = tokio::sync::watch::channel(None);
-            let mut answer =
-                Arc::clone(server).call(caller.run_id, tool_call_id, request, progress);
-            let Some(token) = context.meta.get_progress_token() else {
-                return answer.await;
-            };
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut answer => return result,
-                    changed = latest.changed() => {
-                        if changed.is_err() {
-                            return answer.await;
-                        }
-                        let notice = latest.borrow_and_update().clone();
-                        if let Some(mut notice) = notice {
-                            notice.progress_token = token.clone();
-                            if let Err(error) = context.peer.notify_progress(notice).await {
-                                tracing::debug!(%error, "the caller did not receive tool progress");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let browser = match tool {
-            Some(_) => None,
-            None => {
-                let browser = self.resolve_browser_call(route, &request.name).await?;
-                if calling_run().await.as_ref() != Some(&caller) {
-                    return Err(not_admitted());
-                }
-                route.check()?;
-                Some(browser)
-            }
-        };
-        let tool_name = FreeFormText::new(request.name.to_string())
-            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
-        let arguments = request.arguments.unwrap_or_default();
-        let fault = match tool {
-            Some(tool) => (tool.received_fault)(&arguments).map_err(|error| {
-                McpError::internal_error(format!("the tool's check does not build: {error}"), None)
-            })?,
-            // The browser checks the arguments against the current page's own schema.
-            None => None,
-        };
-        let result = match fault {
-            Some(fault) => {
-                self.host
-                    .refuse_invalid_arguments(
-                        session_id,
-                        caller.run_id,
-                        tool_name,
-                        tool_call_id,
-                        &fault,
-                    )
-                    .await
-            }
-            None => {
-                (route.entry.dispatcher())(CallbackToolInvocation {
-                    terminal: None,
-                    browser,
-                    tool_name,
-                    arguments,
-                    tool_call_id,
-                    session_id,
-                    run_id: caller.run_id,
-                })
-                .await
-            }
-        };
-        Ok(compose_call_result(result))
-    }
-
-    // Answers one call a hook row made on the hooks entry, through the tools the spawn's driver
-    // gave it; the call's token is canceled once the call is abandoned, however it ends.
-    async fn answer_hook_call(
-        route: &AdmittedRoute,
-        request: CallToolRequestParams,
-        context: &RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let Some(hooks) = route.entry.hook_tools() else {
-            return Err(no_such_tool(&request.name));
-        };
-        let token = CancellationToken::new();
-        let _canceled_when_abandoned = token.clone().drop_guard();
-        let call = HookToolCall {
-            tool_name: request.name.to_string(),
-            arguments: request.arguments.unwrap_or_default(),
-            meta: context.meta.0.0.clone(),
-        };
-        match hooks.answer(call, &token).await {
-            HookToolAnswer::Answered(text) => {
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
-            }
-            HookToolAnswer::Canceled => {
-                Err(McpError::internal_error("the hook call was canceled", None))
-            }
-            HookToolAnswer::NoSuchTool => Err(no_such_tool(&request.name)),
-        }
-    }
-
-    // Holds `answer` until it settles, telling the caller every 45 s it still runs where the
-    // request carries a progress token; a cancelable call ends early once its caller canceled it
-    // or dropped the stream it is answered on, which rmcp cancels the call's token for, or its
-    // spawn's process is gone, dropping the answer's work.
-    async fn hold_call(
-        route: &AdmittedRoute,
-        context: &RequestContext<RoleServer>,
-        is_cancelable: bool,
-        answer: impl Future<Output = Result<CallToolResult, McpError>>,
-    ) -> Result<CallToolResponse, McpError> {
-        tokio::pin!(answer);
-        let progress_token = context.meta.get_progress_token();
-        let mut progress = interval_at(Instant::now() + PROGRESS_PERIOD, PROGRESS_PERIOD);
-        let mut beats = 0_u32;
-        loop {
-            tokio::select! {
-                biased;
-                // Either ending drops the answer's future, and with it the handler's work.
-                () = context.ct.cancelled(), if is_cancelable => {
-                    return Err(McpError::internal_error("the caller canceled the call", None));
-                }
-                () = route.entry.ended(), if is_cancelable => {
-                    return Err(McpError::internal_error("the caller's process is gone", None));
-                }
-                answer = &mut answer => return answer.map(CallToolResponse::from),
-                _ = progress.tick(), if progress_token.is_some() => {
-                    beats += 1;
-                    let token = progress_token.clone().expect("the arm runs only with a token");
-                    let beat = ProgressNotificationParam::new(token, f64::from(beats));
-                    // A beat that cannot be sent leaves the call running: the stream's own close
-                    // ends a cancelable call, and any other runs to its answer.
-                    if let Err(error) = context.peer.notify_progress(beat).await {
-                        tracing::debug!(
-                            error = &error as &(dyn Error + 'static),
-                            "a held call's progress did not reach its caller"
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
 
 impl ServerHandler for AgentToolServer {
@@ -756,29 +552,7 @@ impl ServerHandler for AgentToolServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let route = self.admitted(&context.extensions)?;
-        if route.path.server_name == DAEMON_HOOKS_TOOL_SERVER_NAME {
-            // A held hook call, such as a pause's, ends only by its answer or its caller's end.
-            let answer = Self::answer_hook_call(&route, request, &context);
-            return Self::hold_call(&route, &context, true, answer).await;
-        }
-        if route.external.is_some() {
-            let answer = self.answer_call(&route, None, request, &context);
-            return Self::hold_call(&route, &context, true, answer).await;
-        }
-        let groups = self.listed_groups(&route);
-        let (tool, is_cancelable) = groups
-            .iter()
-            .find_map(|group| {
-                let tool = group
-                    .tools
-                    .iter()
-                    .find(|tool| tool.description.name == request.name)?;
-                Some((Some(*tool), group.can_cancel(tool.description.name)))
-            })
-            .unwrap_or((None, true));
-        let answer = self.answer_call(&route, tool, request, &context);
-        Self::hold_call(&route, &context, is_cancelable, answer).await
+        self.dispatch_call(request, context).await
     }
 
     fn accepted_subscription_filter(
@@ -860,25 +634,5 @@ fn list_tool(tool: &AgentTool, agents: Option<&str>) -> Tool {
     Tool::new(name, description, Arc::new(input_schema))
 }
 
-// The host's answer as the provider reads it: a completed call's output as text, and a denied or
-// failed one as an error result carrying its words, which the model reads.
-fn compose_call_result(result: CallbackToolResult) -> CallToolResult {
-    match result {
-        CallbackToolResult::Mcp(reply) => *reply,
-        CallbackToolResult::Completed { output, .. } => {
-            CallToolResult::success(output.map_or_else(Vec::new, |output| {
-                let text = output
-                    .as_str()
-                    .map_or_else(|| output.to_string(), str::to_owned);
-                vec![ContentBlock::text(text)]
-            }))
-        }
-        CallbackToolResult::Denied { error } | CallbackToolResult::Failed { error } => {
-            CallToolResult::error(vec![ContentBlock::text(
-                error.unwrap_or_else(|| NO_WORDS.to_owned()),
-            )])
-        }
-    }
-}
 #[cfg(test)]
 pub(in crate::tools) mod tests;

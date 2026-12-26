@@ -75,7 +75,7 @@ mod stdin;
 mod stdout;
 
 pub(crate) use self::stdout::{
-    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader, ClaudeStreamFrame,
+    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader, ClaudeProcessOutput, ClaudeStreamFrame,
 };
 
 /// How long `initialize` waits for its answer outside the start-up hooks Claude Code runs.
@@ -117,17 +117,6 @@ pub(crate) struct ClaudeProcessLaunch {
     pub(crate) telemetry_target: Option<Arc<TelemetryTarget>>,
 }
 
-/// Which arrivals a listener consumes. The reader always settles control replies directly.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClaudeProcessOutput {
-    /// No stream reader or provider callbacks.
-    ControlReplies,
-    /// A command-line turn reports its frames without a control dialog or startup hooks.
-    Frames,
-    /// A session or short command consumes frames and inbound requests in order.
-    OrderedStream,
-}
-
 /// Takes what one process writes, on its reader and in the order read; every call returns at
 /// once, never waiting on the session's task, so control answers keep settling.
 pub(crate) trait ClaudeProcessListener: Send + Sync {
@@ -138,6 +127,14 @@ pub(crate) trait ClaudeProcessListener: Send + Sync {
 
     /// Command ownership observed by this reader.
     fn commands(&self) -> Option<Arc<crate::handshake_register::commands::ClaudeCommands>> {
+        None
+    }
+
+    /// Bind MCP openings before recording the raw line can wait.
+    fn callback_at_read(
+        &self,
+        _observation: &crate::session::transport::declarations::ClaudeInboundFrameObservation,
+    ) -> Option<super::mcp_server_readings::ClaudeCallbackAtRead> {
         None
     }
 
@@ -172,8 +169,7 @@ pub(crate) trait ClaudeProcessListener: Send + Sync {
     fn is_turn_ending(&self, frame: &ClaudeStreamFrame) -> bool;
 }
 
-/// The session turn the reader releases when it reads a lead `result` that ends it, and the
-/// register the process's export is read for price through.
+/// The session turn and exports held through the lead's result.
 pub(crate) struct ClaudeTurnHolds {
     /// A single interrupted turn's validated settings, taken before spawning.
     pub(crate) resume_environment: Vec<(String, String)>,
@@ -187,10 +183,8 @@ pub(crate) struct ClaudeTurnHolds {
     pub(crate) exports: Arc<ClaudeExports>,
 }
 
-/// Releases the session's turn on `routes` as the reader hands `listener` `frame`, where `frame`
-/// is the lead `result` that ends the turn: a run's hold, and a command's only where `frame` is
-/// that command's own `result`. A helper's `result` ends the helper's work, never the session's
-/// turn, and a lead `result` the listener reads as ending nothing leaves the hold in place.
+/// Release the lead only on a turn-ending result. A command keeps its hold
+/// until its own result, and a helper cannot release the lead.
 pub(crate) fn release_ended_turn(
     listener: &dyn ClaudeProcessListener,
     routes: &ClaudeRunRoutes,

@@ -48,8 +48,10 @@ impl SessionToolExecutor {
                 kind: SessionLinkKind::Asked,
             });
         }
+        let caller = call.clone();
         let ask = async move {
             let answer = if let Some(driver) = terminal_driver {
+                super::acting_level(&caller)?;
                 driver
                     .ask_terminal_session(target.to_string(), question)
                     .await
@@ -63,6 +65,7 @@ impl SessionToolExecutor {
                             "The session has no conversation to ask about yet.".into(),
                         )
                     })?;
+                super::acting_level(&caller)?;
                 let _copy = cursors.hold_copy(target, resume.binding_id.clone());
                 resume
                     .driver

@@ -14,7 +14,7 @@ use crate::tools::session::{
     SessionReference, ToolDescription, require_one_of, text_field, text_limits,
 };
 
-/// How `session_group` is gated: it acts, so the calling session's level decides it.
+/// How `session_group` is gated: it acts, so the calling run's level decides it.
 pub const GATE: CallbackToolGate = CallbackToolGate::Level;
 
 /// What a model reads about `session_group`.

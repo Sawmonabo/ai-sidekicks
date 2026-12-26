@@ -216,8 +216,8 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
 
     let live = run_context(session, readonly());
     pass_gate(&service, &live).await;
-    let capture = || PendingShellAccess::capture(Arc::clone(&service), live.run_id);
-    let shell_access = |basis| capture()?.authorize(basis);
+    let capture = || PendingToolAccess::capture(Arc::clone(&service), session, live.run_id);
+    let shell_access = |basis| capture()?.authorize_shell(basis);
     let pending = capture().expect("the run can request a command");
     assert!(shell_access(CallbackToolApprovalBasis::Policy).is_none());
     let approved =
@@ -264,7 +264,7 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     assert!(protected.admit(|| ()).is_none());
     assert!(
         pending
-            .authorize(CallbackToolApprovalBasis::UserGrant)
+            .authorize_shell(CallbackToolApprovalBasis::UserGrant)
             .is_none()
     );
     assert!(shell_access(CallbackToolApprovalBasis::ProviderSandbox).is_none());

@@ -3,18 +3,17 @@
 //!
 //! - A read tool runs as the session's own call at every level.
 //! - A tool that acts, such as messaging another session or driving the browser, is gated by the
-//!   calling session's level alone: at a level that asks, the person's card, and at Sandboxed and
+//!   calling run's level: at a level that asks, the person's card, and at Sandboxed and
 //!   YOLO no card.
 //! - A shared terminal is outside the provider process. Its command is checked separately,
 //!   even where the provider already approved the tool.
 //! - A workflow change takes that same gate first. Once the tool resolves its target, the
 //!   workflow policy checks the exact action under the asking run's posture.
 //!
-//! A workflow step's file write, tool call, command or program takes the same card, gated by the
-//! run's level instead, and hears its settlement whole: a decline reaches the step with its words
-//! and its instant, apart from a refusal.
+//! A workflow step's action takes the same card under the step's own level. A decline
+//! reaches the step with its words and its instant, apart from a refusal.
 //!
-//! For ordinary tools the daemon asks only where the provider runs the tool without asking first.
+//! The provider covers an acting call only at the permission level it actually applied.
 //! A tool with no declared gate is refused, so no tool runs unadjudicated.
 
 use std::collections::HashMap;
@@ -30,7 +29,7 @@ use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
     CallbackToolDecision, CallbackToolPortError,
 };
-use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::DECLINED_REFUSAL;
 use sidekicks_provider::run::posture::SharedShellAccess;
@@ -107,7 +106,7 @@ impl CallbackToolApprovals {
     ) -> Result<CallbackToolDecision, CallbackToolPortError> {
         use CallbackToolDecision::Ordinary;
         if invocation.browser.is_some() {
-            return self.apply_level(invocation, provider).await.map(Ordinary);
+            return self.apply_level(invocation, provider).await;
         }
         let Some(gate) = self.gates_by_tool.get(invocation.tool_name.as_str()) else {
             return Ok(Ordinary(deny_by_policy(UNGATED_TOOL_REFUSAL)));
@@ -116,46 +115,113 @@ impl CallbackToolApprovals {
             CallbackToolGate::Read => Ok(Ordinary(CallbackToolApprovalOutcome::Allow {
                 basis: CallbackToolApprovalBasis::Policy,
             })),
-            CallbackToolGate::Level => self.apply_level(invocation, provider).await.map(Ordinary),
+            CallbackToolGate::Level => self.apply_level(invocation, provider).await,
             CallbackToolGate::SharedShell => {
                 let refused = || Ordinary(deny_by_policy(SharedShellAccess::REFUSAL));
-                let Some(pending) = self.check.capture_shell_access(invocation.run_id) else {
+                let Some(standing) = invocation
+                    .standing
+                    .as_ref()
+                    .filter(|held| held.is_current())
+                else {
                     return Ok(refused());
                 };
+                let Some(pending) = self.check.capture_tool_access(invocation) else {
+                    return Ok(refused());
+                };
+                let standing = standing.clone().under(pending.clone());
                 let outcome = match self
                     .check
-                    .check_shared_shell(invocation, provider, pending.level())
+                    .check_shared_shell(invocation, provider, pending.level(), &standing)
                     .await?
                 {
                     ToolCallVerdict::Settled(outcome) => outcome,
-                    ToolCallVerdict::CardRaised(card) => settle_card(card).await?,
+                    ToolCallVerdict::CardRaised(card) => self.settle_card(card, &standing).await?,
                 };
                 let CallbackToolApprovalOutcome::Allow { basis } = outcome else {
                     return Ok(Ordinary(outcome));
                 };
                 Ok(pending
-                    .authorize(basis)
+                    .authorize_shell(basis)
                     .map_or_else(refused, CallbackToolDecision::Shell))
             }
         }
     }
 
-    // The session's level over a call that acts: where the provider asked already it stands, else
-    // the check raises the card at a level that asks and the call waits on the person's answer.
+    // A terminal has no hosted run. Its bridge admits only providers that ask
+    // themselves. Every hosted action requires the original run's own grant.
     async fn apply_level(
         &self,
         invocation: &CallbackToolInvocation,
         provider: &ProviderId,
+    ) -> Result<CallbackToolDecision, CallbackToolPortError> {
+        use CallbackToolDecision::Ordinary;
+        let asks = self.providers.descriptor(provider)?.callback_tools_asked;
+        if let Some(terminal) = &invocation.terminal {
+            return Ok(Ordinary(if asks && &terminal.provider == provider {
+                CallbackToolApprovalOutcome::Allow {
+                    basis: CallbackToolApprovalBasis::Policy,
+                }
+            } else {
+                deny_by_policy(UNGATED_TOOL_REFUSAL)
+            }));
+        }
+        let Some(standing) = invocation
+            .standing
+            .as_ref()
+            .filter(|held| held.is_current())
+        else {
+            return Ok(Ordinary(deny_by_policy(CallbackToolStanding::REFUSAL)));
+        };
+        let Some(access) = self.check.capture_tool_access(invocation) else {
+            return Ok(Ordinary(deny_by_policy(
+                crate::permission_check::NO_LEVEL_REFUSAL,
+            )));
+        };
+        let standing = standing.clone().under(access.clone());
+        let covered = standing.provider_level.filter(|_| asks);
+        let outcome = match self
+            .check
+            .check_tool_call(invocation, &access, covered, &standing)
+            .await?
+        {
+            ToolCallVerdict::Settled(outcome) => outcome,
+            ToolCallVerdict::CardRaised(card) => self.settle_card(card, &standing).await?,
+        };
+        Ok(match outcome {
+            CallbackToolApprovalOutcome::Allow { basis } => {
+                CallbackToolDecision::Acting { basis, access }
+            }
+            denied => Ordinary(denied),
+        })
+    }
+
+    // Keep the wait armed through withdrawal. A retry must not inherit this
+    // card or its answer. A restart without a withdrawal still leaves the
+    // unanswered card for the call to reclaim.
+    async fn settle_card(
+        &self,
+        card: RaisedCard,
+        standing: &CallbackToolStanding,
     ) -> Result<CallbackToolApprovalOutcome, CallbackToolPortError> {
-        if self.providers.descriptor(provider)?.callback_tools_asked {
-            return Ok(CallbackToolApprovalOutcome::Allow {
-                basis: CallbackToolApprovalBasis::Policy,
-            });
+        let id = card.approval_request_id;
+        let answer = answer_of(card);
+        tokio::pin!(answer);
+        tokio::select! {
+            biased;
+            withdrawn = standing.end_of_wait() => {
+                if withdrawn {
+                    self.check.approvals().withdraw(id).await?;
+                }
+            }
+            result = &mut answer => return Ok(match result? {
+                StepActionVerdict::Allowed => decided_outcome(ApprovalDecision::Approved, None),
+                StepActionVerdict::Declined { words, .. } => {
+                    decided_outcome(ApprovalDecision::Rejected, words)
+                }
+                StepActionVerdict::Refused { .. } => deny_by_policy(CANCELED_REFUSAL),
+            }),
         }
-        match self.check.check_tool_call(invocation).await? {
-            ToolCallVerdict::Settled(outcome) => Ok(outcome),
-            ToolCallVerdict::CardRaised(card) => settle_card(card).await,
-        }
+        Ok(deny_by_policy(CANCELED_REFUSAL))
     }
 
     // A step's action as the check settles it, or as the person answers its card.
@@ -271,20 +337,6 @@ async fn answer_of(card: RaisedCard) -> Result<StepActionVerdict, CallbackToolAp
         }),
         RaisedRequestSettlement::Stopped => Err(CallbackToolApprovalError::Stopped),
     }
-}
-
-// The person's answer on the daemon's own card, as an agent's call reads it: a decline carries
-// the words they typed, and a card that ended unanswered refuses in the agent's words.
-async fn settle_card(
-    card: RaisedCard,
-) -> Result<CallbackToolApprovalOutcome, CallbackToolPortError> {
-    Ok(match answer_of(card).await? {
-        StepActionVerdict::Allowed => decided_outcome(ApprovalDecision::Approved, None),
-        StepActionVerdict::Declined { words, .. } => {
-            decided_outcome(ApprovalDecision::Rejected, words)
-        }
-        StepActionVerdict::Refused { .. } => deny_by_policy(CANCELED_REFUSAL),
-    })
 }
 
 /// A refusal before the call can open a card or reach its executor.

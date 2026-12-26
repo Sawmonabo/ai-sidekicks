@@ -32,13 +32,22 @@ use crate::DESCRIPTOR;
 use crate::session::control_requests::{ClaudeControlRequests, ClaudeControlSettlement};
 use crate::session::frame_observation::{ClaudeStartupHookChange, ClaudeStreamFrameRead};
 use crate::session::process::account::ClaudeProcessAccount;
-use crate::session::process::{
-    ClaudeProcessListener, ClaudeProcessOutput, ClaudeTurnHolds, release_ended_turn,
-};
+use crate::session::process::{ClaudeProcessListener, ClaudeTurnHolds, release_ended_turn};
 use crate::session::transport::declarations;
 use crate::session::transport::inbound::{
     ClaudeControlFrameReader, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
+
+/// Which arrivals a listener consumes. The reader always settles control replies directly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeProcessOutput {
+    /// No stream reader or provider callbacks.
+    ControlReplies,
+    /// A command-line turn reports its frames without a control dialog or startup hooks.
+    Frames,
+    /// A session or short command consumes frames and inbound requests in order.
+    OrderedStream,
+}
 
 /// One stream frame the process wrote, with the facts it is routed by.
 #[derive(Clone, Debug)]
@@ -47,6 +56,29 @@ pub(crate) struct ClaudeStreamFrame {
     pub(crate) text: String,
     /// What routes it.
     pub(crate) observation: declarations::ClaudeInboundFrameObservation,
+    /// Captured before either raw recording or delivery can wait.
+    pub(crate) callback: Option<crate::session::mcp_server_readings::ClaudeCallbackAtRead>,
+}
+
+impl ClaudeStreamFrame {
+    /// Preserve the same authority when the router holds and later releases a helper frame.
+    pub(crate) fn read(
+        text: String,
+        frame: ClaudeStreamFrameRead,
+        listener: &dyn ClaudeProcessListener,
+    ) -> Self {
+        let observation = frame.into_observation();
+        let callback = if observation.mcp_tool_calls.is_empty() {
+            None
+        } else {
+            listener.callback_at_read(&observation)
+        };
+        Self {
+            text,
+            observation,
+            callback,
+        }
+    }
 }
 
 /// The ceiling on one output line, in bytes; Claude Code publishes no limit. It stops a process
@@ -55,6 +87,7 @@ pub(crate) const CLAUDE_OUTPUT_LINE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 // A repeated initialize can replay an open request under the same wire id.
 struct OpenRequest {
+    tool_withdrawal: Option<CancellationToken>,
     withdrawn: CancellationToken,
     kind: RequestKind,
 }
@@ -234,8 +267,9 @@ impl ClaudeOutputReader {
         }
         .and_then(|event| self.track_request(event));
         // Kept as read, a line's carriage return with it.
-        record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line).await;
+        let record = record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line);
         let Some(frame) = frame else {
+            record.await;
             // Fails closed: a line that is no frame is never routed as one.
             let record = self.compose_record(
                 DriverDiagnosticKind::UnmappedWireKind,
@@ -246,12 +280,15 @@ impl ClaudeOutputReader {
             return ControlFlow::Continue(());
         };
         match (frame.frame_type(), output) {
-            ("control_response", _) => {}
             // A listener that never answers requests cannot produce echoes. Do not
             // retain provider-supplied request or hook IDs for discarded arrivals.
-            (_, ClaudeProcessOutput::ControlReplies)
-            | ("control_request" | "control_cancel_request", ClaudeProcessOutput::Frames) => {}
+            ("control_response", _)
+            | (_, ClaudeProcessOutput::ControlReplies)
+            | ("control_request" | "control_cancel_request", ClaudeProcessOutput::Frames) => {
+                record.await
+            }
             ("control_request" | "control_cancel_request", ClaudeProcessOutput::OrderedStream) => {
+                record.await;
                 if let Some(event) = request {
                     self.listener.admit_arrival(
                         text.len(),
@@ -262,20 +299,19 @@ impl ClaudeOutputReader {
                 }
             }
             _ => {
+                let startup = frame.startup_hook_change();
+                let frame = ClaudeStreamFrame::read(text.into_owned(), frame, &*self.listener);
+                record.await;
                 if output == ClaudeProcessOutput::OrderedStream
-                    && let Some(change) = frame.startup_hook_change()
+                    && let Some(change) = startup
                 {
                     self.count_startup_hook(change, running_hooks);
                 }
                 self.listener.admit_arrival(
-                    text.len(),
+                    frame.text.len(),
                     &mut self.asked_ids.keys(),
                     running_hooks,
                 )?;
-                let frame = ClaudeStreamFrame {
-                    observation: frame.into_observation(),
-                    text: text.into_owned(),
-                };
                 if let Some(turn_holds) = &self.turn_holds {
                     release_ended_turn(
                         &*self.listener,
@@ -315,6 +351,12 @@ impl ClaudeOutputReader {
                 self.asked_ids.insert(
                     wire.clone(),
                     OpenRequest {
+                        tool_withdrawal: match &request.body {
+                            ClaudeInboundRequestBody::McpMessage(message) => {
+                                Some(message.withdrawal.clone())
+                            }
+                            _ => None,
+                        },
                         withdrawn: request.request_id.withdrawn.clone(),
                         kind,
                     },
@@ -323,6 +365,9 @@ impl ClaudeOutputReader {
             ClaudeInboundRequestEvent::Cancel { request_id } => self.asked_ids.remove(request_id),
         };
         if let Some(previous) = previous {
+            if let Some(tool) = previous.tool_withdrawal {
+                tool.cancel();
+            }
             previous.withdrawn.cancel();
         }
         Some(event)
