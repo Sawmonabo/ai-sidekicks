@@ -21,7 +21,6 @@ use sidekicks_platforms::{
     ChildTree, ChildTreeOutputError, LoginEnvironment, NULL_DEVICE_PATH, PathRules, Spawner,
     path_from_program_output, read_child_exit, start_child_tree,
 };
-use sidekicks_std::child_run::{ChildRunError, run_child_to_end};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +32,7 @@ use environment::{GitLaunch, GitLookup, add_checkout_common_folder, git_environm
 mod entries;
 pub mod environment;
 pub mod hosting;
+mod read;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_repository;
 pub(crate) mod transport;
@@ -572,54 +572,6 @@ impl GitRunner {
             return Ok(BUILT_IN_FILE_WATCH_SETTING);
         }
         Ok(FILE_WATCH_OFF_SETTING)
-    }
-
-    // Runs the git at `executable` with `arguments` to its end, held to `timeout` and the runner's
-    // output bound. A failure is answered at once and its tree ended after, on a tracked task, so a
-    // git the system cannot end at once (one held on a hard network mount) holds no caller.
-    async fn run_git(
-        &self,
-        executable: &GitLaunch,
-        call: PreparedCall,
-        timeout: Duration,
-    ) -> Result<GitOutput, GitError> {
-        let PreparedCall {
-            arguments,
-            environment,
-            input,
-        } = call;
-        let command = Self::git_command(
-            &executable.path,
-            &executable.login,
-            arguments,
-            environment,
-            input.is_some(),
-            Stdio::piped(),
-        );
-        let ran = run_child_to_end(
-            &self.spawner,
-            move || Ok(command),
-            input,
-            timeout,
-            self.limits.output_bytes,
-            Some(&self.tree_ends),
-        )
-        .await;
-        match ran {
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                if output.status.success() {
-                    return Ok(GitOutput {
-                        stdout: output.stdout,
-                        stderr,
-                    });
-                }
-                Err(exited_failure(output.status, output.stdout, stderr))
-            }
-            Err(ChildRunError::Start(error)) => Err(GitError::Start(error)),
-            Err(ChildRunError::Output(error)) => Err(error.into()),
-            Err(ChildRunError::TimedOut) => Err(GitError::TimedOut { timeout }),
-        }
     }
 
     // Starts the git at `executable` with `arguments` in the login shell's environment from the

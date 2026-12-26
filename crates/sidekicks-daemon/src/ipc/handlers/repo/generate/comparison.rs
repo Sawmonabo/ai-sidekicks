@@ -6,6 +6,7 @@ use std::fmt::{Display, Write as _};
 
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_workspace::git::diff::FilePatch;
 use sidekicks_workspace::git::diff::working::read_changes;
@@ -13,6 +14,7 @@ use sidekicks_workspace::git::process::hosting::GitHosting;
 use sidekicks_workspace::git::process::{GitCall, background_read};
 use sidekicks_workspace::working_folder::SessionWorkingFolder;
 
+use super::super::diff::ProjectOwner;
 use super::{Form, Generate, failed};
 
 /// The exact input of the generation passes. Unread paths stay out of the prompt.
@@ -27,16 +29,25 @@ impl Generate {
     /// Read even newly added files against the private index used for Review.
     pub(super) async fn comparison(
         &self,
+        session_id: SessionId,
         folder: SessionWorkingFolder,
         base: Option<&GitRefName>,
-    ) -> Result<Comparison, HandlerError> {
-        let repository = folder
+    ) -> Result<(Comparison, ProjectOwner), HandlerError> {
+        if !folder
             .repository
-            .filter(|repo| repo.is_project() && repo.vcs_type == VcsType::Git)
-            .ok_or_else(|| failed("The session’s Git working folder is unavailable."))?;
-        let root = repository.checkout();
-        let place = folder.place.as_ref();
-        let changes = read_changes(&self.git, place, root, None)
+            .as_ref()
+            .is_some_and(|repo| repo.is_project() && repo.vcs_type == VcsType::Git)
+        {
+            return Err(failed("The session’s Git working folder is unavailable.").into());
+        }
+        let (project, owner) = self
+            .review
+            .project_from(session_id, folder, None)
+            .await
+            .map_err(comparison_error)?;
+        let root = project.root.as_path();
+        let place = project.place.as_ref();
+        let changes = read_changes(project.git, place, root, None)
             .await
             .map_err(comparison_error)?;
         let mut context = format!("Branch: {}\n", changes.base);
@@ -45,7 +56,7 @@ impl Generate {
                 .head
                 .as_ref()
                 .ok_or_else(|| failed("The branch has no commits."))?;
-            let host = GitHosting::open(&self.git, place, root, &self.sources.pool)
+            let host = GitHosting::open(project.git, place, root, &self.sources.pool)
                 .await
                 .map_err(comparison_error)?;
             let committed = host
@@ -68,7 +79,7 @@ impl Generate {
                 head.as_str(),
                 "--",
             ];
-            let log = self
+            let log = project
                 .git
                 .run(place, GitCall::read(background_read(root, &arguments)))
                 .await
@@ -76,15 +87,24 @@ impl Generate {
             context.push_str("Recent commit subjects, newest first:\n");
             context.push_str(&String::from_utf8_lossy(&log.stdout));
         }
-        Ok(Comparison {
-            form,
-            context,
-            committed,
-            working: changes.files,
-        })
+        self.review
+            .require_checkout(session_id, &owner)
+            .await
+            .map_err(comparison_error)?;
+        Ok((
+            Comparison {
+                form,
+                context,
+                committed,
+                working: changes.files,
+            },
+            owner,
+        ))
     }
 }
 
-fn comparison_error(error: impl Display + Into<Box<dyn Error + Send + Sync>>) -> HandlerError {
+pub(super) fn comparison_error(
+    error: impl Display + Into<Box<dyn Error + Send + Sync>>,
+) -> HandlerError {
     failed(&error.to_string()).with_source(error).into()
 }

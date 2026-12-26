@@ -28,10 +28,13 @@ use sidekicks_workspace::working_folder::{
 
 use crate::ipc::handlers::driver::DriverMethodReadError;
 
+use super::super::diff::{ProjectOwner, Review};
 use super::{Generate, failed, generation_error};
 
 /// The single provider and model serving every pass.
 pub(super) struct Model {
+    pub(super) review: Arc<Review>,
+    pub(super) owner: ProjectOwner,
     pub(super) target: GenerationTarget,
     pub(super) limits: GenerationLimits,
     pub(super) driver: Arc<dyn ProviderDriver>,
@@ -103,6 +106,7 @@ impl Generate {
         lead: &AgentProviderBinding,
         choice: Option<&CommitTextModel>,
         account: ProviderAccountId,
+        owner: ProjectOwner,
     ) -> Result<Model, HandlerError> {
         let provider = choice.map_or(&lead.provider_name, |choice| &choice.provider);
         let driver =
@@ -149,6 +153,8 @@ impl Generate {
             .await
             .map_err(generation_error)?;
         Ok(Model {
+            review: Arc::clone(&self.review),
+            owner,
             target,
             limits,
             driver,

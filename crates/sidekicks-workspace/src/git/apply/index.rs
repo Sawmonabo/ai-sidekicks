@@ -4,16 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_platforms::{
-    FileFacts, RegularFileOpen, file_facts_of, file_mode_of, open_regular_file,
-};
+use sidekicks_platforms::{FileFacts, file_facts_of, file_mode_of};
 use sidekicks_std::file::checked_file_digest;
 
 use super::PatchError;
-use crate::git::index_objects::{read_git_mode, read_stage_entry};
+use crate::git::index_objects::{open_index_file, read_git_mode, read_stage_entry};
 use crate::git::process::{GitCall, GitRunner, background_read};
 use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::capture_steps::IndexLock;
@@ -44,16 +42,14 @@ pub(super) struct LiveIndex {
 
 impl LiveIndex {
     fn observe(path: PathBuf) -> io::Result<Self> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let signature = match open_regular_file(parent, Path::new("index"))? {
-            RegularFileOpen::Gone => None,
-            RegularFileOpen::Opened(file) => {
+        let signature = match open_index_file(&path)? {
+            None => None,
+            Some(file) => {
                 let facts = file_facts_of(&file)?;
                 let digest = checked_file_digest(&file, facts, file_mode_of(&file)?)?
                     .ok_or(io::ErrorKind::InvalidData)?;
                 Some((facts, digest))
             }
-            _ => return Err(io::ErrorKind::InvalidData.into()),
         };
         Ok(Self { path, signature })
     }

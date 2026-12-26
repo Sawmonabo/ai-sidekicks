@@ -1,10 +1,14 @@
 //! Uncommitted changes, including untracked files. Only a private index receives intent-to-add
 //! entries. A plain project's index starts with the session's first captured tree.
 
-use std::io::{self, ErrorKind};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
 use sidekicks_contracts::git::local::summary::GitDiffSummaryResponse;
 use sidekicks_contracts::place::Place;
@@ -12,19 +16,29 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_platforms::{
+    FileFacts, HeldFolder, RegularFileOpen, check_private_run_folder, create_new_file,
+    entry_identity, file_facts_of, open_regular_file, real_path,
+};
+use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::data_folder::session_storage_folder;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     DiffError, FilePatch, NAME_STATUS_OPTIONS, OPTIONS, SUMMARY_OPTIONS, files, pinned_read,
     summary,
 };
-use crate::git::index_objects::read_stage_entry;
+use crate::git::index_objects::{open_index_file, read_stage_entry};
 use crate::git::process::{
-    GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read, strip_line_end,
+    GIT_COMMAND_TIMEOUT, GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitOutput, GitRunner,
+    background_read, strip_line_end,
 };
 use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
 use crate::git::turn_snapshot::refs::build_session_start_ref;
+use crate::git::turn_snapshot::service::SCRATCH_INDEX_NAME_BYTES;
 use crate::git::worktree::reads::{read_current_branch, read_tree_git_folder};
 use crate::wsl::{Request, Work, require_absolute};
 
@@ -89,31 +103,55 @@ pub async fn read_changes(
             plain: plain.map(|(_, capture)| capture),
             summary_paths: None,
         }));
-        let mut stream = wsl::open(git.spawner(), place, &request).await?;
-        let (base, head, base_commit_id, count): (String, Option<GitObjectId>, GitObjectId, usize) =
-            stream.read_reply().await?;
-        let mut files = Vec::new();
-        let mut remaining = GIT_OUTPUT_MAX_BYTES;
-        for _ in 0..count {
-            let (mut file, length): (FilePatch, usize) = stream.read_reply().await?;
-            remaining = remaining
-                .checked_sub(length)
-                .ok_or(GitError::OutputTooLarge {
-                    bound: GIT_OUTPUT_MAX_BYTES,
-                })?;
-            file.patch.resize(length, 0);
-            stream.read_exact(&mut file.patch).await?;
-            files.push(file);
-        }
-        return Ok(WorkingChanges {
-            base,
-            head,
-            base_commit_id,
-            files,
-        });
+        let stream = wsl::open(git.spawner(), place, &request).await?;
+        // One deadline for the comparison and its entire transfer. Dropping this stream
+        // cancels the guest operation, including a read stopped in the middle of a patch.
+        let bound = GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE;
+        return timeout(bound, receive_changes(stream))
+            .await
+            .map_err(|_elapsed| GitError::TimedOut { timeout: bound })?;
     }
     let capture = plain.map(|(data, capture)| capture.folder(data));
     local_read_changes(git, place, root, capture.as_deref()).await
+}
+
+async fn receive_changes(mut stream: WslStream) -> Result<WorkingChanges, DiffError> {
+    // Names come from at most three bounded Git outputs: raw records, untracked
+    // paths and the name-status fallback. Even an unreadable path costs a name and NUL.
+    const NAME_BYTES: usize = 3 * GIT_OUTPUT_MAX_BYTES;
+    let (base, head, base_commit_id, count): (String, Option<GitObjectId>, GitObjectId, usize) =
+        stream.read_reply().await?;
+    if count > NAME_BYTES / 2 {
+        return Err(GitError::OutputTooLarge { bound: NAME_BYTES }.into());
+    }
+    let mut names = NAME_BYTES;
+    let mut remaining = GIT_OUTPUT_MAX_BYTES;
+    let mut files = Vec::new();
+    for _ in 0..count {
+        let (mut file, length): (FilePatch, usize) = stream.read_reply().await?;
+        for name in std::iter::once(&file.path).chain(file.old_path.iter()) {
+            if name.is_empty() {
+                return Err(DiffError::Incomplete);
+            }
+            names = names
+                .checked_sub(name.len() + 1)
+                .ok_or(GitError::OutputTooLarge { bound: NAME_BYTES })?;
+        }
+        remaining = remaining
+            .checked_sub(length)
+            .ok_or(GitError::OutputTooLarge {
+                bound: GIT_OUTPUT_MAX_BYTES,
+            })?;
+        file.patch.resize(length, 0);
+        stream.read_exact(&mut file.patch).await?;
+        files.push(file);
+    }
+    Ok(WorkingChanges {
+        base,
+        head,
+        base_commit_id,
+        files,
+    })
 }
 
 /// Reads the working comparison's totals without generating or transferring patches.
@@ -147,24 +185,38 @@ pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) 
         let counts = local_summary(git, None, &query.root, folder.as_deref(), include_paths)
             .await
             .map_err(io::Error::other)?;
-        return stream.reply(&counts).await;
+        return timeout(wsl::CALL_DEADLINE, stream.reply(&counts)).await?;
     }
     let changes = local_read_changes(git, None, &query.root, folder.as_deref())
         .await
         .map_err(io::Error::other)?;
-    stream
-        .reply(&(
-            changes.base,
-            changes.head,
-            changes.base_commit_id,
-            changes.files.len(),
-        ))
-        .await?;
-    for file in changes.files {
-        stream.reply(&(&file, file.patch.len())).await?;
-        stream.write_all(&file.patch).await?;
-    }
-    Ok(())
+    timeout(wsl::CALL_DEADLINE, async {
+        stream
+            .reply(&(
+                changes.base,
+                changes.head,
+                changes.base_commit_id,
+                changes.files.len(),
+            ))
+            .await?;
+        for file in changes.files {
+            stream.reply(&(&file, file.patch.len())).await?;
+            stream.write_all(&file.patch).await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+// Acquire this on the owning disk before the first Git read. The open handle also
+// distinguishes a checkout replaced at the same path while a disk read was stalled.
+async fn selected_checkout(root: &Path) -> io::Result<HeldFolder> {
+    read_within_ceiling(root, |root| {
+        let selected = HeldFolder::open(root)?;
+        selected.require_named_entry(root)?;
+        Ok(selected)
+    })
+    .await
 }
 
 async fn local_read_changes(
@@ -173,6 +225,7 @@ async fn local_read_changes(
     root: &Path,
     plain: Option<&Path>,
 ) -> Result<WorkingChanges, DiffError> {
+    let checkout = selected_checkout(root).await?;
     let base = if plain.is_some() {
         "Session start".to_owned()
     } else {
@@ -180,7 +233,7 @@ async fn local_read_changes(
             .await?
             .unwrap_or_else(|| "HEAD".to_owned())
     };
-    let comparison = compare(git, place, root, plain, OPTIONS).await?;
+    let comparison = compare(git, place, root, checkout, plain, OPTIONS).await?;
     let mut changes = files(&comparison.output)?;
     if !comparison.unreadable.is_empty() {
         changes.extend(comparison.unreadable);
@@ -201,41 +254,204 @@ async fn local_summary(
     plain: Option<&Path>,
     include_paths: bool,
 ) -> Result<GitDiffSummaryResponse, DiffError> {
-    let comparison = compare(git, place, root, plain, SUMMARY_OPTIONS).await?;
+    let checkout = selected_checkout(root).await?;
+    let comparison = compare(git, place, root, checkout, plain, SUMMARY_OPTIONS).await?;
     summary(&comparison.output, comparison.unreadable, include_paths)
+}
+
+fn require_active(stop: &CancellationToken) -> io::Result<()> {
+    if stop.is_cancelled() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+// Only the last owner can remove the folder. A copy worker or a started Git
+// tree may still need it after the comparison stops waiting.
+struct Scratch {
+    path: PathBuf,
+    held: Arc<HeldFolder>,
+    retained: AtomicBool,
+}
+
+impl Scratch {
+    async fn create() -> io::Result<Arc<Self>> {
+        read_within_ceiling(&std::env::temp_dir(), |parent| {
+            let parent = real_path(parent)?;
+            let name = random_hex(SCRATCH_INDEX_NAME_BYTES).map_err(io::Error::other)?;
+            let held =
+                HeldFolder::open(&parent)?.create_held_private_child(&parent, name.as_ref())?;
+            let scratch = Arc::new(Self {
+                path: parent.join(name),
+                held: Arc::new(held),
+                retained: AtomicBool::new(false),
+            });
+            scratch.verify()?;
+            Ok(scratch)
+        })
+        .await
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.held.require_named_entry(&self.path)?;
+        check_private_run_folder(&self.path).map_err(io::Error::other)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.retained.load(Ordering::Acquire) {
+            tracing::warn!("a comparison index was retained because Git exit was unconfirmed");
+            return;
+        }
+        let held = Arc::clone(&self.held);
+        let path = std::mem::take(&mut self.path);
+        let remove = move || {
+            if let Err(error) = held.remove_tree(&path, None) {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "a private comparison index could not be removed"
+                );
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+            Err(_outside_runtime) => remove(),
+        }
+    }
+}
+
+async fn run_comparison(
+    git: &GitRunner,
+    place: Option<&Place>,
+    scratch: Option<&Arc<Scratch>>,
+    call: GitCall,
+) -> Result<GitOutput, GitError> {
+    let Some(scratch) = scratch else {
+        return git.run(place, call).await;
+    };
+    let selected = Arc::clone(scratch);
+    git.run_private_read(
+        call.with_environment("GIT_INDEX_FILE", scratch.path.join("index")),
+        Arc::clone(scratch),
+        async move {
+            let path = selected.path.clone();
+            read_within_ceiling(&path, move |_| selected.verify()).await
+        },
+        |pending| pending.retained.store(true, Ordering::Release),
+    )
+    .await
+}
+
+// Keep the original handle through ls-files, any scratch copy, and the final diff.
+// An absent index is also a selection, including on an unborn branch.
+struct SelectedIndex {
+    path: PathBuf,
+    source: Option<(Arc<File>, FileFacts)>,
+}
+
+impl SelectedIndex {
+    async fn observe(path: &Path) -> io::Result<Self> {
+        read_within_ceiling(path, |path| {
+            let source = match open_index_file(path)? {
+                None => None,
+                Some(file) => {
+                    let facts = file_facts_of(&file)?;
+                    if entry_identity(path)?.identity != facts.identity {
+                        return Err(changed_index());
+                    }
+                    Some((Arc::new(file), facts))
+                }
+            };
+            Ok(Self {
+                path: path.to_owned(),
+                source,
+            })
+        })
+        .await
+    }
+
+    async fn verify(&self) -> io::Result<()> {
+        let current = Self::observe(&self.path).await?;
+        if self.source.as_ref().map(|(_, facts)| facts)
+            != current.source.as_ref().map(|(_, facts)| facts)
+        {
+            return Err(changed_index());
+        }
+        Ok(())
+    }
+
+    async fn seed(&self, scratch: Arc<Scratch>) -> io::Result<()> {
+        let Some((source, facts)) = self.source.clone() else {
+            return Ok(());
+        };
+        let stop = CancellationToken::new();
+        let _cancel = stop.clone().drop_guard();
+        read_within_ceiling(&self.path, move |live| {
+            require_active(&stop)?;
+            scratch.verify()?;
+            let mut target = create_new_file(&scratch.path.join("index"), 0o600)?;
+            let mut remaining = facts.size;
+            while remaining > 0 {
+                require_active(&stop)?;
+                let length = remaining.min(ARTIFACT_CHUNK_MAX_BYTES as u64);
+                if io::copy(&mut source.as_ref().take(length), &mut target)? != length {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                remaining -= length;
+            }
+            require_active(&stop)?;
+            if file_facts_of(&source)? != facts || entry_identity(live)?.identity != facts.identity
+            {
+                return Err(changed_index());
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn changed_index() -> io::Error {
+    io::Error::other("Git's index changed during the comparison")
 }
 
 async fn compare(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
+    checkout: HeldFolder,
     plain: Option<&Path>,
     options: &[&str],
 ) -> Result<Comparison, DiffError> {
     // A tracked-only comparison never writes an index, so it needs no scratch copy.
-    let untracked = if plain.is_none() {
+    let mut excludes = Vec::new();
+    let (live, untracked) = if plain.is_none() {
+        let git_folder = read_tree_git_folder(git, place, root).await?;
+        let live = SelectedIndex::observe(&git_folder.join("index")).await?;
         let list = GitCall::read(background_read(
             root,
             &["ls-files", "-z", "--others", "--exclude-standard"],
         ));
-        Some(git.run(place, list).await?.stdout)
+        let others = git.run(place, list).await?.stdout;
+        for path in unmerged_paths(git, place, root).await? {
+            excludes.push(format!(":(top,literal,exclude){path}"));
+        }
+        live.verify().await?;
+        (Some(live), Some(others))
     } else {
-        None
+        (None, None)
     };
     let scratch = if untracked.as_ref().is_some_and(Vec::is_empty) {
         None
     } else {
-        Some(
-            tokio::task::spawn_blocking(tempfile::tempdir)
-                .await
-                .map_err(io::Error::other)??,
-        )
-    };
-    let index = scratch.as_ref().map(|folder| folder.path().join("index"));
-    let configured = |mut call: GitCall| {
-        if let Some(index) = &index {
-            call = call.with_environment("GIT_INDEX_FILE", index);
+        let folder = Scratch::create().await?;
+        if let Some(live) = &live {
+            live.seed(Arc::clone(&folder)).await?;
         }
+        Some(folder)
+    };
+    let run = |call| run_comparison(git, place, scratch.as_ref(), call);
+    let configured = |mut call: GitCall| {
         if let Some(folder) = plain {
             call = call
                 .with_environment("GIT_DIR", folder)
@@ -246,71 +462,42 @@ async fn compare(
     let command = |arguments: &[&str]| configured(GitCall::read(background_read(root, arguments)));
     let (revision, head) = if plain.is_some() {
         let name = build_session_start_ref();
-        let base = git
-            .run(
-                place,
-                configured(pinned_read(
-                    root,
-                    &["rev-parse", "--verify", "--end-of-options", &name],
-                )),
-            )
-            .await?;
-        let revision = std::str::from_utf8(&strip_line_end(base.stdout))?.to_owned();
-        git.run(
-            place,
-            configured(pinned_read(root, &["read-tree", &revision])),
-        )
+        let base = run(configured(pinned_read(
+            root,
+            &["rev-parse", "--verify", "--end-of-options", &name],
+        )))
         .await?;
+        let revision = std::str::from_utf8(&strip_line_end(base.stdout))?.to_owned();
+        run(configured(pinned_read(root, &["read-tree", &revision]))).await?;
         (revision, None)
     } else {
-        if let Some(index) = &index {
-            let folder = read_tree_git_folder(git, place, root).await?;
-            let current = folder.join("index");
-            if tokio::fs::try_exists(&current).await? {
-                tokio::fs::copy(&current, index).await?;
-            }
-        }
         let head = super::checkout_head(git, place, root).await?;
         let revision = if let Some(head) = &head {
             head.as_str().to_owned()
         } else {
             // An unborn branch compares to Git's empty tree in this repository's object format.
-            let empty = git
-                .run(
-                    place,
-                    command(&["hash-object", "-t", "tree", "--stdin"]).with_input(Vec::new()),
-                )
-                .await?;
+            let empty =
+                run(command(&["hash-object", "-t", "tree", "--stdin"]).with_input(Vec::new()))
+                    .await?;
             std::str::from_utf8(&strip_line_end(empty.stdout))?.to_owned()
         };
         (revision, head)
     };
-    let mut excludes = Vec::new();
     // Plain projects have no conflicts and their session capture includes ignored paths.
     let others = if let Some(others) = untracked {
-        for path in unmerged_paths(git, place, root, index.as_deref()).await? {
-            excludes.push(format!(":(top,literal,exclude){path}"));
-        }
         others
     } else {
-        git.run(place, command(&["ls-files", "-z", "--others"]))
-            .await?
-            .stdout
+        run(command(&["ls-files", "-z", "--others"])).await?.stdout
     };
     let mut new_paths = Vec::new();
     let mut unreadable = Vec::new();
-    for name in others
-        .split(|&byte| byte == 0)
-        .filter(|name| !name.is_empty())
-    {
-        let path = std::str::from_utf8(name)?;
-        if let Some(reason) = problem(&root.join(path)).await? {
-            unreadable.push(unread_path(path, b'A', reason));
-        } else {
-            new_paths.extend_from_slice(name);
-            new_paths.push(0);
-        }
-    }
+    check_paths(
+        root,
+        &others,
+        PathList::Untracked(&mut new_paths),
+        &mut unreadable,
+    )
+    .await?;
     if !new_paths.is_empty() {
         let mut arguments = vec!["--literal-pathspecs", "add", "--intent-to-add"];
         if plain.is_some() {
@@ -318,7 +505,7 @@ async fn compare(
         }
         arguments.extend(["--pathspec-file-nul", "--pathspec-from-file=-"]);
         let add = command(&arguments).with_input(new_paths);
-        git.run(place, add).await?;
+        run(add).await?;
     }
     let comparison = |options: &[&str], skip: &[String]| {
         let mut arguments = options.to_vec();
@@ -326,29 +513,29 @@ async fn compare(
         arguments.extend(skip.iter().map(String::as_str));
         command(&arguments)
     };
-    let output = match git.run(place, comparison(options, &excludes)).await {
+    let output = match run(comparison(options, &excludes)).await {
         Ok(output) => output,
         Err(error) if error.exit_code().is_some() => {
-            let names = git
-                .run(place, comparison(NAME_STATUS_OPTIONS, &excludes))
-                .await?;
-            let mut fields = names.stdout.split(|&byte| byte == 0);
+            let names = run(comparison(NAME_STATUS_OPTIONS, &excludes)).await?;
             let held = excludes.len();
-            while let Some(status) = fields.next().and_then(|word| word.first()) {
-                let name = fields.next().ok_or(DiffError::Incomplete)?;
-                let path = std::str::from_utf8(name)?;
-                if let Some(reason) = problem(&root.join(path)).await? {
-                    excludes.push(format!(":(top,literal,exclude){path}"));
-                    unreadable.push(unread_path(path, *status, reason));
-                }
-            }
+            check_paths(
+                root,
+                &names.stdout,
+                PathList::NameStatus(&mut excludes),
+                &mut unreadable,
+            )
+            .await?;
             if held == excludes.len() {
                 return Err(error.into());
             }
-            git.run(place, comparison(options, &excludes)).await?
+            run(comparison(options, &excludes)).await?
         }
         Err(error) => return Err(error.into()),
     };
+    if let Some(live) = live {
+        live.verify().await?;
+    }
+    read_within_ceiling(root, move |root| checkout.require_named_entry(root)).await?;
     Ok(Comparison {
         head,
         base_commit_id: GitObjectId::new(revision).ok_or(DiffError::Incomplete)?,
@@ -357,18 +544,14 @@ async fn compare(
     })
 }
 
-/// Paths with unmerged index entries, relative to the checkout. Review can name its private
-/// index. Undo checks the real one immediately before changing files.
+/// Paths with unmerged entries in the live index, relative to the checkout.
+/// Both Review and Undo use Git's own stage listing. Git and decoding errors propagate.
 pub async fn unmerged_paths(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
-    index: Option<&Path>,
 ) -> Result<Vec<String>, DiffError> {
-    let mut call = GitCall::read(background_read(root, &["ls-files", "--unmerged", "-z"]));
-    if let Some(index) = index {
-        call = call.with_environment("GIT_INDEX_FILE", index);
-    }
+    let call = GitCall::read(background_read(root, &["ls-files", "--unmerged", "-z"]));
     let conflicts = git.run(place, call).await?;
     let mut paths: Vec<String> = Vec::new();
     for row in conflicts
@@ -421,19 +604,93 @@ pub async fn committed_paths(
         .map_err(DiffError::from)
 }
 
-async fn problem(file: &Path) -> Result<Option<DiffFileUnreadableReason>, std::io::Error> {
-    let check: Result<_, std::io::Error> = async {
-        let metadata = tokio::fs::symlink_metadata(file).await?;
-        if metadata.is_file() {
-            tokio::fs::File::open(file).await?;
-            Ok(None)
-        } else if metadata.is_symlink() {
-            Ok(None)
-        } else {
-            Ok(Some(DiffFileUnreadableReason::NotRegularFile))
+// Untracked names feed intent-to-add. A failed diff supplies status/name pairs
+// so a retry can exclude only the paths we have confirmed are unreadable.
+enum PathList<'a> {
+    Untracked(&'a mut Vec<u8>),
+    NameStatus(&'a mut Vec<String>),
+}
+
+async fn check_paths(
+    root: &Path,
+    names: &[u8],
+    mut list: PathList<'_>,
+    unreadable: &mut Vec<FilePatch>,
+) -> Result<(), DiffError> {
+    // Bound one worker's lifetime and retained names without starting a thread per file.
+    const BATCH_SIZE: usize = 256;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut fields = names.split(|&byte| byte == 0);
+    let stop = CancellationToken::new();
+    let _cancel = stop.clone().drop_guard();
+    loop {
+        let mut batch = Vec::new();
+        for _ in 0..BATCH_SIZE {
+            let Some(field) = fields.next().filter(|field| !field.is_empty()) else {
+                break;
+            };
+            let (status, name) = match list {
+                PathList::Untracked(_) => (b'A', field),
+                PathList::NameStatus(_) => (field[0], fields.next().ok_or(DiffError::Incomplete)?),
+            };
+            let path = std::str::from_utf8(name)?;
+            if !crate::git::is_checkout_path(Path::new(path)) {
+                return Err(DiffError::Incomplete);
+            }
+            batch.push((status, path.to_owned()));
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let canceled = stop.clone();
+        let checked = read_within_ceiling(root, move |root| {
+            batch
+                .into_iter()
+                .map(|(status, path)| {
+                    require_active(&canceled)?;
+                    let reason = problem(root, Path::new(&path), &canceled)?;
+                    Ok((status, path, reason))
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .await?;
+        for (status, path, reason) in checked {
+            if let Some(reason) = reason {
+                if let PathList::NameStatus(excludes) = &mut list {
+                    excludes.push(format!(":(top,literal,exclude){path}"));
+                }
+                unreadable.push(unread_path(path, status, reason));
+            } else if let PathList::Untracked(new_paths) = &mut list {
+                new_paths.extend_from_slice(path.as_bytes());
+                new_paths.push(0);
+            }
         }
     }
-    .await;
+}
+
+fn problem(
+    root: &Path,
+    relative: &Path,
+    stop: &CancellationToken,
+) -> io::Result<Option<DiffFileUnreadableReason>> {
+    let check = std::fs::symlink_metadata(root.join(relative)).and_then(|metadata| {
+        if metadata.is_symlink() {
+            return Ok(None);
+        }
+        if !metadata.is_file() {
+            return Ok(Some(DiffFileUnreadableReason::NotRegularFile));
+        }
+        // A pipe or link can replace a regular file between inspection and open.
+        require_active(stop)?;
+        match open_regular_file(root, relative)? {
+            RegularFileOpen::Opened(_) | RegularFileOpen::Gone => Ok(None),
+            RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
+                Ok(Some(DiffFileUnreadableReason::NotRegularFile))
+            }
+        }
+    });
     match check {
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
             Ok(Some(DiffFileUnreadableReason::PermissionDenied))
@@ -443,9 +700,9 @@ async fn problem(file: &Path) -> Result<Option<DiffFileUnreadableReason>, std::i
     }
 }
 
-fn unread_path(path: &str, status: u8, reason: DiffFileUnreadableReason) -> FilePatch {
+fn unread_path(path: String, status: u8, reason: DiffFileUnreadableReason) -> FilePatch {
     FilePatch {
-        path: path.to_owned(),
+        path,
         regular: false,
         open_file: None,
         status,

@@ -22,9 +22,9 @@ use sidekicks_ipc::registry::{
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
-use sidekicks_workspace::git::process::GitRunner;
 use tokio_util::sync::CancellationToken;
 
+use super::diff::Review;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::ipc::handlers::driver::DriverMethodSources;
 
@@ -33,7 +33,7 @@ mod model;
 mod passes;
 
 struct Generate {
-    git: GitRunner,
+    review: Arc<Review>,
     sources: Arc<DriverMethodSources>,
     settings: Arc<MachineSettingsFile>,
     accounts: Arc<dyn SessionAccountStarts>,
@@ -49,13 +49,13 @@ enum Form {
 /// services as the model list in Settings.
 pub(crate) fn register(
     builder: &mut MethodRegistryBuilder,
-    git: GitRunner,
+    review: Arc<Review>,
     sources: Arc<DriverMethodSources>,
     settings: Arc<MachineSettingsFile>,
     accounts: Arc<dyn SessionAccountStarts>,
 ) -> Result<(), RegistrationError> {
     let generate = Arc::new(Generate {
-        git,
+        review,
         sources,
         settings,
         accounts,
@@ -103,14 +103,14 @@ impl Generate {
         let prepare = async {
             let choice = self.settings.read().await?.settings.commit_text_model;
             let (folder, lead, account) = self.snapshot(session_id, choice.as_ref()).await?;
-            let changes = self.comparison(folder, base.as_ref()).await?;
+            let (changes, owner) = self.comparison(session_id, folder, base.as_ref()).await?;
             let held = self
                 .accounts
                 .hold_account_free(account.clone())
                 .await?
                 .ok_or(HandlerError::Canceled)?;
             let model = self
-                .model(session_id, &lead, choice.as_ref(), account)
+                .model(session_id, &lead, choice.as_ref(), account, owner)
                 .await?;
             Ok::<_, HandlerError>((changes, held, model))
         };

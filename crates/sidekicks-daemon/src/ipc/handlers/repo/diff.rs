@@ -67,8 +67,9 @@ use self::gap::GapOrigin;
 
 mod gap;
 
+/// The exact session workspace and registration admitted for a comparison.
 #[derive(Clone, PartialEq, Eq)]
-struct ProjectOwner {
+pub(super) struct ProjectOwner {
     checkout: ReviewCheckout,
     registration: Sha256Hex,
 }
@@ -87,9 +88,11 @@ pub(crate) struct Review {
     gap_key: tokio::sync::OnceCell<Arc<Seed>>,
 }
 
-struct Project<'a> {
-    root: PathBuf,
-    place: Option<Place>,
+/// A project read on the runner and disk that verified its ownership.
+pub(super) struct Project<'a> {
+    pub(super) git: &'a GitRunner,
+    pub(super) root: PathBuf,
+    pub(super) place: Option<Place>,
     capture: Option<(&'a Path, PlainCapture)>,
 }
 
@@ -105,8 +108,9 @@ struct Comparison {
     patches: Vec<FilePatch>,
 }
 
+/// Why a comparison or its project admission failed.
 #[derive(Debug, thiserror::Error)]
-enum ReviewError {
+pub(super) enum ReviewError {
     #[error("Couldn't prepare file context")]
     GapKey(#[source] getrandom::Error),
     #[error(transparent)]
@@ -306,7 +310,8 @@ impl Review {
         })
     }
 
-    async fn require_checkout(
+    /// Refuse a detached, moved or replaced comparison owner.
+    pub(super) async fn require_checkout(
         &self,
         session_id: SessionId,
         expected: &ProjectOwner,
@@ -323,6 +328,17 @@ impl Review {
         checkout: Option<&ReviewCheckout>,
     ) -> Result<(Project<'_>, ProjectOwner), ReviewError> {
         let folder = self.folder(session_id).await?;
+        self.project_from(session_id, folder, checkout).await
+    }
+
+    /// Admit the session snapshot that selected this comparison or generation request.
+    /// Refuse an intervening folder change or a mismatched repository registration.
+    pub(super) async fn project_from(
+        &self,
+        session_id: SessionId,
+        folder: SessionWorkingFolder,
+        checkout: Option<&ReviewCheckout>,
+    ) -> Result<(Project<'_>, ProjectOwner), ReviewError> {
         let origin = self.resolve(session_id, &folder, None).await?.checkout;
         if checkout.is_some_and(|expected| *expected != origin) {
             return Err(ReviewError::Unavailable);
@@ -350,6 +366,7 @@ impl Review {
             .filter(|repo| repo.is_project())
             .ok_or(ReviewError::Unavailable)?;
         Ok(Project {
+            git: &self.git,
             root: repository.checkout().to_owned(),
             place: folder.place,
             capture: (repository.vcs_type == VcsType::None).then_some((

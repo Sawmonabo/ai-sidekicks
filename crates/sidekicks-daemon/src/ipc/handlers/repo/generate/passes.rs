@@ -10,7 +10,7 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::generation::{GenerationReply, GenerationRequest};
 use tokio_util::sync::CancellationToken;
 
-use super::comparison::Comparison;
+use super::comparison::{Comparison, comparison_error};
 use super::model::Model;
 use super::{Form, failed, generation_error, refused};
 
@@ -91,6 +91,15 @@ impl Model {
             ]),
             cancel: cancel.clone(),
         };
+        // Model selection and earlier passes can outlive a workspace move. Check
+        // the original comparison again before sending any patch or derived text.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(HandlerError::Canceled),
+            result = self.review.require_checkout(self.target.session_id, &self.owner) => {
+                result.map_err(comparison_error)?;
+            }
+        }
         match self
             .driver
             .generate_text(request)

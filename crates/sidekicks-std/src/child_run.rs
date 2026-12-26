@@ -5,6 +5,7 @@ use std::error::Error;
 use std::io;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use sidekicks_platforms::{
     ChildTree, ChildTreeOutput, ChildTreeOutputError, Spawner, is_native_spawn_refusal,
     start_child_tree,
@@ -76,6 +77,23 @@ pub fn end_failed_tree(tree_ends: &TaskTracker, mut child: ChildTree) {
     });
 }
 
+/// A prepared child command and the bytes to write to its piped standard input, if any.
+pub struct ChildCommand {
+    /// The command with its standard streams configured.
+    pub command: Command,
+    /// The input to exchange while reading the bounded output.
+    pub input: Option<Vec<u8>>,
+}
+
+/// The last ownership check for a child with private resources.
+pub enum ChildCheck {
+    /// Check synchronously when the native command is about to start.
+    AtSpawn(Box<dyn FnOnce() -> io::Result<()> + Send>),
+    /// Start a bounded asynchronous check after queueing. Pending disk reads
+    /// yield the spawner thread to other launches.
+    AfterQueue(BoxFuture<'static, io::Result<()>>),
+}
+
 /// Run a bounded read whose private resources must survive cancellation. Check them
 /// after queueing, immediately before spawn. Return the resource after ending the whole
 /// tree, including survivors of a successful read. An unconfirmed start or teardown
@@ -83,8 +101,8 @@ pub fn end_failed_tree(tree_ends: &TaskTracker, mut child: ChildTree) {
 /// A caller that times out leaves the same owner to finish teardown.
 pub async fn run_child_to_reap<R: Send + 'static>(
     spawner: &Spawner,
-    command: Command,
-    check: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ChildCommand { command, input }: ChildCommand,
+    check: ChildCheck,
     deadline: Duration,
     output_bound: usize,
     resource: R,
@@ -96,11 +114,17 @@ pub async fn run_child_to_reap<R: Send + 'static>(
     let queued = cancel.clone();
     let until = tokio::time::Instant::now() + deadline;
     let owner = tokio::spawn(async move {
+        let (verify, at_spawn) = match check {
+            ChildCheck::AtSpawn(check) => (None, Some(check)),
+            ChildCheck::AfterQueue(verify) => (Some(verify), None),
+        };
         let (mut tree, mut cleanup) = spawner
-            .run(move || {
+            .run_checked(verify, move || {
                 let mut cleanup = ChildCleanup(None);
                 let tree = ChildTree::start_with(command, std::process::id(), |native| {
-                    check()?;
+                    if let Some(check) = at_spawn {
+                        check()?;
+                    }
                     if queued.is_cancelled() {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
@@ -118,7 +142,7 @@ pub async fn run_child_to_reap<R: Send + 'static>(
             })
             .await??;
         let output = cancel
-            .run_until_cancelled(tree.read_output_until_exit(None, output_bound))
+            .run_until_cancelled(tree.read_output_until_exit(input, output_bound))
             .await;
         let status = tree.end_tree_with_status().await.inspect_err(|error| {
             tracing::warn!(

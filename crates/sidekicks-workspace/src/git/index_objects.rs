@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -59,22 +60,26 @@ pub(crate) struct StageEntry<'entry> {
     pub(crate) path: &'entry [u8],
 }
 
+/// Opens the live index for reading, or returns none if absent. Blocks and fails with
+/// `InvalidData` for a link or a special file, or with the open's error.
+pub(crate) fn open_index_file(live: &Path) -> io::Result<Option<File>> {
+    let parent = live.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = live.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    match open_regular_file(parent, Path::new(name))? {
+        RegularFileOpen::Opened(file) => Ok(Some(file)),
+        RegularFileOpen::Gone => Ok(None),
+        RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "git's index is not a regular file",
+        )),
+    }
+}
+
 /// Copies a regular index under the caller's exclusive scratch name. Never follows a link at
 /// either file. Blocks and fails with `NotFound` for a missing index, `InvalidData` for a link
 /// or a special file, or the copy's error. The caller owns cleanup of an interrupted seed.
 pub(crate) fn copy_index_file(live: &Path, scratch: &Path) -> io::Result<()> {
-    let parent = live.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let name = live.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut reader = match open_regular_file(parent, Path::new(name))? {
-        RegularFileOpen::Opened(file) => file,
-        RegularFileOpen::Gone => return Err(io::ErrorKind::NotFound.into()),
-        RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "git's index is not a regular file",
-            ));
-        }
-    };
+    let mut reader = open_index_file(live)?.ok_or(io::ErrorKind::NotFound)?;
     let folder = scratch.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = scratch.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     // A kept seed loses its HEAD marker before replacement. Use only the name known to the

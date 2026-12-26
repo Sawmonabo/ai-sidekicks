@@ -418,7 +418,7 @@ impl FilePlan {
                 let recorded = |path: String| {
                     checkout_path(None, &root, Path::new(&path)).ok_or(DiffError::Incomplete)
                 };
-                for path in unmerged_paths(git, None, &root, None).await? {
+                for path in unmerged_paths(git, None, &root).await? {
                     self.unmerged.insert(recorded(path)?);
                 }
                 for (before, after) in self.head_moves.drain(..) {

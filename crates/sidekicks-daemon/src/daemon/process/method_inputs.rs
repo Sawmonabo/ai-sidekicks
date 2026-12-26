@@ -646,7 +646,7 @@ pub(crate) async fn register_method_inputs(
     )?;
     crate::ipc::handlers::repo::generate::register(
         builder,
-        git.clone(),
+        Arc::clone(&review),
         Arc::clone(&driver_methods),
         Arc::clone(&settings),
         accounts.starts,

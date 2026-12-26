@@ -10,7 +10,7 @@ use sidekicks_platforms::{
     FileFacts, PathRules, ProgramStart, Spawner, check_private_run_folder, file_facts,
     isolated_service_environment, wsl,
 };
-use sidekicks_std::child_run::run_child_to_reap;
+use sidekicks_std::child_run::{ChildCheck, ChildCommand, run_child_to_reap};
 
 use super::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::account::read_folder::{ReadFolder, ReadFolderPurpose, ReadFolderSite};
@@ -248,12 +248,15 @@ impl VersionRead {
         // reap gives it back the right to remove the original directory.
         let (output, folder) = run_child_to_reap(
             spawner,
-            command,
-            move || {
+            ChildCommand {
+                command,
+                input: None,
+            },
+            ChildCheck::AtSpawn(Box::new(move || {
                 program.verify(&worker, native)?;
                 selected.verify_entry()?;
                 check_private_run_folder(selected.path()).map_err(io::Error::other)
-            },
+            })),
             VERSION_READ_DEADLINE,
             VERSION_OUTPUT_BOUND,
             folder,
