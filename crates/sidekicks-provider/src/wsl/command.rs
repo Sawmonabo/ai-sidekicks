@@ -12,9 +12,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 use super::{GuestHome, GuestInstall, GuestTarget, Request, user_home};
-use crate::command_search::{
-    CommandScope, ProviderCommandSearch, list_command_folders, typed_command,
-};
+use crate::command_search::{CommandScope, ProviderCommandSearch, typed_command};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::ExecutableUnresolvable;
@@ -252,17 +250,19 @@ pub async fn executable(
         .map_err(|error| DriverError::Internal(Box::new(error)))?
         .data
         .clone();
-    let search = ProviderCommandSearch::guest(spawner.clone(), data, mounts);
-    let home = user_home(&environment).map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let login = wsl::guest_environment(spawner)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .snapshot();
+    let home = user_home(&login).map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let search = ProviderCommandSearch::guest(spawner.clone(), data, mounts, Arc::clone(&login));
     let mut failure = None;
     for name in names {
-        let folders = list_command_folders(provider, home, &environment);
         let resolved = resolve_provider_executable(
             &search,
             provider,
             name.to_owned(),
             environment.clone(),
-            folders,
+            home,
         )
         .await;
         match resolved {

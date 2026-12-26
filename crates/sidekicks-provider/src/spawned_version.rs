@@ -9,12 +9,12 @@ use std::sync::{Arc, LazyLock};
 use regex::Regex;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
-use sidekicks_platforms::{
-    ProgramFolder, ProgramStart, find_executables, is_path_command, program_start,
-};
+use sidekicks_platforms::{ProgramStart, find_executables, is_path_command, program_start};
 
 use crate::command_search::version::VersionProgram;
-use crate::command_search::{CommandScope, ProviderCommandSearch, SelectedCommand};
+use crate::command_search::{
+    CommandEnvironments, CommandScope, ProviderCommandSearch, SelectedCommand,
+};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::{
@@ -106,8 +106,8 @@ pub fn parse_cli_version_report(raw: &str) -> DriverCliVersionReport {
 
 /// Resolves the configured command to the build to spawn and how the system starts it, in
 /// `spawn_environment`, the provider's own: a command holding a separator is taken as a path, a
-/// bare one is searched along the environment's `PATH` (never the daemon's), then through
-/// `command_search` in `search_folders`, competing builds ranked on isolated homes with
+/// bare one is searched along the service and login paths for a native capture, then through
+/// the installation folders for `home`, competing builds ranked on isolated homes with
 /// `version_arguments`, from the driver before `--version`; the build found is resolved to its real
 /// path. Fails with [`DriverError::ExecutableUnresolvable`] naming the command as configured when
 /// it is blank, names no build, or names one the system cannot start, and with
@@ -117,7 +117,7 @@ pub async fn resolve_provider_executable(
     descriptor: &ProviderDescriptor,
     requested_command: String,
     spawn_environment: Vec<(String, String)>,
-    search_folders: Vec<ProgramFolder>,
+    home: &Path,
 ) -> Result<ResolvedCommand, DriverError> {
     let provider = &descriptor.provider_id();
     if requested_command.chars().all(is_ecmascript_whitespace) {
@@ -127,13 +127,16 @@ pub async fn resolve_provider_executable(
         );
         return Err(unresolvable(provider, requested_command, cause, false));
     }
-    let (command, environment) = (requested_command.clone(), spawn_environment);
+    let command = requested_command.clone();
     let scope = command_search.scope.clone();
     let native = descriptor.command.native_program;
-    let (along_search_path, spawn_environment) = tokio::task::spawn_blocking(move || {
+    let typed = is_path_command(&command);
+    let (environments, search_folders) =
+        command_search.lookup(descriptor, home, spawn_environment, typed);
+    let (along_search_path, environments) = tokio::task::spawn_blocking(move || {
         (
-            resolve_along_search_path(&scope, &command, &environment, native),
-            environment,
+            resolve_along_search_path(&scope, &command, &environments, native),
+            environments,
         )
     })
     .await
@@ -144,7 +147,7 @@ pub async fn resolve_provider_executable(
             cause,
             is_build_found,
         }) => {
-            if is_path_command(&requested_command) {
+            if typed {
                 return Err(unresolvable(
                     provider,
                     requested_command,
@@ -153,12 +156,7 @@ pub async fn resolve_provider_executable(
                 ));
             }
             let found = command_search
-                .find(
-                    descriptor,
-                    &requested_command,
-                    search_folders,
-                    &spawn_environment,
-                )
+                .find(descriptor, &requested_command, search_folders, environments)
                 .await?;
             let Some(hit) = found else {
                 return Err(unresolvable(
@@ -235,18 +233,18 @@ impl<Handshake> ProviderVersionHandshake for Handshake where
 {
 }
 
-// The first build `command` names along `environment`'s `PATH`, resolved to its real path. Fails
+// The first build on the lookup path, prepared for the child's own environment. Fails
 // with the last candidate's resolve error, or `NotFound` when no candidate is found. Reads the
 // file system, so it runs in `spawn_blocking`.
 fn resolve_along_search_path(
     scope: &CommandScope,
     command: &str,
-    environment: &[(String, String)],
+    environments: &CommandEnvironments,
     native: Option<ResolveNativeProgram>,
 ) -> Result<SelectedCommand, SearchPathMiss> {
     let mut failure = None;
-    for candidate in scope.candidates(command, environment) {
-        match scope.select(&candidate, environment.to_vec(), native) {
+    for candidate in scope.candidates(command, &environments.runtime) {
+        match scope.select(&candidate, environments, None, native) {
             Ok(Some(build)) => return Ok(build),
             Ok(None) => continue,
             // Gone between the search and the resolve: the next candidate is tried, never the
@@ -322,7 +320,7 @@ mod tests {
             STAND_IN_PROVIDERS[0],
             command.to_owned(),
             environment,
-            Vec::new(),
+            empty_search_path.path(),
         )
         .await;
 

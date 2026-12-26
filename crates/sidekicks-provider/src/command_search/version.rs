@@ -19,13 +19,14 @@ use crate::program_run::resolved_command;
 use crate::spawn_environment::remove_environment_names;
 use crate::spawned_version::start_resolved_build;
 
-/// The selected build, any native launcher behind it and a Windows shim's script.
+/// The selected build, its script interpreter and any native program behind it.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct VersionProgram {
     candidate: PathBuf,
     build: PathBuf,
     facts: FileFacts,
-    launcher: ProgramStart,
+    /// The launcher's own start, before a native service resolves its vendor program.
+    pub(super) launcher: ProgramStart,
     start: ProgramStart,
     launched: Vec<FileFacts>,
     runtime: Vec<(String, String)>,
@@ -38,30 +39,26 @@ impl VersionProgram {
         scope: &CommandScope,
         candidate: &Path,
         build: &Path,
-        launcher: &ProgramStart,
-        environment: &[(String, String)],
+        mut runtime: Vec<(String, String)>,
         native: Option<ResolveNativeProgram>,
     ) -> io::Result<Option<Self>> {
-        let mut runtime: Vec<_> = [
-            "PATH",
-            "PATHEXT",
-            "NODE_PATH",
-            "LD_LIBRARY_PATH",
-            "DYLD_LIBRARY_PATH",
-            "npm_config_user_agent",
-            "npm_execpath",
-        ]
-        .into_iter()
-        .filter_map(|name| {
-            PathRules::NATIVE
-                .environment_value(environment, name)
-                .map(|value| (name.to_owned(), value.to_owned()))
-        })
-        .collect();
-        let Some(start) = resolve(scope, launcher, &mut runtime, native)? else {
+        let facts = file_facts(build)?;
+        let mut launcher = start_resolved_build(build, &runtime)?;
+        let Some(mut start) = resolve(scope, &launcher, &mut runtime, native)? else {
             return Ok(None);
         };
-        let facts = file_facts(build)?;
+        // A launcher replaced by its native vendor binary needs no interpreter.
+        // The distribution starts its own scripts directly through the guest channel.
+        if !scope.guest && start == launcher {
+            launcher.resolve_env_node(facts, |name| scope.candidates(name, &runtime).next())?;
+            if start != launcher {
+                // Keep the script's execute check when invoking Node directly.
+                if scope.executable(build)?.as_deref() != Some(build) {
+                    return Err(changed());
+                }
+                start = launcher.clone();
+            }
+        }
         let launched = std::iter::once(&launcher.program)
             .chain(&launcher.leading_arguments)
             .chain((start.program != launcher.program).then_some(&start.program))
@@ -72,7 +69,7 @@ impl VersionProgram {
             candidate: candidate.to_owned(),
             build: build.to_owned(),
             facts,
-            launcher: launcher.clone(),
+            launcher,
             start,
             launched,
             runtime,
@@ -116,13 +113,11 @@ impl VersionProgram {
         if build != self.build {
             return Err(changed());
         }
-        let launcher = start_resolved_build(&build, &self.runtime)?;
         let now = Self::select(
             &scope,
             &self.candidate,
             &build,
-            &launcher,
-            &self.runtime,
+            runtime_environment(&self.runtime),
             native,
         )?;
         if now.as_ref() != Some(self) {
@@ -130,6 +125,28 @@ impl VersionProgram {
         }
         Ok(())
     }
+}
+
+/// The captured inputs shared by launcher resolution, isolated probes and their rechecks.
+pub(super) fn runtime_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
+    [
+        "PATHEXT",
+        "NODE_PATH",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "npm_config_user_agent",
+        "npm_execpath",
+        // A service or fallback folder can append a missing PATH. Keep that
+        // position stable when reconstructing the same stamp after queueing.
+        "PATH",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        PathRules::NATIVE
+            .environment_value(environment, name)
+            .map(|value| (name.to_owned(), value.to_owned()))
+    })
+    .collect()
 }
 
 fn resolve(

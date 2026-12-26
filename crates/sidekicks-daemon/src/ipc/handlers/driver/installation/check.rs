@@ -9,7 +9,7 @@ use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderVers
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::command_search::{list_command_folders, typed_command};
+use sidekicks_provider::command_search::typed_command;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::install_table::ProviderCommandLookup;
@@ -22,6 +22,7 @@ use sidekicks_provider::spawned_version::{parse_cli_version_report, resolve_prov
 use sidekicks_provider::wsl::{CommandCheck, inspect};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use tokio::sync::watch;
 
 use super::{DriverMethodReadError, Installations, Key};
 
@@ -31,6 +32,17 @@ pub(in crate::ipc::handlers::driver) struct Installed {
     pub(super) version: ProviderVersion,
     /// The resolved target and its update route.
     pub(super) build: CheckedBuild,
+}
+
+/// Wakeups for a new login capture on this host.
+pub(super) type LoginChanges = watch::Receiver<Arc<[(String, String)]>>;
+
+/// A command reading and the subscription that spans lookup through watch registration.
+pub(in crate::ipc::handlers::driver) struct Inspection {
+    /// A failed or absent command cannot replace an explicit setting.
+    pub(in crate::ipc::handlers::driver) result: io::Result<Option<CheckedBuild>>,
+    /// A refresh during the first check must wake its watcher.
+    pub(super) login: LoginChanges,
 }
 
 impl Installations {
@@ -79,6 +91,16 @@ impl Installations {
         &self,
         key: &Key,
         path: Option<String>,
+    ) -> Inspection {
+        let login = self.environment.subscribe();
+        let result = self.read_command(key, path).await;
+        Inspection { result, login }
+    }
+
+    async fn read_command(
+        &self,
+        key: &Key,
+        path: Option<String>,
     ) -> io::Result<Option<CheckedBuild>> {
         let descriptor = self
             .providers
@@ -121,9 +143,14 @@ impl Installations {
         let mut damaged = None;
         for name in names {
             let environment = self.environment(descriptor).await?;
-            let folders = list_command_folders(descriptor, &self.home, &environment);
-            match resolve_provider_executable(&self.search, descriptor, name, environment, folders)
-                .await
+            match resolve_provider_executable(
+                &self.search,
+                descriptor,
+                name,
+                environment,
+                &self.home,
+            )
+            .await
             {
                 Ok(build) => return Ok(Some(build)),
                 Err(DriverError::ExecutableUnresolvable(error)) => {
@@ -171,7 +198,8 @@ impl Installations {
         check: CommandCheck<'_>,
     ) -> Result<Option<Installed>, HandlerError> {
         let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
-        let build = if let Some(Place::Wsl(place)) = &key.1 {
+        let login = self.environment.subscribe();
+        let result = if let Some(Place::Wsl(place)) = &key.1 {
             let descriptor = self.providers.descriptor(&key.0)?;
             match inspect(&self.spawner, place, descriptor, path.as_deref(), check).await {
                 Ok(reading) => reading.into_build(),
@@ -201,24 +229,25 @@ impl Installations {
                 }
             }
         } else {
-            self.inspect(key, path).await
+            self.read_command(key, path).await
         };
         let page = key.1.is_some() && matches!(check, CommandCheck::RunningDistribution);
-        self.commit_check(key, build, page).await
+        self.commit_check(key, Inspection { result, login }, page)
+            .await
     }
 
     /// Stores an observation under the command lock and moves sessions if the build changed.
     pub(in crate::ipc::handlers::driver) async fn commit_check(
         self: &Arc<Self>,
         key: &Key,
-        result: io::Result<Option<CheckedBuild>>,
+        inspection: Inspection,
         refresh: bool,
     ) -> Result<Option<Installed>, HandlerError> {
         let previous = self.stored(key).await?;
         let previous_version = previous
             .as_ref()
             .and_then(|row| version_of(&row.installation));
-        let (installation, installed) = match result {
+        let (installation, installed) = match inspection.result {
             Ok(Some(build)) => {
                 let report = parse_cli_version_report(&build.version_output);
                 let parsed_version = report
@@ -278,7 +307,12 @@ impl Installations {
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         let inputs = self.settings.read().await?.settings;
-        self.arm_watch(key, command_path(key, &inputs), target.cloned());
+        self.arm_watch(
+            key,
+            command_path(key, &inputs),
+            target.cloned(),
+            inspection.login,
+        );
         if installed.is_some() && (key.1.is_none() || refresh) {
             self.refresh_settings(key, &inputs).await?;
         }

@@ -1,5 +1,5 @@
 //! Finds a provider's command in the folders its own installer, the system's package manager, npm
-//! and the Node version and package managers put it, for a spawn whose search path holds none.
+//! and the Node version and package managers put it, after the command search paths.
 //! Where more than one build is found, the newest runs: each build's `--version` is read under a
 //! deadline, after the arguments its driver supplies, and a read that printed is kept for that
 //! build. A build runs with the folder it was found in first on its search path, where a Node
@@ -21,8 +21,9 @@ use sidekicks_contracts::machine::settings::{MachineSettings, ProviderRowValues}
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
-    FileFacts, PathRules, ProgramFolder, ProgramStart, Spawner, file_facts, find_executables,
-    program_install_folders, real_path, user_programs_folder, windows_drive_mounts,
+    FileFacts, LoginEnvironment, PathRules, ProgramFolder, ProgramStart, Spawner, file_facts,
+    find_executables, program_install_folders, real_path, user_programs_folder,
+    windows_drive_mounts,
 };
 use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
@@ -34,7 +35,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::install_table::{InstallFolderBase, ResolveNativeProgram};
 use crate::installation::command_override;
 use crate::spawn_environment::{place_folder_first_on_search_path, remove_environment_names};
-use crate::spawned_version::{parse_cli_version_report, start_resolved_build, unresolvable};
+use crate::spawned_version::{parse_cli_version_report, unresolvable};
 
 pub(crate) mod version;
 use version::{VersionProgram, VersionRead};
@@ -50,17 +51,34 @@ pub(crate) const VERSION_READ_DEADLINE: Duration = Duration::from_secs(5);
 /// The most bytes one stream of a build's `--version` may print; the answer is one short line.
 pub(crate) const VERSION_OUTPUT_BOUND: usize = 64 * 1024;
 
-/// The search a provider's command falls back to once the spawn environment's `PATH` holds none.
+/// The paths searched for a provider command and the fallback to installation folders.
 /// A printed version is reused while the selected files, runtime and driver arguments
 /// match. Failed reads are tried again on the next search.
 pub struct ProviderCommandSearch {
     /// The lookup policy shared by the search path and installation folders.
     pub(crate) scope: CommandScope,
+    paths: SearchPaths,
     settings: Option<Arc<dyn MachineSettingsReader>>,
     spawner: Spawner,
     data_folder: PathBuf,
     // Per canonical path, one entry, so a replaced build takes its place.
     versions: Mutex<LruCache<PathBuf, FoundBuildVersion>>,
+}
+
+enum SearchPaths {
+    Supplied,
+    Native {
+        service: Option<String>,
+        login: LoginEnvironment,
+    },
+    Guest(Arc<[(String, String)]>),
+}
+
+/// Only the selected launch receives the caller's session environment.
+pub(crate) struct CommandEnvironments {
+    /// The trusted path and extensions used to search for the command itself.
+    pub(crate) runtime: Vec<(String, String)>,
+    launch: Vec<(String, String)>,
 }
 
 /// Where this lookup can select a command, including the program behind its launcher.
@@ -157,24 +175,32 @@ impl CommandScope {
     pub(crate) fn select(
         &self,
         candidate: &Path,
-        mut environment: Vec<(String, String)>,
+        environments: &CommandEnvironments,
+        folder: Option<&str>,
         native: Option<ResolveNativeProgram>,
     ) -> io::Result<Option<SelectedCommand>> {
         let Some(build) = self.target(candidate)? else {
             return Ok(None);
         };
-        let launcher = start_resolved_build(&build, &environment)?;
-        let Some(program) =
-            VersionProgram::select(self, candidate, &build, &launcher, &environment, native)?
+        let prepare = |base: &[(String, String)]| {
+            let mut variables = base.to_vec();
+            if let Some(folder) = folder {
+                place_folder_first_on_search_path(&mut variables, folder, PathRules::NATIVE);
+            }
+            variables
+        };
+        let runtime = prepare(&environments.runtime);
+        let Some(program) = VersionProgram::select(self, candidate, &build, runtime, native)?
         else {
             return Ok(None);
         };
+        let mut environment = prepare(&environments.launch);
         // A native service owns its launcher's final resolution at startup. A guest
         // must return the executable in its own path spelling before crossing to the host.
         let start = if self.guest {
             program.launch(self, &mut environment, native)?
         } else {
-            launcher
+            program.launcher.clone()
         };
         Ok(Some(SelectedCommand {
             build,
@@ -187,8 +213,14 @@ impl CommandScope {
 
 impl ProviderCommandSearch {
     /// A distribution's own search, excluding its Windows mounts even from version checks.
-    pub(crate) fn guest(spawner: Spawner, data_folder: PathBuf, mounts: Vec<PathBuf>) -> Self {
+    pub(crate) fn guest(
+        spawner: Spawner,
+        data_folder: PathBuf,
+        mounts: Vec<PathBuf>,
+        login: Arc<[(String, String)]>,
+    ) -> Self {
         Self {
+            paths: SearchPaths::Guest(login),
             scope: CommandScope {
                 skipped: mounts.into(),
                 guest: true,
@@ -201,11 +233,63 @@ impl ProviderCommandSearch {
     pub fn new(spawner: Spawner, data_folder: PathBuf) -> Self {
         Self {
             scope: CommandScope::default(),
+            paths: SearchPaths::Supplied,
             spawner,
             data_folder,
             versions: Mutex::new(LruCache::new(RETAINED_READS)),
             settings: None,
         }
+    }
+
+    /// Search the service's own path before the latest native login capture.
+    #[must_use]
+    pub fn with_native_paths(mut self, login: LoginEnvironment) -> Self {
+        let service = match std::env::var("PATH") {
+            Ok(path) => Some(path),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                tracing::warn!("the service PATH is not text, so command discovery skips it");
+                None
+            }
+        };
+        self.paths = SearchPaths::Native { service, login };
+        self
+    }
+
+    /// Include the service path in native discovery and its file watch only.
+    pub fn include_service_path(&self, environment: &mut Vec<(String, String)>) {
+        if let SearchPaths::Native {
+            service: Some(path),
+            ..
+        } = &self.paths
+        {
+            place_folder_first_on_search_path(environment, path, PathRules::NATIVE);
+        }
+    }
+
+    /// Select the folders, launcher runtime and isolated probes from one login snapshot.
+    /// A command specified as a path still needs its launcher's trusted runtime.
+    pub(crate) fn lookup(
+        &self,
+        descriptor: &ProviderDescriptor,
+        home: &Path,
+        launch: Vec<(String, String)>,
+        typed: bool,
+    ) -> (CommandEnvironments, Vec<ProgramFolder>) {
+        let captured = match &self.paths {
+            SearchPaths::Native { login, .. } => Some(login.snapshot()),
+            SearchPaths::Guest(login) => Some(Arc::clone(login)),
+            SearchPaths::Supplied => None,
+        };
+        let source = captured.as_deref().unwrap_or(&launch);
+        let folders = if typed {
+            Vec::new()
+        } else {
+            list_command_folders(descriptor, home, source)
+        };
+        let mut runtime = version::runtime_environment(source);
+        self.include_service_path(&mut runtime);
+        (CommandEnvironments { runtime, launch }, folders)
     }
 
     /// Resolve command paths and launch settings from the source that handles Settings edits.
@@ -272,20 +356,20 @@ impl ProviderCommandSearch {
         descriptor: &ProviderDescriptor,
         command: &str,
         folders: Vec<ProgramFolder>,
-        spawn_environment: &[(String, String)],
+        environments: CommandEnvironments,
     ) -> Result<Option<ProviderCommandSearchHit>, DriverError> {
         let provider = &descriptor.provider_id();
         let native = descriptor.command.native_program;
         let arguments = (descriptor.command.version_arguments)();
         let homes = descriptor.credential_home_environment_names;
-        let (owned_command, owned_environment) = (command.to_owned(), spawn_environment.to_vec());
+        let owned_command = command.to_owned();
         let scope = self.scope.clone();
         let hits = tokio::task::spawn_blocking(move || {
             list_builds(
                 &scope,
                 &owned_command,
                 folders,
-                owned_environment,
+                environments,
                 native,
                 &arguments,
                 homes,
@@ -418,15 +502,15 @@ pub fn typed_command(provider: &ProviderId, path: String) -> Result<String, Driv
     .into())
 }
 
-/// The folders a provider's command is looked for in once the spawn environment's `PATH` holds
+/// The folders a provider's command is looked for in once the command search paths hold
 /// none, in search order: the provider's own installer's folders from `descriptor`, then the
 /// folders the system's package manager, npm and the Node managers use, each moved by its variable
-/// in `spawn_environment` (an empty one counts as unset). `home` is the person's home folder; a
+/// in `lookup_environment` (an empty one counts as unset). `home` is the person's home folder. A
 /// folder under the person's programs folder is left out where the system has none. Never fails.
-pub fn list_command_folders(
+pub(crate) fn list_command_folders(
     descriptor: &ProviderDescriptor,
     home: &Path,
-    spawn_environment: &[(String, String)],
+    lookup_environment: &[(String, String)],
 ) -> Vec<ProgramFolder> {
     let install_folders = descriptor
         .command_lookup(PathRules::NATIVE)
@@ -450,7 +534,7 @@ pub fn list_command_folders(
     });
     let read_variable = |name: &str| {
         PathRules::NATIVE
-            .environment_value(spawn_environment, name)
+            .environment_value(lookup_environment, name)
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
@@ -465,7 +549,7 @@ fn list_builds(
     scope: &CommandScope,
     command: &str,
     folders: Vec<ProgramFolder>,
-    spawn_environment: Vec<(String, String)>,
+    environments: CommandEnvironments,
     native: Option<ResolveNativeProgram>,
     arguments: &[String],
     homes: &'static [&'static str],
@@ -486,10 +570,9 @@ fn list_builds(
             ),
         }
     }
-    // The folders as a `PATH` of their own, searched the way the shell's is; `PATHEXT` and the
-    // rest stay the provider's.
+    // Search the fallback folders alone, keeping the captured extensions and runtime.
     let separator = rules.search_path_separator().to_string();
-    let mut environment = spawn_environment.clone();
+    let mut environment = environments.runtime.clone();
     remove_environment_names(&mut environment, &["PATH"], rules);
     environment.push(("PATH".to_owned(), search_folders.join(separator.as_str())));
     let mut hits: Vec<ProviderCommandSearchHit> = Vec::new();
@@ -499,9 +582,7 @@ fn list_builds(
             .parent()
             .and_then(Path::to_str)
             .expect("each folder searched is text, so a candidate's folder is too");
-        let mut launch = spawn_environment.clone();
-        place_folder_first_on_search_path(&mut launch, folder, rules);
-        let selected = match scope.select(&candidate, launch, native) {
+        let selected = match scope.select(&candidate, &environments, Some(folder), native) {
             Ok(Some(selected)) => selected,
             Ok(None) => continue,
             // A broken installation must not hide a working one later in the search.
@@ -651,12 +732,18 @@ mod tests {
         let environment: Vec<(String, String)> = std::env::vars().collect();
 
         for &winner in winners {
+            let (environments, _) = search.lookup(
+                STAND_IN_PROVIDERS[0],
+                root.path(),
+                environment.clone(),
+                false,
+            );
             let hit = search
                 .find(
                     STAND_IN_PROVIDERS[0],
                     "tool",
                     folders.iter().cloned().map(ProgramFolder::Folder).collect(),
-                    &environment,
+                    environments,
                 )
                 .await
                 .expect("the search runs")

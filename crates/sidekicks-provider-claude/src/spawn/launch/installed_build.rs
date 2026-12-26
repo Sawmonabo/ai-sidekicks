@@ -18,7 +18,7 @@ use sidekicks_platforms::PathRules;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::capability::probe::CapabilityProbeExchange;
-use sidekicks_provider::command_search::{ProviderCommandSearch, list_command_folders};
+use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     GetCapabilitiesResult, SpawnedVersionBindingCarriers,
@@ -288,14 +288,13 @@ pub(crate) async fn resolve_claude_build(
     home_folder: &std::path::Path,
     environment: Vec<(String, String)>,
 ) -> Result<ResolvedProviderExecutable, DriverError> {
-    let search_folders = list_command_folders(&DESCRIPTOR, home_folder, &environment);
     let command = command_search.native_command(&DESCRIPTOR).await?;
     resolve_provider_executable(
         command_search,
         &DESCRIPTOR,
         command,
         environment,
-        search_folders,
+        home_folder,
     )
     .await
     .map(|selected| selected.executable)

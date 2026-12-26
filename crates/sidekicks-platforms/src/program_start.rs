@@ -1,13 +1,14 @@
-//! What the system starts, with no shell, to run a program's build: the build itself, or on Windows
-//! the Node script an npm or pnpm command shim wraps, run under Node.
+//! What the system starts without a shell, including Node scripts behind Unix launchers
+//! and Windows npm or pnpm shims.
 
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 
 use crate::path::rules::PathRules;
+use crate::{FileFacts, RegularFileOpen, file_facts_of, open_regular_file, real_path};
 
 // The script an npm or pnpm shim hands its arguments to, written relative to the shim's folder:
 // `"%dp0%\…\cli.js" %*` from npm, `"%~dp0\…\cli.js" %*` from pnpm.
@@ -28,8 +29,66 @@ static SHIM_NODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 pub struct ProgramStart {
     /// The program the system starts.
     pub program: PathBuf,
-    /// The arguments put before the caller's own: the script a command shim wraps, or none.
+    /// The arguments put before the caller's own, including a script run under Node.
     pub leading_arguments: Vec<PathBuf>,
+}
+
+impl ProgramStart {
+    /// Bind a canonical Unix script naming `/usr/bin/env node` to the selected runtime
+    /// before the child's own environment can change its lookup. Execute-only files
+    /// run directly. Other read errors, replaced files and missing Node fail discovery.
+    pub fn resolve_env_node(
+        &mut self,
+        expected: FileFacts,
+        find_on_search_path: impl FnOnce(&str) -> Option<PathBuf>,
+    ) -> io::Result<()> {
+        if PathRules::NATIVE == PathRules::Posix
+            && self.leading_arguments.is_empty()
+            && uses_env_node(&self.program, expected)?
+        {
+            let node = real_path(&find_node(&self.program, find_on_search_path)?)?;
+            self.leading_arguments
+                .push(std::mem::replace(&mut self.program, node));
+        }
+        Ok(())
+    }
+}
+
+fn uses_env_node(build: &Path, expected: FileFacts) -> io::Result<bool> {
+    let root = Path::new("/");
+    let relative = build.strip_prefix(root).map_err(io::Error::other)?;
+    let file = match open_regular_file(root, relative) {
+        Ok(RegularFileOpen::Opened(file)) => file,
+        Ok(RegularFileOpen::Gone) => return Err(io::ErrorKind::NotFound.into()),
+        Ok(RegularFileOpen::Link | RegularFileOpen::SpecialFile) => {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // An execute-only binary still runs directly. A script would need read access.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    const HEADER_LIMIT: u64 = 256;
+    let mut header = Vec::new();
+    (&file).take(HEADER_LIMIT).read_to_end(&mut header)?;
+    if file_facts_of(&file)? != expected {
+        return Err(io::Error::other(
+            "the executable changed during launcher detection",
+        ));
+    }
+    let Some(line) = header.strip_prefix(b"#!") else {
+        return Ok(false);
+    };
+    let line = match line.iter().position(|byte| *byte == b'\n') {
+        Some(end) => &line[..end],
+        None if expected.size <= HEADER_LIMIT => line,
+        None => return Ok(false),
+    };
+    let mut words = line
+        .split(|&byte| matches!(byte, b' ' | b'\t'))
+        .filter(|word| !word.is_empty());
+    Ok(words.next() == Some(b"/usr/bin/env".as_slice())
+        && words.next() == Some(b"node".as_slice())
+        && words.next().is_none())
 }
 
 /// What the system starts, with no shell, to run the build at `build`: the build itself, except on
@@ -85,19 +144,26 @@ fn program_start_with_rules(
     let program = if is_node_beside {
         beside_node
     } else {
-        find_on_search_path("node").ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "{} runs its script under Node, and no node is on its search path",
-                    build.display()
-                ),
-            )
-        })?
+        find_node(build, find_on_search_path)?
     };
     Ok(ProgramStart {
         program,
         leading_arguments: vec![shim_folder.join(script)],
+    })
+}
+
+fn find_node(
+    build: &Path,
+    find_on_search_path: impl FnOnce(&str) -> Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    find_on_search_path("node").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} runs its script under Node, and no node is on its search path",
+                build.display()
+            ),
+        )
     })
 }
 

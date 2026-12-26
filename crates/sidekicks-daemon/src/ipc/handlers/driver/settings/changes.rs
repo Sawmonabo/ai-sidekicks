@@ -134,7 +134,7 @@ impl Changes {
                         command_path.as_ref().map(|path| path.as_str().to_owned()),
                     )
                     .await;
-                if command_path.is_some() && !matches!(checked, Ok(Some(_))) {
+                if command_path.is_some() && !matches!(checked.result, Ok(Some(_))) {
                     return Err(DomainError::new(
                         "This command could not run.",
                         RefusalCode::ProviderCommandPathNotRunnable,
@@ -175,7 +175,11 @@ impl Changes {
                         })
                         .await
                     {
-                        tracing::warn!(%error,%provider,"the changed command could not list its models");
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            %provider,
+                            "the changed command could not list its models"
+                        );
                     }
                 }
                 Ok(provider)

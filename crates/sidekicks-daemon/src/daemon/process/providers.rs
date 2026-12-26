@@ -136,6 +136,8 @@ pub(crate) struct ProviderStart {
     pub(crate) git: GitRunner,
     /// The shared login environment, replaced on a successful install.
     pub(crate) login_environment: LoginEnvironmentSender,
+    /// Command discovery for this login environment and startup mode.
+    pub(crate) command_search: ProviderCommandSearch,
     /// The one bound on shell-line reads.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
     /// The program's one scheduler.
@@ -356,7 +358,8 @@ pub(crate) fn build_providers(
         base_environment: LoginEnvironment::new(&start.login_environment),
         reserved_names: Arc::clone(&reserved_names),
         command_search: Arc::new(
-            ProviderCommandSearch::new(start.spawner.clone(), start.data_folder)
+            start
+                .command_search
                 .with_settings(Arc::clone(&start.settings) as _),
         ),
         pending_compactions: PendingCompactionRegistry::default(),

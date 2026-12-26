@@ -9,7 +9,7 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::command_search::{ProviderCommandSearch, list_command_folders};
+use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, ReservedEnvironmentNames, SessionEnvironment,
@@ -89,13 +89,12 @@ impl CodexProgramResolver for CodexInstalledProgram {
                 &home.codex_home,
             )?;
             let command = self.command_search.native_command(&DESCRIPTOR).await?;
-            let search_folders = list_command_folders(&DESCRIPTOR, &self.home_folder, &environment);
             resolve_provider_executable(
                 &self.command_search,
                 &DESCRIPTOR,
                 command,
                 environment,
-                search_folders,
+                &self.home_folder,
             )
             .await
             .map(|selected| selected.executable)

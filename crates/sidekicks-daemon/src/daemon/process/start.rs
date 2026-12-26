@@ -133,12 +133,14 @@ impl DaemonProcess {
         } = self
             .prepare_environment(home_folder, run_folder, daemon_program, is_isolated)
             .await?;
-        let capture = base_environment.start(&self.spawner, home_folder, &self.work_stop);
+        let capture =
+            base_environment.start(&self.spawner, home_folder, &data_folder, &self.work_stop);
         let (login_environment, orphan_guard) =
             tokio::join!(capture, open_orphan_guard(&data_folder));
         let orphan_guard = Arc::new(orphan_guard.map_err(DaemonStartError::OrphanGuard)?);
         self.orphan_guard = Some(Arc::clone(&orphan_guard));
-        let login_environment = login_environment.map_err(DaemonStartError::BaseEnvironment)?;
+        let (login_environment, command_search) =
+            login_environment.map_err(DaemonStartError::BaseEnvironment)?;
         let base_environment = sidekicks_platforms::LoginEnvironment::new(&login_environment);
         let (settings, backup_folder) = read_backup_settings(home_folder).await;
         let shell = SqliteShell::new(daemon_program.to_path_buf(), self.spawner.clone());
@@ -350,6 +352,7 @@ impl DaemonProcess {
                 attachments: Arc::clone(&artifacts.attachments) as _,
                 git: git.clone(),
                 login_environment,
+                command_search,
                 shell_lines: Arc::clone(&shell_lines),
                 scheduler: Arc::clone(&scheduler),
                 caller_processes: Arc::clone(&caller_process_reader),

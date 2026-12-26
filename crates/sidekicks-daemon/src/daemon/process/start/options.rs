@@ -8,7 +8,10 @@ use std::sync::Arc;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::{DaemonRunFolder, LoginEnvironmentSender, Spawner, TakenInOrphans};
+use sidekicks_platforms::{
+    DaemonRunFolder, LoginEnvironment, LoginEnvironmentSender, Spawner, TakenInOrphans,
+};
+use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::ProviderRegistration;
 use sidekicks_store::credential_store::os::CredentialStoreAccess;
 use sidekicks_store::data_folder::lock::DataFolderLock;
@@ -66,19 +69,24 @@ pub(crate) enum ProviderBaseEnvironment {
 }
 
 impl ProviderBaseEnvironment {
-    /// Starts the shared environment, keeping temporary homes off the account's login shell.
-    pub(super) async fn start(
+    /// Prepares command discovery with the shared environment. Only a native capture
+    /// reads the service path or can fail to read the person's login shell.
+    pub(crate) async fn start(
         self,
         spawner: &Spawner,
         home: &Path,
+        data: &Path,
         stop: &CancellationToken,
-    ) -> io::Result<LoginEnvironmentSender> {
-        let pairs = match self {
-            Self::Capture => capture_provider_base_environment(spawner, home, stop)
-                .await?
-                .into(),
-            Self::Given(pairs) => pairs,
-        };
-        Ok(LoginEnvironmentSender::new(pairs))
+    ) -> io::Result<(LoginEnvironmentSender, ProviderCommandSearch)> {
+        let search = ProviderCommandSearch::new(spawner.clone(), data.to_owned());
+        match self {
+            Self::Capture => {
+                let pairs = capture_provider_base_environment(spawner, home, stop).await?;
+                let sender = LoginEnvironmentSender::new(pairs.into());
+                let search = search.with_native_paths(LoginEnvironment::new(&sender));
+                Ok((sender, search))
+            }
+            Self::Given(pairs) => Ok((LoginEnvironmentSender::new(pairs), search)),
+        }
     }
 }

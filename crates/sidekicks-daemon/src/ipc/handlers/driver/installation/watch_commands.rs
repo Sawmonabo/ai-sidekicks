@@ -12,6 +12,7 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::check::{Inspection, LoginChanges};
 use super::{Installations, Key};
 
 /// Reuse a watcher only while its original server still owns that place.
@@ -33,6 +34,7 @@ impl Installations {
         key: &Key,
         path: Option<String>,
         target: Option<CommandTarget>,
+        login: LoginChanges,
     ) {
         let next = Resolution { path, target };
         let mut watchers = lock(&self.watchers);
@@ -66,7 +68,7 @@ impl Installations {
         tokio::spawn(async move {
             let follow = service
                 .stop
-                .run_until_cancelled(service.follow(key, receiver));
+                .run_until_cancelled(service.follow(key, receiver, login));
             if let Some(ended) = disconnected {
                 ended.run_until_cancelled(follow).await;
             } else {
@@ -75,10 +77,16 @@ impl Installations {
         });
     }
 
-    async fn follow(self: &Arc<Self>, key: Key, mut input: watch::Receiver<Resolution>) {
+    async fn follow(
+        self: &Arc<Self>,
+        key: Key,
+        mut input: watch::Receiver<Resolution>,
+        mut login: LoginChanges,
+    ) {
         let mut retried = false;
         loop {
             let current = input.borrow_and_update().clone();
+            let mut login_changed = false;
             let result = tokio::select! {
                 changed = input.changed() => {
                     if changed.is_err() {
@@ -86,6 +94,13 @@ impl Installations {
                     }
                     retried = false;
                     continue;
+                }
+                changed = login.changed(), if key.1.is_none() && current.path.is_none() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    login_changed = true;
+                    Ok(())
                 }
                 changed = self.wait_for_command(&key, &current) => changed,
             };
@@ -111,9 +126,17 @@ impl Installations {
                 }
                 let _guard = self.check_lock(&key).lock_owned().await;
                 if input.has_changed().unwrap_or(true) {
+                    // The winning check may have read the old login path before it
+                    // acquired this watch. Reconcile against its new setting.
+                    if login_changed {
+                        login.mark_changed();
+                    }
                     break;
                 }
-                match self.recheck_target(&key, &current, attempt > 0).await {
+                match self
+                    .recheck_target(&key, &current, attempt > 0, &login)
+                    .await
+                {
                     Ok(()) => break,
                     Err(error) => tracing::warn!(
                         error = &error as &(dyn std::error::Error + 'static),
@@ -143,7 +166,10 @@ impl Installations {
             .providers
             .descriptor(&key.0)
             .map_err(io::Error::other)?;
-        let environment = self.environment(descriptor).await?;
+        let mut environment = self.environment(descriptor).await?;
+        if current.path.is_none() {
+            self.search.include_service_path(&mut environment);
+        }
         let mut watcher = CommandWatch::start(
             descriptor,
             &self.home,
@@ -160,6 +186,7 @@ impl Installations {
         key: &Key,
         current: &Resolution,
         retry: bool,
+        login: &LoginChanges,
     ) -> Result<(), HandlerError> {
         let internal = |error: io::Error| HandlerError::Internal(Box::new(error));
         let descriptor = self.providers.descriptor(&key.0)?;
@@ -205,7 +232,11 @@ impl Installations {
             Err(error) if !retry => return Err(internal(error)),
             reading => reading,
         };
-        self.commit_check(key, checked, false).await?;
+        let inspection = Inspection {
+            result: checked,
+            login: login.clone(),
+        };
+        self.commit_check(key, inspection, false).await?;
         Ok(())
     }
 }

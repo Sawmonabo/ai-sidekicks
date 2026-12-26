@@ -14,7 +14,6 @@ use sidekicks_platforms::{Spawner, entry_identity, wsl};
 use sidekicks_provider::account::homes::{
     AccountHome, HomeToErase, homes_to_erase, query_account_homes,
 };
-use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::installation::preferred_distribution;
 use sidekicks_provider::scratch_folder::provider_scratch_folder;
@@ -26,7 +25,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::login_shell_environment::capture_provider_base_environment;
+use crate::daemon::process::start::options::ProviderBaseEnvironment;
 use crate::data_acts::mode_outcome::ModeFolders;
 use crate::provider_table::{PROVIDERS, table_descriptor_lookup};
 
@@ -146,13 +145,15 @@ pub(crate) async fn helper_mode_services_with_spawner(
     folders: &ModeFolders,
     spawner: Spawner,
 ) -> Result<HelperModeServices, ModeAccountsError> {
-    let base_environment = capture_provider_base_environment(
-        &spawner,
-        &folders.home_folder,
-        &CancellationToken::new(),
-    )
-    .await
-    .map_err(ModeAccountsError::Environment)?;
+    let (login, search) = ProviderBaseEnvironment::Capture
+        .start(
+            &spawner,
+            &folders.home_folder,
+            &folders.data_folder,
+            &CancellationToken::new(),
+        )
+        .await
+        .map_err(ModeAccountsError::Environment)?;
     let settings = Arc::new(
         crate::daemon::machine_settings::file::MachineSettingsFile::new(
             crate::daemon::machine_settings::file::machine_settings_file_path(&folders.home_folder),
@@ -160,15 +161,12 @@ pub(crate) async fn helper_mode_services_with_spawner(
     );
     Ok(HelperModeServices {
         account_distributions: account_distributions(folders, &spawner).await?,
-        command_search: Arc::new(
-            ProviderCommandSearch::new(spawner.clone(), folders.data_folder.clone())
-                .with_settings(settings),
-        ),
+        command_search: Arc::new(search.with_settings(settings)),
         spawner,
         data_folder: folders.data_folder.clone(),
         provider_scratch_folder: provider_scratch_folder(&folders.data_folder),
         home_folder: folders.home_folder.clone(),
-        base_environment: sidekicks_platforms::LoginEnvironment::fixed(base_environment),
+        base_environment: sidekicks_platforms::LoginEnvironment::new(&login),
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
     })
 }

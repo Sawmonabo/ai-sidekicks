@@ -7,6 +7,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::{Spawner, WallClockTimer};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::test_registry::{NothingServed, registrations_of_first_providers};
@@ -80,6 +81,10 @@ impl TestStart {
                 writer: Arc::clone(&log.writer),
                 read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
                 attachments: Arc::new(NothingServed),
+                command_search: ProviderCommandSearch::new(
+                    spawner.clone(),
+                    self.home.path().join("data"),
+                ),
                 git: GitRunner::new(
                     spawner,
                     sidekicks_platforms::LoginEnvironment::new(&login_environment),
